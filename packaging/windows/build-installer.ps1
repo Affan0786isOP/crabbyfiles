@@ -128,7 +128,12 @@ if ($missing.Count -gt 0) {
 
 Assert-PlainDirectory (Join-Path $Root "dist") "dist directory"
 Write-Host "ISCC: $Iscc"
-& $Iscc $Iss
+# The .iss itself refuses to compile over a stub marker (direct
+# ISCC route); only this script's explicit -StubBinaries mode
+# may pass the AllowStubBinaries preprocessor define.
+$IsccArgs = @()
+if ($StubBinaries) { $IsccArgs += "/DAllowStubBinaries" }
+& $Iscc @IsccArgs $Iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
 # Exact versioned output name from the .iss AppVersion: never pick

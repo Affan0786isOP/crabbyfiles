@@ -76,7 +76,15 @@
 //! redirects), matching cookies are sent, fresh cache entries are
 //! served without a network round trip and stale ones revalidate
 //! with ETag/Last-Modified. Forms ([`crate::forms`]) submit real
-//! GET/POST requests through the same path.
+//! GET/POST requests through the same path. Transport security
+//! ([`crate::transport_security`]) is wired at the same choke
+//! points: HSTS pins observed on https responses rewrite later
+//! http URLs (navigations, subresources, `fetch()`, redirect
+//! hops) to https before any cleartext request; `Referer` is
+//! sent per the document/element/fetch-init Referrer-Policy
+//! (default `strict-origin-when-cross-origin`); and
+//! `X-Content-Type-Options: nosniff` blocks script/stylesheet
+//! loads whose Content-Type is not a script/`text/css` essence.
 //!
 //! * Webfonts: `@font-face` WOFF/TTF/OTF fetched as
 //!   subresources, decoded, measured and rasterized as the
@@ -87,7 +95,8 @@
 //!
 //! Honest limits (surfaced in `Document::notes`, shown in the UI):
 //! dynamic pseudo-classes (`:hover`/`:focus`/`:target`) never
-//! match a static render and pseudo-elements generate no boxes;
+//! match a static render; `::before`/`::after` generate boxes
+//! from string/`attr()` content only;
 //! `@media` unknown features fail the query; WOFF2 webfonts
 //! need Brotli and `local()` faces are
 //! unresolved (WEBFONTS.md); service workers intercept controlled
@@ -95,8 +104,11 @@
 //! and grid are the subset above (no baseline alignment, no grid
 //! areas/named lines, shrink-to-fit is estimated from text),
 //! synchronous fetch. Custom properties have no `@property`
-//! registration and no JS `getComputedStyle`/`style.setProperty`
-//! surface yet, `revert` on a custom property approximates as
+//! registration; the JS CSSOM surface (`getComputedStyle`
+//! incl. `::before`/`::after`, `element.style` declaration
+//! API) reads the real cascade with `!important` tiers, but
+//! only modeled properties serialize. `revert` on a custom
+//! property approximates as
 //! `inherit`, and a substituted value that is invalid for its
 //! property (e.g. `color: var(--length)`) leaves the earlier
 //! cascaded value instead of unsetting. SVG images decode via
@@ -114,6 +126,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::url::parse_absolute;
+use crate::transport_security::{
+    nosniff_block, referrer_header, NosniffKind, ReferrerPolicy,
+};
+use crate::web_security::{CspSet, ResourceKind};
 
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Cap for a downloaded navigation body held in memory before
@@ -458,23 +474,30 @@ impl Element {
         out
     }
     pub(crate) fn find_first<'a>(&'a self, tag: &str) -> Option<&'a Element> {
-        if self.tag == tag {
-            return Some(self);
-        }
-        for child in &self.children {
-            if let Node::Element(el) = child {
-                if let Some(found) = el.find_first(tag) {
-                    return Some(found);
+        // Iterative pre-order (explicit stack): DOM walks
+        // must not recurse on hostile tree depth.
+        let mut stack: Vec<&Element> = vec![self];
+        while let Some(el) = stack.pop() {
+            if el.tag == tag {
+                return Some(el);
+            }
+            for child in el.children.iter().rev() {
+                if let Node::Element(child_el) = child {
+                    stack.push(child_el);
                 }
             }
         }
         None
     }
     pub(crate) fn count_tag(&self, tag: &str) -> usize {
-        let mut n = usize::from(self.tag == tag);
-        for child in &self.children {
-            if let Node::Element(el) = child {
-                n += el.count_tag(tag);
+        let mut n = 0usize;
+        let mut stack: Vec<&Element> = vec![self];
+        while let Some(el) = stack.pop() {
+            n += usize::from(el.tag == tag);
+            for child in &el.children {
+                if let Node::Element(child_el) = child {
+                    stack.push(child_el);
+                }
             }
         }
         n
@@ -482,12 +505,14 @@ impl Element {
 }
 
 fn collect_text(el: &Element, out: &mut String) {
-    for child in &el.children {
-        match child {
+    // Iterative pre-order; script/style subtrees excluded.
+    let mut stack: Vec<&Node> = el.children.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        match node {
             Node::Text(t) => out.push_str(t),
             Node::Element(e) => {
                 if !matches!(e.tag.as_str(), "script" | "style") {
-                    collect_text(e, out);
+                    stack.extend(e.children.iter().rev());
                 }
             }
         }
@@ -526,6 +551,23 @@ pub struct Document {
     /// layout (`set_media_env`); headless callers get the
     /// desktop-light default.
     pub media_env: MediaEnv,
+    /// Enforced Content Security Policies (meta policies from
+    /// parse, header policies via
+    /// [`Document::apply_csp_headers`]). Every subresource
+    /// load, inline script/style, and form submission checks
+    /// this set; see [`crate::web_security`].
+    pub csp: CspSet,
+    /// Referrer policy for loads this document issues
+    /// (`<meta name="referrer">` at parse, `Referrer-Policy`
+    /// header via [`Document::apply_response_security_headers`];
+    /// header wins over meta, as in browsers). Default
+    /// `strict-origin-when-cross-origin`.
+    pub referrer_policy: ReferrerPolicy,
+    /// The `Referer` value this document was navigated with
+    /// (`document.referrer`); empty for typed/bookmark loads
+    /// and policy-suppressed navigations. Set by the shell
+    /// from the actual navigation, never by page content.
+    pub referrer: String,
 }
 
 impl Document {
@@ -544,6 +586,68 @@ impl Document {
         if dppx.is_finite() && dppx > 0.0 {
             self.media_env.resolution_dppx = dppx;
         }
+    }
+
+    /// Attach `Content-Security-Policy` response headers and
+    /// re-apply the parts of policy that act on already-parsed
+    /// content: a `<base href>` the policy forbids is undone,
+    /// inline `<style>` blocks the policy forbids are dropped
+    /// from the cascade, and inline event-handler/style
+    /// attributes the policy forbids are stripped. Call
+    /// before loading subresources or running scripts.
+    /// Returns the number of enforced header policies added.
+    pub fn apply_csp_headers(&mut self, headers: &[(String, String)]) -> usize {
+        let added = self.csp.add_from_headers(headers);
+        if added > 0 {
+            self.enforce_csp_on_dom();
+        }
+        added
+    }
+
+    /// Attach response security headers before subresources
+    /// or scripts run: CSP (as [`Document::apply_csp_headers`])
+    /// plus `Referrer-Policy`, which overrides any
+    /// `<meta name="referrer">` policy from parse. HSTS is
+    /// handled in the fetch layer itself (it must apply to
+    /// redirect hops and non-document responses too).
+    /// Returns the number of enforced CSP header policies.
+    pub fn apply_response_security_headers(
+        &mut self,
+        headers: &[(String, String)],
+    ) -> usize {
+        if let Some(policy) = ReferrerPolicy::from_headers(headers) {
+            self.referrer_policy = policy;
+        }
+        self.apply_csp_headers(headers)
+    }
+
+    /// Re-apply current CSP to parsed DOM/cascade (base URI,
+    /// inline style elements, inline handler/style attrs).
+    pub fn enforce_csp_on_dom(&mut self) {
+        if self.csp.is_empty() {
+            return;
+        }
+        if self.base_url != self.source_url
+            && !self.csp.allows_url(
+                ResourceKind::BaseUri,
+                &self.source_url.clone(),
+                &self.base_url.clone(),
+                None,
+            )
+        {
+            self.base_url = self.source_url.clone();
+            self.notes
+                .push("Content Security Policy blocked the page <base> URL".into());
+        }
+        // Rebuild inline sheets under policy (external sheets
+        // are (re)loaded by load_external_stylesheets, which
+        // checks each URL; sheets already fetched before a
+        // header policy arrived are dropped here and refetched
+        // under policy by that call).
+        let mut sheets = Vec::new();
+        collect_styles_csp(&self.root, &self.csp, &mut sheets);
+        self.stylesheets = sheets;
+        strip_csp_forbidden_attrs(&mut self.root, &self.csp);
     }
 
     /// All `@font-face` rules from inline + external sheets.
@@ -648,14 +752,23 @@ impl Document {
     /// Returns (loaded, failed). Call before running scripts.
     pub fn load_external_stylesheets(&mut self) -> (usize, usize) {
         enum SheetSource {
-            Inline(String, Option<String>),
-            External(String, Option<String>),
+            // (css, media, nonce)
+            Inline(String, Option<String>, Option<String>),
+            // (url, media, nonce, integrity, element referrer policy)
+            External(
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<ReferrerPolicy>,
+            ),
         }
         fn walk(el: &Element, base: &str, out: &mut Vec<SheetSource>) {
             if el.tag == "style" {
                 out.push(SheetSource::Inline(
                     el.text_content(),
                     el.attr("media").map(|m| m.to_string()),
+                    el.attr("nonce").map(|n| n.to_string()),
                 ));
             } else if el.tag == "link"
                 && el
@@ -668,6 +781,9 @@ impl Document {
                         out.push(SheetSource::External(
                             url,
                             el.attr("media").map(|m| m.to_string()),
+                            el.attr("nonce").map(|n| n.to_string()),
+                            el.attr("integrity").map(|i| i.to_string()),
+                            element_referrer_policy(el),
                         ));
                     }
                 }
@@ -687,6 +803,8 @@ impl Document {
             mut sheet: StyleSheet,
             base: &str,
             source_url: &str,
+            csp: &CspSet,
+            referrer_policy: ReferrerPolicy,
             depth: usize,
             visited: &mut Vec<String>,
             sheets: &mut Vec<StyleSheet>,
@@ -704,8 +822,35 @@ impl Document {
                         continue;
                     }
                     visited.push(url.clone());
-                    match fetch_subresource_from(&url, source_url) {
-                        Ok(fetched) if fetched.body.len() <= 512 * 1024 => {
+                    // @import is a stylesheet load of the
+                    // document: CSP style-src + mixed content
+                    // apply exactly as for <link>.
+                    let url = hsts_upgraded_url(&url);
+                    let url = match csp.check_load(
+                        ResourceKind::StyleElem,
+                        source_url,
+                        &url,
+                        None,
+                    ) {
+                        Ok(url) => url,
+                        Err(_) => {
+                            *failed += 1;
+                            continue;
+                        }
+                    };
+                    match fetch_subresource_with_referrer(
+                        &url,
+                        source_url,
+                        referrer_policy,
+                    ) {
+                        Ok(fetched)
+                            if fetched.body.len() <= 512 * 1024
+                                && nosniff_block(
+                                    &fetched.headers,
+                                    NosniffKind::Style,
+                                )
+                                .is_none() =>
+                        {
                             let mut imported = parse_css(&fetched.body);
                             imported.base_url = Some(fetched.final_url.clone());
                             *loaded += 1;
@@ -713,6 +858,8 @@ impl Document {
                                 imported,
                                 &fetched.final_url.clone(),
                                 source_url,
+                                csp,
+                                referrer_policy,
                                 depth + 1,
                                 visited,
                                 sheets,
@@ -732,7 +879,7 @@ impl Document {
             .iter()
             .any(|s| matches!(s, SheetSource::External(..)));
         let has_imports = sources.iter().any(|s| match s {
-            SheetSource::Inline(css, _) => css.to_ascii_lowercase().contains("@import"),
+            SheetSource::Inline(css, ..) => css.to_ascii_lowercase().contains("@import"),
             SheetSource::External(..) => false,
         });
         if !has_external && !has_imports {
@@ -743,17 +890,28 @@ impl Document {
         let mut visited: Vec<String> = Vec::new();
         for source in sources {
             match source {
-                SheetSource::Inline(css, media) => {
+                SheetSource::Inline(css, media, nonce) => {
+                    if !self.csp.allows_inline(
+                        ResourceKind::StyleElem,
+                        nonce.as_deref(),
+                        &css,
+                    ) {
+                        failed += 1;
+                        continue;
+                    }
                     let mut sheet = parse_css(&css);
                     if let Some(media) = &media {
                         sheet.apply_media(&parse_media_query_list(media));
                     }
                     let base = self.base_url.clone();
                     let source_url = self.source_url.clone();
+                    let csp = self.csp.clone();
                     expand(
                         sheet,
                         &base,
                         &source_url,
+                        &csp,
+                        self.referrer_policy,
                         0,
                         &mut visited,
                         &mut sheets,
@@ -761,13 +919,45 @@ impl Document {
                         &mut failed,
                     );
                 }
-                SheetSource::External(url, media) => {
+                SheetSource::External(url, media, nonce, integrity, element_policy) => {
                     if loaded + failed >= 16 {
                         failed += 1;
                         continue;
                     }
-                    match fetch_subresource_from(&url, &self.source_url.clone()) {
-                        Ok(fetched) if fetched.body.len() <= 512 * 1024 => {
+                    let url = hsts_upgraded_url(&url);
+                    let url = match self.csp.check_load(
+                        ResourceKind::StyleElem,
+                        &self.source_url.clone(),
+                        &url,
+                        nonce.as_deref(),
+                    ) {
+                        Ok(url) => url,
+                        Err(_) => {
+                            failed += 1;
+                            continue;
+                        }
+                    };
+                    let policy = element_policy.unwrap_or(self.referrer_policy);
+                    match fetch_subresource_with_referrer(
+                        &url,
+                        &self.source_url.clone(),
+                        policy,
+                    ) {
+                        Ok(fetched)
+                            if fetched.body.len() <= 512 * 1024
+                                && nosniff_block(
+                                    &fetched.headers,
+                                    NosniffKind::Style,
+                                )
+                                .is_none()
+                                && integrity.as_deref().is_none_or(|i| {
+                                    crate::web_security::verify_integrity(
+                                        i,
+                                        &fetched.bytes,
+                                    )
+                                    .is_ok()
+                                }) =>
+                        {
                             let mut sheet = parse_css(&fetched.body);
                             // Relative @font-face sources resolve
                             // against the sheet URL (final URL
@@ -778,10 +968,13 @@ impl Document {
                             }
                             loaded += 1;
                             let source_url = self.source_url.clone();
+                            let csp = self.csp.clone();
                             expand(
                                 sheet,
                                 &fetched.final_url.clone(),
                                 &source_url,
+                                &csp,
+                                self.referrer_policy,
                                 0,
                                 &mut visited,
                                 &mut sheets,
@@ -815,11 +1008,11 @@ impl Document {
     /// Failures are recorded in `image_errors` and keep the alt
     /// placeholder; nothing is faked. Returns (loaded, failed).
     pub fn load_images(&mut self) -> (usize, usize) {
-        let mut urls: Vec<String> = Vec::new();
+        let mut urls: Vec<(String, Option<ReferrerPolicy>)> = Vec::new();
         collect_image_urls(&self.root, &self.base_url, &mut urls);
-        urls.dedup();
+        urls.dedup_by(|a, b| a.0 == b.0);
         let (mut loaded, mut failed) = (0usize, 0usize);
-        for url in urls {
+        for (url, element_policy) in urls {
             if self.images.contains_key(&url) {
                 loaded += 1;
                 continue;
@@ -830,7 +1023,29 @@ impl Document {
                 failed += 1;
                 continue;
             }
-            match fetch_binary(&url) {
+            // CSP img-src + mixed content (passive http images
+            // on https pages auto-upgrade; the upgraded URL is
+            // fetched, the authored URL stays the map key).
+            let check_url = hsts_upgraded_url(&url);
+            let fetch_url = match self.csp.check_load(
+                ResourceKind::Img,
+                &self.source_url.clone(),
+                &check_url,
+                None,
+            ) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.image_errors.insert(url, e);
+                    failed += 1;
+                    continue;
+                }
+            };
+            let policy = element_policy.unwrap_or(self.referrer_policy);
+            match fetch_binary_with_referrer(
+                &fetch_url,
+                Some(&self.source_url.clone()),
+                policy,
+            ) {
                 Ok((_final, _mime, bytes)) => match render::decode_image(&bytes) {
                     Ok(img) if img.width <= 4096 && img.height <= 4096 => {
                         // Downscale huge decodes so layout/paint stay
@@ -950,7 +1165,24 @@ impl Document {
                     last_error = "only http/https/file/data font sources load".into();
                     continue;
                 }
-                match fetch_binary_from(&url, Some(&self.source_url.clone())) {
+                let url = hsts_upgraded_url(&url);
+                let url = match self.csp.check_load(
+                    ResourceKind::Font,
+                    &self.source_url.clone(),
+                    &url,
+                    None,
+                ) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        last_error = e;
+                        continue;
+                    }
+                };
+                match fetch_binary_with_referrer(
+                    &url,
+                    Some(&self.source_url.clone()),
+                    self.referrer_policy,
+                ) {
                     Ok((final_url, _mime, bytes)) => {
                         if bytes.len() > MAX_WEBFONT_BYTES {
                             last_error = format!(
@@ -1193,6 +1425,34 @@ fn implied_close(tag: &str) -> &'static [&'static str] {
     }
 }
 
+/// Byte index of the `</tag` that closes a raw-text element
+/// starting the search at `from`, ASCII case-insensitive.
+/// Scans bytes directly: lowercasing the rest of the
+/// document per raw-text element (the previous approach)
+/// is quadratic on script-heavy pages.
+fn find_raw_text_close(html: &str, from: usize, tag: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let tag = tag.as_bytes();
+    let mut i = from;
+    while i + 2 + tag.len() <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Element-count cap for one document (hostile-page bound):
+/// a 2 MiB body of `<p>` repeats would otherwise build
+/// ~700k elements for layout/paint/cascade to walk. Past
+/// the cap, tags are dropped and text still flows into the
+/// current parent (labeled subset limit).
+pub const MAX_HTML_ELEMENTS: usize = 250_000;
+
 /// Tokenize + build a DOM. Recovery: unmatched end tags are
 /// ignored, an end tag closes everything opened inside it, EOF
 /// closes the rest. Depth is capped so hostile markup cannot
@@ -1206,6 +1466,7 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         children: Vec::new(),
     }];
     let mut i = 0usize;
+    let mut element_count = 0usize;
     let push_text = |stack: &mut Vec<Element>, raw: &str| {
         if raw.is_empty() {
             return;
@@ -1279,6 +1540,24 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         if tag.is_empty() {
             continue;
         }
+        element_count += 1;
+        if element_count > MAX_HTML_ELEMENTS {
+            // Past the cap tags drop, but raw-text content
+            // (script/style) must still be consumed as raw
+            // text, not reparsed as page content.
+            if RAW_TEXT_TAGS.contains(&tag.as_str()) && !self_closing {
+                let end = find_raw_text_close(html, i, &tag).unwrap_or(bytes.len());
+                i = if end < bytes.len() {
+                    html[end..]
+                        .find('>')
+                        .map(|p| end + p + 1)
+                        .unwrap_or(bytes.len())
+                } else {
+                    end
+                };
+            }
+            continue;
+        }
         for close in implied_close(&tag) {
             if stack.last().map(|el| el.tag.as_str()) == Some(close) {
                 let done = stack.pop().unwrap();
@@ -1299,9 +1578,9 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
             continue;
         }
         if RAW_TEXT_TAGS.contains(&tag.as_str()) {
-            let close = format!("</{tag}");
-            let lower = html[i..].to_ascii_lowercase();
-            let end = lower.find(&close).unwrap_or(bytes.len() - i);
+            let end = find_raw_text_close(html, i, &tag)
+                .map(|at| at - i)
+                .unwrap_or(bytes.len() - i);
             let raw = &html[i..i + end];
             let mut element = element;
             let text = if tag == "title" || tag == "textarea" {
@@ -1333,7 +1612,24 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         let done = stack.pop().unwrap();
         stack.last_mut().unwrap().children.push(Node::Element(done));
     }
-    let root = stack.pop().unwrap();
+    let mut root = stack.pop().unwrap();
+
+    // <meta http-equiv="Content-Security-Policy"> policies.
+    // (Header policies arrive later via apply_csp_headers;
+    // both intersect.) Meta policy applies to the whole
+    // document in this engine -- scripts/styles are not run
+    // incrementally during parsing, so there is no
+    // before-the-meta execution window to preserve.
+    let mut csp = CspSet::default();
+    collect_meta_csp(&root, &mut csp);
+    // <meta name="referrer" content="...">: last recognized
+    // policy in document order wins; a Referrer-Policy
+    // response header overrides it later.
+    let mut referrer_policy = ReferrerPolicy::default();
+    collect_meta_referrer(&root, &mut referrer_policy);
+    if !csp.is_empty() {
+        strip_csp_forbidden_attrs(&mut root, &csp);
+    }
 
     let title = root
         .find_first("title")
@@ -1343,9 +1639,12 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         .find_first("base")
         .and_then(|b| b.attr("href"))
         .and_then(|href| resolve_url(source_url, href))
+        .filter(|candidate| {
+            csp.allows_url(ResourceKind::BaseUri, source_url, candidate, None)
+        })
         .unwrap_or_else(|| source_url.to_string());
     let mut stylesheets = Vec::new();
-    collect_styles(&root, &mut stylesheets);
+    collect_styles_csp(&root, &csp, &mut stylesheets);
     let script_count = root.count_tag("script");
     let image_count = root.count_tag("img");
     let external_css = count_external_css(&root);
@@ -1388,20 +1687,129 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         webfonts: Vec::new(),
         webfont_errors: Vec::new(),
         media_env: MediaEnv::default(),
+        csp,
+        referrer_policy,
+        referrer: String::new(),
+    }
+}
+
+/// Collect `<meta name="referrer">` policies in document
+/// order (last recognized wins).
+fn collect_meta_referrer(el: &Element, policy: &mut ReferrerPolicy) {
+    if el.tag == "meta"
+        && el
+            .attr("name")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("referrer"))
+    {
+        if let Some(content) = el.attr("content") {
+            if let Some(found) = ReferrerPolicy::parse_header(content) {
+                *policy = found;
+            }
+        }
+    }
+    for child in &el.children {
+        if let Node::Element(e) = child {
+            collect_meta_referrer(e, policy);
+        }
+    }
+}
+
+/// Collect `<meta http-equiv="Content-Security-Policy">`
+/// policies in document order (capped by [`CspSet`]).
+fn collect_meta_csp(el: &Element, csp: &mut CspSet) {
+    if el.tag == "meta"
+        && el
+            .attr("http-equiv")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy"))
+    {
+        if let Some(content) = el.attr("content") {
+            csp.add_from_meta(content);
+        }
+    }
+    for child in &el.children {
+        if let Node::Element(e) = child {
+            collect_meta_csp(e, csp);
+        }
+    }
+}
+
+/// Strip inline attributes CSP forbids: `on*` event handlers
+/// (script-src-attr) and `style=` (style-src-attr), unless
+/// the element carries a matching nonce or the content hash
+/// matches (with 'unsafe-hashes'). Also strips
+/// `javascript:` hrefs when inline script is forbidden --
+/// clicking one is inline script execution.
+/// Per-element referrer policy: `rel="noreferrer"` forces
+/// `no-referrer` (it wins over `referrerpolicy`, per HTML),
+/// otherwise a recognized `referrerpolicy` attribute value.
+/// `None` inherits the document policy.
+pub(crate) fn element_referrer_policy(el: &Element) -> Option<ReferrerPolicy> {
+    if el.attr("rel").is_some_and(|rel| {
+        rel.split_ascii_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("noreferrer"))
+    }) {
+        return Some(ReferrerPolicy::NoReferrer);
+    }
+    el.attr("referrerpolicy")
+        .and_then(ReferrerPolicy::parse_token)
+}
+
+pub(crate) fn strip_csp_forbidden_attrs(el: &mut Element, csp: &CspSet) {
+    let nonce = el.attr("nonce").map(|n| n.to_string());
+    el.attrs.retain(|(name, value)| {
+        let lower = name.to_ascii_lowercase();
+        if lower.len() > 2 && lower.starts_with("on") {
+            return csp.allows_inline(
+                ResourceKind::ScriptAttr,
+                nonce.as_deref(),
+                value,
+            );
+        }
+        if lower == "style" {
+            return csp.allows_inline(
+                ResourceKind::StyleAttr,
+                nonce.as_deref(),
+                value,
+            );
+        }
+        if (lower == "href" || lower == "xlink:href")
+            && value
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("javascript:")
+        {
+            return csp.allows_inline(ResourceKind::ScriptAttr, None, "");
+        }
+        true
+    });
+    for child in &mut el.children {
+        if let Node::Element(e) = child {
+            strip_csp_forbidden_attrs(e, csp);
+        }
     }
 }
 
 pub(crate) fn collect_styles(el: &Element, out: &mut Vec<StyleSheet>) {
+    collect_styles_csp(el, &CspSet::default(), out);
+}
+
+/// [`collect_styles`] under CSP: inline `<style>` blocks the
+/// policy forbids (style-src-elem, nonce/hash honored) never
+/// enter the cascade.
+pub(crate) fn collect_styles_csp(el: &Element, csp: &CspSet, out: &mut Vec<StyleSheet>) {
     if el.tag == "style" {
-        let mut sheet = parse_css(&el.text_content());
-        if let Some(media) = el.attr("media") {
-            sheet.apply_media(&parse_media_query_list(media));
+        let css = el.text_content();
+        if csp.allows_inline(ResourceKind::StyleElem, el.attr("nonce"), &css) {
+            let mut sheet = parse_css(&css);
+            if let Some(media) = el.attr("media") {
+                sheet.apply_media(&parse_media_query_list(media));
+            }
+            out.push(sheet);
         }
-        out.push(sheet);
     }
     for child in &el.children {
         if let Node::Element(e) = child {
-            collect_styles(e, out);
+            collect_styles_csp(e, csp, out);
         }
     }
 }
@@ -1452,10 +1860,14 @@ pub fn image_url_for(el: &Element, base: &str) -> Option<String> {
     resolve_url(base, raw)
 }
 
-fn collect_image_urls(el: &Element, base: &str, out: &mut Vec<String>) {
+fn collect_image_urls(
+    el: &Element,
+    base: &str,
+    out: &mut Vec<(String, Option<ReferrerPolicy>)>,
+) {
     if el.tag == "img" {
         if let Some(url) = image_url_for(el, base) {
-            out.push(url);
+            out.push((url, element_referrer_policy(el)));
         }
     }
     if el.tag == "picture" {
@@ -1469,7 +1881,7 @@ fn collect_image_urls(el: &Element, base: &str, out: &mut Vec<String>) {
                         .and_then(pick_srcset)
                         .and_then(|u| resolve_url(base, &u))
                     {
-                        out.push(url);
+                        out.push((url, element_referrer_policy(src)));
                         break;
                     }
                 }
@@ -1483,7 +1895,7 @@ fn collect_image_urls(el: &Element, base: &str, out: &mut Vec<String>) {
             .unwrap_or(false)
     {
         if let Some(url) = image_url_for(el, base) {
-            out.push(url);
+            out.push((url, element_referrer_policy(el)));
         }
     }
     for child in &el.children {
@@ -2082,6 +2494,7 @@ fn media_length_px(value: &str, env: &MediaEnv) -> Option<f32> {
     let mut parser = MediaCalc {
         chars: v.chars().peekable(),
         env,
+        depth: 0,
     };
     let (amount, is_length) = parser.parse_sum()?;
     parser.skip_ws();
@@ -2103,6 +2516,10 @@ fn media_length_px(value: &str, env: &MediaEnv) -> Option<f32> {
 struct MediaCalc<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
     env: &'a MediaEnv,
+    /// Factor nesting (parens, unary signs, calc/min/max/
+    /// clamp calls), capped like the main calc parser so a
+    /// hostile media query cannot overflow the stack.
+    depth: usize,
 }
 
 impl MediaCalc<'_> {
@@ -2170,6 +2587,17 @@ impl MediaCalc<'_> {
     }
 
     fn parse_factor(&mut self) -> Option<(f32, bool)> {
+        self.depth += 1;
+        if self.depth > 32 {
+            self.depth -= 1;
+            return None;
+        }
+        let value = self.parse_factor_inner();
+        self.depth -= 1;
+        value
+    }
+
+    fn parse_factor_inner(&mut self) -> Option<(f32, bool)> {
         self.skip_ws();
         match self.chars.peek()? {
             '(' => {
@@ -2562,6 +2990,11 @@ const MEDIA_INVALID: (&str, &str) = ("__invalid__", "");
 /// never-match instead of exploding combinatorially.
 const MEDIA_MAX_ALTERNATIVES: usize = 64;
 const MEDIA_MAX_LEAVES: usize = 512;
+/// Condition nesting cap (`not not not ...`, `((((...))))`):
+/// the condition parser recurses per level, so a hostile
+/// stylesheet could overflow the stack; past the cap the
+/// condition degrades to never-match like the DNF caps.
+const MEDIA_MAX_DEPTH: usize = 32;
 
 fn media_dnf_capped(alternatives: Vec<MediaAlternative>) -> Vec<MediaAlternative> {
     let leaves: usize = alternatives.iter().map(|a| a.len()).sum();
@@ -2658,33 +3091,37 @@ fn media_tokenize(text: &str) -> Vec<MediaToken> {
 /// than `or`; the spec forbids mixing them unparenthesized,
 /// this parser accepts it with that precedence rather than
 /// dropping a rule a site clearly meant).
-fn media_parse_condition(tokens: &[MediaToken]) -> Vec<MediaAlternative> {
-    fn parse_or(tokens: &[MediaToken], pos: &mut usize) -> Vec<MediaAlternative> {
-        let mut alternatives = parse_and(tokens, pos);
+fn media_parse_condition(tokens: &[MediaToken], depth: usize) -> Vec<MediaAlternative> {
+    fn parse_or(tokens: &[MediaToken], pos: &mut usize, depth: usize) -> Vec<MediaAlternative> {
+        let mut alternatives = parse_and(tokens, pos, depth);
         while matches!(tokens.get(*pos), Some(MediaToken::Word(w)) if w == "or") {
             *pos += 1;
-            alternatives.extend(parse_and(tokens, pos));
+            alternatives.extend(parse_and(tokens, pos, depth));
             alternatives = media_dnf_capped(alternatives);
         }
         alternatives
     }
-    fn parse_and(tokens: &[MediaToken], pos: &mut usize) -> Vec<MediaAlternative> {
-        let mut alternatives = parse_unary(tokens, pos);
+    fn parse_and(tokens: &[MediaToken], pos: &mut usize, depth: usize) -> Vec<MediaAlternative> {
+        let mut alternatives = parse_unary(tokens, pos, depth);
         while matches!(tokens.get(*pos), Some(MediaToken::Word(w)) if w == "and") {
             *pos += 1;
-            alternatives = media_dnf_and(alternatives, parse_unary(tokens, pos));
+            alternatives = media_dnf_and(alternatives, parse_unary(tokens, pos, depth));
         }
         alternatives
     }
-    fn parse_unary(tokens: &[MediaToken], pos: &mut usize) -> Vec<MediaAlternative> {
+    fn parse_unary(tokens: &[MediaToken], pos: &mut usize, depth: usize) -> Vec<MediaAlternative> {
+        if depth > MEDIA_MAX_DEPTH {
+            *pos = tokens.len();
+            return vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]];
+        }
         match tokens.get(*pos) {
             Some(MediaToken::Word(w)) if w == "not" => {
                 *pos += 1;
-                media_dnf_not(parse_unary(tokens, pos))
+                media_dnf_not(parse_unary(tokens, pos, depth + 1))
             }
             Some(MediaToken::Group(inner)) => {
                 *pos += 1;
-                media_parse_group(inner)
+                media_parse_group(inner, depth + 1)
             }
             _ => {
                 // Stray word / missing operand: never matches,
@@ -2697,7 +3134,7 @@ fn media_parse_condition(tokens: &[MediaToken]) -> Vec<MediaAlternative> {
         }
     }
     let mut pos = 0;
-    let alternatives = parse_or(tokens, &mut pos);
+    let alternatives = parse_or(tokens, &mut pos, depth);
     if pos != tokens.len() {
         // Trailing junk the grammar did not consume.
         return vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]];
@@ -2709,7 +3146,7 @@ fn media_parse_condition(tokens: &[MediaToken]) -> Vec<MediaAlternative> {
 /// (`(min-width: 600px)`, `(hover)`, `(400px <= width)`) or a
 /// nested condition (`((hover) or (pointer: coarse))`,
 /// `(not (color))`).
-fn media_parse_group(inner: &str) -> Vec<MediaAlternative> {
+fn media_parse_group(inner: &str, depth: usize) -> Vec<MediaAlternative> {
     let inner = inner.trim();
     if inner.is_empty() {
         return vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]];
@@ -2734,7 +3171,7 @@ fn media_parse_group(inner: &str) -> Vec<MediaAlternative> {
         // Boolean-context feature: `(hover)`, `(width)`.
         return vec![vec![(inner.to_string(), String::new())]];
     }
-    media_parse_condition(&media_tokenize(inner))
+    media_parse_condition(&media_tokenize(inner), depth)
 }
 
 /// Range leaves for `(width >= 600px)`, `(600px < width)`,
@@ -2908,7 +3345,7 @@ pub fn parse_media_query_list(text: &str) -> MediaQueryList {
             pos += 1;
         }
         let alternatives = if pos < tokens.len() {
-            media_parse_condition(&tokens[pos..])
+            media_parse_condition(&tokens[pos..], 0)
         } else {
             vec![Vec::new()]
         };
@@ -2998,9 +3435,39 @@ pub(crate) fn split_top_level(text: &str, sep: char) -> Vec<&str> {
 pub struct StyleRule {
     pub selector: Selector,
     pub declarations: Vec<(String, String)>,
+    /// `!important` flag per declaration, parallel to
+    /// `declarations` (same length; a short vec reads as
+    /// all-normal for hand-built rules).
+    pub important: Vec<bool>,
     /// `@media` condition guarding this rule, if any.
     pub media: Option<MediaQueryList>,
 }
+
+impl StyleRule {
+    /// Declarations with priorities, in authored order.
+    pub fn declarations_full(&self) -> Vec<Declaration> {
+        self.declarations
+            .iter()
+            .enumerate()
+            .map(|(i, (name, value))| Declaration {
+                name: name.clone(),
+                value: value.clone(),
+                important: self.important.get(i).copied().unwrap_or(false),
+            })
+            .collect()
+    }
+}
+
+/// Stylesheet size caps (hostile-page bounds): cascade cost
+/// is rules x elements, and each selector in a list clones
+/// the declaration block, so an uncapped sheet from a 2 MiB
+/// body could hold ~100k rules. Past the caps, later rules
+/// are dropped (labeled subset limit).
+pub const MAX_CSS_RULES: usize = 32_768;
+pub const MAX_FONT_FACES: usize = 256;
+pub const MAX_CSS_IMPORTS: usize = 256;
+/// Declaration-block cap, same reasoning (inline styles too).
+pub const MAX_DECLARATIONS: usize = 4_096;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StyleSheet {
@@ -3011,6 +3478,11 @@ pub struct StyleSheet {
     /// `@import` targets in source order (raw hrefs), expanded by
     /// `Document::load_external_stylesheets`.
     pub imports: Vec<String>,
+    /// `@keyframes` rules declared in this sheet, in source
+    /// order (last same-name rule wins at lookup; see
+    /// `crate::css_anim`). Rules nested in conditional group
+    /// rules are collected unconditionally (labeled subset).
+    pub keyframes: Vec<crate::css_anim::KeyframesRule>,
     /// URL this sheet was fetched from, for resolving relative
     /// `@font-face` sources against the sheet (not the
     /// document). `None` for inline `<style>` (document base).
@@ -3078,14 +3550,17 @@ pub fn parse_css(css: &str) -> StyleSheet {
 
 /// Recursive rule-block parser: style rules, `@media` /
 /// `@supports` / `@layer` / `@container` nesting, `@font-face`,
-/// `@import` statements; other at-rules (`@keyframes`, `@page`,
-/// unknown) are skipped whole.
+/// `@keyframes`, `@import` statements; other at-rules
+/// (`@page`, unknown) are skipped whole.
 fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSheet, depth: usize) {
     if depth > 8 {
         return;
     }
     let mut rest = css;
     loop {
+        if sheet.rules.len() >= MAX_CSS_RULES {
+            return;
+        }
         rest = rest.trim_start();
         if rest.is_empty() {
             return;
@@ -3119,8 +3594,10 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
         let Some((idx, kind)) = end else { return };
         let prelude = rest[..idx].trim();
         if kind == ';' {
-            if let Some(import) = parse_import(prelude) {
-                sheet.imports.push(import);
+            if sheet.imports.len() < MAX_CSS_IMPORTS {
+                if let Some(import) = parse_import(prelude) {
+                    sheet.imports.push(import);
+                }
             }
             rest = &rest[idx + 1..];
             continue;
@@ -3157,10 +3634,12 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
 
         let lower = prelude.to_ascii_lowercase();
         if lower == "@font-face" {
-            if let Some(face) =
-                crate::webfonts::font_face_from_declarations(&parse_declarations(body))
-            {
-                sheet.font_faces.push(face);
+            if sheet.font_faces.len() < MAX_FONT_FACES {
+                if let Some(face) =
+                    crate::webfonts::font_face_from_declarations(&parse_declarations(body))
+                {
+                    sheet.font_faces.push(face);
+                }
             }
         } else if let Some(query) = lower.strip_prefix("@media") {
             let inner = parse_media_query_list(query.trim());
@@ -3200,19 +3679,40 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
                     parse_css_block(body, Some(combined), sheet, depth + 1);
                 }
             }
+        } else if lower.starts_with("@keyframes") || lower.starts_with("@-webkit-keyframes") {
+            // Name keeps authored case (custom-ident); slice
+            // the keyword off the original prelude by length.
+            let kw = if lower.starts_with("@-webkit-keyframes") {
+                "@-webkit-keyframes".len()
+            } else {
+                "@keyframes".len()
+            };
+            let name = prelude.get(kw..).unwrap_or("").trim();
+            if sheet.keyframes.len() < crate::css_anim::MAX_KEYFRAMES_RULES {
+                if let Some(rule) = crate::css_anim::parse_keyframes(name, body) {
+                    sheet.keyframes.push(rule);
+                }
+            }
         } else if prelude.starts_with('@') || prelude.is_empty() {
-            // @keyframes/@page/unknown: skipped whole.
+            // @page/unknown: skipped whole.
             continue;
         } else {
-            let decls = parse_declarations(body);
+            let decls = parse_declarations_full(body);
             if decls.is_empty() {
                 continue;
             }
             for one in split_top_level(prelude, ',') {
+                if sheet.rules.len() >= MAX_CSS_RULES {
+                    break;
+                }
                 if let Some(selector) = parse_selector(one.trim()) {
                     sheet.rules.push(StyleRule {
                         selector,
-                        declarations: decls.clone(),
+                        declarations: decls
+                            .iter()
+                            .map(|d| (d.name.clone(), d.value.clone()))
+                            .collect(),
+                        important: decls.iter().map(|d| d.important).collect(),
                         media: media.clone(),
                     });
                 }
@@ -3247,47 +3747,328 @@ fn parse_import(prelude: &str) -> Option<String> {
 /// engine actually applies. Supports `not`/`and`/`or` and
 /// parenthesized `(property: value)` / `(property)` tests;
 /// `selector(...)` tests parse the selector.
-fn supports_condition(cond: &str) -> bool {
-    let cond = cond.trim();
-    if let Some(inner) = cond.strip_prefix("not ") {
-        return !supports_condition(inner.trim());
-    }
-    // Top-level `or` / `and` (word-boundary, depth 0).
-    for (word, is_or) in [(" or ", true), (" and ", false)] {
-        let mut depth = 0i32;
-        let bytes = cond.as_bytes();
-        let mut i = 0;
-        while i + word.len() <= cond.len() {
-            match bytes[i] {
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                _ => {}
-            }
-            if depth == 0 && cond[i..].starts_with(word) {
-                let left = supports_condition(&cond[..i]);
-                let right = supports_condition(&cond[i + word.len()..]);
-                return if is_or { left || right } else { left && right };
-            }
-            i += 1;
+/// Properties `apply_declarations` understands (keep in
+/// sync). Shared by `@supports` evaluation and the CSSOM
+/// surface: a known-but-unset property reads as "" on
+/// `element.style`, an unknown one as `undefined`, and
+/// `@supports (prop: value)` is true exactly for these
+/// (plus custom properties).
+pub const KNOWN_PROPERTIES: &[&str] = &[
+    "color",
+    "background",
+    "background-color",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "font-family",
+    "text-align",
+    "text-decoration",
+    "line-height",
+    "display",
+    "visibility",
+    "width",
+    "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "margin",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "padding",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "border",
+    "border-width",
+    "border-color",
+    "flex-direction",
+    "flex-wrap",
+    "justify-content",
+    "align-items",
+    "align-self",
+    "align-content",
+    "gap",
+    "row-gap",
+    "column-gap",
+    "flex",
+    "flex-grow",
+    "flex-shrink",
+    "flex-basis",
+    "order",
+    "grid-template-columns",
+    "grid-template-rows",
+    "grid-column",
+    "grid-row",
+    "float",
+    "clear",
+    "position",
+    "top",
+    "right",
+    "bottom",
+    "left",
+    "inset",
+    "z-index",
+    "overflow",
+    "overflow-x",
+    "overflow-y",
+    "contain",
+    "contain-intrinsic-size",
+    "contain-intrinsic-width",
+    "contain-intrinsic-height",
+    "flex-flow",
+    "grid-area",
+    "grid-column-end",
+    "grid-row-end",
+    "grid-column-start",
+    "grid-row-start",
+    "grid-template-areas",
+    "grid-auto-flow",
+    "justify-items",
+    "justify-self",
+    "place-items",
+    "place-content",
+    "place-self",
+    "border-top",
+    "border-bottom",
+    "border-radius",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+    "border-start-start-radius",
+    "border-start-end-radius",
+    "border-end-end-radius",
+    "border-end-start-radius",
+    "animation",
+    "animation-name",
+    "animation-duration",
+    "animation-delay",
+    "animation-timing-function",
+    "animation-iteration-count",
+    "animation-direction",
+    "animation-fill-mode",
+    "animation-play-state",
+    "transition",
+    "transition-property",
+    "transition-duration",
+    "transition-delay",
+    "transition-timing-function",
+    "opacity",
+    "text-transform",
+    "content",
+    "text-decoration-line",
+];
+
+pub fn is_known_property(name: &str) -> bool {
+    KNOWN_PROPERTIES.contains(&name)
+}
+
+/// CSSOM `CSS.escape()`: serialize an identifier per CSSOM
+/// "serialize an identifier" (NUL becomes U+FFFD, control
+/// chars and a leading digit become code-point escapes, a
+/// lone `-` is escaped, other punctuation is backslash-escaped).
+pub fn css_escape(ident: &str) -> String {
+    let chars: Vec<char> = ident.chars().collect();
+    let mut out = String::new();
+    for (index, &c) in chars.iter().enumerate() {
+        let cp = c as u32;
+        if cp == 0 {
+            out.push('\u{FFFD}');
+        } else if (0x01..=0x1f).contains(&cp)
+            || cp == 0x7f
+            || (index == 0 && c.is_ascii_digit())
+            || (index == 1 && c.is_ascii_digit() && chars[0] == '-')
+        {
+            out.push_str(&format!("\\{cp:x} "));
+        } else if index == 0 && c == '-' && chars.len() == 1 {
+            out.push_str("\\-");
+        } else if cp >= 0x80 || c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            out.push(c);
+        } else {
+            out.push('\\');
+            out.push(c);
         }
     }
-    if let Some(inner) = cond
-        .strip_prefix("selector(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return parse_selector(inner.trim()).is_some();
+    out
+}
+
+/// CSSOM `CSS.supports()` against what this engine actually
+/// applies: the two-argument `(property, value)` form and the
+/// one-argument condition form (`(display: flex)`,
+/// `selector(...)`, `not`/`and`/`or` combinations) share the
+/// `@supports` evaluator, so script and stylesheet agree.
+/// A known property with an empty/unbalanced value is false;
+/// custom properties accept any balanced value.
+pub fn css_supports(property_or_condition: &str, value: Option<&str>) -> bool {
+    match value {
+        Some(value) => {
+            let property = property_or_condition.trim().to_ascii_lowercase();
+            let value = value.trim();
+            if value.is_empty() || !balanced_css_value(value) {
+                return false;
+            }
+            if is_custom_property_name(&property) {
+                return true;
+            }
+            is_known_property(&property)
+        }
+        None => {
+            let condition = property_or_condition.trim();
+            !condition.is_empty() && supports_condition(condition)
+        }
     }
-    let inner = cond
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(cond)
-        .trim();
-    if inner.starts_with('(') && inner.ends_with(')') {
-        // Fully parenthesized sub-condition: ((display: flex)).
-        // A value containing parens, e.g. (transform: rotate(1deg)),
-        // falls through to the property test below.
-        return supports_condition(inner);
+}
+
+fn balanced_css_value(value: &str) -> bool {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    let _ = chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                ';' => return false,
+                _ => {}
+            },
+        }
     }
+    depth == 0 && quote.is_none()
+}
+
+/// Split `cond` on a top-level (paren depth 0) word
+/// operator (`" or "` / `" and "`), iteratively so long
+/// operator chains do not recurse.
+fn split_supports_word<'a>(cond: &'a str, word: &str) -> Vec<&'a str> {
+    let bytes = cond.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + word.len() <= cond.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && cond[i..].starts_with(word) {
+            parts.push(&cond[start..i]);
+            i += word.len();
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    parts.push(&cond[start..]);
+    parts
+}
+
+/// True when `cond` is one fully parenthesized group:
+/// the opening paren's match is the final character.
+fn supports_fully_parenthesized(cond: &str) -> bool {
+    if !(cond.starts_with('(') && cond.ends_with(')')) {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (i, b) in cond.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i == cond.len() - 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn supports_condition(cond: &str) -> bool {
+    supports_condition_depth(cond, 0)
+}
+
+/// `@supports` evaluation with hostile-input bounds:
+/// `not` chains and `and`/`or` chains are iterative, and
+/// parenthesized-group nesting past 32 levels degrades to
+/// false (never-match) instead of recursing to the
+/// stylesheet size cap and overflowing the stack. The
+/// same bound covers `CSS.supports()`, which shares this
+/// evaluator.
+fn supports_condition_depth(cond: &str, mut depth: usize) -> bool {
+    let mut cond = cond.trim();
+    let mut negated = false;
+    loop {
+        // `not` parity, iteratively (`not not not ...`).
+        while let Some(inner) = cond.strip_prefix("not ") {
+            negated = !negated;
+            cond = inner.trim();
+        }
+        // Top-level `or` / `and` (`and` binds tighter, as
+        // before): split iteratively, evaluate each operand
+        // one level down.
+        let ors = split_supports_word(cond, " or ");
+        if ors.len() > 1 {
+            return negated
+                ^ ors
+                    .iter()
+                    .any(|part| supports_condition_depth(part, depth + 1));
+        }
+        let ands = split_supports_word(cond, " and ");
+        if ands.len() > 1 {
+            return negated
+                ^ ands
+                    .iter()
+                    .all(|part| supports_condition_depth(part, depth + 1));
+        }
+        if let Some(inner) = cond
+            .strip_prefix("selector(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return negated ^ parse_selector(inner.trim()).is_some();
+        }
+        if supports_fully_parenthesized(cond) {
+            // Fully parenthesized sub-condition, e.g.
+            // ((display: flex)) or ((a) and (b)). A value
+            // containing parens, e.g. (transform:
+            // rotate(1deg)), is not fully parenthesized
+            // around a condition and falls through to the
+            // property test below once unwrapped.
+            let inner = cond[1..cond.len() - 1].trim();
+            if inner.starts_with('(') || inner.starts_with("not ") {
+                depth += 1;
+                if depth > 32 {
+                    return false;
+                }
+                cond = inner;
+                continue;
+            }
+            return negated ^ supports_property_test(inner);
+        }
+        return negated ^ supports_property_test(cond);
+    }
+}
+
+/// The `(property: value)` / `(property)` leaf test.
+fn supports_property_test(inner: &str) -> bool {
     let property = inner
         .split(':')
         .next()
@@ -3300,105 +4081,19 @@ fn supports_condition(cond: &str) -> bool {
     if is_custom_property_name(&property) {
         return true;
     }
-    // Properties apply_declarations understands (keep in sync).
-    const KNOWN: &[&str] = &[
-        "color",
-        "background",
-        "background-color",
-        "font-size",
-        "font-weight",
-        "font-style",
-        "font-family",
-        "text-align",
-        "text-decoration",
-        "line-height",
-        "display",
-        "visibility",
-        "width",
-        "height",
-        "min-width",
-        "max-width",
-        "min-height",
-        "max-height",
-        "margin",
-        "margin-top",
-        "margin-right",
-        "margin-bottom",
-        "margin-left",
-        "padding",
-        "padding-top",
-        "padding-right",
-        "padding-bottom",
-        "padding-left",
-        "border",
-        "border-width",
-        "border-color",
-        "flex-direction",
-        "flex-wrap",
-        "justify-content",
-        "align-items",
-        "align-self",
-        "align-content",
-        "gap",
-        "row-gap",
-        "column-gap",
-        "flex",
-        "flex-grow",
-        "flex-shrink",
-        "flex-basis",
-        "order",
-        "grid-template-columns",
-        "grid-template-rows",
-        "grid-column",
-        "grid-row",
-        "float",
-        "clear",
-        "position",
-        "top",
-        "right",
-        "bottom",
-        "left",
-        "inset",
-        "z-index",
-        "overflow",
-        "overflow-x",
-        "overflow-y",
-        "contain",
-        "contain-intrinsic-size",
-        "contain-intrinsic-width",
-        "contain-intrinsic-height",
-        "flex-flow",
-        "grid-area",
-        "grid-column-end",
-        "grid-row-end",
-        "grid-column-start",
-        "grid-row-start",
-        "grid-template-areas",
-        "grid-auto-flow",
-        "justify-items",
-        "justify-self",
-        "place-items",
-        "place-content",
-        "place-self",
-        "border-top",
-        "border-bottom",
-        "border-radius",
-        "border-top-left-radius",
-        "border-top-right-radius",
-        "border-bottom-right-radius",
-        "border-bottom-left-radius",
-        "border-start-start-radius",
-        "border-start-end-radius",
-        "border-end-end-radius",
-        "border-end-start-radius",
-    ];
-    KNOWN.contains(&property.as_str())
+    is_known_property(&property)
 }
 
 /// Functional pseudo-class nesting cap (`:not(:is(:has(...)))`),
 /// so hostile stylesheets cannot overflow the parser/matcher
 /// stack. Past the cap the selector is dropped, never guessed.
 const MAX_SELECTOR_DEPTH: usize = 32;
+/// Compound-selector (combinator chain) cap: matching
+/// recurses once per compound with descendant backtracking,
+/// so `div div div ...` to the stylesheet size cap would
+/// overflow the stack and worse. Past the cap the selector
+/// is invalid (rule dropped), like a parse error.
+const MAX_SELECTOR_PARTS: usize = 64;
 
 pub(crate) fn parse_selector(text: &str) -> Option<Selector> {
     parse_selector_inner(text, false, 0)
@@ -3489,6 +4184,14 @@ fn parse_selector_inner(text: &str, in_has: bool, depth: usize) -> Option<Select
     flush(&mut current, &mut toks);
     if matches!(toks.last(), Some(Tok::Combinator(Combinator::Descendant))) {
         toks.pop();
+    }
+    if toks
+        .iter()
+        .filter(|tok| matches!(tok, Tok::Compound(_)))
+        .count()
+        > MAX_SELECTOR_PARTS
+    {
+        return None;
     }
     // Validate alternation compound (combinator compound)*.
     let mut parts = Vec::new();
@@ -3881,7 +4584,40 @@ fn parse_pseudo(
     }
 }
 
+/// One parsed CSS declaration with its cascade priority.
+/// `parse_declarations` drops the priority for the many
+/// consumers that only need name/value pairs (keyframes,
+/// `@font-face`, ...); the cascade and the CSSOM surface use
+/// this full form so `!important` tiers order correctly
+/// (author normal < inline normal < author important <
+/// inline important).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declaration {
+    pub name: String,
+    pub value: String,
+    pub important: bool,
+}
+
+impl Declaration {
+    /// Serialize as `name: value` plus ` !important` when set
+    /// (no trailing semicolon; callers join).
+    pub fn to_css(&self) -> String {
+        if self.important {
+            format!("{}: {} !important", self.name, self.value)
+        } else {
+            format!("{}: {}", self.name, self.value)
+        }
+    }
+}
+
 pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
+    parse_declarations_full(text)
+        .into_iter()
+        .map(|d| (d.name, d.value))
+        .collect()
+}
+
+pub fn parse_declarations_full(text: &str) -> Vec<Declaration> {
     // Split on ';' at paren depth 0 outside quotes, so
     // url(data:font/woff;base64,...) values survive intact.
     let mut decls: Vec<&str> = Vec::new();
@@ -3931,10 +4667,13 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
             // `!important` / `! important`, any case. A quoted
             // value ending in the literal text keeps it: the
             // suffix check then sees the closing quote first.
+            let mut important = false;
             let lower = value.to_ascii_lowercase();
             if lower.ends_with("!important") {
+                important = true;
                 value = value[..value.len() - "!important".len()].trim_end();
             } else if lower.ends_with("! important") {
+                important = true;
                 value = value[..value.len() - "! important".len()].trim_end();
             }
             // An empty custom property value (`--x:;`) is a
@@ -3942,9 +4681,14 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
             if name.is_empty() || (value.is_empty() && !name.starts_with("--")) {
                 None
             } else {
-                Some((name, value.to_string()))
+                Some(Declaration {
+                    name,
+                    value: value.to_string(),
+                    important,
+                })
             }
         })
+        .take(MAX_DECLARATIONS)
         .collect()
 }
 
@@ -4636,6 +5380,23 @@ pub struct ComputedStyle {
     /// `var(--name)` makes its declaration invalid at
     /// computed-value time. Names keep their authored case.
     pub custom_properties: Vec<(String, Option<String>)>,
+    /// Parsed `animation` specs (not inherited; empty = the
+    /// initial `none`). Model + sampler in `crate::css_anim`;
+    /// the paint-loop clock driving them is
+    /// `crate::anim_clock` (Leap-21).
+    pub animations: Vec<crate::css_anim::AnimationSpec>,
+    /// Parsed `transition` specs (not inherited).
+    pub transitions: Vec<crate::css_anim::TransitionSpec>,
+    /// `visibility: hidden|collapse` (inherited). Layout maps
+    /// it to `display: none` (labeled subset: no box is kept,
+    /// so a child cannot re-show itself); the flag is kept so
+    /// computed-style reads report the authored value instead
+    /// of claiming `visible`.
+    pub visibility_hidden: bool,
+    /// Authored `display` before `visibility: hidden` forced
+    /// the layout display to none, so computed-style reads
+    /// report the authored display (browsers keep the box).
+    pub display_before_visibility: Option<Display>,
 }
 
 impl ComputedStyle {
@@ -4760,6 +5521,10 @@ impl Default for ComputedStyle {
             border_radius: BorderRadius::default(),
             monospace: false,
             custom_properties: Vec::new(),
+            animations: Vec::new(),
+            transitions: Vec::new(),
+            visibility_hidden: false,
+            display_before_visibility: None,
         }
     }
 }
@@ -4830,6 +5595,7 @@ fn ua_style(el: &Element, parent: &ComputedStyle) -> ComputedStyle {
         line_height: parent.line_height,
         monospace: parent.monospace,
         custom_properties: parent.custom_properties.clone(),
+        visibility_hidden: parent.visibility_hidden,
         ..ComputedStyle::default()
     };
     let tag = el.tag.as_str();
@@ -5765,6 +6531,20 @@ fn restore_unset(style: &mut ComputedStyle, snapshot: &ComputedStyle, name: &str
         "opacity" => style.opacity = snapshot.opacity,
         "text-transform" => style.text_transform = snapshot.text_transform,
         "content" => style.content = snapshot.content.clone(),
+        "animation"
+        | "animation-name"
+        | "animation-duration"
+        | "animation-delay"
+        | "animation-timing-function"
+        | "animation-iteration-count"
+        | "animation-direction"
+        | "animation-fill-mode"
+        | "animation-play-state" => style.animations = snapshot.animations.clone(),
+        "transition"
+        | "transition-property"
+        | "transition-duration"
+        | "transition-delay"
+        | "transition-timing-function" => style.transitions = snapshot.transitions.clone(),
         "background" | "background-color" => style.background = snapshot.background,
         "font-size" => style.font_size = snapshot.font_size,
         "font-weight" => style.bold = snapshot.bold,
@@ -5775,7 +6555,11 @@ fn restore_unset(style: &mut ComputedStyle, snapshot: &ComputedStyle, name: &str
         }
         "text-align" => style.align = snapshot.align,
         "text-decoration" | "text-decoration-line" => style.underline = snapshot.underline,
-        "display" | "visibility" => style.display = snapshot.display,
+        "display" => style.display = snapshot.display,
+        "visibility" => {
+            style.display = snapshot.display;
+            style.visibility_hidden = snapshot.visibility_hidden;
+        }
         "margin" => {
             style.margin = snapshot.margin;
             style.margin_auto_lr = snapshot.margin_auto_lr;
@@ -5947,6 +6731,12 @@ fn apply_declarations(
         resolve_custom_properties(&mut style.custom_properties, &declared);
     }
     let snapshot = style.clone();
+    // Display value before `visibility: hidden` forced it to
+    // none in this cascade, so a later `visibility: visible`
+    // (higher tier) restores the box instead of leaving the
+    // element gone. An authored `display` declaration after
+    // the visibility one clears this (it wins outright).
+    let mut visibility_forced_display: Option<Display> = style.display_before_visibility;
     for (name, value) in decls {
         if is_custom_property_name(name) {
             continue;
@@ -6060,6 +6850,32 @@ fn apply_declarations(
             "content" => {
                 style.content = Some(v.trim().to_string());
             }
+            "animation" => {
+                if let Some(specs) = crate::css_anim::parse_animation_shorthand(v) {
+                    style.animations = specs;
+                }
+            }
+            "animation-name"
+            | "animation-duration"
+            | "animation-delay"
+            | "animation-timing-function"
+            | "animation-iteration-count"
+            | "animation-direction"
+            | "animation-fill-mode"
+            | "animation-play-state" => {
+                crate::css_anim::apply_animation_longhand(&mut style.animations, name, v);
+            }
+            "transition" => {
+                if let Some(specs) = crate::css_anim::parse_transition_shorthand(v) {
+                    style.transitions = specs;
+                }
+            }
+            "transition-property"
+            | "transition-duration"
+            | "transition-delay"
+            | "transition-timing-function" => {
+                crate::css_anim::apply_transition_longhand(&mut style.transitions, name, v);
+            }
             "display" => {
                 style.display = match v.trim().to_ascii_lowercase().as_str() {
                     "none" => Display::None,
@@ -6071,12 +6887,24 @@ fn apply_declarations(
                     "grid" | "inline-grid" => Display::Grid,
                     _ => Display::Block,
                 };
+                visibility_forced_display = None;
             }
-            "visibility" => {
-                if v.trim() == "hidden" {
+            "visibility" => match v.trim().to_ascii_lowercase().as_str() {
+                "hidden" | "collapse" => {
+                    if visibility_forced_display.is_none() && style.display != Display::None {
+                        visibility_forced_display = Some(style.display);
+                    }
+                    style.visibility_hidden = true;
                     style.display = Display::None;
                 }
-            }
+                "visible" => {
+                    style.visibility_hidden = false;
+                    if let Some(display) = visibility_forced_display.take() {
+                        style.display = display;
+                    }
+                }
+                _ => {}
+            },
             "margin" => apply_box(
                 &mut style.margin,
                 &mut style.margin_auto_lr,
@@ -6593,6 +7421,7 @@ fn apply_declarations(
             _ => {}
         }
     }
+    style.display_before_visibility = visibility_forced_display;
 }
 
 /// One `contain-intrinsic-*` component: `none`, a
@@ -6848,7 +7677,7 @@ fn apply_box(box4: &mut [f32; 4], auto_lr: &mut bool, v: &str, font_size: f32) {
 fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> ComputedStyle {
     let el = path.last().unwrap();
     let mut style = ua_style(el, parent);
-    let mut matched: Vec<((u32, u32, u32), usize, &Vec<(String, String)>)> = Vec::new();
+    let mut matched: Vec<((u32, u32, u32), usize, &StyleRule)> = Vec::new();
     let mut order = 0usize;
     for sheet in &doc.stylesheets {
         for rule in &sheet.rules {
@@ -6857,7 +7686,7 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
                 .as_ref()
                 .is_none_or(|media| media.matches(&doc.media_env));
             if media_ok && rule.selector.pseudo_element().is_none() && rule.selector.matches(path) {
-                matched.push((rule.selector.specificity, order, &rule.declarations));
+                matched.push((rule.selector.specificity, order, rule));
             }
             order += 1;
         }
@@ -6866,15 +7695,880 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
     // One cascade-ordered list, applied in a single call so
     // `var()` sees custom properties from every matched rule
     // and the inline style, wherever they were declared.
+    // Order is the cascade tiers, lowest first, because
+    // apply_declarations lets later declarations win:
+    // author normal (specificity, then order), inline
+    // normal, author `!important` (specificity, then
+    // order), inline `!important`. There is no user/UA
+    // `!important` origin in this engine (UA styles are the
+    // base style, not declarations).
+    let inline = el
+        .attr("style")
+        .map(parse_declarations_full)
+        .unwrap_or_default();
     let mut decls: Vec<(String, String)> = Vec::new();
-    for (_, _, rule_decls) in matched {
-        decls.extend(rule_decls.iter().cloned());
-    }
-    if let Some(inline) = el.attr("style") {
-        decls.extend(parse_declarations(inline));
+    for tier_important in [false, true] {
+        for (_, _, rule) in &matched {
+            for decl in rule.declarations_full() {
+                if decl.important == tier_important {
+                    decls.push((decl.name, decl.value));
+                }
+            }
+        }
+        for decl in &inline {
+            if decl.important == tier_important {
+                decls.push((decl.name.clone(), decl.value.clone()));
+            }
+        }
     }
     apply_declarations(&mut style, &decls, &parent.custom_properties);
     style
+}
+
+/// Computed style of the element at a child-index path (the
+/// JS/layout addressing: root is `[]`, each step indexes
+/// `children`, text nodes included), plus its parent's
+/// computed style. Ancestors are cascaded in turn so
+/// inheritance and custom properties are the real ones
+/// layout uses. `None` when the path does not address an
+/// element.
+pub fn computed_style_at(
+    doc: &Document,
+    index_path: &[usize],
+) -> Option<(ComputedStyle, ComputedStyle)> {
+    fn walk<'a>(
+        doc: &Document,
+        el: &'a Element,
+        rest: &[usize],
+        el_path: &mut Vec<&'a Element>,
+        parent: &ComputedStyle,
+    ) -> Option<(ComputedStyle, ComputedStyle)> {
+        el_path.push(el);
+        let style = computed_style(doc, el_path, parent);
+        let out = match rest.split_first() {
+            None => Some((style, parent.clone())),
+            Some((&index, tail)) => match el.children.get(index) {
+                Some(Node::Element(child)) => walk(doc, child, tail, el_path, &style),
+                _ => None,
+            },
+        };
+        el_path.pop();
+        out
+    }
+    walk(
+        doc,
+        &doc.root,
+        index_path,
+        &mut Vec::new(),
+        &ComputedStyle::default(),
+    )
+}
+
+/// Computed style of a detached element (not in the
+/// document): UA defaults for its tag plus its inline style,
+/// no author sheets -- what browsers report for an element
+/// that was never inserted. Parent style is the initial one.
+pub fn computed_style_detached(el: &Element) -> (ComputedStyle, ComputedStyle) {
+    let parent = ComputedStyle::default();
+    let mut style = ua_style(el, &parent);
+    if let Some(inline) = el.attr("style") {
+        let decls: Vec<(String, String)> = parse_declarations_full(inline)
+            .into_iter()
+            .filter(|d| !d.important)
+            .chain(
+                parse_declarations_full(inline)
+                    .into_iter()
+                    .filter(|d| d.important),
+            )
+            .map(|d| (d.name, d.value))
+            .collect();
+        apply_declarations(&mut style, &decls, &parent.custom_properties);
+    }
+    (style, parent)
+}
+
+/// Computed style of an element's `::before`/`::after`
+/// pseudo box at a child-index path, whether or not a
+/// `content` declaration generates a box (browsers report
+/// the style either way). `which` is `"before"`/`"after"`.
+pub fn pseudo_computed_style_at(
+    doc: &Document,
+    index_path: &[usize],
+    which: &str,
+) -> Option<(ComputedStyle, ComputedStyle)> {
+    let pseudo = match which {
+        "before" => PseudoClass::Before,
+        "after" => PseudoClass::After,
+        _ => return None,
+    };
+    // Rebuild the element path for selector matching.
+    let mut el_path: Vec<&Element> = vec![&doc.root];
+    let mut el = &doc.root;
+    for &index in index_path {
+        match el.children.get(index) {
+            Some(Node::Element(child)) => {
+                el = child;
+                el_path.push(child);
+            }
+            _ => return None,
+        }
+    }
+    let (element_style, _) = computed_style_at(doc, index_path)?;
+    Some((
+        pseudo_style(doc, &el_path, &element_style, &pseudo),
+        element_style,
+    ))
+}
+
+/// Serialize a computed style as CSS longhand declarations
+/// for the CSSOM `getComputedStyle` surface. Only properties
+/// the engine actually models are listed (plus custom
+/// properties in scope); a property the engine does not
+/// model is absent rather than reported with a fabricated
+/// initial value, so `getPropertyValue` returns "" for it
+/// exactly as for an unknown property. Lengths are px (the
+/// computed unit here), percentages stay percentages where
+/// the model keeps them unresolved, colors are
+/// `rgb()`/`rgba()`. `parent` is needed to report the
+/// element's own `opacity` (the field stores the inherited
+/// accumulation).
+pub fn serialize_computed_style(
+    style: &ComputedStyle,
+    parent: &ComputedStyle,
+) -> Vec<(String, String)> {
+    fn num(v: f32) -> String {
+        if v == v.trunc() && v.abs() < 1e7 {
+            format!("{}", v as i64)
+        } else {
+            let text = format!("{v:.3}");
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        }
+    }
+    fn px(v: f32) -> String {
+        format!("{}px", num(v))
+    }
+    fn color(c: CssColor) -> String {
+        if c.a == 255 {
+            format!("rgb({}, {}, {})", c.r, c.g, c.b)
+        } else {
+            format!(
+                "rgba({}, {}, {}, {})",
+                c.r,
+                c.g,
+                c.b,
+                num(c.a as f32 / 255.0)
+            )
+        }
+    }
+    fn length_pct(px_v: Option<f32>, pct: Option<f32>) -> String {
+        match (px_v, pct) {
+            (Some(a), Some(b)) => format!("calc({}% + {}px)", num(b), num(a)),
+            (Some(a), None) => px(a),
+            (None, Some(b)) => format!("{}%", num(b)),
+            (None, None) => "auto".into(),
+        }
+    }
+    fn justify(j: Justify) -> &'static str {
+        match j {
+            Justify::Stretch => "normal",
+            Justify::Start => "flex-start",
+            Justify::Center => "center",
+            Justify::End => "flex-end",
+            Justify::SpaceBetween => "space-between",
+            Justify::SpaceAround => "space-around",
+            Justify::SpaceEvenly => "space-evenly",
+        }
+    }
+    fn align_items(a: AlignItems) -> &'static str {
+        match a {
+            AlignItems::Stretch => "stretch",
+            AlignItems::Start => "flex-start",
+            AlignItems::Center => "center",
+            AlignItems::End => "flex-end",
+        }
+    }
+    fn overflow(o: Overflow) -> &'static str {
+        match o {
+            Overflow::Visible => "visible",
+            Overflow::Clip => "clip",
+            Overflow::Hidden => "hidden",
+            Overflow::Auto => "auto",
+            Overflow::Scroll => "scroll",
+        }
+    }
+    fn tracks(tracks: &[TrackSize]) -> String {
+        if tracks.is_empty() {
+            return "none".into();
+        }
+        tracks
+            .iter()
+            .map(|t| match t {
+                TrackSize::Px(v) => px(*v),
+                TrackSize::Pct(v) => format!("{}%", num(*v)),
+                TrackSize::Fr(v) => format!("{}fr", num(*v)),
+                TrackSize::Auto => "auto".into(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    let own_opacity = if parent.opacity > 0.0 {
+        (style.opacity / parent.opacity).clamp(0.0, 1.0)
+    } else {
+        style.opacity
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |name: &str, value: String| out.push((name.to_string(), value));
+    push(
+        "display",
+        match style
+            .display_before_visibility
+            .filter(|_| style.visibility_hidden)
+            .unwrap_or(style.display)
+        {
+            Display::Block => "block",
+            Display::Inline => "inline",
+            Display::InlineBlock => "inline-block",
+            Display::Flex => "flex",
+            Display::Grid => "grid",
+            Display::None => "none",
+        }
+        .into(),
+    );
+    push(
+        "position",
+        match style.position {
+            Position::Static => "static",
+            Position::Relative => "relative",
+            Position::Absolute => "absolute",
+            Position::Fixed => "fixed",
+            Position::Sticky => "sticky",
+        }
+        .into(),
+    );
+    push(
+        "float",
+        match style.float {
+            FloatSide::None => "none",
+            FloatSide::Left => "left",
+            FloatSide::Right => "right",
+        }
+        .into(),
+    );
+    push(
+        "clear",
+        match style.clear {
+            Clear::None => "none",
+            Clear::Left => "left",
+            Clear::Right => "right",
+            Clear::Both => "both",
+        }
+        .into(),
+    );
+    push(
+        "visibility",
+        if style.visibility_hidden {
+            "hidden".into()
+        } else {
+            "visible".into()
+        },
+    );
+    push("color", color(style.color));
+    push(
+        "background-color",
+        color(style.background.unwrap_or(CssColor {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        })),
+    );
+    push("opacity", num(own_opacity));
+    push("font-size", px(style.font_size));
+    push(
+        "font-family",
+        if style.font_family.is_empty() {
+            if style.monospace {
+                "monospace".into()
+            } else {
+                "sans-serif".into()
+            }
+        } else {
+            style.font_family.join(", ")
+        },
+    );
+    // The model keeps bold as a boolean; 700/400 is the
+    // honest serialization of that, not a recovered weight.
+    push(
+        "font-weight",
+        if style.bold {
+            "700".into()
+        } else {
+            "400".into()
+        },
+    );
+    push(
+        "font-style",
+        if style.italic {
+            "italic".into()
+        } else {
+            "normal".into()
+        },
+    );
+    push(
+        "text-align",
+        match style.align {
+            Align::Left => "left",
+            Align::Center => "center",
+            Align::Right => "right",
+        }
+        .into(),
+    );
+    push(
+        "text-transform",
+        match style.text_transform {
+            TextTransform::None => "none",
+            TextTransform::Uppercase => "uppercase",
+            TextTransform::Lowercase => "lowercase",
+            TextTransform::Capitalize => "capitalize",
+        }
+        .into(),
+    );
+    push(
+        "text-decoration-line",
+        if style.underline {
+            "underline".into()
+        } else {
+            "none".into()
+        },
+    );
+    push("line-height", px(style.line_height * style.font_size));
+    for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
+        let margin = if style.margin_auto_lr && (i == 1 || i == 3) {
+            "auto".into()
+        } else {
+            px(style.margin[i])
+        };
+        push(&format!("margin-{side}"), margin);
+        push(&format!("padding-{side}"), px(style.padding[i]));
+    }
+    push("width", length_pct(style.width, style.width_pct));
+    push("height", length_pct(style.height, style.height_pct));
+    push(
+        "min-width",
+        style.min_width.map(px).unwrap_or_else(|| "auto".into()),
+    );
+    push(
+        "min-height",
+        style.min_height.map(px).unwrap_or_else(|| "auto".into()),
+    );
+    push(
+        "max-width",
+        style.max_width.map(px).unwrap_or_else(|| "none".into()),
+    );
+    for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
+        push(
+            side,
+            match style.offsets[i] {
+                Some(Offset::Px(v)) => px(v),
+                Some(Offset::Pct(v)) => format!("{}%", num(v)),
+                Some(Offset::Calc { px: a, pct: b }) => {
+                    format!("calc({}% + {}px)", num(b), num(a))
+                }
+                None => "auto".into(),
+            },
+        );
+    }
+    push(
+        "z-index",
+        style
+            .z_index
+            .map(|z| z.to_string())
+            .unwrap_or_else(|| "auto".into()),
+    );
+    push("overflow-x", overflow(style.overflow_x).into());
+    push("overflow-y", overflow(style.overflow_y).into());
+    push("border-top-width", px(style.border_width));
+    push("border-right-width", px(style.border_width));
+    push("border-bottom-width", px(style.border_width));
+    push("border-left-width", px(style.border_width));
+    push(
+        "border-top-color",
+        color(style.border_color.unwrap_or(style.color)),
+    );
+    push(
+        "border-right-color",
+        color(style.border_color.unwrap_or(style.color)),
+    );
+    push(
+        "border-bottom-color",
+        color(style.border_color.unwrap_or(style.color)),
+    );
+    push(
+        "border-left-color",
+        color(style.border_color.unwrap_or(style.color)),
+    );
+    for (i, corner) in [
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (rx, ry) = style.border_radius.corners[i];
+        let fmt = |v: RadiusValue| match v {
+            RadiusValue::Zero => "0px".to_string(),
+            RadiusValue::Px(v) => px(v),
+            RadiusValue::Pct(v) => format!("{}%", num(v)),
+        };
+        push(
+            corner,
+            if rx == ry {
+                fmt(rx)
+            } else {
+                format!("{} {}", fmt(rx), fmt(ry))
+            },
+        );
+    }
+    push(
+        "flex-direction",
+        match style.flex_direction {
+            FlexDirection::Row => "row",
+            FlexDirection::RowReverse => "row-reverse",
+            FlexDirection::Column => "column",
+            FlexDirection::ColumnReverse => "column-reverse",
+        }
+        .into(),
+    );
+    push(
+        "flex-wrap",
+        if style.flex_wrap {
+            "wrap".into()
+        } else {
+            "nowrap".into()
+        },
+    );
+    push("justify-content", justify(style.justify).into());
+    push("align-content", justify(style.align_content).into());
+    push("align-items", align_items(style.align_items).into());
+    push(
+        "align-self",
+        style
+            .align_self
+            .map(|a| align_items(a).to_string())
+            .unwrap_or_else(|| "auto".into()),
+    );
+    push("justify-items", align_items(style.justify_items).into());
+    push(
+        "justify-self",
+        style
+            .justify_self
+            .map(|a| align_items(a).to_string())
+            .unwrap_or_else(|| "auto".into()),
+    );
+    push("row-gap", px(style.gap_row));
+    push("column-gap", px(style.gap_col));
+    push("flex-grow", num(style.flex_grow));
+    push("flex-shrink", num(style.flex_shrink));
+    push(
+        "flex-basis",
+        length_pct(style.flex_basis, style.flex_basis_pct),
+    );
+    push("order", style.order.to_string());
+    push("grid-template-columns", tracks(&style.grid_cols));
+    push("grid-template-rows", tracks(&style.grid_rows));
+    push(
+        "content",
+        style.content.clone().unwrap_or_else(|| "normal".into()),
+    );
+    for (name, value) in &style.custom_properties {
+        // Guaranteed-invalid custom properties serialize as
+        // the empty string in computed style.
+        push(name, value.clone().unwrap_or_default());
+    }
+    out
+}
+
+// ------------------------------------------------------------------
+// Leap-21 animation clock hooks. `crate::anim_clock` owns the
+// retained runtime; these three functions are its only view
+// into cascade/layout internals: a computed-style walk for
+// tick reconciliation, the animatable value set snapshots
+// diff, and sampled-value application over a base style.
+
+/// Walk every rendered element's base computed style in
+/// document order: (child-index path, element, style, parent
+/// style). `display: none` subtrees are skipped whole -- no
+/// box, no animation, matching browsers -- so an element
+/// that becomes rendered registers its animations then.
+pub(crate) fn walk_computed_styles(
+    doc: &Document,
+    visit: &mut dyn FnMut(&[usize], &Element, &ComputedStyle, &ComputedStyle),
+) {
+    fn walk<'a>(
+        doc: &Document,
+        el: &'a Element,
+        path: &mut Vec<usize>,
+        el_path: &mut Vec<&'a Element>,
+        parent: &ComputedStyle,
+        visit: &mut dyn FnMut(&[usize], &Element, &ComputedStyle, &ComputedStyle),
+    ) {
+        el_path.push(el);
+        let style = computed_style(doc, el_path, parent);
+        if style.display != Display::None {
+            visit(path, el, &style, parent);
+            for (i, child) in el.children.iter().enumerate() {
+                if let Node::Element(child_el) = child {
+                    path.push(i);
+                    walk(doc, child_el, path, el_path, &style, visit);
+                    path.pop();
+                }
+            }
+        }
+        el_path.pop();
+    }
+    walk(
+        doc,
+        &doc.root,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &ComputedStyle::default(),
+        visit,
+    );
+}
+
+/// The animatable property set the clock models, read off a
+/// base computed style as interpolation-ready values. This is
+/// both the transition before/after-change snapshot and the
+/// keyframe endpoint-synthesis base. Properties the engine
+/// does not model (transform, letter-spacing, ...) are
+/// absent: their keyframes sample but never apply, and their
+/// transitions never trigger (labeled in GAPS.md).
+pub(crate) fn animatable_values(
+    style: &ComputedStyle,
+    parent: &ComputedStyle,
+) -> Vec<(String, crate::css_anim::AnimValue)> {
+    use crate::css_anim::AnimValue;
+    let px = |v: f32| AnimValue::Dimension(v as f64, "px".into());
+    let length_pct = |px_v: Option<f32>, pct: Option<f32>| match (px_v, pct) {
+        (Some(a), Some(b)) => AnimValue::Raw(format!("calc({b}% + {a}px)")),
+        (Some(a), None) => px(a),
+        (None, Some(b)) => AnimValue::Dimension(b as f64, "%".into()),
+        (None, None) => AnimValue::Raw("auto".into()),
+    };
+    let offset = |o: Option<Offset>| match o {
+        Some(Offset::Px(v)) => px(v),
+        Some(Offset::Pct(v)) => AnimValue::Dimension(v as f64, "%".into()),
+        Some(Offset::Calc { px: a, pct: b }) => AnimValue::Raw(format!("calc({b}% + {a}px)")),
+        None => AnimValue::Raw("auto".into()),
+    };
+    // Own opacity: the field is the inherited accumulation,
+    // so divide the parent's share back out.
+    let own_opacity = if parent.opacity > 0.0 {
+        (style.opacity / parent.opacity).clamp(0.0, 1.0)
+    } else {
+        style.opacity
+    };
+    let mut out: Vec<(String, AnimValue)> = vec![
+        ("opacity".into(), AnimValue::Number(own_opacity as f64)),
+        ("color".into(), AnimValue::Color(style.color)),
+        (
+            "background-color".into(),
+            AnimValue::Color(style.background.unwrap_or(CssColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            })),
+        ),
+        (
+            "border-color".into(),
+            AnimValue::Color(style.border_color.unwrap_or(style.color)),
+        ),
+        ("width".into(), length_pct(style.width, style.width_pct)),
+        ("height".into(), length_pct(style.height, style.height_pct)),
+        (
+            "min-width".into(),
+            style
+                .min_width
+                .map(px)
+                .unwrap_or(AnimValue::Raw("auto".into())),
+        ),
+        (
+            "min-height".into(),
+            style
+                .min_height
+                .map(px)
+                .unwrap_or(AnimValue::Raw("auto".into())),
+        ),
+        (
+            "max-width".into(),
+            style
+                .max_width
+                .map(px)
+                .unwrap_or(AnimValue::Raw("none".into())),
+        ),
+        ("font-size".into(), px(style.font_size)),
+        (
+            "line-height".into(),
+            AnimValue::Number(style.line_height as f64),
+        ),
+        ("border-width".into(), px(style.border_width)),
+        ("row-gap".into(), px(style.gap_row)),
+        ("column-gap".into(), px(style.gap_col)),
+        (
+            "flex-grow".into(),
+            AnimValue::Number(style.flex_grow as f64),
+        ),
+        (
+            "z-index".into(),
+            style
+                .z_index
+                .map(|z| AnimValue::Number(z as f64))
+                .unwrap_or(AnimValue::Raw("auto".into())),
+        ),
+        ("top".into(), offset(style.offsets[0])),
+        ("right".into(), offset(style.offsets[1])),
+        ("bottom".into(), offset(style.offsets[2])),
+        ("left".into(), offset(style.offsets[3])),
+    ];
+    for (i, name) in ["margin-top", "margin-right", "margin-bottom", "margin-left"]
+        .iter()
+        .enumerate()
+    {
+        out.push((name.to_string(), px(style.margin[i])));
+    }
+    for (i, name) in [
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+    ]
+    .iter()
+    .enumerate()
+    {
+        out.push((name.to_string(), px(style.padding[i])));
+    }
+    out
+}
+
+/// Layer sampled animation/transition values over a base
+/// computed style. Unknown/unmodeled properties are ignored
+/// (they sampled, they just have no box to move yet).
+/// Lengths accept px (and em/rem/% where the base semantics
+/// resolve them); other units are ignored rather than
+/// guessed.
+pub(crate) fn apply_animated_values(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    values: &[(String, crate::css_anim::AnimValue)],
+) {
+    use crate::css_anim::AnimValue;
+    fn as_px(value: &AnimValue, font_size: f32) -> Option<f32> {
+        match value {
+            AnimValue::Number(n) if *n == 0.0 => Some(0.0),
+            AnimValue::Dimension(n, unit) => match unit.as_str() {
+                "px" => Some(*n as f32),
+                "em" | "rem" => Some(*n as f32 * font_size),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn as_offset(value: &AnimValue, font_size: f32) -> Option<Option<Offset>> {
+        match value {
+            AnimValue::Raw(s) if s.trim() == "auto" => Some(None),
+            AnimValue::Dimension(n, unit) if unit == "%" => Some(Some(Offset::Pct(*n as f32))),
+            other => as_px(other, font_size).map(|v| Some(Offset::Px(v))),
+        }
+    }
+    for (property, value) in values {
+        match property.as_str() {
+            "opacity" => {
+                let own = match value {
+                    AnimValue::Number(n) => Some(*n as f32),
+                    AnimValue::Dimension(n, unit) if unit == "%" => Some(*n as f32 / 100.0),
+                    _ => None,
+                };
+                if let Some(own) = own.filter(|n| n.is_finite()) {
+                    style.opacity = parent.opacity * own.clamp(0.0, 1.0);
+                }
+            }
+            "color" => {
+                if let AnimValue::Color(c) = value {
+                    style.color = *c;
+                }
+            }
+            "background-color" | "background" => {
+                if let AnimValue::Color(c) = value {
+                    style.background = (c.a > 0).then_some(*c);
+                }
+            }
+            "border-color" => {
+                if let AnimValue::Color(c) = value {
+                    style.border_color = Some(*c);
+                }
+            }
+            "width" | "height" => {
+                let (px_field, pct_field) = if property == "width" {
+                    (&mut style.width, &mut style.width_pct)
+                } else {
+                    (&mut style.height, &mut style.height_pct)
+                };
+                match value {
+                    AnimValue::Raw(s) if s.trim() == "auto" => {
+                        *px_field = None;
+                        *pct_field = None;
+                    }
+                    AnimValue::Dimension(n, unit) if unit == "%" => {
+                        *px_field = None;
+                        *pct_field = Some((*n as f32).max(0.0));
+                    }
+                    other => {
+                        if let Some(v) = as_px(other, style.font_size) {
+                            *px_field = Some(v.max(0.0));
+                            *pct_field = None;
+                        }
+                    }
+                }
+            }
+            "min-width" | "min-height" | "max-width" => {
+                let field = match property.as_str() {
+                    "min-width" => &mut style.min_width,
+                    "min-height" => &mut style.min_height,
+                    _ => &mut style.max_width,
+                };
+                match value {
+                    AnimValue::Raw(s) if matches!(s.trim(), "auto" | "none") => {
+                        *field = None;
+                    }
+                    other => {
+                        if let Some(v) = as_px(other, style.font_size) {
+                            *field = Some(v.max(0.0));
+                        }
+                    }
+                }
+            }
+            "margin" | "padding" => {
+                if let Some(v) = as_px(value, style.font_size) {
+                    let v = if property == "padding" { v.max(0.0) } else { v };
+                    if property == "margin" {
+                        style.margin = [v; 4];
+                        style.margin_auto_lr = false;
+                    } else {
+                        style.padding = [v; 4];
+                    }
+                }
+            }
+            "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+                let i = ["margin-top", "margin-right", "margin-bottom", "margin-left"]
+                    .iter()
+                    .position(|n| n == property)
+                    .unwrap();
+                if let Some(v) = as_px(value, style.font_size) {
+                    style.margin[i] = v;
+                    if i == 1 || i == 3 {
+                        style.margin_auto_lr = false;
+                    }
+                }
+            }
+            "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+                let i = [
+                    "padding-top",
+                    "padding-right",
+                    "padding-bottom",
+                    "padding-left",
+                ]
+                .iter()
+                .position(|n| n == property)
+                .unwrap();
+                if let Some(v) = as_px(value, style.font_size) {
+                    style.padding[i] = v.max(0.0);
+                }
+            }
+            "top" | "right" | "bottom" | "left" => {
+                let i = ["top", "right", "bottom", "left"]
+                    .iter()
+                    .position(|n| n == property)
+                    .unwrap();
+                if let Some(offset) = as_offset(value, style.font_size) {
+                    style.offsets[i] = offset;
+                }
+            }
+            "font-size" => {
+                let size = match value {
+                    AnimValue::Dimension(n, unit) if unit == "%" => {
+                        Some(parent.font_size * *n as f32 / 100.0)
+                    }
+                    other => as_px(other, parent.font_size),
+                };
+                if let Some(size) = size.filter(|n| n.is_finite()) {
+                    style.font_size = size.clamp(1.0, 512.0);
+                }
+            }
+            "line-height" => match value {
+                AnimValue::Number(n) => {
+                    style.line_height = (*n as f32).clamp(0.1, 10.0);
+                }
+                other => {
+                    if let Some(v) = as_px(other, style.font_size) {
+                        if style.font_size > 0.0 {
+                            style.line_height = (v / style.font_size).clamp(0.1, 10.0);
+                        }
+                    }
+                }
+            },
+            "border-width"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width" => {
+                if let Some(v) = as_px(value, style.font_size) {
+                    style.border_width = v.max(0.0);
+                }
+            }
+            "gap" => {
+                if let Some(v) = as_px(value, style.font_size) {
+                    style.gap_row = v.max(0.0);
+                    style.gap_col = v.max(0.0);
+                }
+            }
+            "row-gap" => {
+                if let Some(v) = as_px(value, style.font_size) {
+                    style.gap_row = v.max(0.0);
+                }
+            }
+            "column-gap" => {
+                if let Some(v) = as_px(value, style.font_size) {
+                    style.gap_col = v.max(0.0);
+                }
+            }
+            "flex-grow" => {
+                if let AnimValue::Number(n) = value {
+                    style.flex_grow = (*n as f32).max(0.0);
+                }
+            }
+            "z-index" => match value {
+                AnimValue::Number(n) => style.z_index = Some(n.round() as i32),
+                AnimValue::Raw(s) if s.trim() == "auto" => style.z_index = None,
+                _ => {}
+            },
+            "visibility" => {
+                // This engine maps visibility:hidden to
+                // display:none in the cascade; the animated
+                // flip to hidden applies the same way. A flip
+                // back to visible relies on the base style
+                // being visible (the common keyframe pattern).
+                if let AnimValue::Raw(s) = value {
+                    if s.trim() == "hidden" {
+                        style.display = Display::None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Computed style + resolved text for an element's
@@ -6883,13 +8577,17 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
 /// concatenated; `none`/`normal`/empty-with-no-string and
 /// `display: none` generate no box). Counters, `url()` and
 /// quote keywords are not modeled and contribute nothing.
-fn pseudo_content(
+/// Computed style of a `::before`/`::after` pseudo box:
+/// inherited properties from the originating element, then
+/// matching pseudo rules in cascade tiers (normal, then
+/// `!important`; specificity/order inside each). Reported
+/// whether or not `content` generates a box.
+fn pseudo_style(
     doc: &Document,
     path: &[&Element],
     element_style: &ComputedStyle,
     which: &PseudoClass,
-) -> Option<(String, ComputedStyle)> {
-    let el = path.last().unwrap();
+) -> ComputedStyle {
     let mut style = ComputedStyle {
         color: element_style.color,
         opacity: element_style.opacity,
@@ -6902,9 +8600,10 @@ fn pseudo_content(
         line_height: element_style.line_height,
         monospace: element_style.monospace,
         custom_properties: element_style.custom_properties.clone(),
+        visibility_hidden: element_style.visibility_hidden,
         ..ComputedStyle::default()
     };
-    let mut matched: Vec<((u32, u32, u32), usize, &Vec<(String, String)>)> = Vec::new();
+    let mut matched: Vec<((u32, u32, u32), usize, &StyleRule)> = Vec::new();
     let mut order = 0usize;
     for sheet in &doc.stylesheets {
         for rule in &sheet.rules {
@@ -6916,20 +8615,34 @@ fn pseudo_content(
                 && rule.selector.pseudo_element().as_ref() == Some(which)
                 && rule.selector.matches(path)
             {
-                matched.push((rule.selector.specificity, order, &rule.declarations));
+                matched.push((rule.selector.specificity, order, rule));
             }
             order += 1;
         }
     }
-    if matched.is_empty() {
-        return None;
-    }
     matched.sort_by_key(|(spec, ord, _)| (*spec, *ord));
     let mut decls: Vec<(String, String)> = Vec::new();
-    for (_, _, rule_decls) in matched {
-        decls.extend(rule_decls.iter().cloned());
+    for tier_important in [false, true] {
+        for (_, _, rule) in &matched {
+            for decl in rule.declarations_full() {
+                if decl.important == tier_important {
+                    decls.push((decl.name, decl.value));
+                }
+            }
+        }
     }
     apply_declarations(&mut style, &decls, &element_style.custom_properties);
+    style
+}
+
+fn pseudo_content(
+    doc: &Document,
+    path: &[&Element],
+    element_style: &ComputedStyle,
+    which: &PseudoClass,
+) -> Option<(String, ComputedStyle)> {
+    let el = path.last().unwrap();
+    let style = pseudo_style(doc, path, element_style, which);
     if style.display == Display::None {
         return None;
     }
@@ -7039,6 +8752,9 @@ pub enum ControlKind {
     Button {
         submit: bool,
         reset: bool,
+        /// `<input type=image>`: a submit button that reports
+        /// click coordinates (see forms::ControlKind::Image).
+        image: bool,
     },
     File {
         /// `accept` attribute, verbatim (picker filter).
@@ -7696,6 +9412,9 @@ pub struct LinkHit {
     /// `download` attribute value when present (empty string =
     /// attribute present with no suggested name).
     pub download: Option<String>,
+    /// Per-anchor referrer policy (`rel="noreferrer"` /
+    /// `referrerpolicy`); `None` inherits the document's.
+    pub referrer_policy: Option<ReferrerPolicy>,
     /// Child-index path of the anchor element in the DOM
     /// (JS event dispatch target).
     pub path: Vec<usize>,
@@ -7707,6 +9426,7 @@ pub struct LinkHit {
 struct LinkInfo {
     url: String,
     download: Option<String>,
+    referrer_policy: Option<ReferrerPolicy>,
     path: Vec<usize>,
 }
 
@@ -7758,6 +9478,11 @@ pub struct Layout {
     /// zoomed y offset, first in document order wins. The shell
     /// scrolls here for `#fragment` navigation.
     pub anchors: Vec<(String, f32)>,
+    /// Border-box top (zoomed document px) by child-index DOM
+    /// path, for `scrollIntoView` on elements without an id.
+    /// Block boxes and inline-flow elements are recorded;
+    /// first layout of a path wins.
+    pub element_offsets: Vec<(Vec<usize>, f32)>,
 }
 
 impl Layout {
@@ -7817,6 +9542,14 @@ impl Layout {
     }
     /// Zoomed y offset for a `#fragment` target (the fragment
     /// may be percent-encoded), if the page has that anchor.
+    /// Zoomed y offset of the element at a child-index DOM
+    /// path (`scrollIntoView` target), if it was laid out.
+    pub fn element_y(&self, path: &[usize]) -> Option<f32> {
+        self.element_offsets
+            .iter()
+            .find(|(p, _)| p.as_slice() == path)
+            .map(|(_, y)| *y)
+    }
     pub fn anchor_y(&self, fragment: &str) -> Option<f32> {
         let decoded = String::from_utf8_lossy(&percent_decode_bytes(fragment)).into_owned();
         self.anchors
@@ -7988,11 +9721,19 @@ struct Ctx<'a> {
     viewport_h: f32,
     /// Fragment anchors (unzoomed y), first occurrence wins.
     anchors: Vec<(String, f32)>,
+    /// Element border-box tops by DOM path (unzoomed y).
+    element_offsets: Vec<(Vec<usize>, f32)>,
+    element_offsets_seen: std::collections::HashSet<Vec<usize>>,
     /// Used-overflow overrides by element pointer: the
     /// element whose overflow propagated to the viewport
     /// computes to `visible` itself, whatever the cascade
     /// said, so it neither clips nor records a scroll box.
     overflow_override: HashMap<usize, (Overflow, Overflow)>,
+    /// Animation clock state for this frame (Leap-21):
+    /// retained runtime + frame time in monotonic ms. When
+    /// present, `style_for` layers sampled animation /
+    /// transition values over the base computed style.
+    anim: Option<(&'a crate::anim_clock::AnimationRuntime, f64)>,
     /// Border-box size of the block most recently finished by
     /// `layout_block_inner` (set after its children, so the
     /// caller that just laid a box out reads its own size).
@@ -8059,6 +9800,62 @@ pub fn layout_document_viewport_with_scroll(
     measure: Measure,
     form_state: &FormState,
     scroll_state: &ScrollState,
+) -> Layout {
+    layout_document_inner(
+        doc,
+        viewport_width,
+        viewport_height,
+        zoom,
+        measure,
+        form_state,
+        scroll_state,
+        None,
+    )
+}
+
+/// Like [`layout_document_viewport_with_scroll`], with the
+/// Leap-21 animation clock layered in: sampled CSS
+/// animation/transition values at `now_ms` (monotonic
+/// milliseconds on the runtime's page epoch) override the
+/// base computed style during layout and paint. The caller
+/// ticks the runtime at the same `now_ms` first (registering
+/// animations, triggering transitions, collecting events);
+/// layout itself stays a pure function of document + runtime
+/// state + frame time.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_document_animated(
+    doc: &Document,
+    viewport_width: f32,
+    viewport_height: f32,
+    zoom: f32,
+    measure: Measure,
+    form_state: &FormState,
+    scroll_state: &ScrollState,
+    runtime: &crate::anim_clock::AnimationRuntime,
+    now_ms: f64,
+) -> Layout {
+    layout_document_inner(
+        doc,
+        viewport_width,
+        viewport_height,
+        zoom,
+        measure,
+        form_state,
+        scroll_state,
+        Some((runtime, now_ms)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_document_inner(
+    doc: &Document,
+    viewport_width: f32,
+    viewport_height: f32,
+    zoom: f32,
+    measure: Measure,
+    form_state: &FormState,
+    scroll_state: &ScrollState,
+    anim: Option<(&crate::anim_clock::AnimationRuntime, f64)>,
 ) -> Layout {
     let zoom = zoom.clamp(0.25, 5.0);
     fn index_elements<'a>(
@@ -8315,7 +10112,10 @@ pub fn layout_document_viewport_with_scroll(
         viewport_w: width,
         viewport_h: height_vp,
         anchors: Vec::new(),
+        element_offsets: Vec::new(),
+        element_offsets_seen: std::collections::HashSet::new(),
         overflow_override: HashMap::new(),
+        anim,
         last_block_box: (0.0, 0.0),
     };
     let body = doc.body();
@@ -8325,12 +10125,12 @@ pub fn layout_document_viewport_with_scroll(
     let html = doc.root.find_first("html");
     let (path, parent_style): (Vec<&Element>, ComputedStyle) = match html {
         Some(html) if !std::ptr::eq(html, body) => {
-            let html_style = computed_style(doc, &[html], &root_style);
+            let html_style = ctx.style_for(&[html], &root_style);
             (vec![html, body], html_style)
         }
         _ => (vec![body], root_style.clone()),
     };
-    let body_style = computed_style(doc, &path, &parent_style);
+    let body_style = ctx.style_for(&path, &parent_style);
     // Root overflow propagation (CSS Overflow 3 section
     // 3.3): html's values go to the viewport, unless html is
     // visible in both axes and a body child exists, in which
@@ -8552,13 +10352,50 @@ pub fn layout_document_viewport_with_scroll(
             .into_iter()
             .map(|(name, y)| (name, y * zoom))
             .collect(),
+        element_offsets: ctx
+            .element_offsets
+            .into_iter()
+            .map(|(path, y)| (path, y * zoom))
+            .collect(),
     }
 }
 
 impl Ctx<'_> {
+    /// Base computed style for `path`, with Leap-21 sampled
+    /// animation/transition values layered over it when this
+    /// frame carries a clock. Element identity for the clock
+    /// is the child-index path (the JS/layout addressing).
+    fn style_for(&self, path: &[&Element], parent: &ComputedStyle) -> ComputedStyle {
+        let mut style = computed_style(self.doc, path, parent);
+        if let Some((runtime, now_ms)) = self.anim {
+            if let Some(el) = path.last() {
+                if let Some(index_path) = self.element_paths.get(&(*el as *const Element as usize))
+                {
+                    let overrides = runtime.overrides(self.doc, index_path, &style, parent, now_ms);
+                    if !overrides.is_empty() {
+                        apply_animated_values(&mut style, parent, &overrides);
+                    }
+                }
+            }
+        }
+        style
+    }
+
     /// Record a fragment target (`id`, or `<a name>`) at an
     /// unzoomed y. First in document order wins, as in browsers.
     fn record_anchor(&mut self, el: &Element, y: f32) {
+        // Every laid-out box also records its top by DOM path
+        // for scrollIntoView (first layout wins; relayouts of
+        // the same element keep the first, in-flow position).
+        if let Some(path) = self
+            .element_paths
+            .get(&(el as *const Element as usize))
+            .cloned()
+        {
+            if self.element_offsets_seen.insert(path.clone()) {
+                self.element_offsets.push((path, y.max(0.0)));
+            }
+        }
         let name = el.attr("id").filter(|id| !id.is_empty()).or_else(|| {
             if el.tag == "a" {
                 el.attr("name").filter(|n| !n.is_empty())
@@ -8704,7 +10541,7 @@ impl Ctx<'_> {
             if path.is_empty() {
                 continue;
             }
-            let style = computed_style(self.doc, &path, &deferred.parent);
+            let style = self.style_for(&path, &deferred.parent);
             if style.display == Display::None {
                 continue;
             }
@@ -8909,7 +10746,7 @@ impl Ctx<'_> {
         forced_h: Option<f32>,
         forced_w: Option<f32>,
     ) -> f32 {
-        let mut style = computed_style(self.doc, path, parent);
+        let mut style = self.style_for(path, parent);
         if let Some((ox, oy)) = self
             .overflow_override
             .get(&(el as *const Element as usize))
@@ -9024,6 +10861,7 @@ impl Ctx<'_> {
         // slice, so they escape the clip, as in CSS.
         let clip_start = self.marks();
         let anchors_start = self.anchors.len();
+        let offsets_start = self.element_offsets.len();
         // Positioned boxes are containing blocks for abspos
         // descendants (padding box); layout/paint containment
         // boxes are containing blocks for abspos *and* fixed
@@ -9220,6 +11058,9 @@ impl Ctx<'_> {
                 for (_, anchor_y) in &mut self.anchors[anchors_start..] {
                     *anchor_y = (*anchor_y - scroll_y / self.zoom).max(0.0);
                 }
+                for (_, offset_y) in &mut self.element_offsets[offsets_start..] {
+                    *offset_y = (*offset_y - scroll_y / self.zoom).max(0.0);
+                }
             }
             pending_scroll_box = Some(ScrollBox {
                 key,
@@ -9361,7 +11202,7 @@ impl Ctx<'_> {
                 Node::Element(child_el) => {
                     let mut child_path: Vec<&Element> = path.to_vec();
                     child_path.push(child_el);
-                    let child_style = computed_style(self.doc, &child_path, style);
+                    let child_style = self.style_for(&child_path, style);
                     if child_style.display == Display::None {
                         continue;
                     }
@@ -9835,7 +11676,7 @@ impl Ctx<'_> {
         parent: &ComputedStyle,
         avail: f32,
     ) -> f32 {
-        let style = computed_style(self.doc, path, parent);
+        let style = self.style_for(path, parent);
         if let Some(w) = style.used_width(avail) {
             // A px component carries its padding with it (the
             // pre-calc plain-length behavior); a pure
@@ -9898,7 +11739,7 @@ impl Ctx<'_> {
                 let mut child_path: Vec<&Element> = path.to_vec();
                 child_path.push(child_el);
                 matches!(
-                    computed_style(self.doc, &child_path, &style).display,
+                    self.style_for(&child_path, &style).display,
                     Display::Block | Display::Flex | Display::Grid
                 )
             }
@@ -9984,7 +11825,7 @@ impl Ctx<'_> {
                 Node::Element(child_el) => {
                     let mut child_path: Vec<&Element> = path.to_vec();
                     child_path.push(child_el);
-                    let child_style = computed_style(self.doc, &child_path, style);
+                    let child_style = self.style_for(&child_path, style);
                     if child_style.display == Display::None {
                         continue;
                     }
@@ -10451,7 +12292,7 @@ impl Ctx<'_> {
             };
             let mut child_path: Vec<&Element> = path.to_vec();
             child_path.push(child_el);
-            let child_style = computed_style(self.doc, &child_path, style);
+            let child_style = self.style_for(&child_path, style);
             if child_style.display == Display::None {
                 continue;
             }
@@ -11208,6 +13049,7 @@ impl Ctx<'_> {
                     ControlKind::Button {
                         submit: input_type == "submit",
                         reset: input_type == "reset",
+                        image: false,
                     },
                     label.clone(),
                     el.attr("value").unwrap_or("").to_string(),
@@ -11309,6 +13151,7 @@ impl Ctx<'_> {
                             ControlKind::Button {
                                 submit: input_type == "submit" || input_type == "image",
                                 reset: input_type == "reset",
+                                image: input_type == "image",
                             },
                             label.clone(),
                             el.attr("value").unwrap_or("").to_string(),
@@ -11548,7 +13391,7 @@ impl Ctx<'_> {
         static_pos: (f32, f32),
         out: &mut Vec<InlineWord>,
     ) {
-        let style = computed_style(self.doc, path, parent);
+        let style = self.style_for(path, parent);
         if style.display == Display::None {
             return;
         }
@@ -11689,6 +13532,7 @@ impl Ctx<'_> {
                             own_link = LinkInfo {
                                 url,
                                 download: el.attr("download").map(|v| v.to_string()),
+                                referrer_policy: element_referrer_policy(el),
                                 path: self
                                     .element_paths
                                     .get(&(el as *const Element as usize))
@@ -11889,6 +13733,7 @@ impl Ctx<'_> {
                         h: line_h * self.zoom,
                         url: link.url.clone(),
                         download: link.download.clone(),
+                        referrer_policy: link.referrer_policy,
                         path: link.path.clone(),
                         z: self.z_key(2),
                     });
@@ -12395,7 +14240,36 @@ pub fn clear_cookies() -> usize {
     let mut state = lock_net();
     let n = state.cookies.clear();
     state.save_cookies();
+    // HSTS pins are site data too (and a known tracking
+    // vector when kept after cookies are cleared), so
+    // clearing cookies/site data drops them as in browsers.
+    if state.hsts.clear() > 0 {
+        state.save_hsts();
+    }
     n
+}
+
+/// Number of hosts currently pinned by HSTS (privacy UI /
+/// agent reporting; hosts themselves are not exposed).
+pub fn hsts_pinned_count() -> usize {
+    lock_net().hsts.len()
+}
+
+/// Rewrite `url` to https when its host is HSTS-pinned.
+/// `url` rewritten to https when its host is HSTS-pinned,
+/// else unchanged. Load sites call this before CSP/mixed-
+/// content checks so a pinned http subresource on an https
+/// page is upgraded (browser behavior) instead of blocked
+/// as mixed content, and CSP source matching sees the URL
+/// that will actually be fetched.
+pub fn hsts_upgraded_url(url: &str) -> String {
+    hsts_upgrade(url).unwrap_or_else(|| url.to_string())
+}
+
+fn hsts_upgrade(url: &str) -> Option<String> {
+    lock_net()
+        .hsts
+        .upgrade_url(url, crate::netstate::now_unix())
 }
 
 pub fn clear_cache() -> u64 {
@@ -12436,6 +14310,15 @@ struct RequestContext {
     /// never intercepted (a worker must not intercept its own
     /// update).
     bypass_service_worker: bool,
+    /// Referrer policy of the issuing document (element
+    /// policy already folded in by the caller where the
+    /// loader captures it).
+    referrer_policy: ReferrerPolicy,
+    /// Navigation initiator URL for the Referer header
+    /// (link click / form / script navigation). Distinct
+    /// from `client_url`, which is service-worker control
+    /// context and stays None for navigations.
+    referrer_url: Option<String>,
 }
 
 impl RequestContext {
@@ -12446,9 +14329,17 @@ impl RequestContext {
             require_public: false,
             client_url: None,
             bypass_service_worker: false,
+            referrer_policy: ReferrerPolicy::default(),
+            referrer_url: None,
         }
     }
     fn subresource(top_level_url: Option<&str>) -> Self {
+        Self::subresource_with_policy(top_level_url, ReferrerPolicy::default())
+    }
+    fn subresource_with_policy(
+        top_level_url: Option<&str>,
+        referrer_policy: ReferrerPolicy,
+    ) -> Self {
         RequestContext {
             top_level_host: top_level_url
                 .and_then(|u| parse_absolute(u))
@@ -12457,6 +14348,8 @@ impl RequestContext {
             require_public: false,
             client_url: top_level_url.map(|u| u.to_string()),
             bypass_service_worker: false,
+            referrer_policy,
+            referrer_url: top_level_url.map(|u| u.to_string()),
         }
     }
 }
@@ -12506,6 +14399,18 @@ pub enum RedirectMode {
     Error,
 }
 
+/// Fetch credentials mode (`fetch()` init `credentials`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CredentialsMode {
+    /// Cookies only same-origin (the fetch default).
+    #[default]
+    SameOrigin,
+    /// Cookies even cross-origin (CORS credentialed mode).
+    Include,
+    /// Never send or store cookies.
+    Omit,
+}
+
 /// One HTTP request to send (form submissions and JS `fetch()`
 /// carry a body and custom headers).
 #[derive(Clone, Debug)]
@@ -12519,6 +14424,19 @@ pub struct HttpRequest {
     /// time; values with CR/LF are dropped whole.
     pub headers: Vec<(String, String)>,
     pub redirect: RedirectMode,
+    /// Serialized origin to send as `Origin:` (CORS requests
+    /// and POSTs). Set by the engine/JS layer, never by page
+    /// script -- `Origin` stays a forbidden custom header.
+    pub origin: Option<String>,
+    pub credentials: CredentialsMode,
+    /// Explicit referrer URL (fetch() `referrer` init, form
+    /// document). `None` falls back to the request context's
+    /// client/initiator URL. An empty string suppresses the
+    /// header entirely (fetch() `referrer: ""`).
+    pub referrer_url: Option<String>,
+    /// Explicit referrer policy (fetch() `referrerPolicy`
+    /// init, form document). `None` uses the context's.
+    pub referrer_policy: Option<ReferrerPolicy>,
 }
 
 impl HttpRequest {
@@ -12529,6 +14447,10 @@ impl HttpRequest {
             body: Vec::new(),
             headers: Vec::new(),
             redirect: RedirectMode::Follow,
+            origin: None,
+            credentials: CredentialsMode::SameOrigin,
+            referrer_url: None,
+            referrer_policy: None,
         }
     }
     pub fn post(content_type: &str, body: Vec<u8>) -> Self {
@@ -12538,6 +14460,10 @@ impl HttpRequest {
             body,
             headers: Vec::new(),
             redirect: RedirectMode::Follow,
+            origin: None,
+            credentials: CredentialsMode::SameOrigin,
+            referrer_url: None,
+            referrer_policy: None,
         }
     }
     /// Ranged GET for download resume (Leap-19): `Range:
@@ -12550,12 +14476,14 @@ impl HttpRequest {
         if let Some(validator) = if_range {
             headers.push(("If-Range".to_string(), validator.to_string()));
         }
+        // Inherit the navigation-GET defaults for the fields
+        // main added after this branch diverged (origin: none,
+        // credentials: same-origin, referrer: context default),
+        // matching fetch()/fetch_download; only the Range /
+        // If-Range headers differ.
         HttpRequest {
-            method: "GET".into(),
-            content_type: None,
-            body: Vec::new(),
             headers,
-            redirect: RedirectMode::Follow,
+            ..HttpRequest::get()
         }
     }
     fn has_range(&self) -> bool {
@@ -12633,12 +14561,26 @@ pub fn fetch_download(url: &str) -> FetchResult<Fetched> {
 /// click): SameSite=Strict cookies are withheld cross-site,
 /// Lax cookies are sent on the GET, as in real browsers.
 pub fn fetch_from(url: &str, initiator_url: &str) -> FetchResult<Fetched> {
+    fetch_from_with_policy(url, initiator_url, ReferrerPolicy::default())
+}
+
+/// [`fetch_from`] with the initiating document's (or the
+/// clicked element's) referrer policy, so a page that set
+/// `Referrer-Policy: no-referrer` or a `rel="noreferrer"`
+/// link does not leak its URL on navigation.
+pub fn fetch_from_with_policy(
+    url: &str,
+    initiator_url: &str,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<Fetched> {
     let ctx = RequestContext {
         top_level_host: parse_absolute(initiator_url).map(|u| u.host),
         top_level_navigation: true,
         require_public: false,
         client_url: None,
         bypass_service_worker: false,
+        referrer_policy,
+        referrer_url: Some(initiator_url.to_string()),
     };
     fetch_kind(url, FetchKind::Document, &HttpRequest::get(), &ctx)
 }
@@ -12694,11 +14636,21 @@ pub fn fetch_subresource(url: &str) -> FetchResult<Fetched> {
 /// Subresource fetch that knows its top-level document, so
 /// third-party cookie rules can apply.
 pub fn fetch_subresource_from(url: &str, top_level_url: &str) -> FetchResult<Fetched> {
+    fetch_subresource_with_referrer(url, top_level_url, ReferrerPolicy::default())
+}
+
+/// [`fetch_subresource_from`] with the issuing document's
+/// (or element's) referrer policy.
+pub fn fetch_subresource_with_referrer(
+    url: &str,
+    top_level_url: &str,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<Fetched> {
     fetch_kind(
         url,
         FetchKind::Subresource,
         &HttpRequest::get(),
-        &RequestContext::subresource(Some(top_level_url)),
+        &RequestContext::subresource_with_policy(Some(top_level_url), referrer_policy),
     )
 }
 
@@ -12740,11 +14692,21 @@ pub fn fetch_binary_from(
     url: &str,
     top_level_url: Option<&str>,
 ) -> FetchResult<(String, String, Vec<u8>)> {
+    fetch_binary_with_referrer(url, top_level_url, ReferrerPolicy::default())
+}
+
+/// [`fetch_binary_from`] with the issuing document's (or
+/// element's) referrer policy.
+pub fn fetch_binary_with_referrer(
+    url: &str,
+    top_level_url: Option<&str>,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<(String, String, Vec<u8>)> {
     let fetched = fetch_kind(
         url,
         FetchKind::Binary,
         &HttpRequest::get(),
-        &RequestContext::subresource(top_level_url),
+        &RequestContext::subresource_with_policy(top_level_url, referrer_policy),
     )?;
     Ok((fetched.final_url, fetched.content_type, fetched.bytes))
 }
@@ -12766,6 +14728,19 @@ fn fetch_kind(
         }
         return fetch_data(url, kind);
     }
+    // HSTS: a pinned host's http URL is rewritten to https
+    // before anything else (mixed-content check, service
+    // worker interception, network), so no cleartext request
+    // for a known-https host ever leaves. Redirect hops are
+    // rewritten again in fetch_http_via_ctx.
+    let upgraded;
+    let url = match hsts_upgrade(url) {
+        Some(u) => {
+            upgraded = u;
+            upgraded.as_str()
+        }
+        None => url,
+    };
     let parsed = parse_absolute(url)
         .ok_or_else(|| FetchError::Unsupported(format!("not a valid URL: {url}")))?;
     // A public page must not read local files or private
@@ -12788,6 +14763,27 @@ fn fetch_kind(
                     "subresource load of non-public host {} from a public page was refused",
                     parsed.host
                 )));
+            }
+        }
+    }
+    // Mixed-content backstop: an https document's
+    // subresource/fetch/worker loads may not go to http
+    // (loopback exempt). Passive images and
+    // upgrade-insecure-requests loads are rewritten to https
+    // by the document-level check before reaching here, so
+    // anything still http at this choke point is active
+    // mixed content. Top-level navigation is exempt.
+    if !ctx.top_level_navigation && parsed.scheme == "http" {
+        if let Some(client) = &ctx.client_url {
+            if let Some(client_parsed) = parse_absolute(client) {
+                if client_parsed.scheme == "https"
+                    && !crate::url::is_local_host(&parsed.host)
+                {
+                    return Err(FetchError::Unsupported(format!(
+                        "mixed content blocked: https page may not load http subresource {}",
+                        parsed.display()
+                    )));
+                }
             }
         }
     }
@@ -13517,6 +15513,18 @@ fn fetch_http_via_ctx(
     if redirects > MAX_REDIRECTS {
         return Err(FetchError::Unsupported("too many redirects".into()));
     }
+    // HSTS rewrite per hop: a redirect to http on a pinned
+    // host is upgraded before the request is built (the
+    // first hop was already rewritten in fetch_kind; this
+    // covers redirect targets, which recurse directly here).
+    let upgraded;
+    let url = match hsts_upgrade(url) {
+        Some(u) => {
+            upgraded = u;
+            upgraded.as_str()
+        }
+        None => url,
+    };
     let parsed = parse_absolute(url)
         .ok_or_else(|| FetchError::Unsupported(format!("not a valid URL: {url}")))?;
     let secure = parsed.scheme == "https";
@@ -13563,6 +15571,15 @@ fn fetch_http_via_ctx(
         let lookup = lock_net().cache.lookup(url, now);
         match lookup {
             crate::netstate::CacheLookup::Fresh(entry) => {
+                // A cached https response's STS header still
+                // counts (browsers process it from cache);
+                // observe_response itself refuses non-https.
+                {
+                    let mut state = lock_net();
+                    if state.hsts.observe_response(url, &entry.headers, now) {
+                        state.save_hsts();
+                    }
+                }
                 return fetched_from_parts(
                     url,
                     entry.status,
@@ -13606,7 +15623,21 @@ fn fetch_http_via_ctx(
         FetchKind::Binary => "image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,font/woff,font/woff2,font/ttf,font/otf,application/octet-stream;q=0.5,*/*;q=0.1",
         FetchKind::FetchApi => "*/*",
     };
-    let cookie_header = {
+    // Credentials mode: `omit` never sends cookies;
+    // `same-origin` withholds them cross-origin (compared
+    // against the client document, when known). Form posts
+    // and navigations use the default and keep jar rules.
+    let send_cookies = match request.credentials {
+        CredentialsMode::Omit => false,
+        CredentialsMode::Include => true,
+        CredentialsMode::SameOrigin => match &ctx.client_url {
+            Some(client) => !crate::web_security::is_cross_origin(client, url),
+            None => true,
+        },
+    };
+    let cookie_header = if !send_cookies {
+        None
+    } else {
         let state = lock_net();
         let cookie_ctx = state.context(
             ctx.top_level_host.clone(),
@@ -13625,6 +15656,35 @@ fn fetch_http_via_ctx(
         head.push_str(&format!("Accept: {accept}\r\n"));
     }
     head.push_str("Accept-Encoding: gzip, deflate\r\nAccept-Language: en\r\n");
+    if let Some(origin) = &request.origin {
+        // Origin values are engine-serialized; still refuse
+        // anything that could split the request head.
+        if !origin.contains(['\r', '\n', '\0', ' ']) {
+            head.push_str(&format!("Origin: {origin}\r\n"));
+        }
+    }
+    // Referer: explicit request referrer (fetch() init /
+    // form document) wins, else the context's client or
+    // navigation initiator. An explicit empty referrer
+    // suppresses the header. Policy is re-evaluated against
+    // this hop's URL, so a redirect that downgrades or
+    // crosses origins trims/strips exactly as a fresh
+    // request would. `Referer` stays a forbidden custom
+    // header, so page script cannot forge it.
+    let referrer_source = match &request.referrer_url {
+        Some(explicit) if explicit.is_empty() => None,
+        Some(explicit) => Some(explicit.as_str()),
+        None => ctx
+            .referrer_url
+            .as_deref()
+            .or(ctx.client_url.as_deref()),
+    };
+    if let Some(source) = referrer_source {
+        let policy = request.referrer_policy.unwrap_or(ctx.referrer_policy);
+        if let Some(value) = referrer_header(policy, source, url) {
+            head.push_str(&format!("Referer: {value}\r\n"));
+        }
+    }
     for (name, value) in &custom {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -13678,9 +15738,20 @@ fn fetch_http_via_ctx(
     };
     let response = parse_http_response(&raw)?;
 
+    // HSTS is observed from every https response, redirects
+    // included, before status handling (a login redirect
+    // that pins the host counts). observe_response refuses
+    // http responses, so a cleartext hop cannot pin/unpin.
+    {
+        let mut state = lock_net();
+        if state.hsts.observe_response(url, &response.headers, now) {
+            state.save_hsts();
+        }
+    }
+
     // Cookies are stored from every response, redirects included,
     // before any status handling (a login 302 sets the session).
-    {
+    if send_cookies {
         let mut state = lock_net();
         let cookie_ctx = state.context(
             ctx.top_level_host.clone(),
@@ -13733,6 +15804,10 @@ fn fetch_http_via_ctx(
         if let Some(location) = response.header("location") {
             let next = resolve_url(url, location)
                 .ok_or_else(|| FetchError::Unsupported("bad redirect location".into()))?;
+            // HSTS rewrite before downgrade/private refusal:
+            // a redirect to http on a pinned host goes to
+            // https, it is not a downgrade to refuse.
+            let next = hsts_upgraded_url(&next);
             if is_blocked_link(&next) {
                 return Err(FetchError::Unsupported(
                     "redirect to a blocked scheme was refused".into(),
@@ -13763,6 +15838,10 @@ fn fetch_http_via_ctx(
                 let mut get = HttpRequest::get();
                 get.headers = request.headers.clone();
                 get.redirect = request.redirect;
+                get.origin = request.origin.clone();
+                get.credentials = request.credentials;
+                get.referrer_url = request.referrer_url.clone();
+                get.referrer_policy = request.referrer_policy;
                 get
             } else {
                 request.clone()
@@ -14360,6 +16439,192 @@ mod tests {
         );
         assert!(redirect_refusal("https://example.com/a", "https://cdn.example.com/b").is_none());
         assert!(redirect_refusal("http://example.com/a", "https://example.com/b").is_none());
+    }
+
+    #[test]
+    fn referer_header_sent_per_policy_and_suppressed_when_typed() {
+        // Capture three requests: same-origin navigation
+        // (full URL), no-referrer navigation (none), typed
+        // navigation (none). Cross-origin origin-only is
+        // covered by transport_security unit tests plus the
+        // fetch() integration test in js.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let Some(mut stream) = accept_timeout(&listener) else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let body = "<h1>ok</h1>";
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                         Cache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+            requests
+        });
+        let initiator = format!("http://127.0.0.1:{port}/from/page?x=1#frag");
+        fetch_from(&format!("http://127.0.0.1:{port}/to"), &initiator).unwrap();
+        fetch_from_with_policy(
+            &format!("http://127.0.0.1:{port}/to2"),
+            &initiator,
+            ReferrerPolicy::NoReferrer,
+        )
+        .unwrap();
+        fetch(&format!("http://127.0.0.1:{port}/typed")).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(
+            requests[0].contains(&format!(
+                "Referer: http://127.0.0.1:{port}/from/page?x=1\r\n"
+            )),
+            "{}",
+            requests[0]
+        );
+        assert!(!requests[1].contains("Referer:"), "{}", requests[1]);
+        assert!(!requests[2].contains("Referer:"), "{}", requests[2]);
+    }
+
+    #[test]
+    fn meta_referrer_policy_and_header_override() {
+        let mut doc = parse_html(
+            "<html><head><meta name=\"referrer\" content=\"no-referrer\"></head>\
+             <body>hi</body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(doc.referrer_policy, ReferrerPolicy::NoReferrer);
+        doc.apply_response_security_headers(&[(
+            "Referrer-Policy".into(),
+            "same-origin".into(),
+        )]);
+        assert_eq!(doc.referrer_policy, ReferrerPolicy::SameOrigin);
+        // Unrecognized header value keeps the meta policy.
+        let mut doc = parse_html(
+            "<meta name=\"referrer\" content=\"origin\"><p>hi</p>",
+            "https://example.com/",
+        );
+        doc.apply_response_security_headers(&[(
+            "Referrer-Policy".into(),
+            "bogus".into(),
+        )]);
+        assert_eq!(doc.referrer_policy, ReferrerPolicy::Origin);
+        // No meta/header: browser default.
+        let doc = parse_html("<p>hi</p>", "https://example.com/");
+        assert_eq!(
+            doc.referrer_policy,
+            ReferrerPolicy::StrictOriginWhenCrossOrigin
+        );
+    }
+
+    #[test]
+    fn hsts_pinned_host_upgrades_before_proxy_connect() {
+        // Pin a unique host directly in the process store
+        // (as an https response would), then prove an http
+        // fetch is rewritten to https: through a proxy that
+        // shows up as CONNECT host:443, never an absolute-form
+        // http GET. Unpin afterwards so parallel tests and
+        // later runs are unaffected.
+        let host = "pinned-lane2-1041.example";
+        {
+            let mut state = lock_net();
+            assert!(state.hsts.observe_response(
+                &format!("https://{host}/"),
+                &[(
+                    "Strict-Transport-Security".into(),
+                    "max-age=3600; includeSubDomains".into()
+                )],
+                crate::netstate::now_unix(),
+            ));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut first_line = String::new();
+            if let Some(mut stream) = accept_timeout(&listener) {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                // Refuse the tunnel: the upgrade is proven by
+                // the CONNECT line alone.
+                let _ = stream
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+            }
+            first_line
+        });
+        let proxy = parse_proxy(&format!("http://127.0.0.1:{port}")).unwrap();
+        let result = fetch_http_via(
+            &format!("http://sub.{host}/page"),
+            0,
+            Some(&proxy),
+            FetchKind::Document,
+        );
+        assert!(result.is_err(), "proxy refused the tunnel");
+        let first_line = server.join().unwrap();
+        assert_eq!(first_line, format!("CONNECT sub.{host}:443 HTTP/1.1"));
+        // Unpin (max-age=0 from the host itself).
+        let mut state = lock_net();
+        state.hsts.observe_response(
+            &format!("https://{host}/"),
+            &[("Strict-Transport-Security".into(), "max-age=0".into())],
+            crate::netstate::now_unix(),
+        );
+        assert!(!state
+            .hsts
+            .is_pinned(host, crate::netstate::now_unix()));
+    }
+
+    #[test]
+    fn nosniff_stylesheet_blocked_and_css_allowed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Some(mut stream) = accept_timeout(&listener) else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (mime, body) = if request.contains("/bad.css") {
+                    ("text/plain", "h1 { color: red; }")
+                } else {
+                    ("text/css", "h1 { color: green; }")
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n\
+                         X-Content-Type-Options: nosniff\r\n\
+                         Cache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let mut doc = parse_html(
+            &format!(
+                "<html><head>\
+                 <link rel=\"stylesheet\" href=\"http://127.0.0.1:{port}/bad.css\">\
+                 <link rel=\"stylesheet\" href=\"http://127.0.0.1:{port}/good.css\">\
+                 </head><body><h1>hi</h1></body></html>"
+            ),
+            &format!("http://127.0.0.1:{port}/page.html"),
+        );
+        let (loaded, failed) = doc.load_external_stylesheets();
+        assert_eq!((loaded, failed), (1, 1));
+        server.join().unwrap();
     }
 
     #[test]
@@ -15309,6 +17574,10 @@ mod tests {
                 ("x-bad".into(), "a\r\nInjected: yes".into()),
             ],
             redirect: RedirectMode::Manual,
+            origin: None,
+            credentials: CredentialsMode::SameOrigin,
+            referrer_url: None,
+            referrer_policy: None,
         };
         let fetched = fetch_api(
             &format!("http://127.0.0.1:{port}/thing"),
@@ -16369,6 +18638,153 @@ mod tests {
         // @supports knows the property now.
         assert!(supports_condition("(contain: layout)"));
         assert!(supports_condition("(contain-intrinsic-size: 10px)"));
+    }
+
+    fn path_of_id(el: &Element, id: &str, path: &mut Vec<usize>) -> bool {
+        if el.attr("id") == Some(id) {
+            return true;
+        }
+        for (index, child) in el.children.iter().enumerate() {
+            if let Node::Element(child_el) = child {
+                path.push(index);
+                if path_of_id(child_el, id, path) {
+                    return true;
+                }
+                path.pop();
+            }
+        }
+        false
+    }
+
+    fn computed_of(doc: &Document, id: &str) -> Vec<(String, String)> {
+        let mut path = Vec::new();
+        assert!(path_of_id(&doc.root, id, &mut path), "no #{id}");
+        let (style, parent) = computed_style_at(doc, &path).unwrap();
+        serialize_computed_style(&style, &parent)
+    }
+
+    fn decl_value<'a>(decls: &'a [(String, String)], name: &str) -> &'a str {
+        decls
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("<absent>")
+    }
+
+    #[test]
+    fn important_cascade_tiers() {
+        // Author !important beats inline normal; inline
+        // !important beats author !important; specificity
+        // orders inside the author-important tier.
+        let doc = parse_html(
+            "<html><head><style>\
+             #a { color: rgb(1, 1, 1) !important; }\
+             p { color: rgb(2, 2, 2) !important; background-color: rgb(3, 3, 3); }\
+             #b { color: rgb(4, 4, 4) !important; }\
+             </style></head><body>\
+             <p id=\"a\" style=\"color: rgb(9, 9, 9)\">a</p>\
+             <p id=\"b\" style=\"color: rgb(8, 8, 8) !important\">b</p>\
+             <p id=\"c\" style=\"background-color: rgb(7, 7, 7)\">c</p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(1, 1, 1)");
+        assert_eq!(decl_value(&computed_of(&doc, "b"), "color"), "rgb(8, 8, 8)");
+        // Inline normal still beats author normal.
+        assert_eq!(
+            decl_value(&computed_of(&doc, "c"), "background-color"),
+            "rgb(7, 7, 7)"
+        );
+        // Same element: author-important custom property wins
+        // over inline normal, and var() sees the winning value.
+        let doc = parse_html(
+            "<html><head><style>\
+             p { --brand: rgb(1, 2, 3) !important; color: var(--brand); }\
+             </style></head><body>\
+             <p id=\"a\" style=\"--brand: rgb(9, 9, 9)\">a</p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        let decls = computed_of(&doc, "a");
+        assert_eq!(decl_value(&decls, "color"), "rgb(1, 2, 3)");
+        assert_eq!(decl_value(&decls, "--brand"), "rgb(1, 2, 3)");
+        // Inherited !important loses to the element's own
+        // normal declaration (cascade before inheritance).
+        let doc = parse_html(
+            "<html><head><style>\
+             :root { --brand: rgb(1, 2, 3) !important; }\
+             p { color: var(--brand); }\
+             </style></head><body>\
+             <p id=\"a\" style=\"--brand: rgb(9, 9, 9)\">a</p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        let decls = computed_of(&doc, "a");
+        assert_eq!(decl_value(&decls, "color"), "rgb(9, 9, 9)");
+    }
+
+    #[test]
+    fn computed_style_serialization_and_pseudo() {
+        let doc = parse_html(
+            "<html><head><style>\
+             body { color: rgb(10, 20, 30); font-size: 20px; }\
+             #a { margin: 1px 2px; width: 50%; opacity: 0.5;\
+                  visibility: hidden; }\
+             #a::before { content: \"x\"; color: rgb(1, 1, 1) !important; }\
+             #a::after { color: rgb(2, 2, 2); }\
+             </style></head><body><p id=\"a\">a</p></body></html>",
+            "https://example.com/",
+        );
+        let decls = computed_of(&doc, "a");
+        // Inherited from body, not the old hardcoded defaults.
+        assert_eq!(decl_value(&decls, "color"), "rgb(10, 20, 30)");
+        assert_eq!(decl_value(&decls, "font-size"), "20px");
+        assert_eq!(decl_value(&decls, "display"), "block");
+        assert_eq!(decl_value(&decls, "margin-top"), "1px");
+        assert_eq!(decl_value(&decls, "margin-right"), "2px");
+        assert_eq!(decl_value(&decls, "width"), "50%");
+        assert_eq!(decl_value(&decls, "opacity"), "0.5");
+        assert_eq!(decl_value(&decls, "visibility"), "hidden");
+        // Unmodeled properties are absent, not fabricated.
+        assert_eq!(decl_value(&decls, "transform"), "<absent>");
+
+        let mut path = Vec::new();
+        assert!(path_of_id(&doc.root, "a", &mut path));
+        let (before, parent) = pseudo_computed_style_at(&doc, &path, "before").unwrap();
+        let before = serialize_computed_style(&before, &parent);
+        assert_eq!(decl_value(&before, "content"), "\"x\"");
+        assert_eq!(decl_value(&before, "color"), "rgb(1, 1, 1)");
+        // Pseudo with no content still reports its style.
+        let (after, parent) = pseudo_computed_style_at(&doc, &path, "after").unwrap();
+        let after = serialize_computed_style(&after, &parent);
+        assert_eq!(decl_value(&after, "color"), "rgb(2, 2, 2)");
+        assert_eq!(decl_value(&after, "content"), "normal");
+        assert!(pseudo_computed_style_at(&doc, &path, "marker").is_none());
+        assert!(computed_style_at(&doc, &[99]).is_none());
+    }
+
+    #[test]
+    fn visibility_visible_restores_display() {
+        // A higher-tier visibility:visible undoes the
+        // display:none mapping of an earlier hidden.
+        let doc = parse_html(
+            "<html><head><style>\
+             #a { visibility: hidden; }\
+             #b { visibility: hidden; display: flex; }\
+             </style></head><body>\
+             <p id=\"a\" style=\"visibility: visible\">a</p>\
+             <p id=\"b\">b</p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        let a = computed_of(&doc, "a");
+        assert_eq!(decl_value(&a, "visibility"), "visible");
+        assert_eq!(decl_value(&a, "display"), "block");
+        // Authored display after hidden wins outright; the
+        // visibility flag still reports hidden.
+        let b = computed_of(&doc, "b");
+        assert_eq!(decl_value(&b, "visibility"), "hidden");
+        assert_eq!(decl_value(&b, "display"), "flex");
     }
 
     #[test]
@@ -17536,6 +19952,83 @@ mod tests {
     }
 
     #[test]
+    fn hostile_css_and_html_are_capped_not_crashes() {
+        let env = MediaEnv {
+            width: 1000.0,
+            height: 500.0,
+            dark: false,
+            reduced_motion: false,
+            resolution_dppx: 1.0,
+        };
+        // Media condition nesting recursed per `not`/group.
+        let nots = format!("{} (width: 1000px)", "not ".repeat(5000));
+        assert!(!parse_media_query_list(&nots).matches(&env));
+        let groups = format!("{}(width: 1000px){}", "(".repeat(5000), ")".repeat(5000));
+        assert!(!parse_media_query_list(&groups).matches(&env));
+        assert!(parse_media_query_list("((width: 1000px))").matches(&env));
+        // @supports condition nesting/chains recursed per
+        // `not`, group, and operator.
+        assert!(!supports_condition(&format!(
+            "{} (display: flex)",
+            "not ".repeat(5001)
+        )));
+        assert!(supports_condition(&format!(
+            "{} (display: flex)",
+            "not ".repeat(5000)
+        )));
+        assert!(!supports_condition(&format!(
+            "{}(display: flex){}",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        )));
+        assert!(supports_condition("((display: flex))"));
+        assert!(supports_condition(
+            &vec!["(display: flex)"; 5000].join(" and ")
+        ));
+        assert!(supports_condition(
+            &vec!["(bogus-prop: x)"; 5000]
+                .join(" or ")
+                .replace("(bogus-prop: x)", "(display: flex)")
+        ));
+        assert!(!supports_condition("(display: flex) and (bogus-prop: x)"));
+        // Media calc factor nesting recursed per paren/sign/call.
+        let deep_calc = format!(
+            "(width: {}1000px{})",
+            "calc(".repeat(5000),
+            ")".repeat(5000)
+        );
+        assert!(!parse_media_query_list(&deep_calc).matches(&env));
+        let deep_signs = format!("(width: {}1000px)", "-".repeat(5000));
+        assert!(!parse_media_query_list(&deep_signs).matches(&env));
+        assert!(parse_media_query_list("(width: calc(calc(1000px)))").matches(&env));
+        // Combinator chains recurse in matching.
+        assert!(parse_selector(&vec!["div"; 5000].join(" ")).is_none());
+        assert!(parse_selector(&vec!["div"; 40].join(" > ")).is_some());
+        // Rule/declaration/import/font-face floods.
+        let sheet = parse_css(&"p{color:red}".repeat(100_000));
+        assert_eq!(sheet.rules.len(), MAX_CSS_RULES);
+        let sheet = parse_css(&format!("{} {{color:red}}", vec!["p"; 100_000].join(",")));
+        assert_eq!(sheet.rules.len(), MAX_CSS_RULES);
+        assert_eq!(
+            parse_declarations_full(&"color:red;".repeat(100_000)).len(),
+            MAX_DECLARATIONS
+        );
+        let sheet = parse_css(&"@import \"x.css\";".repeat(10_000));
+        assert_eq!(sheet.imports.len(), MAX_CSS_IMPORTS);
+        // Element flood: tags past the cap drop, text remains,
+        // raw-text content past the cap is not reparsed.
+        let html = format!(
+            "<body>{}<script>var leaked = 1;</script>tail</body>",
+            "<p>x</p>".repeat(MAX_HTML_ELEMENTS + 10_000)
+        );
+        let doc = parse_html(&html, "https://example.com/");
+        assert!(doc.root.count_tag("p") <= MAX_HTML_ELEMENTS);
+        assert_eq!(doc.root.count_tag("script"), 0);
+        assert!(doc.plain_text().contains("tail"));
+        assert!(!doc.plain_text().contains("leaked"));
+    }
+
+    #[test]
     fn media_query_units_calc_and_resolution() {
         // 1000x500 viewport: 1vw=10px, 1vh=5px, 1vmin=5px,
         // 1vmax=10px, 1in=96px, 1em=16px.
@@ -18172,6 +20665,42 @@ mod tests {
             .expect("control rounded clip");
         let shape = control_clip.rounded_shapes().next().expect("shape");
         assert_eq!(shape.radii.corners, [(18.0, 18.0); 4]);
+    }
+    #[test]
+    fn keyframes_collected_and_animation_specs_cascade() {
+        let sheet = parse_css(
+            "@keyframes fade { from { opacity: 0 } to { opacity: 1 } } \
+             @media (min-width: 1px) { @keyframes slide { to { left: 10px } } } \
+             .a { animation: fade 1s linear; transition: opacity 200ms; } \
+             @supports (animation: fade 1s) { .b { color: rgb(1,2,3) } }",
+        );
+        assert_eq!(sheet.keyframes.len(), 2);
+        assert_eq!(sheet.keyframes[0].name, "fade");
+        assert_eq!(sheet.keyframes[0].frames.len(), 2);
+        // @supports knows the animation properties now.
+        assert!(sheet
+            .rules
+            .iter()
+            .any(|r| r.declarations.iter().any(|(n, _)| n == "color")));
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &parse_declarations(
+                "animation: fade 1s linear infinite; animation-delay: -250ms; \
+                 transition: opacity 200ms ease-in, left 1s; \
+                 --dur: 3s; animation-duration: var(--dur)",
+            ),
+            &[],
+        );
+        assert_eq!(style.animations.len(), 1);
+        assert_eq!(style.animations[0].name.as_deref(), Some("fade"));
+        assert_eq!(style.animations[0].duration_ms, 3000.0);
+        assert_eq!(style.animations[0].delay_ms, -250.0);
+        assert_eq!(style.transitions.len(), 2);
+        assert_eq!(style.transitions[0].property, "opacity");
+        // Invalid shorthand dropped, previous value kept.
+        apply_declarations(&mut style, &parse_declarations("animation: fade -1s"), &[]);
+        assert_eq!(style.animations[0].duration_ms, 3000.0);
     }
     #[test]
     fn generated_content_opacity_and_text_transform() {

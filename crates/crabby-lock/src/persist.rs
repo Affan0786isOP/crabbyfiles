@@ -17,10 +17,61 @@
 //! cannot disable auto-lock forever.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Prefs files are tiny; anything larger is corrupt or forged.
 pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
+
+/// Where lock prefs live by default:
+/// `$XDG_CONFIG_HOME/crabby/lock-prefs.txt` or
+/// `~/.config/crabby/lock-prefs.txt` on Linux, Application Support
+/// on macOS, `%APPDATA%\Crabby\` on Windows. Absolute bases
+/// only; `None` when no usable base is known (prefs then stay
+/// session-only rather than landing in the cwd).
+pub fn default_path() -> Option<PathBuf> {
+    default_path_from(
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("APPDATA").map(PathBuf::from),
+        std::env::consts::OS,
+    )
+}
+
+/// Pure core of [`default_path`] (widgets pattern).
+pub fn default_path_from(
+    xdg_config_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    os: &str,
+) -> Option<PathBuf> {
+    let usable = |p: &PathBuf| {
+        let text = p.to_string_lossy();
+        if text.is_empty() {
+            return false;
+        }
+        if os == "windows" {
+            let b = text.as_bytes();
+            (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'))
+                || text.starts_with("\\\\")
+        } else {
+            text.starts_with('/')
+        }
+    };
+    let dir = match os {
+        "windows" => appdata.filter(|p| usable(p))?.join("Crabby"),
+        "macos" => home
+            .filter(|p| usable(p))?
+            .join("Library/Application Support/Crabby"),
+        _ => match xdg_config_home.filter(|p| usable(p)) {
+            Some(x) => x.join("crabby"),
+            None => home.filter(|p| usable(p))?.join(".config/crabby"),
+        },
+    };
+    Some(dir.join("lock-prefs.txt"))
+}
 
 fn read_bounded(path: &Path) -> Option<String> {
     // No-follow, non-blocking open: a symlinked prefs file is
@@ -42,8 +93,19 @@ fn read_bounded(path: &Path) -> Option<String> {
         options.custom_flags(flags);
     }
     let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A world-writable prefs file can preselect the
+        // user/session (login) or weaken lock policy (lock);
+        // treat it as absent and load safe defaults.
+        if meta.mode() & 0o002 != 0 {
+            return None;
+        }
     }
     // Read cap+1 bytes so oversize is proven, not truncated
     // into a parseable prefix: anything larger than the cap
@@ -53,7 +115,7 @@ fn read_bounded(path: &Path) -> Option<String> {
     if buf.len() as u64 > MAX_PREFS_BYTES {
         return None;
     }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    String::from_utf8(buf).ok()
 }
 
 /// Every existing component of `parent` must be a plain
@@ -104,48 +166,80 @@ fn is_macos_canonical_link(path: &Path) -> bool {
     )
 }
 
-/// Write via a fresh, exclusively-created temp file, then
-/// rename: a pre-planted symlink at a predictable temp path
-/// is never followed or truncated.
+/// Write via a fresh, exclusively-created temp file with an
+/// unpredictable name in the same directory, then rename and
+/// fsync the directory. A pre-planted symlink at any
+/// predictable temp path is never followed, truncated, or
+/// removed; the temp is 0600 on Unix.
 fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            check_parent_components(parent)?;
-            std::fs::create_dir_all(parent)?;
-            // Re-check after creation: a component swapped for
-            // a symlink between the preflight and mkdir must
-            // not redirect the temp+rename either.
-            check_parent_components(parent)?;
-        }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        check_parent_components(parent)?;
+        std::fs::create_dir_all(parent)?;
+        // Re-check after creation: a component swapped for a
+        // symlink between the preflight and mkdir must not
+        // redirect the temp+rename either.
+        check_parent_components(parent)?;
     }
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "prefs".into());
-    let tmp = path.with_file_name(format!(".{file_name}.tmp{}", std::process::id()));
-    // Only ever remove the temp file if we created it: a
-    // pre-existing file/symlink at that path is not ours.
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut last_err = None;
+    for attempt in 0..16u32 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{file_name}.tmp-{}-{nonce}-{seq}-{attempt}",
+            std::process::id()
+        );
+        let tmp = parent
+            .map(|p| p.join(&tmp_name))
+            .unwrap_or_else(|| PathBuf::from(&tmp_name));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(mut file) => {
+                let write_result = file
+                    .write_all(text.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(e) = write_result {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                if let Err(e) = std::fs::rename(&tmp, path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                #[cfg(unix)]
+                if let Some(dir) = parent {
+                    if let Ok(d) = std::fs::File::open(dir) {
+                        let _ = d.sync_all();
+                    }
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let mut file = options.open(&tmp)?;
-    let write_result = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp prefs file exists")
+    }))
 }
 
 /// Strict flag parse: only `0`/`1` count. Garbage keeps the
@@ -196,7 +290,12 @@ fn parse_privacy(s: &str) -> Option<NotificationPrivacy> {
 
 impl LockPrefs {
     pub fn serialize(&self) -> String {
-        let p = &self.policy;
+        // Write the sanitized policy, never raw public-field
+        // values: an idle of u32::MAX or a grace of i64::MAX
+        // assigned directly must not land in the file for a
+        // later reader to reinterpret.
+        let policy = self.policy.sanitized();
+        let p = &policy;
         let a = &self.accessibility;
         format!(
             "crabby-lock\t1\n\
@@ -360,6 +459,19 @@ pub struct IdleTracker {
     inhibited_until: i64,
 }
 
+/// Holder identity is exact: a name is accepted only when it
+/// is already a clean label of at most 64 chars. Truncating
+/// or sanitising an overlong/format-laden name into shape
+/// would let two distinct holders collide into one identity
+/// (renewing or releasing each other's inhibitor).
+fn clean_holder(holder: &str) -> Option<String> {
+    if holder.is_empty() || crate::shell::sanitize_display_text(holder, 64) != holder {
+        None
+    } else {
+        Some(holder.to_string())
+    }
+}
+
 impl IdleTracker {
     pub fn new(now: i64) -> Self {
         IdleTracker {
@@ -386,15 +498,21 @@ impl IdleTracker {
     /// Take/renew an inhibitor. Duration clamps to
     /// MAX_INHIBITOR_SECS so no holder disables auto-lock
     /// indefinitely; same holder renews in place. Returns
-    /// false when refused (empty/overlong holder, or the
-    /// distinct-holder cap is reached).
+    /// false when refused (non-positive duration,
+    /// empty/overlong/unclean holder, or the distinct-holder
+    /// cap is reached).
     pub fn inhibit(&mut self, holder: &str, reason: &str, now: i64, secs: i64) -> bool {
-        let holder = crate::shell::sanitize_display_text(holder, 64);
-        if holder.is_empty() {
+        // A non-positive duration grants nothing and renews
+        // nothing; clamping it up to a second would delay
+        // locking the caller never asked to delay.
+        if secs <= 0 {
             return false;
         }
+        let Some(holder) = clean_holder(holder) else {
+            return false;
+        };
         let reason = crate::shell::sanitize_display_text(reason, 128);
-        let expires_at = now.saturating_add(secs.clamp(1, MAX_INHIBITOR_SECS));
+        let expires_at = now.saturating_add(secs.min(MAX_INHIBITOR_SECS));
         if let Some(existing) = self.inhibitors.iter_mut().find(|i| i.holder == holder) {
             existing.reason = reason;
             existing.expires_at = expires_at;
@@ -415,7 +533,9 @@ impl IdleTracker {
     }
 
     pub fn release(&mut self, holder: &str) -> bool {
-        let holder = crate::shell::sanitize_display_text(holder, 64);
+        let Some(holder) = clean_holder(holder) else {
+            return false;
+        };
         let before = self.inhibitors.len();
         self.inhibitors.retain(|i| i.holder != holder);
         if self.inhibitors.is_empty() {
@@ -625,10 +745,9 @@ mod hostile_tests {
         let planted = base.join(format!(".prefs.txt.tmp{}", std::process::id()));
         let _ = std::os::unix::fs::symlink(&victim, &planted);
         let prefs = LockPrefs::default();
-        assert!(prefs.save_to(&path).is_err());
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
-        std::fs::remove_file(&planted).unwrap();
         prefs.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(planted.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(LockPrefs::load_from(&path), prefs);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -692,5 +811,103 @@ mod hostile_tests {
         prefs.save_to(&plain).unwrap();
         assert_eq!(LockPrefs::load_from(&plain), prefs);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inhibitor_zero_duration_and_holder_identity_are_strict() {
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(1),
+            grace_secs: 0,
+            ..AutoLockPolicy::default()
+        };
+        // A zero/negative duration grants nothing and does not
+        // renew an existing inhibitor.
+        let mut tracker = IdleTracker::new(0);
+        assert!(!tracker.inhibit("video", "film", 0, 0));
+        assert!(!tracker.inhibit("video", "film", 0, -3600));
+        assert!(tracker.active_inhibitors(0).is_empty());
+        assert!(tracker.inhibit("video", "film", 0, 60));
+        assert!(!tracker.inhibit("video", "film", 50, 0), "no renewal");
+        assert!(tracker.active_inhibitors(61).is_empty());
+        // Holder identity is exact: overlong or format-laden
+        // names are refused instead of truncating/sanitising
+        // into a collision with another holder.
+        let mut tracker = IdleTracker::new(0);
+        let long_a = format!("{}-a", "h".repeat(64));
+        let long_b = format!("{}-b", "h".repeat(64));
+        assert!(!tracker.inhibit(&long_a, "r", 0, 60));
+        assert!(!tracker.inhibit(&long_b, "r", 0, 60));
+        assert!(!tracker.inhibit("vid\u{202e}eo", "r", 0, 60));
+        assert!(tracker.inhibit("video", "film", 0, 3600));
+        assert!(!tracker.release(&format!("{}x", "video".repeat(20))));
+        assert_eq!(tracker.decide(&policy, 120), IdleDecision::KeepUnlocked);
+    }
+
+    #[test]
+    fn serialize_writes_sanitized_policy() {
+        let mut prefs = LockPrefs::default();
+        prefs.policy.idle_minutes = Some(u32::MAX);
+        prefs.policy.grace_secs = i64::MAX;
+        let text = prefs.serialize();
+        assert!(text.contains("idle\t480\n"), "{text}");
+        assert!(text.contains("grace\t300\n"), "{text}");
+        let back = LockPrefs::deserialize(&text);
+        assert_eq!(back.policy.idle_minutes, Some(480));
+        assert_eq!(back.policy.grace_secs, 300);
+        prefs.policy.idle_minutes = Some(0);
+        prefs.policy.grace_secs = -5;
+        let text = prefs.serialize();
+        assert!(text.contains("idle\t1\n"), "{text}");
+        assert!(text.contains("grace\t0\n"), "{text}");
+        let back = LockPrefs::deserialize(&text);
+        assert_eq!(back.policy.idle_minutes, Some(1));
+        assert_eq!(back.policy.grace_secs, 0);
+    }
+
+    #[test]
+    fn default_path_absolute_bases_only() {
+        assert_eq!(
+            default_path_from(Some(PathBuf::from("/xdg")), None, None, "linux"),
+            Some(PathBuf::from("/xdg/crabby/lock-prefs.txt"))
+        );
+        assert_eq!(
+            default_path_from(
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("/home/u")),
+                None,
+                "linux"
+            ),
+            Some(PathBuf::from("/home/u/.config/crabby/lock-prefs.txt"))
+        );
+        assert_eq!(
+            default_path_from(
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("relative")),
+                None,
+                "linux"
+            ),
+            None
+        );
+        assert_eq!(default_path_from(None, None, None, "linux"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof5_writable_lock_prefs_load_as_safe_defaults() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-prefs-proof5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        let mut prefs = LockPrefs::default();
+        prefs.policy.privacy = NotificationPrivacy::ShowAll;
+        prefs.policy.idle_minutes = None;
+        prefs.save_to(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let loaded = LockPrefs::load_from(&path);
+        assert_eq!(loaded.policy.privacy, NotificationPrivacy::HideBody);
+        assert_eq!(loaded.policy.idle_minutes, Some(5));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

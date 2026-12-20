@@ -26,7 +26,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::qmp::{
     json_string, parse_message, Json, QmpCommand, QmpMessage, QmpSession, MAX_QMP_LINE_BYTES,
@@ -110,9 +110,26 @@ pub fn render_json(value: &Json) -> String {
 /// [`MAX_QMP_LINE_BYTES`]. Returns `Ok(None)` on clean EOF before
 /// any byte; EOF mid-line is an error (a truncated message must
 /// not be parsed as if complete).
-fn read_line_capped<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
+/// `deadline` (when set) bounds the whole
+/// exchange, not each read: before every blocking fill the
+/// remaining time is recomputed and handed to `set_timeout`
+/// (the socket read timeout), so a peer trickling one event
+/// per just-under-the-timeout interval cannot stretch the
+/// exchange past the total deadline.
+fn read_line_capped_deadline<R: BufRead>(
+    reader: &mut R,
+    deadline: Option<Instant>,
+    set_timeout: &mut dyn FnMut(Duration) -> Result<(), String>,
+) -> Result<Option<String>, String> {
     let mut buf: Vec<u8> = Vec::new();
     loop {
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("QMP total exchange deadline exceeded (read failed: deadline)".into());
+            }
+            set_timeout(remaining)?;
+        }
         let chunk = reader
             .fill_buf()
             .map_err(|e| format!("QMP read failed: {e}"))?;
@@ -159,16 +176,28 @@ pub fn qmp_exchange(
     stream: std::os::unix::net::UnixStream,
     command: &QmpCommand,
 ) -> Result<QmpOutcome, String> {
+    qmp_exchange_deadline(stream, command, None)
+}
+
+#[cfg(unix)]
+fn qmp_exchange_deadline(
+    stream: std::os::unix::net::UnixStream,
+    command: &QmpCommand,
+    deadline: Option<Instant>,
+) -> Result<QmpOutcome, String> {
     let mut writer = stream;
     let reader_stream = writer
         .try_clone()
         .map_err(|e| format!("cannot clone QMP socket: {e}"))?;
     let mut reader = BufReader::new(reader_stream);
+    // Separate handle for read-timeout updates (same socket), so
+    // the deadline setter does not borrow the reader.
+    let timeout_stream = writer.try_clone().ok();
     let mut session = QmpSession::new();
     let mut seen = 0usize;
     let mut events: Vec<String> = Vec::new();
 
-    let mut next_message = |reader: &mut BufReader<_>,
+    let mut next_message = |reader: &mut BufReader<std::os::unix::net::UnixStream>,
                             session: &mut QmpSession,
                             events: &mut Vec<String>|
      -> Result<QmpMessage, String> {
@@ -179,7 +208,13 @@ pub fn qmp_exchange(
                     "more than {MAX_QMP_MESSAGES} QMP messages in one exchange"
                 ));
             }
-            let line = read_line_capped(reader)?
+            let mut set_timeout = |remaining: Duration| match &timeout_stream {
+                Some(stream) => stream
+                    .set_read_timeout(Some(remaining))
+                    .map_err(|e| format!("cannot set QMP socket timeouts: {e}")),
+                None => Ok(()),
+            };
+            let line = read_line_capped_deadline(reader, deadline, &mut set_timeout)?
                 .ok_or("QMP stream closed before the exchange completed")?;
             if line.trim().is_empty() {
                 continue;
@@ -212,6 +247,15 @@ pub fn qmp_exchange(
                 id: u64|
      -> Result<(), String> {
         let line = session.on_send(cmd, id)?;
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("QMP total exchange deadline exceeded before write".into());
+            }
+            writer
+                .set_write_timeout(Some(remaining))
+                .map_err(|e| format!("cannot set QMP socket timeouts: {e}"))?;
+        }
         writer
             .write_all(line.as_bytes())
             .and_then(|()| writer.write_all(b"\n"))
@@ -244,9 +288,11 @@ pub fn qmp_exchange(
 }
 
 /// Connect to a QMP Unix socket and run one exchange. The path
-/// must exist and be a socket (a regular file or missing path is
-/// refused with the reason, never created). `timeout` bounds each
-/// read and write; zero is refused.
+/// must exist and be a socket (a regular file, a symlink, or a
+/// missing path is refused with the reason, never created).
+/// `timeout` bounds the *whole exchange* (greeting, negotiation,
+/// command, and any events in between), not each read; zero and
+/// over-cap values are refused.
 #[cfg(unix)]
 pub fn qmp_exec_unix(
     socket_path: &Path,
@@ -259,12 +305,27 @@ pub fn qmp_exec_unix(
     if timeout.is_zero() {
         return Err("QMP timeout must be non-zero".into());
     }
-    let metadata = std::fs::metadata(socket_path).map_err(|e| {
+    const MAX_QMP_TIMEOUT: Duration = Duration::from_secs(600);
+    if timeout > MAX_QMP_TIMEOUT {
+        return Err(format!(
+            "QMP timeout {timeout:?} exceeds the {MAX_QMP_TIMEOUT:?} cap"
+        ));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| format!("QMP timeout {timeout:?} overflows the clock"))?;
+    let metadata = std::fs::symlink_metadata(socket_path).map_err(|e| {
         format!(
             "QMP socket {} is not accessible: {e}",
             socket_path.display()
         )
     })?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "QMP path {} is a symlink; refusing to connect through it",
+            socket_path.display()
+        ));
+    }
     if !metadata.file_type().is_socket() {
         return Err(format!(
             "QMP path {} exists but is not a socket",
@@ -281,7 +342,7 @@ pub fn qmp_exec_unix(
         .set_read_timeout(Some(timeout))
         .and_then(|()| stream.set_write_timeout(Some(timeout)))
         .map_err(|e| format!("cannot set QMP socket timeouts: {e}"))?;
-    qmp_exchange(stream, command)
+    qmp_exchange_deadline(stream, command, Some(deadline))
 }
 
 #[cfg(not(unix))]
@@ -482,5 +543,71 @@ mod tests {
         });
         let outcome = qmp_exchange(client, &QmpCommand::Capabilities).unwrap();
         assert_eq!(outcome.greeting_version, "9.1.0");
+    }
+    #[test]
+    fn symlinked_socket_refused_and_total_deadline_bounds_trickle() {
+        // Symlink to a real QMP socket: refused, never connected.
+        let path = fake_server(Some(GREETING), |_| vec![]);
+        let link = path.parent().unwrap().join("link.sock");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let err =
+            qmp_exec_unix(&link, &QmpCommand::QueryStatus, Duration::from_secs(1)).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Over-cap timeout refuses before connecting.
+        let err = qmp_exec_unix(
+            Path::new("/nonexistent/qmp.sock"),
+            &QmpCommand::QueryStatus,
+            Duration::MAX,
+        )
+        .unwrap_err();
+        assert!(err.contains("cap"), "{err}");
+
+        // Trickling peer: an event every 120ms, response only
+        // after ~600ms. Each read is well under a 400ms
+        // per-read timeout, but the total exchange deadline
+        // must still cut it off.
+        let dir = std::env::temp_dir().join(format!("crabby-qmp-trickle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("qmp.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let _ = writeln!(writer, "{GREETING}");
+            let _ = writer.flush();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line); // qmp_capabilities
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(120));
+                if writeln!(
+                    writer,
+                    r#"{{"event":"RESET","timestamp":{{"seconds":1,"microseconds":0}}}}"#
+                )
+                .is_err()
+                {
+                    return;
+                }
+                let _ = writer.flush();
+            }
+            let _ = writeln!(writer, r#"{{"return":{{}},"id":1}}"#);
+            let _ = writer.flush();
+        });
+        let started = Instant::now();
+        let err =
+            qmp_exec_unix(&sock, &QmpCommand::QueryStatus, Duration::from_millis(400)).unwrap_err();
+        assert!(
+            err.contains("deadline") || err.contains("read failed"),
+            "{err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "total deadline must cut the trickle: {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

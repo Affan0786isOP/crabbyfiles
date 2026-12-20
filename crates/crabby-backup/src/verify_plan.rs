@@ -409,8 +409,11 @@ impl VerifyPolicy {
             return true;
         }
         let minute = ((now_unix % DAY) / MINUTE) as u32;
-        let start = self.window_start_minute;
-        let end = start + self.window_minutes;
+        // u64 math: a directly-constructed (unvalidated) policy
+        // with huge fields must not overflow-panic here.
+        let start = u64::from(self.window_start_minute);
+        let end = start + u64::from(self.window_minutes);
+        let minute = u64::from(minute);
         if end <= 1_440 {
             minute >= start && minute < end
         } else {
@@ -427,11 +430,11 @@ impl VerifyPolicy {
             return now_unix;
         }
         let day_start = now_unix - (now_unix % DAY);
-        let today = day_start + u64::from(self.window_start_minute) * MINUTE;
+        let today = day_start.saturating_add(u64::from(self.window_start_minute) * MINUTE);
         if today > now_unix {
             today
         } else {
-            today + DAY
+            today.saturating_add(DAY)
         }
     }
 }
@@ -1277,11 +1280,11 @@ pub fn plan_verification(
             // Due tier from verification age.
             let full_due = match point.last_full_verified_unix {
                 None => true,
-                Some(t) => now_unix.saturating_sub(t) >= policy.full_every_days * DAY,
+                Some(t) => now_unix.saturating_sub(t) >= policy.full_every_days.saturating_mul(DAY),
             };
             let recently = match (point.last_verified_unix, point.last_verify_ok) {
                 (Some(t), Some(true)) => {
-                    now_unix.saturating_sub(t) < policy.sample_every_days * DAY
+                    now_unix.saturating_sub(t) < policy.sample_every_days.saturating_mul(DAY)
                 }
                 _ => false,
             };
@@ -1289,7 +1292,7 @@ pub fn plan_verification(
                 let next_due = point
                     .last_verified_unix
                     .unwrap_or(now_unix)
-                    .saturating_add(policy.sample_every_days * DAY);
+                    .saturating_add(policy.sample_every_days.saturating_mul(DAY));
                 (
                     VerifyAction::SkipRecentlyVerified {
                         next_due_unix: next_due,
@@ -1923,5 +1926,25 @@ mod tests {
         assert!(plan.decisions.is_empty());
         assert!(!plan.is_blocked());
         assert!(plan.explain_lines()[0].contains("0 restore point"));
+    }
+
+    #[test]
+    fn hostile_policy_window_math_does_not_overflow() {
+        let p = VerifyPolicy {
+            window_start_minute: u32::MAX,
+            window_minutes: u32::MAX - 1,
+            ..VerifyPolicy::default()
+        };
+        // window_minutes >= 1440 means always open in in_window;
+        // use a wrapping-but-huge start with a small window too.
+        assert!(p.in_window(NOW));
+        let p2 = VerifyPolicy {
+            window_start_minute: u32::MAX,
+            window_minutes: 60,
+            ..VerifyPolicy::default()
+        };
+        let _ = p2.in_window(NOW);
+        let _ = p2.next_window_start(u64::MAX - 10);
+        let _ = VerifyPolicy::default().next_window_start(u64::MAX - 10);
     }
 }

@@ -19,8 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry]
-//!       [--width PX] [--height PX] (render size, default 1280x800)
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry]//!       [--width PX] [--height PX] (render size, default 1280x800)
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -554,6 +553,7 @@ enum Action {
     Link {
         url: String,
         download: Option<String>,
+        referrer_policy: Option<ReferrerPolicy>,
         path: Vec<usize>,
     },
     PrintOpen,
@@ -638,13 +638,21 @@ struct App {
     /// Last page canvas size (CSS px), for `@media`/`matchMedia`
     /// before the first draw of a freshly loaded page.
     viewport: (f32, f32),
-    pending_initiator: Option<String>,
+    /// (initiator URL, effective referrer policy) for the
+    /// navigation being started; consumed by load_url.
+    pending_initiator: Option<(String, ReferrerPolicy)>,
+    /// Referer value the in-flight navigation sent, handed
+    /// to the loaded document as `document.referrer`.
+    pending_document_referrer: String,
     /// `download` attribute of the link being followed.
     pending_download_attr: Option<String>,
     /// Queued `alert()` dialogs from page scripts.
     script_dialogs: std::collections::VecDeque<String>,
     /// `location.href = ...` target waiting to be followed.
     pending_script_navigation: Option<String>,
+    /// Programmatic scroll waiting for the next page layout
+    /// (applied + clamped there, like `pending_anchor`).
+    pending_scroll_request: Option<ScrollRequest>,
     /// Script-navigation chain for loop protection.
     script_nav_chain: Vec<String>,
     following_script_nav: bool,
@@ -697,6 +705,52 @@ struct LoadedPage {
     truncated: bool,
     /// Retained JS runtime for input-event dispatch.
     runtime: Option<PageRuntime>,
+    /// Leap-21 animation clock state for this page, ticked
+    /// before every page layout/paint.
+    anim: AnimationRuntime,
+    /// Page epoch the clock counts monotonic ms from (load).
+    anim_epoch: std::time::Instant,
+    /// Screenshot QA: `CRABBY_BROWSER_ANIM_MS` pins the clock
+    /// to a fixed frame time; seeded once at t=0 so
+    /// registration/start events fire before the pinned tick.
+    anim_seeded: bool,
+}
+
+impl LoadedPage {
+    fn new(
+        url: String,
+        doc: Document,
+        truncated: bool,
+        runtime: Option<PageRuntime>,
+    ) -> LoadedPage {
+        // The shell clock shares the page realm's
+        // document-timeline epoch (Leap-22), so script
+        // animation start times and frame times agree.
+        let anim_epoch = runtime
+            .as_ref()
+            .map(|runtime| runtime.timeline_epoch())
+            .unwrap_or_else(std::time::Instant::now);
+        LoadedPage {
+            url,
+            doc,
+            truncated,
+            runtime,
+            anim: AnimationRuntime::new(),
+            anim_epoch,
+            anim_seeded: false,
+        }
+    }
+
+    /// Current clock time in monotonic ms. The env override
+    /// exists for deterministic screenshot QA only.
+    fn anim_now_ms(&self) -> f64 {
+        if let Ok(pinned) = std::env::var("CRABBY_BROWSER_ANIM_MS") {
+            if let Ok(ms) = pinned.parse::<f64>() {
+                return ms.max(0.0);
+            }
+        }
+        self.anim_epoch.elapsed().as_secs_f64() * 1000.0
+    }
 }
 
 /// Bundled fixture rendered offline for screenshot QA (--page
@@ -730,6 +784,10 @@ const MAP_SET_DEMO_URL: &str = "https://example.com/map-set.html";
 const MEDIA_QUERIES_DEMO_HTML: &str = include_str!("../tests/fixtures/media-queries.html");
 const MEDIA_QUERIES_DEMO_URL: &str = "https://example.com/media-queries.html";
 const CSS_GENERATED_DEMO_HTML: &str = include_str!("../tests/fixtures/css-generated.html");
+const CSS_ANIM_DEMO_HTML: &str = include_str!("../tests/fixtures/css-anim.html");
+const CSS_ANIM_DEMO_URL: &str = "https://example.com/css-anim.html";
+const WEB_ANIM_DEMO_HTML: &str = include_str!("../tests/fixtures/web-anim.html");
+const WEB_ANIM_DEMO_URL: &str = "https://example.com/web-anim.html";
 const CSS_GENERATED_DEMO_URL: &str = "https://example.com/css-generated.html";
 const CSS_VARIABLES_DEMO_HTML: &str = include_str!("../tests/fixtures/css-variables.html");
 const CSS_VARIABLES_DEMO_URL: &str = "https://example.com/css-variables.html";
@@ -829,9 +887,11 @@ impl App {
             pending_anchor: None,
             viewport: (1180.0, 600.0),
             pending_initiator: None,
+            pending_document_referrer: String::new(),
             pending_download_attr: None,
             script_dialogs: std::collections::VecDeque::new(),
             pending_script_navigation: None,
+            pending_scroll_request: None,
             script_nav_chain: Vec::new(),
             following_script_nav: false,
             hover: Point::new(-100.0, -100.0),
@@ -868,7 +928,7 @@ impl App {
         } else if index >= self.a11y_control_start {
             let control_index = index - self.a11y_control_start;
             if let Some((rect, control)) = self.control_rects.get(control_index).cloned() {
-                self.apply_control(&control, 0.5, rect);
+                self.apply_control(&control, 0.5, 0.5, rect);
             }
         }
     }
@@ -1255,8 +1315,15 @@ impl App {
     /// Synchronous: the UI blocks during fetch (labeled limit).
     fn load_url(&mut self, url: &str, fallback_title: &str) -> Option<(String, String)> {
         let fetched = match self.pending_initiator.take() {
-            Some(initiator) => fetch_from(url, &initiator),
-            None => fetch(url),
+            Some((initiator, policy)) => {
+                self.pending_document_referrer =
+                    referrer_header(policy, &initiator, url).unwrap_or_default();
+                fetch_from_with_policy(url, &initiator, policy)
+            }
+            None => {
+                self.pending_document_referrer = String::new();
+                fetch(url)
+            }
         };
         self.load_fetched(fetched, url, fallback_title)
     }
@@ -1660,9 +1727,15 @@ impl App {
                     Document::from_plain_text(&fetched.body, &fetched.final_url)
                 };
                 let mut script_navigation = None;
+                let mut script_scroll = None;
                 let mut runtime = None;
                 self.apply_media_env(&mut doc);
                 if fetched.is_html {
+                    // Header CSP before any subresource/script:
+                    // meta policies were collected at parse,
+                    // header policies intersect with them.
+                    doc.referrer = std::mem::take(&mut self.pending_document_referrer);
+                    doc.apply_response_security_headers(&fetched.headers);
                     // External CSS first (document order), then
                     // webfonts, scripts, then images.
                     doc.load_external_stylesheets();
@@ -1670,6 +1743,7 @@ impl App {
                     let (report, page_runtime) = run_document_scripts_with_runtime(&mut doc);
                     doc.load_images();
                     script_navigation = report.navigation;
+                    script_scroll = report.scroll_request;
                     self.script_dialogs.extend(report.alert_messages);
                     runtime = Some(page_runtime);
                 } else if is_image {
@@ -1710,13 +1784,16 @@ impl App {
                     self.pending_script_navigation =
                         resolve_url(&fetched.final_url, &target).or(Some(target));
                 }
+                if script_scroll.is_some() {
+                    self.pending_scroll_request = script_scroll;
+                }
                 let final_url = fetched.final_url.clone();
-                self.page = Some(LoadedPage {
-                    url: fetched.final_url,
+                self.page = Some(LoadedPage::new(
+                    fetched.final_url,
                     doc,
-                    truncated: fetched.body_truncated,
+                    fetched.body_truncated,
                     runtime,
-                });
+                ));
                 Some((final_url, title))
             }
             Err(e) => {
@@ -1881,6 +1958,19 @@ impl App {
 
     /// Generated content / opacity / text-transform fixture
     /// (--page cssgen).
+    /// CSS animations/transitions clock fixture (--page
+    /// cssanim). Pin a frame with CRABBY_BROWSER_ANIM_MS for
+    /// deterministic screenshot QA.
+    fn load_css_anim_demo_page(&mut self) {
+        self.load_fixture_page(CSS_ANIM_DEMO_HTML, CSS_ANIM_DEMO_URL);
+    }
+
+    /// Web Animations API fixture (--page webanim, Leap-22).
+    /// Pin a frame with CRABBY_BROWSER_ANIM_MS.
+    fn load_web_anim_demo_page(&mut self) {
+        self.load_fixture_page(WEB_ANIM_DEMO_HTML, WEB_ANIM_DEMO_URL);
+    }
+
     fn load_css_generated_demo_page(&mut self) {
         self.load_fixture_page(CSS_GENERATED_DEMO_HTML, CSS_GENERATED_DEMO_URL);
     }
@@ -1909,7 +1999,7 @@ impl App {
         self.load_fixture_page(MAP_SET_DEMO_HTML, MAP_SET_DEMO_URL);
     }
 
-    /// Service-worker fixture (--page sw, Leap-18): seeds an
+    /// Service-worker fixture (--page sw, Leap-18/19): seeds an
     /// in-memory registration + cache on the fixture origin
     /// (demo/render runs never open the profile, so nothing
     /// persists), then loads the fixture page whose script
@@ -1929,8 +2019,14 @@ impl App {
                     { headers: { 'Content-Type': 'text/plain' } })));\
               });\
               self.addEventListener('message', (e) => {\
-                if (e.source) { e.source.postMessage({ echo: e.data }); }\
-              });";
+                if (e.ports && e.ports[0]) {\
+                  e.ports[0].postMessage('hello from worker port');\
+                } else if (e.source) {\
+                  e.source.postMessage({ echo: e.data });\
+                }\
+              });\
+              const bc = new BroadcastChannel('crabby-sw-demo');\
+              bc.onmessage = (e) => { bc.postMessage('heard ' + e.data); };";
             if sw::sw_register(&request, source.to_string()).is_ok() {
                 sw::sw_install_succeeded(scope, false, false);
                 sw::sw_activate_succeeded(scope);
@@ -1973,14 +2069,12 @@ impl App {
         doc.load_webfonts();
         let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
         self.script_dialogs.extend(report.alert_messages);
+        if report.scroll_request.is_some() {
+            self.pending_scroll_request = report.scroll_request;
+        }
         doc.load_images();
         let title = doc.title.clone();
-        self.page = Some(LoadedPage {
-            url: url.to_string(),
-            doc,
-            truncated: false,
-            runtime: Some(runtime),
-        });
+        self.page = Some(LoadedPage::new(url.to_string(), doc, false, Some(runtime)));
         self.navigate_entry(NavEntry::new(url, title));
         self.session.active_mut().load_state = LoadState::Ready;
         self.status = "Demo fixture rendered by the engine slice (offline)".into();
@@ -2035,7 +2129,7 @@ impl App {
                     && typed.contains('#')
                     && strip_frag(&typed) == strip_frag(&current)
                 {
-                    self.navigate_link(&typed, None, &[]);
+                    self.navigate_link(&typed, None, None, &[]);
                     self.address_focused = false;
                     self.sync_address();
                     return;
@@ -2094,7 +2188,13 @@ impl App {
                 return;
             }
             self.script_nav_chain.push(target.clone());
-            self.pending_initiator = Some(self.session.active().current.url.clone());
+            let policy = self
+                .page
+                .as_ref()
+                .map(|page| page.doc.referrer_policy)
+                .unwrap_or_default();
+            self.pending_initiator =
+                Some((self.session.active().current.url.clone(), policy));
             self.following_script_nav = true;
             self.navigate_input(&target);
             self.following_script_nav = false;
@@ -2128,10 +2228,204 @@ impl App {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
         }
+        if outcome.scroll_request.is_some() {
+            self.pending_scroll_request = outcome.scroll_request.clone();
+        }
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
         }
         outcome
+    }
+
+    /// Leap-21: tick the page animation clock at the current
+    /// frame time and dispatch due animation/transition
+    /// events into the page realm (handlers may mutate the
+    /// DOM, which the following layout then paints; a class
+    /// change from a handler starts its transition on the
+    /// next tick). Returns the frame time for layout.
+    fn tick_animations(&mut self) -> f64 {
+        // Only the visible page clocks; a backgrounded page
+        // freezes (its epoch keeps running, so on return the
+        // clock reconciles in one tick, events coalesced).
+        if self.page_for_current().is_none() {
+            return self.page.as_ref().map(|p| p.anim_now_ms()).unwrap_or(0.0);
+        }
+        let now_ms = self.page.as_ref().map(|p| p.anim_now_ms()).unwrap_or(0.0);
+        // Screenshot QA pins the clock: step in 50ms frames
+        // from load to the pinned time, dispatching each
+        // frame's events before the next tick, exactly as the
+        // live loop would -- so handler class changes start
+        // their transitions and mid-transition frames paint.
+        let pinned = std::env::var("CRABBY_BROWSER_ANIM_MS").is_ok();
+        let steps: Vec<f64> = if pinned {
+            let mut steps = Vec::new();
+            let mut t = 0.0;
+            while t < now_ms && steps.len() < 2000 {
+                steps.push(t);
+                t += 50.0;
+            }
+            steps.push(now_ms);
+            steps
+        } else {
+            vec![now_ms]
+        };
+        for step_ms in steps {
+            let events = {
+                let Some(page) = self.page.as_mut() else {
+                    return now_ms;
+                };
+                if pinned && page.anim_seeded && step_ms < now_ms {
+                    continue;
+                }
+                // Adopt script animations created since the
+                // last frame (Leap-22) before ticking, so
+                // they sample into this frame's layout.
+                if let Some(runtime) = &page.runtime {
+                    let handles = runtime.web_animation_handles();
+                    page.anim.adopt_web_animations(&handles);
+                }
+                page.anim.tick(&page.doc, step_ms)
+            };
+            for event in events {
+                self.dispatch_anim_event(&event);
+            }
+            self.drain_web_animation_events(step_ms);
+        }
+        if pinned {
+            if let Some(page) = self.page.as_mut() {
+                page.anim_seeded = true;
+            }
+        }
+        if self.pending_script_navigation.is_some() {
+            self.follow_script_navigation();
+        }
+        now_ms
+    }
+
+    /// Dispatch one clock event into the page realm with the
+    /// AnimationEvent/TransitionEvent field shape.
+    fn dispatch_anim_event(&mut self, event: &AnimEvent) {
+        let detail = if event.kind.is_animation() {
+            vec![
+                (
+                    "animationName".to_string(),
+                    EventDetailValue::Str(event.name.clone()),
+                ),
+                (
+                    "elapsedTime".to_string(),
+                    EventDetailValue::Num(event.elapsed_ms / 1000.0),
+                ),
+                (
+                    "pseudoElement".to_string(),
+                    EventDetailValue::Str(String::new()),
+                ),
+            ]
+        } else {
+            vec![
+                (
+                    "propertyName".to_string(),
+                    EventDetailValue::Str(event.name.clone()),
+                ),
+                (
+                    "elapsedTime".to_string(),
+                    EventDetailValue::Num(event.elapsed_ms / 1000.0),
+                ),
+                (
+                    "pseudoElement".to_string(),
+                    EventDetailValue::Str(String::new()),
+                ),
+            ]
+        };
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let Some(runtime) = page.runtime.take() else {
+            return;
+        };
+        let (outcome, runtime) = dispatch_page_event_detailed(
+            &mut page.doc,
+            runtime,
+            Some(&event.path),
+            event.kind.event_type(),
+            None,
+            None,
+            &detail,
+        );
+        page.runtime = Some(runtime);
+        let page_url = page.url.clone();
+        self.script_dialogs.extend(outcome.alerts.iter().cloned());
+        if let Some(target) = &outcome.navigation {
+            self.pending_script_navigation =
+                resolve_url(&page_url, target).or_else(|| Some(target.clone()));
+        }
+        if outcome.scroll_request.is_some() {
+            self.pending_scroll_request = outcome.scroll_request.clone();
+        }
+        if let Some(first) = outcome.errors.first() {
+            self.status = format!("Script error: {first}");
+        }
+    }
+
+    /// Leap-22: dispatch queued script-animation
+    /// finish/cancel events (and settle finished promises)
+    /// into the page realm at the frame's timeline time.
+    /// Handlers may mutate the DOM or start new animations;
+    /// both paint on the following layout.
+    fn drain_web_animation_events(&mut self, step_ms: f64) {
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        if !page
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.has_web_animations())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(runtime) = page.runtime.take() else {
+            return;
+        };
+        let (outcome, runtime) = drain_page_animations(&mut page.doc, runtime, step_ms);
+        page.runtime = Some(runtime);
+        let page_url = page.url.clone();
+        self.script_dialogs.extend(outcome.alerts.iter().cloned());
+        if let Some(target) = &outcome.navigation {
+            self.pending_script_navigation =
+                resolve_url(&page_url, target).or_else(|| Some(target.clone()));
+        }
+        if outcome.scroll_request.is_some() {
+            self.pending_scroll_request = outcome.scroll_request.clone();
+        }
+        if let Some(first) = outcome.errors.first() {
+            self.status = format!("Script error: {first}");
+        }
+    }
+
+    /// Event-loop wake timeout: 16ms frame cadence while the
+    /// page clock has active-phase work, one wake at a long
+    /// delay's end, otherwise the idle 200ms poll.
+    fn animation_timeout(&self) -> Duration {
+        let Some(page) = self.page_for_current() else {
+            return Duration::from_millis(200);
+        };
+        let now_ms = page.anim_now_ms();
+        match page.anim.next_wakeup_ms(now_ms) {
+            Some(wake) => {
+                let wait = (wake - now_ms).clamp(1.0, 200.0);
+                Duration::from_millis(wait as u64)
+            }
+            None => Duration::from_millis(200),
+        }
+    }
+
+    /// A clock wake came due (timeout with no input event):
+    /// repaint so the next frame samples and dispatches.
+    fn animations_due(&self) -> bool {
+        let Some(page) = self.page_for_current() else {
+            return false;
+        };
+        page.anim.has_active(page.anim_now_ms())
     }
 
     fn dispatch_control(&mut self, control: &ControlHit, event: &str) -> DispatchOutcome {
@@ -2169,7 +2463,13 @@ impl App {
 
     /// Link click from a rendered page. Script/data links and
     /// other non-navigable schemes are refused, never run.
-    fn navigate_link(&mut self, url: &str, download: Option<String>, path: &[usize]) {
+    fn navigate_link(
+        &mut self,
+        url: &str,
+        download: Option<String>,
+        element_policy: Option<ReferrerPolicy>,
+        path: &[usize],
+    ) {
         // Page click handlers run first; preventDefault (or
         // `return false`) stops the navigation.
         if !path.is_empty() {
@@ -2204,7 +2504,14 @@ impl App {
             self.sync_address();
             return;
         }
-        self.pending_initiator = Some(self.session.active().current.url.clone());
+        let policy = element_policy.unwrap_or_else(|| {
+            self.page
+                .as_ref()
+                .map(|page| page.doc.referrer_policy)
+                .unwrap_or_default()
+        });
+        self.pending_initiator =
+            Some((self.session.active().current.url.clone(), policy));
         self.pending_download_attr = download;
         self.navigate_input(url);
         self.pending_initiator = None;
@@ -2563,6 +2870,7 @@ impl App {
             clear_cache();
             clear_web_storage();
             clear_service_workers();
+            crabby_browser::sw_drop_all_worker_realms();
             self.history.clear();
             self.session = Session::new();
             self.sync_stores();
@@ -2669,9 +2977,16 @@ impl App {
         }
     }
 
-    /// Click on a form widget. `fraction` is the click x within
-    /// the control (range thumbs).
-    fn apply_control(&mut self, control: &ControlHit, fraction: f32, anchor: Rect) {
+    /// Click on a form widget. `fraction`/`fraction_y` are the
+    /// click position within the control (range thumbs, image
+    /// submit coordinates).
+    fn apply_control(
+        &mut self,
+        control: &ControlHit,
+        fraction: f32,
+        fraction_y: f32,
+        anchor: Rect,
+    ) {
         if control.disabled {
             self.status = "That control is disabled".into();
             return;
@@ -2720,11 +3035,27 @@ impl App {
                 self.form_state.focused = Some(control.key.clone());
                 self.address_focused = false;
             }
-            ControlKind::Button { submit, reset } => {
+            ControlKind::Button {
+                submit,
+                reset,
+                image,
+            } => {
                 if *reset {
                     self.reset_form(control);
                 } else if *submit {
-                    self.submit_form(control);
+                    // Image buttons report the click point in
+                    // CSS px from the border box (control size
+                    // is zoomed document px).
+                    let image_click = if *image {
+                        let zoom = self.session.active().zoom.max(0.01);
+                        Some((
+                            (fraction.clamp(0.0, 1.0) * control.w / zoom) as i32,
+                            (fraction_y.clamp(0.0, 1.0) * control.h / zoom) as i32,
+                        ))
+                    } else {
+                        None
+                    };
+                    self.submit_form(control, image_click);
                 } else {
                     self.status = "Button clicked".into();
                 }
@@ -2799,7 +3130,7 @@ impl App {
     /// as the backend specifies. The shell used to rebuild
     /// entries itself and silently dropped hidden fields, sent
     /// select labels, and downgraded multipart to urlencoded.
-    fn submit_form(&mut self, control: &ControlHit) {
+    fn submit_form(&mut self, control: &ControlHit, image_click: Option<(i32, i32)>) {
         // Page submit handlers can cancel the submission.
         if let Some(info) = &control.form {
             if let Some(path) = self.form_path(info.index) {
@@ -2841,6 +3172,7 @@ impl App {
                 ControlKind::Radio => Some(FormControlKind::Radio),
                 ControlKind::Select { .. } => Some(FormControlKind::Select),
                 ControlKind::TextArea { .. } => Some(FormControlKind::Textarea),
+                ControlKind::Button { image: true, .. } => Some(FormControlKind::Image),
                 ControlKind::Button { submit: true, .. } => Some(FormControlKind::Submit),
                 ControlKind::Text { .. } | ControlKind::Range { .. } | ControlKind::Color => {
                     Some(FormControlKind::Text)
@@ -2873,6 +3205,7 @@ impl App {
                 ControlKind::Button { .. } => {
                     if widget.key == control.key {
                         submitter = Some(idx);
+                        form.controls[idx].image_click = image_click;
                     }
                 }
                 ControlKind::File { .. } => {
@@ -2888,10 +3221,9 @@ impl App {
         // the form's default button, as in browsers.
         if submitter.is_none() && !matches!(control.kind, ControlKind::Button { submit: true, .. })
         {
-            submitter = form
-                .controls
-                .iter()
-                .position(|c| c.kind == FormControlKind::Submit && !c.disabled);
+            submitter = form.controls.iter().position(|c| {
+                matches!(c.kind, FormControlKind::Submit | FormControlKind::Image) && !c.disabled
+            });
         }
         let problems = form.validate_for_submitter(submitter);
         if !problems.is_empty() {
@@ -2899,25 +3231,54 @@ impl App {
             return;
         }
         let notes = form.notes.clone();
-        let submission = match form.build_submission(submitter, None) {
+        let mut submission = match form.build_submission(submitter, None) {
             Ok(s) => s,
             Err(e) => {
                 self.status = format!("Form not submitted: {e}");
                 return;
             }
         };
+        // CSP form-action / sandbox allow-forms gate, with
+        // upgrade-insecure-requests rewriting http actions.
+        let document_url = page.doc.source_url.clone();
+        let document_policy = page.doc.referrer_policy;
+        match page
+            .doc
+            .csp
+            .check_form_action(&document_url, &hsts_upgraded_url(&submission.url))
+        {
+            Ok(url) => submission.url = url,
+            Err(e) => {
+                self.status = format!("Form not submitted: {e}");
+                return;
+            }
+        }
         match submission.method {
             FormMethod::Get => {
+                self.pending_initiator =
+                    Some((document_url.clone(), document_policy));
                 self.navigate_input(&submission.url);
+                self.pending_initiator = None;
             }
             FormMethod::Post => {
-                let request = HttpRequest::post(
+                let mut request = HttpRequest::post(
                     submission
                         .content_type
                         .as_deref()
                         .unwrap_or("application/x-www-form-urlencoded"),
                     submission.body,
                 );
+                // Browsers send Origin on form POSTs.
+                request.origin = origin_of(&document_url);
+                request.credentials = CredentialsMode::Include;
+                request.referrer_url = Some(document_url.clone());
+                request.referrer_policy = Some(document_policy);
+                self.pending_document_referrer = referrer_header(
+                    document_policy,
+                    &document_url,
+                    &submission.url,
+                )
+                .unwrap_or_default();
                 let fetched = fetch_request(&submission.url, &request);
                 if let Some((final_url, title)) =
                     self.load_fetched(fetched, &submission.url, "Form submission")
@@ -3205,8 +3566,9 @@ impl App {
             Action::Link {
                 url,
                 download,
+                referrer_policy,
                 path,
-            } => self.navigate_link(&url, download, &path),
+            } => self.navigate_link(&url, download, referrer_policy, &path),
             Action::Home => self.navigate_input(InternalPage::Start.url()),
             Action::AddressFocus => {
                 self.address_focused = true;
@@ -3421,6 +3783,7 @@ impl App {
                     }
                     if sel.service_workers {
                         clear_service_workers();
+                        crabby_browser::sw_drop_all_worker_realms();
                     }
                     let report = apply_clear(
                         sel,
@@ -7388,9 +7751,13 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         page.doc.set_media_env(viewport.0, viewport.1, dark);
         page.doc.set_media_resolution(zoom);
     }
+    // Leap-21: advance the animation clock and dispatch due
+    // events before layout, so this frame paints sampled
+    // values and handler mutations together.
+    let anim_now_ms = app.tick_animations();
     let (layout, webfonts) = {
         let page = app.page_for_current().unwrap();
-        let layout = layout_document_viewport_with_scroll(
+        let layout = layout_document_animated(
             &page.doc,
             canvas.width(),
             canvas.height(),
@@ -7401,6 +7768,8 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             },
             &app.form_state,
             &app.scroll_state,
+            &page.anim,
+            anim_now_ms,
         );
         (layout, page.doc.webfonts.clone())
     };
@@ -7423,6 +7792,34 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             app.status = format!("Anchor #{fragment} not found on this page");
         }
     }
+    // Programmatic scroll (window.scrollTo / scrollIntoView /
+    // scrollTop=) applies against this layout, then the same
+    // clamp below bounds it -- a propagated `hidden` axis
+    // locks at 0, exactly as browsers refuse the scroll.
+    if let Some(request) = app.pending_scroll_request.take() {
+        match request {
+            ScrollRequest::To { x, y } => {
+                app.page_scroll_x = x as f32 * zoom;
+                app.page_scroll = y as f32 * zoom;
+            }
+            ScrollRequest::IntoView { path, block } => {
+                if let Some(y) = layout.element_y(&path) {
+                    app.page_scroll = match block.as_str() {
+                        "center" => y - canvas.height() / 2.0,
+                        // Element height is not in the offset
+                        // table; end aligns near the bottom.
+                        "end" => y - canvas.height() + 40.0 * zoom,
+                        "nearest"
+                            if y >= app.page_scroll && y < app.page_scroll + canvas.height() =>
+                        {
+                            app.page_scroll
+                        }
+                        _ => y,
+                    };
+                }
+            }
+        }
+    }
     // Root overflow propagation decides whether the page
     // itself may scroll on each axis: a propagated `hidden`
     // (or `clip`, interpreted as `hidden`) locks the axis at
@@ -7435,6 +7832,13 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     app.page_scroll_x = app.page_scroll_x.clamp(0.0, max_scroll_x);
     let scroll = app.page_scroll;
     let scroll_x = app.page_scroll_x;
+    // Keep the page realm's scrollX/scrollY in sync with the
+    // clamped shell position (wheel/keyboard/programmatic).
+    if let Some(page) = &mut app.page {
+        if let Some(runtime) = &mut page.runtime {
+            runtime.set_scroll((scroll_x / zoom) as f64, (scroll / zoom) as f64);
+        }
+    }
     let ox = canvas.x() - scroll_x;
     let oy = canvas.y() - scroll;
     app.page_scroll_boxes = layout
@@ -7694,6 +8098,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             Action::Link {
                 url: link.url.clone(),
                 download: link.download.clone(),
+                referrer_policy: link.referrer_policy,
                 path: link.path.clone(),
             },
         );
@@ -9682,7 +10087,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry] [--width PX] [--height PX]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry] [--width PX] [--height PX]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -9777,6 +10182,8 @@ fn apply_page(app: &mut App, page: &str) {
         "sw" => app.load_sw_demo_page(),
         "mediaqueries" => app.load_media_queries_demo_page(),
         "cssgen" => app.load_css_generated_demo_page(),
+        "cssanim" => app.load_css_anim_demo_page(),
+        "webanim" => app.load_web_anim_demo_page(),
         "a11y-focus" => {
             app.navigate_input(InternalPage::Start.url());
             app.a11y_focus_pending = true;
@@ -10451,7 +10858,7 @@ fn main() {
     let (mut w, mut h) = window.size();
     let mut dirty = true;
     loop {
-        match window.next_event(Duration::from_millis(200)) {
+        match window.next_event(app.animation_timeout()) {
             Some(Event::Close) => {
                 app.save_profile_on_exit();
                 break;
@@ -10633,7 +11040,12 @@ fn main() {
                     } else {
                         0.0
                     };
-                    app.apply_control(&control, fraction, rect);
+                    let fraction_y = if rect.height() > 0.0 {
+                        (pt.y - rect.y()) / rect.height()
+                    } else {
+                        0.0
+                    };
+                    app.apply_control(&control, fraction, fraction_y, rect);
                     dirty = true;
                     // fall through to redraw below
                 } else {
@@ -10901,7 +11313,7 @@ fn main() {
                                 app.navigate_input(&input);
                             } else if let Some(control) = app.focused_control() {
                                 if matches!(control.kind, ControlKind::Text { .. }) {
-                                    app.submit_form(&control);
+                                    app.submit_form(&control, None);
                                 } else if matches!(control.kind, ControlKind::TextArea { .. }) {
                                     let mut value = control.value.clone();
                                     value.push('\n');
@@ -11009,6 +11421,13 @@ fn main() {
                         },
                         _ => dirty = false,
                     }
+                }
+            }
+            None => {
+                // Clock wake: an animation/transition frame is
+                // due even though no input arrived.
+                if app.animations_due() {
+                    dirty = true;
                 }
             }
             _ => {}

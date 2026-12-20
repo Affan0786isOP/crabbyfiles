@@ -179,9 +179,8 @@ lines directly (`deps::signed_install_blockers` in
 installed at their minimum and conflicts absent, otherwise
 the install refuses and names what to install/uninstall
 first. GUI wiring (detail-page relation display, GUI install
-gate) and bus registration are still owed; no optional or
-recommended dependencies and no version ranges beyond a
-minimum. Agent `health` verb reports catalog/install counts,
+gate) and bus registration are still owed; optional/recommended and ranged relations are Leap-19/20
+(below). Agent `health` verb reports catalog/install counts,
 update/revocation state and honest blockers (no pinned key / no
 verified manifest / expired manifest). Manifest validation caps
 aggregate artifact bytes (32 GiB), artifact URL length, and
@@ -210,7 +209,7 @@ facts panel shows the same plan state (verified-manifest
 pinned or honestly blocked); bus registration is still
 owed. Nothing is downloaded, copied or installed.
 
-## Install transaction journal + recovery (Leap-16)
+## Install transaction journal + recovery (Leap-16, GUI Leap-17)
 
 `src/txn.rs`: `begin_install` durably journals a pending
 install (`install-txn.txt`: app, from/to versions, pinned
@@ -223,9 +222,269 @@ installed artifact verifies against the pinned hash (records
 state), rolls back only the partial to-version when it is
 missing/corrupt, clears an already-recorded journal, and
 refuses (journal kept) on a malformed journal or a third
-recorded version. One transaction at a time. GUI install
-path wiring to begin/commit is still owed; nothing downloads
-or executes.
+recorded version. One transaction at a time. Leap-17 wired
+the GUI: verified installs/updates/rollbacks begin the
+journal before the worker starts (a pending journal refuses
+a new install), commit only after the recorded state saves
+(a failed save keeps the journal for roll-forward), abort on
+failure/cancel when nothing recoverable landed
+(`abort_install` refuses when verified bytes did land, and
+the GUI then recovers instead), and GUI load runs recovery
+before reading state, surfacing the outcome in the status
+line. The CLI `--download --install-dir` path installs into
+an arbitrary root without recording store state, so it does
+not journal. Nothing executes an installer.
+
+## Version ranges and optional dependencies (BOS refill)
+
+`src/version_range.rs` adds the layer the signed relations
+stopped short of: npm-style version ranges (comparators,
+partial/wildcard, caret/tilde with the 0.x rules, hyphen
+ranges, `||` unions, the prerelease gate) and a pure
+optional/recommended dependency planner over verified offers
+(required blocks, recommended skips with a named reason,
+optional only on opt-in, conflicts/cycles handled, download
+budget drops optional then recommended and never required).
+Signed ranged lines and GUI wiring landed in Leap-19
+(below); unified batch resolution landed in Leap-20
+(below); bus wiring is still owed. Nothing here downloads
+or installs.
+
+## Conditional fetch, mirrors, retryable errors (Leap-18)
+
+The gated update check (`check_remote_updates_gated_report`,
+CLI `--check-updates` prints the source label) now sends
+ETag/Last-Modified validators persisted in
+`manifest-validators.txt` next to the cache, bound to the
+exact URL (validators are dropped when a redirect changes
+host). A 304 reuses the cache only after its signature
+re-verifies and the channel/freshness/anti-rollback gates
+pass; a missing/corrupt cache after a 304 triggers one
+unconditional refetch. Mirror manifest URLs
+(`CRABBY_STORE_MANIFEST_MIRRORS`, comma-separated, debug
+fixture only like the primary env pair; at most 4, each
+secure-URL validated, never the primary itself) are tried
+in order only on network or retryable (429/503/5xx)
+failures — a signature failure, malformed manifest, or
+gate refusal is a hard stop and never shops mirrors for a
+manifest that passes. Transient HTTP statuses surface as
+typed `RemoteError::Retryable` with the server's
+`Retry-After` delta-seconds when parseable; there is no
+hidden retry loop, the update scheduler decides. Agent
+facade `remote_status` reports the host-supplied config
+(primary, mirrors, source label, blockers) read-only with
+no network; bus registration is still owed. Still no
+production server or pinned key: mirrors/validators only
+matter once a host configures a real manifest URL.
+
+## Signed ranged relations + GUI wiring (Leap-19)
+
+The signed manifest now carries ranged relations:
+`range-depends: <app>|<dependency>|<required|recommended|optional>|<range>`
+inside the signed canonical bytes, range in canonical
+signed encoding (comparators joined by `,`, alternatives
+by `;`, e.g. `>=1.2.3,<2.0.0`; non-canonical spellings
+refused at parse). Emitted only when set, so pre-Leap-19
+manifests keep byte-identical bytes; stripping, weakening
+the kind, or widening the range breaks the signature. One
+relation per target (a plain `depends:` or `conflicts:` on
+the same app is refused as ambiguous), at most 64 per app.
+Required ranged relations gate single-app installs
+(`signed_install_blockers`, so GUI/agent install plans
+refuse with the range named); recommended/optional never
+block a single install and feed `plan_optional` via
+`ranged_relations_from_manifest`. The detail facts panel
+shows a Signed relations row (verified-manifest pinned or
+honestly unavailable, install-gate state included, also in
+the semantic label). Bus registration is still owed;
+nothing here downloads or installs.
+
+## Unified batch resolution (Leap-20)
+
+`deps::resolve_install_full` closes the gap Leap-19 left:
+the batch resolver now honours signed ranged relations, not
+just the single-app install gate. Required ranges pull their
+target into the ordered plan and block when the version that
+would be present (installed-satisfied or offered) falls
+outside the range, including forcing an update when the
+installed build is outside and the offer is inside (a
+would-be downgrade still blocks). Recommended relations are
+included when they and their own plain/ranged requirements
+resolve cleanly, and skipped with a named reason otherwise —
+a broken recommendation never blocks the app that
+recommended it. Optional relations need caller opt-in; a
+download budget drops optional then recommended inclusions
+and blocks when required downloads alone exceed it. Caller
+ranged relations merge with signed ones union-style
+(`merge_ranged_relations`): add/tighten, never drop/weaken.
+Wired into `--resolve-install` (`--range-depends
+app:dep:kind:range`, `--opt-in`, `--no-recommended`,
+`--budget-bytes`, skipped lines printed), `--offline-bundle`
+(same flags; skipped recommendations are bundle warnings),
+the agent facade (`resolve_plan` now applies signed ranged
+relations; `resolve_plan_full` takes caller relations +
+policy and returns skipped reasons), and the unified update
+plan (required ranges gate/pull; recommended/optional are
+not pulled into an update). Bus registration is still owed;
+the resolver itself downloads/installs nothing.
+
+## Batch install execution (Leap-21)
+
+Agent facade `install_batch` executes the unified plan:
+control + confirmation, resolution must proceed, then the
+whole batch is preflighted before any state change —
+exactly one artifact per non-satisfied app (missing,
+duplicate and extra artifacts refuse), each size+SHA-256
+verified against the signed manifest, revoked/expired/
+downgrade/rollout-deferred entries refuse — so a bad
+artifact late in the order cannot strand earlier installs.
+Execution installs dependencies first through the single-app
+`install` path (signed relations re-checked against the
+now-installed set); already-satisfied apps need no artifact;
+skipped recommendations/optionals ride in the report. A
+mid-batch state-machine refusal names what already
+installed. This drives the verified state machine like
+single installs; on-disk staging stays with the GUI/CLI
+verified-download path, and bus registration is still owed.
+
+## Dependency-aware uninstall (Leap-22)
+
+`deps::plan_uninstall` is the mirror of resolution:
+removing an app that installed dependents require (plain
+signed/caller `depends:` or ranged `required`) blocks with
+each dependent named, unless the caller opts into cascade,
+which pulls dependents in transitively. Removal order is
+dependents first (alphabetical tie-break); a dependency
+cycle inside the removal set, a duplicate request, and a
+not-installed request block. Orphaned dependencies (nothing
+remaining requires them) are named in `kept_orphans` and
+only removed with explicit opt-in, iterated so removing an
+orphan can orphan its own requirements; recommended/
+optional relations a remaining app holds on a removed app
+warn instead of blocking. Agent facade `uninstall_plan`
+(read-only) and `uninstall_batch` (control + confirmation,
+whole batch preflighted against catalog + installed
+versions before anything is removed, dependents-first
+execution); single `uninstall` now refuses while installed
+dependents require the app when a verified manifest is
+loaded, and the GUI detail uninstall refuses the same way
+with the dependents named. CLI `--uninstall-plan --request
+<app-id>... [--cascade-dependents] [--remove-orphans]`
+reuses the `--depends`/`--range-depends`/`--manifest-file`/
+`--installed` inputs and is plan-only. Bus registration is
+still owed; on-disk artifact removal stays with the GUI
+verified path, the agent drives the state machine.
+
+## On-disk batch uninstall execution (Leap-23)
+
+`src/uninstall_exec.rs` executes the Leap-22 plan against a
+real store home (CLI `--uninstall-execute --request <app>...
+[--cascade-dependents] [--remove-orphans] [--depends ...]
+[--range-depends ...] [--manifest-file ... --pubkey ...]
+[--home <dir>]`): the plan is computed from persisted state
+(caller `--installed` overrides are refused), blockers touch
+nothing, preflight refuses the whole batch on a symlinked
+target directory, unknown files in a target directory, a
+pending install transaction, or a pending uninstall journal.
+A journal (`uninstall-txn.txt`, fingerprint-checked, atomic +
+fsynced) records the ordered removal set before the first
+deletion; artifacts are removed dependents-first (artifact +
+marker only), records dropped, state saved once, journal
+cleared last. `--recover-uninstalls` rolls a pending journal
+forward, or refuses with the journal kept when the installed
+version drifted from the journal (reinstalled meanwhile).
+Superseded versions and staged copies of removed apps are
+kept and counted for the library reclaim decision. (Leap-25
+gave the agent facade a store home, below.) GUI batch
+uninstall and bus registration are still owed. Nothing
+executes an uninstaller binary.
+
+## On-disk batch install execution (Leap-24)
+
+`src/install_exec.rs` executes the Leap-20 unified plan
+against a real store home from local artifact files (CLI
+`--install-batch-execute --request <app>...
+--manifest-file <signed manifest> --pubkey <64 hex>
+--artifact <app>=<local-file>... [--depends ...]
+[--range-depends ...] [--opt-in ...] [--no-recommended]
+[--budget-bytes <n>] [--home <dir>]`): the plan is computed
+from persisted state (caller `--installed` overrides are
+refused), and the whole batch is preflighted before anything
+moves — exactly one artifact per app to install, each
+size+SHA-256 verified against the signed entry, no symlinked
+or unknown-file target directories, no mismatched bytes
+already at a target, known disk-space shortfall refuses, and
+any pending install/uninstall journal refuses. A journal
+(`install-batch-txn.txt`, fingerprint-checked, atomic +
+fsynced) records the ordered install set with pinned hashes
+before the first artifact moves; execution stages + installs
+dependencies first through the verified paths, records each
+install, saves state once, clears the journal last.
+Already-satisfied apps need no artifact; skipped
+recommendations/optionals ride in the report.
+`--recover-install-batch` rolls a pending journal forward
+when every item is recorded or its artifact verifies against
+the journal pin, otherwise rolls the unrecorded items back
+(the batch lands whole or not at all), and refuses with the
+journal kept on version drift, a recorded item whose
+artifact no longer verifies, or unknown files in a rollback
+target. GUI batch install and bus registration are still
+owed. Nothing downloads or executes an installer.
+
+## Agent on-disk batch verbs + GUI batch recovery (Leap-25)
+
+`AgentApi::with_store_home` binds the facade to a real store
+home. Four control verbs then run the journaled executors
+under the usual gate/confirmation/audit:
+`install_batch_on_disk` (host-supplied artifact *files*,
+re-hashed against the verified manifest; refuses without a
+home, a verified manifest, or on an expired manifest;
+Leap-26 also refuses a partial staged-rollout wave (wave
+bucketing stays with the host GUI path);
+signed relations always apply, caller relations may only
+add/tighten), `uninstall_batch_on_disk` (no signing key
+needed — it removes, never trusts new bytes), and
+`recover_install_batch_on_disk` / `recover_uninstalls_on_disk`
+(no journal is a clean no-op; drift refuses with the journal
+kept). After each, the in-memory state machine re-syncs from
+persisted state (disk is the truth; transient states do not
+survive). `actions()` reports the missing piece (home /
+manifest / key / confirmation) per verb. Without a home the
+verbs refuse and the in-memory verbs are unaffected.
+
+The GUI now recovers all three journals at startup (single
+install, install batch, uninstall batch) before reading
+state, naming the recovery in the status line. More than
+one pending journal recovers none and keeps all for a human
+decision (executors refuse while another journal is pending,
+so multiples were not written by them). Still owed: GUI
+batch install/uninstall dialogs (artifact picking), bus
+registration.
+
+Version ranges also intersect: `VersionRange::intersect`
+cross-products the alternatives and intersects the
+prerelease gates explicitly (merging `>=1.0.0` with
+`>=2.0.0-beta <2.0.0` does not start admitting
+`2.0.0-beta.1`), refuses cross products past the documented
+caps, and reports `is_signable()` when the gate restriction
+would be lost in signed text. `max_satisfying` /
+`min_satisfying` pick from a candidate catalog and
+`explain_mismatch` names the failing comparators (or the
+prerelease gate) of the closest alternative. Ranges also
+decide emptiness exactly (`is_empty`, by candidate
+construction per alternative — bounds, `=` pins, `!=`
+exclusions and the prerelease gate all accounted for, so
+`>=1.0.0 <1.0.1 !=1.0.0` is empty because the filling
+prereleases are gate-excluded), simplify without changing
+meaning (`simplify`: empty alternatives dropped, strongest
+bounds and in-interval exclusions kept, gate triples kept
+via a carrier comparator so parsed ranges stay signable,
+an empty range becoming explicit `>=0.0.0 <0.0.0`), and
+union (`union`, capped alternatives, refused rather than
+truncated). Empty required ranges are named as admitting
+no version at all in the optional planner, the signed
+single-install gate, and batch resolution blockers, instead
+of blaming the offered/installed build.
 
 ## Tests
 

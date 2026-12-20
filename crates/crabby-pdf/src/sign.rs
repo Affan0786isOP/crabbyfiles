@@ -71,8 +71,8 @@ use std::fmt;
 
 use crate::annotations::PageRect;
 use crate::bake::{
-    existing_annots, fmt_num, page_height, parse_objects, parse_ref, pdf_string, strip_annots,
-    trailer_carry_forward, trailer_value,
+    existing_annots, fmt_num, page_height, parse_objects, parse_ref, pdf_string, prev_xref,
+    strip_annots, trailer_carry_forward, trailer_value,
 };
 use crate::scan::scan;
 
@@ -498,9 +498,9 @@ fn dict_span(text: &str, start: usize) -> Option<(usize, usize)> {
 /// `/SigFlags 3`. `dict` is the dict text including `<< >>`.
 fn merge_acroform_dict(dict: &str, widget: u32) -> Result<String> {
     let mut out = dict.to_string();
-    match out.find("/Fields") {
-        Some(at) => {
-            let after = out[at + "/Fields".len()..].trim_start();
+    match crate::scan::find_key_span(&out, "/Fields") {
+        Some((_, end)) => {
+            let after = out[end..].trim_start();
             if !after.starts_with('[') {
                 return err("existing /AcroForm /Fields is not a direct array; refusing to merge");
             }
@@ -532,11 +532,11 @@ fn merge_acroform_dict(dict: &str, widget: u32) -> Result<String> {
             out.insert_str(at, &format!(" /Fields [{widget} 0 R] "));
         }
     }
-    match out.find("/SigFlags") {
-        Some(at) => {
-            let rest = &out[at + "/SigFlags".len()..];
+    match crate::scan::find_key_span(&out, "/SigFlags") {
+        Some((_, end)) => {
+            let rest = &out[end..];
             let skipped = rest.len() - rest.trim_start().len();
-            let num_start = at + "/SigFlags".len() + skipped;
+            let num_start = end + skipped;
             let num_len = out[num_start..]
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
@@ -574,16 +574,8 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
     if trailer_value(data, "Encrypt").is_some() {
         return err("encrypted PDF: refusing to sign");
     }
-    let text = String::from_utf8_lossy(data);
-    let prev_xref: u64 = text
-        .rfind("startxref")
-        .and_then(|at| {
-            text[at + "startxref".len()..]
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-        })
-        .ok_or_else(|| SignError("no startxref found".into()))?;
+    let prev_xref: u64 =
+        prev_xref(data).ok_or_else(|| SignError("no usable startxref found".into()))?;
     let root = trailer_value(data, "Root")
         .and_then(|v| parse_ref(&v))
         .ok_or_else(|| SignError("no /Root in trailer".into()))?;
@@ -609,7 +601,7 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
         .clone();
 
     // Duplicate field names would make the new field ambiguous.
-    let has_acroform = catalog.contains("/AcroForm");
+    let has_acroform = crate::scan::has_name_token(&catalog, "AcroForm");
     match crate::forms::parse_form(data) {
         Ok(form) => {
             if form.fields.iter().any(|f| f.name == req.field_name) {
@@ -724,11 +716,11 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
         ),
         None => return err("page dictionary is not a << >> dict"),
     };
-    write_obj(&mut out, page_obj, new_page.as_bytes());
+    write_obj(&mut out, page_obj, &crate::scan::latin1_bytes(&new_page));
 
     // Catalog / AcroForm.
-    if let Some(at) = catalog.find("/AcroForm") {
-        let after = catalog[at + "/AcroForm".len()..].trim_start();
+    if let Some((_, end)) = crate::scan::find_key_span(&catalog, "/AcroForm") {
+        let after = catalog[end..].trim_start();
         if after.starts_with("<<") {
             let dict_start = catalog.len() - after.len();
             let (_, dict_end) = dict_span(&catalog, dict_start)
@@ -740,14 +732,14 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
                 merged,
                 &catalog[dict_end..]
             );
-            write_obj(&mut out, root, new_catalog.as_bytes());
+            write_obj(&mut out, root, &crate::scan::latin1_bytes(&new_catalog));
         } else if let Some(acro_obj) = parse_ref(after) {
             let acro_dict = objects
                 .get(&acro_obj)
                 .ok_or_else(|| SignError("AcroForm object not found".into()))?
                 .clone();
             let merged = merge_acroform_dict(&acro_dict, widget_obj)?;
-            write_obj(&mut out, acro_obj, merged.as_bytes());
+            write_obj(&mut out, acro_obj, &crate::scan::latin1_bytes(&merged));
         } else {
             return err("existing /AcroForm is neither a dict nor a reference; refusing to merge");
         }
@@ -760,7 +752,7 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
             ),
             None => return err("catalog is not a << >> dict"),
         };
-        write_obj(&mut out, root, new_catalog.as_bytes());
+        write_obj(&mut out, root, &crate::scan::latin1_bytes(&new_catalog));
     }
 
     // Xref section + trailer chaining to the previous revision.
@@ -1003,20 +995,75 @@ const MAX_BYTERANGE_TOKENS: usize = 4096;
 /// prefix/suffix scan per token is quadratic.
 const SIGNATURE_OBJECT_WINDOW: usize = 4 * 1024 * 1024;
 
-fn find_signatures(data: &[u8]) -> Vec<([usize; 4], (usize, usize))> {
+/// `(signatures, truncated)`: `truncated` when a cap stopped
+/// the scan while more `/ByteRange` tokens remained, so the
+/// caller reports the unverified remainder instead of
+/// presenting a capped prefix as every signature.
+/// Next `/name` name token at/after `from`, any `#xx`
+/// spelling (`/Byte#52ange` is `/ByteRange`): (start, end).
+/// A raw substring search reads an escaped signature
+/// dictionary as an unsigned document. Comparison is
+/// allocation-free unless the token actually contains `#`.
+fn find_name_token(data: &[u8], from: usize, name: &str) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i < data.len() {
+        if data[i] != b'/' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let name_start = i;
+        while i < data.len()
+            && !data[i].is_ascii_whitespace()
+            && !matches!(
+                data[i],
+                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+            )
+        {
+            i += 1;
+        }
+        let token = &data[name_start..i];
+        if token == name.as_bytes()
+            || (token.contains(&b'#')
+                && crate::scan::unescape_name(&String::from_utf8_lossy(token)) == name)
+        {
+            return Some((start, i));
+        }
+    }
+    None
+}
+
+/// Total window-scan work allowed while locating signature
+/// dictionaries. Each `/ByteRange` token otherwise rescans
+/// up to three 4 MiB windows (endobj, object start,
+/// /Contents), so a few hundred planted tokens after
+/// megabytes of filler are quadratic CPU. Legitimate
+/// signatures charge only the short distances to their
+/// object bounds; past the budget the remainder is reported
+/// unverified instead of grinding through it.
+const MAX_SIGNATURE_SCAN_WORK: usize = 64 * 1024 * 1024;
+
+fn find_signatures(data: &[u8]) -> (Vec<([usize; 4], (usize, usize))>, bool) {
     let mut found = Vec::new();
     let mut search_from = 0;
     let mut tokens = 0usize;
+    let mut work = 0usize;
+    let mut budget_exhausted = false;
     while found.len() < MAX_SIGNATURES && tokens < MAX_BYTERANGE_TOKENS {
-        let Some(rel) = find_subslice(&data[search_from..], b"/ByteRange") else {
+        let Some((at, token_end)) = find_name_token(data, search_from, "ByteRange") else {
             break;
         };
         tokens += 1;
-        let at = search_from + rel;
-        search_from = at + "/ByteRange".len();
-        let rest = &data[at + "/ByteRange".len()..];
+        search_from = token_end;
+        let rest = &data[token_end..];
         let rest_text = String::from_utf8_lossy(&rest[..rest.len().min(200)]);
-        let Some(open) = rest_text.find('[') else {
+        // The array must be the value, not some later array in
+        // the dictionary salvaged past a non-array value.
+        let Some(open) = rest_text
+            .find('[')
+            .filter(|&at| rest_text[..at].trim().is_empty())
+        else {
             continue;
         };
         let Some(close) = rest_text.find(']') else {
@@ -1043,34 +1090,57 @@ fn find_signatures(data: &[u8]) -> Vec<([usize; 4], (usize, usize))> {
         let obj_end = find_subslice(&data[at..window_end], b"endobj")
             .map(|r| at + r)
             .unwrap_or(window_end);
+        work = work.saturating_add(obj_end - at);
         let window_start = at.saturating_sub(SIGNATURE_OBJECT_WINDOW);
-        let obj_start = data[window_start..at]
+        let obj_start_found = data[window_start..at]
             .windows(4)
             .rposition(|w| w == b" obj")
-            .map(|p| window_start + p + 4)
-            .unwrap_or(window_start);
-        let contents_at =
-            find_subslice(&data[obj_start..obj_end], b"/Contents").map(|r| obj_start + r);
-        let Some(contents_at) = contents_at else {
+            .map(|p| window_start + p + 4);
+        work = work.saturating_add(match obj_start_found {
+            Some(start) => at + 4 - start,
+            None => at - window_start,
+        });
+        let obj_start = obj_start_found.unwrap_or(window_start);
+        let contents = find_name_token(&data[..obj_end], obj_start, "Contents");
+        work = work.saturating_add(match contents {
+            Some((contents_at, _)) => contents_at - obj_start,
+            None => obj_end - obj_start,
+        });
+        if work > MAX_SIGNATURE_SCAN_WORK {
+            budget_exhausted = true;
+            break;
+        }
+        let Some((_contents_at, contents_end)) = contents else {
             continue;
         };
-        let after = &data[contents_at + "/Contents".len()..obj_end];
-        let Some(lt) = after.iter().position(|&b| b == b'<') else {
+        let after = &data[contents_end..obj_end];
+        // The hex string must be the value, not a later `<...>`
+        // salvaged past a non-string /Contents.
+        let Some(lt) = after
+            .iter()
+            .position(|&b| b == b'<')
+            .filter(|&at| after[..at].iter().all(|b| b.is_ascii_whitespace()))
+        else {
             continue;
         };
         if after.get(lt + 1) == Some(&b'<') {
             continue; // a dict, not a hex string
         }
-        let hex_start = contents_at + "/Contents".len() + lt + 1;
+        let hex_start = contents_end + lt + 1;
         let Some(gt) = data[hex_start..obj_end].iter().position(|&b| b == b'>') else {
             continue;
         };
-        found.push((
-            [numbers[0], numbers[1], numbers[2], numbers[3]],
-            (hex_start, hex_start + gt),
-        ));
+        // A duplicate /ByteRange key naming the same Contents
+        // is one signature, not two reports.
+        let span = (hex_start, hex_start + gt);
+        if !found.iter().any(|(_, existing)| *existing == span) {
+            found.push(([numbers[0], numbers[1], numbers[2], numbers[3]], span));
+        }
     }
-    found
+    let truncated = budget_exhausted
+        || ((found.len() >= MAX_SIGNATURES || tokens >= MAX_BYTERANGE_TOKENS)
+            && find_name_token(data, search_from, "ByteRange").is_some());
+    (found, truncated)
 }
 
 /// Decode a PDF hex string strictly: hex digits and
@@ -1109,8 +1179,25 @@ pub fn verify_pdf_signatures(data: &[u8]) -> Result<Vec<SignatureReport>> {
         return err("not a PDF file");
     }
     let mut reports = Vec::new();
-    for (byte_range, (hex_start, hex_end)) in find_signatures(data) {
+    let (signatures, truncated) = find_signatures(data);
+    for (byte_range, (hex_start, hex_end)) in signatures {
         reports.push(verify_one(data, byte_range, hex_start, hex_end));
+    }
+    if truncated {
+        reports.push(SignatureReport {
+            byte_range: [0; 4],
+            covers_whole_file: false,
+            signer_name: None,
+            signing_time_unix: None,
+            digest_matches: false,
+            signature_valid: false,
+            certificate_self_signed: false,
+            unsupported: Some(format!(
+                "more than {MAX_SIGNATURES} signatures (or {MAX_BYTERANGE_TOKENS} \
+                 /ByteRange tokens, or the signature scan work budget was \
+                 exhausted): the remainder was not verified"
+            )),
+        });
     }
     Ok(reports)
 }
@@ -1577,7 +1664,7 @@ mod tests {
 
         // Flip a hex digit inside the CMS value.
         let mut tampered = signed.clone();
-        let (_, (hex_start, _)) = find_signatures(&tampered)[0];
+        let (_, (hex_start, _)) = find_signatures(&tampered).0[0];
         let digit = &mut tampered[hex_start + 400];
         *digit = if *digit == b'0' { b'1' } else { b'0' };
         let report = &verify_pdf_signatures(&tampered).unwrap()[0];
@@ -1708,7 +1795,7 @@ mod tests {
     #[test]
     fn dump_signed_sample_for_external_tools() {
         let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
-        let (byte_range, (hex_start, hex_end)) = find_signatures(&signed)[0];
+        let (byte_range, (hex_start, hex_end)) = find_signatures(&signed).0[0];
         let cms = decode_hex(&signed[hex_start..hex_end]).unwrap();
         let (_, cms_len) = read_tlv(&cms).unwrap();
         let mut content = signed[byte_range[0]..byte_range[0] + byte_range[1]].to_vec();
@@ -1730,7 +1817,7 @@ mod tests {
     /// leaves it). ByteRange is unchanged because Contents is
     /// exactly the excluded gap.
     fn replace_contents(signed: &[u8], cms: &[u8]) -> Vec<u8> {
-        let (_, (hex_start, hex_end)) = find_signatures(signed)[0];
+        let (_, (hex_start, hex_end)) = find_signatures(signed).0[0];
         let mut hex: String = cms.iter().map(|b| format!("{b:02x}")).collect();
         assert!(hex.len() <= hex_end - hex_start);
         hex.push_str(&"0".repeat(hex_end - hex_start - hex.len()));
@@ -1740,7 +1827,7 @@ mod tests {
     }
 
     fn signed_cms(signed: &[u8]) -> Vec<u8> {
-        let (_, (hex_start, hex_end)) = find_signatures(signed)[0];
+        let (_, (hex_start, hex_end)) = find_signatures(signed).0[0];
         let cms = decode_hex(&signed[hex_start..hex_end]).unwrap();
         let (_, len) = read_tlv(&cms).unwrap();
         cms[..len].to_vec()
@@ -1794,7 +1881,7 @@ mod tests {
     #[test]
     fn hostile_truncation_sweep_never_valid() {
         let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
-        let (_, (hex_start, hex_end)) = find_signatures(&signed)[0];
+        let (_, (hex_start, hex_end)) = find_signatures(&signed).0[0];
         let mut lengths: Vec<usize> = (0..signed.len()).step_by(61).collect();
         lengths.extend([
             5,
@@ -1890,7 +1977,7 @@ mod tests {
     #[test]
     fn hostile_contents_encoding_is_refused() {
         let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
-        let (_, (hex_start, hex_end)) = find_signatures(&signed)[0];
+        let (_, (hex_start, hex_end)) = find_signatures(&signed).0[0];
         let cms_len = signed_cms(&signed).len();
         // Non-zero garbage after the DER (in the zero padding):
         // unauthenticated bytes inside Contents.
@@ -1957,7 +2044,7 @@ mod tests {
         // is ~20 years after the certificate was issued
         // (validity ~10 years): not a valid report.
         let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
-        let (byte_range, _) = find_signatures(&signed)[0];
+        let (byte_range, _) = find_signatures(&signed).0[0];
         let mut hasher = foundation::crypto::Sha512::new();
         hasher.update(&signed[byte_range[0]..byte_range[0] + byte_range[1]]);
         hasher.update(&signed[byte_range[2]..byte_range[2] + byte_range[3]]);
@@ -1987,5 +2074,33 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert!(!reports[0].digest_matches);
         assert!(reports[0].unsupported.is_some());
+    }
+
+    #[test]
+    fn signature_cap_truncation_is_reported() {
+        // 65 planted signature dicts: the 65th must surface as
+        // an unverified report, not vanish past the cap.
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        for i in 0..65 {
+            pdf.extend_from_slice(
+                format!(
+                    "{} 0 obj\n<< /Type /Sig /ByteRange [0 1 2 3] /Contents <00> >>\nendobj\n",
+                    i + 1
+                )
+                .as_bytes(),
+            );
+        }
+        pdf.extend_from_slice(b"%%EOF\n");
+        let reports = verify_pdf_signatures(&pdf).unwrap();
+        assert_eq!(reports.len(), 65, "{reports:?}");
+        assert!(
+            reports
+                .last()
+                .and_then(|r| r.unsupported.as_deref())
+                .is_some_and(|u| u.contains("not verified")),
+            "{:?}",
+            reports.last()
+        );
+        assert!(reports.iter().all(|r| !r.valid()));
     }
 }

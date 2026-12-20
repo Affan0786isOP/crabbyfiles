@@ -1,0 +1,72 @@
+<!doctype html>
+<html>
+<head>
+<title>Web Animations API fixture</title>
+<style>
+  body { margin: 28px; background: #f7f3ec; color: #17233b;
+         font-family: sans-serif; }
+  h1 { font-size: 26px; margin: 0 0 6px 0; }
+  p.note { color: #5a6577; margin: 0 0 18px 0; }
+  .track { background: #e4ddcf; height: 22px; margin: 0 0 14px 0;
+           border-radius: 6px; }
+  #bar { height: 22px; border-radius: 6px; width: 4%;
+         background: #c0392b; }
+  .stage { position: relative; height: 54px; margin: 0 0 14px 0;
+           background: #ffffff; border: 1px solid #d8d0bf;
+           border-radius: 8px; }
+  #box { position: absolute; top: 8px; left: 0px; width: 120px;
+         height: 36px; background: #1e3a5f; color: #ffffff;
+         border-radius: 8px; text-align: center;
+         line-height: 36px; }
+  #pulse { font-size: 18px; color: #c0392b; margin: 0 0 14px 0; }
+  #status { margin-top: 16px; padding: 12px 14px; background: #ffffff;
+            border: 1px solid #d8d0bf; border-radius: 8px;
+            color: #33415c; }
+</style>
+</head>
+<body>
+<h1>Web Animations, script-driven</h1>
+<p class="note">Leap-22: element.animate() keyframes sample into
+layout and paint every frame through the Leap-21 clock; the box
+slides with a property-indexed keyframe object and reverses when
+it finishes, and the status line logs finish events and
+getAnimations() counts from the page realm.</p>
+<div class="track"><div id="bar"></div></div>
+<div class="stage"><div id="box">sliding</div></div>
+<div id="pulse">pulsing text</div>
+<div id="status">events: waiting</div>
+<script>
+  var seen = [];
+  function log(label) {
+    seen.push(label);
+    document.getElementById('status').textContent =
+      'events: ' + seen.join('  |  ');
+  }
+  var bar = document.getElementById('bar');
+  var grow = bar.animate(
+    [
+      { width: '4%', backgroundColor: '#c0392b' },
+      { width: '96%', backgroundColor: '#2e9e5b', offset: 1 }
+    ],
+    { duration: 3000, iterations: Infinity, direction: 'alternate',
+      easing: 'ease-in-out', id: 'grow' });
+  var box = document.getElementById('box');
+  var slide = box.animate(
+    { left: ['0px', '420px'], opacity: [0.35, 1] },
+    { duration: 2400, easing: 'linear', fill: 'forwards' });
+  slide.onfinish = function () {
+    log('slide finish @' + Math.round(slide.currentTime) + 'ms');
+    slide.reverse();
+  };
+  var pulse = document.getElementById('pulse');
+  pulse.animate(
+    [{ color: '#c0392b', fontSize: '18px' },
+     { color: '#1e3a5f', fontSize: '30px' }],
+    { duration: 1600, iterations: Infinity, direction: 'alternate',
+      easing: 'ease-in-out' });
+  log('animations ' + document.getAnimations().length +
+      ' grow ' + grow.id + ' ' + grow.playState +
+      ' timeline ' + (grow.timeline === document.timeline));
+</script>
+</body>
+</html>

@@ -9,8 +9,12 @@
 //! - Linux readout helpers only *read* `/sys/class/drm` and
 //!   `/sys/class/backlight`; they never write to sysfs (mode setting
 //!   belongs to the compositor/DRM master, not a settings page).
-//! - Windows/macOS backends are explicit stubs: capabilities report
-//!   `NotImplemented` with a reason instead of pretending to work.
+//! - The executor at the bottom applies modes for real: Linux
+//!   xrandr/wlr-randr, Windows ChangeDisplaySettingsEx (fixed
+//!   PowerShell template, integer-only interpolation) + registry
+//!   scale + WMI brightness, macOS displayplacer/`brightness`
+//!   bridges when installed. What has no stock command (Night
+//!   Light/HDR, macOS mode without displayplacer) refuses honestly.
 //! - Applying an agent action mutates this model and produces an
 //!   audit entry marked `ModelOnly` until a real backend confirms.
 //!
@@ -1415,25 +1419,22 @@ pub struct BackendCapabilities {
     pub brightness: Support,
 }
 
-/// What each platform backend can really do today. Windows/macOS
-/// enumerate/read via stock tools and Windows sets brightness via
-/// WMI (`settings_backends_platform`); mode setting has no stock
-/// exact CLI on either and stays honestly not-implemented.
+/// What each platform backend can really do today. Mode setting
+/// runs through the executor below (xrandr/wlr-randr,
+/// ChangeDisplaySettingsEx, displayplacer bridge); Linux night
+/// light runs through GNOME's gsettings color schema; HDR and
+/// Windows/macOS night light have no stock command and stay
+/// honestly refused.
 pub fn backend_capabilities(platform: Platform) -> BackendCapabilities {
     match platform {
         Platform::Linux => BackendCapabilities {
             enumerate_monitors: Support::ReadOnly("reads /sys/class/drm"),
             read_modes: Support::ReadOnly("reads /sys/class/drm/*/modes"),
-            apply_mode: Support::NotImplemented(
-                "mode setting belongs to the compositor/DRM master; \
-                 Crabby Shell will request it via its compositor protocol",
-            ),
+            apply_mode: Support::Supported,
             apply_scale_orientation: Support::NotImplemented(
                 "pending compositor output-management protocol support",
             ),
-            night_light: Support::NotImplemented(
-                "pending compositor gamma/CTM support; preference is stored",
-            ),
+            night_light: Support::Supported,
             hdr: Support::NotImplemented(
                 "pending compositor HDR signalling support; preference is stored",
             ),
@@ -1443,12 +1444,8 @@ pub fn backend_capabilities(platform: Platform) -> BackendCapabilities {
         Platform::Windows => BackendCapabilities {
             enumerate_monitors: Support::ReadOnly("reads Win32_VideoController via PowerShell CIM"),
             read_modes: Support::ReadOnly("current mode/refresh from Win32_VideoController"),
-            apply_mode: Support::NotImplemented(
-                "no stock Windows CLI sets an exact display mode; preference stored",
-            ),
-            apply_scale_orientation: Support::NotImplemented(
-                "no stock Windows CLI for scale/orientation; preference stored",
-            ),
+            apply_mode: Support::Supported,
+            apply_scale_orientation: Support::Supported,
             night_light: Support::NotImplemented(
                 "Night Light has no documented stock CLI; preference stored",
             ),
@@ -1462,7 +1459,7 @@ pub fn backend_capabilities(platform: Platform) -> BackendCapabilities {
             enumerate_monitors: Support::ReadOnly("reads system_profiler SPDisplaysDataType"),
             read_modes: Support::ReadOnly("current resolution from system_profiler"),
             apply_mode: Support::NotImplemented(
-                "no stock macOS CLI sets an exact display mode; preference stored",
+                "no stock macOS CLI sets an exact display mode; displayplacer bridge applies when installed",
             ),
             apply_scale_orientation: Support::NotImplemented(
                 "no stock macOS CLI for scale/orientation; preference stored",
@@ -1966,6 +1963,1061 @@ pub fn apply_action(
 // Tests
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------
+// Backend executor: display apply (Linux xrandr/wlr-randr, Windows
+// ChangeDisplaySettingsEx + registry scale + WMI brightness, macOS
+// displayplacer/brightness bridges when installed)
+// ---------------------------------------------------------------------
+//
+// Same contract as the other Settings executors: allowlisted argv,
+// validated values only (the Windows PowerShell template is a
+// compile-time constant; only clamped integers are interpolated),
+// read-back where the tool reports state, honest refusal for what
+// has no stock command (Windows/macOS Night Light/HDR, macOS mode
+// without displayplacer). Nothing here needs admin.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecStatus {
+    Applied,
+    Unavailable,
+    Failed,
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecOutcome {
+    pub status: ExecStatus,
+    pub message: String,
+    pub attempted: Vec<Vec<String>>,
+}
+
+impl ExecOutcome {
+    fn new(status: ExecStatus, message: String, attempted: Vec<Vec<String>>) -> Self {
+        Self {
+            status,
+            message,
+            attempted,
+        }
+    }
+    pub fn applied(&self) -> bool {
+        self.status == ExecStatus::Applied
+    }
+}
+
+pub const DISPLAY_BACKEND_PROGRAMS: &[&str] = &[
+    "xrandr",
+    "wlr-randr",
+    "powershell",
+    "reg",
+    "displayplacer",
+    "brightness",
+    "gsettings",
+];
+
+type Runner<'a> = &'a dyn crate::settings_backends::CommandRunner;
+
+fn run_argv(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    argv: &[&str],
+) -> Result<crate::settings_backends::CommandOutput, String> {
+    debug_assert!(DISPLAY_BACKEND_PROGRAMS.contains(&argv[0]));
+    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    attempted.push(owned.clone());
+    runner.run(&owned)
+}
+
+fn last_line(text: &str) -> String {
+    text.trim()
+        .lines()
+        .last()
+        .unwrap_or("no output")
+        .trim()
+        .to_string()
+}
+
+fn valid_output_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Current mode for one output from `xrandr --query` text: the
+/// mode line carrying `*`. Returns (resolution, refresh Hz).
+pub fn parse_xrandr_current(text: &str, output: &str) -> Option<(Resolution, u32)> {
+    let mut in_output = false;
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            in_output = line.split_whitespace().next() == Some(output);
+            continue;
+        }
+        if in_output && line.contains('*') {
+            let mut parts = line.split_whitespace();
+            let res = Resolution::parse(parts.next()?)?;
+            let rate = parts.find(|t| t.contains('*'))?;
+            let hz: f64 = rate.trim_end_matches(['*', '+']).parse().ok()?;
+            return Some((res, hz.round() as u32));
+        }
+    }
+    None
+}
+
+/// First persistent screen id + its resolution from
+/// `displayplacer list` text.
+pub fn parse_displayplacer_list(text: &str) -> Option<(String, Option<Resolution>)> {
+    let mut id: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Persistent screen id:") {
+            if id.is_none() {
+                id = Some(rest.trim().to_string());
+            }
+        } else if id.is_some() {
+            if let Some(rest) = line.strip_prefix("Resolution:") {
+                return Some((id?, Resolution::parse(rest.trim())));
+            }
+        }
+    }
+    id.map(|i| (i, None))
+}
+
+/// Fixed Windows mode-set template. Only validated integers are
+/// interpolated (width, height, Hz, orientation 0-3); the script
+/// prints `CRABBY_MODE <code> <w>x<h>@<hz> <orient>` after
+/// re-reading the current mode with EnumDisplaySettings.
+pub fn windows_mode_script(width: u32, height: u32, hz: u32, orientation: u32) -> String {
+    format!(
+        r#"Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CrabbyDisplay {{
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+  public struct DEVMODE {{
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+    public short dmSpecVersion; public short dmDriverVersion; public short dmSize;
+    public short dmDriverExtra; public int dmFields;
+    public int dmPositionX; public int dmPositionY; public int dmDisplayOrientation;
+    public int dmDisplayFixedOutput; public short dmColor; public short dmDuplex;
+    public short dmYResolution; public short dmTTOption; public short dmCollate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+    public short dmLogPixels; public int dmBitsPerPel; public int dmPelsWidth;
+    public int dmPelsHeight; public int dmDisplayFlags; public int dmDisplayFrequency;
+    public int dmICMMethod; public int dmICMIntent; public int dmMediaType;
+    public int dmDitherType; public int dmReserved1; public int dmReserved2;
+    public int dmPanningWidth; public int dmPanningHeight;
+  }}
+  [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+  public static extern int ChangeDisplaySettingsEx(string device, ref DEVMODE mode, IntPtr hwnd, int flags, IntPtr param);
+  [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+  public static extern bool EnumDisplaySettings(string device, int modeNum, ref DEVMODE mode);
+}}
+'@
+$dm = New-Object CrabbyDisplay+DEVMODE
+$dm.dmSize = [System.Runtime.InteropServices.Marshal]::SizeOf($dm)
+$dm.dmPelsWidth = {width}; $dm.dmPelsHeight = {height}
+$dm.dmDisplayFrequency = {hz}; $dm.dmDisplayOrientation = {orientation}
+$dm.dmFields = 0x80000 -bor 0x100000 -bor 0x400000 -bor 0x80
+$code = [CrabbyDisplay]::ChangeDisplaySettingsEx($null, [ref]$dm, [IntPtr]::Zero, 1, [IntPtr]::Zero)
+$cur = New-Object CrabbyDisplay+DEVMODE
+$cur.dmSize = [System.Runtime.InteropServices.Marshal]::SizeOf($cur)
+[void][CrabbyDisplay]::EnumDisplaySettings($null, -1, [ref]$cur)
+Write-Output ("CRABBY_MODE " + $code + " " + $cur.dmPelsWidth + "x" + $cur.dmPelsHeight + "@" + $cur.dmDisplayFrequency + " " + $cur.dmDisplayOrientation)"#
+    )
+}
+
+/// Parse the template's `CRABBY_MODE` line:
+/// (result code, width, height, Hz, orientation).
+pub fn parse_windows_mode_result(text: &str) -> Option<(i32, u32, u32, u32, u32)> {
+    let line = text.lines().find(|l| l.trim().starts_with("CRABBY_MODE"))?;
+    let mut parts = line.split_whitespace();
+    parts.next()?;
+    let code: i32 = parts.next()?.parse().ok()?;
+    let (res, hz) = parts.next()?.split_once('@')?;
+    let res = Resolution::parse(res)?;
+    Some((
+        code,
+        res.width,
+        res.height,
+        hz.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+fn powershell_argv(script: &str) -> Vec<String> {
+    vec![
+        "powershell".into(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-Command".into(),
+        script.to_string(),
+    ]
+}
+
+/// Apply resolution/refresh/orientation for one monitor.
+pub fn apply_display_mode_with(
+    runner: Runner<'_>,
+    platform: Platform,
+    monitor: &MonitorSettings,
+) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    let res = monitor.mode.resolution;
+    let hz = (monitor.mode.refresh.hz().round() as u32).clamp(10, 1000);
+    if !res.is_valid() || !monitor.mode.refresh.is_valid() {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            format!(
+                "invalid display mode {} at {}; nothing applied",
+                res,
+                monitor.mode.refresh.label()
+            ),
+            attempted,
+        );
+    }
+    match platform {
+        Platform::Linux => {
+            let output = monitor.id.0.as_str();
+            if !valid_output_name(output) {
+                return ExecOutcome::new(
+                    ExecStatus::Refused,
+                    "display output name has an unsafe shape; nothing applied".into(),
+                    attempted,
+                );
+            }
+            let mode = format!("{res}");
+            let rate = hz.to_string();
+            let rotate = match monitor.orientation {
+                Orientation::Landscape => "normal",
+                Orientation::Portrait => "left",
+                Orientation::LandscapeFlipped => "inverted",
+                Orientation::PortraitFlipped => "right",
+            };
+            let transform = match monitor.orientation {
+                Orientation::Landscape => "normal",
+                Orientation::Portrait => "90",
+                Orientation::LandscapeFlipped => "180",
+                Orientation::PortraitFlipped => "270",
+            };
+            let mode_hz = format!("{res}@{hz}");
+            let chain: Vec<Vec<&str>> = vec![
+                vec![
+                    "xrandr", "--output", output, "--mode", &mode, "--rate", &rate, "--rotate",
+                    rotate,
+                ],
+                vec![
+                    "wlr-randr",
+                    "--output",
+                    output,
+                    "--mode",
+                    &mode_hz,
+                    "--transform",
+                    transform,
+                ],
+            ];
+            let mut last = String::new();
+            for argv in chain {
+                match run_argv(runner, &mut attempted, &argv) {
+                    Ok(out) if out.success => {
+                        // Read back through xrandr when it answers.
+                        if argv[0] == "xrandr" {
+                            if let Ok(q) = run_argv(runner, &mut attempted, &["xrandr", "--query"])
+                            {
+                                if q.success {
+                                    match parse_xrandr_current(&q.stdout, output) {
+                                        Some((got, got_hz))
+                                            if got == monitor.orientation.apply(res)
+                                                && got_hz.abs_diff(hz) <= 1 => {}
+                                        Some((got, got_hz)) => {
+                                            return ExecOutcome::new(
+                                                ExecStatus::Failed,
+                                                format!(
+                                                    "xrandr read-back mismatch on {output}: wanted {res}@{hz}, got {got}@{got_hz}"
+                                                ),
+                                                attempted,
+                                            )
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                        }
+                        return ExecOutcome::new(
+                            ExecStatus::Applied,
+                            format!(
+                                "Display {output} set to {res} at {hz} Hz ({}) via {}",
+                                monitor.orientation.label(),
+                                argv[0]
+                            ),
+                            attempted,
+                        );
+                    }
+                    Ok(out) => last = last_line(&out.stderr),
+                    Err(e) => last = e,
+                }
+            }
+            ExecOutcome::new(
+                ExecStatus::Unavailable,
+                format!(
+                    "no display backend answered ({last}); on GNOME Wayland mode setting belongs to the compositor"
+                ),
+                attempted,
+            )
+        }
+        Platform::Windows => {
+            let orient = match monitor.orientation {
+                Orientation::Landscape => 0,
+                Orientation::Portrait => 1,
+                Orientation::LandscapeFlipped => 2,
+                Orientation::PortraitFlipped => 3,
+            };
+            let shown = monitor.orientation.apply(res);
+            let script = windows_mode_script(shown.width, shown.height, hz, orient);
+            let argv = powershell_argv(&script);
+            let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+            match run_argv(runner, &mut attempted, &refs) {
+                Ok(out) if out.success => match parse_windows_mode_result(&out.stdout) {
+                    Some((0, w, h, got_hz, got_orient))
+                        if w == shown.width
+                            && h == shown.height
+                            && got_hz.abs_diff(hz) <= 1
+                            && got_orient == orient =>
+                    {
+                        ExecOutcome::new(
+                            ExecStatus::Applied,
+                            format!(
+                                "Windows display set to {shown} at {hz} Hz ({}) via ChangeDisplaySettingsEx (read back)",
+                                monitor.orientation.label()
+                            ),
+                            attempted,
+                        )
+                    }
+                    Some((1, ..)) => ExecOutcome::new(
+                        ExecStatus::Failed,
+                        "Windows accepted the mode but requires a restart to apply it (DISP_CHANGE_RESTART)".into(),
+                        attempted,
+                    ),
+                    Some((code, w, h, got_hz, _)) => ExecOutcome::new(
+                        ExecStatus::Failed,
+                        format!(
+                            "ChangeDisplaySettingsEx returned {code}; current mode is {w}x{h}@{got_hz}, wanted {shown}@{hz}"
+                        ),
+                        attempted,
+                    ),
+                    None => ExecOutcome::new(
+                        ExecStatus::Failed,
+                        format!(
+                            "Windows mode script gave no CRABBY_MODE result: {}",
+                            last_line(&out.stdout)
+                        ),
+                        attempted,
+                    ),
+                },
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("PowerShell display script failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("powershell unavailable: {e}; display mode unchanged"),
+                    attempted,
+                ),
+            }
+        }
+        Platform::MacOs => {
+            // No stock CLI sets a mode; displayplacer (user-installed)
+            // is the real bridge, probed by running it.
+            let list = run_argv(runner, &mut attempted, &["displayplacer", "list"]);
+            let (id, _) = match list {
+                Ok(out) if out.success => match parse_displayplacer_list(&out.stdout) {
+                    Some(pair) => pair,
+                    None => {
+                        return ExecOutcome::new(
+                            ExecStatus::Failed,
+                            "displayplacer list named no persistent screen id".into(),
+                            attempted,
+                        )
+                    }
+                },
+                Ok(out) => {
+                    return ExecOutcome::new(
+                        ExecStatus::Failed,
+                        format!("displayplacer list failed: {}", last_line(&out.stderr)),
+                        attempted,
+                    )
+                }
+                Err(_) => {
+                    return ExecOutcome::new(
+                        ExecStatus::Unavailable,
+                        "macOS has no stock display-mode command and displayplacer is not installed; mode stored only".into(),
+                        attempted,
+                    )
+                }
+            };
+            if !valid_output_name(&id) && !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+                return ExecOutcome::new(
+                    ExecStatus::Refused,
+                    "displayplacer screen id has an unsafe shape; nothing applied".into(),
+                    attempted,
+                );
+            }
+            let degree = monitor.orientation.degrees();
+            let spec = format!(
+                "id:{id} res:{}x{} hz:{hz} scaling:off origin:(0,0) degree:{degree}",
+                res.width, res.height
+            );
+            match run_argv(runner, &mut attempted, &["displayplacer", &spec]) {
+                Ok(out) if out.success => {
+                    let back = run_argv(runner, &mut attempted, &["displayplacer", "list"])
+                        .ok()
+                        .filter(|o| o.success)
+                        .and_then(|o| parse_displayplacer_list(&o.stdout))
+                        .and_then(|(_, r)| r);
+                    if back == Some(monitor.orientation.apply(res)) || back == Some(res) {
+                        ExecOutcome::new(
+                            ExecStatus::Applied,
+                            format!("macOS display set to {res} at {hz} Hz via displayplacer (read back)"),
+                            attempted,
+                        )
+                    } else {
+                        ExecOutcome::new(
+                            ExecStatus::Failed,
+                            format!(
+                                "displayplacer read-back mismatch: wanted {res}, got {}",
+                                back.map(|r| r.to_string())
+                                    .unwrap_or_else(|| "no answer".into())
+                            ),
+                            attempted,
+                        )
+                    }
+                }
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("displayplacer failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("displayplacer unavailable: {e}; display mode unchanged"),
+                    attempted,
+                ),
+            }
+        }
+        Platform::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no display backend for this platform".into(),
+            attempted,
+        ),
+    }
+}
+
+/// Apply UI scale. Windows: LogPixels registry (next sign-in, said
+/// plainly). Linux/macOS: no stock per-user command that covers
+/// the session honestly, so refuse instead of half-applying.
+pub fn apply_display_scale_with(
+    runner: Runner<'_>,
+    platform: Platform,
+    scale: Scale,
+) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    if !scale.is_valid() {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            format!("invalid display scale {}%", scale.percent),
+            attempted,
+        );
+    }
+    match platform {
+        Platform::Windows => {
+            let log_pixels = (96 * u32::from(scale.percent) / 100).to_string();
+            for (name, value) in [("LogPixels", log_pixels.as_str()), ("Win8DpiScaling", "1")] {
+                match run_argv(
+                    runner,
+                    &mut attempted,
+                    &[
+                        "reg",
+                        "add",
+                        r"HKCU\Control Panel\Desktop",
+                        "/v",
+                        name,
+                        "/t",
+                        "REG_DWORD",
+                        "/d",
+                        value,
+                        "/f",
+                    ],
+                ) {
+                    Ok(out) if out.success => {}
+                    Ok(out) => {
+                        return ExecOutcome::new(
+                            ExecStatus::Failed,
+                            format!("reg add {name} failed: {}", last_line(&out.stderr)),
+                            attempted,
+                        )
+                    }
+                    Err(e) => {
+                        return ExecOutcome::new(
+                            ExecStatus::Unavailable,
+                            format!("reg unavailable: {e}; display scale unchanged"),
+                            attempted,
+                        )
+                    }
+                }
+            }
+            ExecOutcome::new(
+                ExecStatus::Applied,
+                format!(
+                    "Windows display scale {}% written (LogPixels {log_pixels}); takes effect at next sign-in",
+                    scale.percent
+                ),
+                attempted,
+            )
+        }
+        Platform::Linux => ExecOutcome::new(
+            ExecStatus::Refused,
+            "Linux session scale belongs to the compositor (no stock cross-desktop command); Crabby chrome scales itself".into(),
+            attempted,
+        ),
+        Platform::MacOs => ExecOutcome::new(
+            ExecStatus::Refused,
+            "macOS scaled resolutions need displayplacer scaling modes per panel; not guessed here".into(),
+            attempted,
+        ),
+        Platform::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no display backend for this platform".into(),
+            attempted,
+        ),
+    }
+}
+
+/// Apply brightness: Windows WMI, macOS `brightness` bridge when
+/// installed, Linux sysfs stays with settings_backends (refused
+/// here so there is exactly one Linux brightness writer).
+pub fn apply_display_brightness_with(
+    runner: Runner<'_>,
+    platform: Platform,
+    pct: u8,
+) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    let pct = pct.min(100);
+    match platform {
+        Platform::Windows => {
+            let script = format!(
+                "(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1,{pct}); \
+                 (Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightness).CurrentBrightness"
+            );
+            let argv = powershell_argv(&script);
+            let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+            match run_argv(runner, &mut attempted, &refs) {
+                Ok(out) if out.success => {
+                    let back: Option<u8> = out
+                        .stdout
+                        .split_whitespace()
+                        .last()
+                        .and_then(|t| t.parse().ok());
+                    if back == Some(pct) {
+                        ExecOutcome::new(
+                            ExecStatus::Applied,
+                            format!("Windows brightness set to {pct}% via WMI (read back)"),
+                            attempted,
+                        )
+                    } else {
+                        ExecOutcome::new(
+                            ExecStatus::Failed,
+                            format!(
+                                "WMI brightness read-back mismatch: wanted {pct}%, got {}",
+                                back.map(|b| b.to_string()).unwrap_or_else(|| "no answer".into())
+                            ),
+                            attempted,
+                        )
+                    }
+                }
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("WMI brightness failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("powershell unavailable: {e}; brightness unchanged"),
+                    attempted,
+                ),
+            }
+        }
+        Platform::MacOs => {
+            let level = format!("{:.2}", f32::from(pct) / 100.0);
+            match run_argv(runner, &mut attempted, &["brightness", &level]) {
+                Ok(out) if out.success => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!("macOS brightness set to {pct}% via the brightness tool"),
+                    attempted,
+                ),
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("brightness tool failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(_) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    "macOS has no stock exact-brightness command and the brightness tool is not installed; preference stored only".into(),
+                    attempted,
+                ),
+            }
+        }
+        Platform::Linux => ExecOutcome::new(
+            ExecStatus::Refused,
+            "Linux brightness is applied by the sysfs backend in settings_backends, not duplicated here".into(),
+            attempted,
+        ),
+        Platform::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no display backend for this platform".into(),
+            attempted,
+        ),
+    }
+}
+
+/// GNOME night-light gsettings legs (schema
+/// org.gnome.settings-daemon.plugins.color): temperature is
+/// clamped to the schema range 1700..=4700 K, schedule maps to
+/// schedule-automatic / schedule-from / schedule-to (hours).
+/// Returns (key, value) pairs in apply order, enabled last.
+pub fn night_light_gsettings(night_light: &NightLight) -> Vec<(&'static str, String)> {
+    let temp = night_light.temperature_k.clamp(1700, 4700);
+    let mut legs = vec![("night-light-temperature", format!("uint32 {temp}"))];
+    match night_light.schedule {
+        NightLightSchedule::Manual => {
+            legs.push(("night-light-schedule-automatic", "false".into()));
+        }
+        NightLightSchedule::SunsetToSunrise => {
+            legs.push(("night-light-schedule-automatic", "true".into()));
+        }
+        NightLightSchedule::Custom { start, end } => {
+            legs.push(("night-light-schedule-automatic", "false".into()));
+            legs.push((
+                "night-light-schedule-from",
+                format!("{:.4}", f64::from(start.min(1439)) / 60.0),
+            ));
+            legs.push((
+                "night-light-schedule-to",
+                format!("{:.4}", f64::from(end.min(1439)) / 60.0),
+            ));
+        }
+    }
+    legs.push((
+        "night-light-enabled",
+        if night_light.enabled { "true" } else { "false" }.into(),
+    ));
+    legs
+}
+
+/// Night light: real on Linux via GNOME gsettings (the same
+/// host-leg pattern as fractional scaling); no documented stock
+/// command on Windows/macOS, refused with the reason there.
+pub fn apply_night_light_with(
+    runner: Runner<'_>,
+    platform: Platform,
+    night_light: &NightLight,
+) -> ExecOutcome {
+    match platform {
+        Platform::Linux => {
+            let mut attempted = Vec::new();
+            let mut failures = Vec::new();
+            for (key, value) in night_light_gsettings(night_light) {
+                match run_argv(
+                    runner,
+                    &mut attempted,
+                    &[
+                        "gsettings",
+                        "set",
+                        "org.gnome.settings-daemon.plugins.color",
+                        key,
+                        &value,
+                    ],
+                ) {
+                    Ok(out) if out.success => {}
+                    Ok(out) => failures.push(format!("{key}: {}", last_line(&out.stderr))),
+                    Err(e) => failures.push(format!("{key}: {e}")),
+                }
+            }
+            if failures.is_empty() {
+                ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!(
+                        "Night light {} via GNOME gsettings ({} K)",
+                        if night_light.enabled { "on" } else { "off" },
+                        night_light.temperature_k.clamp(1700, 4700)
+                    ),
+                    attempted,
+                )
+            } else {
+                ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!(
+                        "Night light partially applied; failed legs: {}",
+                        failures.join("; ")
+                    ),
+                    attempted,
+                )
+            }
+        }
+        Platform::Windows => ExecOutcome::new(
+            ExecStatus::Refused,
+            "Windows Night Light has no documented stock command; preference stored".into(),
+            Vec::new(),
+        ),
+        Platform::MacOs => ExecOutcome::new(
+            ExecStatus::Refused,
+            "macOS Night Shift has no stock command; preference stored".into(),
+            Vec::new(),
+        ),
+        Platform::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no display backend for this platform".into(),
+            Vec::new(),
+        ),
+    }
+}
+
+/// Apply the primary monitor's mode (+ scale/brightness legs).
+/// Partial success is named per leg, never rounded up.
+pub fn apply_display_with(
+    runner: Runner<'_>,
+    platform: Platform,
+    settings: &DisplaySettings,
+) -> ExecOutcome {
+    let Some(monitor) = settings.primary().or_else(|| settings.monitors.first()) else {
+        return ExecOutcome::new(
+            ExecStatus::Unavailable,
+            "no display configured; nothing applied".into(),
+            Vec::new(),
+        );
+    };
+    let mut legs = vec![("mode", apply_display_mode_with(runner, platform, monitor))];
+    legs.push((
+        "scale",
+        apply_display_scale_with(runner, platform, monitor.scale),
+    ));
+    if let Some(pct) = monitor.brightness_pct {
+        legs.push((
+            "brightness",
+            apply_display_brightness_with(runner, platform, pct),
+        ));
+    }
+    let applied = legs.iter().filter(|(_, o)| o.applied()).count();
+    let attempted: Vec<Vec<String>> = legs.iter().flat_map(|(_, o)| o.attempted.clone()).collect();
+    let detail = legs
+        .iter()
+        .map(|(name, o)| format!("{name}: {}", o.message))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let status = if applied == legs.len() {
+        ExecStatus::Applied
+    } else if applied == 0 {
+        ExecStatus::Unavailable
+    } else {
+        ExecStatus::Failed
+    };
+    ExecOutcome::new(
+        status,
+        format!("Display {applied}/{} applied — {detail}", legs.len()),
+        attempted,
+    )
+}
+
+// ---------------------------------------------------------------------
+// Host executor round 2: Display settings remainder -> host
+// ---------------------------------------------------------------------
+// Mode/scale/brightness already have executors; night light's
+// Linux gsettings legs run here (its standalone executor is the
+// same legs). This
+// covers orientation, arrangement, fractional scaling, display
+// sleep/lock, and names the HDR/VRR/color legs that have no stock
+// writer. Linux: xrandr rotate/same-as/right-of with validated
+// connector names, GNOME mutter fractional-scaling experimental
+// feature, session idle-delay + screensaver lock. Windows/macOS:
+// orientation/arrangement need display-config APIs with no stock
+// command, so they are refused; sleep/lock use the documented
+// user values. Monitor positions beyond mirror/extend ordering,
+// ICC assignment, gamma/temperature, HDR peak and VRR are refused.
+
+use crate::settings_backends::{valid_host_token, CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+fn xrandr_rotate(orientation: Orientation) -> &'static str {
+    match orientation {
+        Orientation::Landscape => "normal",
+        Orientation::Portrait => "left",
+        Orientation::LandscapeFlipped => "inverted",
+        Orientation::PortraitFlipped => "right",
+    }
+}
+
+pub fn apply_display_extras_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &DisplaySettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            let primary = s.primary().or_else(|| s.monitors.first());
+            for m in &s.monitors {
+                if valid_host_token(&m.id.0) {
+                    a.command(
+                        runner,
+                        &format!("orientation {}", m.id.0),
+                        &[
+                            "xrandr",
+                            "--output",
+                            &m.id.0,
+                            "--rotate",
+                            xrandr_rotate(m.orientation),
+                        ],
+                    );
+                    if !m.enabled {
+                        a.command(
+                            runner,
+                            &format!("disable {}", m.id.0),
+                            &["xrandr", "--output", &m.id.0, "--off"],
+                        );
+                    }
+                } else {
+                    a.leg_refused(
+                        &format!("monitor {}", m.id.0),
+                        "connector name is not a safe token",
+                    );
+                }
+            }
+            match (s.arrangement, primary) {
+                (ArrangementMode::Mirror, Some(p)) if s.monitors.len() > 1 => {
+                    for m in s.monitors.iter().filter(|m| m.id != p.id && m.enabled) {
+                        if valid_host_token(&m.id.0) && valid_host_token(&p.id.0) {
+                            a.command(
+                                runner,
+                                &format!("mirror {} on {}", m.id.0, p.id.0),
+                                &["xrandr", "--output", &m.id.0, "--same-as", &p.id.0],
+                            );
+                        }
+                    }
+                }
+                (ArrangementMode::Extend, Some(p)) if s.monitors.len() > 1 => {
+                    let mut prev = p.id.0.clone();
+                    for m in s.monitors.iter().filter(|m| m.id != p.id && m.enabled) {
+                        if valid_host_token(&m.id.0) && valid_host_token(&prev) {
+                            a.command(
+                                runner,
+                                &format!("extend {} right of {prev}", m.id.0),
+                                &["xrandr", "--output", &m.id.0, "--right-of", &prev],
+                            );
+                            prev = m.id.0.clone();
+                        }
+                    }
+                    a.leg_refused("exact monitor positions",
+                        "extend ordering is applied; exact x/y positions belong to the compositor layout, not xrandr guesses");
+                }
+                (ArrangementMode::PrimaryOnly, Some(p)) => {
+                    for m in s.monitors.iter().filter(|m| m.id != p.id) {
+                        if valid_host_token(&m.id.0) {
+                            a.command(
+                                runner,
+                                &format!("primary-only: off {}", m.id.0),
+                                &["xrandr", "--output", &m.id.0, "--off"],
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let fractional = s.monitors.iter().any(|m| m.advanced.fractional_scaling);
+            a.gsettings(
+                runner,
+                "fractional scaling (mutter experimental)",
+                "org.gnome.mutter",
+                "experimental-features",
+                if fractional {
+                    "['scale-monitor-framebuffer']"
+                } else {
+                    "@as []"
+                },
+            );
+            a.gsettings(
+                runner,
+                "display sleep delay",
+                "org.gnome.desktop.session",
+                "idle-delay",
+                &format!(
+                    "uint32 {}",
+                    u32::from(s.sleep_after_minutes).saturating_mul(60)
+                ),
+            );
+            a.gsettings_bool(
+                runner,
+                "lock when displays sleep",
+                "org.gnome.desktop.screensaver",
+                "lock-enabled",
+                s.lock_on_sleep,
+            );
+            for (key, value) in night_light_gsettings(&s.night_light) {
+                a.gsettings(
+                    runner,
+                    &format!("night light {key}"),
+                    "org.gnome.settings-daemon.plugins.color",
+                    key,
+                    &value,
+                );
+            }
+        }
+        OsKind::Windows => {
+            let minutes = u32::from(s.sleep_after_minutes).to_string();
+            a.command(
+                runner,
+                "monitor timeout (AC)",
+                &["powercfg", "/change", "monitor-timeout-ac", &minutes],
+            );
+            a.command(
+                runner,
+                "monitor timeout (battery)",
+                &["powercfg", "/change", "monitor-timeout-dc", &minutes],
+            );
+            a.leg_refused("orientation and arrangement",
+                "Windows display topology needs the display-config API; no stock command, not guessing registry topology blobs");
+            a.leg_refused("fractional scaling",
+                "per-display scale is a display-config value with no stock command; apply_display_scale_with covers the primary leg it can");
+            a.leg_refused("lock when displays sleep",
+                "no documented stock value separates display-sleep lock from wake sign-in (Power settings)");
+        }
+        OsKind::MacOs => {
+            a.defaults(
+                runner,
+                "screensaver idle time",
+                "com.apple.screensaver",
+                "idleTime",
+                "-int",
+                &(u32::from(s.sleep_after_minutes).saturating_mul(60)).to_string(),
+            );
+            a.defaults_bool(
+                runner,
+                "require password after sleep/screensaver",
+                "com.apple.screensaver",
+                "askForPassword",
+                s.lock_on_sleep,
+            );
+            a.leg_refused(
+                "orientation and arrangement",
+                "macOS display topology has no stock command (displayplacer is not stock)",
+            );
+            a.leg_refused(
+                "fractional scaling",
+                "macOS scaled resolutions have no stock command",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "display extras",
+                "no host display backend known for this OS",
+            );
+        }
+    }
+    if os != OsKind::Other {
+        a.leg_refused(
+            "HDR mode/peak and SDR brightness",
+            "no stock unprivileged HDR writer on any OS; panel capability is read-only here",
+        );
+        a.leg_refused(
+            "variable refresh rate",
+            "VRR is a compositor/driver mode with no stock settings writer",
+        );
+        a.leg_refused("color space, ICC profile, gamma and temperature",
+            "ICC assignment belongs to colord/ColorSync profile stores; not writing profile blobs from Settings");
+        if os != OsKind::Linux {
+            a.leg_refused("night light",
+                "no documented stock command on this OS; preference stored");
+        }
+    }
+    a.finish("Display extras")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    fn two() -> DisplaySettings {
+        let infos = vec![
+            MonitorInfo {
+                id: MonitorId::new("eDP-1"),
+                connector: ConnectorKind::from_connector_name("eDP-1"),
+                connected: true,
+                display_name: None,
+                manufacturer: None,
+                modes: vec![DisplayMode::new(
+                    Resolution::new(1920, 1080),
+                    RefreshRate::from_hz(60),
+                )],
+                diagonal_inches: None,
+            },
+            MonitorInfo {
+                id: MonitorId::new("HDMI-A-1"),
+                connector: ConnectorKind::from_connector_name("HDMI-A-1"),
+                connected: true,
+                display_name: None,
+                manufacturer: None,
+                modes: vec![DisplayMode::new(
+                    Resolution::new(2560, 1440),
+                    RefreshRate::from_hz(144),
+                )],
+                diagonal_inches: None,
+            },
+        ];
+        DisplaySettings::from_detected(&infos)
+    }
+
+    #[test]
+    fn linux_orientation_arrangement_and_sleep() {
+        let mut s = two();
+        s.monitors[1].orientation = Orientation::Portrait;
+        let probe = apply_display_extras_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(probe
+            .attempted
+            .iter()
+            .any(|a| a.contains(&"left".to_string())));
+        assert!(probe
+            .attempted
+            .iter()
+            .any(|a| a.contains(&"--right-of".to_string())));
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            let refs: Vec<&str> = argv.iter().map(|x| x.as_str()).collect();
+            mock = mock.on(&refs, CommandOutput::ok(""));
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock.on(
+                    &["gsettings", "get", &argv[2], &argv[3]],
+                    CommandOutput::ok(format!("{}\n", argv[4])),
+                );
+            }
+        }
+        let out = apply_display_extras_host_with(&mock, OsKind::Linux, &s);
+        assert!(out.applied_legs >= 5, "{}", out.message);
+        assert!(out.message.contains("HDR"), "{}", out.message);
+    }
+
+    #[test]
+    fn windows_mac_other_display_honesty() {
+        let s = two();
+        let out = apply_display_extras_host_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "powercfg"));
+        assert!(out.message.contains("orientation"), "{}", out.message);
+        let out = apply_display_extras_host_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "defaults"));
+        let out = apply_display_extras_host_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2238,7 +3290,7 @@ mod tests {
     #[test]
     fn platform_capabilities_are_honest() {
         let win = backend_capabilities(Platform::Windows);
-        assert!(matches!(win.apply_mode, Support::NotImplemented(_)));
+        assert!(matches!(win.apply_mode, Support::Supported));
         let mac = backend_capabilities(Platform::MacOs);
         assert!(matches!(mac.enumerate_monitors, Support::ReadOnly(_)));
         assert!(matches!(mac.apply_mode, Support::NotImplemented(_)));
@@ -2246,8 +3298,12 @@ mod tests {
         assert!(matches!(win.brightness, Support::Supported));
         let linux = backend_capabilities(Platform::Linux);
         assert!(matches!(linux.enumerate_monitors, Support::ReadOnly(_)));
-        // Even on Linux, applying modes is not claimed as done.
-        assert!(matches!(linux.apply_mode, Support::NotImplemented(_)));
+        assert!(matches!(linux.apply_mode, Support::Supported));
+        // Linux night light is real (GNOME gsettings); HDR and
+        // Windows night light stay refused (no stock command).
+        assert!(matches!(linux.night_light, Support::Supported));
+        assert!(matches!(linux.hdr, Support::NotImplemented(_)));
+        assert!(matches!(win.night_light, Support::NotImplemented(_)));
     }
 
     #[test]
@@ -2332,5 +3388,219 @@ mod tests {
     fn monitor_id_sanitised_for_config_keys() {
         assert_eq!(MonitorId::new("HDMI.A 1").0, "HDMI-A-1");
         assert_eq!(MonitorId::new("  ").0, "display");
+    }
+}
+
+#[cfg(test)]
+mod exec_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    fn monitor() -> MonitorSettings {
+        let mut m = MonitorSettings::new(
+            MonitorId::new("HDMI-A-1"),
+            DisplayMode::new(Resolution::new(1920, 1080), RefreshRate::from_hz(60)),
+        );
+        m.primary = true;
+        m
+    }
+
+    #[test]
+    fn parsers_xrandr_displayplacer_windows() {
+        let text = "HDMI-A-1 connected primary 1920x1080+0+0\n   1920x1080     60.00*+  59.94\n   1280x720      60.00\nDP-1 disconnected\n";
+        assert_eq!(
+            parse_xrandr_current(text, "HDMI-A-1"),
+            Some((Resolution::new(1920, 1080), 60))
+        );
+        assert_eq!(parse_xrandr_current(text, "DP-1"), None);
+        let list = "Persistent screen id: 37D8832A-2D66-02CA-B9F7-8F30A301B230\nResolution: 2560x1440\nHz: 60\n";
+        let (id, res) = parse_displayplacer_list(list).unwrap();
+        assert!(id.starts_with("37D8832A"));
+        assert_eq!(res, Some(Resolution::new(2560, 1440)));
+        assert_eq!(
+            parse_windows_mode_result("noise\nCRABBY_MODE 0 1920x1080@60 0\n"),
+            Some((0, 1920, 1080, 60, 0))
+        );
+        assert_eq!(parse_windows_mode_result("nothing"), None);
+        // Template interpolates integers only.
+        let script = windows_mode_script(1920, 1080, 60, 0);
+        assert!(script.contains("$dm.dmPelsWidth = 1920"));
+        assert!(script.contains("ChangeDisplaySettingsEx"));
+    }
+
+    #[test]
+    fn linux_mode_xrandr_read_back_and_fallback() {
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "xrandr",
+                    "--output",
+                    "HDMI-A-1",
+                    "--mode",
+                    "1920x1080",
+                    "--rate",
+                    "60",
+                    "--rotate",
+                    "normal",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["xrandr", "--query"],
+                CommandOutput::ok("HDMI-A-1 connected 1920x1080+0+0\n   1920x1080 60.00*+\n"),
+            );
+        let out = apply_display_mode_with(&runner, Platform::Linux, &monitor());
+        assert!(out.applied(), "{}", out.message);
+        // xrandr absent, wlr-randr answers.
+        let runner = MockRunner::new().on(
+            &[
+                "wlr-randr",
+                "--output",
+                "HDMI-A-1",
+                "--mode",
+                "1920x1080@60",
+                "--transform",
+                "normal",
+            ],
+            CommandOutput::ok(""),
+        );
+        assert!(apply_display_mode_with(&runner, Platform::Linux, &monitor()).applied());
+        // Neither: Unavailable, GNOME Wayland named.
+        let out = apply_display_mode_with(&MockRunner::new(), Platform::Linux, &monitor());
+        assert_eq!(out.status, ExecStatus::Unavailable);
+        assert!(out.message.contains("GNOME Wayland"));
+    }
+
+    #[test]
+    fn windows_mode_scale_brightness() {
+        let script = windows_mode_script(1920, 1080, 60, 0);
+        let runner = MockRunner::new().on(
+            &[
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ],
+            CommandOutput::ok("CRABBY_MODE 0 1920x1080@60 0\n"),
+        );
+        let out = apply_display_mode_with(&runner, Platform::Windows, &monitor());
+        assert!(out.applied(), "{}", out.message);
+        // Restart-required is Failed, not applied.
+        let runner = MockRunner::new().on(
+            &[
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ],
+            CommandOutput::ok("CRABBY_MODE 1 1920x1080@60 0\n"),
+        );
+        assert_eq!(
+            apply_display_mode_with(&runner, Platform::Windows, &monitor()).status,
+            ExecStatus::Failed
+        );
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "reg",
+                    "add",
+                    r"HKCU\Control Panel\Desktop",
+                    "/v",
+                    "LogPixels",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    "120",
+                    "/f",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "reg",
+                    "add",
+                    r"HKCU\Control Panel\Desktop",
+                    "/v",
+                    "Win8DpiScaling",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    "1",
+                    "/f",
+                ],
+                CommandOutput::ok(""),
+            );
+        let out = apply_display_scale_with(&runner, Platform::Windows, Scale::new(125));
+        assert!(out.applied() && out.message.contains("next sign-in"));
+    }
+
+    #[test]
+    fn macos_bridges_and_honest_refusals() {
+        // No displayplacer: Unavailable with the stock-CLI truth.
+        let out = apply_display_mode_with(&MockRunner::new(), Platform::MacOs, &monitor());
+        assert_eq!(out.status, ExecStatus::Unavailable);
+        assert!(out.message.contains("displayplacer is not installed"));
+        let list = "Persistent screen id: ABC-123\nResolution: 1920x1080\n";
+        let runner = MockRunner::new()
+            .on(&["displayplacer", "list"], CommandOutput::ok(list))
+            .on(
+                &[
+                    "displayplacer",
+                    "id:ABC-123 res:1920x1080 hz:60 scaling:off origin:(0,0) degree:0",
+                ],
+                CommandOutput::ok(""),
+            );
+        let out = apply_display_mode_with(&runner, Platform::MacOs, &monitor());
+        assert!(out.applied(), "{}", out.message);
+        assert_eq!(
+            apply_display_brightness_with(&MockRunner::new(), Platform::MacOs, 70).status,
+            ExecStatus::Unavailable
+        );
+        let runner = MockRunner::new().on(&["brightness", "0.70"], CommandOutput::ok(""));
+        assert!(apply_display_brightness_with(&runner, Platform::MacOs, 70).applied());
+        for platform in [Platform::Windows, Platform::MacOs] {
+            assert_eq!(
+                apply_night_light_with(&MockRunner::new(), platform, &NightLight::default()).status,
+                ExecStatus::Refused
+            );
+        }
+        // Linux night light is real: GNOME gsettings legs, with
+        // temperature clamped to the schema range.
+        let nl = NightLight {
+            enabled: true,
+            temperature_k: 6500,
+            schedule: NightLightSchedule::Custom {
+                start: 20 * 60 + 30,
+                end: 6 * 60,
+            },
+        };
+        let legs = night_light_gsettings(&nl);
+        assert_eq!(legs[0].1, "uint32 4700");
+        assert!(legs.iter().any(|(k, v)| *k == "night-light-schedule-from" && v == "20.5000"));
+        assert_eq!(legs.last().unwrap().0, "night-light-enabled");
+        let mut runner = MockRunner::new();
+        for (key, value) in &legs {
+            runner = runner.on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.settings-daemon.plugins.color",
+                    key,
+                    value,
+                ],
+                CommandOutput::ok(""),
+            );
+        }
+        let out = apply_night_light_with(&runner, Platform::Linux, &nl);
+        assert!(out.applied(), "{}", out.message);
+        // No gsettings: failed legs named, never claimed applied.
+        let out = apply_night_light_with(&MockRunner::new(), Platform::Linux, &nl);
+        assert_eq!(out.status, ExecStatus::Failed);
+        assert_eq!(
+            apply_display_scale_with(&MockRunner::new(), Platform::Linux, Scale::new(125)).status,
+            ExecStatus::Refused
+        );
     }
 }

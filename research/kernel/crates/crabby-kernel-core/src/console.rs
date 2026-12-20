@@ -90,6 +90,9 @@ impl<'a> FramebufferConsole<'a> {
             col: 0,
             row: 0,
         };
+        if c.cols() == 0 || c.rows() == 0 {
+            return None; // geometry that draws nothing is not a console
+        }
         c.clear();
         Some(c)
     }
@@ -149,27 +152,42 @@ impl<'a> FramebufferConsole<'a> {
         }
     }
 
-    fn scroll_up(&mut self) {
+    /// Scroll by `rows` text rows in one copy. Per-newline
+    /// scrolling made a run of N newlines at the bottom row cost
+    /// N whole-framebuffer copies — unbounded log text could hang
+    /// the console; a run now costs one copy regardless of length.
+    fn scroll_up_rows(&mut self, rows: usize) {
         let cell_h = CELL_H * self.scale;
-        if self.height <= cell_h {
+        if rows == 0 {
+            return;
+        }
+        if self.height <= cell_h || rows >= self.rows().max(1) {
             self.clear();
             return;
         }
-        let src = cell_h * self.stride;
-        let len = (self.height - cell_h) * self.stride;
+        let shift = rows * cell_h;
+        let src = shift * self.stride;
+        let len = (self.height - shift) * self.stride;
         self.pixels.copy_within(src..src + len, 0);
-        for y in (self.height - cell_h)..self.height {
+        for y in (self.height - shift)..self.height {
             let row = &mut self.pixels[y * self.stride..y * self.stride + self.width];
             row.fill(self.bg);
         }
     }
 
     fn newline(&mut self) {
+        self.newlines(1);
+    }
+
+    fn newlines(&mut self, n: usize) {
         self.col = 0;
-        if self.row + 1 >= self.rows().max(1) {
-            self.scroll_up();
+        let rows = self.rows().max(1);
+        let advance = (rows - 1).saturating_sub(self.row);
+        if n <= advance {
+            self.row += n;
         } else {
-            self.row += 1;
+            self.scroll_up_rows(n - advance);
+            self.row = rows - 1;
         }
     }
 
@@ -178,9 +196,21 @@ impl<'a> FramebufferConsole<'a> {
             '\n' => self.newline(),
             '\r' => self.col = 0,
             '\t' => {
+                // Bounded: filling spaces toward a tab stop past
+                // the last column used to wrap col to 0 and loop
+                // forever (and on a 0-column console write_char
+                // never advances col at all). Advance to the tab
+                // stop, or to the next line if it is off-screen.
+                if self.cols() == 0 || self.rows() == 0 {
+                    return;
+                }
                 let next = (self.col / 8 + 1) * 8;
-                while self.col < next {
-                    self.write_char(' ');
+                if next >= self.cols() {
+                    self.newline();
+                } else {
+                    while self.col < next {
+                        self.write_char(' ');
+                    }
                 }
             }
             c => {
@@ -197,8 +227,20 @@ impl<'a> FramebufferConsole<'a> {
     }
 
     pub fn write_str(&mut self, s: &str) {
-        for ch in s.chars() {
-            self.write_char(ch);
+        // Coalesce newline runs into one batched scroll (see
+        // scroll_up_rows); every other char is per-char as before.
+        let mut chars = s.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\n' {
+                let mut n = 1usize;
+                while chars.peek() == Some(&'\n') {
+                    chars.next();
+                    n += 1;
+                }
+                self.newlines(n);
+            } else {
+                self.write_char(ch);
+            }
         }
     }
 }
@@ -473,5 +515,133 @@ mod tests {
         // Top row of 'A' at y=18: x=1 lit.
         let fg = PixelFormat::Bgrx.pack(0xE8, 0xE8, 0xE8);
         assert_eq!(buf[18 * 60 + 1], fg);
+    }
+
+    #[test]
+    fn tab_past_last_column_terminates() {
+        // 10 cols: tab from col 8 targets col 16, off-screen.
+        // This used to wrap and loop forever.
+        let mut buf = [0u32; 60 * 27];
+        let mut c = console(&mut buf);
+        c.write_str("12345678\tX");
+        assert_eq!(c.row, 1);
+        // Tab within the line still advances to the tab stop.
+        let mut buf2 = [0u32; 60 * 27];
+        let mut c2 = console(&mut buf2);
+        c2.write_str("A\t");
+        assert_eq!((c2.col, c2.row), (8, 0));
+        // A console too small for one cell is refused, not a
+        // silently-drawing-nothing Some.
+        let mut tiny = [0u32; 5 * 5];
+        assert!(FramebufferConsole::new(&mut tiny, 5, 5, 5, PixelFormat::Bgrx).is_none());
+    }
+}
+
+#[cfg(test)]
+mod hostile_round4_tests {
+    extern crate std;
+    use super::*;
+
+    #[test]
+    fn seeded_geometry_and_text_corpus_never_panics() {
+        // Hostile geometry (zero/tiny/stride>width/short buffer)
+        // and hostile text (controls, unicode, tabs, newlines):
+        // construction either refuses or every write stays
+        // inside the supplied slice.
+        let mut state = 0x1357_9BDF_2468_ACE0u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..800 {
+            let width = (next() % 200) as usize;
+            let height = (next() % 120) as usize;
+            let stride = width + (next() % 20) as usize;
+            let cells = stride.saturating_mul(height);
+            // Sometimes hand over a short buffer on purpose.
+            let give = if next() % 4 == 0 { cells / 2 } else { cells };
+            let mut buf = std::vec![0xDEAD_BEEFu32; give];
+            let fmt = if next() % 2 == 0 {
+                PixelFormat::Rgbx
+            } else {
+                PixelFormat::Bgrx
+            };
+            match FramebufferConsole::new(&mut buf, width, height, stride, fmt) {
+                Some(mut c) => {
+                    assert!(width > 0 && height > 0 && give >= cells);
+                    for _ in 0..300 {
+                        let ch = match next() % 8 {
+                            0 => '\n',
+                            1 => '\t',
+                            2 => '\r',
+                            3 => char::from_u32((next() % 0x300) as u32).unwrap_or('?'),
+                            4 => '\u{1b}',
+                            _ => (b' ' + (next() % 95) as u8) as char,
+                        };
+                        c.write_char(ch);
+                    }
+                    c.clear();
+                    assert!(c.col < c.cols().max(1));
+                    assert!(c.row < c.rows().max(1));
+                }
+                None => {
+                    assert!(
+                        width == 0
+                            || height == 0
+                            || give < cells
+                            || stride < width
+                            || width < CELL_W
+                            || height < CELL_H
+                    );
+                }
+            }
+        }
+        // Absurd geometry must refuse, not overflow stride*height.
+        let mut buf = [0u32; 16];
+        assert!(FramebufferConsole::new(
+            &mut buf,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            PixelFormat::Bgrx
+        )
+        .is_none());
+        assert!(FramebufferConsole::new(&mut buf, 4, 4, usize::MAX, PixelFormat::Bgrx).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    #[test]
+    fn write_str_newline_runs_match_char_by_char() {
+        // Batched scrolling must be pixel-identical to feeding the
+        // same text one char at a time, including runs of newlines
+        // far taller than the screen.
+        let text = "HELLO\nWORLD\n\n\n\n\n\n\n\n\n\nTAIL\rOVER\tTAB\nEND";
+        let mut a = [0u32; 60 * 27];
+        let mut b = [0u32; 60 * 27];
+        {
+            let mut c = FramebufferConsole::new(&mut a, 60, 27, 60, PixelFormat::Bgrx).unwrap();
+            c.write_str(text);
+            c.write_str(&"\n".repeat(500));
+            c.write_str("AFTER");
+        }
+        {
+            let mut c = FramebufferConsole::new(&mut b, 60, 27, 60, PixelFormat::Bgrx).unwrap();
+            for ch in text.chars() {
+                c.write_char(ch);
+            }
+            for _ in 0..500 {
+                c.write_char('\n');
+            }
+            for ch in "AFTER".chars() {
+                c.write_char(ch);
+            }
+        }
+        assert_eq!(a, b);
     }
 }

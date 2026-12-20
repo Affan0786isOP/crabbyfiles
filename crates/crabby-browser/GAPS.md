@@ -4,25 +4,118 @@ What this browser is not yet, stated plainly. README.md covers
 what is real today; this file is the owed list.
 
 ## Engine / JS limits
+- Programmatic scrolling landed (Chunk-2, 2026-12-18):
+  `window.scrollTo/scrollBy/scroll` (numeric + options),
+  live `scrollX/scrollY` synced with shell scrolling,
+  `element.scrollIntoView` (block start/center/end/nearest
+  over layout element offsets), and
+  `documentElement/body.scrollTop/scrollLeft` read/write,
+  clamped by the laid-out viewport overflow (a propagated
+  `hidden` axis refuses, as in browsers). Still owed: smooth
+  scroll animation (behavior accepted, applied instantly),
+  element scroll boxes (`el.scrollTop` on overflow elements
+  reports 0), scroll events, and the Light/Dark/Glass trio
+  for a scroll fixture.
+- Cookies: curated Public Suffix List subset
+  (`src/public_suffix.rs`, exact/wildcard/exception rules,
+  private suffixes like `github.io`, US state second-level)
+  drives same-site and `Domain=` rejection; CHIPS
+  partitioned cookies (`Partitioned; Secure`, top-level-site
+  key, persistence v2 with v1 read compat) store/send under
+  the third-party block only within their partition. Still
+  owed: full upstream PSL refresh (unlisted multi-label
+  registries fall back to last-two-labels), partitioned
+  `document.cookie` in cross-site iframes (no iframe model).
+- Image submit buttons submit click coordinates
+  (`name.x`/`name.y`, bare `x`/`y` unnamed, keyboard centre)
+  through forms + shell wiring.
 - Own HTML/CSS engine slice, not the full web platform:
   complex sites will not render like Chrome/Firefox. No
-  transforms; flex/grid, `@media`/`@supports`/`@layer`/
-  `@container` are subsets/approximations (see README).
+  transforms on main yet; flex/grid, `@media`/`@supports`/
+  `@layer`/`@container` are subsets/approximations (see
+  README).
+- CSS transitions/animations core landed (Leap-20,
+  `src/css_anim.rs`) and the paint-loop clock landed
+  (Leap-21, `src/anim_clock.rs`): the shell ticks a retained
+  runtime before each page layout at a 16ms cadence while
+  anything is active (single wake at a long delay's end,
+  idle pages cost no frames), sampled values drive real
+  layout/paint (width/height/min/max/margin/padding/
+  offsets/font-size/line-height/opacity/color/background/
+  border-width/color/gap/flex-grow/z-index/visibility),
+  transitions trigger on base computed-value changes with
+  spec reversing and cancellation, pause freezes/resumes,
+  spec changes restart, `display: none` cancels, and
+  animation/transition events dispatch into the page realm
+  (`--page cssanim` fixture, `CRABBY_BROWSER_ANIM_MS` pins
+  a frame). The Web Animations API landed in Leap-22
+  (`src/web_anim.rs` + JS facades): `element.animate`
+  (array/property-indexed keyframes, offset distribution,
+  composite add/accumulate, iteration-composite),
+  `Animation`/`KeyframeEffect` constructors,
+  `document.timeline`, `getAnimations`, play/pause/cancel/
+  finish/reverse/seek/rate, `commitStyles`/`persist` with
+  auto-removal, finish/cancel events and promises, sampled
+  by the same clock between CSS animations and transitions
+  (`--page webanim` fixture). Still owed there: CSS
+  animations/transitions reflected as
+  `CSSAnimation`/`CSSTransition` in `getAnimations`,
+  scroll/view timelines, pseudo-element targets, pending
+  play/pause tasks (`pending` is always false, `ready`
+  already resolved), detached-target painting, and the
+  Light/Dark/Glass trio for `--page webanim`. `transform` is not
+  modeled on main yet so transform keyframes sample but do
+  not move boxes; `::before`/`::after` animations are not
+  clocked; percentage-vs-px interpolation is same-unit
+  only (no reference box at sample time); element identity
+  is the child-index path, so sibling-shifting DOM
+  mutations can hand an animation to another element;
+  iteration events coalesce to one per tick; a backgrounded
+  page freezes and reconciles in one tick on return;
+  `@keyframes` inside conditional group rules collected
+  unconditionally. Light/Dark/Glass screenshot trio for
+  `--page cssanim` owed (no screenshot sweep in bundle).
 - JavaScript is a subset interpreter (classes/modules/regex/
   async slices); many web apps will not run, heavy JS sites
   may render partially. Not Chrome/Firefox parity, and not
   claimed as such anywhere.
+- Hostile-page caps are labeled subset limits, not spec
+  behaviour: weighted JS parse-depth budget (about 190 nested
+  blocks/assignments, 70 nested parens; parsing runs on a
+  dedicated 16 MiB-stack thread), per-activation
+  eval/exec nesting caps, expression-chain cap, DOM depth
+  256 on appendChild with cycle rejection, cyclic
+  JSON.stringify throws TypeError, regex group nesting 64 /
+  matcher frames 384 (simple repeats iterative), media
+  condition nesting 32, `@supports` group nesting 32
+  (`not`/`and`/`or` chains iterative), media `calc()`
+  factor nesting 32, selector combinator chains 64,
+  32,768 CSS rules / 4,096 declarations per block, and
+  250,000 HTML elements per document. Past a cap the page
+  degrades or the script errors; it must not abort the
+  process. Deep acyclic JS values drop iteratively; cyclic
+  values still leak (no GC).
 - Print paginates reader text extraction: layout/images not
   reproduced, no OS print spooler, non-Latin-1 becomes `?`.
-- Service workers run (Leap-17/18: register/install/activate,
-  Cache Storage, fetch interception, persistence, clear-data,
-  live clients, postMessage, background sync, navigation
-  preload, retained killable realm) but dispatch is
-  synchronous on the calling thread (a worker thread needs a
-  `Send` JS value model); no push, periodic sync or
-  notifications (absent APIs), no MessageChannel ports. No
-  WebRTC/media capture, no extensions, no sync account, no
-  password manager.
+- Service workers run (Leap-17/18/19: register/install/
+  activate, Cache Storage, fetch interception, persistence,
+  clear-data, live clients, postMessage with transferred
+  MessageChannel ports, `statechange`/`updatefound` firing,
+  background sync, navigation preload, retained killable
+  realm) but dispatch is synchronous on the calling thread.
+  Leap-19 lands the payload half of the worker-thread
+  prerequisite (message payloads are an owned `Send` clone
+  graph, `src/message_clone.rs`); the interpreter value
+  model itself is still `Rc`-based, so no worker thread is
+  claimed. Message delivery runs at synchronous
+  drain/checkpoints (load finish, page-event dispatch,
+  register/postMessage/startMessages return, worker-event
+  drain), queues/tasks/ports/channels are bounded, array
+  holes clone as `undefined`, and some host objects without
+  a type marker clone as plain objects instead of throwing.
+  No push, periodic sync or notifications (absent APIs).
+  No WebRTC/media capture, no extensions, no sync account,
+  no password manager.
 - Site permissions (Leap-9) are a stored-decision manager
   only: camera/microphone/location/notifications/clipboard
   have no engine API yet, so no prompt ever fires and no

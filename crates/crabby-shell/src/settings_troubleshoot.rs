@@ -15,6 +15,10 @@
 pub const MAX_STEPS_PER_FLOW: usize = 64;
 pub const MAX_HISTORY: usize = 64;
 pub const MAX_TEXT_BYTES: usize = 32 * 1024;
+/// History days are days since 1970-01-01. A record dated
+/// after today (or before the epoch) is corrupt/clock-skew,
+/// not a session that happened.
+pub const MAX_HISTORY_DAY: i64 = 200_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepKind {
@@ -722,6 +726,16 @@ impl Default for TroubleshootSettings {
 
 impl TroubleshootSettings {
     pub fn record(&mut self, record: SessionRecord) {
+        // Bounds are enforced on the way in, not just on
+        // parse: unknown flow, out-of-range day, or a step
+        // count no flow could produce is dropped.
+        if flow(&record.flow_id).is_none()
+            || !(0..=MAX_HISTORY_DAY).contains(&record.day)
+            || record.steps_taken == 0
+            || record.steps_taken > MAX_STEPS_PER_FLOW
+        {
+            return;
+        }
         self.history.push(record);
         if self.history.len() > MAX_HISTORY {
             let excess = self.history.len() - MAX_HISTORY;
@@ -743,39 +757,97 @@ impl TroubleshootSettings {
         lines.join("\n")
     }
 
-    pub fn from_text(text: &str) -> TroubleshootSettings {
-        let mut s = TroubleshootSettings::default();
+    /// Counted parse against an explicit `today` (days since
+    /// epoch) so future-dated history is rejected
+    /// deterministically: oversize is an error, an invalid
+    /// boolean is counted (never silently false), and
+    /// corrupt/unknown/out-of-bounds history lines are
+    /// counted rather than silently dropped or accepted.
+    pub fn from_text_counted_at(
+        text: &str,
+        today: i64,
+    ) -> Result<(TroubleshootSettings, usize), String> {
         if text.len() > MAX_TEXT_BYTES {
-            return s;
+            return Err(format!(
+                "troubleshoot settings text is {} bytes (max {MAX_TEXT_BYTES})",
+                text.len()
+            ));
         }
+        let mut s = TroubleshootSettings::default();
+        let mut skipped = 0usize;
+        let mut history: Vec<(usize, SessionRecord)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
             let Some((key, value)) = line.split_once('=') else {
+                skipped += 1;
                 continue;
             };
             if key == "troubleshoot.share_results" {
-                s.share_results = value.trim() == "true";
-            } else if key.starts_with("troubleshoot.history") {
-                let parts: Vec<&str> = value.split(':').collect();
-                if parts.len() == 4 {
-                    if let (Some(outcome), Ok(day), Ok(steps)) = (
-                        Outcome::from_slug(parts[2]),
-                        parts[1].parse::<i64>(),
-                        parts[3].parse::<usize>(),
-                    ) {
-                        if flow(parts[0]).is_some() {
-                            s.record(SessionRecord {
-                                flow_id: parts[0].to_string(),
-                                day,
-                                outcome,
-                                steps_taken: steps,
-                            });
-                        }
-                    }
+                match value.trim() {
+                    "true" => s.share_results = true,
+                    "false" => s.share_results = false,
+                    _ => skipped += 1,
                 }
+            } else if let Some(idx) = key
+                .strip_prefix("troubleshoot.history")
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|i| *i < MAX_HISTORY)
+            {
+                let parts: Vec<&str> = value.split(':').collect();
+                let record = (|| {
+                    if parts.len() != 4 {
+                        return None;
+                    }
+                    let day: i64 = parts[1].parse().ok()?;
+                    let steps: usize = parts[3].parse().ok()?;
+                    if flow(parts[0]).is_none()
+                        || day < 0
+                        || day > today.saturating_add(1)
+                        || day > MAX_HISTORY_DAY
+                        || steps == 0
+                        || steps > MAX_STEPS_PER_FLOW
+                    {
+                        return None;
+                    }
+                    Some(SessionRecord {
+                        flow_id: parts[0].to_string(),
+                        day,
+                        outcome: Outcome::from_slug(parts[2])?,
+                        steps_taken: steps,
+                    })
+                })();
+                match record {
+                    Some(r) if !history.iter().any(|(i, _)| *i == idx) => {
+                        history.push((idx, r));
+                    }
+                    _ => skipped += 1,
+                }
+            } else {
+                skipped += 1;
             }
         }
-        s
+        history.sort_by_key(|(i, _)| *i);
+        s.history = history.into_iter().map(|(_, r)| r).collect();
+        Ok((s, skipped))
+    }
+
+    /// Counted parse using the system clock's today.
+    pub fn from_text_counted(text: &str) -> Result<(TroubleshootSettings, usize), String> {
+        let today = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_secs() / 86_400) as i64)
+            .unwrap_or(0);
+        Self::from_text_counted_at(text, today)
+    }
+
+    /// Lossy convenience parse; backend uses counted.
+    pub fn from_text(text: &str) -> TroubleshootSettings {
+        Self::from_text_counted(text)
+            .map(|(s, _)| s)
+            .unwrap_or_default()
     }
 }
 
@@ -902,5 +974,45 @@ mod rows_tests {
                 .count(),
             FLOWS.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn counted_parse_bounds_and_garbage_bool() {
+        let today = 20_000;
+        let text = "troubleshoot.share_results=banana\n\
+                    troubleshoot.history0=slow-pc:20000:inconclusive:3\n\
+                    troubleshoot.history1=slow-pc:99999:inconclusive:3\n\
+                    troubleshoot.history2=slow-pc:19999:inconclusive:9999\n\
+                    troubleshoot.history3=slow-pc:19999:inconclusive:0\n\
+                    troubleshoot.history4=no-such-flow:19999:fixed:1\n\
+                    unknown.key=1\n";
+        let (s, skipped) = TroubleshootSettings::from_text_counted_at(text, today).unwrap();
+        assert!(!s.share_results, "default kept");
+        assert_eq!(s.history.len(), 1, "only the valid record survives");
+        assert_eq!(skipped, 6);
+        assert!(TroubleshootSettings::from_text_counted(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn record_enforces_bounds() {
+        let mut s = TroubleshootSettings::default();
+        s.record(SessionRecord {
+            flow_id: "slow-pc".into(),
+            day: -1,
+            outcome: Outcome::Fixed,
+            steps_taken: 1,
+        });
+        s.record(SessionRecord {
+            flow_id: "slow-pc".into(),
+            day: 20_000,
+            outcome: Outcome::Fixed,
+            steps_taken: MAX_STEPS_PER_FLOW + 1,
+        });
+        assert!(s.history.is_empty());
     }
 }

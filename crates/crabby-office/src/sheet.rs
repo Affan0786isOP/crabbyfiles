@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::spill::{self, ArrayGrid};
 use crate::{esc, split_fields};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -216,10 +217,24 @@ enum Expr {
     Num(f64),
     Str(String),
     Bool(bool),
-    Ref(CellAddr),
-    Range(CellAddr, CellAddr),
-    /// Defined name (named range), resolved against the sheet.
-    Name(String),
+    /// Cell ref, optionally sheet-qualified (`Sheet2!A1`,
+    /// `'My Sheet'!A1`; Leap-23 cross-sheet formulas).
+    Ref(Option<String>, CellAddr),
+    Range(Option<String>, CellAddr, CellAddr),
+    /// 3-D range `Sheet1:Sheet3!A1:B2`: same rectangle on
+    /// every sheet from first to last in workbook order.
+    Range3d(String, String, CellAddr, CellAddr),
+    /// Defined name (named range), optionally sheet-qualified
+    /// (`Sheet2!Amounts`), resolved against that sheet.
+    Name(Option<String>, String),
+    /// Spill-range reference `A1#` (Leap-25): the whole
+    /// dynamic-array result anchored at the ref.
+    SpillRef(Option<String>, CellAddr),
+    /// Array constant `{1,2;3,4}`: comma separates columns,
+    /// semicolon separates rows. Elements are constants only
+    /// (numbers, text, TRUE/FALSE, error literals), as in
+    /// Excel; refs, names and calls inside the braces refuse.
+    Array(Vec<Vec<CellValue>>),
     Neg(Box<Expr>),
     Percent(Box<Expr>),
     Bin(Box<Expr>, BinOp, Box<Expr>),
@@ -251,12 +266,20 @@ enum Tok {
     Num(f64),
     Str(String),
     Ident(String),
+    /// Quoted sheet name `'My Sheet'` (only valid before `!`).
+    SheetName(String),
+    Bang,
     Op(&'static str),
     LParen,
     RParen,
     Comma,
+    /// `;` — row separator inside an array constant, and
+    /// (outside one) an argument separator alias, as before.
+    Semi,
     Colon,
     Percent,
+    LBrace,
+    RBrace,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -275,8 +298,20 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 toks.push(Tok::RParen);
                 i += 1;
             }
-            ',' | ';' => {
+            ',' => {
                 toks.push(Tok::Comma);
+                i += 1;
+            }
+            ';' => {
+                toks.push(Tok::Semi);
+                i += 1;
+            }
+            '{' => {
+                toks.push(Tok::LBrace);
+                i += 1;
+            }
+            '}' => {
+                toks.push(Tok::RBrace);
                 i += 1;
             }
             ':' => {
@@ -286,6 +321,36 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             '%' => {
                 toks.push(Tok::Percent);
                 i += 1;
+            }
+            '!' => {
+                toks.push(Tok::Bang);
+                i += 1;
+            }
+            '\'' => {
+                // Quoted sheet name: 'My Sheet' with '' escape.
+                let mut s = String::new();
+                i += 1;
+                loop {
+                    match chars.get(i) {
+                        None => return Err("#REF!".into()),
+                        Some('\'') if chars.get(i + 1) == Some(&'\'') => {
+                            s.push('\'');
+                            i += 2;
+                        }
+                        Some('\'') => {
+                            i += 1;
+                            break;
+                        }
+                        Some(ch) => {
+                            s.push(*ch);
+                            i += 1;
+                        }
+                    }
+                }
+                if s.is_empty() {
+                    return Err("#REF!".into());
+                }
+                toks.push(Tok::SheetName(s));
             }
             '"' => {
                 let mut s = String::new();
@@ -502,12 +567,20 @@ impl Parser {
     fn parse_atom(&mut self) -> Result<Expr, String> {
         match self.next() {
             Some(Tok::Err(e)) => Ok(Expr::Err(e)),
+            Some(Tok::LBrace) => self.parse_array_constant(),
             Some(Tok::Num(n)) => Ok(Expr::Num(n)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
             Some(Tok::LParen) => {
                 let e = self.parse_expr()?;
                 self.expect(&Tok::RParen)?;
                 Ok(e)
+            }
+            Some(Tok::SheetName(sheet)) => {
+                // 'My Sheet'!A1 / 'My Sheet'!A1:B2 / 'My Sheet'!Name
+                if self.next() != Some(Tok::Bang) {
+                    return Err("#REF!".into());
+                }
+                self.parse_qualified(sheet)
             }
             Some(Tok::Ident(name)) => {
                 if self.peek() == Some(&Tok::LParen) {
@@ -516,7 +589,7 @@ impl Parser {
                     if self.peek() != Some(&Tok::RParen) {
                         loop {
                             args.push(self.parse_expr()?);
-                            if self.peek() == Some(&Tok::Comma) {
+                            if matches!(self.peek(), Some(Tok::Comma | Tok::Semi)) {
                                 self.next();
                             } else {
                                 break;
@@ -526,6 +599,12 @@ impl Parser {
                     self.expect(&Tok::RParen)?;
                     return Ok(Expr::Call(name.to_ascii_uppercase(), args));
                 }
+                // Sheet-qualified: Sheet2!A1 (sheet name may
+                // itself look like a cell ref, e.g. Sheet1).
+                if self.peek() == Some(&Tok::Bang) {
+                    self.next();
+                    return self.parse_qualified(name);
+                }
                 if name.eq_ignore_ascii_case("true") {
                     return Ok(Expr::Bool(true));
                 }
@@ -533,29 +612,181 @@ impl Parser {
                     return Ok(Expr::Bool(false));
                 }
                 let Some(addr) = CellAddr::parse(&name) else {
+                    // 3-D range start? Sheet1:Sheet3!A1 — the
+                    // first name is not a cell ref here.
+                    if self.peek() == Some(&Tok::Colon) {
+                        let save = self.pos;
+                        self.next();
+                        if let Some(Tok::Ident(second)) = self.next() {
+                            if self.peek() == Some(&Tok::Bang) {
+                                self.next();
+                                return self.parse_3d(name, second);
+                            }
+                        }
+                        self.pos = save;
+                        return Err("#REF!".into());
+                    }
                     // Not a cell ref: a defined name. Resolution
                     // (and #NAME? for an unknown one) happens at
                     // evaluation, against the sheet's names.
+                    return Ok(Expr::Name(None, name));
+                };
+                // A ref-shaped first name can still start a 3-D
+                // range: Sheet1:Sheet3!A1 where Sheet1 parses
+                // as a cell. Look ahead: Colon Ident Bang.
+                if self.peek() == Some(&Tok::Colon) {
+                    let save = self.pos;
+                    self.next();
+                    match self.next() {
+                        Some(Tok::Ident(second)) if self.peek() == Some(&Tok::Bang) => {
+                            self.next();
+                            return self.parse_3d(name, second);
+                        }
+                        Some(Tok::Ident(end)) => {
+                            let end = CellAddr::parse(&end).ok_or_else(|| "#REF!".to_string())?;
+                            return Ok(Expr::Range(None, addr, end));
+                        }
+                        Some(Tok::Err(e)) => return Ok(Expr::Err(e)),
+                        _ => {
+                            self.pos = save;
+                            return Err("#REF!".into());
+                        }
+                    }
+                }
+                if self.peek() == Some(&Tok::Err("#".into())) {
+                    self.next();
+                    return Ok(Expr::SpillRef(None, addr));
+                }
+                Ok(Expr::Ref(None, addr))
+            }
+            _ => Err("#VALUE!".into()),
+        }
+    }
+    /// After `{`: an array constant. Rows are separated by
+    /// `;`, columns by `,`, every row the same width (ragged
+    /// is `#VALUE!`, as Excel refuses it). Elements are
+    /// constants only — a signed/percent number, a string,
+    /// TRUE/FALSE, or an error literal; a ref, name, call,
+    /// nested array or empty element is `#VALUE!`, never
+    /// guessed. Total elements are capped like a spill.
+    fn parse_array_constant(&mut self) -> Result<Expr, String> {
+        let mut rows: Vec<Vec<CellValue>> = Vec::new();
+        let mut row: Vec<CellValue> = Vec::new();
+        let mut total = 0usize;
+        loop {
+            // One constant element.
+            let value = match self.next() {
+                Some(Tok::Num(n)) => CellValue::Number(n),
+                Some(Tok::Op(sign @ ("-" | "+"))) => match self.next() {
+                    Some(Tok::Num(n)) => CellValue::Number(if sign == "-" { -n } else { n }),
+                    _ => return Err("#VALUE!".into()),
+                },
+                Some(Tok::Str(t)) => CellValue::Text(t),
+                Some(Tok::Err(e)) => CellValue::Error(e),
+                Some(Tok::Ident(name)) if name.eq_ignore_ascii_case("true") => {
+                    CellValue::Bool(true)
+                }
+                Some(Tok::Ident(name)) if name.eq_ignore_ascii_case("false") => {
+                    CellValue::Bool(false)
+                }
+                _ => return Err("#VALUE!".into()),
+            };
+            let value = if self.peek() == Some(&Tok::Percent) {
+                self.next();
+                match value {
+                    CellValue::Number(n) => CellValue::Number(n / 100.0),
+                    _ => return Err("#VALUE!".into()),
+                }
+            } else {
+                value
+            };
+            if matches!(&value, CellValue::Number(n) if !n.is_finite()) {
+                return Err("#NUM!".into());
+            }
+            row.push(value);
+            total += 1;
+            if total > spill::MAX_SPILL_CELLS {
+                return Err("#VALUE!".into());
+            }
+            match self.next() {
+                Some(Tok::Comma) => {}
+                Some(Tok::Semi) => rows.push(std::mem::take(&mut row)),
+                Some(Tok::RBrace) => {
+                    rows.push(row);
+                    break;
+                }
+                _ => return Err("#VALUE!".into()),
+            }
+        }
+        let width = rows[0].len();
+        if width == 0 || rows.iter().any(|r| r.len() != width) {
+            return Err("#VALUE!".into());
+        }
+        Ok(Expr::Array(rows))
+    }
+
+    /// After `Sheet!`: a ref, a range (`A1:B2` or
+    /// `A1:Sheet!B2`), or a defined name on that sheet.
+    fn parse_qualified(&mut self, sheet: String) -> Result<Expr, String> {
+        match self.next() {
+            Some(Tok::Ident(word)) => {
+                let Some(addr) = CellAddr::parse(&word) else {
                     if self.peek() == Some(&Tok::Colon) {
                         return Err("#REF!".into());
                     }
-                    return Ok(Expr::Name(name));
+                    return Ok(Expr::Name(Some(sheet), word));
                 };
                 if self.peek() == Some(&Tok::Colon) {
                     self.next();
-                    match self.next() {
-                        Some(Tok::Err(e)) => Ok(Expr::Err(e)),
-                        Some(Tok::Ident(end)) => {
-                            let end = CellAddr::parse(&end).ok_or_else(|| "#REF!".to_string())?;
-                            Ok(Expr::Range(addr, end))
+                    // Optional repeated qualifier on the end.
+                    let end_word = match self.next() {
+                        Some(Tok::Ident(w)) => {
+                            if self.peek() == Some(&Tok::Bang) {
+                                if !w.eq_ignore_ascii_case(&sheet) {
+                                    return Err("#REF!".into());
+                                }
+                                self.next();
+                                match self.next() {
+                                    Some(Tok::Ident(w2)) => w2,
+                                    _ => return Err("#REF!".into()),
+                                }
+                            } else {
+                                w
+                            }
                         }
-                        _ => Err("#REF!".into()),
-                    }
+                        Some(Tok::SheetName(w)) => {
+                            if !w.eq_ignore_ascii_case(&sheet) || self.next() != Some(Tok::Bang) {
+                                return Err("#REF!".into());
+                            }
+                            match self.next() {
+                                Some(Tok::Ident(w2)) => w2,
+                                _ => return Err("#REF!".into()),
+                            }
+                        }
+                        Some(Tok::Err(e)) => return Ok(Expr::Err(e)),
+                        _ => return Err("#REF!".into()),
+                    };
+                    let end = CellAddr::parse(&end_word).ok_or_else(|| "#REF!".to_string())?;
+                    Ok(Expr::Range(Some(sheet), addr, end))
+                } else if self.peek() == Some(&Tok::Err("#".into())) {
+                    self.next();
+                    Ok(Expr::SpillRef(Some(sheet), addr))
                 } else {
-                    Ok(Expr::Ref(addr))
+                    Ok(Expr::Ref(Some(sheet), addr))
                 }
             }
-            _ => Err("#VALUE!".into()),
+            Some(Tok::Err(e)) => Ok(Expr::Err(e)),
+            _ => Err("#REF!".into()),
+        }
+    }
+
+    /// After `First:Last!`: a ref or range on every sheet in
+    /// workbook order from First to Last inclusive.
+    fn parse_3d(&mut self, first: String, last: String) -> Result<Expr, String> {
+        match self.parse_qualified(first.clone())? {
+            Expr::Ref(_, addr) => Ok(Expr::Range3d(first, last, addr, addr)),
+            Expr::Range(_, lo, hi) => Ok(Expr::Range3d(first, last, lo, hi)),
+            _ => Err("#REF!".into()),
         }
     }
 }
@@ -575,8 +806,8 @@ fn parse_formula(src: &str) -> Result<Expr, String> {
 /// Cell refs a formula depends on (ranges expanded, capped).
 fn dependencies(e: &Expr, names: &BTreeMap<String, NamedRange>, out: &mut Vec<CellAddr>) {
     match e {
-        Expr::Ref(a) => out.push(*a),
-        Expr::Range(a, b) => {
+        Expr::Ref(None, a) | Expr::SpillRef(None, a) => out.push(*a),
+        Expr::Range(None, a, b) => {
             for row in a.row.min(b.row)..=a.row.max(b.row) {
                 for col in a.col.min(b.col)..=a.col.max(b.col) {
                     out.push(CellAddr::new(col, row));
@@ -586,9 +817,9 @@ fn dependencies(e: &Expr, names: &BTreeMap<String, NamedRange>, out: &mut Vec<Ce
                 }
             }
         }
-        Expr::Name(name) => {
+        Expr::Name(None, name) => {
             if let Some(named) = names.get(&name.to_ascii_uppercase()) {
-                dependencies(&Expr::Range(named.lo, named.hi), names, out);
+                dependencies(&Expr::Range(None, named.lo, named.hi), names, out);
             }
         }
         Expr::Neg(x) | Expr::Percent(x) => dependencies(x, names, out),
@@ -609,11 +840,14 @@ fn dependencies(e: &Expr, names: &BTreeMap<String, NamedRange>, out: &mut Vec<Ce
 
 const UNDO_CAP: usize = 100;
 
-/// Undo/redo snapshot: cells plus merged ranges.
+/// Undo/redo snapshot: cells, merged ranges, defined names
+/// and conditional-formatting rules.
 type SheetSnapshot = (
     BTreeMap<CellAddr, Cell>,
     Vec<(CellAddr, CellAddr)>,
     BTreeMap<String, NamedRange>,
+    Vec<CfRule>,
+    Vec<DvRule>,
 );
 
 /// Largest rectangle copy/paste/fill will move, matching the
@@ -708,24 +942,2111 @@ pub fn valid_defined_name(name: &str) -> bool {
     true
 }
 
-/// AutoFilter over a header row plus data rows (Leap-16).
-/// Criteria are per-column allowed *display* values
-/// (case-insensitive exact match, the Excel checkbox-filter
-/// form) plus an include-blanks flag. A row is hidden when any
-/// criterion column's display value is not allowed. The header
-/// row itself is never hidden. Comparison/custom filters
-/// (>, contains, top-10) are not modelled yet.
+/// One comparison/custom AutoFilter criterion (Leap-17):
+/// `>100`, `<>done`, contains/begins/ends text tests. This is
+/// the Excel Custom AutoFilter form; a column carries either
+/// checkbox values or custom criteria, never both (Excel's
+/// own rule, enforced by [`ColumnFilter::matches`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterOp {
+    Equal,
+    NotEqual,
+    GreaterThan,
+    GreaterOrEqual,
+    LessThan,
+    LessOrEqual,
+    Contains,
+    NotContains,
+    BeginsWith,
+    EndsWith,
+}
+
+impl FilterOp {
+    /// Own-format / prompt token.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Equal => "=",
+            Self::NotEqual => "<>",
+            Self::GreaterThan => ">",
+            Self::GreaterOrEqual => ">=",
+            Self::LessThan => "<",
+            Self::LessOrEqual => "<=",
+            Self::Contains => "contains",
+            Self::NotContains => "notcontains",
+            Self::BeginsWith => "begins",
+            Self::EndsWith => "ends",
+        }
+    }
+    pub fn from_token(t: &str) -> Option<Self> {
+        Some(match t {
+            "=" => Self::Equal,
+            "<>" | "!=" => Self::NotEqual,
+            ">" => Self::GreaterThan,
+            ">=" => Self::GreaterOrEqual,
+            "<" => Self::LessThan,
+            "<=" => Self::LessOrEqual,
+            "contains" => Self::Contains,
+            "notcontains" => Self::NotContains,
+            "begins" => Self::BeginsWith,
+            "ends" => Self::EndsWith,
+            _ => return None,
+        })
+    }
+    /// XLSX `customFilter operator` spelling. Text tests ride
+    /// on equal/notEqual with `*` wildcards, as Excel writes
+    /// them; see [`CustomCriterion::xlsx_value`].
+    pub fn xlsx_operator(self) -> &'static str {
+        match self {
+            Self::Equal | Self::Contains | Self::BeginsWith | Self::EndsWith => "equal",
+            Self::NotEqual | Self::NotContains => "notEqual",
+            Self::GreaterThan => "greaterThan",
+            Self::GreaterOrEqual => "greaterThanOrEqual",
+            Self::LessThan => "lessThan",
+            Self::LessOrEqual => "lessThanOrEqual",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomCriterion {
+    pub op: FilterOp,
+    pub value: String,
+}
+
+impl CustomCriterion {
+    pub fn new(op: FilterOp, value: impl Into<String>) -> Self {
+        Self {
+            op,
+            value: value.into(),
+        }
+    }
+    /// COUNTIF-style criteria string evaluated by the same
+    /// type-aware matcher the formula engine uses, so `>100`
+    /// never matches the text "many" and `=North` is
+    /// case-insensitive with `*`/`?` wildcards. Literal
+    /// wildcard characters in text tests are `~`-escaped.
+    fn criteria_string(&self) -> String {
+        let esc = |v: &str| v.replace('~', "~~").replace('*', "~*").replace('?', "~?");
+        match self.op {
+            FilterOp::Equal => format!("={}", self.value),
+            FilterOp::NotEqual => format!("<>{}", self.value),
+            FilterOp::GreaterThan => format!(">{}", self.value),
+            FilterOp::GreaterOrEqual => format!(">={}", self.value),
+            FilterOp::LessThan => format!("<{}", self.value),
+            FilterOp::LessOrEqual => format!("<={}", self.value),
+            FilterOp::Contains => format!("=*{}*", esc(&self.value)),
+            FilterOp::NotContains => format!("<>*{}*", esc(&self.value)),
+            FilterOp::BeginsWith => format!("={}*", esc(&self.value)),
+            FilterOp::EndsWith => format!("=*{}", esc(&self.value)),
+        }
+    }
+    pub fn matches(&self, value: &CellValue) -> bool {
+        criteria_matches(value, &CellValue::Text(self.criteria_string()))
+    }
+    /// XLSX `customFilter val`: text tests become wildcard
+    /// patterns, exactly as Excel stores them.
+    pub fn xlsx_value(&self) -> String {
+        match self.op {
+            FilterOp::Contains | FilterOp::NotContains => format!("*{}*", self.value),
+            FilterOp::BeginsWith => format!("{}*", self.value),
+            FilterOp::EndsWith => format!("*{}", self.value),
+            _ => self.value.clone(),
+        }
+    }
+    /// Decode an XLSX `customFilter` operator+val pair back
+    /// into a criterion, recognising Excel's wildcard text
+    /// tests. `None` for operators we do not model.
+    pub fn from_xlsx(operator: &str, val: &str) -> Option<Self> {
+        let unesc = |v: &str| v.replace("~*", "*").replace("~?", "?").replace("~~", "~");
+        Some(match operator {
+            "equal" => {
+                if val.len() >= 2 && val.starts_with('*') && val.ends_with('*') {
+                    Self::new(FilterOp::Contains, unesc(&val[1..val.len() - 1]))
+                } else if let Some(rest) = val.strip_suffix('*') {
+                    Self::new(FilterOp::BeginsWith, unesc(rest))
+                } else if let Some(rest) = val.strip_prefix('*') {
+                    Self::new(FilterOp::EndsWith, unesc(rest))
+                } else {
+                    Self::new(FilterOp::Equal, val)
+                }
+            }
+            "notEqual" => {
+                if val.len() >= 2 && val.starts_with('*') && val.ends_with('*') {
+                    Self::new(FilterOp::NotContains, unesc(&val[1..val.len() - 1]))
+                } else {
+                    Self::new(FilterOp::NotEqual, val)
+                }
+            }
+            "greaterThan" => Self::new(FilterOp::GreaterThan, val),
+            "greaterThanOrEqual" => Self::new(FilterOp::GreaterOrEqual, val),
+            "lessThan" => Self::new(FilterOp::LessThan, val),
+            "lessThanOrEqual" => Self::new(FilterOp::LessOrEqual, val),
+            _ => return None,
+        })
+    }
+    /// Human/prompt spelling, e.g. `>100`, `contains:foo`.
+    pub fn label(&self) -> String {
+        match self.op {
+            FilterOp::Contains
+            | FilterOp::NotContains
+            | FilterOp::BeginsWith
+            | FilterOp::EndsWith => format!("{}:{}", self.op.token(), self.value),
+            op => format!("{}{}", op.token(), self.value),
+        }
+    }
+}
+
+/// Excel Top-10 filter (Leap-18): the largest/smallest
+/// `count` numeric values in the column, or the top/bottom
+/// `count` percent of the numeric values when `percent`.
+/// Ties at the threshold are all shown, as Excel does;
+/// text/blank/error cells never pass. `count` is 1..=500
+/// for items (Excel's bound) and 1..=100 for percent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopFilter {
+    pub count: u32,
+    pub percent: bool,
+    pub bottom: bool,
+}
+
+impl TopFilter {
+    pub fn new(count: u32, percent: bool, bottom: bool) -> Option<Self> {
+        let cap = if percent { 100 } else { 500 };
+        (1..=cap).contains(&count).then_some(Self {
+            count,
+            percent,
+            bottom,
+        })
+    }
+    /// How many of `numeric` values the filter selects
+    /// before tie expansion (percent rounds up, so top 10%
+    /// of 15 values selects 2).
+    pub fn select_count(&self, numeric: usize) -> usize {
+        if numeric == 0 {
+            return 0;
+        }
+        if self.percent {
+            ((numeric as u64 * self.count as u64).div_ceil(100) as usize).clamp(1, numeric)
+        } else {
+            (self.count as usize).min(numeric)
+        }
+    }
+    /// Threshold value from the column's numeric values:
+    /// a cell passes when it is >= threshold (top) or
+    /// <= threshold (bottom), which is what expands ties.
+    pub fn threshold(&self, values: &[f64]) -> Option<f64> {
+        let mut nums: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+        if nums.is_empty() {
+            return None;
+        }
+        nums.sort_by(|a, b| a.total_cmp(b));
+        let k = self.select_count(nums.len());
+        Some(if self.bottom {
+            nums[k - 1]
+        } else {
+            nums[nums.len() - k]
+        })
+    }
+    pub fn label(&self) -> String {
+        format!(
+            "{}:{}{}",
+            if self.bottom { "bottom" } else { "top" },
+            self.count,
+            if self.percent { "%" } else { "" }
+        )
+    }
+}
+
+/// Excel colour filter (Leap-18): cells whose fill (or font
+/// ink, when `font`) is exactly `colour` (`None` = no fill /
+/// automatic ink, Excel's "No Fill" choice).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColourFilter {
+    pub colour: Option<u32>,
+    pub font: bool,
+}
+
+impl ColourFilter {
+    pub fn matches(&self, format: CellFormat) -> bool {
+        let actual = if self.font { format.ink } else { format.fill };
+        actual.map(|c| c & 0xFF_FFFF) == self.colour.map(|c| c & 0xFF_FFFF)
+    }
+    pub fn label(&self) -> String {
+        let what = if self.font { "fontcolour" } else { "colour" };
+        match self.colour {
+            Some(c) => format!("{what}:{:06X}", c & 0xFF_FFFF),
+            None => format!("{what}:none"),
+        }
+    }
+}
+
+/// Excel dynamic filter kinds (Leap-18). Date kinds are
+/// evaluated against an explicit reference day (the model
+/// has no clock, so nothing here pretends to know "today"
+/// by itself: the UI/prompt supplies the reference date, an
+/// imported file supplies Excel's computed `val`/`maxVal`
+/// bounds). Above/below-average is computed live from the
+/// column. Quarter/month kinds match that quarter/month in
+/// any year, as Excel does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicFilterKind {
+    AboveAverage,
+    BelowAverage,
+    Today,
+    Yesterday,
+    Tomorrow,
+    ThisWeek,
+    LastWeek,
+    NextWeek,
+    ThisMonth,
+    LastMonth,
+    NextMonth,
+    ThisQuarter,
+    LastQuarter,
+    NextQuarter,
+    ThisYear,
+    LastYear,
+    NextYear,
+    YearToDate,
+    Quarter(u8),
+    Month(u8),
+}
+
+impl DynamicFilterKind {
+    /// XLSX `dynamicFilter type` spelling.
+    pub fn xlsx_type(self) -> String {
+        match self {
+            Self::AboveAverage => "aboveAverage".into(),
+            Self::BelowAverage => "belowAverage".into(),
+            Self::Today => "today".into(),
+            Self::Yesterday => "yesterday".into(),
+            Self::Tomorrow => "tomorrow".into(),
+            Self::ThisWeek => "thisWeek".into(),
+            Self::LastWeek => "lastWeek".into(),
+            Self::NextWeek => "nextWeek".into(),
+            Self::ThisMonth => "thisMonth".into(),
+            Self::LastMonth => "lastMonth".into(),
+            Self::NextMonth => "nextMonth".into(),
+            Self::ThisQuarter => "thisQuarter".into(),
+            Self::LastQuarter => "lastQuarter".into(),
+            Self::NextQuarter => "nextQuarter".into(),
+            Self::ThisYear => "thisYear".into(),
+            Self::LastYear => "lastYear".into(),
+            Self::NextYear => "nextYear".into(),
+            Self::YearToDate => "yearToDate".into(),
+            Self::Quarter(q) => format!("Q{q}"),
+            Self::Month(m) => format!("M{m}"),
+        }
+    }
+    pub fn from_xlsx_type(t: &str) -> Option<Self> {
+        Some(match t {
+            "aboveAverage" => Self::AboveAverage,
+            "belowAverage" => Self::BelowAverage,
+            "today" => Self::Today,
+            "yesterday" => Self::Yesterday,
+            "tomorrow" => Self::Tomorrow,
+            "thisWeek" => Self::ThisWeek,
+            "lastWeek" => Self::LastWeek,
+            "nextWeek" => Self::NextWeek,
+            "thisMonth" => Self::ThisMonth,
+            "lastMonth" => Self::LastMonth,
+            "nextMonth" => Self::NextMonth,
+            "thisQuarter" => Self::ThisQuarter,
+            "lastQuarter" => Self::LastQuarter,
+            "nextQuarter" => Self::NextQuarter,
+            "thisYear" => Self::ThisYear,
+            "lastYear" => Self::LastYear,
+            "nextYear" => Self::NextYear,
+            "yearToDate" => Self::YearToDate,
+            _ => {
+                if let Some(q) = t.strip_prefix('Q').and_then(|v| v.parse::<u8>().ok()) {
+                    if (1..=4).contains(&q) {
+                        return Some(Self::Quarter(q));
+                    }
+                }
+                if let Some(m) = t.strip_prefix('M').and_then(|v| v.parse::<u8>().ok()) {
+                    if (1..=12).contains(&m) {
+                        return Some(Self::Month(m));
+                    }
+                }
+                return None;
+            }
+        })
+    }
+    /// Prompt token, e.g. `this-month`, `q1`, `m12`.
+    pub fn token(self) -> String {
+        match self {
+            Self::Quarter(q) => format!("q{q}"),
+            Self::Month(m) => format!("m{m}"),
+            _ => {
+                // camelCase -> kebab-case
+                let mut out = String::new();
+                for c in self.xlsx_type().chars() {
+                    if c.is_ascii_uppercase() {
+                        out.push('-');
+                        out.push(c.to_ascii_lowercase());
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out
+            }
+        }
+    }
+    pub fn from_token(t: &str) -> Option<Self> {
+        let t = t.trim().to_ascii_lowercase();
+        for kind in [
+            Self::AboveAverage,
+            Self::BelowAverage,
+            Self::Today,
+            Self::Yesterday,
+            Self::Tomorrow,
+            Self::ThisWeek,
+            Self::LastWeek,
+            Self::NextWeek,
+            Self::ThisMonth,
+            Self::LastMonth,
+            Self::NextMonth,
+            Self::ThisQuarter,
+            Self::LastQuarter,
+            Self::NextQuarter,
+            Self::ThisYear,
+            Self::LastYear,
+            Self::NextYear,
+            Self::YearToDate,
+        ] {
+            if kind.token() == t {
+                return Some(kind);
+            }
+        }
+        if let Some(q) = t.strip_prefix('q').and_then(|v| v.parse::<u8>().ok()) {
+            if (1..=4).contains(&q) {
+                return Some(Self::Quarter(q));
+            }
+        }
+        if let Some(m) = t.strip_prefix('m').and_then(|v| v.parse::<u8>().ok()) {
+            if (1..=12).contains(&m) {
+                return Some(Self::Month(m));
+            }
+        }
+        None
+    }
+    /// True when evaluation needs a reference day / bounds.
+    pub fn needs_reference(self) -> bool {
+        !matches!(
+            self,
+            Self::AboveAverage | Self::BelowAverage | Self::Quarter(_) | Self::Month(_)
+        )
+    }
+}
+
+/// One dynamic filter: kind plus the reference day it was
+/// anchored to (Excel serial) and/or the `val`/`maxVal`
+/// bounds an imported file carried. With a reference day
+/// the bounds are recomputed from it; without one the
+/// imported bounds are used verbatim and the label says so.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicFilter {
+    pub kind: DynamicFilterKind,
+    pub reference_serial: Option<i64>,
+    pub val: Option<f64>,
+    pub max_val: Option<f64>,
+}
+
+impl DynamicFilter {
+    pub fn new(kind: DynamicFilterKind, reference_serial: Option<i64>) -> Option<Self> {
+        if kind.needs_reference() && reference_serial.is_none() {
+            return None;
+        }
+        if let Some(r) = reference_serial {
+            if !(1..=2_958_465).contains(&r) {
+                return None;
+            }
+        }
+        Some(Self {
+            kind,
+            reference_serial,
+            val: None,
+            max_val: None,
+        })
+    }
+    /// Inclusive [lo, hi] Excel-serial day bounds for date
+    /// kinds, from the reference day when present, else the
+    /// imported bounds. `None` for average/quarter/month
+    /// kinds (evaluated directly) or a reference-less date
+    /// kind with no imported bounds (matches nothing rather
+    /// than guessing today).
+    pub fn day_bounds(&self) -> Option<(i64, i64)> {
+        use DynamicFilterKind as K;
+        let Some(r) = self.reference_serial else {
+            return match (self.val, self.max_val) {
+                (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo <= hi => {
+                    Some((lo.floor() as i64, hi.floor() as i64))
+                }
+                (Some(lo), None) if lo.is_finite() => Some((lo.floor() as i64, lo.floor() as i64)),
+                _ => None,
+            };
+        };
+        let (y, m, _d) = excel_serial_ymd(r);
+        let month_start = |yy: i64, mm: i64| -> i64 {
+            // Normalise month overflow, then serial of the 1st.
+            let total = yy * 12 + (mm - 1);
+            let (ny, nm) = (total.div_euclid(12), total.rem_euclid(12) + 1);
+            excel_date_serial(ny, nm, 1).unwrap_or(1)
+        };
+        let quarter_start_month = ((m - 1) / 3) * 3 + 1;
+        Some(match self.kind {
+            K::Today => (r, r),
+            K::Yesterday => (r - 1, r - 1),
+            K::Tomorrow => (r + 1, r + 1),
+            K::ThisWeek | K::LastWeek | K::NextWeek => {
+                // Excel weeks run Sunday..Saturday. Serial 1
+                // (1900-01-01) was a Monday, so (r-1)%7 is
+                // Mon=0..Sun=6; Sunday start is r - ((that+1)%7).
+                let sun0 = ((r - 1).rem_euclid(7) + 1) % 7;
+                let start = r - sun0
+                    + match self.kind {
+                        K::LastWeek => -7,
+                        K::NextWeek => 7,
+                        _ => 0,
+                    };
+                (start, start + 6)
+            }
+            K::ThisMonth => (month_start(y, m as i64), month_start(y, m as i64 + 1) - 1),
+            K::LastMonth => (month_start(y, m as i64 - 1), month_start(y, m as i64) - 1),
+            K::NextMonth => (
+                month_start(y, m as i64 + 1),
+                month_start(y, m as i64 + 2) - 1,
+            ),
+            K::ThisQuarter => (
+                month_start(y, quarter_start_month as i64),
+                month_start(y, quarter_start_month as i64 + 3) - 1,
+            ),
+            K::LastQuarter => (
+                month_start(y, quarter_start_month as i64 - 3),
+                month_start(y, quarter_start_month as i64) - 1,
+            ),
+            K::NextQuarter => (
+                month_start(y, quarter_start_month as i64 + 3),
+                month_start(y, quarter_start_month as i64 + 6) - 1,
+            ),
+            K::ThisYear => (month_start(y, 1), month_start(y + 1, 1) - 1),
+            K::LastYear => (month_start(y - 1, 1), month_start(y, 1) - 1),
+            K::NextYear => (month_start(y + 1, 1), month_start(y + 2, 1) - 1),
+            K::YearToDate => (month_start(y, 1), r),
+            K::AboveAverage | K::BelowAverage | K::Quarter(_) | K::Month(_) => return None,
+        })
+    }
+    /// Does a cell pass? `column_numbers` is every numeric
+    /// value in the filter column (for the live average).
+    /// Date kinds accept numeric serials and ISO text dates
+    /// (`YYYY-MM-DD...`, how imported dates are stored).
+    pub fn matches(&self, value: &CellValue, column_numbers: &[f64]) -> bool {
+        use DynamicFilterKind as K;
+        match self.kind {
+            K::AboveAverage | K::BelowAverage => {
+                let CellValue::Number(n) = value else {
+                    return false;
+                };
+                let nums: Vec<f64> = column_numbers
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .collect();
+                if nums.is_empty() || !n.is_finite() {
+                    return false;
+                }
+                let avg = nums.iter().sum::<f64>() / nums.len() as f64;
+                if self.kind == K::AboveAverage {
+                    *n > avg
+                } else {
+                    *n < avg
+                }
+            }
+            K::Quarter(q) | K::Month(q) => {
+                let Some(serial) = cell_serial_day(value) else {
+                    return false;
+                };
+                let (_y, m, _d) = excel_serial_ymd(serial);
+                if matches!(self.kind, K::Quarter(_)) {
+                    (m - 1) / 3 + 1 == q as u32
+                } else {
+                    m == q as u32
+                }
+            }
+            _ => {
+                let (Some((lo, hi)), Some(serial)) = (self.day_bounds(), cell_serial_day(value))
+                else {
+                    return false;
+                };
+                (lo..=hi).contains(&serial)
+            }
+        }
+    }
+    /// Re-anchor to a new reference day (Leap-19 clock
+    /// re-anchor): date kinds get the new reference and any
+    /// imported `val`/`maxVal` bounds are dropped so bounds
+    /// recompute from the anchor; average/quarter/month kinds
+    /// need no anchor and are returned unchanged. `None` for
+    /// an out-of-range serial.
+    pub fn reanchored(&self, reference_serial: i64) -> Option<Self> {
+        if !self.kind.needs_reference() {
+            return Some(*self);
+        }
+        if !(1..=2_958_465).contains(&reference_serial) {
+            return None;
+        }
+        Some(Self {
+            kind: self.kind,
+            reference_serial: Some(reference_serial),
+            val: None,
+            max_val: None,
+        })
+    }
+    /// Days between this filter's anchor and `reference_serial`
+    /// (positive = anchor is that many days old). `None` when
+    /// the kind needs no anchor or has only imported bounds.
+    pub fn anchor_age_days(&self, reference_serial: i64) -> Option<i64> {
+        self.reference_serial.map(|r| reference_serial - r)
+    }
+    /// True when a date kind is not anchored to
+    /// `reference_serial` (stale anchor, or imported bounds
+    /// with no anchor at all): its window no longer means
+    /// "today/this month/..." relative to that day.
+    pub fn is_stale(&self, reference_serial: i64) -> bool {
+        self.kind.needs_reference() && self.reference_serial != Some(reference_serial)
+    }
+    pub fn label(&self) -> String {
+        match self.reference_serial {
+            Some(r) => {
+                let (y, m, d) = excel_serial_ymd(r);
+                format!("dynamic:{}@{y:04}-{m:02}-{d:02}", self.kind.token())
+            }
+            None if self.kind.needs_reference() => {
+                format!("dynamic:{}@imported-bounds", self.kind.token())
+            }
+            None => format!("dynamic:{}", self.kind.token()),
+        }
+    }
+}
+
+/// Excel serial day of a cell: numeric serials floor to the
+/// day; ISO text dates (`YYYY-MM-DD`, optional time suffix)
+/// parse to their serial. Anything else is not a date here.
+fn cell_serial_day(value: &CellValue) -> Option<i64> {
+    match value {
+        CellValue::Number(n) if n.is_finite() && *n >= 1.0 => Some(n.floor() as i64),
+        CellValue::Text(t) => {
+            let t = t.trim();
+            let bytes = t.as_bytes();
+            if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+                return None;
+            }
+            let y: i64 = t.get(0..4)?.parse().ok()?;
+            let m: i64 = t.get(5..7)?.parse().ok()?;
+            let d: i64 = t.get(8..10)?.parse().ok()?;
+            if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+                return None;
+            }
+            // Reject overflow-normalised dates (2026-02-31):
+            // the serial must round-trip to the same y/m/d.
+            let serial = excel_date_serial(y, m, d)?;
+            (excel_serial_ymd(serial) == (y, m as u32, d as u32)).then_some(serial)
+        }
+        _ => None,
+    }
+}
+
+/// Inclusive day bounds for a CF time-period rule anchored
+/// at `reference_serial` (Leap-21). Weeks run Sun..Sat like
+/// Excel dynamic filters; `last7Days` is anchor-6..=anchor.
+/// No anchor (imported rule) or unknown period: `None`, so
+/// the rule matches nothing until re-anchored.
+pub fn cf_time_period_bounds(period: &str, reference_serial: Option<i64>) -> Option<(i64, i64)> {
+    let r = reference_serial?;
+    if period == "last7Days" {
+        return Some((r - 6, r));
+    }
+    let kind = DynamicFilterKind::from_xlsx_type(period)?;
+    DynamicFilter {
+        kind,
+        reference_serial: Some(r),
+        val: None,
+        max_val: None,
+    }
+    .day_bounds()
+}
+
+/// Excel serial day for a Unix timestamp at a stated UTC
+/// offset (minutes east). The model still has no clock of
+/// its own: the host/UI supplies `unix_secs` and the offset,
+/// and the resulting anchor is stored explicitly in the
+/// filter label (`dynamic:today@2026-12-18`), never hidden.
+/// `None` outside Excel's serial range.
+pub fn unix_to_excel_serial(unix_secs: i64, utc_offset_mins: i32) -> Option<i64> {
+    let shifted = unix_secs.checked_add(utc_offset_mins as i64 * 60)?;
+    let days = shifted.div_euclid(86_400);
+    // Unix epoch day 0 = 1970-01-01 = Excel serial 25569.
+    let serial = days.checked_add(25_569)?;
+    (1..=2_958_465).contains(&serial).then_some(serial)
+}
+
+/// Outcome of [`Sheet::reanchor_dynamic_filters`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReanchorReport {
+    /// Date-kind filters moved to the new anchor.
+    pub changed: usize,
+    /// Date-kind filters already anchored to that day.
+    pub already_current: usize,
+    /// Of `changed`, how many had only imported bounds
+    /// (no anchor) before.
+    pub from_imported_bounds: usize,
+    /// Average/quarter/month filters left untouched.
+    pub not_date_kinds: usize,
+}
+
+impl ReanchorReport {
+    pub fn label(&self) -> String {
+        format!(
+            "{} dynamic filter(s) re-anchored ({} from imported bounds), {} already current, {} not date-based",
+            self.changed, self.from_imported_bounds, self.already_current, self.not_date_kinds
+        )
+    }
+}
+
+/// One filter column: exactly one form at a time, mirroring
+/// Excel — checkbox values, custom criteria (Leap-17),
+/// top-10, colour, or dynamic (Leap-18). When a non-checkbox
+/// form is present it decides and the checkbox fields are
+/// ignored.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColumnFilter {
+    /// Allowed display values (case-insensitive exact match).
+    pub allowed: Vec<String>,
+    pub include_blanks: bool,
+    /// Comparison/custom criteria; at most two in Excel, the
+    /// model accepts a bounded list joined by AND/OR.
+    pub custom: Vec<CustomCriterion>,
+    /// Join custom criteria with AND (true) or OR (false).
+    pub custom_and: bool,
+    pub top: Option<TopFilter>,
+    pub colour: Option<ColourFilter>,
+    pub dynamic: Option<DynamicFilter>,
+}
+
+impl ColumnFilter {
+    pub fn values(allowed: Vec<String>, include_blanks: bool) -> Self {
+        Self {
+            allowed,
+            include_blanks,
+            custom: Vec::new(),
+            custom_and: true,
+            top: None,
+            colour: None,
+            dynamic: None,
+        }
+    }
+    pub fn custom(criteria: Vec<CustomCriterion>, and: bool) -> Self {
+        Self {
+            allowed: Vec::new(),
+            include_blanks: false,
+            // Canonical: the join is meaningless for a single
+            // criterion (ODS groups it under filter-or, XLSX
+            // omits `and`), so round-trips compare equal.
+            custom_and: and || criteria.len() <= 1,
+            custom: criteria,
+            top: None,
+            colour: None,
+            dynamic: None,
+        }
+    }
+    pub fn top(top: TopFilter) -> Self {
+        Self {
+            top: Some(top),
+            ..Self::default()
+        }
+    }
+    pub fn colour(colour: ColourFilter) -> Self {
+        Self {
+            colour: Some(colour),
+            ..Self::default()
+        }
+    }
+    pub fn dynamic(dynamic: DynamicFilter) -> Self {
+        Self {
+            dynamic: Some(dynamic),
+            ..Self::default()
+        }
+    }
+    /// True for the Leap-18 forms, which need column context
+    /// (top/dynamic) or cell format (colour) to evaluate.
+    pub fn needs_context(&self) -> bool {
+        self.top.is_some() || self.colour.is_some() || self.dynamic.is_some()
+    }
+    pub fn is_custom(&self) -> bool {
+        !self.custom.is_empty()
+    }
+    /// Does a cell pass this column? `display` is the
+    /// formatted text (checkbox form), `value` the typed
+    /// value (custom form, so numbers compare numerically).
+    pub fn matches(&self, display: &str, value: &CellValue) -> bool {
+        if self.needs_context() {
+            // Top/colour/dynamic need the column/format; the
+            // sheet evaluates them in `row_hidden`. Refusing
+            // here (hide) would silently empty the grid if a
+            // caller used the context-free path, so pass and
+            // let the contextual path decide.
+            return true;
+        }
+        if self.is_custom() {
+            if self.custom_and {
+                self.custom.iter().all(|c| c.matches(value))
+            } else {
+                self.custom.iter().any(|c| c.matches(value))
+            }
+        } else if display.is_empty() {
+            self.include_blanks
+        } else {
+            self.allowed.iter().any(|a| a.eq_ignore_ascii_case(display))
+        }
+    }
+    /// Prompt spelling of the whole column criterion:
+    /// `>10 and <20`, `contains:foo`, or `North,South,(blanks)`.
+    pub fn label(&self) -> String {
+        if let Some(top) = &self.top {
+            return top.label();
+        }
+        if let Some(colour) = &self.colour {
+            return colour.label();
+        }
+        if let Some(dynamic) = &self.dynamic {
+            return dynamic.label();
+        }
+        if self.is_custom() {
+            let joiner = if self.custom_and { " and " } else { " or " };
+            self.custom
+                .iter()
+                .map(|c| c.label())
+                .collect::<Vec<_>>()
+                .join(joiner)
+        } else {
+            let mut parts = self.allowed.clone();
+            if self.include_blanks {
+                parts.push("(blanks)".into());
+            }
+            parts.join(",")
+        }
+    }
+    /// Parse the prompt spelling back. Empty text is `None`
+    /// (clear the column). Comparison forms: `>100`, `>=`,
+    /// `<`, `<=`, `<>x`, `=x`, two joined by ` and `/` or `;
+    /// text forms `contains:`, `notcontains:`, `begins:`,
+    /// `ends:`; anything else is a comma-separated checkbox
+    /// value list with an optional `(blanks)` token.
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::parse_at(text, None)
+    }
+    /// Parse with a host-supplied clock anchor (Leap-19):
+    /// `dynamic:today` without `@date` anchors to
+    /// `reference_serial` when given; without one it is
+    /// still refused rather than guessing today. An explicit
+    /// `@date` always wins over the supplied anchor.
+    pub fn parse_at(text: &str, reference_serial: Option<i64>) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        // Leap-18 forms: top:10, bottom:10%, colour:FF0000,
+        // colour:none, fontcolour:0000FF, above-average,
+        // dynamic:today@2026-12-18, dynamic:q1.
+        {
+            let lower = text.to_ascii_lowercase();
+            for (prefix, bottom) in [("top:", false), ("bottom:", true)] {
+                if let Some(rest) = lower.strip_prefix(prefix) {
+                    let (num, percent) = match rest.strip_suffix('%') {
+                        Some(n) => (n, true),
+                        None => (rest, false),
+                    };
+                    let count: u32 = num.trim().parse().ok()?;
+                    return TopFilter::new(count, percent, bottom).map(Self::top);
+                }
+            }
+            for (prefix, font) in [
+                ("fontcolour:", true),
+                ("fontcolor:", true),
+                ("colour:", false),
+                ("color:", false),
+            ] {
+                if let Some(rest) = lower.strip_prefix(prefix) {
+                    let rest = rest.trim().trim_start_matches('#');
+                    let colour = if rest == "none" {
+                        None
+                    } else {
+                        if rest.len() != 6 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return None;
+                        }
+                        Some(u32::from_str_radix(rest, 16).ok()?)
+                    };
+                    return Some(Self::colour(ColourFilter { colour, font }));
+                }
+            }
+            if let Some(rest) = lower.strip_prefix("dynamic:") {
+                let (kind_text, reference) = match rest.split_once('@') {
+                    Some((k, date)) => {
+                        let serial = cell_serial_day(&CellValue::Text(date.trim().to_string()))?;
+                        (k, Some(serial))
+                    }
+                    None => (rest, reference_serial),
+                };
+                let kind = DynamicFilterKind::from_token(kind_text)?;
+                // Average/quarter/month kinds take no anchor
+                // even when the host supplied one.
+                let reference = if kind.needs_reference() {
+                    reference
+                } else {
+                    None
+                };
+                return DynamicFilter::new(kind, reference).map(Self::dynamic);
+            }
+            if matches!(lower.as_str(), "above-average" | "below-average") {
+                let kind = DynamicFilterKind::from_token(&lower)?;
+                return DynamicFilter::new(kind, None).map(Self::dynamic);
+            }
+        }
+        for (joiner, and) in [(" and ", true), (" or ", false)] {
+            if let Some((a, b)) = text.split_once(joiner) {
+                let (Some(a), Some(b)) = (
+                    Self::parse_at(a, reference_serial),
+                    Self::parse_at(b, reference_serial),
+                ) else {
+                    return None;
+                };
+                if a.is_custom() && b.is_custom() {
+                    let mut custom = a.custom;
+                    custom.extend(b.custom);
+                    if custom.len() <= 8 {
+                        return Some(Self::custom(custom, and));
+                    }
+                }
+                return None;
+            }
+        }
+        for (prefix, op) in [
+            ("contains:", FilterOp::Contains),
+            ("notcontains:", FilterOp::NotContains),
+            ("begins:", FilterOp::BeginsWith),
+            ("ends:", FilterOp::EndsWith),
+            (">=", FilterOp::GreaterOrEqual),
+            ("<=", FilterOp::LessOrEqual),
+            ("<>", FilterOp::NotEqual),
+            (">", FilterOp::GreaterThan),
+            ("<", FilterOp::LessThan),
+            ("=", FilterOp::Equal),
+        ] {
+            if let Some(rest) = text.strip_prefix(prefix) {
+                let value = rest.trim();
+                if value.is_empty() {
+                    return None;
+                }
+                return Some(Self::custom(vec![CustomCriterion::new(op, value)], true));
+            }
+        }
+        let mut allowed = Vec::new();
+        let mut blanks = false;
+        for part in text.split(',') {
+            let part = part.trim();
+            if part.eq_ignore_ascii_case("(blanks)") {
+                blanks = true;
+            } else if !part.is_empty() && allowed.len() < 10_000 {
+                allowed.push(part.to_string());
+            }
+        }
+        Some(Self::values(allowed, blanks))
+    }
+}
+
+/// AutoFilter over a header row plus data rows (Leap-16,
+/// custom criteria Leap-17, top-10/colour/dynamic
+/// Leap-18). A row is hidden when any criterion column
+/// rejects it. The header row itself is never hidden.
+#[derive(Clone, Debug, PartialEq)]
 pub struct AutoFilter {
     pub lo: CellAddr,
     pub hi: CellAddr,
-    /// column -> (allowed display values, include blanks)
-    pub criteria: BTreeMap<u32, (Vec<String>, bool)>,
+    pub criteria: BTreeMap<u32, ColumnFilter>,
 }
 
 impl AutoFilter {
     pub fn reference(&self) -> String {
         format!("{}:{}", self.lo.name(), self.hi.name())
+    }
+}
+
+/// Conditional-formatting differential style (Leap-20): only
+/// the properties a rule actually sets; `None` leaves the
+/// cell's own format (or a lower-priority rule) in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CfStyle {
+    pub fill: Option<u32>,
+    pub ink: Option<u32>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+}
+
+impl CfStyle {
+    pub fn is_empty(&self) -> bool {
+        self.fill.is_none() && self.ink.is_none() && self.bold.is_none() && self.italic.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfOp {
+    Equal,
+    NotEqual,
+    GreaterThan,
+    GreaterEqual,
+    LessThan,
+    LessEqual,
+    Between,
+    NotBetween,
+}
+
+impl CfOp {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Equal => "equal",
+            Self::NotEqual => "notEqual",
+            Self::GreaterThan => "greaterThan",
+            Self::GreaterEqual => "greaterThanOrEqual",
+            Self::LessThan => "lessThan",
+            Self::LessEqual => "lessThanOrEqual",
+            Self::Between => "between",
+            Self::NotBetween => "notBetween",
+        }
+    }
+    pub fn from_token(text: &str) -> Option<Self> {
+        Some(match text {
+            "equal" => Self::Equal,
+            "notEqual" => Self::NotEqual,
+            "greaterThan" => Self::GreaterThan,
+            "greaterThanOrEqual" => Self::GreaterEqual,
+            "lessThan" => Self::LessThan,
+            "lessThanOrEqual" => Self::LessEqual,
+            "between" => Self::Between,
+            "notBetween" => Self::NotBetween,
+            _ => return None,
+        })
+    }
+    fn test(self, value: f64, a: f64, b: Option<f64>) -> bool {
+        match self {
+            Self::Equal => value == a,
+            Self::NotEqual => value != a,
+            Self::GreaterThan => value > a,
+            Self::GreaterEqual => value >= a,
+            Self::LessThan => value < a,
+            Self::LessEqual => value <= a,
+            Self::Between => b.is_some_and(|b| value >= a.min(b) && value <= a.max(b)),
+            Self::NotBetween => b.is_some_and(|b| value < a.min(b) || value > a.max(b)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfTextOp {
+    Contains,
+    NotContains,
+    BeginsWith,
+    EndsWith,
+    Equal,
+}
+
+impl CfTextOp {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Contains => "containsText",
+            Self::NotContains => "notContainsText",
+            Self::BeginsWith => "beginsWith",
+            Self::EndsWith => "endsWith",
+            Self::Equal => "equalText",
+        }
+    }
+    pub fn from_token(text: &str) -> Option<Self> {
+        Some(match text {
+            "containsText" => Self::Contains,
+            "notContainsText" => Self::NotContains,
+            "beginsWith" => Self::BeginsWith,
+            "endsWith" => Self::EndsWith,
+            "equalText" => Self::Equal,
+            _ => return None,
+        })
+    }
+    fn test(self, value: &str, needle: &str) -> bool {
+        let (v, n) = (value.to_lowercase(), needle.to_lowercase());
+        match self {
+            Self::Contains => v.contains(&n),
+            Self::NotContains => !v.contains(&n),
+            Self::BeginsWith => v.starts_with(&n),
+            Self::EndsWith => v.ends_with(&n),
+            Self::Equal => v == n,
+        }
+    }
+}
+
+/// CFVO threshold (Leap-21 colour scales / data bars / icon
+/// sets): Excel's `<cfvo type=... val=.../>`. `value` is the
+/// number/percent/percentile text or formula text; `min`/`max`
+/// carry none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfThresholdKind {
+    Min,
+    Max,
+    Num,
+    Percent,
+    Percentile,
+    Formula,
+}
+
+impl CfThresholdKind {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Num => "num",
+            Self::Percent => "percent",
+            Self::Percentile => "percentile",
+            Self::Formula => "formula",
+        }
+    }
+    pub fn from_token(text: &str) -> Option<Self> {
+        Some(match text {
+            "min" => Self::Min,
+            "max" => Self::Max,
+            "num" => Self::Num,
+            "percent" => Self::Percent,
+            "percentile" => Self::Percentile,
+            "formula" => Self::Formula,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CfThreshold {
+    pub kind: CfThresholdKind,
+    pub value: Option<String>,
+}
+
+impl CfThreshold {
+    pub fn min() -> Self {
+        Self {
+            kind: CfThresholdKind::Min,
+            value: None,
+        }
+    }
+    pub fn max() -> Self {
+        Self {
+            kind: CfThresholdKind::Max,
+            value: None,
+        }
+    }
+    pub fn num(v: f64) -> Self {
+        Self {
+            kind: CfThresholdKind::Num,
+            value: Some(format_number(v)),
+        }
+    }
+    pub fn percent(v: f64) -> Self {
+        Self {
+            kind: CfThresholdKind::Percent,
+            value: Some(format_number(v)),
+        }
+    }
+    pub fn percentile(v: f64) -> Self {
+        Self {
+            kind: CfThresholdKind::Percentile,
+            value: Some(format_number(v)),
+        }
+    }
+    pub fn is_valid(&self) -> bool {
+        match self.kind {
+            CfThresholdKind::Min | CfThresholdKind::Max => self.value.is_none(),
+            CfThresholdKind::Formula => self
+                .value
+                .as_ref()
+                .is_some_and(|v| !v.is_empty() && v.len() <= 1_024),
+            CfThresholdKind::Percent | CfThresholdKind::Percentile => self
+                .value
+                .as_ref()
+                .and_then(|v| v.parse::<f64>().ok())
+                .is_some_and(|v| v.is_finite() && (0.0..=100.0).contains(&v)),
+            CfThresholdKind::Num => self
+                .value
+                .as_ref()
+                .and_then(|v| v.parse::<f64>().ok())
+                .is_some_and(|v| v.is_finite()),
+        }
+    }
+    /// Own-format token: `min`, `num:5`, `percent:50`, ...
+    pub fn encode(&self) -> String {
+        match &self.value {
+            Some(v) => format!("{}:{v}", self.kind.token()),
+            None => self.kind.token().to_string(),
+        }
+    }
+    pub fn decode(text: &str) -> Option<Self> {
+        let (kind, value) = match text.split_once(':') {
+            Some((k, v)) => (CfThresholdKind::from_token(k)?, Some(v.to_string())),
+            None => (CfThresholdKind::from_token(text)?, None),
+        };
+        let t = Self { kind, value };
+        t.is_valid().then_some(t)
+    }
+    pub fn label(&self) -> String {
+        self.encode()
+    }
+}
+
+/// Excel icon-set names this model carries (Leap-21).
+pub const CF_ICON_SETS: &[&str] = &[
+    "3Arrows",
+    "3ArrowsGray",
+    "3Flags",
+    "3TrafficLights1",
+    "3TrafficLights2",
+    "3Signs",
+    "3Symbols",
+    "3Symbols2",
+    "4Arrows",
+    "4ArrowsGray",
+    "4RedToBlack",
+    "4Rating",
+    "4TrafficLights",
+    "5Arrows",
+    "5ArrowsGray",
+    "5Rating",
+    "5Quarters",
+];
+
+/// Icon count of a set name, `None` for an unknown set.
+pub fn cf_icon_count(set: &str) -> Option<usize> {
+    CF_ICON_SETS
+        .contains(&set)
+        .then(|| set.as_bytes()[0] as usize - b'0' as usize)
+}
+
+/// Excel `timePeriod` values (Leap-21).
+pub const CF_TIME_PERIODS: &[&str] = &[
+    "today",
+    "yesterday",
+    "tomorrow",
+    "last7Days",
+    "thisWeek",
+    "lastWeek",
+    "nextWeek",
+    "thisMonth",
+    "lastMonth",
+    "nextMonth",
+];
+
+/// Non-format visual a cell renders with from visual CF
+/// rules (Leap-21): a data bar (fraction 0..=1, colour,
+/// show the value text) and/or an icon (set, index from the
+/// lowest bucket, bucket count, show value).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CfVisual {
+    pub bar: Option<(f64, u32, bool)>,
+    pub icon: Option<(String, usize, usize, bool)>,
+}
+
+impl CfVisual {
+    pub fn is_empty(&self) -> bool {
+        self.bar.is_none() && self.icon.is_none()
+    }
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some((fraction, colour, _)) = self.bar {
+            parts.push(format!("data bar {:.0}% #{colour:06x}", fraction * 100.0));
+        }
+        if let Some((set, index, count, _)) = &self.icon {
+            parts.push(format!("icon {set} {}/{}", index + 1, count));
+        }
+        parts.join(", ")
+    }
+}
+
+/// What a conditional-formatting rule tests (Leap-20).
+/// `CellIs` operands are formula text (`100`, `$B$1`,
+/// `AVERAGE($A$1:$A$9)`), evaluated per cell like Excel.
+/// `Formula` is relative to the rule range's top-left cell:
+/// relative refs shift per cell, `$`-anchored axes stay.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CfKind {
+    CellIs {
+        op: CfOp,
+        value: String,
+        value2: Option<String>,
+    },
+    Text {
+        op: CfTextOp,
+        text: String,
+    },
+    Duplicate {
+        unique: bool,
+    },
+    Top {
+        count: u32,
+        percent: bool,
+        bottom: bool,
+    },
+    AboveAverage {
+        below: bool,
+        equal: bool,
+    },
+    Formula(String),
+    /// 2- or 3-stop colour scale (Leap-21): the cell fill is
+    /// interpolated between stop colours by resolved
+    /// threshold position.
+    ColorScale {
+        stops: Vec<(CfThreshold, u32)>,
+    },
+    /// Data bar (Leap-21): bar length is the value's position
+    /// between the resolved min/max thresholds, clamped.
+    DataBar {
+        min: CfThreshold,
+        max: CfThreshold,
+        colour: u32,
+        show_value: bool,
+    },
+    /// Icon set (Leap-21): bucket index from resolved
+    /// thresholds (one per icon, Excel cfvo order).
+    IconSet {
+        set: String,
+        thresholds: Vec<CfThreshold>,
+        reverse: bool,
+        show_value: bool,
+    },
+    /// Date-period rule (Leap-21). The model has no clock:
+    /// `reference_serial` is the explicit anchor day (prompt
+    /// `@date`, UI today, or re-anchor); an imported rule
+    /// without one matches nothing until re-anchored, never
+    /// guessing today.
+    TimePeriod {
+        period: String,
+        reference_serial: Option<i64>,
+    },
+}
+
+/// One conditional-formatting rule over an inclusive range.
+/// Rules are priority-ordered in [`Sheet::cf_rules`]: earlier
+/// wins per property, later rules still contribute properties
+/// the earlier ones did not set, and `stop_if_true` ends the
+/// cascade for a cell it matches (Excel semantics).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CfRule {
+    pub lo: CellAddr,
+    pub hi: CellAddr,
+    pub kind: CfKind,
+    pub style: CfStyle,
+    pub stop_if_true: bool,
+}
+
+pub const MAX_CF_RULES: usize = 256;
+pub const MAX_CF_RANGE_CELLS: u64 = 1_000_000;
+
+impl CfRule {
+    pub fn reference(&self) -> String {
+        if self.lo == self.hi {
+            self.lo.name()
+        } else {
+            format!("{}:{}", self.lo.name(), self.hi.name())
+        }
+    }
+    pub fn contains(&self, addr: CellAddr) -> bool {
+        addr.col >= self.lo.col
+            && addr.col <= self.hi.col
+            && addr.row >= self.lo.row
+            && addr.row <= self.hi.row
+    }
+    pub fn label(&self) -> String {
+        let what = match &self.kind {
+            CfKind::CellIs { op, value, value2 } => match value2 {
+                Some(v2) => format!("{} {value} and {v2}", op.token()),
+                None => format!("{} {value}", op.token()),
+            },
+            CfKind::Text { op, text } => format!("{} {text:?}", op.token()),
+            CfKind::Duplicate { unique } => {
+                if *unique {
+                    "unique values".into()
+                } else {
+                    "duplicate values".into()
+                }
+            }
+            CfKind::Top {
+                count,
+                percent,
+                bottom,
+            } => format!(
+                "{} {count}{}",
+                if *bottom { "bottom" } else { "top" },
+                if *percent { "%" } else { "" }
+            ),
+            CfKind::AboveAverage { below, equal } => format!(
+                "{}{} average",
+                if *below { "below" } else { "above" },
+                if *equal { " or equal" } else { "" }
+            ),
+            CfKind::Formula(expr) => format!("formula {expr}"),
+            CfKind::ColorScale { stops } => format!(
+                "colour scale {}",
+                stops
+                    .iter()
+                    .map(|(t, c)| format!("{} #{c:06x}", t.label()))
+                    .collect::<Vec<_>>()
+                    .join(" - ")
+            ),
+            CfKind::DataBar {
+                min,
+                max,
+                colour,
+                show_value,
+            } => format!(
+                "data bar {}..{} #{colour:06x}{}",
+                min.label(),
+                max.label(),
+                if *show_value { "" } else { " (value hidden)" }
+            ),
+            CfKind::IconSet {
+                set,
+                reverse,
+                show_value,
+                ..
+            } => format!(
+                "icon set {set}{}{}",
+                if *reverse { " reversed" } else { "" },
+                if *show_value { "" } else { " (value hidden)" }
+            ),
+            CfKind::TimePeriod {
+                period,
+                reference_serial,
+            } => match reference_serial {
+                Some(r) => {
+                    let (y, m, d) = excel_serial_ymd(*r);
+                    format!("time period {period} anchored {y:04}-{m:02}-{d:02}")
+                }
+                None => format!("time period {period} (no anchor; re-anchor to evaluate)"),
+            },
+        };
+        format!("{}: {what}", self.reference())
+    }
+
+    pub fn parse(text: &str, lo: CellAddr, hi: CellAddr) -> Option<Self> {
+        Self::parse_at(text, lo, hi, None)
+    }
+
+    /// Prompt spelling (Data > Conditional): `>100`,
+    /// `between 10 20`, `contains:foo`, `begins:`, `ends:`,
+    /// `duplicate`, `unique`, `top:10`, `bottom:10%`,
+    /// `above-average`, `below-average`, `formula:$B2>100`,
+    /// each optionally followed by style tokens
+    /// `fill:FFC7CE ink:9C0006 bold italic stop`. No style
+    /// token means the default light-amber highlight.
+    /// [`Self::parse`] with a host clock anchor for bare
+    /// `time:today` (Leap-21; explicit `@YYYY-MM-DD` wins,
+    /// no anchor refuses rather than guessing).
+    pub fn parse_at(
+        text: &str,
+        lo: CellAddr,
+        hi: CellAddr,
+        reference_serial: Option<i64>,
+    ) -> Option<Self> {
+        let mut style = CfStyle::default();
+        let mut stop_if_true = false;
+        let mut reverse = false;
+        let mut hide_value = false;
+        let mut words: Vec<&str> = Vec::new();
+        for word in text.split_whitespace() {
+            if let Some(hex) = word.strip_prefix("fill:") {
+                style.fill = Some(u32::from_str_radix(hex, 16).ok()? & 0xFF_FFFF);
+            } else if let Some(hex) = word.strip_prefix("ink:") {
+                style.ink = Some(u32::from_str_radix(hex, 16).ok()? & 0xFF_FFFF);
+            } else if word == "bold" {
+                style.bold = Some(true);
+            } else if word == "italic" {
+                style.italic = Some(true);
+            } else if word == "stop" {
+                stop_if_true = true;
+            } else if word == "reverse" {
+                reverse = true;
+            } else if word == "hidevalue" {
+                hide_value = true;
+            } else {
+                words.push(word);
+            }
+        }
+        let first = *words.first()?;
+        let visual =
+            first.starts_with("scale:") || first.starts_with("bar:") || first.starts_with("icons:");
+        if style.is_empty() && !visual {
+            style.fill = Some(0xFF_E6_99);
+            style.ink = Some(0x7F_60_03);
+        }
+        let kind = if let Some(rest) = first.strip_prefix("scale:") {
+            // scale:F8696B-63BE7B or scale:F8696B-FFEB84-63BE7B
+            let colours: Vec<u32> = rest
+                .split('-')
+                .map(|h| {
+                    (h.len() == 6)
+                        .then(|| u32::from_str_radix(h, 16).ok())
+                        .flatten()
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let stops = match colours.as_slice() {
+                [lo_c, hi_c] => vec![(CfThreshold::min(), *lo_c), (CfThreshold::max(), *hi_c)],
+                [lo_c, mid_c, hi_c] => vec![
+                    (CfThreshold::min(), *lo_c),
+                    (CfThreshold::percentile(50.0), *mid_c),
+                    (CfThreshold::max(), *hi_c),
+                ],
+                _ => return None,
+            };
+            CfKind::ColorScale { stops }
+        } else if let Some(rest) = first.strip_prefix("bar:") {
+            let colour = (rest.len() == 6)
+                .then(|| u32::from_str_radix(rest, 16).ok())
+                .flatten()?;
+            CfKind::DataBar {
+                min: CfThreshold::min(),
+                max: CfThreshold::max(),
+                colour,
+                show_value: !hide_value,
+            }
+        } else if let Some(rest) = first.strip_prefix("icons:") {
+            let set = match rest.to_ascii_lowercase().as_str() {
+                "3arrows" => "3Arrows",
+                "3flags" => "3Flags",
+                "3traffic" | "3trafficlights" => "3TrafficLights1",
+                "3symbols" => "3Symbols",
+                "4arrows" => "4Arrows",
+                "4rating" => "4Rating",
+                "4traffic" | "4trafficlights" => "4TrafficLights",
+                "5arrows" => "5Arrows",
+                "5rating" => "5Rating",
+                "5quarters" => "5Quarters",
+                _ => CF_ICON_SETS.iter().copied().find(|name| *name == rest)?,
+            };
+            let count = cf_icon_count(set)?;
+            let thresholds = (0..count)
+                .map(|i| CfThreshold::percent(i as f64 * 100.0 / count as f64))
+                .collect();
+            CfKind::IconSet {
+                set: set.to_string(),
+                thresholds,
+                reverse,
+                show_value: !hide_value,
+            }
+        } else if let Some(rest) = first.strip_prefix("time:") {
+            let (name, anchor) = match rest.split_once('@') {
+                Some((name, date)) => {
+                    let serial = cell_serial_day(&CellValue::Text(date.to_string()))?;
+                    (name, Some(serial))
+                }
+                None => (rest, reference_serial),
+            };
+            let period = match name.to_ascii_lowercase().as_str() {
+                "today" => "today",
+                "yesterday" => "yesterday",
+                "tomorrow" => "tomorrow",
+                "last7days" | "last-7-days" => "last7Days",
+                "thisweek" | "this-week" => "thisWeek",
+                "lastweek" | "last-week" => "lastWeek",
+                "nextweek" | "next-week" => "nextWeek",
+                "thismonth" | "this-month" => "thisMonth",
+                "lastmonth" | "last-month" => "lastMonth",
+                "nextmonth" | "next-month" => "nextMonth",
+                _ => return None,
+            };
+            CfKind::TimePeriod {
+                period: period.to_string(),
+                reference_serial: Some(anchor?),
+            }
+        } else if let Some(rest) = first.strip_prefix("contains:") {
+            CfKind::Text {
+                op: CfTextOp::Contains,
+                text: rest.to_string(),
+            }
+        } else if let Some(rest) = first.strip_prefix("notcontains:") {
+            CfKind::Text {
+                op: CfTextOp::NotContains,
+                text: rest.to_string(),
+            }
+        } else if let Some(rest) = first.strip_prefix("begins:") {
+            CfKind::Text {
+                op: CfTextOp::BeginsWith,
+                text: rest.to_string(),
+            }
+        } else if let Some(rest) = first.strip_prefix("ends:") {
+            CfKind::Text {
+                op: CfTextOp::EndsWith,
+                text: rest.to_string(),
+            }
+        } else if let Some(rest) = first.strip_prefix("formula:") {
+            if rest.is_empty() {
+                return None;
+            }
+            // The rest of the prompt is the formula (style
+            // tokens were already lifted out above).
+            let expr = std::iter::once(rest)
+                .chain(words[1..].iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ");
+            CfKind::Formula(expr)
+        } else if first == "duplicate" {
+            CfKind::Duplicate { unique: false }
+        } else if first == "unique" {
+            CfKind::Duplicate { unique: true }
+        } else if first == "above-average" {
+            CfKind::AboveAverage {
+                below: false,
+                equal: false,
+            }
+        } else if first == "below-average" {
+            CfKind::AboveAverage {
+                below: true,
+                equal: false,
+            }
+        } else if first == "above-equal-average" {
+            CfKind::AboveAverage {
+                below: false,
+                equal: true,
+            }
+        } else if first == "below-equal-average" {
+            CfKind::AboveAverage {
+                below: true,
+                equal: true,
+            }
+        } else if let Some(rest) = first
+            .strip_prefix("top:")
+            .or_else(|| first.strip_prefix("bottom:"))
+        {
+            let bottom = first.starts_with("bottom:");
+            let (count, percent) = match rest.strip_suffix('%') {
+                Some(n) => (n.parse::<u32>().ok()?, true),
+                None => (rest.parse::<u32>().ok()?, false),
+            };
+            TopFilter::new(count, percent, bottom)?;
+            CfKind::Top {
+                count,
+                percent,
+                bottom,
+            }
+        } else if first == "between" || first == "notbetween" {
+            CfKind::CellIs {
+                op: if first == "between" {
+                    CfOp::Between
+                } else {
+                    CfOp::NotBetween
+                },
+                value: words.get(1)?.to_string(),
+                value2: Some(words.get(2)?.to_string()),
+            }
+        } else {
+            // Comparison form: >100, >=$B$1, =done, <>0 ...
+            let (op, operand) = [
+                (">=", CfOp::GreaterEqual),
+                ("<=", CfOp::LessEqual),
+                ("<>", CfOp::NotEqual),
+                (">", CfOp::GreaterThan),
+                ("<", CfOp::LessThan),
+                ("=", CfOp::Equal),
+            ]
+            .iter()
+            .find_map(|(prefix, op)| first.strip_prefix(prefix).map(|rest| (*op, rest)))?;
+            if operand.is_empty() {
+                return None;
+            }
+            CfKind::CellIs {
+                op,
+                value: operand.to_string(),
+                value2: None,
+            }
+        };
+        Some(Self {
+            lo: CellAddr::new(lo.col.min(hi.col), lo.row.min(hi.row)),
+            hi: CellAddr::new(lo.col.max(hi.col), lo.row.max(hi.row)),
+            kind,
+            style,
+            stop_if_true,
+        })
+    }
+}
+
+// ---------------- data validation (Leap-22) ----------------
+
+/// What happens when an entered value breaks a validation
+/// rule (Excel error alert styles).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DvErrorStyle {
+    /// Reject the entry.
+    #[default]
+    Stop,
+    /// Accept, but warn (the UI surfaces the message).
+    Warning,
+    /// Accept with an informational note.
+    Information,
+}
+
+impl DvErrorStyle {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Warning => "warning",
+            Self::Information => "information",
+        }
+    }
+    pub fn from_token(text: &str) -> Option<Self> {
+        match text {
+            "stop" => Some(Self::Stop),
+            "warning" => Some(Self::Warning),
+            "information" => Some(Self::Information),
+            _ => None,
+        }
+    }
+}
+
+/// One validation condition. Operands are formula text
+/// evaluated relative to the rule's top-left, exactly like
+/// conditional-formatting operands (`$` axes stay fixed).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DvKind {
+    Whole {
+        op: CfOp,
+        formula1: String,
+        formula2: Option<String>,
+    },
+    Decimal {
+        op: CfOp,
+        formula1: String,
+        formula2: Option<String>,
+    },
+    /// Date serial comparison; ISO date text in a cell counts
+    /// as its serial (the sheet has no date cell type).
+    Date {
+        op: CfOp,
+        formula1: String,
+        formula2: Option<String>,
+    },
+    /// Time-of-day fraction comparison (`0.5` = noon);
+    /// `HH:MM` text in a cell counts as its fraction.
+    Time {
+        op: CfOp,
+        formula1: String,
+        formula2: Option<String>,
+    },
+    TextLength {
+        op: CfOp,
+        formula1: String,
+        formula2: Option<String>,
+    },
+    /// Fixed choice list (Excel's `"Red,Green,Blue"`).
+    List { items: Vec<String> },
+    /// Choices read live from a range on this sheet.
+    ListRange { lo: CellAddr, hi: CellAddr },
+    /// Custom formula that must evaluate truthy for the cell
+    /// (relative refs shift per cell, as in Excel).
+    Custom { formula: String },
+}
+
+impl DvKind {
+    pub fn type_token(&self) -> &'static str {
+        match self {
+            Self::Whole { .. } => "whole",
+            Self::Decimal { .. } => "decimal",
+            Self::Date { .. } => "date",
+            Self::Time { .. } => "time",
+            Self::TextLength { .. } => "textLength",
+            Self::List { .. } | Self::ListRange { .. } => "list",
+            Self::Custom { .. } => "custom",
+        }
+    }
+    fn label(&self) -> String {
+        let cmp = |what: &str, op: CfOp, f1: &str, f2: &Option<String>| match f2 {
+            Some(f2) => format!("{what} {} {f1} and {f2}", op.token()),
+            None => format!("{what} {} {f1}", op.token()),
+        };
+        match self {
+            Self::Whole {
+                op,
+                formula1,
+                formula2,
+            } => cmp("whole number", *op, formula1, formula2),
+            Self::Decimal {
+                op,
+                formula1,
+                formula2,
+            } => cmp("decimal", *op, formula1, formula2),
+            Self::Date {
+                op,
+                formula1,
+                formula2,
+            } => cmp("date", *op, formula1, formula2),
+            Self::Time {
+                op,
+                formula1,
+                formula2,
+            } => cmp("time", *op, formula1, formula2),
+            Self::TextLength {
+                op,
+                formula1,
+                formula2,
+            } => cmp("text length", *op, formula1, formula2),
+            Self::List { items } => format!("one of {}", items.join(", ")),
+            Self::ListRange { lo, hi } => {
+                format!("one of {}:{}", lo.name(), hi.name())
+            }
+            Self::Custom { formula } => format!("custom {formula}"),
+        }
+    }
+}
+
+/// One data-validation rule over an inclusive range.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DvRule {
+    pub lo: CellAddr,
+    pub hi: CellAddr,
+    pub kind: DvKind,
+    /// Blank cells pass (Excel default).
+    pub allow_blank: bool,
+    /// Show the in-cell dropdown for list rules. (OOXML stores
+    /// this inverted as `showDropDown`; the model keeps the
+    /// honest polarity and export/import flip it.)
+    pub show_dropdown: bool,
+    pub error_style: DvErrorStyle,
+    pub show_error: bool,
+    pub error_title: String,
+    pub error_message: String,
+    pub show_prompt: bool,
+    pub prompt_title: String,
+    pub prompt_message: String,
+}
+
+pub const MAX_DV_RULES: usize = 256;
+pub const MAX_DV_LIST_ITEMS: usize = 1_000;
+
+impl Default for DvRule {
+    fn default() -> Self {
+        Self {
+            lo: CellAddr::new(0, 0),
+            hi: CellAddr::new(0, 0),
+            kind: DvKind::Decimal {
+                op: CfOp::GreaterEqual,
+                formula1: "0".into(),
+                formula2: None,
+            },
+            allow_blank: true,
+            show_dropdown: true,
+            error_style: DvErrorStyle::Stop,
+            show_error: true,
+            error_title: String::new(),
+            error_message: String::new(),
+            show_prompt: false,
+            prompt_title: String::new(),
+            prompt_message: String::new(),
+        }
+    }
+}
+
+impl DvRule {
+    pub fn reference(&self) -> String {
+        if self.lo == self.hi {
+            self.lo.name()
+        } else {
+            format!("{}:{}", self.lo.name(), self.hi.name())
+        }
+    }
+    pub fn contains(&self, addr: CellAddr) -> bool {
+        addr.col >= self.lo.col
+            && addr.col <= self.hi.col
+            && addr.row >= self.lo.row
+            && addr.row <= self.hi.row
+    }
+    pub fn label(&self) -> String {
+        format!("{}: {}", self.reference(), self.kind.label())
+    }
+    /// Message shown when a value breaks this rule: the
+    /// author's error text when set, else the rule label.
+    pub fn violation_message(&self) -> String {
+        if !self.error_message.is_empty() {
+            self.error_message.clone()
+        } else if !self.error_title.is_empty() {
+            self.error_title.clone()
+        } else {
+            format!("value must be {}", self.kind.label())
+        }
+    }
+    fn shape_ok(&self) -> bool {
+        let text_ok = |t: &str| t.len() <= 1_024;
+        if !text_ok(&self.error_title)
+            || !text_ok(&self.error_message)
+            || !text_ok(&self.prompt_title)
+            || !text_ok(&self.prompt_message)
+        {
+            return false;
+        }
+        let operand_ok = |f1: &String, f2: &Option<String>, op: CfOp| {
+            !f1.is_empty()
+                && f1.len() <= 1_024
+                && match (op, f2) {
+                    (CfOp::Between | CfOp::NotBetween, Some(f2)) => {
+                        !f2.is_empty() && f2.len() <= 1_024
+                    }
+                    (CfOp::Between | CfOp::NotBetween, None) => false,
+                    _ => true,
+                }
+        };
+        match &self.kind {
+            DvKind::Whole {
+                op,
+                formula1,
+                formula2,
+            }
+            | DvKind::Decimal {
+                op,
+                formula1,
+                formula2,
+            }
+            | DvKind::Date {
+                op,
+                formula1,
+                formula2,
+            }
+            | DvKind::Time {
+                op,
+                formula1,
+                formula2,
+            }
+            | DvKind::TextLength {
+                op,
+                formula1,
+                formula2,
+            } => operand_ok(formula1, formula2, *op),
+            DvKind::List { items } => {
+                !items.is_empty()
+                    && items.len() <= MAX_DV_LIST_ITEMS
+                    && items.iter().all(|i| !i.is_empty() && i.len() <= 255)
+            }
+            DvKind::ListRange { lo, hi } => {
+                u64::from(hi.col.abs_diff(lo.col) + 1) * u64::from(hi.row.abs_diff(lo.row) + 1)
+                    <= MAX_CF_RANGE_CELLS
+            }
+            DvKind::Custom { formula } => !formula.is_empty() && formula.len() <= 4_096,
+        }
+    }
+
+    /// Prompt spelling (Data > Validate):
+    /// `whole between 1 10`, `decimal >0`, `decimal >=$B$1`,
+    /// `list:Red,Green,Blue`, `list:$F$1:$F$3`,
+    /// `date >=2026-01-01`, `time between 0.25 0.75`,
+    /// `textlen <=20`, `custom:$A1>0`, with option tokens
+    /// `no-blank`, `warn`, `info`, `no-dropdown`,
+    /// `msg:<text-without-spaces>`.
+    pub fn parse(text: &str, lo: CellAddr, hi: CellAddr) -> Option<Self> {
+        let mut rule = Self {
+            lo: CellAddr::new(lo.col.min(hi.col), lo.row.min(hi.row)),
+            hi: CellAddr::new(lo.col.max(hi.col), lo.row.max(hi.row)),
+            ..Self::default()
+        };
+        let mut words: Vec<&str> = Vec::new();
+        for word in text.split_whitespace() {
+            match word {
+                "no-blank" => rule.allow_blank = false,
+                "blank" => rule.allow_blank = true,
+                "warn" => rule.error_style = DvErrorStyle::Warning,
+                "info" => rule.error_style = DvErrorStyle::Information,
+                "stop" => rule.error_style = DvErrorStyle::Stop,
+                "no-dropdown" => rule.show_dropdown = false,
+                _ => {
+                    if let Some(msg) = word.strip_prefix("msg:") {
+                        rule.error_message = msg.replace('_', " ");
+                    } else {
+                        words.push(word);
+                    }
+                }
+            }
+        }
+        let first = *words.first()?;
+        let comparison = |words: &[&str]| -> Option<(CfOp, String, Option<String>)> {
+            // `between a b` / `notbetween a b` / `>a` / `>=a` ...
+            match words.first().copied() {
+                Some("between") | Some("notbetween") => Some((
+                    if words[0] == "between" {
+                        CfOp::Between
+                    } else {
+                        CfOp::NotBetween
+                    },
+                    words.get(1)?.to_string(),
+                    Some(words.get(2)?.to_string()),
+                )),
+                Some(word) => {
+                    let (op, operand) = [
+                        (">=", CfOp::GreaterEqual),
+                        ("<=", CfOp::LessEqual),
+                        ("<>", CfOp::NotEqual),
+                        (">", CfOp::GreaterThan),
+                        ("<", CfOp::LessThan),
+                        ("=", CfOp::Equal),
+                    ]
+                    .iter()
+                    .find_map(|(prefix, op)| word.strip_prefix(prefix).map(|rest| (*op, rest)))?;
+                    if operand.is_empty() {
+                        return None;
+                    }
+                    Some((op, operand.to_string(), None))
+                }
+                None => None,
+            }
+        };
+        rule.kind = if let Some(rest) = first.strip_prefix("list:") {
+            if rest.is_empty() {
+                return None;
+            }
+            // A range spelling (A1:B3, $ optional) is a list
+            // source; anything else is a comma list. A single
+            // ref is a one-cell source.
+            let cleaned: String = rest.chars().filter(|c| *c != '$').collect();
+            let range = cleaned
+                .split_once(':')
+                .and_then(|(a, b)| Some((CellAddr::parse(a)?, CellAddr::parse(b)?)));
+            match range {
+                Some((a, b)) if !rest.contains(',') => DvKind::ListRange {
+                    lo: CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+                    hi: CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+                },
+                _ => {
+                    // Join remaining words so `list:Red, Green`
+                    // still reads as two items.
+                    let joined = std::iter::once(rest)
+                        .chain(words[1..].iter().copied())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let items: Vec<String> = joined
+                        .split(',')
+                        .map(|i| i.trim().to_string())
+                        .filter(|i| !i.is_empty())
+                        .collect();
+                    if items.is_empty() {
+                        return None;
+                    }
+                    DvKind::List { items }
+                }
+            }
+        } else if let Some(rest) = first.strip_prefix("custom:") {
+            if rest.is_empty() {
+                return None;
+            }
+            let formula = std::iter::once(rest)
+                .chain(words[1..].iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ");
+            DvKind::Custom { formula }
+        } else {
+            let (op, formula1, formula2) = comparison(&words[1..])?;
+            match first.to_ascii_lowercase().as_str() {
+                "whole" => DvKind::Whole {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                "decimal" => DvKind::Decimal {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                "date" => DvKind::Date {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                "time" => DvKind::Time {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                "textlen" | "text-length" => DvKind::TextLength {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                _ => return None,
+            }
+        };
+        rule.shape_ok().then_some(rule)
+    }
+}
+
+/// A value breaking a validation rule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DvViolation {
+    pub addr: CellAddr,
+    pub rule_index: usize,
+    pub style: DvErrorStyle,
+    pub message: String,
+}
+
+/// Snapshot of another workbook sheet's computed values +
+/// defined names, installed by [`recalc_workbook`] so
+/// sheet-qualified formulas (`Sheet2!A1`) can evaluate.
+/// Not persisted: the formula text persists, links rebuild
+/// on workbook recalc. A cross-sheet ref with no link (sheet
+/// not in the workbook, or recalc never ran) is `#REF!`.
+#[derive(Clone, Debug, Default)]
+pub struct LinkedSheet {
+    pub name: String,
+    pub values: BTreeMap<CellAddr, CellValue>,
+    pub names: BTreeMap<String, NamedRange>,
+}
+
+/// One dynamic-array spill from the last recalc (Leap-25).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpillInfo {
+    pub anchor: CellAddr,
+    pub rows: u32,
+    pub cols: u32,
+    /// Cells blocking the spill rectangle (non-empty stored
+    /// cells, merge overlaps, earlier spills); empty when the
+    /// spill landed. Non-empty means the anchor shows
+    /// `#SPILL!` and no ghost values were written.
+    pub obstructed_by: Vec<CellAddr>,
+}
+
+impl SpillInfo {
+    pub fn landed(&self) -> bool {
+        self.obstructed_by.is_empty()
+    }
+    pub fn contains(&self, addr: CellAddr) -> bool {
+        addr.col >= self.anchor.col
+            && addr.col < self.anchor.col + self.cols
+            && addr.row >= self.anchor.row
+            && addr.row < self.anchor.row + self.rows
+    }
+    pub fn summary(&self) -> String {
+        if self.landed() {
+            format!(
+                "spills {}x{} from {}",
+                self.rows,
+                self.cols,
+                self.anchor.name()
+            )
+        } else {
+            format!(
+                "#SPILL! at {}: blocked by {}",
+                self.anchor.name(),
+                self.obstructed_by
+                    .iter()
+                    .map(|a| a.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
     }
 }
 
@@ -744,8 +3065,25 @@ pub struct Sheet {
     /// Frozen panes: (columns, rows) pinned at top-left.
     pub freeze: (u32, u32),
     pub filter: Option<AutoFilter>,
+    /// Conditional-formatting rules, priority order (Leap-20).
+    pub cf_rules: Vec<CfRule>,
+    /// Data-validation rules (Leap-22), in added order.
+    pub dv_rules: Vec<DvRule>,
     pub selected: CellAddr,
     pub dirty: bool,
+    /// Dynamic-array spills computed by the last recalc
+    /// (Leap-25), keyed by anchor cell. Not persisted: the
+    /// anchor formula persists and the spill rebuilds.
+    pub spills: BTreeMap<CellAddr, SpillInfo>,
+    /// Ghost values of unobstructed spills (every spilled
+    /// cell except the anchor, which holds the formula).
+    /// Ghosts are not stored cells: typing into one creates
+    /// a real cell and obstructs the spill (`#SPILL!`).
+    pub spill_values: BTreeMap<CellAddr, CellValue>,
+    /// Other sheets' value snapshots for cross-sheet formulas.
+    pub linked: Vec<LinkedSheet>,
+    /// Workbook tab order (names), for 3-D ranges.
+    pub workbook_order: Vec<String>,
     cache: HashMap<CellAddr, CellValue>,
     undo: Vec<SheetSnapshot>,
     redo: Vec<SheetSnapshot>,
@@ -767,8 +3105,14 @@ impl Sheet {
             names: BTreeMap::new(),
             freeze: (0, 0),
             filter: None,
+            cf_rules: Vec::new(),
+            dv_rules: Vec::new(),
             selected: CellAddr::new(0, 0),
             dirty: false,
+            spills: BTreeMap::new(),
+            spill_values: BTreeMap::new(),
+            linked: Vec::new(),
+            workbook_order: Vec::new(),
             cache: HashMap::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -776,8 +3120,13 @@ impl Sheet {
     }
 
     fn checkpoint(&mut self) {
-        self.undo
-            .push((self.cells.clone(), self.merges.clone(), self.names.clone()));
+        self.undo.push((
+            self.cells.clone(),
+            self.merges.clone(),
+            self.names.clone(),
+            self.cf_rules.clone(),
+            self.dv_rules.clone(),
+        ));
         if self.undo.len() > UNDO_CAP {
             self.undo.remove(0);
         }
@@ -789,11 +3138,13 @@ impl Sheet {
     }
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
-            Some((prev_cells, prev_merges, prev_names)) => {
+            Some((prev_cells, prev_merges, prev_names, prev_cf, prev_dv)) => {
                 let cur = (
                     std::mem::replace(&mut self.cells, prev_cells),
                     std::mem::replace(&mut self.merges, prev_merges),
                     std::mem::replace(&mut self.names, prev_names),
+                    std::mem::replace(&mut self.cf_rules, prev_cf),
+                    std::mem::replace(&mut self.dv_rules, prev_dv),
                 );
                 self.redo.push(cur);
                 self.recalc();
@@ -804,11 +3155,13 @@ impl Sheet {
     }
     pub fn redo(&mut self) -> bool {
         match self.redo.pop() {
-            Some((next_cells, next_merges, next_names)) => {
+            Some((next_cells, next_merges, next_names, next_cf, next_dv)) => {
                 let cur = (
                     std::mem::replace(&mut self.cells, next_cells),
                     std::mem::replace(&mut self.merges, next_merges),
                     std::mem::replace(&mut self.names, next_names),
+                    std::mem::replace(&mut self.cf_rules, next_cf),
+                    std::mem::replace(&mut self.dv_rules, next_dv),
                 );
                 self.undo.push(cur);
                 self.recalc();
@@ -858,6 +3211,15 @@ impl Sheet {
     }
     pub fn is_formula(&self, addr: CellAddr) -> bool {
         self.cells.get(&addr).is_some_and(|c| c.is_formula())
+    }
+    /// The spill covering `addr` (as anchor or ghost), if any.
+    pub fn spill_at(&self, addr: CellAddr) -> Option<&SpillInfo> {
+        self.spills.values().find(|sp| sp.contains(addr))
+    }
+    /// True when `addr` shows a spilled ghost value (not a
+    /// stored cell; the formula lives at the anchor).
+    pub fn is_spill_ghost(&self, addr: CellAddr) -> bool {
+        self.spill_values.contains_key(&addr)
     }
     /// (max_col, max_row) over non-empty cells, if any.
     pub fn used_range(&self) -> Option<(u32, u32)> {
@@ -915,9 +3277,197 @@ impl Sheet {
         if col < f.lo.col || col > f.hi.col || allowed.len() > 10_000 {
             return false;
         }
-        f.criteria.insert(col, (allowed, include_blanks));
+        f.criteria
+            .insert(col, ColumnFilter::values(allowed, include_blanks));
         self.dirty = true;
         true
+    }
+    /// Set one column's comparison/custom criteria (Leap-17),
+    /// replacing any checkbox criterion on that column.
+    /// Bounded to 8 criteria with bounded values.
+    pub fn set_filter_custom(
+        &mut self,
+        col: u32,
+        criteria: Vec<CustomCriterion>,
+        and: bool,
+    ) -> bool {
+        let Some(f) = &mut self.filter else {
+            return false;
+        };
+        if col < f.lo.col
+            || col > f.hi.col
+            || criteria.is_empty()
+            || criteria.len() > 8
+            || criteria.iter().any(|c| c.value.len() > 1_024)
+        {
+            return false;
+        }
+        f.criteria.insert(col, ColumnFilter::custom(criteria, and));
+        self.dirty = true;
+        true
+    }
+    /// Set/replace/remove one column's whole criterion from
+    /// its prompt spelling (see [`ColumnFilter::parse`]);
+    /// empty text clears the column. Returns false when
+    /// there is no filter, the column is outside it, or the
+    /// text does not parse.
+    pub fn set_filter_column_text(&mut self, col: u32, text: &str) -> bool {
+        let Some(f) = &mut self.filter else {
+            return false;
+        };
+        if col < f.lo.col || col > f.hi.col {
+            return false;
+        }
+        if text.trim().is_empty() {
+            f.criteria.remove(&col);
+            self.dirty = true;
+            return true;
+        }
+        let Some(column) = ColumnFilter::parse(text) else {
+            return false;
+        };
+        f.criteria.insert(col, column);
+        self.dirty = true;
+        true
+    }
+    /// Set one column's top-10 filter (Leap-18), replacing
+    /// any other criterion on that column.
+    pub fn set_filter_top(&mut self, col: u32, top: TopFilter) -> bool {
+        self.set_filter_column(col, ColumnFilter::top(top))
+    }
+    /// Set one column's colour filter (Leap-18).
+    pub fn set_filter_colour(&mut self, col: u32, colour: ColourFilter) -> bool {
+        self.set_filter_column(col, ColumnFilter::colour(colour))
+    }
+    /// Set one column's dynamic filter (Leap-18).
+    pub fn set_filter_dynamic(&mut self, col: u32, dynamic: DynamicFilter) -> bool {
+        self.set_filter_column(col, ColumnFilter::dynamic(dynamic))
+    }
+    /// Prompt-text criterion with a host clock anchor
+    /// (Leap-19): `dynamic:today` anchors to
+    /// `reference_serial`; see [`ColumnFilter::parse_at`].
+    pub fn set_filter_column_text_at(
+        &mut self,
+        col: u32,
+        text: &str,
+        reference_serial: Option<i64>,
+    ) -> bool {
+        let Some(f) = &mut self.filter else {
+            return false;
+        };
+        if col < f.lo.col || col > f.hi.col {
+            return false;
+        }
+        if text.trim().is_empty() {
+            f.criteria.remove(&col);
+            self.dirty = true;
+            return true;
+        }
+        let Some(column) = ColumnFilter::parse_at(text, reference_serial) else {
+            return false;
+        };
+        f.criteria.insert(col, column);
+        self.dirty = true;
+        true
+    }
+    /// Re-anchor every date-kind dynamic filter to
+    /// `reference_serial` (Leap-19): the "recalculate
+    /// today/this-month filters against the real clock"
+    /// action Excel performs on open. Imported-bounds
+    /// filters gain a real anchor; average/quarter/month
+    /// filters are untouched. Marks the sheet dirty only
+    /// when something actually changed.
+    pub fn reanchor_dynamic_filters(&mut self, reference_serial: i64) -> ReanchorReport {
+        let mut report = ReanchorReport::default();
+        let Some(f) = &mut self.filter else {
+            return report;
+        };
+        for column in f.criteria.values_mut() {
+            let Some(dynamic) = &mut column.dynamic else {
+                continue;
+            };
+            if !dynamic.kind.needs_reference() {
+                report.not_date_kinds += 1;
+                continue;
+            }
+            if dynamic.reference_serial == Some(reference_serial) {
+                report.already_current += 1;
+                continue;
+            }
+            if dynamic.reference_serial.is_none() {
+                report.from_imported_bounds += 1;
+            }
+            if let Some(next) = dynamic.reanchored(reference_serial) {
+                *dynamic = next;
+                report.changed += 1;
+            }
+        }
+        if report.changed > 0 {
+            self.dirty = true;
+        }
+        report
+    }
+    /// Columns whose dynamic filter is stale relative to
+    /// `reference_serial`, with the filter, in column order.
+    pub fn stale_dynamic_filters(&self, reference_serial: i64) -> Vec<(u32, DynamicFilter)> {
+        let Some(f) = &self.filter else {
+            return Vec::new();
+        };
+        f.criteria
+            .iter()
+            .filter_map(|(col, c)| {
+                c.dynamic
+                    .filter(|d| d.is_stale(reference_serial))
+                    .map(|d| (*col, d))
+            })
+            .collect()
+    }
+    fn set_filter_column(&mut self, col: u32, column: ColumnFilter) -> bool {
+        let Some(f) = &mut self.filter else {
+            return false;
+        };
+        if col < f.lo.col || col > f.hi.col {
+            return false;
+        }
+        f.criteria.insert(col, column);
+        self.dirty = true;
+        true
+    }
+    /// Numeric values in one filter column's data rows.
+    fn filter_column_numbers(&self, col: u32) -> Vec<f64> {
+        let Some(f) = &self.filter else {
+            return Vec::new();
+        };
+        ((f.lo.row + 1)..=f.hi.row)
+            .filter_map(|row| match self.value(CellAddr::new(col, row)) {
+                CellValue::Number(n) if n.is_finite() => Some(n),
+                _ => None,
+            })
+            .collect()
+    }
+    /// Distinct fill / font colours present in a filter
+    /// column's data rows (the colour-filter dropdown list),
+    /// sorted, with a no-colour-present flag.
+    pub fn filter_colours(&self, col: u32, font: bool) -> (Vec<u32>, bool) {
+        let Some(f) = &self.filter else {
+            return (Vec::new(), false);
+        };
+        let mut seen: Vec<u32> = Vec::new();
+        let mut none_present = false;
+        for row in (f.lo.row + 1)..=f.hi.row {
+            let format = self.format(CellAddr::new(col, row));
+            match if font { format.ink } else { format.fill } {
+                Some(c) => {
+                    let c = c & 0xFF_FFFF;
+                    if !seen.contains(&c) {
+                        seen.push(c);
+                    }
+                }
+                None => none_present = true,
+            }
+        }
+        seen.sort_unstable();
+        (seen, none_present)
     }
     /// Distinct display values in a filter column's data rows,
     /// sorted case-insensitively, with a blank-present flag:
@@ -946,23 +3496,1033 @@ impl Sheet {
         if row <= f.lo.row || row > f.hi.row {
             return false;
         }
-        f.criteria.iter().any(|(col, (allowed, blanks))| {
-            let v = self.display(CellAddr::new(*col, row));
-            if v.is_empty() {
-                !blanks
-            } else {
-                !allowed.iter().any(|a| a.eq_ignore_ascii_case(&v))
-            }
-        })
+        f.criteria
+            .iter()
+            .any(|(col, column)| !self.filter_column_passes(*col, column, row, None))
+    }
+    /// One column's verdict for one row. `numbers` lets
+    /// bulk callers pass the column's numeric values once
+    /// instead of rescanning per row (top/dynamic forms).
+    fn filter_column_passes(
+        &self,
+        col: u32,
+        column: &ColumnFilter,
+        row: u32,
+        numbers: Option<&[f64]>,
+    ) -> bool {
+        let addr = CellAddr::new(col, row);
+        if let Some(top) = &column.top {
+            let owned;
+            let nums: &[f64] = match numbers {
+                Some(n) => n,
+                None => {
+                    owned = self.filter_column_numbers(col);
+                    // Leak-free borrow trick is impossible
+                    // here; recompute threshold from owned.
+                    return match (top.threshold(&owned), self.value(addr)) {
+                        (Some(t), CellValue::Number(n)) if n.is_finite() => {
+                            if top.bottom {
+                                n <= t
+                            } else {
+                                n >= t
+                            }
+                        }
+                        _ => false,
+                    };
+                }
+            };
+            return match (top.threshold(nums), self.value(addr)) {
+                (Some(t), CellValue::Number(n)) if n.is_finite() => {
+                    if top.bottom {
+                        n <= t
+                    } else {
+                        n >= t
+                    }
+                }
+                _ => false,
+            };
+        }
+        if let Some(colour) = &column.colour {
+            return colour.matches(self.format(addr));
+        }
+        if let Some(dynamic) = &column.dynamic {
+            let owned;
+            let nums: &[f64] = match numbers {
+                Some(n) => n,
+                None => {
+                    owned = self.filter_column_numbers(col);
+                    return dynamic.matches(&self.value(addr), &owned);
+                }
+            };
+            return dynamic.matches(&self.value(addr), nums);
+        }
+        column.matches(&self.display(addr), &self.value(addr))
+    }
+    /// Every hidden data row under the filter, computed in
+    /// one pass (column numbers gathered once per
+    /// top/dynamic column, so counts stay linear).
+    pub fn hidden_rows(&self) -> Vec<u32> {
+        let Some(f) = &self.filter else {
+            return Vec::new();
+        };
+        let numbers: std::collections::BTreeMap<u32, Vec<f64>> = f
+            .criteria
+            .iter()
+            .filter(|(_, c)| c.top.is_some() || c.dynamic.is_some())
+            .map(|(col, _)| (*col, self.filter_column_numbers(*col)))
+            .collect();
+        ((f.lo.row + 1)..=f.hi.row)
+            .filter(|row| {
+                f.criteria.iter().any(|(col, column)| {
+                    !self.filter_column_passes(*col, column, *row, numbers.get(col).map(|v| &v[..]))
+                })
+            })
+            .collect()
     }
     /// (visible, total) data rows under the filter.
     pub fn filter_counts(&self) -> (usize, usize) {
         let Some(f) = &self.filter else { return (0, 0) };
         let total = (f.hi.row - f.lo.row) as usize;
-        let visible = ((f.lo.row + 1)..=f.hi.row)
-            .filter(|r| !self.row_hidden(*r))
-            .count();
-        (visible, total)
+        (total - self.hidden_rows().len(), total)
+    }
+
+    /// Add a conditional-formatting rule at the end of the
+    /// priority list (one undo step). Bounded: at most
+    /// [`MAX_CF_RULES`] rules, each over at most
+    /// [`MAX_CF_RANGE_CELLS`] cells, operands bounded.
+    pub fn add_cf_rule(&mut self, mut rule: CfRule) -> bool {
+        let (lo, hi) = (
+            CellAddr::new(rule.lo.col.min(rule.hi.col), rule.lo.row.min(rule.hi.row)),
+            CellAddr::new(rule.lo.col.max(rule.hi.col), rule.lo.row.max(rule.hi.row)),
+        );
+        rule.lo = lo;
+        rule.hi = hi;
+        let cells = u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1);
+        let operand_ok = match &rule.kind {
+            CfKind::CellIs { value, value2, .. } => {
+                !value.is_empty()
+                    && value.len() <= 1_024
+                    && value2
+                        .as_ref()
+                        .is_none_or(|v| !v.is_empty() && v.len() <= 1_024)
+            }
+            CfKind::Text { text, .. } => text.len() <= 1_024,
+            CfKind::Formula(expr) => !expr.is_empty() && expr.len() <= 4_096,
+            CfKind::Top {
+                count,
+                percent,
+                bottom,
+            } => TopFilter::new(*count, *percent, *bottom).is_some(),
+            CfKind::ColorScale { stops } => {
+                (2..=3).contains(&stops.len()) && stops.iter().all(|(t, _)| t.is_valid())
+            }
+            CfKind::DataBar { min, max, .. } => min.is_valid() && max.is_valid(),
+            CfKind::IconSet {
+                set, thresholds, ..
+            } => {
+                cf_icon_count(set).is_some_and(|n| thresholds.len() == n)
+                    && thresholds.iter().all(|t| t.is_valid())
+            }
+            CfKind::TimePeriod {
+                period,
+                reference_serial,
+            } => {
+                CF_TIME_PERIODS.contains(&period.as_str())
+                    && reference_serial.is_none_or(|r| (1..=2_958_465).contains(&r))
+            }
+            _ => true,
+        };
+        if self.cf_rules.len() >= MAX_CF_RULES || cells > MAX_CF_RANGE_CELLS || !operand_ok {
+            return false;
+        }
+        self.checkpoint();
+        self.cf_rules.push(rule);
+        true
+    }
+    /// Record a rule without undo (import / own-format load).
+    pub(crate) fn add_cf_rule_quiet(&mut self, rule: CfRule) -> bool {
+        let cells =
+            u64::from(rule.hi.col - rule.lo.col + 1) * u64::from(rule.hi.row - rule.lo.row + 1);
+        if self.cf_rules.len() >= MAX_CF_RULES || cells > MAX_CF_RANGE_CELLS {
+            return false;
+        }
+        self.cf_rules.push(rule);
+        true
+    }
+    pub fn remove_cf_rule(&mut self, index: usize) -> bool {
+        if index >= self.cf_rules.len() {
+            return false;
+        }
+        self.checkpoint();
+        self.cf_rules.remove(index);
+        true
+    }
+    /// Remove every rule intersecting `lo..=hi` (Excel's
+    /// Clear Rules from Selected Cells); returns how many.
+    pub fn clear_cf_rules_in(&mut self, lo: CellAddr, hi: CellAddr) -> usize {
+        let before = self.cf_rules.len();
+        if before == 0 {
+            return 0;
+        }
+        self.checkpoint();
+        self.cf_rules.retain(|r| {
+            r.hi.col < lo.col || r.lo.col > hi.col || r.hi.row < lo.row || r.lo.row > hi.row
+        });
+        let removed = before - self.cf_rules.len();
+        if removed == 0 {
+            self.undo.pop();
+        }
+        removed
+    }
+    /// Add a data-validation rule (one undo step). Bounded
+    /// like CF: at most [`MAX_DV_RULES`] rules over at most
+    /// [`MAX_CF_RANGE_CELLS`] cells, shape-checked.
+    pub fn add_dv_rule(&mut self, mut rule: DvRule) -> bool {
+        let (lo, hi) = (
+            CellAddr::new(rule.lo.col.min(rule.hi.col), rule.lo.row.min(rule.hi.row)),
+            CellAddr::new(rule.lo.col.max(rule.hi.col), rule.lo.row.max(rule.hi.row)),
+        );
+        rule.lo = lo;
+        rule.hi = hi;
+        let cells = u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1);
+        if self.dv_rules.len() >= MAX_DV_RULES || cells > MAX_CF_RANGE_CELLS || !rule.shape_ok() {
+            return false;
+        }
+        self.checkpoint();
+        self.dv_rules.push(rule);
+        true
+    }
+    /// Record a rule without undo (import / own-format load).
+    pub(crate) fn add_dv_rule_quiet(&mut self, rule: DvRule) -> bool {
+        let cells = u64::from(rule.hi.col.abs_diff(rule.lo.col) + 1)
+            * u64::from(rule.hi.row.abs_diff(rule.lo.row) + 1);
+        if self.dv_rules.len() >= MAX_DV_RULES || cells > MAX_CF_RANGE_CELLS || !rule.shape_ok() {
+            return false;
+        }
+        self.dv_rules.push(rule);
+        true
+    }
+    pub fn remove_dv_rule(&mut self, index: usize) -> bool {
+        if index >= self.dv_rules.len() {
+            return false;
+        }
+        self.checkpoint();
+        self.dv_rules.remove(index);
+        true
+    }
+    /// Remove every validation rule intersecting `lo..=hi`;
+    /// returns how many (Excel's Clear All in the dialog).
+    pub fn clear_dv_rules_in(&mut self, lo: CellAddr, hi: CellAddr) -> usize {
+        let before = self.dv_rules.len();
+        if before == 0 {
+            return 0;
+        }
+        self.checkpoint();
+        self.dv_rules.retain(|r| {
+            r.hi.col < lo.col || r.lo.col > hi.col || r.hi.row < lo.row || r.lo.row > hi.row
+        });
+        let removed = before - self.dv_rules.len();
+        if removed == 0 {
+            self.undo.pop();
+        }
+        removed
+    }
+    /// Rules covering `addr`, in added order.
+    pub fn dv_rules_at(&self, addr: CellAddr) -> Vec<&DvRule> {
+        self.dv_rules.iter().filter(|r| r.contains(addr)).collect()
+    }
+    /// Evaluate a validation operand at `addr` (relative refs
+    /// shift from the rule's top-left, as for CF operands).
+    fn dv_operand(&self, rule: &DvRule, addr: CellAddr, text: &str) -> Option<CellValue> {
+        let shifted = translate_formula(
+            text,
+            i64::from(addr.col) - i64::from(rule.lo.col),
+            i64::from(addr.row) - i64::from(rule.lo.row),
+        );
+        match parse_formula(&shifted) {
+            Ok(expr) => {
+                let mut visiting = HashSet::new();
+                self.eval(&expr, &mut visiting).ok()
+            }
+            Err(_) => Some(CellValue::Text(text.to_string())),
+        }
+    }
+    fn dv_number(&self, rule: &DvRule, addr: CellAddr, text: &str) -> Option<f64> {
+        match self.dv_operand(rule, addr, text)? {
+            CellValue::Number(n) if n.is_finite() => Some(n),
+            CellValue::Text(t) => t.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+            _ => None,
+        }
+    }
+    /// Does `value` satisfy `rule` at `addr`? Blank handling
+    /// is the caller's (`allow_blank`); an error value never
+    /// satisfies a rule, and an operand that cannot evaluate
+    /// makes the rule unsatisfiable rather than silently
+    /// passing (lint names such rules).
+    pub fn dv_satisfied(&self, rule: &DvRule, addr: CellAddr, value: &CellValue) -> bool {
+        if matches!(value, CellValue::Error(_)) {
+            return false;
+        }
+        let cmp = |op: CfOp, f1: &str, f2: &Option<String>, x: f64| -> bool {
+            let Some(a) = self.dv_number(rule, addr, f1) else {
+                return false;
+            };
+            let b = match f2 {
+                Some(f2) => match self.dv_number(rule, addr, f2) {
+                    Some(b) => Some(b),
+                    None => return false,
+                },
+                None => None,
+            };
+            op.test(x, a, b)
+        };
+        match &rule.kind {
+            DvKind::Whole {
+                op,
+                formula1,
+                formula2,
+            } => match value {
+                CellValue::Number(n) => {
+                    n.is_finite() && n.fract() == 0.0 && cmp(*op, formula1, formula2, *n)
+                }
+                _ => false,
+            },
+            DvKind::Decimal {
+                op,
+                formula1,
+                formula2,
+            } => match value {
+                CellValue::Number(n) => n.is_finite() && cmp(*op, formula1, formula2, *n),
+                _ => false,
+            },
+            DvKind::Date {
+                op,
+                formula1,
+                formula2,
+            } => {
+                // Operand may be an ISO date; convert both sides
+                // to serials. Cell side: serial number or ISO
+                // text (no date cell type in this sheet).
+                let serial = |v: &CellValue| -> Option<f64> {
+                    cell_serial_day(v).map(|s| s as f64).or(match v {
+                        CellValue::Number(n) if n.is_finite() => Some(*n),
+                        _ => None,
+                    })
+                };
+                let Some(x) = serial(value) else { return false };
+                // An ISO operand is a date, not arithmetic:
+                // `2026-01-01` must not evaluate as 2026-1-1.
+                let operand_serial = |text: &str| -> Option<f64> {
+                    cell_serial_day(&CellValue::Text(text.trim().to_string()))
+                        .map(|s| s as f64)
+                        .or_else(|| self.dv_operand(rule, addr, text).and_then(|v| serial(&v)))
+                };
+                let Some(a) = operand_serial(formula1) else {
+                    return false;
+                };
+                let b = match formula2 {
+                    Some(f2) => match operand_serial(f2) {
+                        Some(b) => Some(b),
+                        None => return false,
+                    },
+                    None => None,
+                };
+                op.test(x, a, b)
+            }
+            DvKind::Time {
+                op,
+                formula1,
+                formula2,
+            } => {
+                let fraction = |v: &CellValue| -> Option<f64> {
+                    match v {
+                        CellValue::Number(n) if n.is_finite() => Some(n.fract().abs()),
+                        CellValue::Text(t) => {
+                            let (h, m) = t.trim().split_once(':')?;
+                            let h: f64 = h.parse().ok()?;
+                            let m: f64 = m.parse().ok()?;
+                            ((0.0..24.0).contains(&h) && (0.0..60.0).contains(&m))
+                                .then_some((h * 60.0 + m) / 1440.0)
+                        }
+                        _ => None,
+                    }
+                };
+                let Some(x) = fraction(value) else {
+                    return false;
+                };
+                let Some(a) = self
+                    .dv_operand(rule, addr, formula1)
+                    .and_then(|v| fraction(&v))
+                else {
+                    return false;
+                };
+                let b = match formula2 {
+                    Some(f2) => match self.dv_operand(rule, addr, f2).and_then(|v| fraction(&v)) {
+                        Some(b) => Some(b),
+                        None => return false,
+                    },
+                    None => None,
+                };
+                op.test(x, a, b)
+            }
+            DvKind::TextLength {
+                op,
+                formula1,
+                formula2,
+            } => {
+                let len = value.display().chars().count() as f64;
+                cmp(*op, formula1, formula2, len)
+            }
+            DvKind::List { items } => {
+                let shown = value.display();
+                items.iter().any(|i| i.eq_ignore_ascii_case(&shown))
+            }
+            DvKind::ListRange { lo, hi } => {
+                let shown = value.display();
+                (lo.row..=hi.row).any(|row| {
+                    (lo.col..=hi.col).any(|col| {
+                        let cell = self.value(CellAddr::new(col, row));
+                        !matches!(cell, CellValue::Empty)
+                            && cell.display().eq_ignore_ascii_case(&shown)
+                    })
+                })
+            }
+            DvKind::Custom { formula } => {
+                let shifted = translate_formula(
+                    formula,
+                    i64::from(addr.col) - i64::from(rule.lo.col),
+                    i64::from(addr.row) - i64::from(rule.lo.row),
+                );
+                match parse_formula(&shifted) {
+                    Ok(expr) => {
+                        let mut visiting = HashSet::new();
+                        self.eval(&expr, &mut visiting)
+                            .is_ok_and(|v| v.truthy().unwrap_or(false))
+                    }
+                    Err(_) => false,
+                }
+            }
+        }
+    }
+    /// First violation of any rule covering `addr` for
+    /// `value` (the cell's current value when `None`).
+    pub fn dv_violation(&self, addr: CellAddr, value: Option<&CellValue>) -> Option<DvViolation> {
+        let current;
+        let value = match value {
+            Some(v) => v,
+            None => {
+                current = self.value(addr);
+                &current
+            }
+        };
+        for (index, rule) in self.dv_rules.iter().enumerate() {
+            if !rule.contains(addr) {
+                continue;
+            }
+            if matches!(value, CellValue::Empty) {
+                if rule.allow_blank {
+                    continue;
+                }
+                return Some(DvViolation {
+                    addr,
+                    rule_index: index,
+                    style: rule.error_style,
+                    message: rule.violation_message(),
+                });
+            }
+            if !self.dv_satisfied(rule, addr, value) {
+                return Some(DvViolation {
+                    addr,
+                    rule_index: index,
+                    style: rule.error_style,
+                    message: rule.violation_message(),
+                });
+            }
+        }
+        None
+    }
+    /// Would entering `input` at `addr` break a rule? Literal
+    /// input is judged as its literal value; formula input is
+    /// not judged here (Excel validates typed entry, not
+    /// formula results — `invalid_cells` circles those).
+    pub fn dv_check_input(&self, addr: CellAddr, input: &str) -> Option<DvViolation> {
+        if input.trim_start().starts_with('=') {
+            return None;
+        }
+        let value = literal_value(input);
+        self.dv_violation(addr, Some(&value))
+    }
+
+    /// In-cell dropdown choices for `addr` (Leap-26 picker
+    /// backend): the first list rule covering the cell with
+    /// `show_dropdown`, as display strings. Fixed lists keep
+    /// authored order; range lists read live cell display
+    /// values row-major, skipping blanks and de-duplicating
+    /// case-insensitively (first spelling wins). Bounded to
+    /// [`MAX_DV_LIST_ITEMS`]. `None` when no dropdown rule
+    /// covers the cell. The window picker that renders these
+    /// is still owed; this is the model it will drive.
+    pub fn dv_dropdown_choices(&self, addr: CellAddr) -> Option<Vec<String>> {
+        let rule = self.dv_rules.iter().find(|r| {
+            r.show_dropdown
+                && r.contains(addr)
+                && matches!(r.kind, DvKind::List { .. } | DvKind::ListRange { .. })
+        })?;
+        let mut out: Vec<String> = Vec::new();
+        let push = |item: String, out: &mut Vec<String>| {
+            if !item.is_empty()
+                && out.len() < MAX_DV_LIST_ITEMS
+                && !out.iter().any(|seen| seen.eq_ignore_ascii_case(&item))
+            {
+                out.push(item);
+            }
+        };
+        match &rule.kind {
+            DvKind::List { items } => {
+                for item in items {
+                    push(item.clone(), &mut out);
+                }
+            }
+            DvKind::ListRange { lo, hi } => {
+                for row in lo.row..=hi.row {
+                    for col in lo.col..=hi.col {
+                        let value = self.value(CellAddr::new(col, row));
+                        if !matches!(value, CellValue::Empty) {
+                            push(value.display(), &mut out);
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("filtered to list kinds above"),
+        }
+        Some(out)
+    }
+
+    /// Apply a dropdown choice to `addr` (Leap-26): the choice
+    /// must be one of [`Self::dv_dropdown_choices`] (exact
+    /// spelling from the list, so a picker cannot smuggle an
+    /// unlisted value past a Stop rule) and must pass every
+    /// validation rule covering the cell. One undo step.
+    /// Returns false and changes nothing otherwise.
+    pub fn dv_apply_choice(&mut self, addr: CellAddr, choice: &str) -> bool {
+        let Some(choices) = self.dv_dropdown_choices(addr) else {
+            return false;
+        };
+        if !choices.iter().any(|c| c == choice) {
+            return false;
+        }
+        if self
+            .dv_violation(addr, Some(&CellValue::Text(choice.to_string())))
+            .is_some_and(|v| v.style == DvErrorStyle::Stop)
+        {
+            return false;
+        }
+        self.set(addr, choice.to_string());
+        true
+    }
+
+    /// Cells inside validation ranges whose current value
+    /// breaks a rule (Excel's Circle Invalid Data): at most
+    /// `limit` addresses plus the exact total. Only non-empty
+    /// cells are scanned unless a rule forbids blanks, in
+    /// which case its whole range is scanned (bounded by the
+    /// rule range cap).
+    pub fn dv_invalid_cells(&self, limit: usize) -> (Vec<CellAddr>, usize) {
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        let mut seen: HashSet<CellAddr> = HashSet::new();
+        for rule in &self.dv_rules {
+            if rule.allow_blank {
+                for addr in self.cells.keys() {
+                    if !rule.contains(*addr) || seen.contains(addr) {
+                        continue;
+                    }
+                    if self.dv_violation(*addr, None).is_some() {
+                        seen.insert(*addr);
+                        total += 1;
+                        if out.len() < limit {
+                            out.push(*addr);
+                        }
+                    }
+                }
+            } else {
+                for row in rule.lo.row..=rule.hi.row {
+                    for col in rule.lo.col..=rule.hi.col {
+                        let addr = CellAddr::new(col, row);
+                        if seen.contains(&addr) {
+                            continue;
+                        }
+                        if self.dv_violation(addr, None).is_some() {
+                            seen.insert(addr);
+                            total += 1;
+                            if out.len() < limit {
+                                out.push(addr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|a| (a.row, a.col));
+        (out, total)
+    }
+    /// Numeric values inside a rule range (finite only).
+    fn cf_numbers(&self, rule: &CfRule) -> Vec<f64> {
+        let mut out = Vec::new();
+        for row in rule.lo.row..=rule.hi.row {
+            for col in rule.lo.col..=rule.hi.col {
+                if let CellValue::Number(n) = self.value(CellAddr::new(col, row)) {
+                    if n.is_finite() {
+                        out.push(n);
+                    }
+                }
+            }
+        }
+        out
+    }
+    /// Evaluate a CellIs operand / formula text at `addr`:
+    /// formula text is translated from the rule's top-left
+    /// (relative refs shift, `$` axes stay) and evaluated;
+    /// a bare word that is not a formula is its literal text.
+    fn cf_eval_operand(&self, rule: &CfRule, addr: CellAddr, text: &str) -> Option<CellValue> {
+        let shifted = translate_formula(
+            text,
+            i64::from(addr.col) - i64::from(rule.lo.col),
+            i64::from(addr.row) - i64::from(rule.lo.row),
+        );
+        match parse_formula(&shifted) {
+            Ok(expr) => {
+                let mut visiting = HashSet::new();
+                self.eval(&expr, &mut visiting).ok()
+            }
+            Err(_) => Some(CellValue::Text(text.to_string())),
+        }
+    }
+    /// Does `rule` match the cell at `addr`? Aggregates
+    /// (top/average/duplicate) scan the rule range; callers
+    /// rendering a viewport pay that per visible cell, bounded
+    /// by [`MAX_CF_RANGE_CELLS`] at rule creation.
+    pub fn cf_matches(&self, rule: &CfRule, addr: CellAddr) -> bool {
+        if !rule.contains(addr) {
+            return false;
+        }
+        let value = self.value(addr);
+        match &rule.kind {
+            CfKind::CellIs {
+                op,
+                value: operand,
+                value2,
+            } => {
+                // Excel cellIs compares numbers numerically and
+                // text/bools by equality; errors/empties match
+                // nothing except notEqual on a present value.
+                let Some(a) = self.cf_eval_operand(rule, addr, operand) else {
+                    return false;
+                };
+                match (&value, &a) {
+                    (CellValue::Number(n), CellValue::Number(m)) if n.is_finite() => {
+                        let b = value2
+                            .as_ref()
+                            .and_then(|t| self.cf_eval_operand(rule, addr, t))
+                            .and_then(|v| match v {
+                                CellValue::Number(x) => Some(x),
+                                _ => None,
+                            });
+                        op.test(*n, *m, b)
+                    }
+                    (CellValue::Empty, _) | (CellValue::Error(_), _) => false,
+                    _ => match op {
+                        CfOp::Equal => value.display().eq_ignore_ascii_case(&a.display()),
+                        CfOp::NotEqual => !value.display().eq_ignore_ascii_case(&a.display()),
+                        _ => false,
+                    },
+                }
+            }
+            CfKind::Text { op, text } => match &value {
+                CellValue::Empty | CellValue::Error(_) => false,
+                _ => op.test(&value.display(), text),
+            },
+            CfKind::Duplicate { unique } => {
+                if matches!(value, CellValue::Empty) {
+                    return false;
+                }
+                let key = cf_value_key(&value);
+                let mut count = 0usize;
+                'scan: for row in rule.lo.row..=rule.hi.row {
+                    for col in rule.lo.col..=rule.hi.col {
+                        if cf_value_key(&self.value(CellAddr::new(col, row))) == key {
+                            count += 1;
+                            if count > 1 {
+                                break 'scan; // both answers decided
+                            }
+                        }
+                    }
+                }
+                if *unique {
+                    count == 1
+                } else {
+                    count > 1
+                }
+            }
+            CfKind::Top {
+                count,
+                percent,
+                bottom,
+            } => {
+                let Some(top) = TopFilter::new(*count, *percent, *bottom) else {
+                    return false;
+                };
+                match (top.threshold(&self.cf_numbers(rule)), value) {
+                    (Some(t), CellValue::Number(n)) if n.is_finite() => {
+                        if *bottom {
+                            n <= t
+                        } else {
+                            n >= t
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            CfKind::AboveAverage { below, equal } => {
+                let nums = self.cf_numbers(rule);
+                if nums.is_empty() {
+                    return false;
+                }
+                let avg = nums.iter().sum::<f64>() / nums.len() as f64;
+                match value {
+                    CellValue::Number(n) if n.is_finite() => match (below, equal) {
+                        (false, false) => n > avg,
+                        (false, true) => n >= avg,
+                        (true, false) => n < avg,
+                        (true, true) => n <= avg,
+                    },
+                    _ => false,
+                }
+            }
+            CfKind::Formula(expr) => match self.cf_eval_operand(rule, addr, expr) {
+                Some(v) => v.truthy().unwrap_or(false),
+                None => false,
+            },
+            CfKind::ColorScale { .. } | CfKind::DataBar { .. } | CfKind::IconSet { .. } => {
+                matches!(value, CellValue::Number(n) if n.is_finite())
+            }
+            CfKind::TimePeriod {
+                period,
+                reference_serial,
+            } => {
+                let (Some(bounds), Some(serial)) = (
+                    cf_time_period_bounds(period, *reference_serial),
+                    cell_serial_day(&value),
+                ) else {
+                    return false;
+                };
+                (bounds.0..=bounds.1).contains(&serial)
+            }
+        }
+    }
+
+    /// Resolve a CFVO threshold against the rule range's
+    /// numeric values (Leap-21). Percent is a position
+    /// between min and max; percentile interpolates the
+    /// sorted values (Excel PERCENTILE.INC); formula
+    /// evaluates like a CellIs operand. `None` when the
+    /// range has no numbers or the formula is not numeric.
+    fn cf_threshold_value(
+        &self,
+        rule: &CfRule,
+        threshold: &CfThreshold,
+        addr: CellAddr,
+        numbers: &[f64],
+    ) -> Option<f64> {
+        if numbers.is_empty() {
+            return None;
+        }
+        let lo = numbers.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        match threshold.kind {
+            CfThresholdKind::Min => Some(lo),
+            CfThresholdKind::Max => Some(hi),
+            CfThresholdKind::Num => threshold.value.as_ref()?.parse().ok(),
+            CfThresholdKind::Percent => {
+                let p: f64 = threshold.value.as_ref()?.parse().ok()?;
+                Some(lo + (hi - lo) * p / 100.0)
+            }
+            CfThresholdKind::Percentile => {
+                let p: f64 = threshold.value.as_ref()?.parse().ok()?;
+                let mut sorted = numbers.to_vec();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                if sorted.len() == 1 {
+                    return Some(sorted[0]);
+                }
+                let rank = p / 100.0 * (sorted.len() - 1) as f64;
+                let lower = rank.floor() as usize;
+                let frac = rank - lower as f64;
+                let upper = (lower + 1).min(sorted.len() - 1);
+                Some(sorted[lower] + (sorted[upper] - sorted[lower]) * frac)
+            }
+            CfThresholdKind::Formula => {
+                match self.cf_eval_operand(rule, addr, threshold.value.as_ref()?) {
+                    Some(CellValue::Number(n)) if n.is_finite() => Some(n),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Interpolated colour-scale fill for `addr` under
+    /// `rule`, if the rule is a scale and the cell numeric.
+    fn cf_scale_fill(&self, rule: &CfRule, addr: CellAddr) -> Option<u32> {
+        let CfKind::ColorScale { stops } = &rule.kind else {
+            return None;
+        };
+        let CellValue::Number(value) = self.value(addr) else {
+            return None;
+        };
+        if !value.is_finite() || stops.len() < 2 {
+            return None;
+        }
+        let numbers = self.cf_numbers(rule);
+        let resolved: Vec<(f64, u32)> = stops
+            .iter()
+            .filter_map(|(t, c)| {
+                self.cf_threshold_value(rule, t, addr, &numbers)
+                    .map(|v| (v, *c))
+            })
+            .collect();
+        if resolved.len() != stops.len() {
+            return None;
+        }
+        if value <= resolved[0].0 {
+            return Some(resolved[0].1 & 0xFF_FFFF);
+        }
+        for pair in resolved.windows(2) {
+            let (a, ca) = pair[0];
+            let (b, cb) = pair[1];
+            if value <= b || b == resolved[resolved.len() - 1].0 {
+                if b <= a {
+                    return Some(cb & 0xFF_FFFF);
+                }
+                let t = ((value - a) / (b - a)).clamp(0.0, 1.0);
+                let mix = |shift: u32| -> u32 {
+                    let x = f64::from((ca >> shift) & 0xFF);
+                    let y = f64::from((cb >> shift) & 0xFF);
+                    (x + (y - x) * t).round().clamp(0.0, 255.0) as u32
+                };
+                return Some((mix(16) << 16) | (mix(8) << 8) | mix(0));
+            }
+        }
+        Some(resolved[resolved.len() - 1].1 & 0xFF_FFFF)
+    }
+
+    /// Data-bar / icon visual for a cell (Leap-21): the
+    /// highest-priority matching bar and icon win
+    /// independently, honouring stop-if-true.
+    pub fn cf_visual(&self, addr: CellAddr) -> CfVisual {
+        let mut visual = CfVisual::default();
+        let CellValue::Number(value) = self.value(addr) else {
+            return visual;
+        };
+        if !value.is_finite() {
+            return visual;
+        }
+        for rule in self.cf_matching_rules(addr) {
+            match &rule.kind {
+                CfKind::DataBar {
+                    min,
+                    max,
+                    colour,
+                    show_value,
+                } if visual.bar.is_none() => {
+                    let numbers = self.cf_numbers(rule);
+                    if let (Some(lo), Some(hi)) = (
+                        self.cf_threshold_value(rule, min, addr, &numbers),
+                        self.cf_threshold_value(rule, max, addr, &numbers),
+                    ) {
+                        let fraction = if hi > lo {
+                            ((value - lo) / (hi - lo)).clamp(0.0, 1.0)
+                        } else if value >= hi {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        visual.bar = Some((fraction, colour & 0xFF_FFFF, *show_value));
+                    }
+                }
+                CfKind::IconSet {
+                    set,
+                    thresholds,
+                    reverse,
+                    show_value,
+                } if visual.icon.is_none() => {
+                    if let Some(count) = cf_icon_count(set) {
+                        let numbers = self.cf_numbers(rule);
+                        let mut index = 0usize;
+                        for threshold in thresholds.iter().skip(1) {
+                            match self.cf_threshold_value(rule, threshold, addr, &numbers) {
+                                Some(t) if value >= t => index += 1,
+                                Some(_) => {}
+                                None => {}
+                            }
+                        }
+                        index = index.min(count - 1);
+                        if *reverse {
+                            index = count - 1 - index;
+                        }
+                        visual.icon = Some((set.clone(), index, count, *show_value));
+                    }
+                }
+                _ => {}
+            }
+            if visual.bar.is_some() && visual.icon.is_some() {
+                break;
+            }
+        }
+        visual
+    }
+
+    /// Re-anchor every time-period CF rule to `serial`
+    /// (Leap-21, mirroring dynamic-filter re-anchor).
+    /// Returns how many rules changed anchor.
+    pub fn reanchor_time_period_rules(&mut self, serial: i64) -> usize {
+        if !(1..=2_958_465).contains(&serial) {
+            return 0;
+        }
+        let mut changed = 0;
+        for rule in &mut self.cf_rules {
+            if let CfKind::TimePeriod {
+                reference_serial, ..
+            } = &mut rule.kind
+            {
+                if *reference_serial != Some(serial) {
+                    *reference_serial = Some(serial);
+                    changed += 1;
+                }
+            }
+        }
+        if changed > 0 {
+            self.dirty = true;
+        }
+        changed
+    }
+    /// Rules matching `addr`, in priority order, honouring
+    /// stop-if-true (the stopping rule is included).
+    pub fn cf_matching_rules(&self, addr: CellAddr) -> Vec<&CfRule> {
+        let mut out = Vec::new();
+        for rule in &self.cf_rules {
+            if self.cf_matches(rule, addr) {
+                let stop = rule.stop_if_true;
+                out.push(rule);
+                if stop {
+                    break;
+                }
+            }
+        }
+        out
+    }
+    /// The format a cell actually renders with: its own
+    /// format overlaid by matching conditional rules, earlier
+    /// (higher-priority) rules winning per property.
+    pub fn effective_format(&self, addr: CellAddr) -> CellFormat {
+        let mut fmt = self.format(addr);
+        if self.cf_rules.is_empty() {
+            return fmt;
+        }
+        let (mut fill_set, mut ink_set, mut bold_set, mut italic_set) =
+            (false, false, false, false);
+        for rule in self.cf_matching_rules(addr) {
+            if !fill_set {
+                if let Some(fill) = rule.style.fill.or_else(|| self.cf_scale_fill(rule, addr)) {
+                    fmt.fill = Some(fill);
+                    fill_set = true;
+                }
+            }
+            if !ink_set {
+                if let Some(ink) = rule.style.ink {
+                    fmt.ink = Some(ink);
+                    ink_set = true;
+                }
+            }
+            if !bold_set {
+                if let Some(bold) = rule.style.bold {
+                    fmt.bold = bold;
+                    bold_set = true;
+                }
+            }
+            if !italic_set {
+                if let Some(italic) = rule.style.italic {
+                    fmt.italic = italic;
+                    italic_set = true;
+                }
+            }
+        }
+        fmt
+    }
+    /// How many cells in `rule`'s range it currently matches
+    /// (inspector/status counts; bounded by the range cap).
+    pub fn cf_match_count(&self, rule: &CfRule) -> usize {
+        // Aggregate kinds get one pass over the range instead
+        // of a range scan per cell (quadratic on big ranges).
+        match &rule.kind {
+            CfKind::Duplicate { unique } => {
+                let mut freq: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for row in rule.lo.row..=rule.hi.row {
+                    for col in rule.lo.col..=rule.hi.col {
+                        let v = self.value(CellAddr::new(col, row));
+                        if !matches!(v, CellValue::Empty) {
+                            *freq.entry(cf_value_key(&v)).or_default() += 1;
+                        }
+                    }
+                }
+                return freq
+                    .values()
+                    .filter(|&&n| if *unique { n == 1 } else { n > 1 })
+                    .sum();
+            }
+            CfKind::Top {
+                count,
+                percent,
+                bottom,
+            } => {
+                let Some(top) = TopFilter::new(*count, *percent, *bottom) else {
+                    return 0;
+                };
+                let nums = self.cf_numbers(rule);
+                let Some(t) = top.threshold(&nums) else {
+                    return 0;
+                };
+                return nums
+                    .iter()
+                    .filter(|&&n| if *bottom { n <= t } else { n >= t })
+                    .count();
+            }
+            CfKind::AboveAverage { below, equal } => {
+                let nums = self.cf_numbers(rule);
+                if nums.is_empty() {
+                    return 0;
+                }
+                let avg = nums.iter().sum::<f64>() / nums.len() as f64;
+                return nums
+                    .iter()
+                    .filter(|&&n| match (below, equal) {
+                        (false, false) => n > avg,
+                        (false, true) => n >= avg,
+                        (true, false) => n < avg,
+                        (true, true) => n <= avg,
+                    })
+                    .count();
+            }
+            _ => {}
+        }
+        let mut count = 0;
+        for row in rule.lo.row..=rule.hi.row {
+            for col in rule.lo.col..=rule.hi.col {
+                if self.cf_matches(rule, CellAddr::new(col, row)) {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
     /// The merged range covering `addr`, if any.
     pub fn merge_at(&self, addr: CellAddr) -> Option<(CellAddr, CellAddr)> {
@@ -1108,17 +4668,100 @@ impl Sheet {
     /// Resolve an expression to a range: a literal range, or a
     /// defined name. `Ok(None)` = scalar expression,
     /// `Err("#NAME?")` = unknown defined name.
-    fn resolve_range(&self, e: &Expr) -> Result<Option<(CellAddr, CellAddr)>, String> {
+    fn resolve_range(
+        &self,
+        e: &Expr,
+    ) -> Result<Option<(Option<String>, CellAddr, CellAddr)>, String> {
         match e {
-            Expr::Range(a, b) => Ok(Some((
+            Expr::Range(sheet, a, b) => Ok(Some((
+                sheet.clone(),
                 CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
                 CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
             ))),
-            Expr::Name(name) => match self.named_range(name) {
-                Some(named) => Ok(Some((named.lo, named.hi))),
-                None => Err("#NAME?".into()),
-            },
+            Expr::Name(sheet, name) => {
+                let named = self.lookup_name(sheet.as_deref(), name)?;
+                match named {
+                    Some(named) => Ok(Some((sheet.clone(), named.lo, named.hi))),
+                    None => Err("#NAME?".into()),
+                }
+            }
+            // 3-D ranges expand in arg_values; scalar/range
+            // contexts (INDEX, VLOOKUP, ROW...) refuse honestly.
+            Expr::Range3d(..) => Err("#VALUE!".into()),
+            // `A1#` resolves to the landed spill rectangle on
+            // this sheet; an obstructed spill is `#SPILL!`, a
+            // cell with no spill is `#REF!`, as in Excel.
+            // Cross-sheet spill refs read the linked snapshot's
+            // values but their rectangle is not in the snapshot,
+            // so they refuse honestly.
+            Expr::SpillRef(sheet, anchor) => {
+                if sheet
+                    .as_deref()
+                    .is_some_and(|s| !s.eq_ignore_ascii_case(&self.name))
+                {
+                    return Err("#REF!".into());
+                }
+                match self.spills.get(anchor) {
+                    Some(info) if info.landed() => Ok(Some((
+                        None,
+                        *anchor,
+                        CellAddr::new(anchor.col + info.cols - 1, anchor.row + info.rows - 1),
+                    ))),
+                    Some(_) => Err("#SPILL!".into()),
+                    None => Err("#REF!".into()),
+                }
+            }
             _ => Ok(None),
+        }
+    }
+
+    /// Defined-name lookup on this sheet (`None`) or a linked
+    /// sheet. Missing linked sheet is `#REF!`, missing name on
+    /// a present sheet is `Ok(None)` (-> `#NAME?` upstream).
+    fn lookup_name(&self, sheet: Option<&str>, name: &str) -> Result<Option<NamedRange>, String> {
+        match sheet {
+            None => Ok(self.named_range(name).cloned()),
+            Some(sheet) if sheet.eq_ignore_ascii_case(&self.name) => {
+                Ok(self.named_range(name).cloned())
+            }
+            Some(sheet) => {
+                let linked = self
+                    .linked
+                    .iter()
+                    .find(|l| l.name.eq_ignore_ascii_case(sheet))
+                    .ok_or_else(|| "#REF!".to_string())?;
+                Ok(linked.names.get(&name.to_ascii_uppercase()).cloned())
+            }
+        }
+    }
+
+    /// Value of a possibly sheet-qualified ref. Cross-sheet
+    /// values come from the linked snapshot installed by
+    /// `recalc_workbook`; an unlinked sheet is `#REF!`, never
+    /// a guessed zero.
+    fn eval_ref(
+        &self,
+        sheet: &Option<String>,
+        addr: CellAddr,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<CellValue, String> {
+        match sheet {
+            None => Ok(self.eval_cell(addr, visiting)),
+            Some(sheet) if sheet.eq_ignore_ascii_case(&self.name) => {
+                Ok(self.eval_cell(addr, visiting))
+            }
+            Some(sheet) => {
+                let linked = self
+                    .linked
+                    .iter()
+                    .find(|l| l.name.eq_ignore_ascii_case(sheet))
+                    .ok_or_else(|| "#REF!".to_string())?;
+                Ok(linked
+                    .values
+                    .get(&addr)
+                    .cloned()
+                    .unwrap_or(CellValue::Empty))
+            }
         }
     }
 
@@ -1363,6 +5006,41 @@ impl Sheet {
                 named.hi.row += 1;
             }
         }
+        for rule in &mut self.cf_rules {
+            if rule.lo.row >= at {
+                rule.lo.row += 1;
+            }
+            if rule.hi.row >= at {
+                rule.hi.row += 1;
+            }
+            match &mut rule.kind {
+                CfKind::Formula(expr) => *expr = shift_formula_refs(expr, 0, at, 1),
+                CfKind::CellIs { value, value2, .. } => {
+                    *value = shift_formula_refs(value, 0, at, 1);
+                    if let Some(v2) = value2 {
+                        *v2 = shift_formula_refs(v2, 0, at, 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for rule in &mut self.dv_rules {
+            if rule.lo.row >= at {
+                rule.lo.row += 1;
+            }
+            if rule.hi.row >= at {
+                rule.hi.row += 1;
+            }
+            dv_shift_kind(&mut rule.kind, |text| shift_formula_refs(text, 0, at, 1));
+            if let DvKind::ListRange { lo, hi } = &mut rule.kind {
+                if lo.row >= at {
+                    lo.row += 1;
+                }
+                if hi.row >= at {
+                    hi.row += 1;
+                }
+            }
+        }
         self.recalc();
     }
     /// Delete row `at`, shifting cells up. Formula refs below the
@@ -1416,6 +5094,80 @@ impl Sheet {
             }
             if named.hi.row >= at && named.hi.row > named.lo.row {
                 named.hi.row -= 1;
+            }
+            true
+        });
+        self.cf_rules.retain_mut(|rule| {
+            if rule.lo.row == at && rule.hi.row == at {
+                return false;
+            }
+            if rule.lo.row > at {
+                rule.lo.row -= 1;
+            }
+            if rule.hi.row >= at && rule.hi.row > rule.lo.row {
+                rule.hi.row -= 1;
+            }
+            match &mut rule.kind {
+                CfKind::Formula(expr) => {
+                    *expr = rewrite_refs(expr, |a, other| {
+                        if a.row < at || (a.row == at && other.is_some_and(|o| o.row != at)) {
+                            Some(a)
+                        } else if a.row == at {
+                            None
+                        } else {
+                            Some(CellAddr::new(a.col, a.row - 1))
+                        }
+                    })
+                }
+                CfKind::CellIs { value, value2, .. } => {
+                    let shift = |text: &str| {
+                        rewrite_refs(text, |a, other| {
+                            if a.row < at || (a.row == at && other.is_some_and(|o| o.row != at)) {
+                                Some(a)
+                            } else if a.row == at {
+                                None
+                            } else {
+                                Some(CellAddr::new(a.col, a.row - 1))
+                            }
+                        })
+                    };
+                    *value = shift(value);
+                    if let Some(v2) = value2 {
+                        *v2 = shift(v2);
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+        self.dv_rules.retain_mut(|rule| {
+            if rule.lo.row == at && rule.hi.row == at {
+                return false;
+            }
+            if rule.lo.row > at {
+                rule.lo.row -= 1;
+            }
+            if rule.hi.row >= at && rule.hi.row > rule.lo.row {
+                rule.hi.row -= 1;
+            }
+            dv_shift_kind(&mut rule.kind, |text| {
+                rewrite_refs(text, |a, other| {
+                    if a.row < at || (a.row == at && other.is_some_and(|o| o.row != at)) {
+                        Some(a)
+                    } else if a.row == at {
+                        None
+                    } else {
+                        Some(CellAddr::new(a.col, a.row - 1))
+                    }
+                })
+            });
+            if let DvKind::ListRange { lo, hi } = &mut rule.kind {
+                if lo.row > at {
+                    lo.row -= 1;
+                }
+                if hi.row >= at && hi.row > lo.row {
+                    hi.row -= 1;
+                }
             }
             true
         });
@@ -1476,7 +5228,81 @@ impl Sheet {
             }
             true
         });
+        self.cf_rules.retain_mut(|rule| {
+            if rule.lo.col == at && rule.hi.col == at {
+                return false;
+            }
+            if rule.lo.col > at {
+                rule.lo.col -= 1;
+            }
+            if rule.hi.col >= at && rule.hi.col > rule.lo.col {
+                rule.hi.col -= 1;
+            }
+            match &mut rule.kind {
+                CfKind::Formula(expr) => {
+                    *expr = rewrite_refs(expr, |a, other| {
+                        if a.col < at || (a.col == at && other.is_some_and(|o| o.col != at)) {
+                            Some(a)
+                        } else if a.col == at {
+                            None
+                        } else {
+                            Some(CellAddr::new(a.col - 1, a.row))
+                        }
+                    })
+                }
+                CfKind::CellIs { value, value2, .. } => {
+                    let shift = |text: &str| {
+                        rewrite_refs(text, |a, other| {
+                            if a.col < at || (a.col == at && other.is_some_and(|o| o.col != at)) {
+                                Some(a)
+                            } else if a.col == at {
+                                None
+                            } else {
+                                Some(CellAddr::new(a.col - 1, a.row))
+                            }
+                        })
+                    };
+                    *value = shift(value);
+                    if let Some(v2) = value2 {
+                        *v2 = shift(v2);
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
         self.col_widths.remove(&at);
+        self.dv_rules.retain_mut(|rule| {
+            if rule.lo.col == at && rule.hi.col == at {
+                return false;
+            }
+            if rule.lo.col > at {
+                rule.lo.col -= 1;
+            }
+            if rule.hi.col >= at && rule.hi.col > rule.lo.col {
+                rule.hi.col -= 1;
+            }
+            dv_shift_kind(&mut rule.kind, |text| {
+                rewrite_refs(text, |a, other| {
+                    if a.col < at || (a.col == at && other.is_some_and(|o| o.col != at)) {
+                        Some(a)
+                    } else if a.col == at {
+                        None
+                    } else {
+                        Some(CellAddr::new(a.col - 1, a.row))
+                    }
+                })
+            });
+            if let DvKind::ListRange { lo, hi } = &mut rule.kind {
+                if lo.col > at {
+                    lo.col -= 1;
+                }
+                if hi.col >= at && hi.col > lo.col {
+                    hi.col -= 1;
+                }
+            }
+            true
+        });
         if self.selected.col > at {
             self.selected.col -= 1;
         }
@@ -1542,19 +5368,622 @@ impl Sheet {
 
     /// Recompute every cell value. Formula cells evaluate
     /// recursively with memoisation; cycles yield `#CYCLE!`.
+    ///
+    /// Leap-25 dynamic arrays: after the scalar pass, every
+    /// anchor-capable formula (a spill function, broadcast
+    /// arithmetic over a range/spill, `INDEX` whole row/column,
+    /// multi-column `XLOOKUP`, elementwise `ABS`/`IF`/...)
+    /// evaluates as an array and lands as ghost values, or
+    /// `#SPILL!` at the anchor when its rectangle is blocked
+    /// by stored cells, a merge, or an earlier spill. Passes
+    /// repeat until cache + spills are stable (bounded), so a
+    /// formula reading a ghost cell, and spills feeding
+    /// spills, converge; sheets without spills run one pass.
     pub fn recalc(&mut self) {
-        self.cache.clear();
-        let addrs: Vec<CellAddr> = self.cells.keys().copied().collect();
-        for addr in addrs {
-            let mut visiting = HashSet::new();
-            let v = self.eval_cell(addr, &mut visiting);
-            self.cache.insert(addr, v);
+        let mut prev: Option<(
+            HashMap<CellAddr, CellValue>,
+            BTreeMap<CellAddr, SpillInfo>,
+            BTreeMap<CellAddr, CellValue>,
+        )> = None;
+        for _pass in 0..32 {
+            self.cache.clear();
+            let addrs: Vec<CellAddr> = self.cells.keys().copied().collect();
+            for addr in &addrs {
+                let mut visiting = HashSet::new();
+                let v = self.eval_cell(*addr, &mut visiting);
+                self.cache.insert(*addr, v);
+            }
+            let (spills, ghosts, anchor_values) = self.compute_spills();
+            for (addr, value) in &ghosts {
+                self.cache.insert(*addr, value.clone());
+            }
+            // The anchor shows the array's top-left (or the
+            // array error, e.g. FILTER's #CALC!, which the
+            // scalar pass could only call #VALUE!).
+            for (addr, value) in &anchor_values {
+                self.cache.insert(*addr, value.clone());
+            }
+            for info in spills.values() {
+                if !info.landed() {
+                    self.cache
+                        .insert(info.anchor, CellValue::Error("#SPILL!".into()));
+                }
+            }
+            let state = (self.cache.clone(), spills, ghosts);
+            let stable = prev.as_ref() == Some(&state);
+            let has_spills = !state.1.is_empty() || !self.spill_values.is_empty();
+            self.spills = state.1.clone();
+            self.spill_values = state.2.clone();
+            if stable || !has_spills {
+                break;
+            }
+            prev = Some(state);
         }
     }
 
+    /// Evaluate every anchor-capable formula as an array and
+    /// place the results. Anchors are processed in address
+    /// order; an earlier landed spill wins its rectangle and
+    /// a later overlapping spill is obstructed, as in Excel.
+    fn compute_spills(
+        &self,
+    ) -> (
+        BTreeMap<CellAddr, SpillInfo>,
+        BTreeMap<CellAddr, CellValue>,
+        BTreeMap<CellAddr, CellValue>,
+    ) {
+        let mut spills: BTreeMap<CellAddr, SpillInfo> = BTreeMap::new();
+        let mut ghosts: BTreeMap<CellAddr, CellValue> = BTreeMap::new();
+        let mut anchor_values: BTreeMap<CellAddr, CellValue> = BTreeMap::new();
+        for (anchor, cell) in &self.cells {
+            if !cell.is_formula() {
+                continue;
+            }
+            let Ok(expr) = parse_formula(&cell.input[1..]) else {
+                continue;
+            };
+            if !is_anchor_expr(&expr) {
+                continue;
+            }
+            let mut visiting = HashSet::new();
+            visiting.insert(*anchor);
+            let grid = match self.eval_array(&expr, &mut visiting) {
+                Ok(grid) => grid,
+                Err(e) => {
+                    // Spill functions refuse scalar context, so
+                    // their real error (#CALC!, #N/A, ...) is
+                    // named here; other anchor forms already
+                    // got a scalar verdict.
+                    if matches!(&expr, Expr::Call(name, _) if spill::is_spill_function(name)) {
+                        anchor_values.insert(*anchor, CellValue::Error(e));
+                    }
+                    continue;
+                }
+            };
+            anchor_values.insert(*anchor, grid.rows[0][0].clone());
+            if grid.height() == 1 && grid.width() == 1 {
+                continue; // a 1x1 result is just the anchor value
+            }
+            let (rows, cols) = (grid.height() as u32, grid.width() as u32);
+            let mut obstructed_by: Vec<CellAddr> = Vec::new();
+            if anchor.col + cols - 1 > 16_383 || anchor.row + rows - 1 > 1_048_575 {
+                obstructed_by.push(*anchor);
+            } else {
+                for row in anchor.row..anchor.row + rows {
+                    for col in anchor.col..anchor.col + cols {
+                        let addr = CellAddr::new(col, row);
+                        if addr == *anchor {
+                            continue;
+                        }
+                        let stored = self
+                            .cells
+                            .get(&addr)
+                            .is_some_and(|c| !c.input.trim().is_empty());
+                        let merged = self.merges.iter().any(|(lo, hi)| {
+                            addr.col >= lo.col
+                                && addr.col <= hi.col
+                                && addr.row >= lo.row
+                                && addr.row <= hi.row
+                        });
+                        if (stored || merged || ghosts.contains_key(&addr))
+                            && obstructed_by.len() < 16
+                        {
+                            obstructed_by.push(addr);
+                        }
+                    }
+                }
+                // A merge covering the anchor itself also blocks.
+                if self.merges.iter().any(|(lo, hi)| {
+                    anchor.col >= lo.col
+                        && anchor.col <= hi.col
+                        && anchor.row >= lo.row
+                        && anchor.row <= hi.row
+                }) && obstructed_by.is_empty()
+                {
+                    obstructed_by.push(*anchor);
+                }
+            }
+            let info = SpillInfo {
+                anchor: *anchor,
+                rows,
+                cols,
+                obstructed_by,
+            };
+            if info.landed() {
+                for (r, row) in grid.rows.iter().enumerate() {
+                    for (c, value) in row.iter().enumerate() {
+                        let addr = CellAddr::new(anchor.col + c as u32, anchor.row + r as u32);
+                        if addr != *anchor {
+                            ghosts.insert(addr, value.clone());
+                        }
+                    }
+                }
+            }
+            spills.insert(*anchor, info);
+        }
+        (spills, ghosts, anchor_values)
+    }
+}
+
+/// Outcome of [`recalc_workbook`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkbookRecalc {
+    /// Fixpoint rounds run (1 = no cross-sheet change).
+    pub rounds: usize,
+    /// Formula cells in a cross-sheet (or mixed) reference
+    /// cycle, as (sheet name, address); their value is
+    /// `#CYCLE!`. Local-only cycles keep the evaluator's own
+    /// `#CYCLE!` and are not listed here.
+    pub cycle_cells: Vec<(String, CellAddr)>,
+    /// Sheet names referenced by formulas but not present in
+    /// the workbook (those refs evaluate to `#REF!`), sorted.
+    pub missing_sheets: Vec<String>,
+    /// Duplicate sheet names (case-insensitive): cross-sheet
+    /// refs resolve to the first, and the duplication is named
+    /// here rather than silently accepted.
+    pub duplicate_sheets: Vec<String>,
+}
+
+impl WorkbookRecalc {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} round(s), {} cycle cell(s), {} missing sheet(s), {} duplicate sheet name(s)",
+            self.rounds,
+            self.cycle_cells.len(),
+            self.missing_sheets.len(),
+            self.duplicate_sheets.len()
+        )
+    }
+}
+
+/// Every (sheet, addr) a formula references, ranges expanded
+/// (capped), names resolved against the owning sheet's names
+/// for local names and the workbook for qualified names.
+/// `own` is the sheet the formula lives on.
+fn workbook_dependencies(e: &Expr, own: usize, sheets: &[Sheet], out: &mut Vec<(usize, CellAddr)>) {
+    let sheet_index = |name: &str| {
+        sheets
+            .iter()
+            .position(|sh| sh.name.eq_ignore_ascii_case(name))
+    };
+    match e {
+        Expr::Ref(sheet, addr) | Expr::SpillRef(sheet, addr) => {
+            let idx = match sheet {
+                None => Some(own),
+                Some(name) => sheet_index(name),
+            };
+            if let Some(idx) = idx {
+                out.push((idx, *addr));
+            }
+        }
+        Expr::Range(sheet, a, b) => {
+            let idx = match sheet {
+                None => Some(own),
+                Some(name) => sheet_index(name),
+            };
+            if let Some(idx) = idx {
+                expand_range_deps(idx, *a, *b, out);
+            }
+        }
+        Expr::Range3d(first, last, a, b) => {
+            if let (Some(i), Some(j)) = (sheet_index(first), sheet_index(last)) {
+                for idx in i.min(j)..=i.max(j) {
+                    expand_range_deps(idx, *a, *b, out);
+                    if out.len() > 100_000 {
+                        return;
+                    }
+                }
+            }
+        }
+        Expr::Name(sheet, name) => {
+            let idx = match sheet {
+                None => Some(own),
+                Some(name) => sheet_index(name),
+            };
+            if let Some(idx) = idx {
+                if let Some(named) = sheets[idx].named_range(name) {
+                    let (lo, hi) = (named.lo, named.hi);
+                    expand_range_deps(idx, lo, hi, out);
+                }
+            }
+        }
+        Expr::Neg(x) | Expr::Percent(x) => workbook_dependencies(x, own, sheets, out),
+        Expr::Bin(a, _, b) => {
+            workbook_dependencies(a, own, sheets, out);
+            workbook_dependencies(b, own, sheets, out);
+        }
+        Expr::Call(_, args) => {
+            for a in args {
+                workbook_dependencies(a, own, sheets, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_range_deps(idx: usize, a: CellAddr, b: CellAddr, out: &mut Vec<(usize, CellAddr)>) {
+    for row in a.row.min(b.row)..=a.row.max(b.row) {
+        for col in a.col.min(b.col)..=a.col.max(b.col) {
+            out.push((idx, CellAddr::new(col, row)));
+            if out.len() > 100_000 {
+                return;
+            }
+        }
+    }
+}
+
+/// Sheet names a formula qualifies refs with (for missing-sheet
+/// reporting), including 3-D endpoints.
+fn qualified_sheet_names(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Ref(Some(s), _)
+        | Expr::SpillRef(Some(s), _)
+        | Expr::Range(Some(s), ..)
+        | Expr::Name(Some(s), _) => out.push(s.clone()),
+        Expr::Range3d(first, last, ..) => {
+            out.push(first.clone());
+            out.push(last.clone());
+        }
+        Expr::Neg(x) | Expr::Percent(x) => qualified_sheet_names(x, out),
+        Expr::Bin(a, _, b) => {
+            qualified_sheet_names(a, out);
+            qualified_sheet_names(b, out);
+        }
+        Expr::Call(_, args) => {
+            for a in args {
+                qualified_sheet_names(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recalculate a whole workbook so cross-sheet formulas
+/// (`Sheet2!A1`, `SUM(Sheet2!A1:A9)`, `Sheet1:Sheet3!A1`,
+/// `Sheet2!DefinedName`) resolve (Leap-23).
+///
+/// Mechanism, honestly: each sheet keeps a snapshot of the
+/// other sheets' computed values (`linked`); recalc runs in
+/// fixpoint rounds (install snapshots, recalc each sheet)
+/// until no cache changes, bounded by sheet count + 2 rounds
+/// — a dependency chain can cross each sheet at most once
+/// without being a cycle. Reference cycles that span sheets
+/// are found up front on the workbook dependency graph
+/// (Tarjan SCC over formula cells) and forced to `#CYCLE!`
+/// every round, so dependents propagate the error instead of
+/// oscillating; local-only cycles keep the evaluator's own
+/// `#CYCLE!`. Refs to absent sheets are `#REF!` and named in
+/// the report. Single-sheet `recalc()` afterwards reuses the
+/// last linked snapshot (stale until the next workbook
+/// recalc — the UI runs one after every edit).
+pub fn recalc_workbook(sheets: &mut [Sheet]) -> WorkbookRecalc {
+    let mut report = WorkbookRecalc::default();
+    if sheets.is_empty() {
+        return report;
+    }
+    let order: Vec<String> = sheets.iter().map(|s| s.name.clone()).collect();
+    for (i, name) in order.iter().enumerate() {
+        if order[..i].iter().any(|n| n.eq_ignore_ascii_case(name))
+            && !report
+                .duplicate_sheets
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+        {
+            report.duplicate_sheets.push(name.clone());
+        }
+    }
+    // Missing qualified sheets + cycle graph over formula cells.
+    let mut nodes: Vec<(usize, CellAddr)> = Vec::new();
+    let mut node_index: std::collections::HashMap<(usize, CellAddr), usize> =
+        std::collections::HashMap::new();
+    for (i, sheet) in sheets.iter().enumerate() {
+        for (addr, cell) in &sheet.cells {
+            if cell.is_formula() {
+                node_index.insert((i, *addr), nodes.len());
+                nodes.push((i, *addr));
+            }
+        }
+    }
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut missing: Vec<String> = Vec::new();
+    for (n, &(i, addr)) in nodes.iter().enumerate() {
+        let input = sheets[i].cells[&addr].input.clone();
+        let Ok(expr) = parse_formula(&input[1..]) else {
+            continue;
+        };
+        let mut names = Vec::new();
+        qualified_sheet_names(&expr, &mut names);
+        for name in names {
+            if !order.iter().any(|o| o.eq_ignore_ascii_case(&name))
+                && !missing.iter().any(|m| m.eq_ignore_ascii_case(&name))
+            {
+                missing.push(name);
+            }
+        }
+        let mut deps = Vec::new();
+        workbook_dependencies(&expr, i, sheets, &mut deps);
+        let mut seen = std::collections::HashSet::new();
+        for dep in deps {
+            if let Some(&m) = node_index.get(&dep) {
+                if seen.insert(m) {
+                    edges[n].push(m);
+                }
+            }
+        }
+    }
+    missing.sort();
+    report.missing_sheets = missing;
+    // Tarjan SCC (iterative): components of size > 1, plus
+    // self-loops, are cycles. Only components spanning more
+    // than one sheet are forced here; a single-sheet component
+    // is the evaluator's own #CYCLE! already.
+    let cycle_nodes = tarjan_cycle_nodes(&edges);
+    let mut forced: Vec<(usize, CellAddr)> = Vec::new();
+    {
+        let mut by_component: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (node, comp) in &cycle_nodes {
+            by_component.entry(*comp).or_default().push(*node);
+        }
+        for members in by_component.values() {
+            let spans_sheets = members.iter().any(|&m| nodes[m].0 != nodes[members[0]].0);
+            if spans_sheets {
+                for &m in members {
+                    forced.push(nodes[m]);
+                    report
+                        .cycle_cells
+                        .push((order[nodes[m].0].clone(), nodes[m].1));
+                }
+            }
+        }
+    }
+    report.cycle_cells.sort();
+    // Fixpoint rounds.
+    let max_rounds = sheets.len() + 2;
+    for round in 1..=max_rounds {
+        report.rounds = round;
+        let before: Vec<std::collections::HashMap<CellAddr, CellValue>> =
+            sheets.iter().map(|s| s.cache.clone()).collect();
+        // Install linked snapshots from current caches. On the
+        // first round caches may be empty/stale; each sheet
+        // recalcs below and later rounds converge.
+        let snapshots: Vec<LinkedSheet> = sheets
+            .iter()
+            .map(|s| LinkedSheet {
+                name: s.name.clone(),
+                values: s.cache.iter().map(|(a, v)| (*a, v.clone())).collect(),
+                names: s.names.clone(),
+            })
+            .collect();
+        for (i, sheet) in sheets.iter_mut().enumerate() {
+            sheet.workbook_order = order.clone();
+            sheet.linked = snapshots
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, l)| l.clone())
+                .collect();
+            sheet.recalc();
+        }
+        for &(i, addr) in &forced {
+            sheets[i]
+                .cache
+                .insert(addr, CellValue::Error("#CYCLE!".into()));
+        }
+        let unchanged = sheets.iter().zip(&before).all(|(s, b)| &s.cache == b);
+        if unchanged && round > 1 {
+            break;
+        }
+        if round == max_rounds {
+            break;
+        }
+    }
+    report
+}
+
+/// Iterative Tarjan: returns (node, component id) for nodes in
+/// a cycle (SCC size > 1 or a self-loop).
+fn tarjan_cycle_nodes(edges: &[Vec<usize>]) -> Vec<(usize, usize)> {
+    let n = edges.len();
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut next_index = 0usize;
+    let mut comp_id = 0usize;
+    let mut out = Vec::new();
+    for start in 0..n {
+        if index[start] != usize::MAX {
+            continue;
+        }
+        // (node, next edge cursor)
+        let mut work: Vec<(usize, usize)> = vec![(start, 0)];
+        while let Some(&(v, cursor)) = work.last() {
+            if cursor == 0 {
+                index[v] = next_index;
+                low[v] = next_index;
+                next_index += 1;
+                stack.push(v);
+                on_stack[v] = true;
+            }
+            if cursor < edges[v].len() {
+                let w = edges[v][cursor];
+                work.last_mut().unwrap().1 += 1;
+                if index[w] == usize::MAX {
+                    work.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                work.pop();
+                if let Some(&(parent, _)) = work.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    let mut members = Vec::new();
+                    loop {
+                        let w = stack.pop().unwrap();
+                        on_stack[w] = false;
+                        members.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    let self_loop = members.len() == 1 && edges[v].contains(&v);
+                    if members.len() > 1 || self_loop {
+                        for m in members {
+                            out.push((m, comp_id));
+                        }
+                        comp_id += 1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A value as a literal expression (elementwise broadcast).
+fn literal_expr(v: &CellValue) -> Expr {
+    match v {
+        CellValue::Number(n) => Expr::Num(*n),
+        CellValue::Text(t) => Expr::Str(t.clone()),
+        CellValue::Bool(b) => Expr::Bool(*b),
+        CellValue::Error(e) => Expr::Err(e.clone()),
+        CellValue::Empty => Expr::Num(0.0),
+    }
+}
+
+fn broadcast_dims(a: &ArrayGrid, b: &ArrayGrid) -> Result<(usize, usize), String> {
+    let rows = match (a.height(), b.height()) {
+        (x, y) if x == y => x,
+        (1, y) => y,
+        (x, 1) => x,
+        _ => return Err("#VALUE!".into()),
+    };
+    let cols = match (a.width(), b.width()) {
+        (x, y) if x == y => x,
+        (1, y) => y,
+        (x, 1) => x,
+        _ => return Err("#VALUE!".into()),
+    };
+    if rows.saturating_mul(cols) > spill::MAX_SPILL_CELLS {
+        return Err("#VALUE!".into());
+    }
+    Ok((rows, cols))
+}
+
+fn broadcast_get(grid: &ArrayGrid, row: usize, col: usize) -> CellValue {
+    let r = if grid.height() == 1 { 0 } else { row };
+    let c = if grid.width() == 1 { 0 } else { col };
+    grid.rows[r][c].clone()
+}
+
+/// Does this expression produce an array (range, spill ref,
+/// spill/elementwise call, broadcast arithmetic)?
+fn contains_array(e: &Expr) -> bool {
+    match e {
+        Expr::Range(..) | Expr::SpillRef(..) | Expr::Array(..) => true,
+        Expr::Name(..) => true,
+        Expr::Neg(x) | Expr::Percent(x) => contains_array(x),
+        Expr::Bin(a, _, b) => contains_array(a) || contains_array(b),
+        Expr::Call(name, args) => {
+            spill::is_spill_function(name)
+                || matches!(name.as_str(), "INDEX" | "XLOOKUP")
+                || (is_elementwise_function(name) && args.iter().any(contains_array))
+        }
+        _ => false,
+    }
+}
+
+/// Scalar functions that broadcast elementwise over arrays.
+fn is_elementwise_function(name: &str) -> bool {
+    matches!(
+        name,
+        "ABS"
+            | "SQRT"
+            | "INT"
+            | "SIGN"
+            | "ROUND"
+            | "ROUNDUP"
+            | "ROUNDDOWN"
+            | "TRUNC"
+            | "UPPER"
+            | "LOWER"
+            | "TRIM"
+            | "LEN"
+            | "PROPER"
+            | "IF"
+            | "IFERROR"
+            | "IFNA"
+            | "ISBLANK"
+            | "ISNUMBER"
+            | "ISTEXT"
+            | "ISERROR"
+            | "ISNA"
+            | "ISLOGICAL"
+            | "NOT"
+            | "VALUE"
+            | "TEXT"
+            | "LEFT"
+            | "RIGHT"
+            | "MID"
+            | "SUBSTITUTE"
+            | "REPT"
+            | "EXACT"
+            | "FIND"
+            | "SEARCH"
+            | "CHAR"
+            | "CODE"
+            | "CLEAN"
+    )
+}
+
+/// Can this top-level formula anchor a spill (or need array
+/// evaluation for its anchor value)?
+fn is_anchor_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Call(name, args) => {
+            spill::is_spill_function(name)
+                || matches!(name.as_str(), "INDEX" | "XLOOKUP")
+                || (is_elementwise_function(name) && args.iter().any(contains_array))
+        }
+        Expr::Bin(..) | Expr::Neg(_) | Expr::Percent(_) => contains_array(e),
+        Expr::SpillRef(..) | Expr::Array(..) => true,
+        _ => false,
+    }
+}
+
+impl Sheet {
     fn eval_cell(&self, addr: CellAddr, visiting: &mut HashSet<CellAddr>) -> CellValue {
         let Some(cell) = self.cells.get(&addr) else {
-            return CellValue::Empty;
+            // A spilled ghost value (Leap-25) reads as the
+            // value it shows; it has no stored input.
+            return self
+                .spill_values
+                .get(&addr)
+                .cloned()
+                .unwrap_or(CellValue::Empty);
         };
         if !cell.is_formula() {
             return literal_value(&cell.input);
@@ -1563,6 +5992,15 @@ impl Sheet {
             return CellValue::Error("#CYCLE!".into());
         }
         let result = match parse_formula(&cell.input[1..]) {
+            // An anchor-capable formula's own cell shows the
+            // array top-left (or the array error, e.g.
+            // FILTER's #CALC!); ghosts come from compute_spills.
+            // This also makes ranges covering the anchor read
+            // the shown value, not a scalar-context error.
+            Ok(expr) if is_anchor_expr(&expr) => match self.eval_array(&expr, visiting) {
+                Ok(grid) => grid.rows[0][0].clone(),
+                Err(e) => CellValue::Error(e),
+            },
             Ok(expr) => match self.eval(&expr, visiting) {
                 Ok(v) => v,
                 Err(e) => CellValue::Error(e),
@@ -1578,13 +6016,15 @@ impl Sheet {
             Expr::Num(n) => Ok(CellValue::Number(*n)),
             Expr::Str(s) => Ok(CellValue::Text(s.clone())),
             Expr::Bool(b) => Ok(CellValue::Bool(*b)),
-            Expr::Ref(a) => Ok(self.eval_cell(*a, visiting)),
-            Expr::Range(..) => Err("#VALUE!".into()),
-            Expr::Name(name) => match self.named_range(name) {
+            Expr::Ref(sheet, a) => self.eval_ref(sheet, *a, visiting),
+            Expr::Range(..) | Expr::Range3d(..) | Expr::SpillRef(..) | Expr::Array(..) => {
+                Err("#VALUE!".into())
+            }
+            Expr::Name(sheet, name) => match self.lookup_name(sheet.as_deref(), name)? {
                 // A name for one cell is that cell's value; a
                 // multi-cell name in scalar context is #VALUE!
                 // (no implicit intersection / spill model).
-                Some(named) if named.lo == named.hi => Ok(self.eval_cell(named.lo, visiting)),
+                Some(named) if named.lo == named.hi => self.eval_ref(sheet, named.lo, visiting),
                 Some(_) => Err("#VALUE!".into()),
                 None => Err("#NAME?".into()),
             },
@@ -1660,12 +6100,21 @@ impl Sheet {
         e: &Expr,
         visiting: &mut HashSet<CellAddr>,
     ) -> Result<Vec<CellValue>, String> {
+        if let Expr::Range3d(first, last, a, b) = e {
+            return self.arg_values_3d(first, last, *a, *b, visiting);
+        }
+        // A spill function in aggregate context contributes
+        // its whole array, row-major: SUM(SORT(A1:A3)),
+        // COUNT(UNIQUE(B1:B9)), SUM(A1#) via resolve_range.
+        if is_anchor_expr(e) {
+            return Ok(self.eval_array(e, visiting)?.flatten());
+        }
         match self.resolve_range(e)? {
-            Some((lo, hi)) => {
+            Some((sheet, lo, hi)) => {
                 let mut out = Vec::new();
                 for row in lo.row..=hi.row {
                     for col in lo.col..=hi.col {
-                        out.push(self.eval_cell(CellAddr::new(col, row), visiting));
+                        out.push(self.eval_ref(&sheet, CellAddr::new(col, row), visiting)?);
                         if out.len() > 100_000 {
                             return Err("#VALUE!".into());
                         }
@@ -1677,6 +6126,51 @@ impl Sheet {
         }
     }
 
+    /// 3-D range expansion: the rectangle on every sheet from
+    /// `first` to `last` in workbook order (either direction),
+    /// sheet-major then row-major. Unknown endpoint sheet is
+    /// `#REF!`; total expansion capped like other ranges.
+    fn arg_values_3d(
+        &self,
+        first: &str,
+        last: &str,
+        a: CellAddr,
+        b: CellAddr,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Vec<CellValue>, String> {
+        let order = if self.workbook_order.is_empty() {
+            vec![self.name.clone()]
+        } else {
+            self.workbook_order.clone()
+        };
+        let pos = |name: &str| {
+            order
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name))
+                .ok_or_else(|| "#REF!".to_string())
+        };
+        let (i, j) = (pos(first)?, pos(last)?);
+        let (lo_i, hi_i) = (i.min(j), i.max(j));
+        let lo = CellAddr::new(a.col.min(b.col), a.row.min(b.row));
+        let hi = CellAddr::new(a.col.max(b.col), a.row.max(b.row));
+        let mut out = Vec::new();
+        for sheet in &order[lo_i..=hi_i] {
+            for row in lo.row..=hi.row {
+                for col in lo.col..=hi.col {
+                    out.push(self.eval_ref(
+                        &Some(sheet.clone()),
+                        CellAddr::new(col, row),
+                        visiting,
+                    )?);
+                    if out.len() > 100_000 {
+                        return Err("#VALUE!".into());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Values of a one-dimensional lookup/return array: a single
     /// row or column range, or a scalar expression as a
     /// one-element array. A two-dimensional range is `#VALUE!`
@@ -1686,8 +6180,15 @@ impl Sheet {
         e: &Expr,
         visiting: &mut HashSet<CellAddr>,
     ) -> Result<Vec<CellValue>, String> {
+        if is_anchor_expr(e) {
+            let grid = self.eval_array(e, visiting)?;
+            if grid.height() > 1 && grid.width() > 1 {
+                return Err("#VALUE!".into());
+            }
+            return Ok(grid.flatten());
+        }
         match self.resolve_range(e)? {
-            Some((lo, hi)) => {
+            Some((sheet, lo, hi)) => {
                 let (c0, c1) = (lo.col, hi.col);
                 let (r0, r1) = (lo.row, hi.row);
                 if c0 != c1 && r0 != r1 {
@@ -1699,12 +6200,523 @@ impl Sheet {
                 let mut out = Vec::new();
                 for row in r0..=r1 {
                     for col in c0..=c1 {
-                        out.push(self.eval_cell(CellAddr::new(col, row), visiting));
+                        out.push(self.eval_ref(&sheet, CellAddr::new(col, row), visiting)?);
                     }
                 }
                 Ok(out)
             }
             None => Ok(vec![self.eval(e, visiting)?]),
+        }
+    }
+
+    /// Evaluate an expression as a dynamic array (Leap-25):
+    /// ranges and spill refs are grids, spill functions
+    /// dispatch to `crate::spill`, arithmetic/comparisons and
+    /// elementwise functions broadcast, `INDEX` with a 0 (or
+    /// single 2-D) index returns a whole row/column, and
+    /// `XLOOKUP` returns the whole matched row/column.
+    /// Broadcast shapes must agree or be 1-wide on an axis;
+    /// a genuine mismatch is `#VALUE!` (Excel pads `#N/A`;
+    /// refusing is the honest subset).
+    fn eval_array(&self, e: &Expr, visiting: &mut HashSet<CellAddr>) -> Result<ArrayGrid, String> {
+        match e {
+            Expr::Range(..) | Expr::Name(..) | Expr::SpillRef(..) => {
+                match self.resolve_range(e)? {
+                    Some((sheet, lo, hi)) => {
+                        let (rows, cols) = (
+                            (hi.row - lo.row + 1) as usize,
+                            (hi.col - lo.col + 1) as usize,
+                        );
+                        if rows.saturating_mul(cols) > spill::MAX_SPILL_CELLS {
+                            return Err("#VALUE!".into());
+                        }
+                        let mut out = Vec::with_capacity(rows);
+                        for row in lo.row..=hi.row {
+                            let mut line = Vec::with_capacity(cols);
+                            for col in lo.col..=hi.col {
+                                line.push(self.eval_ref(
+                                    &sheet,
+                                    CellAddr::new(col, row),
+                                    visiting,
+                                )?);
+                            }
+                            out.push(line);
+                        }
+                        ArrayGrid::new(out)
+                    }
+                    None => Ok(ArrayGrid::scalar(self.eval(e, visiting)?)),
+                }
+            }
+            Expr::Neg(x) => {
+                let grid = self.eval_array(x, visiting)?;
+                ArrayGrid::new(
+                    grid.rows
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .map(|v| match v.as_number() {
+                                    Ok(n) => CellValue::Number(-n),
+                                    Err(e) => CellValue::Error(e),
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                )
+            }
+            Expr::Percent(x) => {
+                let grid = self.eval_array(x, visiting)?;
+                ArrayGrid::new(
+                    grid.rows
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .map(|v| match v.as_number() {
+                                    Ok(n) => CellValue::Number(n / 100.0),
+                                    Err(e) => CellValue::Error(e),
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                )
+            }
+            Expr::Bin(a, op, b) => {
+                let left = self.eval_array(a, visiting)?;
+                let right = self.eval_array(b, visiting)?;
+                let (rows, cols) = broadcast_dims(&left, &right)?;
+                let mut out = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let mut line = Vec::with_capacity(cols);
+                    for c in 0..cols {
+                        let l = broadcast_get(&left, r, c);
+                        let rgt = broadcast_get(&right, r, c);
+                        line.push(
+                            match self.eval_bin(
+                                &literal_expr(&l),
+                                *op,
+                                &literal_expr(&rgt),
+                                visiting,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => CellValue::Error(e),
+                            },
+                        );
+                    }
+                    out.push(line);
+                }
+                ArrayGrid::new(out)
+            }
+            Expr::Array(rows) => ArrayGrid::new(rows.clone()),
+            Expr::Call(name, args) => self.eval_array_call(name, args, visiting),
+            _ => Ok(ArrayGrid::scalar(self.eval(e, visiting)?)),
+        }
+    }
+
+    fn array_arg(
+        &self,
+        args: &[Expr],
+        idx: usize,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<ArrayGrid, String> {
+        match args.get(idx) {
+            Some(e) => self.eval_array(e, visiting),
+            None => Err("#VALUE!".into()),
+        }
+    }
+
+    fn scalar_num_arg(
+        &self,
+        args: &[Expr],
+        idx: usize,
+        default: f64,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<f64, String> {
+        match args.get(idx) {
+            Some(e) => self.eval(e, visiting)?.as_number(),
+            None => Ok(default),
+        }
+    }
+
+    fn scalar_bool_arg(
+        &self,
+        args: &[Expr],
+        idx: usize,
+        default: bool,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<bool, String> {
+        match args.get(idx) {
+            Some(e) => self.eval(e, visiting)?.truthy(),
+            None => Ok(default),
+        }
+    }
+
+    fn eval_array_call(
+        &self,
+        name: &str,
+        args: &[Expr],
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<ArrayGrid, String> {
+        let arity = |min: usize, max: usize| -> Result<(), String> {
+            if args.len() < min || args.len() > max {
+                Err("#VALUE!".into())
+            } else {
+                Ok(())
+            }
+        };
+        match name {
+            "SORT" => {
+                arity(1, 4)?;
+                let array = self.array_arg(args, 0, visiting)?;
+                let index = self.scalar_num_arg(args, 1, 1.0, visiting)? as i64;
+                let order = self.scalar_num_arg(args, 2, 1.0, visiting)?;
+                if order != 1.0 && order != -1.0 {
+                    return Err("#VALUE!".into());
+                }
+                let by_col = self.scalar_bool_arg(args, 3, false, visiting)?;
+                spill::sort(&array, index, order < 0.0, by_col)
+            }
+            "SORTBY" => {
+                if args.len() < 2 {
+                    return Err("#VALUE!".into());
+                }
+                let array = self.array_arg(args, 0, visiting)?;
+                let mut keys = Vec::new();
+                let mut i = 1;
+                while i < args.len() {
+                    let by = self.array_arg(args, i, visiting)?;
+                    if by.height() > 1 && by.width() > 1 {
+                        return Err("#VALUE!".into());
+                    }
+                    // The next argument is an order only when it
+                    // is a scalar 1/-1; an array starts a new key.
+                    let mut descending = false;
+                    if i + 1 < args.len() && !contains_array(&args[i + 1]) {
+                        let order = self.eval(&args[i + 1], visiting)?.as_number()?;
+                        if order != 1.0 && order != -1.0 {
+                            return Err("#VALUE!".into());
+                        }
+                        descending = order < 0.0;
+                        i += 1;
+                    }
+                    keys.push((by.flatten(), descending));
+                    i += 1;
+                }
+                spill::sort_by(&array, &keys)
+            }
+            "UNIQUE" => {
+                arity(1, 3)?;
+                let array = self.array_arg(args, 0, visiting)?;
+                let by_col = self.scalar_bool_arg(args, 1, false, visiting)?;
+                let exactly_once = self.scalar_bool_arg(args, 2, false, visiting)?;
+                spill::unique(&array, by_col, exactly_once)
+            }
+            "FILTER" => {
+                arity(2, 3)?;
+                let array = self.array_arg(args, 0, visiting)?;
+                let include = self.array_arg(args, 1, visiting)?;
+                let if_empty = match args.get(2) {
+                    Some(e) => Some(self.eval(e, visiting)?),
+                    None => None,
+                };
+                spill::filter(&array, &include, if_empty)
+            }
+            "SEQUENCE" => {
+                arity(1, 4)?;
+                let rows = self.scalar_num_arg(args, 0, 0.0, visiting)? as i64;
+                let cols = self.scalar_num_arg(args, 1, 1.0, visiting)? as i64;
+                let start = self.scalar_num_arg(args, 2, 1.0, visiting)?;
+                let step = self.scalar_num_arg(args, 3, 1.0, visiting)?;
+                spill::sequence(rows, cols, start, step)
+            }
+            "TAKE" | "DROP" => {
+                arity(2, 3)?;
+                let array = self.array_arg(args, 0, visiting)?;
+                let rows = self.scalar_num_arg(args, 1, 0.0, visiting)? as i64;
+                let cols = match args.get(2) {
+                    Some(_) => Some(self.scalar_num_arg(args, 2, 0.0, visiting)? as i64),
+                    None => None,
+                };
+                if name == "TAKE" {
+                    spill::take(&array, rows, cols)
+                } else {
+                    spill::drop(&array, rows, cols)
+                }
+            }
+            "HSTACK" | "VSTACK" => {
+                if args.is_empty() {
+                    return Err("#VALUE!".into());
+                }
+                let mut arrays = Vec::new();
+                for arg in args {
+                    arrays.push(self.eval_array(arg, visiting)?);
+                }
+                if name == "HSTACK" {
+                    spill::hstack(&arrays)
+                } else {
+                    spill::vstack(&arrays)
+                }
+            }
+            "TOCOL" | "TOROW" => {
+                arity(1, 3)?;
+                let array = self.array_arg(args, 0, visiting)?;
+                let ignore = self.scalar_num_arg(args, 1, 0.0, visiting)? as i64;
+                let by_col = self.scalar_bool_arg(args, 2, false, visiting)?;
+                spill::to_vector(&array, ignore, by_col, name == "TOROW")
+            }
+            "WRAPROWS" | "WRAPCOLS" => {
+                arity(2, 3)?;
+                let vector = self.array_arg(args, 0, visiting)?;
+                if vector.height() > 1 && vector.width() > 1 {
+                    return Err("#VALUE!".into());
+                }
+                let wrap = self.scalar_num_arg(args, 1, 0.0, visiting)? as i64;
+                let pad = match args.get(2) {
+                    Some(e) => self.eval(e, visiting)?,
+                    None => CellValue::Error("#N/A".into()),
+                };
+                if name == "WRAPROWS" {
+                    spill::wrap_rows(&vector, wrap, pad)
+                } else {
+                    spill::wrap_cols(&vector, wrap, pad)
+                }
+            }
+            "EXPAND" => {
+                arity(2, 4)?;
+                let array = self.array_arg(args, 0, visiting)?;
+                let rows = self.scalar_num_arg(args, 1, 0.0, visiting)? as i64;
+                let cols = match args.get(2) {
+                    Some(_) => Some(self.scalar_num_arg(args, 2, 0.0, visiting)? as i64),
+                    None => None,
+                };
+                let pad = match args.get(3) {
+                    Some(e) => self.eval(e, visiting)?,
+                    None => CellValue::Error("#N/A".into()),
+                };
+                spill::expand(&array, rows, cols, pad)
+            }
+            "CHOOSECOLS" | "CHOOSEROWS" => {
+                if args.len() < 2 {
+                    return Err("#VALUE!".into());
+                }
+                let array = self.array_arg(args, 0, visiting)?;
+                // Picks may be scalars or one array of picks.
+                let mut picks = Vec::new();
+                for arg in &args[1..] {
+                    if contains_array(arg) {
+                        for v in self.eval_array(arg, visiting)?.flatten() {
+                            picks.push(v.as_number()? as i64);
+                        }
+                    } else {
+                        picks.push(self.eval(arg, visiting)?.as_number()? as i64);
+                    }
+                }
+                if name == "CHOOSECOLS" {
+                    spill::choose_cols(&array, &picks)
+                } else {
+                    spill::choose_rows(&array, &picks)
+                }
+            }
+            "TEXTSPLIT" => {
+                arity(1, 6)?;
+                let text = self.eval(&args[0], visiting)?.display();
+                let delims =
+                    |idx: usize, visiting: &mut HashSet<CellAddr>| -> Result<Vec<String>, String> {
+                        match args.get(idx) {
+                            None => Ok(Vec::new()),
+                            Some(e) if contains_array(e) => Ok(self
+                                .eval_array(e, visiting)?
+                                .flatten()
+                                .iter()
+                                .map(|v| v.display())
+                                .collect()),
+                            Some(e) => Ok(vec![self.eval(e, visiting)?.display()]),
+                        }
+                    };
+                let col_delims = delims(1, visiting)?;
+                let row_delims = delims(2, visiting)?;
+                let ignore_empty = self.scalar_bool_arg(args, 3, false, visiting)?;
+                let match_mode = self.scalar_num_arg(args, 4, 0.0, visiting)? as i64;
+                if match_mode != 0 && match_mode != 1 {
+                    return Err("#VALUE!".into());
+                }
+                let pad = match args.get(5) {
+                    Some(e) => self.eval(e, visiting)?,
+                    None => CellValue::Error("#N/A".into()),
+                };
+                spill::text_split(
+                    &text,
+                    &col_delims,
+                    &row_delims,
+                    ignore_empty,
+                    match_mode == 1,
+                    pad,
+                )
+            }
+            "TRANSPOSE" => {
+                arity(1, 1)?;
+                Ok(self.array_arg(args, 0, visiting)?.transpose())
+            }
+            "MODE.MULT" => {
+                arity(1, 1)?;
+                spill::mode_mult(&self.array_arg(args, 0, visiting)?)
+            }
+            "TREND" | "GROWTH" => {
+                arity(1, 4)?;
+                let y = self.array_arg(args, 0, visiting)?;
+                let x = match args.get(1) {
+                    Some(_) => Some(self.array_arg(args, 1, visiting)?),
+                    None => None,
+                };
+                let new_x = match args.get(2) {
+                    Some(_) => Some(self.array_arg(args, 2, visiting)?),
+                    None => None,
+                };
+                let const_ = self.scalar_bool_arg(args, 3, true, visiting)?;
+                if name == "TREND" {
+                    crate::regress::trend(&y, x.as_ref(), new_x.as_ref(), const_)
+                } else {
+                    crate::regress::growth(&y, x.as_ref(), new_x.as_ref(), const_)
+                }
+            }
+            "LINEST" | "LOGEST" => {
+                arity(1, 4)?;
+                let y = self.array_arg(args, 0, visiting)?;
+                let x = match args.get(1) {
+                    Some(_) => Some(self.array_arg(args, 1, visiting)?),
+                    None => None,
+                };
+                let const_ = self.scalar_bool_arg(args, 2, true, visiting)?;
+                let stats = self.scalar_bool_arg(args, 3, false, visiting)?;
+                if name == "LINEST" {
+                    crate::regress::linest(&y, x.as_ref(), const_, stats)
+                } else {
+                    crate::regress::logest(&y, x.as_ref(), const_, stats)
+                }
+            }
+            "MMULT" => {
+                arity(2, 2)?;
+                let a = self.array_arg(args, 0, visiting)?;
+                let b = self.array_arg(args, 1, visiting)?;
+                crate::regress::mmult(&a, &b)
+            }
+            "MINVERSE" => {
+                arity(1, 1)?;
+                crate::regress::minverse(&self.array_arg(args, 0, visiting)?)
+            }
+            "MDETERM" => {
+                arity(1, 1)?;
+                crate::regress::mdeterm(&self.array_arg(args, 0, visiting)?)
+            }
+            "INDEX" => {
+                arity(2, 4)?;
+                if args.len() == 4 && self.eval(&args[3], visiting)?.as_number()? as i64 != 1 {
+                    return Err("#REF!".into());
+                }
+                let array = self.array_arg(args, 0, visiting)?;
+                let first = self.eval(&args[1], visiting)?.as_number()? as i64;
+                let (row, col) = match args.get(2) {
+                    Some(e) => (first, self.eval(e, visiting)?.as_number()? as i64),
+                    None if array.height() == 1 && array.width() > 1 => (1, first),
+                    None if array.width() == 1 => (first, 1),
+                    // One index into a 2-D array: the whole row.
+                    None => (first, 0),
+                };
+                if row < 0
+                    || col < 0
+                    || row as usize > array.height()
+                    || col as usize > array.width()
+                {
+                    return Err("#REF!".into());
+                }
+                match (row, col) {
+                    (0, 0) => Ok(array),
+                    (0, c) => ArrayGrid::new(
+                        array
+                            .rows
+                            .iter()
+                            .map(|r| vec![r[c as usize - 1].clone()])
+                            .collect(),
+                    ),
+                    (r, 0) => ArrayGrid::new(vec![array.rows[r as usize - 1].clone()]),
+                    (r, c) => Ok(ArrayGrid::scalar(
+                        array.rows[r as usize - 1][c as usize - 1].clone(),
+                    )),
+                }
+            }
+            "XLOOKUP" => {
+                arity(3, 6)?;
+                let lookup = self.eval(&args[0], visiting)?;
+                if let CellValue::Error(e) = &lookup {
+                    return Err(e.clone());
+                }
+                let key_grid = self.array_arg(args, 1, visiting)?;
+                if key_grid.height() > 1 && key_grid.width() > 1 {
+                    return Err("#VALUE!".into());
+                }
+                let keys = key_grid.flatten();
+                let returns = self.array_arg(args, 2, visiting)?;
+                let vertical = key_grid.width() == 1;
+                let extent = if vertical {
+                    returns.height()
+                } else {
+                    returns.width()
+                };
+                if keys.len() != extent {
+                    return Err("#VALUE!".into());
+                }
+                let match_mode = self.scalar_num_arg(args, 4, 0.0, visiting)? as i64;
+                let search_mode = self.scalar_num_arg(args, 5, 1.0, visiting)? as i64;
+                if !matches!(match_mode, -1..=2) || !matches!(search_mode, -2..=-1 | 1..=2) {
+                    return Err("#VALUE!".into());
+                }
+                match lookup_find(&lookup, &keys, match_mode, search_mode) {
+                    Some(i) if vertical => ArrayGrid::new(vec![returns.rows[i].clone()]),
+                    Some(i) => {
+                        ArrayGrid::new(returns.rows.iter().map(|r| vec![r[i].clone()]).collect())
+                    }
+                    None => match args.get(3) {
+                        // if_not_found is lazy and may itself spill.
+                        Some(e) => self.eval_array(e, visiting),
+                        None => Err("#N/A".into()),
+                    },
+                }
+            }
+            _ => {
+                // Elementwise scalar functions broadcast over
+                // their array arguments: ABS(A1:A3),
+                // IF(A1:A3>0,"y","n"), UPPER(B1:B3)...
+                if !is_elementwise_function(name) {
+                    return Err("#VALUE!".into());
+                }
+                let mut grids = Vec::new();
+                for arg in args {
+                    grids.push(self.eval_array(arg, visiting)?);
+                }
+                let (mut rows, mut cols) = (1usize, 1usize);
+                for grid in &grids {
+                    let probe = ArrayGrid {
+                        rows: vec![vec![CellValue::Empty; cols]; rows],
+                    };
+                    let (r, c) = broadcast_dims(&probe, grid)?;
+                    rows = r;
+                    cols = c;
+                }
+                let mut out = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let mut line = Vec::with_capacity(cols);
+                    for c in 0..cols {
+                        let literal_args: Vec<Expr> = grids
+                            .iter()
+                            .map(|g| literal_expr(&broadcast_get(g, r, c)))
+                            .collect();
+                        line.push(match self.eval_call(name, &literal_args, visiting) {
+                            Ok(v) => v,
+                            Err(e) => CellValue::Error(e),
+                        });
+                    }
+                    out.push(line);
+                }
+                ArrayGrid::new(out)
+            }
         }
     }
 
@@ -1714,6 +6726,14 @@ impl Sheet {
         args: &[Expr],
         visiting: &mut HashSet<CellAddr>,
     ) -> Result<CellValue, String> {
+        // A spill function in scalar context (inside
+        // arithmetic, a comparison, ...) has no single value:
+        // honest #VALUE!. At a cell's top level it anchors a
+        // spill (recalc), and in aggregate/lookup argument
+        // context it contributes its array (arg_values).
+        if spill::is_spill_function(name) {
+            return Err("#VALUE!".into());
+        }
         // Lazy / special forms first.
         match name {
             "IF" => {
@@ -1815,6 +6835,112 @@ impl Sheet {
                     _ => matches!(v, CellValue::Bool(_)),
                 }));
             }
+            "CHOOSE" => {
+                // CHOOSE(index, value1, ...): lazy, only the
+                // selected branch evaluates; index truncates.
+                if args.len() < 2 || args.len() > 255 {
+                    return Err("#VALUE!".into());
+                }
+                let idx = self.eval(&args[0], visiting)?.as_number()? as i64;
+                if idx < 1 || idx as usize >= args.len() {
+                    return Err("#VALUE!".into());
+                }
+                return self.eval(&args[idx as usize], visiting);
+            }
+            "SWITCH" => {
+                // SWITCH(expr, value1, result1, ..., [default]):
+                // lazy results; no match and no default is #N/A.
+                if args.len() < 3 || args.len() > 255 {
+                    return Err("#VALUE!".into());
+                }
+                let subject = self.eval(&args[0], visiting)?;
+                if let CellValue::Error(e) = &subject {
+                    return Err(e.clone());
+                }
+                let mut i = 1usize;
+                while i + 1 < args.len() {
+                    let candidate = self.eval(&args[i], visiting)?;
+                    if lookup_eq(&candidate, &subject) {
+                        return self.eval(&args[i + 1], visiting);
+                    }
+                    i += 2;
+                }
+                if i < args.len() {
+                    return self.eval(&args[i], visiting);
+                }
+                return Err("#N/A".into());
+            }
+            "ROW" | "COLUMN" | "ROWS" | "COLUMNS" => {
+                // Reference geometry. ROW()/COLUMN() with no
+                // argument would need the host cell, which the
+                // evaluator does not carry: honest #VALUE!
+                // rather than a guessed 1. A scalar is 1x1 for
+                // ROWS/COLUMNS and #VALUE! for ROW/COLUMN.
+                if args.len() > 1 {
+                    return Err("#VALUE!".into());
+                }
+                let Some(arg) = args.first() else {
+                    return Err("#VALUE!".into());
+                };
+                let n = match (name, arg, self.resolve_range(arg)?) {
+                    ("ROW", Expr::Ref(_, a), _) => a.row as f64 + 1.0,
+                    ("COLUMN", Expr::Ref(_, a), _) => a.col as f64 + 1.0,
+                    ("ROW", _, Some((_, lo, _))) => lo.row as f64 + 1.0,
+                    ("COLUMN", _, Some((_, lo, _))) => lo.col as f64 + 1.0,
+                    ("ROWS", _, Some((_, lo, hi))) => (hi.row - lo.row + 1) as f64,
+                    ("COLUMNS", _, Some((_, lo, hi))) => (hi.col - lo.col + 1) as f64,
+                    ("ROWS", Expr::Array(rows), _) => rows.len() as f64,
+                    ("COLUMNS", Expr::Array(rows), _) => rows[0].len() as f64,
+                    ("ROWS" | "COLUMNS", _, None) => 1.0,
+                    _ => return Err("#VALUE!".into()),
+                };
+                return Ok(CellValue::Number(n));
+            }
+            "ISREF" => {
+                if args.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                let is_ref = match &args[0] {
+                    Expr::Ref(..) | Expr::Range(..) | Expr::Range3d(..) => true,
+                    Expr::Name(sheet, n) => self
+                        .lookup_name(sheet.as_deref(), n)
+                        .map(|o| o.is_some())
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                return Ok(CellValue::Bool(is_ref));
+            }
+            "ISFORMULA" | "FORMULATEXT" => {
+                // Inspect the referenced cell's stored input.
+                // FORMULATEXT of a non-formula is #N/A, as in
+                // Excel; a defined name resolves to its top-left.
+                if args.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                // Cross-sheet formula text is not in the linked
+                // value snapshot: honest #VALUE! there, not a
+                // guess from this sheet's same-address cell.
+                let addr = match &args[0] {
+                    Expr::Ref(None, a) => Some(*a),
+                    Expr::Ref(Some(sheet), a) if sheet.eq_ignore_ascii_case(&self.name) => Some(*a),
+                    Expr::Range(None, a, _) => Some(*a),
+                    Expr::Name(None, n) => self.named_range(n).map(|r| r.lo),
+                    _ => None,
+                };
+                let Some(addr) = addr else {
+                    return Err("#VALUE!".into());
+                };
+                let formula = self
+                    .cells
+                    .get(&addr)
+                    .filter(|c| c.is_formula())
+                    .map(|c| c.input.clone());
+                return match (name, formula) {
+                    ("ISFORMULA", f) => Ok(CellValue::Bool(f.is_some())),
+                    (_, Some(f)) => Ok(CellValue::Text(f)),
+                    _ => Err("#N/A".into()),
+                };
+            }
             "INDEX" => {
                 // INDEX(array, row_num[, column_num[, area_num]]),
                 // 1-based, as in Excel. With one index a single
@@ -1833,14 +6959,31 @@ impl Sheet {
                 if args.len() == 4 && self.eval(&args[3], visiting)?.as_number()? as i64 != 1 {
                     return Err("#REF!".into());
                 }
+                if let Expr::Array(grid) = &args[0] {
+                    let (rows, cols) = (grid.len() as i64, grid[0].len() as i64);
+                    let first = self.eval(&args[1], visiting)?.as_number()? as i64;
+                    let (row, col) = match args.get(2) {
+                        Some(e) => (first, self.eval(e, visiting)?.as_number()? as i64),
+                        None if rows == 1 && cols > 1 => (1, first),
+                        None if cols == 1 => (first, 1),
+                        None => return Err("#VALUE!".into()),
+                    };
+                    if row == 0 || col == 0 {
+                        return Err("#VALUE!".into());
+                    }
+                    if row < 0 || row > rows || col < 0 || col > cols {
+                        return Err("#REF!".into());
+                    }
+                    return Ok(grid[row as usize - 1][col as usize - 1].clone());
+                }
                 let (origin, rows, cols) = match self.resolve_range(&args[0])? {
-                    Some((lo, hi)) => {
+                    Some((sheet, lo, hi)) => {
                         let (rows, cols) =
                             ((hi.row - lo.row + 1) as i64, (hi.col - lo.col + 1) as i64);
                         if rows as u64 * cols as u64 > 100_000 {
                             return Err("#VALUE!".into());
                         }
-                        (Some(lo), rows, cols)
+                        (Some((sheet, lo)), rows, cols)
                     }
                     None => (None, 1, 1),
                 };
@@ -1858,10 +7001,11 @@ impl Sheet {
                     return Err("#REF!".into());
                 }
                 return Ok(match origin {
-                    Some(o) => self.eval_cell(
+                    Some((sheet, o)) => self.eval_ref(
+                        &sheet,
                         CellAddr::new(o.col + col as u32 - 1, o.row + row as u32 - 1),
                         visiting,
-                    ),
+                    )?,
                     None => self.eval(&args[0], visiting)?,
                 });
             }
@@ -1952,6 +7096,176 @@ impl Sheet {
                     None => Err("#N/A".into()),
                 };
             }
+            "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA" | "DMAX" | "DMIN" | "DPRODUCT"
+            | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" | "DGET" => {
+                // Database family: D*(database, field, criteria).
+                // The database's first row is the header row;
+                // field is a header label (case-insensitive) or
+                // a 1-based column index. The criteria range's
+                // first row names database headers (a header
+                // repeated is an AND of both conditions, the
+                // >=x / <=y idiom); each row below is an OR
+                // alternative, conditions in a row are ANDed,
+                // and a blank criteria cell is no condition.
+                // Plain text criteria match by prefix (Excel's
+                // database rule, unlike COUNTIF equality);
+                // comparison strings and `=text` exact forms go
+                // through the COUNTIF criteria engine. Computed
+                // criteria (a criteria header naming no database
+                // column) are #VALUE!, not approximated.
+                if args.len() != 3 {
+                    return Err("#VALUE!".into());
+                }
+                let database = self.eval_array(&args[0], visiting)?;
+                let criteria = self.eval_array(&args[2], visiting)?;
+                // Bound the record x criteria-row scan.
+                if (database.height() as u64)
+                    .saturating_mul(criteria.height() as u64)
+                    .saturating_mul(criteria.width() as u64)
+                    > 1_000_000
+                {
+                    return Err("#VALUE!".into());
+                }
+                let headers: Vec<String> = database.rows[0].iter().map(|v| v.display()).collect();
+                let field = match self.eval(&args[1], visiting)? {
+                    CellValue::Text(label) => headers
+                        .iter()
+                        .position(|h| h.trim().eq_ignore_ascii_case(label.trim()))
+                        .ok_or_else(|| "#VALUE!".to_string())?,
+                    CellValue::Number(n) => {
+                        let index = n.trunc();
+                        if index < 1.0 || index as usize > database.width() {
+                            return Err("#VALUE!".into());
+                        }
+                        index as usize - 1
+                    }
+                    CellValue::Error(e) => return Err(e),
+                    _ => return Err("#VALUE!".into()),
+                };
+                // Criteria columns resolved to database columns
+                // once; an unknown header refuses the whole
+                // call rather than silently matching everything.
+                let mut criteria_cols: Vec<usize> = Vec::with_capacity(criteria.width());
+                for header in &criteria.rows[0] {
+                    if let CellValue::Error(e) = header {
+                        return Err(e.clone());
+                    }
+                    let label = header.display();
+                    criteria_cols.push(
+                        headers
+                            .iter()
+                            .position(|h| h.trim().eq_ignore_ascii_case(label.trim()))
+                            .ok_or_else(|| "#VALUE!".to_string())?,
+                    );
+                }
+                let mut matched: Vec<&CellValue> = Vec::new();
+                for record in &database.rows[1..] {
+                    // No condition rows: every record matches.
+                    let mut row_matches = criteria.height() == 1;
+                    for condition_row in &criteria.rows[1..] {
+                        let mut all = true;
+                        for (col, criterion) in criteria_cols.iter().zip(condition_row.iter()) {
+                            match criterion {
+                                CellValue::Empty => {}
+                                CellValue::Error(e) => return Err(e.clone()),
+                                criterion => {
+                                    let value = &record[*col];
+                                    if let CellValue::Error(e) = value {
+                                        return Err(e.clone());
+                                    }
+                                    if !database_criteria_matches(value, criterion) {
+                                        all = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if all {
+                            row_matches = true;
+                            break;
+                        }
+                    }
+                    if row_matches {
+                        matched.push(&record[field]);
+                    }
+                }
+                if name == "DGET" {
+                    return match matched.len() {
+                        0 => Err("#VALUE!".into()),
+                        1 => Ok(match matched[0] {
+                            // A blank field cell reads as 0.
+                            CellValue::Empty => CellValue::Number(0.0),
+                            value => value.clone(),
+                        }),
+                        _ => Err("#NUM!".into()),
+                    };
+                }
+                if name == "DCOUNTA" {
+                    let count = matched
+                        .iter()
+                        .filter(|v| !matches!(v, CellValue::Empty))
+                        .count();
+                    return Ok(CellValue::Number(count as f64));
+                }
+                let mut numbers: Vec<f64> = Vec::new();
+                for value in &matched {
+                    match value {
+                        CellValue::Number(n) => numbers.push(*n),
+                        CellValue::Error(e) => return Err(e.clone()),
+                        _ => {}
+                    }
+                }
+                let n = numbers.len() as f64;
+                let sum: f64 = numbers.iter().sum();
+                let mean = sum / n;
+                let variance = |sample: bool| -> Result<f64, String> {
+                    let denom = if sample { n - 1.0 } else { n };
+                    if denom <= 0.0 {
+                        return Err("#DIV/0!".into());
+                    }
+                    Ok(numbers.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / denom)
+                };
+                let result = match name {
+                    "DSUM" => sum,
+                    "DCOUNT" => n,
+                    "DAVERAGE" => {
+                        if numbers.is_empty() {
+                            return Err("#DIV/0!".into());
+                        }
+                        mean
+                    }
+                    "DMAX" => {
+                        if numbers.is_empty() {
+                            0.0
+                        } else {
+                            numbers.iter().copied().fold(f64::MIN, f64::max)
+                        }
+                    }
+                    "DMIN" => {
+                        if numbers.is_empty() {
+                            0.0
+                        } else {
+                            numbers.iter().copied().fold(f64::MAX, f64::min)
+                        }
+                    }
+                    "DPRODUCT" => {
+                        if numbers.is_empty() {
+                            0.0
+                        } else {
+                            numbers.iter().product()
+                        }
+                    }
+                    "DSTDEV" => variance(true)?.sqrt(),
+                    "DSTDEVP" => variance(false)?.sqrt(),
+                    "DVAR" => variance(true)?,
+                    _ => variance(false)?,
+                };
+                return if result.is_finite() {
+                    Ok(CellValue::Number(result))
+                } else {
+                    Err("#NUM!".into())
+                };
+            }
             "COUNTIF" | "SUMIF" | "AVERAGEIF" => {
                 // COUNTIF(range, criteria); SUMIF/AVERAGEIF(range,
                 // criteria[, sum_range]). Criteria: a value for
@@ -2013,8 +7327,11 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 let shape = |e: &Expr| -> Result<(u32, u32), String> {
+                    if let Expr::Array(rows) = e {
+                        return Ok((rows[0].len() as u32, rows.len() as u32));
+                    }
                     Ok(match self.resolve_range(e)? {
-                        Some((lo, hi)) => (hi.col - lo.col + 1, hi.row - lo.row + 1),
+                        Some((_, lo, hi)) => (hi.col - lo.col + 1, hi.row - lo.row + 1),
                         None => (1, 1),
                     })
                 };
@@ -2088,7 +7405,38 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 let lookup = self.eval(&args[0], visiting)?;
-                let Some((lo, hi)) = self.resolve_range(&args[1])? else {
+                // An array-constant table (the classic
+                // VLOOKUP(x,{0,"a";1,"b"},2,FALSE) banding form)
+                // searches its first column the same way.
+                if let Expr::Array(grid) = &args[1] {
+                    let col_idx = self.eval(&args[2], visiting)?.as_number()? as i64;
+                    if col_idx < 1 || col_idx as usize > grid[0].len() {
+                        return Err("#REF!".into());
+                    }
+                    let exact = match args.get(3) {
+                        Some(e) => !self.eval(e, visiting)?.truthy()?,
+                        None => false,
+                    };
+                    let mut best: Option<usize> = None;
+                    for (r, row) in grid.iter().enumerate() {
+                        if exact {
+                            if lookup_eq(&row[0], &lookup) {
+                                best = Some(r);
+                                break;
+                            }
+                        } else if compare(&row[0], &lookup)
+                            .map(|o| o != std::cmp::Ordering::Greater)
+                            .unwrap_or(false)
+                        {
+                            best = Some(r);
+                        }
+                    }
+                    let Some(r) = best else {
+                        return Err("#N/A".into());
+                    };
+                    return Ok(grid[r][col_idx as usize - 1].clone());
+                }
+                let Some((sheet, lo, hi)) = self.resolve_range(&args[1])? else {
                     return Err("#VALUE!".into());
                 };
                 let (c0, c1) = (lo.col, hi.col);
@@ -2103,7 +7451,7 @@ impl Sheet {
                 };
                 let mut best: Option<u32> = None;
                 for row in r0..=r1 {
-                    let key = self.eval_cell(CellAddr::new(c0, row), visiting);
+                    let key = self.eval_ref(&sheet, CellAddr::new(c0, row), visiting)?;
                     if exact {
                         if lookup_eq(&key, &lookup) {
                             best = Some(row);
@@ -2119,7 +7467,11 @@ impl Sheet {
                 let Some(row) = best else {
                     return Err("#N/A".into());
                 };
-                return Ok(self.eval_cell(CellAddr::new(c0 + col_idx as u32 - 1, row), visiting));
+                return Ok(self.eval_ref(
+                    &sheet,
+                    CellAddr::new(c0 + col_idx as u32 - 1, row),
+                    visiting,
+                )?);
             }
             "HLOOKUP" => {
                 // HLOOKUP(lookup, range, row_index[, exact]): the
@@ -2133,7 +7485,35 @@ impl Sheet {
                 if let CellValue::Error(e) = &lookup {
                     return Err(e.clone());
                 }
-                let Some((lo, hi)) = self.resolve_range(&args[1])? else {
+                if let Expr::Array(grid) = &args[1] {
+                    let row_idx = self.eval(&args[2], visiting)?.as_number()? as i64;
+                    if row_idx < 1 || row_idx as usize > grid.len() {
+                        return Err("#REF!".into());
+                    }
+                    let exact = match args.get(3) {
+                        Some(e) => !self.eval(e, visiting)?.truthy()?,
+                        None => false,
+                    };
+                    let mut best: Option<usize> = None;
+                    for (c, key) in grid[0].iter().enumerate() {
+                        if exact {
+                            if lookup_eq(key, &lookup) {
+                                best = Some(c);
+                                break;
+                            }
+                        } else if compare(key, &lookup)
+                            .map(|o| o != std::cmp::Ordering::Greater)
+                            .unwrap_or(false)
+                        {
+                            best = Some(c);
+                        }
+                    }
+                    let Some(c) = best else {
+                        return Err("#N/A".into());
+                    };
+                    return Ok(grid[row_idx as usize - 1][c].clone());
+                }
+                let Some((sheet, lo, hi)) = self.resolve_range(&args[1])? else {
                     return Err("#VALUE!".into());
                 };
                 let (c0, c1) = (lo.col, hi.col);
@@ -2148,7 +7528,7 @@ impl Sheet {
                 };
                 let mut best: Option<u32> = None;
                 for col in c0..=c1 {
-                    let key = self.eval_cell(CellAddr::new(col, r0), visiting);
+                    let key = self.eval_ref(&sheet, CellAddr::new(col, r0), visiting)?;
                     if exact {
                         if lookup_eq(&key, &lookup) {
                             best = Some(col);
@@ -2164,7 +7544,11 @@ impl Sheet {
                 let Some(col) = best else {
                     return Err("#N/A".into());
                 };
-                return Ok(self.eval_cell(CellAddr::new(col, r0 + row_idx as u32 - 1), visiting));
+                return Ok(self.eval_ref(
+                    &sheet,
+                    CellAddr::new(col, r0 + row_idx as u32 - 1),
+                    visiting,
+                )?);
             }
             "XMATCH" => {
                 // XMATCH(lookup, lookup_array[, match_mode[,
@@ -2431,6 +7815,246 @@ impl Sheet {
                 }
                 return Ok(CellValue::Number(v));
             }
+            "SUMX2MY2" | "SUMX2PY2" | "SUMXMY2" => {
+                // SUMX2MY2(x,y)=SUM(x^2-y^2), SUMX2PY2(x,y)=
+                // SUM(x^2+y^2), SUMXMY2(x,y)=SUM((x-y)^2) over
+                // paired positions. Unequal lengths are #N/A;
+                // a pair with a non-numeric side is skipped
+                // (text/logical/empty ignored, as in Excel);
+                // errors propagate.
+                if args.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let xs = self.arg_values(&args[0], visiting)?;
+                let ys = self.arg_values(&args[1], visiting)?;
+                if xs.len() != ys.len() {
+                    return Err("#N/A".into());
+                }
+                let mut total = 0.0f64;
+                for (x, y) in xs.iter().zip(&ys) {
+                    for v in [x, y] {
+                        if let CellValue::Error(e) = v {
+                            return Err(e.clone());
+                        }
+                    }
+                    let (CellValue::Number(x), CellValue::Number(y)) = (x, y) else {
+                        continue;
+                    };
+                    total += match name {
+                        "SUMX2MY2" => x * x - y * y,
+                        "SUMX2PY2" => x * x + y * y,
+                        _ => (x - y) * (x - y),
+                    };
+                }
+                return if total.is_finite() {
+                    Ok(CellValue::Number(total))
+                } else {
+                    Err("#NUM!".into())
+                };
+            }
+            "SERIESSUM" => {
+                // SERIESSUM(x, n, m, coefficients):
+                // a0*x^n + a1*x^(n+m) + a2*x^(n+2m) + ...
+                // Non-numeric coefficients are skipped without
+                // advancing the exponent step for later ones?
+                // No: Excel ignores text/logical/empty in the
+                // array entirely, so the kept coefficients are
+                // consecutive terms. Bounded term count.
+                if args.len() != 4 {
+                    return Err("#VALUE!".into());
+                }
+                let x = self.eval(&args[0], visiting)?.as_number()?;
+                let n = self.eval(&args[1], visiting)?.as_number()?;
+                let m = self.eval(&args[2], visiting)?.as_number()?;
+                let mut total = 0.0f64;
+                let mut terms = 0usize;
+                for v in self.arg_values(&args[3], visiting)? {
+                    match v {
+                        CellValue::Number(a) => {
+                            terms += 1;
+                            if terms > 10_000 {
+                                return Err("#VALUE!".into());
+                            }
+                            total += a * x.powf(n + m * (terms - 1) as f64);
+                        }
+                        CellValue::Error(e) => return Err(e),
+                        _ => {}
+                    }
+                }
+                return if total.is_finite() {
+                    Ok(CellValue::Number(total))
+                } else {
+                    Err("#NUM!".into())
+                };
+            }
+            "MIRR" => {
+                // MIRR(values, finance_rate, reinvest_rate):
+                // negative flows discounted at the finance
+                // rate, positive flows compounded at the
+                // reinvest rate to the final period. Needs at
+                // least one of each sign, else #DIV/0!.
+                if args.len() != 3 {
+                    return Err("#VALUE!".into());
+                }
+                let finance = self.eval(&args[1], visiting)?.as_number()?;
+                let reinvest = self.eval(&args[2], visiting)?.as_number()?;
+                if finance <= -1.0 || reinvest <= -1.0 {
+                    return Err("#NUM!".into());
+                }
+                let mut flows: Vec<f64> = Vec::new();
+                for v in self.arg_values(&args[0], visiting)? {
+                    match v {
+                        CellValue::Number(n) => flows.push(n),
+                        CellValue::Error(e) => return Err(e),
+                        _ => {}
+                    }
+                }
+                let last = flows.len().saturating_sub(1);
+                let (mut pv_neg, mut fv_pos) = (0.0f64, 0.0f64);
+                for (i, flow) in flows.iter().enumerate() {
+                    if *flow < 0.0 {
+                        pv_neg += flow / (1.0 + finance).powi(i as i32);
+                    } else if *flow > 0.0 {
+                        fv_pos += flow * (1.0 + reinvest).powi((last - i) as i32);
+                    }
+                }
+                if pv_neg == 0.0 || fv_pos == 0.0 || last == 0 {
+                    return Err("#DIV/0!".into());
+                }
+                let rate = (fv_pos / -pv_neg).powf(1.0 / last as f64) - 1.0;
+                return if rate.is_finite() {
+                    Ok(CellValue::Number(rate))
+                } else {
+                    Err("#NUM!".into())
+                };
+            }
+            "XNPV" | "XIRR" => {
+                // XNPV(rate, values, dates) discounts each flow
+                // by (date - first date)/365; XIRR(values,
+                // dates[, guess]) solves XNPV = 0. Dates are
+                // Excel serial numbers (imported date cells are
+                // ISO text in this model, so a text date is an
+                // honest #VALUE!, not a guessed parse). A date
+                // before the first date is #NUM!, as in Excel.
+                let (rate_arg, values_arg, dates_arg, guess) = if name == "XNPV" {
+                    if args.len() != 3 {
+                        return Err("#VALUE!".into());
+                    }
+                    (Some(&args[0]), &args[1], &args[2], 0.1)
+                } else {
+                    if args.len() < 2 || args.len() > 3 {
+                        return Err("#VALUE!".into());
+                    }
+                    let guess = match args.get(2) {
+                        Some(e) => self.eval(e, visiting)?.as_number()?,
+                        None => 0.1,
+                    };
+                    (None, &args[0], &args[1], guess)
+                };
+                let values = self.arg_values(values_arg, visiting)?;
+                let dates = self.arg_values(dates_arg, visiting)?;
+                if values.len() != dates.len() || values.is_empty() {
+                    return Err("#VALUE!".into());
+                }
+                let mut flows: Vec<(f64, f64)> = Vec::with_capacity(values.len());
+                for (value, date) in values.iter().zip(&dates) {
+                    for v in [value, date] {
+                        if let CellValue::Error(e) = v {
+                            return Err(e.clone());
+                        }
+                    }
+                    let (CellValue::Number(amount), CellValue::Number(serial)) = (value, date)
+                    else {
+                        return Err("#VALUE!".into());
+                    };
+                    flows.push((*amount, *serial));
+                }
+                let first = flows[0].1;
+                if flows.iter().any(|(_, d)| *d < first) {
+                    return Err("#NUM!".into());
+                }
+                let xnpv = |r: f64| {
+                    flows
+                        .iter()
+                        .map(|(amount, d)| amount / (1.0 + r).powf((d - first) / 365.0))
+                        .sum::<f64>()
+                };
+                if let Some(rate_expr) = rate_arg {
+                    let rate = self.eval(rate_expr, visiting)?.as_number()?;
+                    if rate <= -1.0 {
+                        return Err("#NUM!".into());
+                    }
+                    let total = xnpv(rate);
+                    return if total.is_finite() {
+                        Ok(CellValue::Number(total))
+                    } else {
+                        Err("#NUM!".into())
+                    };
+                }
+                if guess <= -1.0
+                    || !flows.iter().any(|(a, _)| *a > 0.0)
+                    || !flows.iter().any(|(a, _)| *a < 0.0)
+                {
+                    return Err("#NUM!".into());
+                }
+                // Newton from the guess, then a bracket scan
+                // (same discipline as IRR: never invent a rate).
+                let mut found = None;
+                let mut rate = guess;
+                for _ in 0..100 {
+                    let y = xnpv(rate);
+                    if y.abs() < 1e-10 {
+                        found = Some(rate);
+                        break;
+                    }
+                    let h = 1e-6 * (1.0 + rate.abs());
+                    let d = (xnpv(rate + h) - xnpv(rate - h)) / (2.0 * h);
+                    if d == 0.0 || !d.is_finite() {
+                        break;
+                    }
+                    let next = rate - y / d;
+                    if !next.is_finite() || next <= -1.0 {
+                        break;
+                    }
+                    if (next - rate).abs() < 1e-12 {
+                        if xnpv(next).abs() < 1e-7 {
+                            found = Some(next);
+                        }
+                        break;
+                    }
+                    rate = next;
+                }
+                if found.is_none() {
+                    let ladder = [
+                        -0.9999, -0.9, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0,
+                    ];
+                    for pair in ladder.windows(2) {
+                        let (mut lo, mut hi) = (pair[0], pair[1]);
+                        let flo = xnpv(lo);
+                        if flo == 0.0 {
+                            found = Some(lo);
+                            break;
+                        }
+                        if flo.signum() == xnpv(hi).signum() {
+                            continue;
+                        }
+                        for _ in 0..200 {
+                            let mid = (lo + hi) / 2.0;
+                            if xnpv(mid).signum() == flo.signum() {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        found = Some((lo + hi) / 2.0);
+                        break;
+                    }
+                }
+                return match found {
+                    Some(r) if r.is_finite() => Ok(CellValue::Number(r)),
+                    _ => Err("#NUM!".into()),
+                };
+            }
             _ => {}
         }
         let mut values: Vec<CellValue> = Vec::new();
@@ -2442,6 +8066,21 @@ impl Sheet {
             for v in values {
                 match v {
                     CellValue::Number(n) => out.push(*n),
+                    CellValue::Error(e) => return Err(e.clone()),
+                    _ => {}
+                }
+            }
+            Ok(out)
+        };
+        // Like nums, but Bool coerces to 1/0 instead of
+        // being dropped (Excel numeric-argument coercion;
+        // dropping would shift positional arguments).
+        let nums_coerce_bool = |values: &[CellValue]| -> Result<Vec<f64>, String> {
+            let mut out = Vec::new();
+            for v in values {
+                match v {
+                    CellValue::Number(n) => out.push(*n),
+                    CellValue::Bool(b) => out.push(if *b { 1.0 } else { 0.0 }),
                     CellValue::Error(e) => return Err(e.clone()),
                     _ => {}
                 }
@@ -2512,7 +8151,15 @@ impl Sheet {
                 if b == 0.0 {
                     Err("#DIV/0!".into())
                 } else {
-                    Ok(CellValue::Number(a % b))
+                    // Excel MOD takes the divisor's sign
+                    // (MOD(-3,2)=1); Rust `%` takes the
+                    // dividend's, so adjust.
+                    let r = a % b;
+                    Ok(CellValue::Number(if r != 0.0 && (r < 0.0) != (b < 0.0) {
+                        r + b
+                    } else {
+                        r
+                    }))
                 }
             }
             "AND" => {
@@ -3119,6 +8766,482 @@ impl Sheet {
                 }
                 Ok(CellValue::Number(acc as f64))
             }
+            // ---- combinatorics / engineering (pre-2007 names) ----
+            "FACT" | "FACTDOUBLE" => {
+                // Truncates toward zero; negative is #NUM!;
+                // overflow past f64 is #NUM!, never infinity.
+                let n = one_num(&values)?.trunc();
+                if n < 0.0 {
+                    return Err("#NUM!".into());
+                }
+                let step = if name == "FACT" { 1.0 } else { 2.0 };
+                let mut total = 1.0f64;
+                let mut k = n;
+                while k > 1.0 {
+                    total *= k;
+                    if !total.is_finite() {
+                        return Err("#NUM!".into());
+                    }
+                    k -= step;
+                }
+                Ok(CellValue::Number(total))
+            }
+            "COMBIN" | "PERMUT" => {
+                // COMBIN(n,k) / PERMUT(n,k), both truncating;
+                // k > n or a negative argument is #NUM!.
+                // Multiplicative form with the smaller side, so
+                // COMBIN(100,98) never forms 100! first.
+                let ns = nums(&values)?;
+                if ns.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let (n, k) = (ns[0].trunc(), ns[1].trunc());
+                if n < 0.0 || k < 0.0 || k > n {
+                    return Err("#NUM!".into());
+                }
+                let mut total = 1.0f64;
+                if name == "PERMUT" {
+                    let mut i = 0.0;
+                    while i < k {
+                        total *= n - i;
+                        if !total.is_finite() {
+                            return Err("#NUM!".into());
+                        }
+                        i += 1.0;
+                    }
+                } else {
+                    let k = k.min(n - k);
+                    let mut i = 1.0;
+                    while i <= k {
+                        total = total * (n - k + i) / i;
+                        if !total.is_finite() {
+                            return Err("#NUM!".into());
+                        }
+                        i += 1.0;
+                    }
+                }
+                Ok(CellValue::Number(total))
+            }
+            "MULTINOMIAL" => {
+                // (sum n_i)! / prod(n_i!), accumulated as a
+                // product of binomials so no factorial is ever
+                // formed. Negative (truncated) counts #NUM!.
+                let ns = nums(&values)?;
+                if ns.is_empty() || ns.len() > 10_000 {
+                    return Err("#VALUE!".into());
+                }
+                let mut total = 1.0f64;
+                let mut running = 0.0f64;
+                for n in ns {
+                    let n = n.trunc();
+                    if n < 0.0 {
+                        return Err("#NUM!".into());
+                    }
+                    // total *= COMBIN(running + n, n)
+                    let k = n.min(running);
+                    let mut i = 1.0;
+                    while i <= k {
+                        total = total * (running + n - k + i) / i;
+                        if !total.is_finite() {
+                            return Err("#NUM!".into());
+                        }
+                        i += 1.0;
+                    }
+                    running += n;
+                }
+                Ok(CellValue::Number(total))
+            }
+            "FISHER" | "FISHERINV" => {
+                // Fisher z-transform and its inverse:
+                // FISHER(x) = atanh(x), |x| >= 1 is #NUM!;
+                // FISHERINV(y) = tanh(y).
+                let n = one_num(&values)?;
+                if name == "FISHER" {
+                    if n.abs() >= 1.0 {
+                        Err("#NUM!".into())
+                    } else {
+                        Ok(CellValue::Number(n.atanh()))
+                    }
+                } else {
+                    Ok(CellValue::Number(n.tanh()))
+                }
+            }
+            "ROMAN" => {
+                // ROMAN(number[, form]): 0..=3999 (truncated),
+                // outside is #VALUE! as in Excel. Form 0 is the
+                // classic subtractive style; forms 1-4 allow
+                // progressively wider subtractive pairs
+                // (499 -> CDXCIX / LDVLIV / XDIX / VDIV / ID,
+                // the documented Excel examples), chosen
+                // greedily by denomination value.
+                let ns = nums(&values)?;
+                if ns.is_empty() || ns.len() > 2 {
+                    return Err("#VALUE!".into());
+                }
+                let n = ns[0].trunc();
+                let form = ns.get(1).map(|f| f.trunc()).unwrap_or(0.0);
+                if !(0.0..=3999.0).contains(&n) || !(0.0..=4.0).contains(&form) {
+                    return Err("#VALUE!".into());
+                }
+                const SYMBOLS: [(i64, char); 7] = [
+                    (1000, 'M'),
+                    (500, 'D'),
+                    (100, 'C'),
+                    (50, 'L'),
+                    (10, 'X'),
+                    (5, 'V'),
+                    (1, 'I'),
+                ];
+                let max_ratio = [10i64, 10, 50, 100, 1000][form as usize];
+                let mut denominations: Vec<(i64, String)> =
+                    SYMBOLS.iter().map(|(v, c)| (*v, c.to_string())).collect();
+                for (sub_value, sub_char) in SYMBOLS {
+                    // Classic form subtracts only powers of ten.
+                    if form == 0.0 && !matches!(sub_value, 1 | 10 | 100) {
+                        continue;
+                    }
+                    for (big_value, big_char) in SYMBOLS {
+                        if big_value > sub_value
+                            && big_value / sub_value <= max_ratio
+                            && big_value % sub_value == 0
+                        {
+                            denominations
+                                .push((big_value - sub_value, format!("{sub_char}{big_char}")));
+                        }
+                    }
+                }
+                denominations.sort_by(|a, b| b.0.cmp(&a.0));
+                denominations.dedup_by(|a, b| a.0 == b.0);
+                let mut rest = n as i64;
+                let mut out = String::new();
+                for (value, text) in &denominations {
+                    while rest >= *value {
+                        out.push_str(text);
+                        rest -= value;
+                    }
+                }
+                Ok(CellValue::Text(out))
+            }
+            "DELTA" | "GESTEP" => {
+                // DELTA(a[,b]): 1 when a == b (b defaults 0).
+                // GESTEP(a[,step]): 1 when a >= step.
+                let ns = nums(&values)?;
+                if ns.is_empty() || ns.len() > 2 {
+                    return Err("#VALUE!".into());
+                }
+                let other = ns.get(1).copied().unwrap_or(0.0);
+                let hit = if name == "DELTA" {
+                    ns[0] == other
+                } else {
+                    ns[0] >= other
+                };
+                Ok(CellValue::Number(if hit { 1.0 } else { 0.0 }))
+            }
+            // ---- depreciation + loan split (pre-2007 names) ----
+            "SLN" | "SYD" | "DDB" | "DB" | "VDB" => {
+                // SLN(cost,salvage,life) straight line;
+                // SYD(cost,salvage,life,per) sum-of-years;
+                // DDB(cost,salvage,life,period[,factor])
+                // declining balance; DB(cost,salvage,life,
+                // period[,month]) fixed declining balance with
+                // the rate rounded to 3 decimals, as Excel;
+                // VDB(cost,salvage,life,start,end[,factor[,
+                // no_switch]]) variable declining balance,
+                // switching to straight line when that is
+                // larger unless no_switch. Periods/life
+                // truncate where Excel truncates; iteration is
+                // capped so a hostile period cannot hang recalc.
+                // Bool args coerce (VDB no_switch=TRUE);
+                // nums() would silently drop them.
+                let ns = nums_coerce_bool(&values)?;
+                let finite = |v: f64| {
+                    if v.is_finite() {
+                        Ok(CellValue::Number(v))
+                    } else {
+                        Err("#NUM!".to_string())
+                    }
+                };
+                match name {
+                    "SLN" => {
+                        if ns.len() != 3 {
+                            return Err("#VALUE!".into());
+                        }
+                        if ns[2] == 0.0 {
+                            return Err("#DIV/0!".into());
+                        }
+                        finite((ns[0] - ns[1]) / ns[2])
+                    }
+                    "SYD" => {
+                        if ns.len() != 4 {
+                            return Err("#VALUE!".into());
+                        }
+                        let (life, per) = (ns[2].trunc(), ns[3].trunc());
+                        if life <= 0.0 || per < 1.0 || per > life {
+                            return Err("#NUM!".into());
+                        }
+                        finite((ns[0] - ns[1]) * (life - per + 1.0) * 2.0 / (life * (life + 1.0)))
+                    }
+                    "DDB" => {
+                        if ns.len() < 4 || ns.len() > 5 {
+                            return Err("#VALUE!".into());
+                        }
+                        let (cost, salvage, life, period) = (ns[0], ns[1], ns[2], ns[3].trunc());
+                        let factor = ns.get(4).copied().unwrap_or(2.0);
+                        if cost < 0.0 || life <= 0.0 || period < 1.0 || factor <= 0.0 {
+                            return Err("#NUM!".into());
+                        }
+                        if period > 1_000_000.0 {
+                            return Err("#NUM!".into());
+                        }
+                        let mut book = cost;
+                        let mut amount = 0.0;
+                        for p in 1..=period as u64 {
+                            amount = (book * factor / life).min((book - salvage).max(0.0));
+                            book -= amount;
+                            if book <= salvage && p < period as u64 {
+                                // Salvage reached early: the
+                                // requested later period is 0.
+                                amount = 0.0;
+                                break;
+                            }
+                        }
+                        finite(amount)
+                    }
+                    "DB" => {
+                        if ns.len() < 4 || ns.len() > 5 {
+                            return Err("#VALUE!".into());
+                        }
+                        let (cost, salvage, life, period) =
+                            (ns[0], ns[1], ns[2].trunc(), ns[3].trunc());
+                        let month = ns.get(4).map(|m| m.trunc()).unwrap_or(12.0);
+                        if cost <= 0.0
+                            || salvage < 0.0
+                            || life <= 0.0
+                            || period < 1.0
+                            || !(1.0..=12.0).contains(&month)
+                        {
+                            return Err("#NUM!".into());
+                        }
+                        if period > life + 1.0 {
+                            return Err("#NUM!".into());
+                        }
+                        // Excel rounds the rate to 3 decimals.
+                        let rate =
+                            ((1.0 - (salvage / cost).powf(1.0 / life)) * 1000.0).round() / 1000.0;
+                        let mut accumulated = 0.0;
+                        let mut amount = 0.0;
+                        for p in 1..=period as u64 {
+                            amount = if p == 1 {
+                                cost * rate * month / 12.0
+                            } else if (p as f64) <= life {
+                                (cost - accumulated) * rate
+                            } else {
+                                (cost - accumulated) * rate * (12.0 - month) / 12.0
+                            };
+                            accumulated += amount;
+                        }
+                        finite(amount)
+                    }
+                    _ => {
+                        // VDB
+                        if ns.len() < 5 || ns.len() > 7 {
+                            return Err("#VALUE!".into());
+                        }
+                        let (cost, salvage, life, start, end) = (ns[0], ns[1], ns[2], ns[3], ns[4]);
+                        let factor = ns.get(5).copied().unwrap_or(2.0);
+                        let no_switch = ns.get(6).map(|v| *v != 0.0).unwrap_or(false);
+                        if cost < 0.0
+                            || life <= 0.0
+                            || start < 0.0
+                            || end < start
+                            || factor <= 0.0
+                            || end > 1_000_000.0
+                        {
+                            return Err("#NUM!".into());
+                        }
+                        // Depreciation accumulated over [0, t],
+                        // prorating a fractional final period;
+                        // VDB is the difference of two such.
+                        let accumulated = |t: f64| -> f64 {
+                            let mut book = cost;
+                            let mut total = 0.0;
+                            let mut period = 1.0f64;
+                            while period <= t.ceil() && period <= life.ceil() {
+                                let frac = (t - (period - 1.0)).clamp(0.0, 1.0);
+                                if frac <= 0.0 {
+                                    break;
+                                }
+                                let declining = book * factor / life;
+                                let straight = if period <= life {
+                                    (book - salvage).max(0.0) / (life - period + 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let full = if no_switch {
+                                    declining
+                                } else {
+                                    declining.max(straight)
+                                };
+                                let amount = (full * frac).min((book - salvage).max(0.0));
+                                book -= amount;
+                                total += amount;
+                                if book <= salvage {
+                                    break;
+                                }
+                                period += 1.0;
+                            }
+                            total
+                        };
+                        finite(accumulated(end) - accumulated(start))
+                    }
+                }
+            }
+            "IPMT" | "PPMT" | "CUMIPMT" | "CUMPRINC" => {
+                // IPMT/PPMT(rate, per, nper, pv[, fv[, type]])
+                // split one payment; CUMIPMT/CUMPRINC(rate,
+                // nper, pv, start, end, type) sum the split
+                // over a period range. Same sign/type
+                // conventions as PMT. Bool type coerces.
+                let ns = nums_coerce_bool(&values)?;
+                let cumulative = name.starts_with("CUM");
+                if ns.len() < if cumulative { 6 } else { 4 }
+                    || ns.len() > if cumulative { 6 } else { 6 }
+                {
+                    return Err("#VALUE!".into());
+                }
+                let (rate, nper, pv) = if cumulative {
+                    (ns[0], ns[1].trunc(), ns[2])
+                } else {
+                    (ns[0], ns[2].trunc(), ns[3])
+                };
+                if rate <= -1.0 || nper < 1.0 || nper > 1_000_000.0 {
+                    return Err("#NUM!".into());
+                }
+                if cumulative && (rate <= 0.0 || pv <= 0.0) {
+                    return Err("#NUM!".into());
+                }
+                let (fv, ty) = if cumulative {
+                    (0.0, ns[5])
+                } else {
+                    (
+                        ns.get(4).copied().unwrap_or(0.0),
+                        ns.get(5).copied().unwrap_or(0.0),
+                    )
+                };
+                let due = ty != 0.0;
+                let growth = (1.0 + rate).powf(nper);
+                let annuity = if rate == 0.0 {
+                    nper
+                } else {
+                    (growth - 1.0) / rate * if due { 1.0 + rate } else { 1.0 }
+                };
+                if annuity == 0.0 {
+                    return Err("#DIV/0!".into());
+                }
+                let pmt = -(pv * growth + fv) / annuity;
+                // Balance after k payments (k from 0).
+                let balance = |k: f64| -> f64 {
+                    if rate == 0.0 {
+                        pv + pmt * k
+                    } else if due {
+                        // Payments at the start of periods
+                        // 1..=k; balance just after the k-th.
+                        if k == 0.0 {
+                            pv
+                        } else {
+                            pv * (1.0 + rate).powf(k - 1.0)
+                                + pmt * ((1.0 + rate).powf(k) - 1.0) / rate
+                        }
+                    } else {
+                        pv * (1.0 + rate).powf(k) + pmt * ((1.0 + rate).powf(k) - 1.0) / rate
+                    }
+                };
+                let interest = |per: f64| -> f64 {
+                    if rate == 0.0 || (due && per == 1.0) {
+                        0.0
+                    } else {
+                        -balance(per - 1.0) * rate
+                    }
+                };
+                let (start, end) = if cumulative {
+                    (ns[3].trunc(), ns[4].trunc())
+                } else {
+                    (ns[1].trunc(), ns[1].trunc())
+                };
+                if start < 1.0 || end < start || end > nper {
+                    return Err("#NUM!".into());
+                }
+                let mut total = 0.0;
+                let mut per = start;
+                while per <= end {
+                    let ipmt = interest(per);
+                    total += if name == "IPMT" || name == "CUMIPMT" {
+                        ipmt
+                    } else {
+                        pmt - ipmt
+                    };
+                    per += 1.0;
+                }
+                if total.is_finite() {
+                    Ok(CellValue::Number(total))
+                } else {
+                    Err("#NUM!".into())
+                }
+            }
+            "EFFECT" | "NOMINAL" => {
+                // EFFECT(nominal, npery) effective annual rate;
+                // NOMINAL(effect, npery) its inverse. npery
+                // truncates; non-positive inputs are #NUM!.
+                let ns = nums(&values)?;
+                if ns.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let npery = ns[1].trunc();
+                if ns[0] <= 0.0 || npery < 1.0 {
+                    return Err("#NUM!".into());
+                }
+                let v = if name == "EFFECT" {
+                    (1.0 + ns[0] / npery).powf(npery) - 1.0
+                } else {
+                    npery * ((1.0 + ns[0]).powf(1.0 / npery) - 1.0)
+                };
+                if v.is_finite() {
+                    Ok(CellValue::Number(v))
+                } else {
+                    Err("#NUM!".into())
+                }
+            }
+            "DOLLARDE" | "DOLLARFR" => {
+                // Fractional-dollar conversions: DOLLARDE(1.02,
+                // 16) = 1.125 (2/16), DOLLARFR(1.125, 16) =
+                // 1.02. The fraction's digit count sets the
+                // decimal scale, as in Excel.
+                let ns = nums(&values)?;
+                if ns.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let fraction = ns[1].trunc();
+                if fraction == 0.0 {
+                    return Err("#DIV/0!".into());
+                }
+                if fraction < 0.0 {
+                    return Err("#NUM!".into());
+                }
+                let digits = format!("{}", fraction as i64).len() as i32;
+                let scale = 10f64.powi(digits);
+                let whole = ns[0].trunc();
+                let part = ns[0] - whole;
+                let v = if name == "DOLLARDE" {
+                    whole + part * scale / fraction
+                } else {
+                    whole + part * fraction / scale
+                };
+                if v.is_finite() {
+                    Ok(CellValue::Number(v))
+                } else {
+                    Err("#NUM!".into())
+                }
+            }
             "COUNTBLANK" => Ok(CellValue::Number(
                 values
                     .iter()
@@ -3473,6 +9596,382 @@ impl Sheet {
                     None => Err("#VALUE!".into()),
                 }
             }
+            // --- Math / trig family (Leap: BOS refill) ---
+            // Domain errors are #NUM! and non-finite results
+            // are #NUM!, never an infinity leaking into a cell.
+            "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "SINH" | "COSH" | "TANH"
+            | "ASINH" | "ACOSH" | "ATANH" | "EXP" | "LN" | "LOG10" | "SQRTPI" | "DEGREES"
+            | "RADIANS" | "EVEN" | "ODD" => {
+                if values.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                let n = one_num(&values)?;
+                let domain_ok = match name {
+                    "ASIN" | "ACOS" => (-1.0..=1.0).contains(&n),
+                    "ACOSH" => n >= 1.0,
+                    "ATANH" => n > -1.0 && n < 1.0,
+                    "LN" | "LOG10" => n > 0.0,
+                    "SQRTPI" => n >= 0.0,
+                    _ => true,
+                };
+                if !domain_ok {
+                    return Err("#NUM!".into());
+                }
+                let r = match name {
+                    "SIN" => n.sin(),
+                    "COS" => n.cos(),
+                    "TAN" => n.tan(),
+                    "ASIN" => n.asin(),
+                    "ACOS" => n.acos(),
+                    "ATAN" => n.atan(),
+                    "SINH" => n.sinh(),
+                    "COSH" => n.cosh(),
+                    "TANH" => n.tanh(),
+                    "ASINH" => n.asinh(),
+                    "ACOSH" => n.acosh(),
+                    "ATANH" => n.atanh(),
+                    "EXP" => n.exp(),
+                    "LN" => n.ln(),
+                    "LOG10" => n.log10(),
+                    "SQRTPI" => (n * std::f64::consts::PI).sqrt(),
+                    "DEGREES" => n * 180.0 / std::f64::consts::PI,
+                    "RADIANS" => n * std::f64::consts::PI / 180.0,
+                    // EVEN/ODD round away from zero to the next
+                    // even/odd integer; EVEN(0)=0, ODD(0)=1.
+                    "EVEN" => {
+                        let a = n.abs().ceil();
+                        let a = if (a as i64) % 2 == 0 { a } else { a + 1.0 };
+                        if n < 0.0 {
+                            -a
+                        } else {
+                            a
+                        }
+                    }
+                    _ => {
+                        let a = n.abs().ceil();
+                        let a = if (a as i64) % 2 == 1 { a } else { a + 1.0 };
+                        if n < 0.0 {
+                            -a
+                        } else {
+                            a
+                        }
+                    }
+                };
+                if r.is_finite() {
+                    Ok(CellValue::Number(r))
+                } else {
+                    Err("#NUM!".into())
+                }
+            }
+            "ATAN2" => {
+                // Excel ATAN2(x_num, y_num) — note the order.
+                if values.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let x = values[0].as_number()?;
+                let y = values[1].as_number()?;
+                if x == 0.0 && y == 0.0 {
+                    Err("#DIV/0!".into())
+                } else {
+                    Ok(CellValue::Number(y.atan2(x)))
+                }
+            }
+            "LOG" => {
+                if values.is_empty() || values.len() > 2 {
+                    return Err("#VALUE!".into());
+                }
+                let n = one_num(&values)?;
+                let base = match values.get(1) {
+                    Some(v) => v.as_number()?,
+                    None => 10.0,
+                };
+                if n <= 0.0 || base <= 0.0 || base == 1.0 {
+                    Err("#NUM!".into())
+                } else {
+                    Ok(CellValue::Number(n.log(base)))
+                }
+            }
+            "MROUND" => {
+                if values.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let n = values[0].as_number()?;
+                let m = values[1].as_number()?;
+                if m == 0.0 {
+                    Ok(CellValue::Number(0.0))
+                } else if (n < 0.0) != (m < 0.0) && n != 0.0 {
+                    Err("#NUM!".into())
+                } else {
+                    Ok(CellValue::Number((n / m).round() * m))
+                }
+            }
+            "QUOTIENT" => {
+                if values.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let a = values[0].as_number()?;
+                let b = values[1].as_number()?;
+                if b == 0.0 {
+                    Err("#DIV/0!".into())
+                } else {
+                    Ok(CellValue::Number((a / b).trunc()))
+                }
+            }
+            "CEILING.MATH" | "FLOOR.MATH" => {
+                // (number[, significance[, mode]]): significance
+                // defaults to 1 and its sign is ignored; mode
+                // only flips negative-number direction.
+                if values.is_empty() || values.len() > 3 {
+                    return Err("#VALUE!".into());
+                }
+                let n = one_num(&values)?;
+                let sig = match values.get(1) {
+                    Some(v) => v.as_number()?.abs(),
+                    None => 1.0,
+                };
+                let mode = match values.get(2) {
+                    Some(v) => v.as_number()? != 0.0,
+                    None => false,
+                };
+                if sig == 0.0 {
+                    return Ok(CellValue::Number(0.0));
+                }
+                let q = n / sig;
+                let r = if name == "CEILING.MATH" {
+                    if n < 0.0 && mode {
+                        q.floor()
+                    } else {
+                        q.ceil()
+                    }
+                } else if n < 0.0 && mode {
+                    q.ceil()
+                } else {
+                    q.floor()
+                };
+                Ok(CellValue::Number(r * sig))
+            }
+            "XOR" => {
+                if values.is_empty() {
+                    return Err("#VALUE!".into());
+                }
+                let mut acc = false;
+                for v in &values {
+                    acc ^= v.truthy()?;
+                }
+                Ok(CellValue::Bool(acc))
+            }
+            "TRUE" => {
+                if values.is_empty() {
+                    Ok(CellValue::Bool(true))
+                } else {
+                    Err("#VALUE!".into())
+                }
+            }
+            "FALSE" => {
+                if values.is_empty() {
+                    Ok(CellValue::Bool(false))
+                } else {
+                    Err("#VALUE!".into())
+                }
+            }
+            "NA" => {
+                if values.is_empty() {
+                    Err("#N/A".into())
+                } else {
+                    Err("#VALUE!".into())
+                }
+            }
+            // --- Text / information family ---
+            "CONCATENATE" => {
+                if values.is_empty() || values.len() > 255 {
+                    return Err("#VALUE!".into());
+                }
+                let mut s = String::new();
+                for v in &values {
+                    s.push_str(&text_of(v)?);
+                    if s.chars().count() > 32_767 {
+                        return Err("#VALUE!".into());
+                    }
+                }
+                Ok(CellValue::Text(s))
+            }
+            "TEXT" => {
+                // TEXT(value, format): documented subset in
+                // `text_format_value` (numeric sections,
+                // percent/currency/thousands, ISO-style date
+                // and time codes, quoted literals). An
+                // unrecognised format is returned as-is for
+                // text values and #VALUE! for numbers rather
+                // than a silently wrong rendering.
+                if values.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let fmt = text_of(&values[1])?;
+                match &values[0] {
+                    CellValue::Error(e) => Err(e.clone()),
+                    CellValue::Text(s) => Ok(CellValue::Text(s.clone())),
+                    CellValue::Bool(b) => {
+                        Ok(CellValue::Text(if *b { "TRUE" } else { "FALSE" }.into()))
+                    }
+                    v => {
+                        let n = v.as_number()?;
+                        match text_format_value(n, &fmt) {
+                            Some(s) => Ok(CellValue::Text(s)),
+                            None => Err("#VALUE!".into()),
+                        }
+                    }
+                }
+            }
+            "FIXED" => {
+                // FIXED(number[, decimals[, no_commas]])
+                if values.is_empty() || values.len() > 3 {
+                    return Err("#VALUE!".into());
+                }
+                let n = one_num(&values)?;
+                let decimals = match values.get(1) {
+                    Some(v) => v.as_number()? as i32,
+                    None => 2,
+                };
+                if !(-30..=30).contains(&decimals) {
+                    return Err("#VALUE!".into());
+                }
+                let no_commas = match values.get(2) {
+                    Some(v) => v.truthy()?,
+                    None => false,
+                };
+                let f = 10f64.powi(decimals);
+                let rounded = (n * f).round() / f;
+                Ok(CellValue::Text(fixed_text(rounded, decimals, !no_commas)))
+            }
+            "DOLLAR" => {
+                if values.is_empty() || values.len() > 2 {
+                    return Err("#VALUE!".into());
+                }
+                let n = one_num(&values)?;
+                let decimals = match values.get(1) {
+                    Some(v) => v.as_number()? as i32,
+                    None => 2,
+                };
+                if !(-30..=30).contains(&decimals) {
+                    return Err("#VALUE!".into());
+                }
+                let f = 10f64.powi(decimals);
+                let rounded = (n * f).round() / f;
+                let body = fixed_text(rounded.abs(), decimals, true);
+                Ok(CellValue::Text(if rounded < 0.0 {
+                    format!("(${body})")
+                } else {
+                    format!("${body}")
+                }))
+            }
+            "T" => {
+                if values.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                match &values[0] {
+                    CellValue::Text(s) => Ok(CellValue::Text(s.clone())),
+                    CellValue::Error(e) => Err(e.clone()),
+                    _ => Ok(CellValue::Text(String::new())),
+                }
+            }
+            "N" => {
+                if values.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                match &values[0] {
+                    CellValue::Number(n) => Ok(CellValue::Number(*n)),
+                    CellValue::Bool(b) => Ok(CellValue::Number(if *b { 1.0 } else { 0.0 })),
+                    CellValue::Error(e) => Err(e.clone()),
+                    _ => Ok(CellValue::Number(0.0)),
+                }
+            }
+            "TYPE" => {
+                // 1 number, 2 text, 4 logical, 16 error,
+                // 64 array (no array values here). Empty is 1
+                // in Excel (it reads as 0 in numeric context).
+                if values.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                Ok(CellValue::Number(match &values[0] {
+                    CellValue::Number(_) | CellValue::Empty => 1.0,
+                    CellValue::Text(_) => 2.0,
+                    CellValue::Bool(_) => 4.0,
+                    CellValue::Error(_) => 16.0,
+                }))
+            }
+            "ISNONTEXT" => {
+                if values.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                Ok(CellValue::Bool(!matches!(values[0], CellValue::Text(_))))
+            }
+            "CLEAN" => {
+                if values.len() != 1 {
+                    return Err("#VALUE!".into());
+                }
+                let s = text_of(&values[0])?;
+                Ok(CellValue::Text(
+                    s.chars().filter(|c| !c.is_control()).collect(),
+                ))
+            }
+            "ADDRESS" => {
+                // ADDRESS(row, col[, abs_num[, a1[, sheet]]]):
+                // abs 1 $A$1, 2 A$1, 3 $A1, 4 A1. R1C1 form
+                // (a1=FALSE) is supported; sheet name is
+                // quoted when it needs it.
+                if values.len() < 2 || values.len() > 5 {
+                    return Err("#VALUE!".into());
+                }
+                let row = values[0].as_number()? as i64;
+                let col = values[1].as_number()? as i64;
+                if row < 1 || col < 1 || row > 1_048_576 || col > 16_384 {
+                    return Err("#VALUE!".into());
+                }
+                let abs = match values.get(2) {
+                    Some(v) => v.as_number()? as i64,
+                    None => 1,
+                };
+                if !(1..=4).contains(&abs) {
+                    return Err("#VALUE!".into());
+                }
+                let a1 = match values.get(3) {
+                    Some(v) => v.truthy()?,
+                    None => true,
+                };
+                let mut out = String::new();
+                if let Some(v) = values.get(4) {
+                    let sheet = text_of(v)?;
+                    if sheet.is_empty() {
+                        return Err("#VALUE!".into());
+                    }
+                    if sheet.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        out.push_str(&sheet);
+                    } else {
+                        out.push('\'');
+                        out.push_str(&sheet.replace('\'', "''"));
+                        out.push('\'');
+                    }
+                    out.push('!');
+                }
+                if a1 {
+                    if abs == 1 || abs == 3 {
+                        out.push('$');
+                    }
+                    out.push_str(&CellAddr::col_letters(col as u32 - 1));
+                    if abs == 1 || abs == 2 {
+                        out.push('$');
+                    }
+                    out.push_str(&row.to_string());
+                } else if abs == 1 {
+                    out.push_str(&format!("R{row}C{col}"));
+                } else {
+                    // Bracket-relative R1C1 forms are relative
+                    // to a host cell this evaluator does not
+                    // carry: honest #VALUE!, not a guess.
+                    return Err("#VALUE!".into());
+                }
+                Ok(CellValue::Text(out))
+            }
             "PI" => Ok(CellValue::Number(std::f64::consts::PI)),
             _ => Err("#NAME?".into()),
         }
@@ -3565,10 +10064,47 @@ impl Sheet {
                 "filter|{}|{}|{}|{}\n",
                 f.lo.col, f.lo.row, f.hi.col, f.hi.row
             ));
-            for (col, (allowed, blanks)) in &f.criteria {
-                out.push_str(&format!("filtercol|{col}|{}\n", *blanks as u8));
-                for v in allowed {
+            for (col, column) in &f.criteria {
+                out.push_str(&format!(
+                    "filtercol|{col}|{}\n",
+                    column.include_blanks as u8
+                ));
+                for v in &column.allowed {
                     out.push_str(&format!("filterval|{}\n", esc(v)));
+                }
+                if column.is_custom() {
+                    out.push_str(&format!("filtercustom|{}\n", column.custom_and as u8));
+                    for c in &column.custom {
+                        out.push_str(&format!("filtercrit|{}|{}\n", c.op.token(), esc(&c.value)));
+                    }
+                }
+                if let Some(top) = &column.top {
+                    out.push_str(&format!(
+                        "filtertop|{}|{}|{}\n",
+                        top.count, top.percent as u8, top.bottom as u8
+                    ));
+                }
+                if let Some(colour) = &column.colour {
+                    out.push_str(&format!(
+                        "filtercolour|{}|{}\n",
+                        colour
+                            .colour
+                            .map(|c| format!("{:06x}", c & 0xFF_FFFF))
+                            .unwrap_or_else(|| "none".into()),
+                        colour.font as u8
+                    ));
+                }
+                if let Some(dynamic) = &column.dynamic {
+                    out.push_str(&format!(
+                        "filterdynamic|{}|{}|{}|{}\n",
+                        dynamic.kind.token(),
+                        dynamic
+                            .reference_serial
+                            .map(|r| r.to_string())
+                            .unwrap_or_default(),
+                        dynamic.val.map(|v| v.to_string()).unwrap_or_default(),
+                        dynamic.max_val.map(|v| v.to_string()).unwrap_or_default()
+                    ));
                 }
             }
         }
@@ -3581,6 +10117,183 @@ impl Sheet {
                 named.hi.col,
                 named.hi.row
             ));
+        }
+        for rule in &self.cf_rules {
+            let opt_colour = |c: Option<u32>| {
+                c.map(|c| format!("{:06x}", c & 0xFF_FFFF))
+                    .unwrap_or_default()
+            };
+            let opt_bool = |b: Option<bool>| match b {
+                Some(true) => "1",
+                Some(false) => "0",
+                None => "",
+            };
+            let mut line = format!(
+                "cf|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                rule.lo.col,
+                rule.lo.row,
+                rule.hi.col,
+                rule.hi.row,
+                rule.stop_if_true as u8,
+                opt_colour(rule.style.fill),
+                opt_colour(rule.style.ink),
+                opt_bool(rule.style.bold),
+                opt_bool(rule.style.italic),
+            );
+            match &rule.kind {
+                CfKind::CellIs { op, value, value2 } => {
+                    line.push_str(&format!(
+                        "|cellis|{}|{}|{}",
+                        op.token(),
+                        esc(value),
+                        esc(value2.as_deref().unwrap_or_default())
+                    ));
+                }
+                CfKind::Text { op, text } => {
+                    line.push_str(&format!("|text|{}|{}", op.token(), esc(text)));
+                }
+                CfKind::Duplicate { unique } => {
+                    line.push_str(&format!("|duplicate|{}", *unique as u8));
+                }
+                CfKind::Top {
+                    count,
+                    percent,
+                    bottom,
+                } => {
+                    line.push_str(&format!(
+                        "|top|{count}|{}|{}",
+                        *percent as u8, *bottom as u8
+                    ));
+                }
+                CfKind::AboveAverage { below, equal } => {
+                    line.push_str(&format!("|average|{}|{}", *below as u8, *equal as u8));
+                }
+                CfKind::Formula(expr) => {
+                    line.push_str(&format!("|formula|{}", esc(expr)));
+                }
+                CfKind::ColorScale { stops } => {
+                    line.push_str("|scale");
+                    for (threshold, colour) in stops {
+                        line.push_str(&format!(
+                            "|{}|{:06x}",
+                            esc(&threshold.encode()),
+                            colour & 0xFF_FFFF
+                        ));
+                    }
+                }
+                CfKind::DataBar {
+                    min,
+                    max,
+                    colour,
+                    show_value,
+                } => {
+                    line.push_str(&format!(
+                        "|bar|{}|{}|{:06x}|{}",
+                        esc(&min.encode()),
+                        esc(&max.encode()),
+                        colour & 0xFF_FFFF,
+                        *show_value as u8
+                    ));
+                }
+                CfKind::IconSet {
+                    set,
+                    thresholds,
+                    reverse,
+                    show_value,
+                } => {
+                    line.push_str(&format!(
+                        "|icons|{}|{}|{}",
+                        esc(set),
+                        *reverse as u8,
+                        *show_value as u8
+                    ));
+                    for threshold in thresholds {
+                        line.push_str(&format!("|{}", esc(&threshold.encode())));
+                    }
+                }
+                CfKind::TimePeriod {
+                    period,
+                    reference_serial,
+                } => {
+                    line.push_str(&format!(
+                        "|time|{}|{}",
+                        esc(period),
+                        reference_serial.map(|r| r.to_string()).unwrap_or_default()
+                    ));
+                }
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+        for rule in &self.dv_rules {
+            let mut line = format!(
+                "dv|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                rule.lo.col,
+                rule.lo.row,
+                rule.hi.col,
+                rule.hi.row,
+                rule.allow_blank as u8,
+                rule.show_dropdown as u8,
+                rule.error_style.token(),
+                rule.show_error as u8,
+                rule.show_prompt as u8,
+                esc(&rule.error_title),
+                esc(&rule.error_message),
+                esc(&rule.prompt_title),
+                esc(&rule.prompt_message),
+            );
+            let cmp = |line: &mut String, name: &str, op: CfOp, f1: &str, f2: &Option<String>| {
+                line.push_str(&format!(
+                    "|{name}|{}|{}|{}",
+                    op.token(),
+                    esc(f1),
+                    esc(f2.as_deref().unwrap_or_default())
+                ));
+            };
+            match &rule.kind {
+                DvKind::Whole {
+                    op,
+                    formula1,
+                    formula2,
+                } => cmp(&mut line, "whole", *op, formula1, formula2),
+                DvKind::Decimal {
+                    op,
+                    formula1,
+                    formula2,
+                } => cmp(&mut line, "decimal", *op, formula1, formula2),
+                DvKind::Date {
+                    op,
+                    formula1,
+                    formula2,
+                } => cmp(&mut line, "date", *op, formula1, formula2),
+                DvKind::Time {
+                    op,
+                    formula1,
+                    formula2,
+                } => cmp(&mut line, "time", *op, formula1, formula2),
+                DvKind::TextLength {
+                    op,
+                    formula1,
+                    formula2,
+                } => cmp(&mut line, "textLength", *op, formula1, formula2),
+                DvKind::List { items } => {
+                    line.push_str("|list");
+                    for item in items {
+                        line.push_str(&format!("|{}", esc(item)));
+                    }
+                }
+                DvKind::ListRange { lo, hi } => {
+                    line.push_str(&format!(
+                        "|listrange|{}|{}|{}|{}",
+                        lo.col, lo.row, hi.col, hi.row
+                    ));
+                }
+                DvKind::Custom { formula } => {
+                    line.push_str(&format!("|custom|{}", esc(formula)));
+                }
+            }
+            out.push_str(&line);
+            out.push('\n');
         }
         out
     }
@@ -3671,11 +10384,307 @@ impl Sheet {
                 Some("filterval") => {
                     if let (Some(c), Some(v)) = (pending_filter_col, f.get(1)) {
                         if let Some(flt) = &mut sheet.filter {
-                            if let Some((allowed, _)) = flt.criteria.get_mut(&c) {
-                                if allowed.len() < 10_000 {
-                                    allowed.push(v.clone());
+                            if let Some(column) = flt.criteria.get_mut(&c) {
+                                if column.allowed.len() < 10_000 {
+                                    column.allowed.push(v.clone());
                                 }
                             }
+                        }
+                    }
+                }
+                Some("filtercustom") => {
+                    if let Some(c) = pending_filter_col {
+                        if let Some(flt) = &mut sheet.filter {
+                            if let Some(column) = flt.criteria.get_mut(&c) {
+                                column.custom_and = f.get(1).map(|v| v == "1").unwrap_or(true);
+                            }
+                        }
+                    }
+                }
+                Some("filtercrit") => {
+                    if let (Some(c), Some(op), Some(v)) = (
+                        pending_filter_col,
+                        f.get(1).and_then(|t| FilterOp::from_token(t)),
+                        f.get(2),
+                    ) {
+                        if let Some(flt) = &mut sheet.filter {
+                            if let Some(column) = flt.criteria.get_mut(&c) {
+                                if column.custom.len() < 8 {
+                                    column.custom.push(CustomCriterion::new(op, v.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("filtertop") => {
+                    if let Some(c) = pending_filter_col {
+                        let parsed = (|| {
+                            let count: u32 = f.get(1)?.parse().ok()?;
+                            TopFilter::new(
+                                count,
+                                f.get(2).map(|v| v == "1").unwrap_or(false),
+                                f.get(3).map(|v| v == "1").unwrap_or(false),
+                            )
+                        })();
+                        if let Some(top) = parsed {
+                            sheet.set_filter_top(c, top);
+                        }
+                    }
+                }
+                Some("filtercolour") => {
+                    if let Some(c) = pending_filter_col {
+                        let colour = match f.get(1).map(|v| v.as_str()) {
+                            Some("none") => Some(None),
+                            Some(hex) if hex.len() == 6 => {
+                                u32::from_str_radix(hex, 16).ok().map(Some)
+                            }
+                            _ => None,
+                        };
+                        if let Some(colour) = colour {
+                            sheet.set_filter_colour(
+                                c,
+                                ColourFilter {
+                                    colour,
+                                    font: f.get(2).map(|v| v == "1").unwrap_or(false),
+                                },
+                            );
+                        }
+                    }
+                }
+                Some("filterdynamic") => {
+                    if let Some(c) = pending_filter_col {
+                        if let Some(kind) = f.get(1).and_then(|t| DynamicFilterKind::from_token(t))
+                        {
+                            let reference = f
+                                .get(2)
+                                .filter(|v| !v.is_empty())
+                                .and_then(|v| v.parse::<i64>().ok());
+                            let val = f
+                                .get(3)
+                                .filter(|v| !v.is_empty())
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite());
+                            let max_val = f
+                                .get(4)
+                                .filter(|v| !v.is_empty())
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite());
+                            // Imported-bounds dynamics have no
+                            // reference; construct directly so
+                            // they survive the round-trip.
+                            let dynamic = DynamicFilter {
+                                kind,
+                                reference_serial: reference,
+                                val,
+                                max_val,
+                            };
+                            if !kind.needs_reference() || reference.is_some() || val.is_some() {
+                                sheet.set_filter_dynamic(c, dynamic);
+                            }
+                        }
+                    }
+                }
+                Some("cf") => {
+                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
+                    let colour = |i: usize| {
+                        f.get(i)
+                            .filter(|v| v.len() == 6)
+                            .and_then(|v| u32::from_str_radix(v, 16).ok())
+                    };
+                    let opt_bool = |i: usize| match f.get(i).map(|v| v.as_str()) {
+                        Some("1") => Some(true),
+                        Some("0") => Some(false),
+                        _ => None,
+                    };
+                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
+                        let kind = match f.get(10).map(|v| v.as_str()) {
+                            Some("cellis") => {
+                                f.get(11).and_then(|t| CfOp::from_token(t)).map(|op| {
+                                    CfKind::CellIs {
+                                        op,
+                                        value: f.get(12).cloned().unwrap_or_default(),
+                                        value2: f.get(13).filter(|v| !v.is_empty()).cloned(),
+                                    }
+                                })
+                            }
+                            Some("text") => {
+                                f.get(11).and_then(|t| CfTextOp::from_token(t)).map(|op| {
+                                    CfKind::Text {
+                                        op,
+                                        text: f.get(12).cloned().unwrap_or_default(),
+                                    }
+                                })
+                            }
+                            Some("duplicate") => Some(CfKind::Duplicate {
+                                unique: f.get(11).map(|v| v == "1").unwrap_or(false),
+                            }),
+                            Some("top") => n(11).map(|count| CfKind::Top {
+                                count,
+                                percent: f.get(12).map(|v| v == "1").unwrap_or(false),
+                                bottom: f.get(13).map(|v| v == "1").unwrap_or(false),
+                            }),
+                            Some("average") => Some(CfKind::AboveAverage {
+                                below: f.get(11).map(|v| v == "1").unwrap_or(false),
+                                equal: f.get(12).map(|v| v == "1").unwrap_or(false),
+                            }),
+                            Some("formula") => f
+                                .get(11)
+                                .filter(|v| !v.is_empty())
+                                .map(|expr| CfKind::Formula(expr.clone())),
+                            Some("scale") => (|| {
+                                let mut stops = Vec::new();
+                                let mut i = 11;
+                                while let (Some(t), Some(c)) = (f.get(i), f.get(i + 1)) {
+                                    let threshold = CfThreshold::decode(t)?;
+                                    let colour = (c.len() == 6)
+                                        .then(|| u32::from_str_radix(c, 16).ok())
+                                        .flatten()?;
+                                    stops.push((threshold, colour));
+                                    i += 2;
+                                }
+                                ((2..=3).contains(&stops.len()) && i == f.len())
+                                    .then_some(CfKind::ColorScale { stops })
+                            })(),
+                            Some("bar") => (|| {
+                                let min = f.get(11).and_then(|t| CfThreshold::decode(t))?;
+                                let max = f.get(12).and_then(|t| CfThreshold::decode(t))?;
+                                let colour = f
+                                    .get(13)
+                                    .filter(|c| c.len() == 6)
+                                    .and_then(|c| u32::from_str_radix(c, 16).ok())?;
+                                Some(CfKind::DataBar {
+                                    min,
+                                    max,
+                                    colour,
+                                    show_value: f.get(14).map(|v| v != "0").unwrap_or(true),
+                                })
+                            })(),
+                            Some("icons") => (|| {
+                                let set = f.get(11)?.clone();
+                                let count = cf_icon_count(&set)?;
+                                let thresholds: Vec<CfThreshold> = f
+                                    .iter()
+                                    .skip(14)
+                                    .map(|t| CfThreshold::decode(t))
+                                    .collect::<Option<Vec<_>>>()?;
+                                (thresholds.len() == count).then_some(CfKind::IconSet {
+                                    set,
+                                    thresholds,
+                                    reverse: f.get(12).map(|v| v == "1").unwrap_or(false),
+                                    show_value: f.get(13).map(|v| v != "0").unwrap_or(true),
+                                })
+                            })(),
+                            Some("time") => (|| {
+                                let period = f.get(11)?.clone();
+                                let reference_serial = match f.get(12) {
+                                    Some(v) if !v.is_empty() => Some(v.parse::<i64>().ok()?),
+                                    _ => None,
+                                };
+                                CF_TIME_PERIODS.contains(&period.as_str()).then_some(
+                                    CfKind::TimePeriod {
+                                        period,
+                                        reference_serial,
+                                    },
+                                )
+                            })(),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            sheet.add_cf_rule_quiet(CfRule {
+                                lo: CellAddr::new(c1.min(c2), r1.min(r2)),
+                                hi: CellAddr::new(c1.max(c2), r1.max(r2)),
+                                kind,
+                                style: CfStyle {
+                                    fill: colour(6),
+                                    ink: colour(7),
+                                    bold: opt_bool(8),
+                                    italic: opt_bool(9),
+                                },
+                                stop_if_true: f.get(5).map(|v| v == "1").unwrap_or(false),
+                            });
+                        }
+                    }
+                }
+                Some("dv") => {
+                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
+                    let flag =
+                        |i: usize, default: bool| f.get(i).map(|v| v == "1").unwrap_or(default);
+                    if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
+                        let cmp = |make: fn(CfOp, String, Option<String>) -> DvKind| {
+                            f.get(15).and_then(|t| CfOp::from_token(t)).map(|op| {
+                                make(
+                                    op,
+                                    f.get(16).cloned().unwrap_or_default(),
+                                    f.get(17).filter(|v| !v.is_empty()).cloned(),
+                                )
+                            })
+                        };
+                        let kind = match f.get(14).map(|v| v.as_str()) {
+                            Some("whole") => cmp(|op, formula1, formula2| DvKind::Whole {
+                                op,
+                                formula1,
+                                formula2,
+                            }),
+                            Some("decimal") => cmp(|op, formula1, formula2| DvKind::Decimal {
+                                op,
+                                formula1,
+                                formula2,
+                            }),
+                            Some("date") => cmp(|op, formula1, formula2| DvKind::Date {
+                                op,
+                                formula1,
+                                formula2,
+                            }),
+                            Some("time") => cmp(|op, formula1, formula2| DvKind::Time {
+                                op,
+                                formula1,
+                                formula2,
+                            }),
+                            Some("textLength") => {
+                                cmp(|op, formula1, formula2| DvKind::TextLength {
+                                    op,
+                                    formula1,
+                                    formula2,
+                                })
+                            }
+                            Some("list") => {
+                                let items: Vec<String> = f.iter().skip(15).cloned().collect();
+                                (!items.is_empty()).then_some(DvKind::List { items })
+                            }
+                            Some("listrange") => match (n(15), n(16), n(17), n(18)) {
+                                (Some(a), Some(b), Some(c), Some(d)) => Some(DvKind::ListRange {
+                                    lo: CellAddr::new(a.min(c), b.min(d)),
+                                    hi: CellAddr::new(a.max(c), b.max(d)),
+                                }),
+                                _ => None,
+                            },
+                            Some("custom") => {
+                                f.get(15)
+                                    .filter(|v| !v.is_empty())
+                                    .map(|formula| DvKind::Custom {
+                                        formula: formula.clone(),
+                                    })
+                            }
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            sheet.add_dv_rule_quiet(DvRule {
+                                lo: CellAddr::new(c1.min(c2), r1.min(r2)),
+                                hi: CellAddr::new(c1.max(c2), r1.max(r2)),
+                                kind,
+                                allow_blank: flag(5, true),
+                                show_dropdown: flag(6, true),
+                                error_style: f
+                                    .get(7)
+                                    .and_then(|t| DvErrorStyle::from_token(t))
+                                    .unwrap_or_default(),
+                                show_error: flag(8, true),
+                                show_prompt: flag(9, false),
+                                error_title: f.get(10).cloned().unwrap_or_default(),
+                                error_message: f.get(11).cloned().unwrap_or_default(),
+                                prompt_title: f.get(12).cloned().unwrap_or_default(),
+                                prompt_message: f.get(13).cloned().unwrap_or_default(),
+                            });
                         }
                     }
                 }
@@ -3957,6 +10966,343 @@ impl Sheet {
     }
 }
 
+/// FIXED/DOLLAR body: `decimals` fractional digits (negative
+/// decimals round left of the point, already applied by the
+/// caller), optional thousands commas.
+fn fixed_text(n: f64, decimals: i32, commas: bool) -> String {
+    let neg = n < 0.0;
+    let places = decimals.max(0) as usize;
+    let raw = format!("{:.*}", places, n.abs());
+    let (int, frac) = match raw.split_once('.') {
+        Some((i, f)) => (i.to_string(), Some(f.to_string())),
+        None => (raw, None),
+    };
+    let int = if commas && int.len() > 3 {
+        let mut out = String::new();
+        for (i, c) in int.chars().enumerate() {
+            if i > 0 && (int.len() - i) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        out
+    } else {
+        int
+    };
+    let mut out = if neg { "-".to_string() } else { String::new() };
+    out.push_str(&int);
+    if let Some(f) = frac {
+        out.push('.');
+        out.push_str(&f);
+    }
+    out
+}
+
+/// TEXT(value, format) subset. Sections split on unquoted `;`
+/// (positive;negative;zero, negative/zero fall back to the
+/// positive section with a minus / as-is). A section is either
+/// a date/time pattern (yyyy yy mmm mm m dd d hh h mm ss with
+/// the usual m=month vs minute-after-h rule, AM/PM), or a
+/// numeric pattern built from one `0`/`#` core with optional
+/// `,` grouping, `.` fraction digits, `%`, a leading `$`, and
+/// quoted or bare literal prefix/suffix text. Anything else
+/// returns `None` so TEXT can refuse honestly.
+fn text_format_value(n: f64, fmt: &str) -> Option<String> {
+    if !n.is_finite() || fmt.len() > 256 {
+        return None;
+    }
+    // Split sections on ';' outside quotes.
+    let mut sections: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_q = false;
+    for c in fmt.chars() {
+        match c {
+            '"' => {
+                in_q = !in_q;
+                cur.push(c);
+            }
+            ';' if !in_q => {
+                sections.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    if in_q {
+        return None;
+    }
+    sections.push(cur);
+    if sections.len() > 3 {
+        return None;
+    }
+    let (section, neg_prefix) = if n < 0.0 {
+        match sections.get(1) {
+            Some(s) => (s.clone(), false),
+            None => (sections[0].clone(), true),
+        }
+    } else if n == 0.0 {
+        (sections.get(2).unwrap_or(&sections[0]).clone(), false)
+    } else {
+        (sections[0].clone(), false)
+    };
+    let value = if sections.len() > 1 && n < 0.0 {
+        n.abs()
+    } else {
+        n
+    };
+    let rendered = text_format_section(value, &section)?;
+    Some(if neg_prefix && !rendered.starts_with('-') {
+        format!("-{rendered}")
+    } else {
+        rendered
+    })
+}
+
+fn text_format_section(n: f64, section: &str) -> Option<String> {
+    // Tokenise: quoted literals stay literal; runs of format
+    // letters are codes; everything else is literal text.
+    #[derive(Debug)]
+    enum Tok {
+        Lit(String),
+        Code(String),
+    }
+    let chars: Vec<char> = section.chars().collect();
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                i += 1;
+                let mut lit = String::new();
+                while i < chars.len() && chars[i] != '"' {
+                    lit.push(chars[i]);
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return None;
+                }
+                i += 1;
+                toks.push(Tok::Lit(lit));
+            }
+            c if "ymdhHsS".contains(c) => {
+                let start = i;
+                while i < chars.len() && chars[i].eq_ignore_ascii_case(&c) {
+                    i += 1;
+                }
+                toks.push(Tok::Code(
+                    chars[start..i]
+                        .iter()
+                        .collect::<String>()
+                        .to_ascii_lowercase(),
+                ));
+            }
+            c if c.is_ascii_alphabetic() => {
+                // AM/PM marker, else an unknown letter code.
+                let rest: String = chars[i..].iter().collect();
+                if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("am/pm") {
+                    toks.push(Tok::Code("am/pm".into()));
+                    i += 5;
+                } else {
+                    return None;
+                }
+            }
+            c => {
+                // Numeric core and literal punctuation are
+                // handled by the numeric path below; collect
+                // the raw run as a literal for now.
+                let start = i;
+                while i < chars.len() && !chars[i].is_ascii_alphabetic() && chars[i] != '"' {
+                    i += 1;
+                }
+                let _ = c;
+                toks.push(Tok::Lit(chars[start..i].iter().collect()));
+            }
+        }
+    }
+    let is_date = toks.iter().any(|t| matches!(t, Tok::Code(_)));
+    if is_date {
+        // Serial must be a plausible Excel date/time.
+        if !(0.0..=2_958_465.0).contains(&n) {
+            return None;
+        }
+        let serial = n.floor() as i64;
+        let (year, month, day) = excel_serial_ymd(serial.max(1));
+        let secs = ((n - n.floor()) * 86_400.0).round() as i64 % 86_400;
+        let (mut hour, minute, second) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+        let ampm = toks
+            .iter()
+            .any(|t| matches!(t, Tok::Code(c) if c == "am/pm"));
+        let pm = hour >= 12;
+        if ampm {
+            hour %= 12;
+            if hour == 0 {
+                hour = 12;
+            }
+        }
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let mut out = String::new();
+        let mut prev_was_hour = false;
+        for tok in &toks {
+            match tok {
+                Tok::Lit(l) => {
+                    if l.chars().any(|c| "0#".contains(c)) {
+                        return None; // mixed numeric+date core
+                    }
+                    out.push_str(l);
+                }
+                Tok::Code(code) => {
+                    let c = code.chars().next().unwrap();
+                    let len = code.len();
+                    match c {
+                        'y' if len >= 4 => out.push_str(&format!("{year:04}")),
+                        'y' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                        'd' if len >= 2 => out.push_str(&format!("{day:02}")),
+                        'd' => out.push_str(&day.to_string()),
+                        'h' if len >= 2 => out.push_str(&format!("{hour:02}")),
+                        'h' => out.push_str(&hour.to_string()),
+                        's' if len >= 2 => out.push_str(&format!("{second:02}")),
+                        's' => out.push_str(&second.to_string()),
+                        'm' if prev_was_hour => {
+                            if len >= 2 {
+                                out.push_str(&format!("{minute:02}"));
+                            } else {
+                                out.push_str(&minute.to_string());
+                            }
+                        }
+                        'm' if len >= 3 => out.push_str(MONTHS[(month.clamp(1, 12) - 1) as usize]),
+                        'm' if len == 2 => out.push_str(&format!("{month:02}")),
+                        'm' => out.push_str(&month.to_string()),
+                        'a' => out.push_str(if pm { "PM" } else { "AM" }),
+                        _ => return None,
+                    }
+                    prev_was_hour = c == 'h';
+                }
+            }
+        }
+        return Some(out);
+    }
+    // Numeric section: literals around one 0/# core.
+    let raw: String = toks
+        .iter()
+        .map(|t| match t {
+            Tok::Lit(l) => l.clone(),
+            Tok::Code(_) => String::new(),
+        })
+        .collect();
+    // Find the core span (first to last 0/#/./,/%) and keep
+    // prefix/suffix literal, unquoting quoted parts: quoted
+    // literals were merged into Lit, so recover by scanning
+    // the original section for the core characters.
+    let sec_chars: Vec<char> = section.chars().collect();
+    let Some(core_start) = sec_chars.iter().position(|c| "0#".contains(*c)) else {
+        // Literal-only section (e.g. the zero section
+        // `"zero"`): quoted text and punctuation, no core.
+        // Bare letters were already refused by the tokeniser.
+        let mut out = String::new();
+        let mut j = 0usize;
+        while j < sec_chars.len() {
+            if sec_chars[j] == '"' {
+                j += 1;
+                while j < sec_chars.len() && sec_chars[j] != '"' {
+                    out.push(sec_chars[j]);
+                    j += 1;
+                }
+                j += 1;
+            } else {
+                out.push(sec_chars[j]);
+                j += 1;
+            }
+        }
+        return Some(out);
+    };
+    let core_end = sec_chars.iter().rposition(|c| "0#%".contains(*c))? + 1;
+    let unquote = |s: &[char]| -> String {
+        let mut out = String::new();
+        let mut j = 0usize;
+        while j < s.len() {
+            if s[j] == '"' {
+                j += 1;
+                while j < s.len() && s[j] != '"' {
+                    out.push(s[j]);
+                    j += 1;
+                }
+                j += 1;
+            } else {
+                out.push(s[j]);
+                j += 1;
+            }
+        }
+        out
+    };
+    let prefix = unquote(&sec_chars[..core_start]);
+    let suffix = unquote(&sec_chars[core_end..]);
+    let core: String = sec_chars[core_start..core_end].iter().collect();
+    let _ = raw;
+    let percent = core.ends_with('%');
+    let core = core.trim_end_matches('%');
+    if core.matches('.').count() > 1 || !core.chars().all(|c| "0#,.".contains(c)) || core.is_empty()
+    {
+        return None;
+    }
+    let (int_pat, frac_pat) = match core.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (core, ""),
+    };
+    if frac_pat.contains(',') {
+        return None;
+    }
+    let grouping = int_pat.contains(',');
+    let int_zeros = int_pat.chars().filter(|c| *c == '0').count();
+    let frac_digits = frac_pat.len();
+    let scaled = if percent { n * 100.0 } else { n };
+    let mut body = fixed_text(scaled, frac_digits as i32, grouping);
+    // Honour mandatory integer zeros (e.g. 000.00) and trim
+    // optional fraction zeros for '#' fraction digits.
+    let neg = body.starts_with('-');
+    let unsigned = body.trim_start_matches('-').to_string();
+    let (mut int_part, mut frac_part) = match unsigned.split_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (unsigned, String::new()),
+    };
+    let int_digits = int_part.chars().filter(|c| c.is_ascii_digit()).count();
+    if int_digits < int_zeros {
+        int_part = format!("{}{}", "0".repeat(int_zeros - int_digits), int_part);
+    }
+    while frac_part.len() > frac_pat.chars().filter(|c| *c == '0').count()
+        && frac_part.ends_with('0')
+    {
+        frac_part.pop();
+    }
+    body = format!(
+        "{}{}{}",
+        if neg { "-" } else { "" },
+        int_part,
+        if frac_part.is_empty() {
+            String::new()
+        } else {
+            format!(".{frac_part}")
+        }
+    );
+    Some(format!(
+        "{prefix}{body}{}{suffix}",
+        if percent { "%" } else { "" }
+    ))
+}
+
+/// Duplicate/unique comparison key: type-aware, text
+/// case-insensitive, numbers by exact bits (Excel compares
+/// the stored value, not the display rounding).
+fn cf_value_key(value: &CellValue) -> String {
+    match value {
+        CellValue::Empty => "empty".into(),
+        CellValue::Number(n) => format!("n:{}", n.to_bits()),
+        CellValue::Text(t) => format!("t:{}", t.to_lowercase()),
+        CellValue::Bool(b) => format!("b:{b}"),
+        CellValue::Error(e) => format!("e:{e}"),
+    }
+}
+
 fn literal_value(input: &str) -> CellValue {
     // A leading apostrophe is the text marker (as in Excel): the rest
     // is literal text even when it looks like a number, a boolean or
@@ -4166,7 +11512,7 @@ fn excel_date_serial(year: i64, month: i64, day: i64) -> Option<i64> {
 
 /// (year, month, day) for an Excel 1900-system serial day,
 /// inverse of [`excel_date_serial`] incl. serial 60.
-fn excel_serial_ymd(serial: i64) -> (i64, u32, u32) {
+pub(crate) fn excel_serial_ymd(serial: i64) -> (i64, u32, u32) {
     if serial == 60 {
         return (1900, 2, 29);
     }
@@ -4613,6 +11959,28 @@ fn has_wildcard(pattern: &str) -> bool {
     false
 }
 
+/// Database-family criteria test. Excel's database criteria
+/// differ from COUNTIF in one place: plain text matches by
+/// prefix, so the criterion `Dav` finds `David` (wildcards
+/// in the criterion work, still prefix-anchored), while
+/// `=Dav` — written in a cell as the formula `="=Dav"` —
+/// demands the exact text. Comparison strings, numbers and
+/// booleans behave exactly as in COUNTIF criteria.
+fn database_criteria_matches(value: &CellValue, criteria: &CellValue) -> bool {
+    if let (CellValue::Text(raw), CellValue::Text(text)) = (criteria, value) {
+        let t = raw.trim();
+        let comparison = t.starts_with(['>', '<', '=']);
+        if !comparison && !t.is_empty() {
+            return if has_wildcard(t) {
+                wildcard_match(&format!("{t}*"), text)
+            } else {
+                text.to_lowercase().starts_with(&t.to_lowercase())
+            };
+        }
+    }
+    criteria_matches(value, criteria)
+}
+
 /// COUNTIF-family criteria test: a comparison string (">5",
 /// ">=abc", "<>done", "=x") compares against the parsed operand;
 /// any other criteria value is an equality test (numbers compare
@@ -4733,9 +12101,39 @@ fn rename_in_formula(formula: &str, old: &str, new: &str) -> String {
     let chars: Vec<char> = formula.chars().collect();
     let mut out = String::new();
     let mut i = 0usize;
+    // Inside an array constant `{...}` nothing is a name:
+    // copy verbatim (a string element is still copied by the
+    // '"' branch, so braces inside strings never count).
+    let mut array_depth = 0usize;
     while i < chars.len() {
         let c = chars[i];
-        if c == '"' {
+        if c != '"' && (array_depth > 0 || c == '{') {
+            if c == '{' {
+                array_depth += 1;
+            } else if c == '}' {
+                array_depth = array_depth.saturating_sub(1);
+            }
+            out.push(c);
+            i += 1;
+        } else if c == '\'' {
+            // Quoted sheet name 'My Sheet'! — verbatim; the ref
+            // after ! still shifts (relative cross-sheet ref).
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '\'' {
+                    i += 1;
+                    if chars.get(i) == Some(&'\'') {
+                        out.push('\'');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        } else if c == '"' {
             out.push(c);
             i += 1;
             while i < chars.len() {
@@ -4778,6 +12176,36 @@ fn rename_in_formula(formula: &str, old: &str, new: &str) -> String {
 /// `#REF!` (a range with either endpoint off-grid collapses
 /// to one `#REF!`). Function names, defined names, booleans
 /// and string literals are copied verbatim.
+
+/// Rewrite every formula operand inside a validation kind
+/// (row/column insert/delete), mirroring CF operand shifting.
+fn dv_shift_kind(kind: &mut DvKind, mut shift: impl FnMut(&str) -> String) {
+    match kind {
+        DvKind::Whole {
+            formula1, formula2, ..
+        }
+        | DvKind::Decimal {
+            formula1, formula2, ..
+        }
+        | DvKind::Date {
+            formula1, formula2, ..
+        }
+        | DvKind::Time {
+            formula1, formula2, ..
+        }
+        | DvKind::TextLength {
+            formula1, formula2, ..
+        } => {
+            *formula1 = shift(formula1);
+            if let Some(f2) = formula2 {
+                *f2 = shift(f2);
+            }
+        }
+        DvKind::Custom { formula } => *formula = shift(formula),
+        DvKind::List { .. } | DvKind::ListRange { .. } => {}
+    }
+}
+
 fn translate_formula(formula: &str, dcol: i64, drow: i64) -> String {
     enum Part {
         Text(String),
@@ -4791,9 +12219,37 @@ fn translate_formula(formula: &str, dcol: i64, drow: i64) -> String {
     let mut parts: Vec<Part> = Vec::new();
     let mut lit = String::new();
     let mut i = 0usize;
+    // Array constants hold no refs: verbatim, strings aside.
+    let mut array_depth = 0usize;
     while i < chars.len() {
         let c = chars[i];
-        if c == '"' {
+        if c != '"' && (array_depth > 0 || c == '{') {
+            if c == '{' {
+                array_depth += 1;
+            } else if c == '}' {
+                array_depth = array_depth.saturating_sub(1);
+            }
+            lit.push(c);
+            i += 1;
+        } else if c == '\'' {
+            // Quoted sheet name 'My Sheet'! — verbatim; the ref
+            // after ! still shifts (relative cross-sheet ref).
+            lit.push(c);
+            i += 1;
+            while i < chars.len() {
+                lit.push(chars[i]);
+                if chars[i] == '\'' {
+                    i += 1;
+                    if chars.get(i) == Some(&'\'') {
+                        lit.push('\'');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        } else if c == '"' {
             // String literal, with "" as an escaped quote.
             lit.push(c);
             i += 1;
@@ -4818,6 +12274,28 @@ fn translate_formula(formula: &str, dcol: i64, drow: i64) -> String {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
+            // Sheet qualifier Sheet2! or 3-D Sheet1:Sheet3! —
+            // the name is not a ref even when ref-shaped
+            // (Sheet1); copy verbatim, the following ref shifts.
+            if chars.get(i) == Some(&'!') {
+                lit.push_str(&word);
+                lit.push('!');
+                i += 1;
+                continue;
+            }
+            if chars.get(i) == Some(&':') {
+                let mut j = i + 1;
+                while j < chars.len()
+                    && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '$' | '_' | '.'))
+                {
+                    j += 1;
+                }
+                if j > i + 1 && chars.get(j) == Some(&'!') {
+                    lit.extend(&chars[start..=j]);
+                    i = j + 1;
+                    continue;
+                }
+            }
             // A following '(' makes it a function name (LOG10,
             // _xlfn.XLOOKUP); otherwise only the strict
             // [$]COL[$]ROW shape is a ref (TRUE, names stay).
@@ -4961,13 +12439,80 @@ fn rewrite_refs(
     let mut parts: Vec<Part> = Vec::new();
     let mut lit = String::new();
     let mut i = 0usize;
+    // A ref right after `Sheet!` belongs to that sheet:
+    // insert/delete on this sheet must not move it (a
+    // self-qualified ref is likewise left alone — named
+    // limitation). Track the qualifier for one word.
+    let mut qualified = false;
+    // Array constants hold no refs: verbatim, strings aside
+    // (the '"' branch below still copies string elements).
+    let mut array_depth = 0usize;
     while i < chars.len() {
-        if chars[i].is_ascii_alphabetic() || chars[i] == '$' {
+        if chars[i] != '"' && (array_depth > 0 || chars[i] == '{') {
+            if chars[i] == '{' {
+                array_depth += 1;
+            } else if chars[i] == '}' {
+                array_depth = array_depth.saturating_sub(1);
+            }
+            lit.push(chars[i]);
+            i += 1;
+        } else if chars[i] == '\'' {
+            // Quoted sheet name, verbatim incl. the '!'.
+            lit.push(chars[i]);
+            i += 1;
+            while i < chars.len() {
+                lit.push(chars[i]);
+                if chars[i] == '\'' {
+                    i += 1;
+                    if chars.get(i) == Some(&'\'') {
+                        lit.push('\'');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            if chars.get(i) == Some(&'!') {
+                lit.push('!');
+                i += 1;
+                qualified = true;
+            }
+        } else if chars[i].is_ascii_alphabetic() || chars[i] == '$' {
             let start = i;
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '$') {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
+            if chars.get(i) == Some(&'!') {
+                // Sheet qualifier (even ref-shaped: Sheet1!).
+                lit.push_str(&word);
+                lit.push('!');
+                i += 1;
+                qualified = true;
+                continue;
+            }
+            if chars.get(i) == Some(&':') && !qualified {
+                // 3-D qualifier Sheet1:Sheet3! — verbatim.
+                let mut j = i + 1;
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '$') {
+                    j += 1;
+                }
+                if j > i + 1 && chars.get(j) == Some(&'!') {
+                    lit.extend(&chars[start..=j]);
+                    i = j + 1;
+                    qualified = true;
+                    continue;
+                }
+            }
+            if qualified {
+                // The qualified ref/range-endpoint itself:
+                // verbatim, but a following :B2 endpoint is
+                // part of the same qualified range.
+                lit.push_str(&word);
+                qualified = chars.get(i) == Some(&':');
+                continue;
+            }
             if chars.get(i) != Some(&'(') {
                 if let Some(addr) = CellAddr::parse(&word) {
                     if !lit.is_empty() {
@@ -4990,6 +12535,9 @@ fn rewrite_refs(
                 i += 1;
             }
         } else {
+            if chars[i] != ':' {
+                qualified = false;
+            }
             lit.push(chars[i]);
             i += 1;
         }
@@ -5848,14 +13396,20 @@ mod tests {
         assert_eq!(num(&s, "I7"), 3.0);
         assert_eq!(num(&s, "J6"), 2.0);
 
-        // Honest errors, no panic: whole-row/column INDEX is
-        // #VALUE! (no spill), out-of-range is #REF!, bad
+        // Whole-row/column INDEX spills (Leap-25): single
+        // index into 2-D is the row, 0 is whole row/column.
+        set(&mut s, "K2", "=INDEX(A2:C5,2)");
+        assert_eq!(val(&s, "K2"), CellValue::Text("pear".into()));
+        assert_eq!(num(&s, "L2"), 4.0);
+        set(&mut s, "K4", "=INDEX(A2:C5,2,0)");
+        assert_eq!(val(&s, "K4"), CellValue::Text("pear".into()));
+        set(&mut s, "O2", "=INDEX(A2:C5,0,2)");
+        assert_eq!(num(&s, "O2"), 10.0);
+        assert_eq!(num(&s, "O5"), 8.0);
+        // Honest errors, no panic: out-of-range is #REF!, bad
         // arity / 2-D MATCH array is #VALUE!, and a lookup
         // error propagates.
         for (addr, formula, err) in [
-            ("K2", "=INDEX(A2:C5,2)", "#VALUE!"),
-            ("K3", "=INDEX(A2:C5,0,2)", "#VALUE!"),
-            ("K4", "=INDEX(A2:C5,2,0)", "#VALUE!"),
             ("K5", "=INDEX(B2:B5,5)", "#REF!"),
             ("K6", "=INDEX(B2:B5,-1)", "#REF!"),
             ("K7", "=INDEX(A2:C5,1,4)", "#REF!"),
@@ -6322,6 +13876,291 @@ mod tests {
     }
 
     #[test]
+    fn combinatorics_engineering_and_roman() {
+        let mut s = Sheet::new("t");
+        let cases = [
+            ("A1", "=FACT(5)", 120.0),
+            ("A2", "=FACTDOUBLE(7)", 105.0),
+            ("A3", "=FACTDOUBLE(8)", 384.0),
+            ("A4", "=COMBIN(10,3)", 120.0),
+            ("A5", "=COMBIN(100,98)", 4950.0),
+            ("A6", "=PERMUT(10,3)", 720.0),
+            ("A7", "=MULTINOMIAL(2,3,4)", 1260.0),
+            ("A8", "=DELTA(5,5)+GESTEP(5,5)+DELTA(5)", 2.0),
+            ("A9", "=FISHERINV(FISHER(0.5))", 0.5),
+            ("B1", "=SUMX2MY2(2,3)", -5.0),
+        ];
+        for (addr, formula, want) in cases {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            let got = num(&s, addr);
+            assert!((got - want).abs() < 1e-9, "{formula}: {got} != {want}");
+        }
+        // Paired-array forms over ranges, text pair skipped.
+        s.set(CellAddr::parse("C1").unwrap(), "1");
+        s.set(CellAddr::parse("C2").unwrap(), "2");
+        s.set(CellAddr::parse("D1").unwrap(), "3");
+        s.set(CellAddr::parse("D2").unwrap(), "x");
+        s.set(CellAddr::parse("E1").unwrap(), "=SUMXMY2(C1:C2,D1:D2)");
+        assert_eq!(num(&s, "E1"), 4.0);
+        s.set(CellAddr::parse("E2").unwrap(), "=SUMX2PY2(C1:C2,D1:D1)");
+        assert_eq!(val(&s, "E2"), CellValue::Error("#N/A".into()));
+        s.set(CellAddr::parse("C3").unwrap(), "3");
+        s.set(CellAddr::parse("E3").unwrap(), "=SERIESSUM(2,0,1,C1:C3)");
+        assert_eq!(num(&s, "E3"), 17.0);
+        for (formula, want) in [
+            ("=ROMAN(499)", "CDXCIX"),
+            ("=ROMAN(499,1)", "LDVLIV"),
+            ("=ROMAN(499,2)", "XDIX"),
+            ("=ROMAN(499,3)", "VDIV"),
+            ("=ROMAN(499,4)", "ID"),
+            ("=ROMAN(2026)", "MMXXVI"),
+            ("=ROMAN(0)", ""),
+        ] {
+            s.set(CellAddr::parse("F1").unwrap(), formula);
+            assert_eq!(val(&s, "F1"), CellValue::Text(want.into()), "{formula}");
+        }
+        for (formula, err) in [
+            ("=FACT(-1)", "#NUM!"),
+            ("=FACT(171)", "#NUM!"),
+            ("=COMBIN(3,5)", "#NUM!"),
+            ("=FISHER(1)", "#NUM!"),
+            ("=ROMAN(4000)", "#VALUE!"),
+            ("=ROMAN(10,5)", "#VALUE!"),
+        ] {
+            s.set(CellAddr::parse("F2").unwrap(), formula);
+            assert_eq!(val(&s, "F2"), CellValue::Error(err.into()), "{formula}");
+        }
+    }
+
+    #[test]
+    fn depreciation_and_loan_split_family() {
+        let mut s = Sheet::new("t");
+        // Documented Excel examples.
+        let cases = [
+            ("A1", "=SLN(30000,7500,10)", 2250.0),
+            ("A2", "=SYD(30000,7500,10,1)", 4090.909090909091),
+            ("A3", "=DDB(2400,300,10,1)", 480.0),
+            ("A4", "=DDB(2400,300,10,2)", 384.0),
+            ("A5", "=DB(1000000,100000,6,1,7)", 186083.33333333334),
+            ("A6", "=DB(1000000,100000,6,2,7)", 259639.41666666666),
+            ("A7", "=VDB(2400,300,10,0,1)", 480.0),
+            ("A8", "=EFFECT(0.0525,4)", 0.0535426673708241),
+            ("A9", "=NOMINAL(0.0535426673708241,4)", 0.0525),
+            ("B1", "=DOLLARDE(1.02,16)", 1.125),
+            ("B2", "=DOLLARFR(1.125,16)", 1.02),
+            ("B3", "=IPMT(0.1,1,2,1000)", -100.0),
+            ("B4", "=PPMT(0.1,1,2,1000)", -476.1904761904762),
+            ("B5", "=IPMT(0.1,1,2,1000,0,1)", 0.0),
+            ("B6", "=CUMIPMT(0.1,2,1000,1,2,0)", -152.38095238095238),
+            ("B7", "=CUMPRINC(0.1,2,1000,1,2,0)", -1000.0),
+            // Bool type coerces to 1, not dropped/shifted.
+            ("B8", "=IPMT(0.1,1,2,1000,0,TRUE)", 0.0),
+        ];
+        for (addr, formula, want) in cases {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            let got = num(&s, addr);
+            assert!((got - want).abs() < 1e-6, "{formula}: {got} != {want}");
+        }
+        // IPMT + PPMT is PMT in every period, both types.
+        for ty in [0, 1] {
+            for per in 1..=12 {
+                s.set(
+                    CellAddr::parse("C1").unwrap(),
+                    &format!("=IPMT(0.01,{per},12,10000,0,{ty})+PPMT(0.01,{per},12,10000,0,{ty})-PMT(0.01,12,10000,0,{ty})"),
+                );
+                assert!(num(&s, "C1").abs() < 1e-9, "type {ty} per {per}");
+            }
+        }
+        // VDB over the whole life reaches salvage exactly
+        // (switch to straight line).
+        s.set(CellAddr::parse("C2").unwrap(), "=VDB(2400,300,10,0,10)");
+        assert!((num(&s, "C2") - 2100.0).abs() < 1e-9);
+        // No-switch still caps each period at book-salvage
+        // (Excel/Calc semantics): pure declining would end
+        // at 2400*0.8^10 = 257.7, below the 300 salvage, so
+        // the cap bites in year 10 and the total is also
+        // exactly 2100 here.
+        s.set(
+            CellAddr::parse("C3").unwrap(),
+            "=VDB(2400,300,10,0,10,2,TRUE)",
+        );
+        assert!((num(&s, "C3") - 2100.0).abs() < 1e-9);
+        // With salvage below the declining end book value,
+        // no-switch genuinely falls short of cost-salvage:
+        // total is 2400 - 2400*0.8^10, not 2300.
+        s.set(
+            CellAddr::parse("C5").unwrap(),
+            "=VDB(2400,100,10,0,10,2,TRUE)",
+        );
+        assert!((num(&s, "C5") - (2400.0 - 2400.0 * 0.8f64.powi(10))).abs() < 1e-9);
+        assert!(num(&s, "C5") < 2300.0);
+        for (formula, err) in [
+            ("=SLN(100,10,0)", "#DIV/0!"),
+            ("=SYD(100,10,5,6)", "#NUM!"),
+            ("=DDB(100,10,5,1000000000)", "#NUM!"),
+            ("=IPMT(0.1,3,2,1000)", "#NUM!"),
+            ("=CUMIPMT(0,12,1000,1,2,0)", "#NUM!"),
+            ("=EFFECT(0,4)", "#NUM!"),
+            ("=DOLLARDE(1.02,0)", "#DIV/0!"),
+        ] {
+            s.set(CellAddr::parse("C4").unwrap(), formula);
+            assert_eq!(val(&s, "C4"), CellValue::Error(err.into()), "{formula}");
+        }
+    }
+
+    #[test]
+    fn database_family() {
+        let mut s = Sheet::new("t");
+        // Database A1:C6, criteria blocks in E:F.
+        for (addr, value) in [
+            ("A1", "Name"),
+            ("B1", "Dept"),
+            ("C1", "Salary"),
+            ("A2", "David"),
+            ("B2", "Sales"),
+            ("C2", "100"),
+            ("A3", "Davina"),
+            ("B3", "Sales"),
+            ("C3", "200"),
+            ("A4", "Dana"),
+            ("B4", "Ops"),
+            ("C4", "300"),
+            ("A5", "David"),
+            ("B5", "Ops"),
+            ("C5", "400"),
+            ("A6", "Eve"),
+            ("B6", "Sales"),
+            // Prefix criteria: Dav + Sales matches David and
+            // Davina in Sales (database text is a prefix test,
+            // unlike COUNTIF equality).
+            ("E1", "Name"),
+            ("F1", "Dept"),
+            ("E2", "Dav"),
+            ("F2", "Sales"),
+            // AND across columns, comparison criteria.
+            ("E4", "Name"),
+            ("F4", "Salary"),
+            ("E5", "David"),
+            ("F5", ">150"),
+            // Exact-text criteria via ="=David".
+            ("E7", "Name"),
+            ("E8", "=\"=David\""),
+            // Repeated header: both conditions AND.
+            ("E10", "Salary"),
+            ("F10", "Salary"),
+            ("E11", ">=200"),
+            ("F11", "<=300"),
+            // OR rows.
+            ("E13", "Name"),
+            ("E14", "Dana"),
+            ("E15", "Eve"),
+            // No-match criteria.
+            ("E17", "Dept"),
+            ("E18", "HR"),
+            // Unknown criteria header (computed criteria).
+            ("E20", "Nope"),
+            ("E21", "x"),
+            // Wildcard prefix criteria.
+            ("E23", "Name"),
+            ("E24", "D*v"),
+            // Blank condition row matches every record.
+            ("E26", "Name"),
+            ("F26", "Dept"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), value);
+        }
+        let cases = [
+            ("=DSUM(A1:C6,\"Salary\",E1:F2)", 300.0),
+            ("=DSUM(A1:C6,3,E1:F2)", 300.0),
+            ("=DSUM(A1:C6,\"salary\",E1:F2)", 300.0),
+            ("=DCOUNT(A1:C6,\"Salary\",E1:F2)", 2.0),
+            ("=DCOUNTA(A1:C6,\"Salary\",E1:F2)", 2.0),
+            ("=DAVERAGE(A1:C6,\"Salary\",E1:F2)", 150.0),
+            ("=DMAX(A1:C6,\"Salary\",E1:F2)", 200.0),
+            ("=DMIN(A1:C6,\"Salary\",E1:F2)", 100.0),
+            ("=DPRODUCT(A1:C6,\"Salary\",E1:F2)", 20000.0),
+            ("=DSTDEV(A1:C6,\"Salary\",E1:F2)", 5000f64.sqrt()),
+            ("=DSTDEVP(A1:C6,\"Salary\",E1:F2)", 50.0),
+            ("=DVAR(A1:C6,\"Salary\",E1:F2)", 5000.0),
+            ("=DVARP(A1:C6,\"Salary\",E1:F2)", 2500.0),
+            ("=DGET(A1:C6,\"Salary\",E4:F5)", 400.0),
+            ("=DSUM(A1:C6,\"Salary\",E7:E8)", 500.0),
+            ("=DSUM(A1:C6,\"Salary\",E10:F11)", 500.0),
+            // OR rows: Dana (300) and Eve (blank salary).
+            ("=DSUM(A1:C6,\"Salary\",E13:E15)", 300.0),
+            ("=DCOUNTA(A1:C6,\"Salary\",E13:E15)", 1.0),
+            ("=DCOUNTA(A1:C6,\"Name\",E13:E15)", 2.0),
+            // No matches: sums/counts/extremes are 0.
+            ("=DSUM(A1:C6,\"Salary\",E17:E18)", 0.0),
+            ("=DCOUNT(A1:C6,\"Salary\",E17:E18)", 0.0),
+            ("=DMAX(A1:C6,\"Salary\",E17:E18)", 0.0),
+            ("=DPRODUCT(A1:C6,\"Salary\",E17:E18)", 0.0),
+            // Wildcard prefix: David + Davina + David.
+            ("=DSUM(A1:C6,\"Salary\",E23:E24)", 700.0),
+            // Blank condition row: all records, blank ignored.
+            ("=DSUM(A1:C6,\"Salary\",E26:F27)", 1000.0),
+            ("=DCOUNT(A1:C6,\"Salary\",E26:F27)", 4.0),
+        ];
+        for (formula, want) in cases {
+            s.set(CellAddr::parse("A8").unwrap(), formula);
+            let got = num(&s, "A8");
+            assert!((got - want).abs() < 1e-9, "{formula}: {got} != {want}");
+        }
+        // DGET returns the field value itself, text included.
+        s.set(
+            CellAddr::parse("A8").unwrap(),
+            "=DGET(A1:C6,\"Name\",E4:F5)",
+        );
+        assert_eq!(val(&s, "A8"), CellValue::Text("David".into()));
+        for (formula, err) in [
+            ("=DGET(A1:C6,\"Salary\",E17:E18)", "#VALUE!"),
+            ("=DGET(A1:C6,\"Salary\",E7:E8)", "#NUM!"),
+            ("=DAVERAGE(A1:C6,\"Salary\",E17:E18)", "#DIV/0!"),
+            ("=DSTDEV(A1:C6,\"Salary\",E4:F5)", "#DIV/0!"),
+            ("=DSUM(A1:C6,\"Nope\",E1:F2)", "#VALUE!"),
+            ("=DSUM(A1:C6,9,E1:F2)", "#VALUE!"),
+            ("=DSUM(A1:C6,0,E1:F2)", "#VALUE!"),
+            ("=DSUM(A1:C6,\"Salary\",E20:E21)", "#VALUE!"),
+            ("=DSUM(A1:C6,\"Salary\")", "#VALUE!"),
+        ] {
+            s.set(CellAddr::parse("A8").unwrap(), formula);
+            assert_eq!(val(&s, "A8"), CellValue::Error(err.into()), "{formula}");
+        }
+    }
+
+    #[test]
+    fn mirr_xnpv_xirr_family() {
+        let mut s = Sheet::new("t");
+        // MIRR documented example: -120000, 39000, 30000,
+        // 21000, 37000, 46000 at 10% / 12% = 12.61%.
+        for (i, amount) in [-120000, 39000, 30000, 21000, 37000, 46000]
+            .iter()
+            .enumerate()
+        {
+            s.set(CellAddr::new(0, i as u32), &amount.to_string());
+        }
+        s.set(CellAddr::parse("B1").unwrap(), "=MIRR(A1:A6,0.1,0.12)");
+        assert!((num(&s, "B1") - 0.12609413036590516).abs() < 1e-9);
+        // XNPV/XIRR over serial dates one year apart.
+        s.set(CellAddr::parse("C1").unwrap(), "-1000");
+        s.set(CellAddr::parse("C2").unwrap(), "1100");
+        s.set(CellAddr::parse("D1").unwrap(), "45000");
+        s.set(CellAddr::parse("D2").unwrap(), "45365");
+        s.set(CellAddr::parse("E1").unwrap(), "=XNPV(0.1,C1:C2,D1:D2)");
+        assert!(num(&s, "E1").abs() < 1e-9);
+        s.set(CellAddr::parse("E2").unwrap(), "=XIRR(C1:C2,D1:D2)");
+        assert!((num(&s, "E2") - 0.1).abs() < 1e-9);
+        // A date before the first date is #NUM! (explicit
+        // cells, since a reversed range normalises).
+        s.set(CellAddr::parse("F1").unwrap(), "45365");
+        s.set(CellAddr::parse("F2").unwrap(), "45000");
+        s.set(CellAddr::parse("E3").unwrap(), "=XNPV(0.1,C1:C2,F1:F2)");
+        assert_eq!(val(&s, "E3"), CellValue::Error("#NUM!".into()));
+        s.set(CellAddr::parse("E4").unwrap(), "=MIRR(C2:C2,0.1,0.12)");
+        assert_eq!(val(&s, "E4"), CellValue::Error("#DIV/0!".into()));
+    }
+
+    #[test]
     fn leap7_financial_family() {
         let mut s = Sheet::new("t");
         for (i, v) in ["-1000", "300", "400", "500"].iter().enumerate() {
@@ -6434,5 +14273,1273 @@ mod tests {
         assert!(s.clear_filter());
         assert_eq!(s.filter_counts(), (0, 0));
         assert!(!s.row_hidden(2));
+    }
+
+    #[test]
+    fn custom_filter_criteria_model_and_own_format() {
+        let mut s = Sheet::new("Data");
+        for (addr, v) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("A2", "North"),
+            ("B2", "10"),
+            ("A3", "South"),
+            ("B3", "20"),
+            ("A4", "Northwest"),
+            ("B4", "many"),
+            ("A5", "East"),
+            ("B5", "30"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        assert!(s.set_filter(AutoFilter {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("B5").unwrap(),
+            criteria: BTreeMap::new(),
+        }));
+        // Comparison: numeric only, text "many" never passes >15.
+        assert!(s.set_filter_column_text(1, ">15"));
+        assert!(s.row_hidden(1), "10 filtered out");
+        assert!(!s.row_hidden(2), "20 passes");
+        assert!(s.row_hidden(3), "text does not pass a numeric test");
+        assert!(!s.row_hidden(4));
+        assert_eq!(s.filter_counts(), (2, 4));
+        // Two criteria joined by AND, via the prompt spelling.
+        assert!(s.set_filter_column_text(1, ">=20 and <30"));
+        assert_eq!(s.filter_counts(), (1, 4));
+        assert!(!s.row_hidden(2));
+        // Text test on the other column combines (both must pass).
+        assert!(s.set_filter_column_text(0, "contains:north"));
+        assert_eq!(s.filter_counts(), (0, 4), "South/20 fails contains");
+        assert!(s.set_filter_column_text(1, ""));
+        assert_eq!(s.filter_counts(), (2, 4), "North + Northwest");
+        // Begins/ends/not-contains and label round trip.
+        let col = ColumnFilter::parse("begins:nor").unwrap();
+        assert_eq!(col.label(), "begins:nor");
+        assert!(ColumnFilter::parse("").is_none());
+        assert!(ColumnFilter::parse(">").is_none());
+        assert!(ColumnFilter::parse(">1 and North,South").is_none());
+        let values = ColumnFilter::parse("North,South,(blanks)").unwrap();
+        assert_eq!(values.label(), "North,South,(blanks)");
+        assert!(values.matches("", &CellValue::Empty));
+        // Own-format round trip keeps custom criteria + join.
+        assert!(s.set_filter_column_text(1, "<15 or >25"));
+        let text = s.to_own_format();
+        assert!(text.contains("filtercustom|0"), "{text}");
+        assert!(text.contains("filtercrit|<|15"), "{text}");
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(back.filter, s.filter);
+        assert_eq!(back.filter_counts(), s.filter_counts());
+        // Bounds: too many criteria / outside column refused.
+        assert!(!s.set_filter_custom(
+            9,
+            vec![CustomCriterion::new(FilterOp::GreaterThan, "1")],
+            true
+        ));
+        assert!(!s.set_filter_custom(0, Vec::new(), true));
+    }
+
+    #[test]
+    fn math_trig_text_info_family() {
+        let mut s = Sheet::new("t");
+        let cases: &[(&str, f64)] = &[
+            ("=SIN(PI()/2)", 1.0),
+            ("=COS(0)", 1.0),
+            ("=TAN(0)", 0.0),
+            ("=ASIN(1)", std::f64::consts::FRAC_PI_2),
+            ("=ACOS(1)", 0.0),
+            ("=ATAN(1)", std::f64::consts::FRAC_PI_4),
+            ("=ATAN2(1,1)", std::f64::consts::FRAC_PI_4),
+            ("=SINH(0)", 0.0),
+            ("=COSH(0)", 1.0),
+            ("=TANH(0)", 0.0),
+            ("=ASINH(0)", 0.0),
+            ("=ACOSH(1)", 0.0),
+            ("=ATANH(0)", 0.0),
+            ("=EXP(1)", std::f64::consts::E),
+            ("=LN(EXP(2))", 2.0),
+            ("=LOG(1000)", 3.0),
+            ("=LOG(8,2)", 3.0),
+            ("=LOG10(100)", 2.0),
+            ("=SQRTPI(1)", std::f64::consts::PI.sqrt()),
+            ("=DEGREES(PI())", 180.0),
+            ("=RADIANS(180)", std::f64::consts::PI),
+            ("=EVEN(1.5)", 2.0),
+            ("=EVEN(-1)", -2.0),
+            ("=EVEN(0)", 0.0),
+            ("=ODD(2)", 3.0),
+            ("=ODD(-2)", -3.0),
+            ("=ODD(0)", 1.0),
+            ("=MROUND(10,3)", 9.0),
+            ("=MROUND(-10,-3)", -9.0),
+            ("=QUOTIENT(-7,2)", -3.0),
+            ("=CEILING.MATH(4.1)", 5.0),
+            ("=CEILING.MATH(-4.1)", -4.0),
+            ("=CEILING.MATH(-4.1,1,1)", -5.0),
+            ("=FLOOR.MATH(4.9)", 4.0),
+            ("=FLOOR.MATH(-4.1,1,1)", -4.0),
+            ("=MOD(-3,2)", 1.0),
+            ("=MOD(3,-2)", -1.0),
+            ("=TYPE(1)", 1.0),
+            ("=TYPE(\"x\")", 2.0),
+            ("=TYPE(TRUE())", 4.0),
+            ("=N(TRUE())", 1.0),
+            ("=N(\"x\")", 0.0),
+            ("=ROW(B5)", 5.0),
+            ("=COLUMN(B5)", 2.0),
+            ("=ROWS(A1:C4)", 4.0),
+            ("=COLUMNS(A1:C4)", 3.0),
+            ("=CHOOSE(2,10,20,30)", 20.0),
+            ("=SWITCH(2,1,10,2,20,99)", 20.0),
+            ("=SWITCH(7,1,10,99)", 99.0),
+        ];
+        for (i, (formula, want)) in cases.iter().enumerate() {
+            let addr = CellAddr::new(0, i as u32);
+            s.set(addr, *formula);
+            match s.value(addr) {
+                CellValue::Number(n) => {
+                    assert!((n - want).abs() < 1e-9, "{formula} = {n}, want {want}")
+                }
+                other => panic!("{formula} = {other:?}"),
+            }
+        }
+        // Lazy branches: untaken errors never surface.
+        s.set(CellAddr::parse("B1").unwrap(), "=CHOOSE(1,5,1/0)");
+        assert_eq!(num(&s, "B1"), 5.0);
+        s.set(CellAddr::parse("B2").unwrap(), "=SWITCH(1,1,5,2,1/0)");
+        assert_eq!(num(&s, "B2"), 5.0);
+        s.set(
+            CellAddr::parse("B3").unwrap(),
+            "=XOR(TRUE(),FALSE(),TRUE())",
+        );
+        assert_eq!(val(&s, "B3"), CellValue::Bool(false));
+        s.set(CellAddr::parse("B4").unwrap(), "=TRUE()");
+        assert_eq!(val(&s, "B4"), CellValue::Bool(true));
+        s.set(CellAddr::parse("B5").unwrap(), "=ISREF(A1)");
+        assert_eq!(val(&s, "B5"), CellValue::Bool(true));
+        s.set(CellAddr::parse("B6").unwrap(), "=ISREF(1+1)");
+        assert_eq!(val(&s, "B6"), CellValue::Bool(false));
+        s.set(CellAddr::parse("C1").unwrap(), "=1+2");
+        s.set(CellAddr::parse("B7").unwrap(), "=ISFORMULA(C1)");
+        assert_eq!(val(&s, "B7"), CellValue::Bool(true));
+        s.set(CellAddr::parse("B8").unwrap(), "=FORMULATEXT(C1)");
+        assert_eq!(val(&s, "B8"), CellValue::Text("=1+2".into()));
+        s.set(CellAddr::parse("B9").unwrap(), "=FORMULATEXT(A100)");
+        assert_eq!(val(&s, "B9"), CellValue::Error("#N/A".into()));
+        let texts: &[(&str, &str)] = &[
+            ("=CONCATENATE(\"a\",1,\"b\")", "a1b"),
+            ("=T(\"x\")", "x"),
+            ("=T(5)", ""),
+            ("=ADDRESS(2,3)", "$C$2"),
+            ("=ADDRESS(2,3,4)", "C2"),
+            ("=ADDRESS(2,3,2)", "C$2"),
+            ("=ADDRESS(2,3,1,FALSE(),\"My Sheet\")", "'My Sheet'!R2C3"),
+            ("=FIXED(1234.567,2)", "1,234.57"),
+            ("=FIXED(1234.567,2,TRUE())", "1234.57"),
+            ("=FIXED(1234,-2)", "1,200"),
+            ("=DOLLAR(-1234.5)", "($1,234.50)"),
+            ("=DOLLAR(5,0)", "$5"),
+            ("=TEXT(0.1234,\"0.0%\")", "12.3%"),
+            ("=TEXT(1234.5,\"#,##0.00\")", "1,234.50"),
+            ("=TEXT(-5,\"0;(0)\")", "(5)"),
+            ("=TEXT(0,\"0;-0;\"\"zero\"\"\")", "zero"),
+            ("=TEXT(5,\"000\")", "005"),
+            ("=TEXT(DATE(2026,12,18),\"yyyy-mm-dd\")", "2026-12-18"),
+            ("=TEXT(DATE(2026,1,5),\"d-mmm-yy\")", "5-Jan-26"),
+            ("=TEXT(TIME(13,5,9),\"hh:mm:ss\")", "13:05:09"),
+            ("=TEXT(TIME(13,5,0),\"h:mm AM/PM\")", "1:05 PM"),
+            ("=TEXT(5,\"\"\"$\"\"0.00\")", "$5.00"),
+        ];
+        for (i, (formula, want)) in texts.iter().enumerate() {
+            let addr = CellAddr::new(3, i as u32);
+            s.set(addr, *formula);
+            assert_eq!(
+                s.value(addr),
+                CellValue::Text(want.to_string()),
+                "{formula}"
+            );
+        }
+        let errors: &[(&str, &str)] = &[
+            ("=ASIN(2)", "#NUM!"),
+            ("=LN(0)", "#NUM!"),
+            ("=LOG(10,1)", "#NUM!"),
+            ("=ATAN2(0,0)", "#DIV/0!"),
+            ("=MROUND(10,-3)", "#NUM!"),
+            ("=QUOTIENT(1,0)", "#DIV/0!"),
+            ("=CHOOSE(9,1)", "#VALUE!"),
+            ("=SWITCH(9,1,10)", "#N/A"),
+            ("=NA()", "#N/A"),
+            ("=ROW()", "#VALUE!"),
+            ("=TEXT(5,\"bogus\")", "#VALUE!"),
+            ("=ADDRESS(0,1)", "#VALUE!"),
+        ];
+        for (i, (formula, want)) in errors.iter().enumerate() {
+            let addr = CellAddr::new(4, i as u32);
+            s.set(addr, *formula);
+            assert_eq!(
+                s.value(addr),
+                CellValue::Error(want.to_string()),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_colour_dynamic_filters_model_and_own_format() {
+        let mut s = Sheet::new("Data");
+        // B: 10,20,20,40,text ; C: ISO dates; A fills vary.
+        for (addr, v) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("C1", "When"),
+            ("A2", "North"),
+            ("B2", "10"),
+            ("C2", "2026-12-18"),
+            ("A3", "South"),
+            ("B3", "20"),
+            ("C3", "2026-12-17"),
+            ("A4", "East"),
+            ("B4", "20"),
+            ("C4", "2026-11-30"),
+            ("A5", "West"),
+            ("B5", "40"),
+            ("C5", "2027-01-05"),
+            ("A6", "Central"),
+            ("B6", "many"),
+            ("C6", "not a date"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        let mut fmt = CellFormat::default();
+        fmt.fill = Some(0xFF0000);
+        s.set_format(CellAddr::parse("A2").unwrap(), fmt);
+        s.set_format(CellAddr::parse("A4").unwrap(), fmt);
+        fmt.fill = None;
+        fmt.ink = Some(0x0000FF);
+        s.set_format(CellAddr::parse("A3").unwrap(), fmt);
+        assert!(s.set_filter(AutoFilter {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("C6").unwrap(),
+            criteria: BTreeMap::new(),
+        }));
+        // Top 2 items: threshold 20, ties expand to 3 rows;
+        // text never passes.
+        assert!(s.set_filter_column_text(1, "top:2"));
+        assert_eq!(s.filter_counts(), (3, 5));
+        assert!(s.row_hidden(1) && s.row_hidden(5));
+        assert_eq!(s.hidden_rows(), vec![1, 5]);
+        // Bottom 50% of 4 numbers selects 2 (10 and one 20;
+        // tie at 20 expands to 3).
+        assert!(s.set_filter_column_text(1, "bottom:50%"));
+        assert_eq!(s.filter_counts(), (3, 5));
+        assert!(!s.row_hidden(1) && s.row_hidden(4));
+        // Bounds refused, prompt label round-trips.
+        assert!(ColumnFilter::parse("top:0").is_none());
+        assert!(ColumnFilter::parse("top:501").is_none());
+        assert!(ColumnFilter::parse("bottom:101%").is_none());
+        assert_eq!(ColumnFilter::parse("top:10%").unwrap().label(), "top:10%");
+        // Above average (avg 22.5): only 40. Below: 10,20,20.
+        assert!(s.set_filter_column_text(1, "above-average"));
+        assert_eq!(s.filter_counts(), (1, 5));
+        assert!(!s.row_hidden(4));
+        assert!(s.set_filter_column_text(1, "below-average"));
+        assert_eq!(s.filter_counts(), (3, 5));
+        assert!(s.set_filter_column_text(1, ""));
+        // Colour: fill red rows 2 and 4 (1-based data rows
+        // North/East); font blue is South; no-fill is rest.
+        assert_eq!(s.filter_colours(0, false), (vec![0xFF0000], true));
+        assert!(s.set_filter_column_text(0, "colour:FF0000"));
+        assert_eq!(s.filter_counts(), (2, 5));
+        assert!(s.set_filter_column_text(0, "fontcolour:0000FF"));
+        assert_eq!(s.filter_counts(), (1, 5));
+        assert!(!s.row_hidden(2), "South font blue");
+        assert!(s.set_filter_column_text(0, "colour:none"));
+        assert_eq!(s.filter_counts(), (3, 5));
+        assert!(ColumnFilter::parse("colour:XYZ").is_none());
+        assert!(s.set_filter_column_text(0, ""));
+        // Dynamic date kinds need an explicit reference.
+        assert!(ColumnFilter::parse("dynamic:today").is_none());
+        assert!(s.set_filter_column_text(2, "dynamic:today@2026-12-18"));
+        assert_eq!(s.filter_counts(), (1, 5));
+        assert!(!s.row_hidden(1));
+        assert!(s.set_filter_column_text(2, "dynamic:this-month@2026-12-18"));
+        assert_eq!(s.filter_counts(), (2, 5), "Dec 17+18");
+        assert!(s.set_filter_column_text(2, "dynamic:last-month@2026-12-18"));
+        assert_eq!(s.filter_counts(), (1, 5), "Nov 30");
+        assert!(s.set_filter_column_text(2, "dynamic:this-quarter@2026-12-18"));
+        assert_eq!(s.filter_counts(), (3, 5), "Q4: Nov+Dec");
+        assert!(s.set_filter_column_text(2, "dynamic:q1"));
+        assert_eq!(s.filter_counts(), (1, 5), "Jan 2027");
+        assert!(s.set_filter_column_text(2, "dynamic:m12"));
+        assert_eq!(s.filter_counts(), (2, 5));
+        assert!(s.set_filter_column_text(2, "dynamic:year-to-date@2026-12-18"));
+        assert_eq!(s.filter_counts(), (3, 5));
+        // Week bounds: 2026-12-18 is a Friday; Sun..Sat is
+        // Dec 13..19, so Dec 17+18 pass, Nov 30 does not.
+        assert!(s.set_filter_column_text(2, "dynamic:this-week@2026-12-18"));
+        assert_eq!(s.filter_counts(), (2, 5));
+        // Own-format round trip for all three forms at once.
+        assert!(s.set_filter_column_text(0, "colour:FF0000"));
+        assert!(s.set_filter_column_text(1, "top:2"));
+        assert!(s.set_filter_column_text(2, "dynamic:this-month@2026-12-18"));
+        let text = s.to_own_format();
+        assert!(text.contains("filtertop|2|0|0"), "{text}");
+        assert!(text.contains("filtercolour|ff0000|0"), "{text}");
+        assert!(text.contains("filterdynamic|this-month|"), "{text}");
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(back.filter, s.filter);
+        assert_eq!(back.filter_counts(), s.filter_counts());
+        assert_eq!(
+            back.filter.as_ref().unwrap().criteria[&2].label(),
+            "dynamic:this-month@2026-12-18"
+        );
+    }
+
+    #[test]
+    fn dynamic_filter_clock_reanchor() {
+        // Unix 2026-12-18T15:58:59Z -> serial for 2026-12-18;
+        // offset shifts the local day honestly.
+        let serial = unix_to_excel_serial(1_797_609_539, 0).unwrap();
+        assert_eq!(excel_serial_ymd(serial), (2026, 12, 18));
+        assert_eq!(
+            unix_to_excel_serial(1_797_609_539, 330).map(excel_serial_ymd),
+            Some((2026, 12, 18))
+        );
+        assert_eq!(unix_to_excel_serial(-2_600_000_000, 0), None);
+        // Bare dynamic:today needs the host anchor; explicit wins.
+        assert!(ColumnFilter::parse("dynamic:today").is_none());
+        let f = ColumnFilter::parse_at("dynamic:today", Some(serial)).unwrap();
+        assert_eq!(f.label(), "dynamic:today@2026-12-18");
+        let f = ColumnFilter::parse_at("dynamic:today@2026-01-01", Some(serial)).unwrap();
+        assert_eq!(f.label(), "dynamic:today@2026-01-01");
+        // Average kinds ignore a supplied anchor.
+        let f = ColumnFilter::parse_at("dynamic:above-average", Some(serial)).unwrap();
+        assert_eq!(f.label(), "dynamic:above-average");
+
+        let mut s = Sheet::new("Data");
+        for (addr, v) in [
+            ("A1", "When"),
+            ("B1", "Sales"),
+            ("A2", "2026-12-18"),
+            ("B2", "10"),
+            ("A3", "2026-11-30"),
+            ("B3", "20"),
+            ("A4", "2027-01-05"),
+            ("B4", "30"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        assert!(s.set_filter(AutoFilter {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("B4").unwrap(),
+            criteria: BTreeMap::new(),
+        }));
+        // Stale November anchor: this-month shows Nov row only.
+        assert!(s.set_filter_column_text(0, "dynamic:this-month@2026-11-15"));
+        assert_eq!(s.filter_counts(), (1, 3));
+        assert_eq!(s.stale_dynamic_filters(serial).len(), 1);
+        // Imported-bounds filter on B is stale too, then the
+        // re-anchor moves both; counts follow the new window.
+        assert!(s.set_filter_dynamic(
+            1,
+            DynamicFilter {
+                kind: DynamicFilterKind::ThisMonth,
+                reference_serial: None,
+                val: Some(1.0),
+                max_val: Some(2.0),
+            }
+        ));
+        let report = s.reanchor_dynamic_filters(serial);
+        assert_eq!(report.changed, 2);
+        assert_eq!(report.from_imported_bounds, 1);
+        assert!(s.stale_dynamic_filters(serial).is_empty());
+        // A=this-month Dec (row2), B=this-month over numbers
+        // 10/20/30 as serials in 1900: no row passes both.
+        assert_eq!(s.filter_counts(), (0, 3));
+        // Second re-anchor is a no-op and says so.
+        let report = s.reanchor_dynamic_filters(serial);
+        assert_eq!((report.changed, report.already_current), (0, 2));
+        // Clear B: December row visible again.
+        assert!(s.set_filter_column_text(1, ""));
+        assert_eq!(s.filter_counts(), (1, 3));
+        assert_eq!(
+            s.filter.as_ref().unwrap().criteria[&0].label(),
+            "dynamic:this-month@2026-12-18"
+        );
+        // Anchor age / stale primitives.
+        let d = s.filter.as_ref().unwrap().criteria[&0].dynamic.unwrap();
+        assert_eq!(d.anchor_age_days(serial + 31), Some(31));
+        assert!(d.is_stale(serial + 1));
+        assert!(!d.is_stale(serial));
+        assert!(d.reanchored(0).is_none());
+    }
+    #[test]
+    fn leap20_conditional_formatting_kinds_and_priority() {
+        let mut s = Sheet::new("CF");
+        for (addr, input) in [
+            ("A1", "10"),
+            ("A2", "200"),
+            ("A3", "200"),
+            ("A4", "5"),
+            ("B1", "done"),
+            ("B2", "pending"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), input);
+        }
+        let a = |x: &str| CellAddr::parse(x).unwrap();
+        // CellIs + duplicate + text + top + average + formula.
+        assert!(s.add_cf_rule(
+            CfRule::parse(">100 fill:FFC7CE ink:9C0006 bold", a("A1"), a("A4")).unwrap()
+        ));
+        assert!(s.add_cf_rule(CfRule::parse("duplicate fill:FFEB9C", a("A1"), a("A4")).unwrap()));
+        assert!(s.add_cf_rule(
+            CfRule::parse("contains:done fill:C6EFCE ink:006100", a("B1"), a("B2")).unwrap()
+        ));
+        assert!(s.add_cf_rule(CfRule::parse("top:1 fill:DDEBF7", a("A1"), a("A4")).unwrap()));
+        assert!(
+            s.add_cf_rule(CfRule::parse("formula:$A1>50 fill:FFF2CC", a("A1"), a("A4")).unwrap())
+        );
+        // A2: >100 wins fill/ink/bold; duplicate/top/formula
+        // also match but contribute nothing already set.
+        let fmt = s.effective_format(a("A2"));
+        assert_eq!(fmt.fill, Some(0xFFC7CE));
+        assert_eq!(fmt.ink, Some(0x9C0006));
+        assert!(fmt.bold);
+        assert_eq!(s.cf_matching_rules(a("A2")).len(), 4);
+        // A1 matches none; B1 matches text; B2 none.
+        assert_eq!(s.effective_format(a("A1")).fill, None);
+        assert_eq!(s.effective_format(a("B1")).fill, Some(0xC6EFCE));
+        assert_eq!(s.effective_format(a("B2")).fill, None);
+        // Between / average / unique on a fresh sheet.
+        let mut t = Sheet::new("T");
+        for (i, v) in ["1", "2", "3", "100"].iter().enumerate() {
+            t.set(CellAddr::new(0, i as u32), *v);
+        }
+        assert!(t.add_cf_rule(CfRule::parse("between 2 3 fill:111111", a("A1"), a("A4")).unwrap()));
+        assert!(
+            t.add_cf_rule(CfRule::parse("above-average fill:222222", a("A1"), a("A4")).unwrap())
+        );
+        assert!(t.add_cf_rule(CfRule::parse("unique ink:333333", a("A1"), a("A4")).unwrap()));
+        assert_eq!(t.effective_format(a("A2")).fill, Some(0x111111));
+        assert_eq!(t.effective_format(a("A4")).fill, Some(0x222222));
+        assert_eq!(t.effective_format(a("A1")).ink, Some(0x333333));
+        // Stop-if-true ends the cascade.
+        let mut u = Sheet::new("U");
+        u.set(a("A1"), "50");
+        assert!(u.add_cf_rule(CfRule::parse(">10 fill:AAAAAA stop", a("A1"), a("A1")).unwrap()));
+        assert!(u.add_cf_rule(CfRule::parse(">10 ink:BBBBBB", a("A1"), a("A1")).unwrap()));
+        assert_eq!(u.cf_matching_rules(a("A1")).len(), 1);
+        assert_eq!(u.effective_format(a("A1")).ink, None);
+        // Undo removes the last rule; clear-in-range counts.
+        assert!(u.undo());
+        assert_eq!(u.cf_rules.len(), 1);
+        assert_eq!(u.clear_cf_rules_in(a("A1"), a("A1")), 1);
+        assert!(u.cf_rules.is_empty());
+        // Own-format round trip keeps every kind + style.
+        let text = s.to_own_format();
+        assert!(text.contains("cf|"), "{text}");
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(back.cf_rules, s.cf_rules);
+        assert_eq!(back.effective_format(a("A2")).fill, Some(0xFFC7CE));
+        // Insert/delete row shifts rule ranges.
+        let mut v = Sheet::new("V");
+        v.set(a("A2"), "9");
+        assert!(v.add_cf_rule(CfRule::parse(">5 fill:123456", a("A2"), a("A3")).unwrap()));
+        v.insert_row(0);
+        assert_eq!(v.cf_rules[0].lo, a("A3"));
+        assert_eq!(v.effective_format(a("A3")).fill, Some(0x123456));
+        v.delete_row(0);
+        assert_eq!(v.cf_rules[0].lo, a("A2"));
+        // Bad prompt forms refuse.
+        assert!(CfRule::parse("frobnicate", a("A1"), a("A2")).is_none());
+        assert!(CfRule::parse("> fill:ZZZZZZ", a("A1"), a("A2")).is_none());
+        assert!(CfRule::parse("top:9999", a("A1"), a("A2")).is_none());
+    }
+
+    #[test]
+    fn leap21_visual_and_time_conditional_formatting() {
+        let a = |x: &str| CellAddr::parse(x).unwrap();
+        let mut s = Sheet::new("Visual");
+        for (i, v) in ["0", "50", "100"].iter().enumerate() {
+            s.set(CellAddr::new(0, i as u32), *v);
+        }
+        // 2-stop scale: endpoints exact, midpoint interpolated.
+        assert!(s.add_cf_rule(CfRule::parse("scale:000000-FFFFFF", a("A1"), a("A3")).unwrap()));
+        assert_eq!(s.effective_format(a("A1")).fill, Some(0x000000));
+        assert_eq!(s.effective_format(a("A3")).fill, Some(0xFFFFFF));
+        assert_eq!(s.effective_format(a("A2")).fill, Some(0x808080));
+        // 3-stop scale with percentile midpoint.
+        let mut t = Sheet::new("T3");
+        for (i, v) in ["0", "10", "20", "30", "100"].iter().enumerate() {
+            t.set(CellAddr::new(0, i as u32), *v);
+        }
+        assert!(
+            t.add_cf_rule(CfRule::parse("scale:FF0000-FFFF00-00FF00", a("A1"), a("A5")).unwrap())
+        );
+        assert_eq!(t.effective_format(a("A3")).fill, Some(0xFFFF00));
+        // Data bar fractions + hidevalue.
+        assert!(s.add_cf_rule(CfRule::parse("bar:638EC6", a("A1"), a("A3")).unwrap()));
+        assert_eq!(s.cf_visual(a("A1")).bar, Some((0.0, 0x638EC6, true)));
+        assert_eq!(s.cf_visual(a("A2")).bar.map(|b| b.0), Some(0.5));
+        assert_eq!(s.cf_visual(a("A3")).bar.map(|b| b.0), Some(1.0));
+        // Icon buckets by percent thresholds; reverse flips.
+        assert!(s.add_cf_rule(CfRule::parse("icons:3traffic", a("A1"), a("A3")).unwrap()));
+        assert_eq!(s.cf_visual(a("A1")).icon.as_ref().map(|i| i.1), Some(0));
+        assert_eq!(s.cf_visual(a("A2")).icon.as_ref().map(|i| i.1), Some(1));
+        assert_eq!(s.cf_visual(a("A3")).icon.as_ref().map(|i| i.1), Some(2));
+        assert!(s.cf_visual(a("A2")).label().contains("data bar 50%"));
+        let mut r = Sheet::new("R");
+        for (i, v) in ["0", "100"].iter().enumerate() {
+            r.set(CellAddr::new(0, i as u32), *v);
+        }
+        assert!(r.add_cf_rule(
+            CfRule::parse("icons:5quarters reverse hidevalue", a("A1"), a("A2")).unwrap()
+        ));
+        assert_eq!(
+            r.cf_visual(a("A2")).icon,
+            Some(("5Quarters".into(), 0, 5, false))
+        );
+        // Priority: an earlier CellIs fill beats the scale.
+        let mut p = Sheet::new("P");
+        for (i, v) in ["0", "100"].iter().enumerate() {
+            p.set(CellAddr::new(0, i as u32), *v);
+        }
+        assert!(p.add_cf_rule(CfRule::parse(">50 fill:123456", a("A1"), a("A2")).unwrap()));
+        assert!(p.add_cf_rule(CfRule::parse("scale:000000-FFFFFF", a("A1"), a("A2")).unwrap()));
+        assert_eq!(p.effective_format(a("A2")).fill, Some(0x123456));
+        assert_eq!(p.effective_format(a("A1")).fill, Some(0x000000));
+        // Time period: explicit anchor, ISO text + serials.
+        let mut d = Sheet::new("Dates");
+        d.set(a("A1"), "2026-12-18");
+        d.set(a("A2"), "2026-11-30");
+        d.set(a("A3"), "2026-12-25");
+        assert!(
+            CfRule::parse("time:today", a("A1"), a("A3")).is_none(),
+            "no anchor, no guess"
+        );
+        assert!(d.add_cf_rule(
+            CfRule::parse("time:this-month@2026-12-18 fill:C6EFCE", a("A1"), a("A3")).unwrap()
+        ));
+        assert_eq!(d.effective_format(a("A1")).fill, Some(0xC6EFCE));
+        assert_eq!(d.effective_format(a("A2")).fill, None);
+        assert_eq!(d.effective_format(a("A3")).fill, Some(0xC6EFCE));
+        // last7Days bounds + re-anchor moves the window.
+        let serial = cell_serial_day(&CellValue::Text("2026-12-18".into())).unwrap();
+        assert_eq!(
+            cf_time_period_bounds("last7Days", Some(serial)),
+            Some((serial - 6, serial))
+        );
+        assert_eq!(cf_time_period_bounds("today", None), None);
+        assert_eq!(d.reanchor_time_period_rules(serial + 40), 1);
+        assert_eq!(d.effective_format(a("A1")).fill, None);
+        // Own-format round trip for every new kind.
+        let text = s.to_own_format();
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(back.cf_rules, s.cf_rules);
+        assert_eq!(back.cf_visual(a("A2")), s.cf_visual(a("A2")));
+        let dtext = d.to_own_format();
+        assert_eq!(Sheet::from_own_format(&dtext).unwrap().cf_rules, d.cf_rules);
+        // Bad forms refuse.
+        assert!(CfRule::parse("scale:FF0000", a("A1"), a("A2")).is_none());
+        assert!(CfRule::parse("bar:ZZZZZZ", a("A1"), a("A2")).is_none());
+        assert!(CfRule::parse("icons:9bogus", a("A1"), a("A2")).is_none());
+        assert!(CfRule::parse("time:someday@2026-12-18", a("A1"), a("A2")).is_none());
+        // Threshold encode/decode.
+        for th in [
+            CfThreshold::min(),
+            CfThreshold::percent(33.5),
+            CfThreshold::num(-2.0),
+        ] {
+            assert_eq!(CfThreshold::decode(&th.encode()), Some(th));
+        }
+        assert!(CfThreshold::decode("percent:101").is_none());
+    }
+
+    #[test]
+    fn leap22_data_validation_kinds_and_entry_check() {
+        let mut sheet = Sheet::new("Data");
+        let a1 = CellAddr::parse("A1").unwrap();
+        let a3 = CellAddr::parse("A3").unwrap();
+        assert!(sheet.add_dv_rule(DvRule::parse("whole between 1 10", a1, a3).unwrap()));
+        sheet.set(a1, "5");
+        sheet.set(CellAddr::parse("A2").unwrap(), "11");
+        sheet.set(a3, "2.5");
+        // A2 out of range, A3 not whole.
+        let (invalid, total) = sheet.dv_invalid_cells(10);
+        assert_eq!(total, 2);
+        assert_eq!(invalid.len(), 2);
+        // Entry check: literal judged, formula not, blank passes.
+        assert!(sheet.dv_check_input(a1, "7").is_none());
+        assert!(sheet.dv_check_input(a1, "70").is_some());
+        assert!(sheet.dv_check_input(a1, "=70").is_none());
+        assert!(sheet.dv_check_input(a1, "").is_none());
+        assert!(sheet.dv_check_input(a1, "text").is_some());
+
+        // List + no-blank + warning style.
+        let b1 = CellAddr::parse("B1").unwrap();
+        let rule = DvRule::parse(
+            "list:Red,Green,Blue no-blank warn msg:Pick_a_colour",
+            b1,
+            b1,
+        )
+        .unwrap();
+        assert_eq!(rule.error_style, DvErrorStyle::Warning);
+        assert_eq!(rule.error_message, "Pick a colour");
+        assert!(sheet.add_dv_rule(rule));
+        assert!(sheet.dv_check_input(b1, "green").is_none());
+        assert!(sheet.dv_check_input(b1, "Purple").is_some());
+        assert!(
+            sheet.dv_check_input(b1, "").is_some(),
+            "no-blank rejects blank"
+        );
+
+        // List range source, date, text length, custom.
+        sheet.set(CellAddr::parse("F1").unwrap(), "North");
+        sheet.set(CellAddr::parse("F2").unwrap(), "South");
+        let c1 = CellAddr::parse("C1").unwrap();
+        assert!(sheet.add_dv_rule(DvRule::parse("list:$F$1:$F$2", c1, c1).unwrap()));
+        assert!(sheet.dv_check_input(c1, "South").is_none());
+        assert!(sheet.dv_check_input(c1, "East").is_some());
+        let d1 = CellAddr::parse("D1").unwrap();
+        assert!(sheet.add_dv_rule(DvRule::parse("date >=2026-01-01", d1, d1).unwrap()));
+        assert!(sheet.dv_check_input(d1, "2026-12-18").is_none());
+        assert!(sheet.dv_check_input(d1, "2025-12-31").is_some());
+        let e1 = CellAddr::parse("E1").unwrap();
+        assert!(sheet.add_dv_rule(DvRule::parse("textlen <=3", e1, e1).unwrap()));
+        assert!(sheet.dv_check_input(e1, "abc").is_none());
+        assert!(sheet.dv_check_input(e1, "abcd").is_some());
+        let g1 = CellAddr::parse("G1").unwrap();
+        assert!(sheet.add_dv_rule(DvRule::parse("custom:$A1>0", g1, g1).unwrap()));
+        assert!(sheet
+            .dv_violation(g1, Some(&CellValue::Number(1.0)))
+            .is_none());
+        // Bad prompts refuse.
+        assert!(DvRule::parse("whole between 1", a1, a1).is_none());
+        assert!(DvRule::parse("bogus >1", a1, a1).is_none());
+        assert!(DvRule::parse("list:", a1, a1).is_none());
+    }
+
+    #[test]
+    fn leap22_dv_own_format_undo_and_row_shift() {
+        let mut sheet = Sheet::new("Data");
+        let a2 = CellAddr::parse("A2").unwrap();
+        let a4 = CellAddr::parse("A4").unwrap();
+        assert!(sheet.add_dv_rule(
+            DvRule::parse("decimal >0 no-blank info msg:Positive_only", a2, a4).unwrap()
+        ));
+        assert!(sheet.add_dv_rule(
+            DvRule::parse(
+                "list:Yes,No",
+                CellAddr::parse("B2").unwrap(),
+                CellAddr::parse("B2").unwrap()
+            )
+            .unwrap()
+        ));
+        let back = Sheet::from_own_format(&sheet.to_own_format()).unwrap();
+        assert_eq!(back.dv_rules, sheet.dv_rules);
+        // Undo removes the last rule, redo restores it.
+        assert!(sheet.undo());
+        assert_eq!(sheet.dv_rules.len(), 1);
+        assert!(sheet.redo());
+        assert_eq!(sheet.dv_rules.len(), 2);
+        // Insert row above shifts rule ranges.
+        sheet.insert_row(0);
+        assert_eq!(sheet.dv_rules[0].lo, CellAddr::parse("A3").unwrap());
+        assert_eq!(sheet.dv_rules[0].hi, CellAddr::parse("A5").unwrap());
+        // Delete the rule's only row removes a single-row rule.
+        sheet.delete_row(2);
+        assert_eq!(sheet.dv_rules.len(), 1, "{:?}", sheet.dv_rules);
+        // Clear intersecting.
+        assert_eq!(
+            sheet.clear_dv_rules_in(CellAddr::new(0, 0), CellAddr::new(9, 9)),
+            1
+        );
+        assert!(sheet.dv_rules.is_empty());
+    }
+
+    fn addr(s: &str) -> CellAddr {
+        CellAddr::parse(s).unwrap()
+    }
+
+    #[test]
+    fn leap23_cross_sheet_refs_ranges_and_names() {
+        let mut data = Sheet::new("Data");
+        data.set(addr("A1"), "10");
+        data.set(addr("A2"), "20");
+        data.set(addr("A3"), "30");
+        data.define_name("Amounts", addr("A1"), addr("A3")).unwrap();
+        let mut calc = Sheet::new("Calc");
+        calc.set(addr("A1"), "=Data!A1+Data!A2");
+        calc.set(addr("A2"), "=SUM(Data!A1:A3)");
+        calc.set(addr("A3"), "=SUM(Data!Amounts)");
+        calc.set(addr("A4"), "=SUM(Data!A1:Data!A3)");
+        calc.set(addr("A5"), "=VLOOKUP(20,Data!A1:A3,1,FALSE)");
+        calc.set(addr("A6"), "=INDEX(Data!A1:A3,3)");
+        calc.set(addr("A7"), "=Calc!A1*2");
+        // Unlinked single-sheet recalc: honest #REF!, not zero.
+        assert_eq!(calc.display(addr("A1")), "#REF!");
+        let mut sheets = vec![data, calc];
+        let report = recalc_workbook(&mut sheets);
+        assert!(report.missing_sheets.is_empty(), "{report:?}");
+        assert!(report.cycle_cells.is_empty(), "{report:?}");
+        let calc = &sheets[1];
+        assert_eq!(calc.display(addr("A1")), "30");
+        assert_eq!(calc.display(addr("A2")), "60");
+        assert_eq!(calc.display(addr("A3")), "60");
+        assert_eq!(calc.display(addr("A4")), "60");
+        assert_eq!(calc.display(addr("A5")), "20");
+        assert_eq!(calc.display(addr("A6")), "30");
+        assert_eq!(calc.display(addr("A7")), "60");
+        // Edit the source sheet: dependents refresh on recalc.
+        sheets[0].set(addr("A1"), "100");
+        recalc_workbook(&mut sheets);
+        assert_eq!(sheets[1].display(addr("A1")), "120");
+        assert_eq!(sheets[1].display(addr("A2")), "150");
+    }
+
+    #[test]
+    fn leap23_quoted_sheet_and_3d_range() {
+        let mut jan = Sheet::new("Jan");
+        jan.set(addr("A1"), "1");
+        let mut feb = Sheet::new("Feb");
+        feb.set(addr("A1"), "2");
+        let mut my = Sheet::new("My Sheet");
+        my.set(addr("A1"), "40");
+        let mut total = Sheet::new("Total");
+        total.set(addr("A1"), "=SUM(Jan:Feb!A1)");
+        total.set(addr("A2"), "='My Sheet'!A1+2");
+        total.set(addr("A3"), "=SUM(Feb:Jan!A1)");
+        total.set(addr("A4"), "=SUM(Jan:Nope!A1)");
+        let mut sheets = vec![jan, feb, my, total];
+        let report = recalc_workbook(&mut sheets);
+        assert_eq!(report.missing_sheets, vec!["Nope".to_string()]);
+        let total = &sheets[3];
+        assert_eq!(total.display(addr("A1")), "3");
+        assert_eq!(total.display(addr("A2")), "42");
+        assert_eq!(total.display(addr("A3")), "3");
+        assert_eq!(total.display(addr("A4")), "#REF!");
+    }
+
+    #[test]
+    fn leap23_cross_sheet_cycle_and_missing_sheet() {
+        let mut a = Sheet::new("A");
+        a.set(addr("A1"), "=B!A1+1");
+        a.set(addr("A2"), "=Ghost!A1");
+        let mut b = Sheet::new("B");
+        b.set(addr("A1"), "=A!A1+1");
+        b.set(addr("A2"), "=A!A1*2");
+        let mut sheets = vec![a, b];
+        let report = recalc_workbook(&mut sheets);
+        assert_eq!(report.cycle_cells.len(), 2, "{report:?}");
+        assert_eq!(report.missing_sheets, vec!["Ghost".to_string()]);
+        assert_eq!(sheets[0].display(addr("A1")), "#CYCLE!");
+        assert_eq!(sheets[1].display(addr("A1")), "#CYCLE!");
+        // Dependent of a cycle cell propagates the error.
+        assert_eq!(sheets[1].display(addr("A2")), "#CYCLE!");
+        assert_eq!(sheets[0].display(addr("A2")), "#REF!");
+    }
+
+    #[test]
+    fn leap23_chain_across_three_sheets_converges() {
+        let mut a = Sheet::new("A");
+        a.set(addr("A1"), "5");
+        let mut b = Sheet::new("B");
+        b.set(addr("A1"), "=A!A1*2");
+        let mut c = Sheet::new("C");
+        c.set(addr("A1"), "=B!A1+1");
+        // Reverse order: fixpoint rounds must still converge.
+        let mut sheets = vec![c, b, a];
+        let report = recalc_workbook(&mut sheets);
+        assert!(report.rounds >= 2, "{report:?}");
+        assert_eq!(sheets[0].display(addr("A1")), "11");
+        assert_eq!(sheets[1].display(addr("A1")), "10");
+    }
+
+    #[test]
+    fn leap23_insert_row_does_not_move_cross_sheet_refs() {
+        let mut s = Sheet::new("Calc");
+        s.set(addr("A5"), "=Data!A1+A1");
+        s.set(addr("A6"), "=SUM(Sheet1:Sheet3!A1)");
+        s.insert_row(0);
+        assert_eq!(s.input(addr("A6")), "=Data!A1+A2");
+        assert_eq!(s.input(addr("A7")), "=SUM(Sheet1:Sheet3!A1)");
+        // Copy translation shifts relative cross-sheet refs.
+        assert_eq!(
+            translate_formula("Data!A1+'My Sheet'!B2", 1, 1),
+            "Data!B2+'My Sheet'!C3"
+        );
+        assert_eq!(
+            translate_formula("SUM(Jan:Feb!A1)", 0, 1),
+            "SUM(Jan:Feb!A2)"
+        );
+    }
+
+    #[test]
+    fn leap23_own_format_round_trips_cross_sheet_formulas() {
+        let mut data = Sheet::new("Data");
+        data.set(addr("A1"), "7");
+        let mut calc = Sheet::new("Calc");
+        calc.set(addr("A1"), "=Data!A1*3");
+        let text = Sheet::workbook_to_own_format(&[data, calc], 1);
+        let (mut sheets, active) = Sheet::workbook_from_own_format(&text).unwrap();
+        assert_eq!(active, 1);
+        recalc_workbook(&mut sheets);
+        assert_eq!(sheets[1].display(addr("A1")), "21");
+    }
+
+    fn spill_sheet() -> Sheet {
+        let mut s = Sheet::new("Data");
+        for (addr, input) in [
+            ("A1", "30"),
+            ("A2", "10"),
+            ("A3", "20"),
+            ("A4", "10"),
+            ("B1", "East"),
+            ("B2", "West"),
+            ("B3", "East"),
+            ("B4", "West"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), input);
+        }
+        s
+    }
+
+    #[test]
+    fn spill_sort_unique_filter_land_as_ghosts() {
+        let mut s = spill_sheet();
+        s.set(CellAddr::parse("D1").unwrap(), "=SORT(A1:A4)");
+        assert_eq!(s.display(CellAddr::parse("D1").unwrap()), "10");
+        assert_eq!(s.display(CellAddr::parse("D2").unwrap()), "10");
+        assert_eq!(s.display(CellAddr::parse("D4").unwrap()), "30");
+        assert!(s.is_spill_ghost(CellAddr::parse("D2").unwrap()));
+        assert_eq!(s.input(CellAddr::parse("D2").unwrap()), "");
+        let info = s.spill_at(CellAddr::parse("D3").unwrap()).unwrap();
+        assert!(info.landed() && info.rows == 4 && info.cols == 1);
+        s.set(CellAddr::parse("E1").unwrap(), "=UNIQUE(B1:B4)");
+        assert_eq!(s.display(CellAddr::parse("E1").unwrap()), "East");
+        assert_eq!(s.display(CellAddr::parse("E2").unwrap()), "West");
+        s.set(
+            CellAddr::parse("F1").unwrap(),
+            "=FILTER(A1:A4,B1:B4=\"East\")",
+        );
+        assert_eq!(s.display(CellAddr::parse("F1").unwrap()), "30");
+        assert_eq!(s.display(CellAddr::parse("F2").unwrap()), "20");
+        // No match is #CALC! at the anchor, if_empty rescues.
+        s.set(
+            CellAddr::parse("G1").unwrap(),
+            "=FILTER(A1:A4,B1:B4=\"North\")",
+        );
+        assert_eq!(s.display(CellAddr::parse("G1").unwrap()), "#CALC!");
+        s.set(
+            CellAddr::parse("G1").unwrap(),
+            "=FILTER(A1:A4,B1:B4=\"North\",\"none\")",
+        );
+        assert_eq!(s.display(CellAddr::parse("G1").unwrap()), "none");
+        // Editing source data re-spills.
+        s.set(CellAddr::parse("A2").unwrap(), "5");
+        assert_eq!(s.display(CellAddr::parse("D1").unwrap()), "5");
+    }
+
+    #[test]
+    fn spill_obstruction_is_spill_error_and_recovers() {
+        let mut s = spill_sheet();
+        s.set(CellAddr::parse("D2").unwrap(), "blocker");
+        s.set(CellAddr::parse("D1").unwrap(), "=SORT(A1:A4)");
+        assert_eq!(s.display(CellAddr::parse("D1").unwrap()), "#SPILL!");
+        let info = s.spill_at(CellAddr::parse("D1").unwrap()).unwrap();
+        assert_eq!(info.obstructed_by, vec![CellAddr::parse("D2").unwrap()]);
+        assert!(!s.is_spill_ghost(CellAddr::parse("D3").unwrap()));
+        // Clearing the blocker lands the spill again.
+        s.set(CellAddr::parse("D2").unwrap(), "");
+        assert_eq!(s.display(CellAddr::parse("D1").unwrap()), "10");
+        assert_eq!(s.display(CellAddr::parse("D2").unwrap()), "10");
+        // Typing into a ghost obstructs.
+        s.set(CellAddr::parse("D3").unwrap(), "mine");
+        assert_eq!(s.display(CellAddr::parse("D1").unwrap()), "#SPILL!");
+        assert_eq!(s.display(CellAddr::parse("D3").unwrap()), "mine");
+        // A stored formula inside another spill's rectangle
+        // obstructs it (Excel semantics); its own spill lands.
+        let mut s = spill_sheet();
+        s.set(CellAddr::parse("D1").unwrap(), "=SEQUENCE(3)");
+        s.set(CellAddr::parse("D2").unwrap(), "=SEQUENCE(3)");
+        assert_eq!(s.display(CellAddr::parse("D1").unwrap()), "#SPILL!");
+        assert_eq!(s.display(CellAddr::parse("D2").unwrap()), "1");
+        assert_eq!(s.display(CellAddr::parse("D4").unwrap()), "3");
+    }
+
+    #[test]
+    fn spill_ref_and_composition() {
+        let mut s = spill_sheet();
+        s.set(CellAddr::parse("D1").unwrap(), "=SORT(A1:A4)");
+        s.set(CellAddr::parse("F1").unwrap(), "=SUM(D1#)");
+        assert_eq!(s.display(CellAddr::parse("F1").unwrap()), "70");
+        s.set(CellAddr::parse("F2").unwrap(), "=ROWS(D1#)");
+        assert_eq!(s.display(CellAddr::parse("F2").unwrap()), "4");
+        s.set(CellAddr::parse("F3").unwrap(), "=SUM(SORT(A1:A4))");
+        assert_eq!(s.display(CellAddr::parse("F3").unwrap()), "70");
+        s.set(CellAddr::parse("F4").unwrap(), "=SUM(UNIQUE(A1:A4))");
+        assert_eq!(s.display(CellAddr::parse("F4").unwrap()), "60");
+        // A spill feeding a spill.
+        s.set(CellAddr::parse("H1").unwrap(), "=TAKE(D1#,2)");
+        assert_eq!(s.display(CellAddr::parse("H1").unwrap()), "10");
+        assert_eq!(s.display(CellAddr::parse("H2").unwrap()), "10");
+        // No spill at the anchor is #REF!.
+        s.set(CellAddr::parse("F5").unwrap(), "=SUM(A1#)");
+        assert_eq!(s.display(CellAddr::parse("F5").unwrap()), "#REF!");
+        // Ghost cells read as values in ordinary formulas.
+        s.set(CellAddr::parse("F6").unwrap(), "=D4+1");
+        assert_eq!(s.display(CellAddr::parse("F6").unwrap()), "31");
+    }
+
+    #[test]
+    fn spill_broadcast_and_elementwise() {
+        let mut s = spill_sheet();
+        s.set(CellAddr::parse("D1").unwrap(), "=A1:A4*2");
+        assert_eq!(s.display(CellAddr::parse("D1").unwrap()), "60");
+        assert_eq!(s.display(CellAddr::parse("D4").unwrap()), "20");
+        s.set(
+            CellAddr::parse("E1").unwrap(),
+            "=IF(A1:A4>=20,\"big\",\"small\")",
+        );
+        assert_eq!(s.display(CellAddr::parse("E1").unwrap()), "big");
+        assert_eq!(s.display(CellAddr::parse("E2").unwrap()), "small");
+        s.set(CellAddr::parse("F1").unwrap(), "=ABS(A1:A4-15)");
+        assert_eq!(s.display(CellAddr::parse("F1").unwrap()), "15");
+        assert_eq!(s.display(CellAddr::parse("F2").unwrap()), "5");
+        // Arithmetic over a spill result broadcasts and spills.
+        s.set(CellAddr::parse("G1").unwrap(), "=SORT(A1:A4)+1");
+        assert_eq!(s.display(CellAddr::parse("G1").unwrap()), "11");
+        assert_eq!(s.display(CellAddr::parse("G4").unwrap()), "31");
+        // Text functions broadcast elementwise too.
+        s.set(CellAddr::parse("H1").unwrap(), "=LEFT(SORT(A1:A4),1)");
+        assert_eq!(s.display(CellAddr::parse("H1").unwrap()), "1");
+        assert_eq!(s.display(CellAddr::parse("H4").unwrap()), "3");
+        // A spill in a scalar branch is #VALUE! (no implicit
+        // intersection).
+        s.set(CellAddr::parse("I1").unwrap(), "=CHOOSE(1,SORT(A1:A4))");
+        assert_eq!(s.display(CellAddr::parse("I1").unwrap()), "#VALUE!");
+        // Mismatched broadcast refuses.
+        s.set(CellAddr::parse("H2").unwrap(), "=A1:A4+B1:B2");
+        assert_eq!(s.display(CellAddr::parse("H2").unwrap()), "#VALUE!");
+    }
+
+    #[test]
+    fn spill_index_xlookup_mode_mult_textsplit() {
+        let mut s = spill_sheet();
+        s.set(CellAddr::parse("D1").unwrap(), "=INDEX(A1:B4,0,2)");
+        assert_eq!(s.display(CellAddr::parse("D1").unwrap()), "East");
+        assert_eq!(s.display(CellAddr::parse("D4").unwrap()), "West");
+        s.set(CellAddr::parse("E1").unwrap(), "=INDEX(A1:B4,2)");
+        assert_eq!(s.display(CellAddr::parse("E1").unwrap()), "10");
+        assert_eq!(s.display(CellAddr::parse("F1").unwrap()), "West");
+        // Multi-column XLOOKUP return spills the matched row.
+        s.set(CellAddr::parse("D6").unwrap(), "=XLOOKUP(20,A1:A4,A1:B4)");
+        assert_eq!(s.display(CellAddr::parse("D6").unwrap()), "20");
+        assert_eq!(s.display(CellAddr::parse("E6").unwrap()), "East");
+        s.set(CellAddr::parse("D7").unwrap(), "=MODE.MULT(A1:A4)");
+        assert_eq!(s.display(CellAddr::parse("D7").unwrap()), "10");
+        s.set(
+            CellAddr::parse("D9").unwrap(),
+            "=TEXTSPLIT(\"a,b;c,d\",\",\",\";\")",
+        );
+        assert_eq!(s.display(CellAddr::parse("D9").unwrap()), "a");
+        assert_eq!(s.display(CellAddr::parse("E10").unwrap()), "d");
+        s.set(CellAddr::parse("D12").unwrap(), "=SEQUENCE(2,3,10,5)");
+        assert_eq!(s.display(CellAddr::parse("F13").unwrap()), "35");
+        s.set(
+            CellAddr::parse("D15").unwrap(),
+            "=HSTACK(UNIQUE(B1:B4),SEQUENCE(2))",
+        );
+        assert_eq!(s.display(CellAddr::parse("E16").unwrap()), "2");
+    }
+
+    #[test]
+    fn swoop_d_linest_logest_growth_matrix_spills() {
+        let mut s = Sheet::new("Reg");
+        // y = 2*x1 + 3*x2 + 1 in A:C; exponential in E:F.
+        for (addr, v) in [
+            ("A1", "3"),
+            ("A2", "4"),
+            ("A3", "6"),
+            ("A4", "8"),
+            ("A5", "9"),
+            ("B1", "1"),
+            ("B2", "0"),
+            ("B3", "1"),
+            ("B4", "2"),
+            ("B5", "1"),
+            ("C1", "0"),
+            ("C2", "1"),
+            ("C3", "1"),
+            ("C4", "1"),
+            ("C5", "2"),
+            ("E1", "2"),
+            ("E2", "6"),
+            ("E3", "18"),
+            ("E4", "54"),
+            ("F1", "0"),
+            ("F2", "1"),
+            ("F3", "2"),
+            ("F4", "3"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        // LINEST stats block spills 5x3: m2, m1, b / se / r2...
+        s.set(
+            CellAddr::parse("H1").unwrap(),
+            "=LINEST(A1:A5,B1:C5,TRUE,TRUE)",
+        );
+        assert_eq!(s.display(CellAddr::parse("H1").unwrap()), "3");
+        assert_eq!(s.display(CellAddr::parse("I1").unwrap()), "2");
+        assert_eq!(s.display(CellAddr::parse("J1").unwrap()), "1");
+        assert_eq!(s.display(CellAddr::parse("H3").unwrap()), "1");
+        assert_eq!(s.display(CellAddr::parse("J3").unwrap()), "#N/A");
+        assert!(s.is_spill_ghost(CellAddr::parse("H2").unwrap()));
+        // INDEX over LINEST picks one coefficient.
+        s.set(
+            CellAddr::parse("H7").unwrap(),
+            "=INDEX(LINEST(A1:A5,B1:C5),1,2)",
+        );
+        assert_eq!(s.display(CellAddr::parse("H7").unwrap()), "2");
+        // Multi-variable TREND + LOGEST/GROWTH.
+        s.set(CellAddr::parse("H8").unwrap(), "=TREND(A1:A5,B1:C5,B3:C3)");
+        assert_eq!(s.display(CellAddr::parse("H8").unwrap()), "6");
+        s.set(CellAddr::parse("H9").unwrap(), "=LOGEST(E1:E4,F1:F4)");
+        assert_eq!(s.display(CellAddr::parse("H9").unwrap()), "3");
+        assert_eq!(s.display(CellAddr::parse("I9").unwrap()), "2");
+        s.set(CellAddr::parse("H10").unwrap(), "=GROWTH(E1:E4,F1:F4,4)");
+        assert_eq!(s.display(CellAddr::parse("H10").unwrap()), "162");
+        // Matrix family.
+        s.set(
+            CellAddr::parse("H12").unwrap(),
+            "=MMULT(SEQUENCE(2,2),SEQUENCE(2,2))",
+        );
+        assert_eq!(s.display(CellAddr::parse("H12").unwrap()), "7");
+        assert_eq!(s.display(CellAddr::parse("I13").unwrap()), "22");
+        s.set(CellAddr::parse("H14").unwrap(), "=MDETERM(SEQUENCE(2,2))");
+        assert_eq!(s.display(CellAddr::parse("H14").unwrap()), "-2");
+        s.set(CellAddr::parse("H15").unwrap(), "=MINVERSE(SEQUENCE(2,2))");
+        assert_eq!(s.display(CellAddr::parse("H15").unwrap()), "-2");
+        assert_eq!(s.display(CellAddr::parse("H16").unwrap()), "1.5");
+        // Errors stay honest in-cell.
+        s.set(CellAddr::parse("H18").unwrap(), "=LINEST(A1:A5,B1:B4)");
+        assert_eq!(s.display(CellAddr::parse("H18").unwrap()), "#REF!");
+        s.set(CellAddr::parse("H19").unwrap(), "=LOGEST(A1:A5,B1:B5)");
+        assert_ne!(s.display(CellAddr::parse("H19").unwrap()), "#NUM!");
+    }
+
+    #[test]
+    fn spill_own_format_round_trip_rebuilds() {
+        let mut s = spill_sheet();
+        s.set(CellAddr::parse("D1").unwrap(), "=SORT(A1:A4)");
+        let text = s.to_own_format();
+        // Ghosts are not persisted; the anchor formula is.
+        assert!(text.contains("=SORT(A1:A4)"), "{text}");
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(back.display(CellAddr::parse("D4").unwrap()), "30");
+        assert!(back.is_spill_ghost(CellAddr::parse("D2").unwrap()));
+    }
+
+    #[test]
+    fn array_constants_aggregate_and_paired() {
+        let mut s = Sheet::new("t");
+        for (addr, formula, want) in [
+            ("A1", "=SUM({1,2;3,4})", 10.0),
+            ("A2", "=SUM({1;2;3})", 6.0),
+            ("A3", "=AVERAGE({2,4;6,8})", 5.0),
+            ("A4", "=SUMPRODUCT({1,2},{3,4})", 11.0),
+            ("A5", "=SUMXMY2({1,2},{3,4})", 8.0),
+            ("A6", "=SUM({-1,50%,+2})", 1.5),
+            // Semicolon still separates arguments outside braces.
+            ("A7", "=SUM(1;2)", 3.0),
+            ("A8", "=SUM({1;2};10)", 13.0),
+            ("A9", "=COUNT({1,\"x\",TRUE})", 1.0),
+            ("A10", "=ROWS({1,2;3,4})+COLUMNS({1,2;3,4})", 4.0),
+            ("A11", "=COUNTIFS({1,2;3,4},\">2\")", 2.0),
+            ("A12", "=MDETERM({1,2;3,4})", -2.0),
+            (
+                "A13",
+                "=DSUM({\"k\",\"v\";\"a\",1;\"a\",2;\"b\",4},\"v\",{\"k\";\"a\"})",
+                3.0,
+            ),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            assert_eq!(num(&s, addr), want, "{formula}");
+        }
+    }
+
+    #[test]
+    fn array_constants_spill_and_broadcast() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("A1").unwrap(), "={1,2;3,4}");
+        assert_eq!(num(&s, "A1"), 1.0);
+        assert_eq!(num(&s, "B1"), 2.0);
+        assert_eq!(num(&s, "A2"), 3.0);
+        assert_eq!(num(&s, "B2"), 4.0);
+        assert!(s.is_spill_ghost(CellAddr::parse("B2").unwrap()));
+        // Broadcast: column + row makes a 2x2 grid.
+        s.set(CellAddr::parse("D1").unwrap(), "={1;2}+{10,20}");
+        assert_eq!(num(&s, "D1"), 11.0);
+        assert_eq!(num(&s, "E1"), 21.0);
+        assert_eq!(num(&s, "D2"), 12.0);
+        assert_eq!(num(&s, "E2"), 22.0);
+        // Elementwise function and comparison spill.
+        s.set(CellAddr::parse("A4").unwrap(), "=ABS({-1,2})");
+        assert_eq!(num(&s, "A4"), 1.0);
+        assert_eq!(num(&s, "B4"), 2.0);
+        s.set(CellAddr::parse("A6").unwrap(), "=IF({1,2}>1,\"y\",\"n\")");
+        assert_eq!(val(&s, "A6"), CellValue::Text("n".into()));
+        assert_eq!(val(&s, "B6"), CellValue::Text("y".into()));
+        // Matrix product over constants spills.
+        s.set(
+            CellAddr::parse("D4").unwrap(),
+            "=MMULT({1,2;3,4},{5,6;7,8})",
+        );
+        assert_eq!(num(&s, "D4"), 19.0);
+        assert_eq!(num(&s, "E5"), 50.0);
+        // Obstructed bare array is #SPILL!, like any spill.
+        s.set(CellAddr::parse("A9").unwrap(), "={1,2}");
+        s.set(CellAddr::parse("B9").unwrap(), "taken");
+        assert_eq!(val(&s, "A9"), CellValue::Error("#SPILL!".into()));
+        // Own format keeps the anchor formula; ghosts rebuild.
+        let text = s.to_own_format();
+        assert!(text.contains("={1,2;3,4}"), "{text}");
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(num(&back, "B2"), 4.0);
+    }
+
+    #[test]
+    fn array_constants_lookups_and_scalar_index() {
+        let mut s = Sheet::new("t");
+        s.set(
+            CellAddr::parse("A1").unwrap(),
+            "=VLOOKUP(7,{0,\"low\";5,\"mid\";10,\"high\"},2,TRUE)",
+        );
+        assert_eq!(val(&s, "A1"), CellValue::Text("mid".into()));
+        s.set(
+            CellAddr::parse("A2").unwrap(),
+            "=VLOOKUP(\"b\",{\"a\",1;\"b\",2},2,FALSE)",
+        );
+        assert_eq!(num(&s, "A2"), 2.0);
+        s.set(
+            CellAddr::parse("A3").unwrap(),
+            "=HLOOKUP(\"b\",{\"a\",\"b\";1,2},2,FALSE)",
+        );
+        assert_eq!(num(&s, "A3"), 2.0);
+        s.set(CellAddr::parse("A4").unwrap(), "=MATCH(3,{1,2,3},0)");
+        assert_eq!(num(&s, "A4"), 3.0);
+        s.set(
+            CellAddr::parse("A5").unwrap(),
+            "=XLOOKUP(\"b\",{\"a\",\"b\"},{10,20})",
+        );
+        assert_eq!(num(&s, "A5"), 20.0);
+        // Scalar INDEX nested in a scalar function.
+        s.set(
+            CellAddr::parse("A6").unwrap(),
+            "=DATE(INDEX({2026,2027},1,2),1,1)",
+        );
+        s.set(CellAddr::parse("A7").unwrap(), "=DATE(2027,1,1)");
+        assert_eq!(num(&s, "A6"), num(&s, "A7"));
+        s.set(
+            CellAddr::parse("A8").unwrap(),
+            "=INDEX({\"a\",\"b\";\"c\",\"d\"},2,1)",
+        );
+        assert_eq!(val(&s, "A8"), CellValue::Text("c".into()));
+        // Error and boolean elements ride along.
+        s.set(CellAddr::parse("A9").unwrap(), "=INDEX({#N/A,TRUE},1,2)");
+        assert_eq!(val(&s, "A9"), CellValue::Bool(true));
+        s.set(CellAddr::parse("A10").unwrap(), "=INDEX({#N/A,TRUE},1,1)");
+        assert_eq!(val(&s, "A10"), CellValue::Error("#N/A".into()));
+    }
+
+    #[test]
+    fn array_constants_refuse_non_constants_and_ragged() {
+        let mut s = Sheet::new("t");
+        for (addr, formula) in [
+            ("A1", "=SUM({1,2;3})"),     // ragged rows
+            ("A2", "=SUM({})"),          // empty
+            ("A3", "=SUM({1,,2})"),      // empty element
+            ("A4", "=SUM({B1,2})"),      // ref element
+            ("A5", "=SUM({SUM(1),2})"),  // call element
+            ("A6", "=SUM({{1},2})"),     // nested array
+            ("A7", "=SUM({1,2)"),        // unclosed
+            ("A8", "=SUM({1,2,})"),      // trailing separator
+            ("A9", "=ROW({1,2})"),       // no host row for a constant
+            ("A10", "={1,2}+{1,2,3}"),   // broadcast mismatch
+            ("A11", "=SUM({Totals,2})"), // name element
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            assert_eq!(
+                val(&s, addr),
+                CellValue::Error("#VALUE!".into()),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn array_constants_survive_formula_rewrites() {
+        // Copy/fill translation, insert-row shifting and
+        // defined-name rename must not touch the constant,
+        // including a ref-shaped string element.
+        assert_eq!(translate_formula("SUM({1,2})+A1", 1, 1), "SUM({1,2})+B2");
+        assert_eq!(
+            translate_formula("INDEX({\"A1\",\"B2\"},1,1)+A1", 1, 1),
+            "INDEX({\"A1\",\"B2\"},1,1)+B2"
+        );
+        assert_eq!(
+            shift_formula_refs("SUM({1;2})+A5", 0, 0, 1),
+            "SUM({1;2})+A6"
+        );
+        assert_eq!(
+            rename_in_formula("SUM({TRUE,FALSE})+Totals", "Totals", "Sums"),
+            "SUM({TRUE,FALSE})+Sums"
+        );
+    }
+
+    #[test]
+    fn leap26_dropdown_choices_and_apply() {
+        let mut sheet = Sheet::new("Data");
+        sheet.set(CellAddr::parse("F1").unwrap(), "Red");
+        sheet.set(CellAddr::parse("F2").unwrap(), "green");
+        sheet.set(CellAddr::parse("F3").unwrap(), "RED");
+        assert!(sheet.add_dv_rule(
+            DvRule::parse(
+                "list:$F$1:$F$3",
+                CellAddr::parse("A1").unwrap(),
+                CellAddr::parse("A2").unwrap(),
+            )
+            .unwrap()
+        ));
+        assert!(sheet.add_dv_rule(
+            DvRule::parse(
+                "list:Yes,No no-dropdown",
+                CellAddr::parse("B1").unwrap(),
+                CellAddr::parse("B1").unwrap(),
+            )
+            .unwrap()
+        ));
+        // Range choices: live values, dedup case-insensitive.
+        assert_eq!(
+            sheet.dv_dropdown_choices(CellAddr::parse("A1").unwrap()),
+            Some(vec!["Red".to_string(), "green".to_string()])
+        );
+        // show_dropdown=false and uncovered cells: no picker.
+        assert_eq!(
+            sheet.dv_dropdown_choices(CellAddr::parse("B1").unwrap()),
+            None
+        );
+        assert_eq!(
+            sheet.dv_dropdown_choices(CellAddr::parse("Z9").unwrap()),
+            None
+        );
+        // Apply exact choice; unlisted refused, nothing changes.
+        assert!(sheet.dv_apply_choice(CellAddr::parse("A1").unwrap(), "green"));
+        assert_eq!(sheet.input(CellAddr::parse("A1").unwrap()), "green");
+        assert!(!sheet.dv_apply_choice(CellAddr::parse("A1").unwrap(), "Blue"));
+        assert_eq!(sheet.input(CellAddr::parse("A1").unwrap()), "green");
+        // One undo step back.
+        assert!(sheet.undo());
+        assert_eq!(sheet.input(CellAddr::parse("A1").unwrap()), "");
     }
 }

@@ -7,11 +7,8 @@ countdown timers, repeating alarms with snooze, and focus
 engine (own platform/render/text/theme crates, pure Rust, no
 frameworks, no webview, no new dependencies, no emojis).
 
-The crate is intentionally standalone for now: it carries its
-own empty `[workspace]` table so it builds without touching
-the root workspace. Suite integration only needs to add
-`crates/crabby-clock` to the root members list (and drop that
-table and this crate's `Cargo.lock`).
+The crate is a member of the root workspace and builds with
+`cargo test -p crabby-clock` (or by manifest path).
 
 ## Run
 
@@ -71,7 +68,7 @@ labels remain English; the 12/24-hour choice defaults from
 the locale only until a preference is saved, after which
 `--locale` does not change it). Tabs: Clock (analog
 face with optional seconds hand, digital time, next-alarm
-countdown, 85-city world clock paged two columns at a time
+countdown, 88-city world clock paged two columns at a time
 with solar day/night markers, DST badges, and a selected
 city's next DST transition, 9-17 overlap and approximate
 sunrise/sunset), Stopwatch (laps with fastest/slowest
@@ -107,9 +104,11 @@ alarms ring within 10 minutes of each other in the next
 day. The core also carries a snooze-escalation policy
 (shrinking intervals, then no more snoozes), named
 interval programs (work/rest rounds), iCalendar export of
-enabled alarms (UTC-anchored, so an imported weekly rule
-can sit an hour off across DST — Clock itself rings at
-local time), a multi-day meeting-overlap finder, an
+enabled alarms (UTC-anchored `alarms_ics`, plus
+`alarms_ics_tz`, which anchors to a named city's wall time
+with an explicit-transition `VTIMEZONE` so a weekly rule
+keeps its local time across DST; both fold lines at 75
+octets), a multi-day meeting-overlap finder, an
 hour-by-hour conversion table with date-line shifts, and
 offset-difference labels, all read-gated in the agent
 facade. Calendar/speech depth (Leap-6, core + agent facade; no
@@ -162,14 +161,18 @@ through instead of truncating or wrapping it.
   seasons, Egypt from 2015 incl. the 2015-2022 abolition,
   Mexico 1996-2022 and Brazil 2015-2019 before their
   abolitions, Israel from 2013, Chile from 2020, Cuba from
-  2024), not a full timezone database: instants
+  2024, Ukraine from 1997, Paraguay 2016-2024 then
+  permanent -03, Greenland from its 2023 standard-offset
+  change with EU-instant DST from 2024), not a full
+  timezone database: instants
   before a family's modelled era, one-off decree changes
   outside those eras, and historical standard-offset
   changes are not modelled, and the checked DST helpers
   return None there instead of guessing. Future years
   extrapolate current rules. Zones whose rules are
-  decree-driven or in flux (Casablanca, Nuuk, Asuncion,
-  Kyiv) are not listed. The world clock labels this.
+  decree-driven (Morocco/Casablanca, whose Ramadan
+  negative-DST dates are set annually) are not listed.
+  The world clock labels this.
 - Sunrise/sunset is a NOAA approximation from city-centre
   coordinates (a few minutes); it is labelled approximate
   and is not an almanac.
@@ -198,7 +201,7 @@ through instead of truncating or wrapping it.
   multi-occurrence previews, repeat days, snooze,
   triggered-between window), focus cycles (lifetime and
   daily totals, back-to-back phase plan and set finish),
-  85 world cities with coordinates and search aliases. All
+  88 world cities with coordinates and search aliases. All
   state machines take `now` as a parameter for
   deterministic tests; previews are capped at 64 entries.
 - `solar` — NOAA sunrise/sunset estimate and daylight
@@ -245,6 +248,28 @@ timer timeline, pace plan) reads, add/update/enable/snooze/delete alarm, timer
   daylight-year and DST-year analytics, offset timelines,
   alarm DST gap/fold impact, timer finish timeline and
   stopwatch pace plans. Pure, capped, hostile-input safe.
+- `leap8` — Leap-8 depth (core + agent facade; no new GUI
+  surface yet): world-calendar conversion (Julian, Coptic,
+  Ethiopic, tabular Islamic, Hebrew with postponement
+  rules, 33-year-cycle arithmetic Jalali, Maya Long Count /
+  Calendar Round, Chinese sexagenary years — tabular and
+  arithmetic variants are labelled as such and can differ
+  a day from observed/official calendars), computing-epoch
+  interchange (FILETIME, .NET ticks, WebKit microseconds,
+  Cocoa, Excel 1900/1904 serials with the fictitious
+  1900-02-29 refused, OLE Automation dates, classic Mac
+  seconds with era wrap, checked Unix sub-second scales),
+  a quiet-hours alarm policy (wrap-midnight windows with
+  start-day masks, defer/suppress/exempt, batch staggering
+  so deferred alarms do not pile up, snooze-through-quiet,
+  overlap minutes), analog hand geometry (angles, next
+  coincidence/opposition/right-angle, mirror readings,
+  swapped-hand validity) and SMPTE timecode (29.97/59.94
+  drop-frame labelling, strict parsing), and ISO 8601
+  time-interval / repeating-interval parsing and bounded
+  expansion. Pure, capped, hostile-input safe; read-gated
+  in the agent facade (`world_calendar`, `epoch_readings`,
+  `quiet_check`, `timecode`).
 - `leap6` — Leap-6 calendar/speech depth: Easter computus
   (Western and Orthodox) and movable feasts, fiscal and
   4-4-5 retail calendars, an RFC 5545 RRULE subset
@@ -258,6 +283,27 @@ timer timeline, pace plan) reads, add/update/enable/snooze/delete alarm, timer
   announcement queue and countdown announcement schedule,
   and countdown/anniversary milestones. Pure, capped,
   hostile-input safe; read-gated in the agent facade.
+
+- `leap7`..`leap23` — successive depth bundles, each pure,
+  capped and hostile-input safe, documented at the top of
+  its module and summarised in `src/lib.rs`: sidereal time
+  and cron (7), world calendars and epoch interchange (8),
+  TZif/POSIX-TZ and iCalendar import (9), prayer times and
+  roster fatigue (10), historical chronology and
+  accessibility announcements (11), full RFC 5545 recurrence
+  and scheduling optimisation (12), clock synchronisation
+  and holiday rules (13), TZif writing and leap-second data
+  (14), PTP/metrology/TLE and `OnCalendar` (15), NTP/NMEA
+  wire formats and Quartz cron (16), longwave radio time
+  codes and logical clocks (17), horology and Aztec/Pawukon
+  calendars (18), OSM `opening_hours`, GTFS and GNSS time
+  (19), relativistic and geochronology timing (20), pulsar/
+  cosmology/queueing/reliability timing (21),
+  pharmacokinetic, thermal, battery, acoustic, radar/sonar
+  and control timing (22/22b), and fluid, diffusion,
+  kinetics, population, astrophysical and geophysical
+  timescales (23). The agent facade exposes read-gated
+  representative verbs for every bundle through Leap-23.
 
 ## Tests
 

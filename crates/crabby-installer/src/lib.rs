@@ -17,6 +17,21 @@
 //!   action ids the GUI registers as click regions (Tab /
 //!   Shift+Tab / arrows / Enter / Space, disabled skipping,
 //!   label-only announcements; no AT bridge claimed).
+//! * [`install_journal`] — crash-recovery journal bound to a
+//!   sealed manifest (strict canonical text, guarded atomic
+//!   save, per-job phases) plus the recovery classifier that
+//!   decides not-started / resume / completed / manual /
+//!   identity-mismatch without ever guessing past an
+//!   interrupted destructive or unknown job.
+//! * [`shadow_crypt`] — SHA-512-crypt (`$6$`) shadow
+//!   password hashing for the helper: the fd-transported
+//!   user password becomes a glibc/libxcrypt-verifiable
+//!   shadow field (fresh random salt, explicit rounds),
+//!   replacing the sealed plan's password-pending marker.
+//! * [`journal_placement`] — canonical install-journal
+//!   placement: explicit/env/canonical discovery with no
+//!   silent fallback, symlinked-parent refusal, 0700 parent
+//!   preparation, and the live-tmpfs persistence warning.
 //!
 //! Safety contract: the distro installer is a dry-run
 //! prototype — nothing in this crate opens, partitions,
@@ -40,12 +55,16 @@ pub mod hardware;
 pub mod helper;
 pub mod helper_client;
 pub mod helper_exec;
+pub mod install_journal;
 pub mod installprobe;
+pub mod journal_placement;
 pub mod manifest;
 pub mod model;
 pub mod persistence;
 pub mod probe;
+pub mod recovery_surface;
 pub mod sandbox;
+pub mod shadow_crypt;
 pub mod wizard_run;
 pub use crabby_suite_ui::png;
 
@@ -62,6 +81,23 @@ pub(crate) const MAX_TEXT_FILE_BYTES: u64 = 1_048_576;
 /// check could refuse it. Symlinks to a regular file are
 /// followed. O_NONBLOCK is a no-op for regular files.
 pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    open_regular_file_inner(path, false)
+}
+
+/// Like [`open_regular_file`] but a symlink at `path` itself
+/// is refused (O_NOFOLLOW) instead of followed, in the same
+/// open that fstat-checks regularity — no stat-then-open
+/// window for a swapped symlink/fifo. For caller-named
+/// request/manifest files, where following a planted link
+/// would read a different file than the one named.
+pub fn open_nofollow_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    open_regular_file_inner(path, true)
+}
+
+fn open_regular_file_inner(
+    path: &std::path::Path,
+    nofollow: bool,
+) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -69,10 +105,16 @@ pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(target_os = "linux")]
         const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: i32 = 0o400000;
         #[cfg(not(target_os = "linux"))]
         const O_NONBLOCK: i32 = 0x0004;
-        opts.custom_flags(O_NONBLOCK);
+        #[cfg(not(target_os = "linux"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NONBLOCK | if nofollow { O_NOFOLLOW } else { 0 });
     }
+    #[cfg(not(unix))]
+    let _ = nofollow;
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
@@ -101,7 +143,7 @@ pub(crate) fn read_bounded_text_capped(path: &std::path::Path, cap: u64) -> Resu
     use std::io::Read;
     let mut buf = Vec::new();
     open_regular_file(path)
-        .and_then(|f| f.take(cap + 1).read_to_end(&mut buf))
+        .and_then(|f| f.take(cap.saturating_add(1)).read_to_end(&mut buf))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if buf.len() as u64 > cap {
         return Err(format!(
@@ -125,9 +167,12 @@ pub(crate) fn capped_dir_entries(path: &std::path::Path, cap: usize) -> Vec<std:
 }
 
 /// Read a kernel-generated text file (`/proc/...`, `/sys/...`)
-/// with a hard cap, decoding lossily. Unlike
-/// [`read_bounded_text`] there is no regular-file requirement:
-/// proc/sys entries are non-regular with size 0. Lossy decoding
+/// with a hard cap, decoding lossily. The opened object must
+/// be a regular file (proc/sys text entries are, size 0
+/// notwithstanding; a symlink to one, as `/proc/mounts` is,
+/// is followed): a fifo planted at the path must refuse via
+/// the non-blocking open + fstat check, never block the open
+/// or read as an empty (fail-open) table. Lossy decoding
 /// matters for safety: a non-UTF-8 mountpoint or device name in
 /// `/proc/mounts` must not fail the whole read and leave callers
 /// with an empty mount table (which would silently bypass the
@@ -145,8 +190,8 @@ pub fn read_kernel_text(path: &std::path::Path, cap: u64) -> std::io::Result<Str
         ));
     }
     let mut buf = Vec::new();
-    std::fs::File::open(path)?
-        .take(cap + 1)
+    open_regular_file(path)?
+        .take(cap.saturating_add(1))
         .read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
         return Err(std::io::Error::new(
@@ -250,6 +295,23 @@ mod bounded_read_tests {
         assert_eq!(read_kernel_text(&exact, 1024).unwrap().len(), 1024);
         assert!(read_kernel_text(&dir.join("missing"), 1024).is_err());
         assert!(read_kernel_text(&exact, 0).is_err());
+        // A maximal cap must not overflow cap+1, and a fifo
+        // must refuse instead of blocking or reading empty.
+        assert_eq!(read_kernel_text(&exact, u64::MAX).unwrap().len(), 1024);
+        assert_eq!(
+            read_bounded_text_capped(&exact, u64::MAX).unwrap().len(),
+            1024
+        );
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo-kernel");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert!(read_kernel_text(&fifo, 4096).is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

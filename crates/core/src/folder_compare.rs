@@ -1,0 +1,1991 @@
+//! Folder compare + synchronization service (Explorer "compare
+//! folders / sync" surface).
+//!
+//! Two directory trees are scanned into a deterministic, sorted
+//! comparison: every relative path is classified as only-on-one-
+//! side, identical, different (size / mtime / content hash), or a
+//! type conflict (file vs folder vs link). A comparison can then
+//! be turned into an explicit sync plan (mirror, update, or
+//! two-way-newest) that a UI can preview before anything is
+//! written, and the plan can be applied with the same safety
+//! rules as the rest of the ops engine:
+//!
+//! - Plans are pure data. Applying re-validates every relative
+//!   path (no absolute paths, no `..`, never the root itself),
+//!   refuses to sync a folder into itself or into its own
+//!   descendant, and never follows a symlinked directory while
+//!   copying or deleting.
+//! - File copies are atomic: bytes land in a temporary sibling
+//!   and are renamed over the destination only when complete, so
+//!   a cancel or crash never leaves a half-written file under the
+//!   real name. Permissions and modification time are preserved.
+//! - Deletes exist only in mirror mode, run deepest-first, and
+//!   remove links themselves rather than their targets.
+//! - Scanning and applying are bounded (entry cap, depth cap)
+//!   and cancellable; hitting a bound sets `truncated` instead
+//!   of silently claiming a complete result.
+//! - Case-insensitive name collisions inside one tree (two names
+//!   that are the same on Windows/macOS default volumes) are
+//!   reported, because syncing them to such a volume would lose
+//!   one of the files.
+//!
+//! Honest limits: content identity is SHA-256 when hashing is
+//! enabled, otherwise size+mtime (the classic quick check, which
+//! can miss same-size same-mtime edits — that is exactly what
+//! the hash modes are for). Hard links are copied as independent
+//! files. Extended attributes / ACLs are not copied. A file that
+//! changes during scan or copy is reported from the bytes
+//! actually read; post-copy verification (optional) catches a
+//! destination that does not match the source digest.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::namecheck::windows_equivalence_key;
+use crate::sha256::Sha256;
+
+/// Default cap on entries scanned per side.
+pub const DEFAULT_COMPARE_MAX_ENTRIES: usize = 200_000;
+/// Default maximum directory depth scanned (root children = 1).
+pub const DEFAULT_COMPARE_MAX_DEPTH: usize = 64;
+/// Cap on individually recorded failures per report.
+pub const MAX_COMPARE_FAILURES: usize = 1000;
+
+/// When file contents are hashed to decide identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderHashMode {
+    /// Size + mtime only (fast, can miss stealth edits).
+    Never,
+    /// Hash only when sizes match but mtimes differ, and when
+    /// both match but the caller still wants proof is *not*
+    /// assumed — see `Always` for that. This is the default
+    /// balance: a touched-but-identical file reports identical.
+    WhenSizeMatches,
+    /// Hash every regular file on both sides.
+    Always,
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderCompareOptions {
+    pub hash: FolderHashMode,
+    /// Mtimes within this many seconds count as equal (FAT/exFAT
+    /// store 2-second granularity; network shares round too).
+    pub mtime_tolerance_secs: u64,
+    pub max_entries: usize,
+    pub max_depth: usize,
+    /// Include dotfiles / hidden entries.
+    pub include_hidden: bool,
+}
+
+impl Default for FolderCompareOptions {
+    fn default() -> Self {
+        FolderCompareOptions {
+            hash: FolderHashMode::WhenSizeMatches,
+            mtime_tolerance_secs: 2,
+            max_entries: DEFAULT_COMPARE_MAX_ENTRIES,
+            max_depth: DEFAULT_COMPARE_MAX_DEPTH,
+            include_hidden: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderCompareKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+impl FolderCompareKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            FolderCompareKind::File => "file",
+            FolderCompareKind::Directory => "folder",
+            FolderCompareKind::Symlink => "link",
+            FolderCompareKind::Other => "other",
+        }
+    }
+}
+
+/// One side's facts about a relative path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderSideInfo {
+    pub kind: FolderCompareKind,
+    /// File size; 0 for folders/links/other.
+    pub size: u64,
+    /// Modification time as Unix seconds, when readable.
+    pub mtime_secs: Option<i64>,
+    /// SHA-256 hex, when hashing ran for this entry.
+    pub sha256_hex: Option<String>,
+    /// Link target text for symlinks.
+    pub link_target: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderCompareStatus {
+    OnlyLeft,
+    OnlyRight,
+    Identical,
+    /// Same kind, content differs; `left_newer` says which side
+    /// has the later mtime when that is known and decisive.
+    Different,
+    /// Present on both sides with different kinds.
+    TypeConflict,
+}
+
+impl FolderCompareStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            FolderCompareStatus::OnlyLeft => "only_left",
+            FolderCompareStatus::OnlyRight => "only_right",
+            FolderCompareStatus::Identical => "identical",
+            FolderCompareStatus::Different => "different",
+            FolderCompareStatus::TypeConflict => "type_conflict",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderCompareEntry {
+    /// Relative path with `/` separators.
+    pub rel: String,
+    pub status: FolderCompareStatus,
+    pub left: Option<FolderSideInfo>,
+    pub right: Option<FolderSideInfo>,
+    /// For `Different`: Some(true) left newer, Some(false) right
+    /// newer, None when mtimes tie/are unknown.
+    pub left_newer: Option<bool>,
+    /// Human-readable reason, e.g. "size differs", "hash differs".
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderCompareSummary {
+    pub only_left: usize,
+    pub only_right: usize,
+    pub identical: usize,
+    pub different: usize,
+    pub type_conflicts: usize,
+    pub left_files: usize,
+    pub right_files: usize,
+    pub left_bytes: u64,
+    pub right_bytes: u64,
+    /// Bytes that differ or exist on one side only (files).
+    pub differing_bytes: u64,
+}
+
+impl FolderCompareSummary {
+    pub fn is_identical(&self) -> bool {
+        self.only_left == 0
+            && self.only_right == 0
+            && self.different == 0
+            && self.type_conflicts == 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderCompareFailure {
+    pub side: &'static str,
+    pub rel: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderCompareReport {
+    pub left_root: PathBuf,
+    pub right_root: PathBuf,
+    pub entries: Vec<FolderCompareEntry>,
+    pub summary: FolderCompareSummary,
+    pub failures: Vec<FolderCompareFailure>,
+    pub total_failures: u64,
+    /// A bound (entries/depth) cut the scan short.
+    pub truncated: bool,
+    pub cancelled: bool,
+    /// Groups of relative paths inside one tree that collide on
+    /// case-insensitive volumes, as (side, paths).
+    pub case_collisions: Vec<(&'static str, Vec<String>)>,
+}
+
+impl FolderCompareReport {
+    /// Entries a UI would show with "hide identical" on.
+    pub fn differences(&self) -> impl Iterator<Item = &FolderCompareEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.status != FolderCompareStatus::Identical)
+    }
+
+    pub fn summary_line(&self) -> String {
+        let s = &self.summary;
+        format!(
+            "{} only left, {} only right, {} different, {} type conflicts, {} identical{}",
+            s.only_left,
+            s.only_right,
+            s.different,
+            s.type_conflicts,
+            s.identical,
+            if self.truncated { " (truncated)" } else { "" }
+        )
+    }
+}
+
+fn mtime_secs(meta: &fs::Metadata) -> Option<i64> {
+    let t = meta.modified().ok()?;
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => Some(d.as_secs() as i64),
+        Err(e) => Some(-(e.duration().as_secs() as i64)),
+    }
+}
+
+fn hash_file_cancellable(path: &Path, cancel: &AtomicBool) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(crate::sha256::to_hex(&hasher.finalize()))
+}
+
+struct ScanSide {
+    map: BTreeMap<String, FolderSideInfo>,
+    failures: Vec<FolderCompareFailure>,
+    total_failures: u64,
+    truncated: bool,
+    cancelled: bool,
+}
+
+fn record_failure(
+    failures: &mut Vec<FolderCompareFailure>,
+    total: &mut u64,
+    side: &'static str,
+    rel: &str,
+    message: String,
+) {
+    *total += 1;
+    if failures.len() < MAX_COMPARE_FAILURES {
+        failures.push(FolderCompareFailure {
+            side,
+            rel: rel.to_string(),
+            message,
+        });
+    }
+}
+
+fn scan_side(
+    root: &Path,
+    side: &'static str,
+    opts: &FolderCompareOptions,
+    cancel: &AtomicBool,
+) -> ScanSide {
+    let mut out = ScanSide {
+        map: BTreeMap::new(),
+        failures: Vec::new(),
+        total_failures: 0,
+        truncated: false,
+        cancelled: false,
+    };
+    // Iterative DFS: (abs dir, rel prefix, depth of children).
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 1)];
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        if cancel.load(Ordering::SeqCst) {
+            out.cancelled = true;
+            return out;
+        }
+        let read = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(e) => {
+                record_failure(
+                    &mut out.failures,
+                    &mut out.total_failures,
+                    side,
+                    &prefix,
+                    e.to_string(),
+                );
+                continue;
+            }
+        };
+        let mut children: Vec<_> = read.collect();
+        children.sort_by_key(|c| c.as_ref().map(|e| e.file_name()).unwrap_or_default());
+        for child in children {
+            if cancel.load(Ordering::SeqCst) {
+                out.cancelled = true;
+                return out;
+            }
+            let child = match child {
+                Ok(c) => c,
+                Err(e) => {
+                    record_failure(
+                        &mut out.failures,
+                        &mut out.total_failures,
+                        side,
+                        &prefix,
+                        e.to_string(),
+                    );
+                    continue;
+                }
+            };
+            let name = child.file_name().to_string_lossy().into_owned();
+            if !opts.include_hidden && name.starts_with('.') {
+                continue;
+            }
+            if out.map.len() >= opts.max_entries {
+                out.truncated = true;
+                return out;
+            }
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let path = child.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    record_failure(
+                        &mut out.failures,
+                        &mut out.total_failures,
+                        side,
+                        &rel,
+                        e.to_string(),
+                    );
+                    continue;
+                }
+            };
+            let ft = meta.file_type();
+            let (kind, size, link_target) = if ft.is_symlink() {
+                let target = fs::read_link(&path)
+                    .map(|t| t.to_string_lossy().into_owned())
+                    .ok();
+                (FolderCompareKind::Symlink, 0, target)
+            } else if ft.is_dir() {
+                (FolderCompareKind::Directory, 0, None)
+            } else if ft.is_file() {
+                (FolderCompareKind::File, meta.len(), None)
+            } else {
+                (FolderCompareKind::Other, 0, None)
+            };
+            out.map.insert(
+                rel.clone(),
+                FolderSideInfo {
+                    kind,
+                    size,
+                    mtime_secs: mtime_secs(&meta),
+                    sha256_hex: None,
+                    link_target,
+                },
+            );
+            if kind == FolderCompareKind::Directory {
+                if depth >= opts.max_depth {
+                    out.truncated = true;
+                } else {
+                    stack.push((path, rel, depth + 1));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn case_collisions(
+    side: &'static str,
+    map: &BTreeMap<String, FolderSideInfo>,
+) -> Vec<(&'static str, Vec<String>)> {
+    // Group by equivalence key of the whole relative path; two
+    // distinct rels with one key collide on case-insensitive
+    // volumes.
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rel in map.keys() {
+        let key = rel
+            .split('/')
+            .map(windows_equivalence_key)
+            .collect::<Vec<_>>()
+            .join("/");
+        groups.entry(key).or_default().push(rel.clone());
+    }
+    groups
+        .into_values()
+        .filter(|v| v.len() > 1)
+        .map(|v| (side, v))
+        .collect()
+}
+
+/// Compare two directory trees. Roots must exist and be
+/// directories (a symlinked root is followed once, explicitly,
+/// because the user picked it; links inside are never followed).
+pub fn compare_folders(
+    left: &Path,
+    right: &Path,
+    opts: &FolderCompareOptions,
+    cancel: &AtomicBool,
+) -> io::Result<FolderCompareReport> {
+    for root in [left, right] {
+        let meta = fs::metadata(root)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a folder: {}", root.display()),
+            ));
+        }
+    }
+    let mut l = scan_side(left, "left", opts, cancel);
+    let mut r = scan_side(right, "right", opts, cancel);
+
+    // Hashing pass: only files present on both sides can need a
+    // digest to decide identity (one-sided files are already
+    // classified). `Always` also hashes those, for manifests/UI.
+    let need_hash = |l: &FolderSideInfo, r: &FolderSideInfo| -> bool {
+        if l.kind != FolderCompareKind::File || r.kind != FolderCompareKind::File {
+            return false;
+        }
+        match opts.hash {
+            FolderHashMode::Never => false,
+            FolderHashMode::Always => true,
+            FolderHashMode::WhenSizeMatches => l.size == r.size,
+        }
+    };
+    let mut failures = std::mem::take(&mut l.failures);
+    failures.extend(std::mem::take(&mut r.failures));
+    let mut total_failures = l.total_failures + r.total_failures;
+    let mut cancelled = l.cancelled || r.cancelled;
+    if !cancelled && opts.hash != FolderHashMode::Never {
+        let rels: Vec<String> = l
+            .map
+            .keys()
+            .filter(|rel| match (l.map.get(*rel), r.map.get(*rel)) {
+                (Some(a), Some(b)) => need_hash(a, b),
+                (Some(a), None) => {
+                    opts.hash == FolderHashMode::Always && a.kind == FolderCompareKind::File
+                }
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        for rel in rels {
+            if cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+            for (side, root, map) in [("left", left, &mut l.map), ("right", right, &mut r.map)] {
+                let is_file = map.get(&rel).map(|i| i.kind) == Some(FolderCompareKind::File);
+                if !is_file {
+                    continue;
+                }
+                match hash_file_cancellable(&root.join(&rel), cancel) {
+                    Ok(hex) => {
+                        if let Some(info) = map.get_mut(&rel) {
+                            info.sha256_hex = Some(hex);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        cancelled = true;
+                    }
+                    Err(e) => record_failure(
+                        &mut failures,
+                        &mut total_failures,
+                        side,
+                        &rel,
+                        format!("hash failed: {e}"),
+                    ),
+                }
+            }
+            if cancelled {
+                break;
+            }
+        }
+    }
+
+    let tol = opts.mtime_tolerance_secs as i64;
+    let mut entries = Vec::new();
+    let mut summary = FolderCompareSummary::default();
+    let mut all_rels: Vec<&String> = l.map.keys().chain(r.map.keys()).collect();
+    all_rels.sort();
+    all_rels.dedup();
+    for rel in all_rels {
+        let li = l.map.get(rel).cloned();
+        let ri = r.map.get(rel).cloned();
+        if let Some(i) = &li {
+            if i.kind == FolderCompareKind::File {
+                summary.left_files += 1;
+                summary.left_bytes = summary.left_bytes.saturating_add(i.size);
+            }
+        }
+        if let Some(i) = &ri {
+            if i.kind == FolderCompareKind::File {
+                summary.right_files += 1;
+                summary.right_bytes = summary.right_bytes.saturating_add(i.size);
+            }
+        }
+        let (status, left_newer, reason) = match (&li, &ri) {
+            (Some(_), None) => (FolderCompareStatus::OnlyLeft, None, "only on left".into()),
+            (None, Some(_)) => (FolderCompareStatus::OnlyRight, None, "only on right".into()),
+            (Some(a), Some(b)) => {
+                if a.kind != b.kind {
+                    (
+                        FolderCompareStatus::TypeConflict,
+                        None,
+                        format!("{} on left, {} on right", a.kind.label(), b.kind.label()),
+                    )
+                } else if a.kind == FolderCompareKind::Symlink {
+                    if a.link_target == b.link_target {
+                        (
+                            FolderCompareStatus::Identical,
+                            None,
+                            "same link target".into(),
+                        )
+                    } else {
+                        (
+                            FolderCompareStatus::Different,
+                            None,
+                            "link target differs".into(),
+                        )
+                    }
+                } else if a.kind != FolderCompareKind::File {
+                    (FolderCompareStatus::Identical, None, "same kind".into())
+                } else {
+                    let newer = match (a.mtime_secs, b.mtime_secs) {
+                        (Some(x), Some(y)) if x - y > tol => Some(true),
+                        (Some(x), Some(y)) if y - x > tol => Some(false),
+                        _ => None,
+                    };
+                    if let (Some(ha), Some(hb)) = (&a.sha256_hex, &b.sha256_hex) {
+                        if ha == hb {
+                            (
+                                FolderCompareStatus::Identical,
+                                newer,
+                                "hash identical".into(),
+                            )
+                        } else {
+                            (FolderCompareStatus::Different, newer, "hash differs".into())
+                        }
+                    } else if a.size != b.size {
+                        (FolderCompareStatus::Different, newer, "size differs".into())
+                    } else if newer.is_some() {
+                        (
+                            FolderCompareStatus::Different,
+                            newer,
+                            "mtime differs (unhashed)".into(),
+                        )
+                    } else {
+                        (
+                            FolderCompareStatus::Identical,
+                            newer,
+                            "size and mtime match".into(),
+                        )
+                    }
+                }
+            }
+            (None, None) => unreachable!(),
+        };
+        match status {
+            FolderCompareStatus::OnlyLeft => summary.only_left += 1,
+            FolderCompareStatus::OnlyRight => summary.only_right += 1,
+            FolderCompareStatus::Identical => summary.identical += 1,
+            FolderCompareStatus::Different => summary.different += 1,
+            FolderCompareStatus::TypeConflict => summary.type_conflicts += 1,
+        }
+        if status != FolderCompareStatus::Identical {
+            let bytes = li
+                .as_ref()
+                .filter(|i| i.kind == FolderCompareKind::File)
+                .map(|i| i.size)
+                .unwrap_or(0)
+                .max(
+                    ri.as_ref()
+                        .filter(|i| i.kind == FolderCompareKind::File)
+                        .map(|i| i.size)
+                        .unwrap_or(0),
+                );
+            summary.differing_bytes = summary.differing_bytes.saturating_add(bytes);
+        }
+        entries.push(FolderCompareEntry {
+            rel: rel.clone(),
+            status,
+            left: li,
+            right: ri,
+            left_newer,
+            reason,
+        });
+    }
+
+    let mut collisions = case_collisions("left", &l.map);
+    collisions.extend(case_collisions("right", &r.map));
+
+    Ok(FolderCompareReport {
+        left_root: left.to_path_buf(),
+        right_root: right.to_path_buf(),
+        entries,
+        summary,
+        failures,
+        total_failures,
+        truncated: l.truncated || r.truncated,
+        cancelled,
+        case_collisions: collisions,
+    })
+}
+
+// ------------------------------------------------------------------
+// Sync planning
+// ------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderSyncMode {
+    /// Right becomes an exact copy of left (extras deleted).
+    MirrorLeftToRight,
+    /// Left becomes an exact copy of right (extras deleted).
+    MirrorRightToLeft,
+    /// Copy new/changed left items right; never delete, never
+    /// overwrite a newer right file with an older left one.
+    UpdateLeftToRight,
+    /// Copy new/changed right items left; never delete, never
+    /// overwrite a newer left file with an older right one.
+    UpdateRightToLeft,
+    /// Newest wins per file; one-sided items copy across; never
+    /// delete. Ties with different content are conflicts.
+    TwoWayNewest,
+}
+
+impl FolderSyncMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            FolderSyncMode::MirrorLeftToRight => "mirror_left_to_right",
+            FolderSyncMode::MirrorRightToLeft => "mirror_right_to_left",
+            FolderSyncMode::UpdateLeftToRight => "update_left_to_right",
+            FolderSyncMode::UpdateRightToLeft => "update_right_to_left",
+            FolderSyncMode::TwoWayNewest => "two_way_newest",
+        }
+    }
+    pub fn deletes(&self) -> bool {
+        matches!(
+            self,
+            FolderSyncMode::MirrorLeftToRight | FolderSyncMode::MirrorRightToLeft
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderSyncActionKind {
+    CopyLeftToRight,
+    CopyRightToLeft,
+    DeleteRight,
+    DeleteLeft,
+    /// Needs a human decision; apply skips it and reports it.
+    Conflict,
+    Skip,
+}
+
+impl FolderSyncActionKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            FolderSyncActionKind::CopyLeftToRight => "copy_left_to_right",
+            FolderSyncActionKind::CopyRightToLeft => "copy_right_to_left",
+            FolderSyncActionKind::DeleteRight => "delete_right",
+            FolderSyncActionKind::DeleteLeft => "delete_left",
+            FolderSyncActionKind::Conflict => "conflict",
+            FolderSyncActionKind::Skip => "skip",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderSyncAction {
+    pub rel: String,
+    pub kind: FolderSyncActionKind,
+    pub entry_kind: FolderCompareKind,
+    /// Bytes to copy (files); 0 otherwise.
+    pub bytes: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderSyncSummary {
+    pub copies: usize,
+    pub deletes: usize,
+    pub conflicts: usize,
+    pub skips: usize,
+    pub copy_bytes: u64,
+    pub delete_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderSyncPlan {
+    pub mode: FolderSyncMode,
+    pub left_root: PathBuf,
+    pub right_root: PathBuf,
+    pub actions: Vec<FolderSyncAction>,
+    pub summary: FolderSyncSummary,
+    /// Plan was built from a truncated/cancelled comparison:
+    /// applying it could delete items the scan never saw. Apply
+    /// refuses mirror deletes from such a plan.
+    pub from_partial_scan: bool,
+}
+
+impl FolderSyncPlan {
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{}: {} copies ({} bytes), {} deletes, {} conflicts, {} skips",
+            self.mode.label(),
+            self.summary.copies,
+            self.summary.copy_bytes,
+            self.summary.deletes,
+            self.summary.conflicts,
+            self.summary.skips
+        )
+    }
+}
+
+/// Build a sync plan from a comparison. Pure: no filesystem I/O.
+pub fn plan_folder_sync(report: &FolderCompareReport, mode: FolderSyncMode) -> FolderSyncPlan {
+    let mut actions = Vec::new();
+    let mut summary = FolderSyncSummary::default();
+    let mut push = |rel: &str,
+                    kind: FolderSyncActionKind,
+                    entry_kind: FolderCompareKind,
+                    bytes: u64,
+                    reason: &str,
+                    summary: &mut FolderSyncSummary| {
+        match kind {
+            FolderSyncActionKind::CopyLeftToRight | FolderSyncActionKind::CopyRightToLeft => {
+                summary.copies += 1;
+                summary.copy_bytes = summary.copy_bytes.saturating_add(bytes);
+            }
+            FolderSyncActionKind::DeleteLeft | FolderSyncActionKind::DeleteRight => {
+                summary.deletes += 1;
+                summary.delete_bytes = summary.delete_bytes.saturating_add(bytes);
+            }
+            FolderSyncActionKind::Conflict => summary.conflicts += 1,
+            FolderSyncActionKind::Skip => summary.skips += 1,
+        }
+        actions.push(FolderSyncAction {
+            rel: rel.to_string(),
+            kind,
+            entry_kind,
+            bytes,
+            reason: reason.to_string(),
+        });
+    };
+
+    for e in &report.entries {
+        let lkind = e.left.as_ref().map(|i| i.kind);
+        let rkind = e.right.as_ref().map(|i| i.kind);
+        let lbytes = e.left.as_ref().map(|i| i.size).unwrap_or(0);
+        let rbytes = e.right.as_ref().map(|i| i.size).unwrap_or(0);
+        match e.status {
+            FolderCompareStatus::Identical => {}
+            FolderCompareStatus::OnlyLeft => {
+                let k = lkind.unwrap_or(FolderCompareKind::Other);
+                match mode {
+                    FolderSyncMode::MirrorLeftToRight
+                    | FolderSyncMode::UpdateLeftToRight
+                    | FolderSyncMode::TwoWayNewest => push(
+                        &e.rel,
+                        FolderSyncActionKind::CopyLeftToRight,
+                        k,
+                        lbytes,
+                        "only on left",
+                        &mut summary,
+                    ),
+                    FolderSyncMode::MirrorRightToLeft => push(
+                        &e.rel,
+                        FolderSyncActionKind::DeleteLeft,
+                        k,
+                        lbytes,
+                        "extra on left (mirror)",
+                        &mut summary,
+                    ),
+                    FolderSyncMode::UpdateRightToLeft => push(
+                        &e.rel,
+                        FolderSyncActionKind::Skip,
+                        k,
+                        0,
+                        "only on left; update direction is right to left",
+                        &mut summary,
+                    ),
+                }
+            }
+            FolderCompareStatus::OnlyRight => {
+                let k = rkind.unwrap_or(FolderCompareKind::Other);
+                match mode {
+                    FolderSyncMode::MirrorRightToLeft
+                    | FolderSyncMode::UpdateRightToLeft
+                    | FolderSyncMode::TwoWayNewest => push(
+                        &e.rel,
+                        FolderSyncActionKind::CopyRightToLeft,
+                        k,
+                        rbytes,
+                        "only on right",
+                        &mut summary,
+                    ),
+                    FolderSyncMode::MirrorLeftToRight => push(
+                        &e.rel,
+                        FolderSyncActionKind::DeleteRight,
+                        k,
+                        rbytes,
+                        "extra on right (mirror)",
+                        &mut summary,
+                    ),
+                    FolderSyncMode::UpdateLeftToRight => push(
+                        &e.rel,
+                        FolderSyncActionKind::Skip,
+                        k,
+                        0,
+                        "only on right; update direction is left to right",
+                        &mut summary,
+                    ),
+                }
+            }
+            FolderCompareStatus::Different => {
+                let k = lkind.unwrap_or(FolderCompareKind::File);
+                match mode {
+                    FolderSyncMode::MirrorLeftToRight => push(
+                        &e.rel,
+                        FolderSyncActionKind::CopyLeftToRight,
+                        k,
+                        lbytes,
+                        &e.reason,
+                        &mut summary,
+                    ),
+                    FolderSyncMode::MirrorRightToLeft => push(
+                        &e.rel,
+                        FolderSyncActionKind::CopyRightToLeft,
+                        k,
+                        rbytes,
+                        &e.reason,
+                        &mut summary,
+                    ),
+                    FolderSyncMode::UpdateLeftToRight => {
+                        if e.left_newer == Some(false) {
+                            push(
+                                &e.rel,
+                                FolderSyncActionKind::Skip,
+                                k,
+                                0,
+                                "right is newer; update never overwrites newer",
+                                &mut summary,
+                            );
+                        } else {
+                            push(
+                                &e.rel,
+                                FolderSyncActionKind::CopyLeftToRight,
+                                k,
+                                lbytes,
+                                &e.reason,
+                                &mut summary,
+                            );
+                        }
+                    }
+                    FolderSyncMode::UpdateRightToLeft => {
+                        if e.left_newer == Some(true) {
+                            push(
+                                &e.rel,
+                                FolderSyncActionKind::Skip,
+                                k,
+                                0,
+                                "left is newer; update never overwrites newer",
+                                &mut summary,
+                            );
+                        } else {
+                            push(
+                                &e.rel,
+                                FolderSyncActionKind::CopyRightToLeft,
+                                k,
+                                rbytes,
+                                &e.reason,
+                                &mut summary,
+                            );
+                        }
+                    }
+                    FolderSyncMode::TwoWayNewest => match e.left_newer {
+                        Some(true) => push(
+                            &e.rel,
+                            FolderSyncActionKind::CopyLeftToRight,
+                            k,
+                            lbytes,
+                            "left is newer",
+                            &mut summary,
+                        ),
+                        Some(false) => push(
+                            &e.rel,
+                            FolderSyncActionKind::CopyRightToLeft,
+                            k,
+                            rbytes,
+                            "right is newer",
+                            &mut summary,
+                        ),
+                        None => push(
+                            &e.rel,
+                            FolderSyncActionKind::Conflict,
+                            k,
+                            0,
+                            "content differs but neither side is newer",
+                            &mut summary,
+                        ),
+                    },
+                }
+            }
+            FolderCompareStatus::TypeConflict => {
+                // Replacing a folder with a file (or vice versa)
+                // destroys a tree; only mirror mode may do it, and
+                // apply executes it as delete-then-copy of the
+                // single conflicting path. Other modes conflict.
+                match mode {
+                    FolderSyncMode::MirrorLeftToRight => push(
+                        &e.rel,
+                        FolderSyncActionKind::CopyLeftToRight,
+                        lkind.unwrap_or(FolderCompareKind::Other),
+                        lbytes,
+                        "type conflict; mirror replaces right",
+                        &mut summary,
+                    ),
+                    FolderSyncMode::MirrorRightToLeft => push(
+                        &e.rel,
+                        FolderSyncActionKind::CopyRightToLeft,
+                        rkind.unwrap_or(FolderCompareKind::Other),
+                        rbytes,
+                        "type conflict; mirror replaces left",
+                        &mut summary,
+                    ),
+                    _ => push(
+                        &e.rel,
+                        FolderSyncActionKind::Conflict,
+                        lkind.unwrap_or(FolderCompareKind::Other),
+                        0,
+                        "type conflict needs a decision",
+                        &mut summary,
+                    ),
+                }
+            }
+        }
+    }
+
+    // Deterministic execution-friendly order: copies shallow
+    // first (parents before children), deletes deepest first,
+    // then conflicts/skips. Stable within a depth by rel path.
+    let depth = |rel: &str| rel.matches('/').count();
+    actions.sort_by(|a, b| {
+        let rank = |k: FolderSyncActionKind| match k {
+            FolderSyncActionKind::CopyLeftToRight | FolderSyncActionKind::CopyRightToLeft => 0,
+            FolderSyncActionKind::DeleteLeft | FolderSyncActionKind::DeleteRight => 1,
+            FolderSyncActionKind::Conflict => 2,
+            FolderSyncActionKind::Skip => 3,
+        };
+        let (ra, rb) = (rank(a.kind), rank(b.kind));
+        ra.cmp(&rb).then_with(|| {
+            if ra == 1 {
+                depth(&b.rel).cmp(&depth(&a.rel)).then(a.rel.cmp(&b.rel))
+            } else {
+                depth(&a.rel).cmp(&depth(&b.rel)).then(a.rel.cmp(&b.rel))
+            }
+        })
+    });
+
+    FolderSyncPlan {
+        mode,
+        left_root: report.left_root.clone(),
+        right_root: report.right_root.clone(),
+        actions,
+        summary,
+        from_partial_scan: report.truncated || report.cancelled,
+    }
+}
+
+// ------------------------------------------------------------------
+// Applying a plan
+// ------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct FolderSyncApplyOptions {
+    /// Report what would happen; write nothing.
+    pub dry_run: bool,
+    /// Hash each copied file afterwards and compare with the
+    /// source digest (computed during the copy).
+    pub verify_copies: bool,
+}
+
+impl Default for FolderSyncApplyOptions {
+    fn default() -> Self {
+        FolderSyncApplyOptions {
+            dry_run: false,
+            verify_copies: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderSyncApplyReport {
+    pub copied: usize,
+    pub deleted: usize,
+    pub conflicts: usize,
+    pub skipped: usize,
+    pub bytes_copied: u64,
+    pub failures: Vec<FolderCompareFailure>,
+    pub total_failures: u64,
+    pub cancelled: bool,
+    pub dry_run: bool,
+}
+
+impl FolderSyncApplyReport {
+    pub fn is_complete(&self) -> bool {
+        self.total_failures == 0 && !self.cancelled && self.conflicts == 0
+    }
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{}copied {}, deleted {}, conflicts {}, skipped {}, {} failure(s){}",
+            if self.dry_run { "dry run: " } else { "" },
+            self.copied,
+            self.deleted,
+            self.conflicts,
+            self.skipped,
+            self.total_failures,
+            if self.cancelled { ", cancelled" } else { "" }
+        )
+    }
+}
+
+/// Validate a plan relative path and join it under `root`.
+/// Rejects absolute paths, `..`, empty components, and the root
+/// itself — a plan is data and must never escape its root.
+fn join_rel(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() {
+        return None;
+    }
+    let mut out = root.to_path_buf();
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        // Windows separators / drive syntax inside a component.
+        if part.contains('\\') || part.contains(':') {
+            return None;
+        }
+        out.push(part);
+    }
+    // Belt and braces: the joined path must be strictly under root.
+    if out == root {
+        return None;
+    }
+    for c in out.components() {
+        if matches!(c, Component::ParentDir) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn roots_overlap(left: &Path, right: &Path) -> bool {
+    let l = fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+    let r = fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+    l == r || l.starts_with(&r) || r.starts_with(&l)
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn copy_file_atomic(src: &Path, dst: &Path, verify: bool, cancel: &AtomicBool) -> io::Result<u64> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent folder"))?;
+    fs::create_dir_all(parent)?;
+    // Never write through a symlinked parent that escapes: the
+    // parent chain under the root was created/checked by us, but
+    // a pre-existing symlinked dir inside the destination would
+    // redirect the write. Refuse if the immediate parent is a
+    // symlink.
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination parent is a link; refusing to write through it",
+            ));
+        }
+    }
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp = parent.join(format!(".crabby-sync-{}-{}.tmp", std::process::id(), n));
+    let result = (|| -> io::Result<u64> {
+        let mut input = fs::File::open(src)?;
+        let src_meta = input.metadata()?;
+        let mut output = fs::File::create(&tmp)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            let read = input.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            output.write_all(&buf[..read])?;
+            hasher.update(&buf[..read]);
+            total = total.saturating_add(read as u64);
+        }
+        output.flush()?;
+        // Preserve permissions + mtime before the rename so the
+        // destination never appears with wrong metadata.
+        let _ = output.set_permissions(src_meta.permissions());
+        if let Ok(mtime) = src_meta.modified() {
+            let _ = output.set_modified(mtime);
+        }
+        drop(output);
+        drop(input);
+        // Replace destination: if it is a folder/link (type
+        // conflict under mirror), remove it first — rename over
+        // a non-empty folder would fail.
+        if let Ok(meta) = fs::symlink_metadata(dst) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                fs::remove_dir_all(dst)?;
+            } else if meta.file_type().is_symlink() {
+                fs::remove_file(dst)?;
+            }
+        }
+        fs::rename(&tmp, dst)?;
+        if verify {
+            let expected = crate::sha256::to_hex(&hasher.finalize());
+            let actual = hash_file_cancellable(dst, cancel)?;
+            if actual != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "post-copy verification failed: digest mismatch",
+                ));
+            }
+        }
+        Ok(total)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn remove_path(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        // remove_dir_all does not follow symlinked dirs inside.
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn copy_link(src: &Path, dst: &Path) -> io::Result<()> {
+    let target = fs::read_link(src)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::symlink_metadata(dst).is_ok() {
+        remove_path(dst)?;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, dst)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "creating links is not supported on this platform yet",
+        ))
+    }
+}
+
+/// Apply a sync plan. `progress` is called after each action
+/// with (done, total). Conflicts and skips are counted, never
+/// executed. Mirror deletes from a partial scan are refused
+/// wholesale (the scan may simply not have seen the "extra").
+pub fn apply_folder_sync_plan(
+    plan: &FolderSyncPlan,
+    opts: &FolderSyncApplyOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> io::Result<FolderSyncApplyReport> {
+    if roots_overlap(&plan.left_root, &plan.right_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "folders overlap (same folder or one inside the other); refusing to sync",
+        ));
+    }
+    if plan.from_partial_scan && plan.mode.deletes() && !opts.dry_run {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "plan came from a truncated/cancelled scan; mirror deletes refused",
+        ));
+    }
+    let mut report = FolderSyncApplyReport {
+        dry_run: opts.dry_run,
+        ..Default::default()
+    };
+    let total = plan.actions.len();
+    for (i, action) in plan.actions.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            report.cancelled = true;
+            break;
+        }
+        progress(i, total);
+        let (src_root, dst_root) = match action.kind {
+            FolderSyncActionKind::CopyLeftToRight => (&plan.left_root, &plan.right_root),
+            FolderSyncActionKind::CopyRightToLeft => (&plan.right_root, &plan.left_root),
+            FolderSyncActionKind::DeleteRight => (&plan.right_root, &plan.right_root),
+            FolderSyncActionKind::DeleteLeft => (&plan.left_root, &plan.left_root),
+            FolderSyncActionKind::Conflict => {
+                report.conflicts += 1;
+                continue;
+            }
+            FolderSyncActionKind::Skip => {
+                report.skipped += 1;
+                continue;
+            }
+        };
+        let Some(dst) = join_rel(dst_root, &action.rel) else {
+            record_failure(
+                &mut report.failures,
+                &mut report.total_failures,
+                "apply",
+                &action.rel,
+                "unsafe relative path in plan; refused".into(),
+            );
+            continue;
+        };
+        if opts.dry_run {
+            match action.kind {
+                FolderSyncActionKind::CopyLeftToRight | FolderSyncActionKind::CopyRightToLeft => {
+                    report.copied += 1;
+                    report.bytes_copied = report.bytes_copied.saturating_add(action.bytes);
+                }
+                _ => report.deleted += 1,
+            }
+            continue;
+        }
+        let outcome: io::Result<u64> = match action.kind {
+            FolderSyncActionKind::CopyLeftToRight | FolderSyncActionKind::CopyRightToLeft => {
+                let Some(src) = join_rel(src_root, &action.rel) else {
+                    record_failure(
+                        &mut report.failures,
+                        &mut report.total_failures,
+                        "apply",
+                        &action.rel,
+                        "unsafe relative path in plan; refused".into(),
+                    );
+                    continue;
+                };
+                match action.entry_kind {
+                    FolderCompareKind::Directory => {
+                        // Mirror type conflict: a file/link may sit
+                        // where the folder belongs.
+                        let prep = match fs::symlink_metadata(&dst) {
+                            Ok(m) if !(m.is_dir() && !m.file_type().is_symlink()) => {
+                                remove_path(&dst)
+                            }
+                            _ => Ok(()),
+                        };
+                        prep.and_then(|_| fs::create_dir_all(&dst)).map(|_| 0)
+                    }
+                    FolderCompareKind::Symlink => copy_link(&src, &dst).map(|_| 0),
+                    FolderCompareKind::File => {
+                        copy_file_atomic(&src, &dst, opts.verify_copies, cancel)
+                    }
+                    FolderCompareKind::Other => Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "special files are not copied",
+                    )),
+                }
+            }
+            FolderSyncActionKind::DeleteLeft | FolderSyncActionKind::DeleteRight => {
+                // A folder delete whose children were already
+                // deleted individually may find nothing; that is
+                // success, not failure.
+                match remove_path(&dst) {
+                    Ok(()) => Ok(0),
+                    // NotFound: already deleted with its parent.
+                    // NotADirectory: an ancestor was replaced by a
+                    // file while resolving a type conflict, so
+                    // this descendant is already gone with it.
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            || e.kind() == io::ErrorKind::NotADirectory =>
+                    {
+                        Ok(0)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            _ => unreachable!(),
+        };
+        match outcome {
+            Ok(bytes) => match action.kind {
+                FolderSyncActionKind::CopyLeftToRight | FolderSyncActionKind::CopyRightToLeft => {
+                    report.copied += 1;
+                    report.bytes_copied = report.bytes_copied.saturating_add(bytes);
+                }
+                _ => report.deleted += 1,
+            },
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                report.cancelled = true;
+                break;
+            }
+            Err(e) => record_failure(
+                &mut report.failures,
+                &mut report.total_failures,
+                "apply",
+                &action.rel,
+                e.to_string(),
+            ),
+        }
+    }
+    progress(total, total);
+    Ok(report)
+}
+
+/// Convenience: compare + plan + apply in one call.
+pub fn sync_folders(
+    left: &Path,
+    right: &Path,
+    compare_opts: &FolderCompareOptions,
+    mode: FolderSyncMode,
+    apply_opts: &FolderSyncApplyOptions,
+    cancel: &AtomicBool,
+) -> io::Result<(FolderCompareReport, FolderSyncPlan, FolderSyncApplyReport)> {
+    let report = compare_folders(left, right, compare_opts, cancel)?;
+    let plan = plan_folder_sync(&report, mode);
+    let applied = apply_folder_sync_plan(&plan, apply_opts, cancel, &mut |_, _| {})?;
+    Ok((report, plan, applied))
+}
+
+/// Render a comparison as plain text for logs / clipboard /
+/// agent answers. Bounded by `max_lines` with an honest tail.
+pub fn format_folder_compare_report(report: &FolderCompareReport, max_lines: usize) -> String {
+    let mut out = format!(
+        "Left:  {}\nRight: {}\n{}\n",
+        report.left_root.display(),
+        report.right_root.display(),
+        report.summary_line()
+    );
+    let mut lines = 0usize;
+    for e in report.differences() {
+        if lines >= max_lines {
+            out.push_str(&format!(
+                "... and {} more difference(s)\n",
+                report.differences().count() - lines
+            ));
+            break;
+        }
+        out.push_str(&format!(
+            "{:<14} {} ({})\n",
+            e.status.label(),
+            e.rel,
+            e.reason
+        ));
+        lines += 1;
+    }
+    for (side, group) in &report.case_collisions {
+        out.push_str(&format!("case collision on {side}: {}\n", group.join(", ")));
+    }
+    out
+}
+
+/// Set a file's mtime (seconds) — used by tests and by callers
+/// repairing timestamps after a sync.
+pub fn set_mtime_secs(path: &Path, secs: i64) -> io::Result<()> {
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    let when = if secs >= 0 {
+        UNIX_EPOCH + Duration::from_secs(secs as u64)
+    } else {
+        UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs())
+    };
+    file.set_modified(when)
+}
+
+pub fn system_time_secs(t: SystemTime) -> Option<i64> {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => Some(d.as_secs() as i64),
+        Err(e) => Some(-(e.duration().as_secs() as i64)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let p = std::env::temp_dir().join(format!(
+                "crabby-compare-{}-{}-{}",
+                std::process::id(),
+                tag,
+                n
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+        fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, bytes).unwrap();
+            p
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn no_cancel() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
+    fn fixture() -> (TempDir, TempDir) {
+        let l = TempDir::new("l");
+        let r = TempDir::new("r");
+        l.write("same.txt", b"same");
+        r.write("same.txt", b"same");
+        l.write("only-left.txt", b"L");
+        r.write("only-right.txt", b"R");
+        l.write("changed.txt", b"left version longer");
+        r.write("changed.txt", b"right");
+        l.write("sub/nested.txt", b"nested");
+        (l, r)
+    }
+
+    #[test]
+    fn compare_classifies_every_status() {
+        let (l, r) = fixture();
+        // Type conflict: file vs folder.
+        l.write("conflict", b"file");
+        fs::create_dir_all(r.path().join("conflict")).unwrap();
+        let report = compare_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        let by_rel: BTreeMap<&str, &FolderCompareEntry> =
+            report.entries.iter().map(|e| (e.rel.as_str(), e)).collect();
+        assert_eq!(by_rel["same.txt"].status, FolderCompareStatus::Identical);
+        assert_eq!(
+            by_rel["only-left.txt"].status,
+            FolderCompareStatus::OnlyLeft
+        );
+        assert_eq!(
+            by_rel["only-right.txt"].status,
+            FolderCompareStatus::OnlyRight
+        );
+        assert_eq!(by_rel["changed.txt"].status, FolderCompareStatus::Different);
+        assert_eq!(by_rel["conflict"].status, FolderCompareStatus::TypeConflict);
+        assert_eq!(by_rel["sub"].status, FolderCompareStatus::OnlyLeft);
+        assert_eq!(
+            by_rel["sub/nested.txt"].status,
+            FolderCompareStatus::OnlyLeft
+        );
+        assert!(!report.summary.is_identical());
+        assert_eq!(report.summary.type_conflicts, 1);
+        assert!(report.summary.differing_bytes > 0);
+    }
+
+    #[test]
+    fn touched_but_identical_is_identical_with_hashing() {
+        let l = TempDir::new("hl");
+        let r = TempDir::new("hr");
+        let a = l.write("f.txt", b"identical bytes");
+        let b = r.write("f.txt", b"identical bytes");
+        set_mtime_secs(&a, 1_000_000).unwrap();
+        set_mtime_secs(&b, 2_000_000).unwrap();
+        let hashed = compare_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        assert_eq!(hashed.entries[0].status, FolderCompareStatus::Identical);
+        assert!(hashed.entries[0]
+            .left
+            .as_ref()
+            .unwrap()
+            .sha256_hex
+            .is_some());
+        // Without hashing the mtime gap reports Different, with
+        // the newer side identified.
+        let opts = FolderCompareOptions {
+            hash: FolderHashMode::Never,
+            ..Default::default()
+        };
+        let quick = compare_folders(l.path(), r.path(), &opts, &no_cancel()).unwrap();
+        assert_eq!(quick.entries[0].status, FolderCompareStatus::Different);
+        assert_eq!(quick.entries[0].left_newer, Some(false));
+    }
+
+    #[test]
+    fn same_size_same_mtime_stealth_edit_needs_always_hash() {
+        let l = TempDir::new("sl");
+        let r = TempDir::new("sr");
+        let a = l.write("f.txt", b"aaaa");
+        let b = r.write("f.txt", b"bbbb");
+        set_mtime_secs(&a, 1_500_000).unwrap();
+        set_mtime_secs(&b, 1_500_000).unwrap();
+        // WhenSizeMatches hashes same-size files, so it catches it.
+        let report = compare_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        assert_eq!(report.entries[0].status, FolderCompareStatus::Different);
+        assert_eq!(report.entries[0].reason, "hash differs");
+    }
+
+    #[test]
+    fn mirror_makes_right_identical_and_deletes_extras() {
+        let (l, r) = fixture();
+        let opts = FolderCompareOptions::default();
+        let (_, plan, applied) = sync_folders(
+            l.path(),
+            r.path(),
+            &opts,
+            FolderSyncMode::MirrorLeftToRight,
+            &FolderSyncApplyOptions {
+                dry_run: false,
+                verify_copies: true,
+            },
+            &no_cancel(),
+        )
+        .unwrap();
+        assert!(applied.is_complete(), "{}", applied.summary_line());
+        assert!(plan.summary.deletes >= 1);
+        assert!(!r.path().join("only-right.txt").exists());
+        assert_eq!(
+            fs::read(r.path().join("changed.txt")).unwrap(),
+            b"left version longer"
+        );
+        assert_eq!(
+            fs::read(r.path().join("sub/nested.txt")).unwrap(),
+            b"nested"
+        );
+        let after = compare_folders(l.path(), r.path(), &opts, &no_cancel()).unwrap();
+        assert!(after.summary.is_identical(), "{}", after.summary_line());
+    }
+
+    #[test]
+    fn mirror_resolves_type_conflict_both_ways() {
+        let l = TempDir::new("tl");
+        let r = TempDir::new("tr");
+        l.write("thing", b"now a file");
+        r.write("thing/inner.txt", b"was a folder");
+        let (_, _, applied) = sync_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            FolderSyncMode::MirrorLeftToRight,
+            &FolderSyncApplyOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        assert_eq!(applied.total_failures, 0, "{:?}", applied.failures);
+        assert_eq!(fs::read(r.path().join("thing")).unwrap(), b"now a file");
+    }
+
+    #[test]
+    fn update_never_overwrites_newer_and_never_deletes() {
+        let l = TempDir::new("ul");
+        let r = TempDir::new("ur");
+        let a = l.write("f.txt", b"old left");
+        let b = r.write("f.txt", b"new right!");
+        set_mtime_secs(&a, 1_000_000).unwrap();
+        set_mtime_secs(&b, 2_000_000).unwrap();
+        r.write("extra.txt", b"keep me");
+        l.write("fresh.txt", b"new from left");
+        let (_, plan, applied) = sync_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            FolderSyncMode::UpdateLeftToRight,
+            &FolderSyncApplyOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        assert_eq!(plan.summary.deletes, 0);
+        assert_eq!(applied.total_failures, 0);
+        assert_eq!(fs::read(r.path().join("f.txt")).unwrap(), b"new right!");
+        assert!(r.path().join("extra.txt").exists());
+        assert!(r.path().join("fresh.txt").exists());
+    }
+
+    #[test]
+    fn two_way_newest_and_tie_conflict() {
+        let l = TempDir::new("wl");
+        let r = TempDir::new("wr");
+        let a = l.write("a.txt", b"left newer");
+        let b = r.write("a.txt", b"right older");
+        set_mtime_secs(&a, 2_000_000).unwrap();
+        set_mtime_secs(&b, 1_000_000).unwrap();
+        let c = l.write("tie.txt", b"left tie!");
+        let d = r.write("tie.txt", b"right tie");
+        set_mtime_secs(&c, 1_500_000).unwrap();
+        set_mtime_secs(&d, 1_500_000).unwrap();
+        l.write("only-l.txt", b"L");
+        r.write("only-r.txt", b"R");
+        let (_, plan, applied) = sync_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            FolderSyncMode::TwoWayNewest,
+            &FolderSyncApplyOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        assert_eq!(plan.summary.conflicts, 1);
+        assert_eq!(applied.conflicts, 1);
+        assert_eq!(fs::read(r.path().join("a.txt")).unwrap(), b"left newer");
+        assert!(r.path().join("only-l.txt").exists());
+        assert!(l.path().join("only-r.txt").exists());
+        // Tie file untouched on both sides.
+        assert_eq!(fs::read(l.path().join("tie.txt")).unwrap(), b"left tie!");
+        assert_eq!(fs::read(r.path().join("tie.txt")).unwrap(), b"right tie");
+    }
+
+    #[test]
+    fn dry_run_writes_nothing() {
+        let (l, r) = fixture();
+        let (_, _, applied) = sync_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            FolderSyncMode::MirrorLeftToRight,
+            &FolderSyncApplyOptions {
+                dry_run: true,
+                verify_copies: false,
+            },
+            &no_cancel(),
+        )
+        .unwrap();
+        assert!(applied.dry_run && applied.copied > 0 && applied.deleted > 0);
+        assert!(r.path().join("only-right.txt").exists());
+        assert!(!r.path().join("only-left.txt").exists());
+    }
+
+    #[test]
+    fn overlapping_roots_refused() {
+        let l = TempDir::new("ov");
+        l.write("sub/f.txt", b"x");
+        let report = compare_folders(
+            l.path(),
+            &l.path().join("sub"),
+            &FolderCompareOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        let err = apply_folder_sync_plan(
+            &plan,
+            &FolderSyncApplyOptions::default(),
+            &no_cancel(),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("overlap"));
+        // Same folder both sides too.
+        let report = compare_folders(
+            l.path(),
+            l.path(),
+            &FolderCompareOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        assert!(report.summary.is_identical());
+        let plan = plan_folder_sync(&report, FolderSyncMode::TwoWayNewest);
+        assert!(apply_folder_sync_plan(
+            &plan,
+            &FolderSyncApplyOptions::default(),
+            &no_cancel(),
+            &mut |_, _| {}
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn crafted_plan_paths_cannot_escape_root() {
+        let l = TempDir::new("pl");
+        let r = TempDir::new("pr");
+        l.write("f.txt", b"x");
+        let plan = FolderSyncPlan {
+            mode: FolderSyncMode::MirrorLeftToRight,
+            left_root: l.path().to_path_buf(),
+            right_root: r.path().to_path_buf(),
+            actions: vec![
+                FolderSyncAction {
+                    rel: "../escape.txt".into(),
+                    kind: FolderSyncActionKind::CopyLeftToRight,
+                    entry_kind: FolderCompareKind::File,
+                    bytes: 1,
+                    reason: "crafted".into(),
+                },
+                FolderSyncAction {
+                    rel: "/abs.txt".into(),
+                    kind: FolderSyncActionKind::DeleteRight,
+                    entry_kind: FolderCompareKind::File,
+                    bytes: 0,
+                    reason: "crafted".into(),
+                },
+                FolderSyncAction {
+                    rel: String::new(),
+                    kind: FolderSyncActionKind::DeleteRight,
+                    entry_kind: FolderCompareKind::Directory,
+                    bytes: 0,
+                    reason: "crafted".into(),
+                },
+            ],
+            summary: FolderSyncSummary::default(),
+            from_partial_scan: false,
+        };
+        let applied = apply_folder_sync_plan(
+            &plan,
+            &FolderSyncApplyOptions::default(),
+            &no_cancel(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(applied.total_failures, 3);
+        assert_eq!(applied.copied + applied.deleted, 0);
+        assert!(r.path().exists());
+    }
+
+    #[test]
+    fn partial_scan_mirror_deletes_refused() {
+        let (l, r) = fixture();
+        let opts = FolderCompareOptions {
+            max_entries: 2,
+            ..Default::default()
+        };
+        let report = compare_folders(l.path(), r.path(), &opts, &no_cancel()).unwrap();
+        assert!(report.truncated);
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        assert!(plan.from_partial_scan);
+        assert!(apply_folder_sync_plan(
+            &plan,
+            &FolderSyncApplyOptions::default(),
+            &no_cancel(),
+            &mut |_, _| {}
+        )
+        .is_err());
+        // Dry run of the same plan is allowed (preview only).
+        let dry = FolderSyncApplyOptions {
+            dry_run: true,
+            verify_copies: false,
+        };
+        assert!(apply_folder_sync_plan(&plan, &dry, &no_cancel(), &mut |_, _| {}).is_ok());
+        assert!(r.path().join("only-right.txt").exists());
+    }
+
+    #[test]
+    fn cancel_stops_apply_and_leaves_no_temp_files() {
+        let l = TempDir::new("cl");
+        let r = TempDir::new("cr");
+        for i in 0..20 {
+            l.write(&format!("f{i}.txt"), b"data");
+        }
+        let report = compare_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        let plan = plan_folder_sync(&report, FolderSyncMode::MirrorLeftToRight);
+        let cancel = AtomicBool::new(true);
+        let applied = apply_folder_sync_plan(
+            &plan,
+            &FolderSyncApplyOptions::default(),
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(applied.cancelled);
+        assert_eq!(applied.copied, 0);
+        let leftovers: Vec<_> = fs::read_dir(r.path()).unwrap().collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_compared_by_target_and_recreated_not_followed() {
+        let l = TempDir::new("yl");
+        let r = TempDir::new("yr");
+        l.write("real.txt", b"real");
+        std::os::unix::fs::symlink("real.txt", l.path().join("link.txt")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", r.path().join("link.txt")).unwrap();
+        // A link to a folder must not be descended into.
+        fs::create_dir_all(l.path().join("dir")).unwrap();
+        l.write("dir/inside.txt", b"inside");
+        std::os::unix::fs::symlink("dir", l.path().join("dirlink")).unwrap();
+        let report = compare_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        assert!(
+            report
+                .entries
+                .iter()
+                .all(|e| !e.rel.starts_with("dirlink/")),
+            "linked folder was descended into"
+        );
+        let link = report.entries.iter().find(|e| e.rel == "link.txt").unwrap();
+        assert_eq!(link.status, FolderCompareStatus::Different);
+        let (_, _, applied) = sync_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            FolderSyncMode::MirrorLeftToRight,
+            &FolderSyncApplyOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        assert_eq!(applied.total_failures, 0, "{:?}", applied.failures);
+        assert_eq!(
+            fs::read_link(r.path().join("link.txt")).unwrap(),
+            PathBuf::from("real.txt")
+        );
+        assert!(fs::symlink_metadata(r.path().join("dirlink"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn case_collisions_reported() {
+        let l = TempDir::new("kl");
+        let r = TempDir::new("kr");
+        l.write("Readme.txt", b"a");
+        l.write("README.txt", b"b");
+        let report = compare_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        assert_eq!(report.case_collisions.len(), 1);
+        assert_eq!(report.case_collisions[0].0, "left");
+        assert_eq!(report.case_collisions[0].1.len(), 2);
+        let text = format_folder_compare_report(&report, 10);
+        assert!(text.contains("case collision on left"));
+    }
+
+    #[test]
+    fn hidden_filter_and_depth_bound() {
+        let l = TempDir::new("dl");
+        let r = TempDir::new("dr");
+        l.write(".hidden", b"h");
+        l.write("a/b/c/deep.txt", b"deep");
+        let opts = FolderCompareOptions {
+            include_hidden: false,
+            max_depth: 2,
+            ..Default::default()
+        };
+        let report = compare_folders(l.path(), r.path(), &opts, &no_cancel()).unwrap();
+        assert!(report.entries.iter().all(|e| e.rel != ".hidden"));
+        assert!(report.truncated, "depth bound must be honest");
+        assert!(report.entries.iter().all(|e| !e.rel.contains("deep")));
+    }
+
+    #[test]
+    fn copied_file_preserves_mtime_and_permissions() {
+        let l = TempDir::new("ml");
+        let r = TempDir::new("mr");
+        let src = l.write("f.txt", b"payload");
+        set_mtime_secs(&src, 1_234_567).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let (_, _, applied) = sync_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            FolderSyncMode::MirrorLeftToRight,
+            &FolderSyncApplyOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        assert_eq!(applied.total_failures, 0);
+        let dst = r.path().join("f.txt");
+        assert_eq!(mtime_secs(&fs::metadata(&dst).unwrap()), Some(1_234_567));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+        // Second sync is a no-op: preserved mtime means identical.
+        let (_, plan, _) = sync_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            FolderSyncMode::MirrorLeftToRight,
+            &FolderSyncApplyOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        assert_eq!(plan.summary.copies, 0);
+    }
+
+    #[test]
+    fn format_report_is_bounded_and_honest() {
+        let l = TempDir::new("fl");
+        let r = TempDir::new("fr");
+        for i in 0..10 {
+            l.write(&format!("f{i}.txt"), b"x");
+        }
+        let report = compare_folders(
+            l.path(),
+            r.path(),
+            &FolderCompareOptions::default(),
+            &no_cancel(),
+        )
+        .unwrap();
+        let text = format_folder_compare_report(&report, 3);
+        assert!(text.contains("and 7 more difference(s)"), "{text}");
+        assert!(text.contains("10 only left"));
+    }
+
+    #[test]
+    fn non_folder_root_is_an_error() {
+        let l = TempDir::new("el");
+        let f = l.write("file.txt", b"x");
+        assert!(
+            compare_folders(&f, l.path(), &FolderCompareOptions::default(), &no_cancel()).is_err()
+        );
+        assert!(compare_folders(
+            &l.path().join("missing"),
+            l.path(),
+            &FolderCompareOptions::default(),
+            &no_cancel()
+        )
+        .is_err());
+    }
+}

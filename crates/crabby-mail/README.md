@@ -375,3 +375,85 @@ bus catalog wiring owed outside this crate). Honest limits:
 no DNS lookups, no DKIM crypto verification, no ARC chain
 validation (recorded as an other-method only), PGP still
 absent, Light/Dark/Glass banner screenshots owed.
+
+## Leap-9: address book (2026-12-18)
+
+`src/contacts.rs`: the local address book Crabby Mail did not
+have — contacts with multiple e-mails/phones, groups with
+recipient expansion (members without e-mail are named, never
+silently dropped), duplicate detection and explicit merge,
+ranked compose autocomplete (name/e-mail/group prefix,
+favorites and local-history frequency), history-derived
+contact suggestions from local mail only, and bounded vCard
+3.0/4.0 + CSV import/export (unmodelled vCard lines preserved
+verbatim; import skips addresses already present and says
+so). Honest limits: local only — no CardDAV/Google/iCloud
+sync, no address verification, vCard photos preserved but not
+decoded, no GUI surface or screenshots yet.
+
+## Leap-15: IMAP quota (2026-12-18)
+
+`src/quota.rs`: RFC 2087 quota with RFC 9208 `QUOTA=RES-*`
+capabilities. Bounded, no-panic parsing of untagged
+`QUOTAROOT`/`QUOTA` responses (unknown resources preserved,
+duplicates last-wins, malformed lines refused whole),
+pressure classification (ok/warning at 80%/critical at
+95%/over), headroom and reclaim-to-target math (`STORAGE`
+is KiB, `MESSAGE`/`MAILBOX` are counts, other units never
+guessed), and `SETQUOTA` request validation. `ImapClient`
+gains `get_quota_root` / `get_quota` / `set_quota`, refused
+locally when the server is known not to advertise quota; a
+`SETQUOTA` refusal (admin-only on most servers) surfaces.
+The sync cycle refreshes the INBOX quota root best-effort
+when quota was advertised on the connection and persists
+snapshots in the mailbox store (`quota` field, fetched-at
+stamped, stale after 24h); a quota failure is reported on
+the sync report and never fails the sync. Agent verb
+`mailbox_quota` reads the snapshots (empty = unknown, never
+"ok"; no live fetch in the facade). Honest limits: no
+real-server proof yet, no GUI quota surface/screenshots yet.
+
+## CardDAV sync planning (2026-12-18)
+
+`src/carddav.rs`: the transport-free half of CardDAV
+(RFC 6352) address-book sync. Discovery request builders
+(current-user-principal -> addressbook-home-set -> collection
+list) and a bounded, namespace-agnostic multistatus parser
+(display name, getctag, sync token, max-resource-size,
+supported vCard versions; DOCTYPE/entities refused),
+sync-collection (RFC 6578) / addressbook-multiget /
+addressbook-query REPORT builders (query property allow-list,
+needle XML-escaped), and conditional PUT/DELETE builders
+(`If-None-Match: *` creates, `If-Match` updates/deletes) as
+plain `DavRequest` data - the host owns sockets, TLS and
+credentials, and no credential appears in a built request.
+A persisted sync state (collection, sync token, ctag,
+per-contact href/ETag/base hash; strict versioned text format)
+feeds a three-way planner (local vs remote vs base):
+upload/download/delete/conflict/unchanged/skip per contact,
+deletes only when explicitly allowed, absence in an
+incremental listing never read as deletion, both-sides edits
+always conflict. Downloaded vCards apply into the address
+book with duplicate-e-mail refusal preserved. Honest limits:
+no network transport/auth/GUI surface, no real-server proof,
+FNV-1a hash is change detection only, group-card semantics
+not modelled.
+
+## Delivery / disposition notifications (2026-12-18)
+
+`src/dsn.rs`: bounded RFC 3464 `message/delivery-status` parsing
+(reporting MTA, per-recipient Final/Original-Recipient, Action,
+RFC 3463 enhanced status with human labels, Diagnostic-Code,
+Remote-MTA, retry dates) and RFC 3798 MDN read-receipt parsing
+(action/sending mode, displayed/deleted/etc. plus modifiers).
+`plan_dsn_follow_up` reconciles a DSN against the addresses
+actually sent to: delivered needs nothing, delayed waits (never
+read as final failure), dead-address permanent failures suggest
+fix/remove, other permanent failures need review, and recipients
+outside the sent set are flagged unmatched (possible forged DSN).
+Nothing auto-resends, suppresses, or deletes; a displayed MDN is
+labelled as display evidence, never proof of reading. Honest
+limits: library/planner only, no GUI bounce surface yet, no
+real-server DSN corpus proof.
+
+ARC chain validation/planning (RFC 8617, structure only, signatures unverified) lives in `src/arc.rs`; see `GAPS.md`.

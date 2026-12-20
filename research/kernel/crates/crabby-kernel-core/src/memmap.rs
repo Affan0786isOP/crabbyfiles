@@ -93,6 +93,30 @@ pub fn sanitize(regions: &mut [MemoryRegion]) -> Result<usize, SanitizeError> {
         }
     }
     regions.sort_unstable_by_key(|r| (r.start, r.kind));
+    // Overlap precheck before merging: merging overwrites entries,
+    // so discovering an overlap mid-merge would leave the caller's
+    // slice half-merged on error. Sorted by start, a region
+    // overlaps a different kind iff that kind's furthest end so
+    // far passes this region's start. On error the slice is
+    // sorted but every original entry is intact and retryable.
+    let mut max_end = [(0u64, 0u64); 6]; // (furthest end, its start)
+    for r in regions.iter() {
+        if r.len == 0 {
+            continue;
+        }
+        for (kind, &(end, start)) in max_end.iter().enumerate() {
+            if kind != r.kind as usize && end > r.start {
+                return Err(SanitizeError::Overlap {
+                    a_start: start,
+                    b_start: r.start,
+                });
+            }
+        }
+        let slot = &mut max_end[r.kind as usize];
+        if r.end() > slot.0 {
+            *slot = (r.end(), r.start);
+        }
+    }
     let mut out = 0usize;
     for i in 0..regions.len() {
         let r = regions[i];
@@ -124,18 +148,104 @@ pub fn sanitize(regions: &mut [MemoryRegion]) -> Result<usize, SanitizeError> {
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemmapDecodeError {
+    /// Descriptor size below the v1 descriptor (40) or absurd.
+    BadDescriptorSize,
+    /// Map size is not a whole number of descriptors.
+    PartialDescriptor,
+    /// A descriptor's phys+pages*4096 wraps.
+    Overflow { start: u64 },
+    /// More descriptors than output slots. Truncating would drop
+    /// regions (possibly reserved/MMIO) and let the frame
+    /// allocator hand out their frames, so this fails closed.
+    TooManyRegions { count: usize },
+    /// A descriptor field is forged/corrupt: unaligned physical
+    /// start, nonzero virtual start (pre-SetVirtualAddressMap
+    /// it is always 0), zero pages, unknown attribute bits, or
+    /// an empty map.
+    BadDescriptor,
+}
+
+/// Decode raw UEFI memory descriptors into `out`. All-or-nothing:
+/// on error `out` is untouched, so a caller cannot accidentally
+/// sanitize/allocate from a half-decoded map.
+pub fn decode_uefi_memory_map(
+    bytes: &[u8],
+    desc_size: usize,
+    out: &mut [MemoryRegion],
+) -> Result<usize, MemmapDecodeError> {
+    if !(40..=1024).contains(&desc_size) || desc_size % 8 != 0 {
+        return Err(MemmapDecodeError::BadDescriptorSize);
+    }
+    if bytes.is_empty() {
+        return Err(MemmapDecodeError::BadDescriptor);
+    }
+    if bytes.len() % desc_size != 0 {
+        return Err(MemmapDecodeError::PartialDescriptor);
+    }
+    let count = bytes.len() / desc_size;
+    if count > out.len() {
+        return Err(MemmapDecodeError::TooManyRegions { count });
+    }
+    // Preflight every descriptor before writing any output.
+    let read = |i: usize| {
+        let d = &bytes[i * desc_size..i * desc_size + 40];
+        let ty = u32::from_le_bytes(d[0..4].try_into().unwrap());
+        let phys = u64::from_le_bytes(d[8..16].try_into().unwrap());
+        let pages = u64::from_le_bytes(d[24..32].try_into().unwrap());
+        let attr = u64::from_le_bytes(d[32..40].try_into().unwrap());
+        (ty, phys, pages, attr)
+    };
+    // Known EFI_MEMORY_* attribute bits: cacheability (0..=4),
+    // protection (12..=19), ISA range (44..=59), runtime (63).
+    // Anything else is a forged/future attribute we must not
+    // silently treat as plain usable RAM.
+    const KNOWN_ATTR: u64 = 0x1F | (0xFF << 12) | (0xFFFF << 44) | (1u64 << 63);
+    for i in 0..count {
+        let d = &bytes[i * desc_size..i * desc_size + 40];
+        let virt = u64::from_le_bytes(d[16..24].try_into().unwrap());
+        let (_, phys, pages, attr) = read(i);
+        if phys % PAGE_SIZE != 0 || virt != 0 || pages == 0 || attr & !KNOWN_ATTR != 0 {
+            return Err(MemmapDecodeError::BadDescriptor);
+        }
+        match pages.checked_mul(PAGE_SIZE) {
+            Some(len) if phys.checked_add(len).is_some() => {}
+            _ => return Err(MemmapDecodeError::Overflow { start: phys }),
+        }
+    }
+    for i in 0..count {
+        let (ty, phys, pages, attr) = read(i);
+        out[i] = MemoryRegion {
+            start: phys,
+            len: pages * PAGE_SIZE,
+            // EFI_MEMORY_RUNTIME (bit 63): firmware runtime code
+            // expects this preserved whatever the type says; a
+            // Conventional+runtime region is not usable RAM.
+            kind: if attr & (1u64 << 63) != 0 {
+                MemoryKind::ReservedRuntime
+            } else {
+                MemoryKind::from_uefi_type(ty)
+            },
+        };
+    }
+    Ok(count)
+}
+
 pub fn usable_bytes(regions: &[MemoryRegion]) -> u64 {
+    // Saturating: unsanitized/overlapping hostile regions must
+    // not overflow the accounting.
     regions
         .iter()
         .filter(|r| r.kind == MemoryKind::Usable)
-        .map(|r| r.len)
-        .sum()
+        .fold(0u64, |acc, r| acc.saturating_add(r.len))
 }
 
 pub fn largest_usable_region(regions: &[MemoryRegion]) -> Option<MemoryRegion> {
     regions
         .iter()
-        .filter(|r| r.kind == MemoryKind::Usable)
+        // A wrapping region is not a region at all.
+        .filter(|r| r.kind == MemoryKind::Usable && r.start.checked_add(r.len).is_some())
         .max_by_key(|r| r.len)
         .copied()
 }
@@ -155,27 +265,70 @@ pub struct FrameAllocator<'a> {
     region_idx: usize,
     next_frame: u64,
     allocated: u64,
+    /// Highest frame end ever handed out. Overlapping usable
+    /// regions (unsanitized input) must not hand a frame twice.
+    high_water: u64,
 }
 
 impl<'a> FrameAllocator<'a> {
     /// `regions` must already be sanitized (sorted, merged).
+    /// Unsanitized input that could hand out reserved or
+    /// double-allocated frames — unsorted, wrapping, or
+    /// different-kind overlaps — fails closed: the allocator
+    /// simply has no frames.
     pub fn new(regions: &'a [MemoryRegion]) -> Self {
         let mut a = FrameAllocator {
             regions,
             region_idx: 0,
             next_frame: 0,
             allocated: 0,
+            high_water: 0,
         };
+        if !Self::map_is_safe(regions) {
+            a.region_idx = regions.len();
+            return a;
+        }
         a.advance_to_usable();
         a
+    }
+
+    fn map_is_safe(regions: &[MemoryRegion]) -> bool {
+        let mut max_end = [0u64; 6];
+        let mut prev_start = 0u64;
+        for (i, r) in regions.iter().enumerate() {
+            if i > 0 && r.start < prev_start {
+                return false; // not sorted by start
+            }
+            prev_start = r.start;
+            if r.len == 0 {
+                continue;
+            }
+            if r.start.checked_add(r.len).is_none() {
+                return false;
+            }
+            for (kind, &end) in max_end.iter().enumerate() {
+                if kind != r.kind as usize && end > r.start {
+                    return false; // usable overlapping reserved/MMIO
+                }
+            }
+            let slot = &mut max_end[r.kind as usize];
+            *slot = (*slot).max(r.end());
+        }
+        true
     }
 
     fn advance_to_usable(&mut self) {
         while self.region_idx < self.regions.len() {
             let r = self.regions[self.region_idx];
             if r.kind == MemoryKind::Usable {
-                let start = align_up(r.start.max(LOW_MEMORY_RESERVE_END), PAGE_SIZE);
-                if start + PAGE_SIZE <= r.end() {
+                let start = align_up(
+                    r.start.max(LOW_MEMORY_RESERVE_END).max(self.high_water),
+                    PAGE_SIZE,
+                );
+                if start
+                    .checked_add(PAGE_SIZE)
+                    .is_some_and(|end| end <= r.end())
+                {
                     self.next_frame = start;
                     return;
                 }
@@ -192,10 +345,15 @@ impl<'a> FrameAllocator<'a> {
                 return None;
             }
             let r = self.regions[self.region_idx];
-            if self.next_frame + PAGE_SIZE <= r.end() {
+            if self
+                .next_frame
+                .checked_add(PAGE_SIZE)
+                .is_some_and(|end| end <= r.end())
+            {
                 let frame = self.next_frame;
                 self.next_frame += PAGE_SIZE;
-                self.allocated += 1;
+                self.high_water = self.high_water.max(self.next_frame);
+                self.allocated = self.allocated.saturating_add(1);
                 return Some(frame);
             }
             self.region_idx += 1;
@@ -209,8 +367,19 @@ impl<'a> FrameAllocator<'a> {
 }
 
 pub fn align_up(v: u64, align: u64) -> u64 {
-    debug_assert!(align.is_power_of_two());
-    (v + align - 1) & !(align - 1)
+    // No debug_assert: a hostile alignment (0, non-power-of-two)
+    // must take the guard below in every build profile, not
+    // panic in debug and silently pass in release.
+    if !align.is_power_of_two() {
+        return v;
+    }
+    // Saturating: aligning an address near u64::MAX must not wrap
+    // to a small address a caller would then trust (e.g. picking
+    // a frame-allocator span at 0 from a hostile memory map).
+    match v.checked_add(align - 1) {
+        Some(sum) => sum & !(align - 1),
+        None => u64::MAX,
+    }
 }
 
 #[cfg(test)]
@@ -297,5 +466,290 @@ mod tests {
             region(0x500_0000, 0x800_0000, MemoryKind::Reserved),
         ];
         assert_eq!(largest_usable_region(&regions).unwrap().start, 0x100_0000);
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    fn region(start: u64, len: u64, kind: MemoryKind) -> MemoryRegion {
+        MemoryRegion { start, len, kind }
+    }
+    #[test]
+    fn align_up_saturates_and_usable_bytes_saturates() {
+        assert_eq!(align_up(u64::MAX - 100, PAGE_SIZE), u64::MAX);
+        let regions = [
+            MemoryRegion {
+                start: 0,
+                len: u64::MAX,
+                kind: MemoryKind::Usable,
+            },
+            MemoryRegion {
+                start: 0,
+                len: u64::MAX,
+                kind: MemoryKind::Usable,
+            },
+        ];
+        assert_eq!(usable_bytes(&regions), u64::MAX);
+    }
+    #[test]
+    fn frame_allocator_top_of_address_space() {
+        let regions = [MemoryRegion {
+            start: u64::MAX - 8191,
+            len: 8191,
+            kind: MemoryKind::Usable,
+        }];
+        let mut a = FrameAllocator::new(&regions);
+        // Only one whole frame fits below the wrap point; no panic.
+        assert_eq!(a.allocate_frame(), Some(u64::MAX - 8191 + 4095 & !4095));
+        assert_eq!(a.allocate_frame(), None);
+    }
+    #[test]
+    fn sanitize_overlap_error_leaves_entries_intact() {
+        // Same-kind overlap would merge, then a different-kind
+        // overlap errors: original entries must survive for retry.
+        let mut regions = [
+            region(0x30_0000, 0x10_0000, MemoryKind::Mmio),
+            region(0x10_0000, 0x20_0000, MemoryKind::Usable),
+            region(0x18_0000, 0x20_0000, MemoryKind::Usable),
+        ];
+        let before = regions;
+        assert!(sanitize(&mut regions).is_err());
+        let mut sorted_before = before;
+        sorted_before.sort_unstable_by_key(|r| (r.start, r.kind));
+        assert_eq!(regions, sorted_before);
+    }
+    #[test]
+    fn frame_allocator_refuses_unsafe_maps_and_never_double_allocates() {
+        // Usable overlapping MMIO: fail closed.
+        let regions = [
+            region(0x10_0000, 0x20_0000, MemoryKind::Usable),
+            region(0x18_0000, 0x10_0000, MemoryKind::Mmio),
+        ];
+        assert_eq!(FrameAllocator::new(&regions).allocate_frame(), None);
+        // Unsorted: fail closed.
+        let regions = [
+            region(0x30_0000, 0x10_0000, MemoryKind::Usable),
+            region(0x10_0000, 0x10_0000, MemoryKind::Usable),
+        ];
+        assert_eq!(FrameAllocator::new(&regions).allocate_frame(), None);
+        // Overlapping usable regions: frames handed out once.
+        let regions = [
+            region(0x10_0000, 0x2000, MemoryKind::Usable),
+            region(0x10_1000, 0x2000, MemoryKind::Usable),
+        ];
+        let mut a = FrameAllocator::new(&regions);
+        assert_eq!(a.allocate_frame(), Some(0x10_0000));
+        assert_eq!(a.allocate_frame(), Some(0x10_1000));
+        assert_eq!(a.allocate_frame(), Some(0x10_2000));
+        assert_eq!(a.allocate_frame(), None);
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    fn desc(ty: u32, phys: u64, pages: u64) -> [u8; 40] {
+        let mut d = [0u8; 40];
+        d[0..4].copy_from_slice(&ty.to_le_bytes());
+        d[8..16].copy_from_slice(&phys.to_le_bytes());
+        d[24..32].copy_from_slice(&pages.to_le_bytes());
+        d
+    }
+    #[test]
+    fn decode_descriptors_truncation_and_overflow_fail_closed() {
+        let mut bytes = [0u8; 120];
+        bytes[0..40].copy_from_slice(&desc(7, 0x10_0000, 16));
+        bytes[40..80].copy_from_slice(&desc(0, 0x20_0000, 16));
+        bytes[80..120].copy_from_slice(&desc(7, 0x30_0000, 16));
+        let sentinel = MemoryRegion {
+            start: 0xAA,
+            len: 0xBB,
+            kind: MemoryKind::Mmio,
+        };
+        // More descriptors than output slots: error, out untouched
+        // (truncating would drop the reserved region and let the
+        // frame allocator hand out its frames).
+        let mut out = [sentinel; 2];
+        assert!(decode_uefi_memory_map(&bytes, 40, &mut out).is_err());
+        assert_eq!(out, [sentinel; 2]);
+        // Partial trailing descriptor.
+        let mut out = [sentinel; 4];
+        assert!(decode_uefi_memory_map(&bytes[..100], 40, &mut out).is_err());
+        assert_eq!(out, [sentinel; 4]);
+        // Page count wrapping len.
+        let mut bad = [0u8; 40];
+        bad.copy_from_slice(&desc(7, 0x10_0000, u64::MAX / 4096 + 1));
+        assert!(decode_uefi_memory_map(&bad, 40, &mut out).is_err());
+        assert_eq!(out, [sentinel; 4]);
+        // Happy path.
+        let n = decode_uefi_memory_map(&bytes, 40, &mut out).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(out[1].kind, MemoryKind::Reserved);
+    }
+}
+
+#[cfg(test)]
+mod hostile_round4_tests {
+    extern crate std;
+    use super::*;
+
+    #[test]
+    fn align_up_hostile_alignment_never_panics() {
+        // The release guard returned `v`, but a debug_assert!
+        // panicked first in debug builds on align 0 / non-power
+        // of two — exactly the hostile value the guard exists for.
+        assert_eq!(align_up(0x1234, 0), 0x1234);
+        assert_eq!(align_up(0x1234, 3), 0x1234);
+        assert_eq!(align_up(0x1234, 6), 0x1234);
+        assert_eq!(align_up(u64::MAX, 0), u64::MAX);
+        assert_eq!(align_up(0x1234, 1), 0x1234);
+        assert_eq!(align_up(0x1234, PAGE_SIZE), 0x2000);
+    }
+
+    #[test]
+    fn seeded_sanitize_and_allocator_invariants() {
+        // Random region soup: sanitize either errors (overlap /
+        // overflow) or yields sorted, non-overlapping output, and
+        // the frame allocator over it never repeats a frame and
+        // never hands out low memory or a non-usable frame.
+        let mut state = 0xDEAD_BEEF_CAFE_F00Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let kinds = [
+            MemoryKind::Usable,
+            MemoryKind::Reserved,
+            MemoryKind::Mmio,
+            MemoryKind::ReservedRuntime,
+            MemoryKind::ReclaimableAfterBoot,
+            MemoryKind::AcpiReclaimable,
+        ];
+        for _ in 0..600 {
+            let mut regions = [MemoryRegion {
+                start: 0,
+                len: 0,
+                kind: MemoryKind::Reserved,
+            }; 8];
+            for r in regions.iter_mut() {
+                // Page-ish starts/lengths in a small window so
+                // overlaps and adjacencies actually occur; the
+                // odd huge length exercises the overflow path.
+                r.start = (next() % 32) * PAGE_SIZE;
+                r.len = if next() % 16 == 0 {
+                    u64::MAX - (next() % 8192)
+                } else {
+                    (next() % 8) * PAGE_SIZE
+                };
+                r.kind = kinds[(next() % 6) as usize];
+            }
+            let snapshot = regions;
+            match sanitize(&mut regions) {
+                Ok(n) => {
+                    let live = &regions[..n];
+                    for w in live.windows(2) {
+                        assert!(w[0].start < w[1].start || w[0].end() <= w[1].start);
+                        assert!(w[0].end() <= w[1].start, "overlap in {live:?}");
+                    }
+                    for r in live {
+                        assert!(r.len > 0);
+                        assert!(r.start.checked_add(r.len).is_some());
+                    }
+                    let mut alloc = FrameAllocator::new(live);
+                    let mut seen: std::vec::Vec<u64> = std::vec::Vec::new();
+                    while let Some(frame) = alloc.allocate_frame() {
+                        assert!(frame >= LOW_MEMORY_RESERVE_END);
+                        assert_eq!(frame % PAGE_SIZE, 0);
+                        assert!(!seen.contains(&frame), "double alloc {frame:#x}");
+                        assert!(live.iter().any(|r| {
+                            r.kind == MemoryKind::Usable
+                                && frame >= r.start
+                                && frame + PAGE_SIZE <= r.end()
+                        }));
+                        seen.push(frame);
+                        assert!(seen.len() <= 512);
+                    }
+                    assert_eq!(alloc.allocated_frames(), seen.len() as u64);
+                }
+                Err(_) => {
+                    // Error leaves every original entry present
+                    // (sorted), per the retry contract.
+                    let mut a: std::vec::Vec<_> =
+                        snapshot.iter().map(|r| (r.start, r.len)).collect();
+                    let mut b: std::vec::Vec<_> =
+                        regions.iter().map(|r| (r.start, r.len)).collect();
+                    a.sort();
+                    b.sort();
+                    assert_eq!(a, b);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+    fn desc(ty: u32, phys: u64, virt: u64, pages: u64, attr: u64) -> [u8; 40] {
+        let mut d = [0u8; 40];
+        d[0..4].copy_from_slice(&ty.to_le_bytes());
+        d[8..16].copy_from_slice(&phys.to_le_bytes());
+        d[16..24].copy_from_slice(&virt.to_le_bytes());
+        d[24..32].copy_from_slice(&pages.to_le_bytes());
+        d[32..40].copy_from_slice(&attr.to_le_bytes());
+        d
+    }
+    #[test]
+    fn proof9_decode_rejects_forged_descriptor_fields() {
+        let sentinel = MemoryRegion {
+            start: 0xAA,
+            len: 0xBB,
+            kind: MemoryKind::Mmio,
+        };
+        for (name, bytes, size) in [
+            (
+                "unaligned phys",
+                std::vec::Vec::from(desc(7, 0x10_0800, 0, 16, 0)),
+                40usize,
+            ),
+            (
+                "virtual start set",
+                std::vec::Vec::from(desc(7, 0x10_0000, 0xFFFF_8000_0000_0000, 16, 0)),
+                40,
+            ),
+            (
+                "unknown attribute bit",
+                std::vec::Vec::from(desc(7, 0x10_0000, 0, 16, 1 << 20)),
+                40,
+            ),
+            (
+                "zero pages usable",
+                std::vec::Vec::from(desc(7, 0x10_0000, 0, 0, 0)),
+                40,
+            ),
+            ("empty map", Vec::new(), 40),
+        ] {
+            let mut out = [sentinel; 2];
+            assert!(
+                decode_uefi_memory_map(&bytes, size, &mut out).is_err(),
+                "{name}"
+            );
+            assert_eq!(out, [sentinel; 2], "{name}: out touched");
+        }
+        // 41-byte descriptor stride.
+        let mut bytes = std::vec![0u8; 41];
+        bytes[..40].copy_from_slice(&desc(7, 0x10_0000, 0, 16, 0));
+        let mut out = [sentinel; 2];
+        assert!(decode_uefi_memory_map(&bytes, 41, &mut out).is_err());
+        // Known attributes (WB | runtime) still decode, runtime
+        // still wins over the type.
+        let bytes = desc(7, 0x10_0000, 0, 16, 0x8 | (1u64 << 63));
+        let n = decode_uefi_memory_map(&bytes, 40, &mut out).unwrap();
+        assert_eq!(out[..n][0].kind, MemoryKind::ReservedRuntime);
     }
 }

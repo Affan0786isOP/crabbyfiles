@@ -16,7 +16,7 @@
 //! reported as `Inconsistent`, never silently resolved in favour of
 //! the more powerful mode.
 
-use crate::escape_json;
+use crate::{escape_json, sanitize_text};
 
 /// Hard cap on command-line bytes considered. Real kernel command
 /// lines are far smaller; anything beyond this is truncated and the
@@ -141,16 +141,22 @@ fn recovery_plan() -> Vec<String> {
     ]
 }
 
-/// Tokenize a kernel command line into `(key, Option<value>)` pairs.
-/// Whitespace separates tokens; double quotes group a value
-/// containing spaces (`key="a b"`). Unterminated quotes simply end
-/// the token at end of input. Never panics; caps are applied by
-/// the caller-visible constants above.
-pub fn parse_cmdline(input: &str) -> Vec<(String, Option<String>)> {
+/// Detailed tokenization result: ambiguity (truncation or an
+/// unterminated quote) is reported, never silently resolved.
+struct ParsedCmdline {
+    params: Vec<(String, Option<String>)>,
+    truncated_bytes: bool,
+    truncated_tokens: bool,
+    unterminated_quote: bool,
+}
+
+fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut has_cur = false;
+    let mut truncated_tokens = false;
+    let mut stopped = false;
     for c in input.chars().take(MAX_CMDLINE_BYTES) {
         if in_quotes {
             if c == '"' {
@@ -165,13 +171,24 @@ pub fn parse_cmdline(input: &str) -> Vec<(String, Option<String>)> {
                 in_quotes = true;
                 has_cur = true;
             }
-            c if c.is_whitespace() || c == '\0' => {
+            // Kernel splits on ASCII whitespace only; a Unicode
+            // space inside a token must not invent a flag the
+            // kernel never saw.
+            c if matches!(c, ' ' | '\t' | '\r' | '\n' | '\0') => {
                 if has_cur {
-                    tokens.push(std::mem::take(&mut cur));
+                    let tok = std::mem::take(&mut cur);
                     has_cur = false;
-                    if tokens.len() >= MAX_CMDLINE_TOKENS {
+                    // `--` ends kernel parameters: everything after
+                    // it is init arguments, never boot flags.
+                    if tok == "--" {
+                        stopped = true;
                         break;
                     }
+                    if tokens.len() >= MAX_CMDLINE_TOKENS {
+                        truncated_tokens = true;
+                        break;
+                    }
+                    tokens.push(tok);
                 }
             }
             c => {
@@ -180,46 +197,87 @@ pub fn parse_cmdline(input: &str) -> Vec<(String, Option<String>)> {
             }
         }
     }
-    if has_cur && tokens.len() < MAX_CMDLINE_TOKENS {
-        tokens.push(cur);
+    if !stopped && has_cur {
+        if cur == "--" {
+            // Trailing `--`: nothing after it to classify.
+        } else if tokens.len() >= MAX_CMDLINE_TOKENS {
+            truncated_tokens = true;
+        } else {
+            tokens.push(cur);
+        }
     }
-    tokens
-        .into_iter()
-        .map(|t| match t.split_once('=') {
-            Some((k, v)) => (k.to_string(), Some(v.to_string())),
-            None => (t, None),
-        })
-        .collect()
+    ParsedCmdline {
+        params: tokens
+            .into_iter()
+            .map(|t| match t.split_once('=') {
+                Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                None => (t, None),
+            })
+            .collect(),
+        truncated_bytes: input.chars().nth(MAX_CMDLINE_BYTES).is_some(),
+        truncated_tokens,
+        unterminated_quote: in_quotes && !stopped,
+    }
+}
+
+/// Tokenize a kernel command line into `(key, Option<value>)` pairs.
+/// Whitespace separates tokens; double quotes group a value
+/// containing spaces (`key="a b"`) and are stripped. Tokenizing
+/// stops at a bare `--` (init arguments follow). Never panics;
+/// caps are applied by the caller-visible constants above.
+pub fn parse_cmdline(input: &str) -> Vec<(String, Option<String>)> {
+    parse_cmdline_detailed(input).params
 }
 
 /// Classify a boot from its kernel command line text.
 pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     let mut findings: Vec<String> = Vec::new();
-    if input.len() > MAX_CMDLINE_BYTES {
+    // Fail closed on ambiguity: a truncated or quote-unterminated
+    // command line might hide a recovery/persistence flag beyond
+    // the cut, so it is Inconsistent, never assumed Normal.
+    let mut inconsistent = false;
+    let parsed = parse_cmdline_detailed(input);
+    if parsed.truncated_bytes {
+        inconsistent = true;
         findings.push(format!(
-            "command line truncated at {MAX_CMDLINE_BYTES} bytes for classification"
+            "command line truncated at {MAX_CMDLINE_BYTES} chars for classification"
         ));
     }
-    let params = parse_cmdline(input);
-    if params.len() >= MAX_CMDLINE_TOKENS {
+    if parsed.truncated_tokens {
+        inconsistent = true;
         findings.push(format!(
-            "command line has at least {MAX_CMDLINE_TOKENS} tokens; extras ignored"
+            "command line has more than {MAX_CMDLINE_TOKENS} tokens; extras ignored"
         ));
     }
+    if parsed.unterminated_quote {
+        inconsistent = true;
+        findings
+            .push("command line has an unterminated quote; refusing to guess the boot mode".into());
+    }
+    let params = parsed.params;
 
     let mut live = false;
+    let mut boot_values: Vec<String> = Vec::new();
     let mut persistence = false;
+    let mut no_persistence = false;
     let mut smoke_values: Vec<String> = Vec::new();
     let mut recovery_values: Vec<String> = Vec::new();
     let mut roots: Vec<String> = Vec::new();
     for (key, value) in &params {
         match key.as_str() {
-            "boot" if value.as_deref() == Some("live") => live = true,
+            "boot" => {
+                if value.as_deref() == Some("live") {
+                    live = true;
+                }
+                boot_values.push(value.clone().unwrap_or_default());
+            }
             "persistence"
             | "persistence-encryption"
             | "persistence-media"
             | "persistence-path"
-            | "persistence-label" => persistence = true,
+            | "persistence-label"
+            | "persistence-read-only" => persistence = true,
+            "nopersistence" => no_persistence = true,
             "crabby.smoke" => smoke_values.push(value.clone().unwrap_or_default()),
             "crabby.recovery" => recovery_values.push(value.clone().unwrap_or_default()),
             "root" => roots.push(value.clone().unwrap_or_default()),
@@ -228,12 +286,17 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     }
     let smoke = smoke_values.iter().any(|v| v == "1");
     if smoke_values.iter().any(|v| v != "1" && v != "0") {
+        inconsistent = true;
         findings.push(format!(
-            "crabby.smoke has unrecognized value(s) {smoke_values:?}; treated as not a smoke boot"
+            "crabby.smoke has unrecognized value(s) {smoke_values:?}; only =1 or =0 are defined"
         ));
     }
+    if smoke && smoke_values.iter().any(|v| v == "0") {
+        inconsistent = true;
+        findings
+            .push("crabby.smoke appears as both =1 and =0; refusing to guess the boot mode".into());
+    }
 
-    let mut inconsistent = false;
     let recovery_on = recovery_values.iter().any(|v| v == "1");
     let recovery_off = recovery_values.iter().any(|v| v == "0");
     let recovery_ambiguous: Vec<&String> = recovery_values
@@ -264,6 +327,21 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
             "crabby.recovery=1 and crabby.smoke=1 together; a smoke boot is not a recovery session"
                 .into(),
         );
+    }
+    if boot_values.len() > 1 && boot_values.iter().any(|v| Some(v) != boot_values.first()) {
+        inconsistent = true;
+        findings.push(format!(
+            "multiple different boot= values {boot_values:?}; refusing to guess the boot mode"
+        ));
+    }
+    if persistence && no_persistence {
+        inconsistent = true;
+        findings
+            .push("persistence and nopersistence together; refusing to guess the boot mode".into());
+    }
+    if roots.iter().any(|r| r.is_empty()) {
+        inconsistent = true;
+        findings.push("root= with an empty value; refusing to guess the root device".into());
     }
     let root = roots.first().cloned();
     if roots.len() > 1 && roots.iter().any(|r| Some(r) != root.as_ref()) {
@@ -341,20 +419,20 @@ impl BootStatus {
             yes_no(self.smoke)
         ));
         if let Some(root) = &self.root {
-            out.push_str(&format!("root=: {root}\n"));
+            out.push_str(&format!("root=: {}\n", sanitize_text(root)));
         }
         for f in &self.findings {
-            out.push_str(&format!("finding: {f}\n"));
+            out.push_str(&format!("finding: {}\n", sanitize_text(f)));
         }
         if !self.plan.is_empty() {
             out.push_str("recovery plan (plan only, nothing executed):\n");
             for (i, step) in self.plan.iter().enumerate() {
-                out.push_str(&format!("  {}. {step}\n", i + 1));
+                out.push_str(&format!("  {}. {}\n", i + 1, sanitize_text(step)));
             }
         }
         out.push_str("refused in this build:\n");
         for r in &self.refusals {
-            out.push_str(&format!("  - {r}\n"));
+            out.push_str(&format!("  - {}\n", sanitize_text(r)));
         }
         out
     }
@@ -461,7 +539,8 @@ mod tests {
     fn hostile_input_never_panics() {
         let huge = "x=".repeat(100_000);
         let s = boot_status_from_cmdline(&huge);
-        assert_eq!(s.mode, BootMode::Normal);
+        // Truncation fails closed: a flag could hide past the cut.
+        assert_eq!(s.mode, BootMode::Inconsistent);
         assert!(s.findings.iter().any(|f| f.contains("truncated")));
         for cmdline in [
             "",
@@ -486,6 +565,52 @@ mod tests {
             boot_status_from_cmdline("label=\"crabby.recovery=1\"").mode,
             BootMode::Normal
         );
+    }
+
+    #[test]
+    fn ambiguity_fails_closed_and_dashdash_stops() {
+        for cmdline in [
+            "crabby.smoke=2",
+            "crabby.smoke",
+            "crabby.smoke=1 crabby.smoke=0",
+            "label=\"unterminated crabby.recovery=1",
+            "quiet \"unterminated",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        // Token-cap overflow is inconsistent, exactly at cap is not.
+        let at_cap = "quiet ".repeat(MAX_CMDLINE_TOKENS);
+        assert_eq!(boot_status_from_cmdline(&at_cap).mode, BootMode::Normal);
+        let over_cap = "quiet ".repeat(MAX_CMDLINE_TOKENS + 1);
+        assert_eq!(
+            boot_status_from_cmdline(&over_cap).mode,
+            BootMode::Inconsistent
+        );
+        // After `--` tokens are init arguments, not boot flags.
+        let s = boot_status_from_cmdline("boot=live -- crabby.recovery=1 persistence");
+        assert_eq!(s.mode, BootMode::Normal);
+        assert!(s.live && !s.persistence && s.recovery_values.is_empty());
+        assert_eq!(
+            boot_status_from_cmdline("crabby.recovery=1 -- persistence").mode,
+            BootMode::Recovery
+        );
+        // Quoted recovery value is the flag (first-boot parity).
+        assert_eq!(
+            boot_status_from_cmdline("crabby.recovery=\"1\"").mode,
+            BootMode::Recovery
+        );
+    }
+
+    #[test]
+    fn render_text_sanitizes_control_chars() {
+        let s = boot_status_from_cmdline("root=UUID=\u{1b}[31mred crabby.recovery=1");
+        let text = s.render_text();
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(text.contains("\\u{1b}"), "{text:?}");
     }
 
     #[test]
@@ -526,7 +651,7 @@ mod tests {
         let bytes = read_cmdline_file(&big).unwrap();
         assert_eq!(bytes.len(), 4 * MAX_CMDLINE_BYTES + 1);
         let status = boot_status_from_cmdline(&String::from_utf8_lossy(&bytes));
-        assert_eq!(status.mode, BootMode::Recovery);
+        assert_eq!(status.mode, BootMode::Inconsistent);
         assert!(
             status.findings.iter().any(|f| f.contains("truncated")),
             "{:?}",
@@ -535,5 +660,29 @@ mod tests {
         // A directory is refused, never read.
         assert!(read_cmdline_file(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hostile_audit_tests {
+    use super::*;
+
+    #[test]
+    fn unicode_space_and_conflicts_fail_closed() {
+        // NBSP is not a kernel separator: no recovery flag seen.
+        let st = boot_status_from_cmdline("x\u{a0}crabby.recovery=1");
+        assert_eq!(st.mode, BootMode::Normal);
+        assert_eq!(
+            boot_status_from_cmdline("boot=live boot=install crabby.recovery=1").mode,
+            BootMode::Inconsistent
+        );
+        assert_eq!(
+            boot_status_from_cmdline("persistence nopersistence crabby.recovery=1").mode,
+            BootMode::Inconsistent
+        );
+        assert_eq!(
+            boot_status_from_cmdline("root= crabby.recovery=1").mode,
+            BootMode::Inconsistent
+        );
     }
 }

@@ -225,8 +225,19 @@ impl CompatSettings {
             self.fsync = over.fsync;
         }
         for o in &over.dll_overrides {
-            match self.dll_overrides.iter_mut().find(|d| d.dll == o.dll) {
-                Some(existing) => existing.mode = o.mode,
+            // DLL names are case-insensitive (apply drops
+            // case-variant duplicates): a profile override for
+            // GDLL0 must replace the global gdll0, not ride
+            // behind it and be dropped as the duplicate.
+            match self
+                .dll_overrides
+                .iter_mut()
+                .find(|d| d.dll.eq_ignore_ascii_case(&o.dll))
+            {
+                Some(existing) => {
+                    existing.dll = o.dll.clone();
+                    existing.mode = o.mode;
+                }
                 None => self.dll_overrides.push(o.clone()),
             }
         }
@@ -237,6 +248,36 @@ impl CompatSettings {
             }
         }
         self.args.extend(over.args.iter().cloned());
+        // Each layer validates alone, but the resolved union
+        // can exceed the caps apply enforces: trim here,
+        // dropping earliest global entries, so the specific
+        // profile entries survive instead of being truncated
+        // behind global ones at apply time.
+        while self.env.len() > MAX_PROFILE_ENV {
+            let pos = self
+                .env
+                .iter()
+                .position(|(k, _)| !over.env.iter().any(|(ok, _)| ok == k))
+                .unwrap_or(0);
+            self.env.remove(pos);
+        }
+        while self.dll_overrides.len() > MAX_PROFILE_DLL_OVERRIDES {
+            let pos = self
+                .dll_overrides
+                .iter()
+                .position(|d| {
+                    !over
+                        .dll_overrides
+                        .iter()
+                        .any(|o| o.dll.eq_ignore_ascii_case(&d.dll))
+                })
+                .unwrap_or(0);
+            self.dll_overrides.remove(pos);
+        }
+        if self.args.len() > MAX_PROFILE_ARGS {
+            let excess = self.args.len() - MAX_PROFILE_ARGS;
+            self.args.drain(..excess);
+        }
         if over.windows_version.is_some() {
             self.windows_version = over.windows_version;
         }
@@ -255,25 +296,80 @@ pub struct AppProfile {
     pub notes: String,
 }
 
+/// Count caps for a settings block, aligned with the launch
+/// plan's extra-env cap and argument preflight so a profile that
+/// validates here is never silently truncated at plan time.
+/// Env reserves one extra-env slot for the rendered
+/// `WINEDLLOVERRIDES` entry.
+/// Cap on per-app profiles in one store, so a hostile or
+/// corrupted store file cannot materialize an unbounded
+/// profile list (the file itself is also byte-capped).
+pub const MAX_PROFILES: usize = 256;
+pub const MAX_PROFILE_ENV: usize = crate::launch::MAX_EXTRA_ENV - 1;
+pub const MAX_PROFILE_ARGS: usize = 256;
+pub const MAX_PROFILE_DLL_OVERRIDES: usize = 64;
+
+/// A DLL override base name: `d3d11`, never `d3d11.dll`, and never
+/// anything that could inject a second `WINEDLLOVERRIDES` entry
+/// (`;`, `=`, whitespace, path separators are all excluded by the
+/// character set). Shared with the launch builder's
+/// `WINEDLLOVERRIDES` grammar check.
+pub(crate) fn dll_name_allowed(dll: &str) -> bool {
+    !dll.is_empty()
+        && dll.len() <= 64
+        && dll
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !dll.starts_with(['.', '-'])
+        && !dll.ends_with(['.', '-'])
+        && !dll.contains("..")
+        && !dll.to_ascii_lowercase().ends_with(".dll")
+}
+
+fn arg_allowed(arg: &str) -> bool {
+    arg.len() <= 8192 && !arg.contains('\0')
+}
+
 /// Validation errors for a profile/settings block. Env keys follow
-/// the launch plan's allowlist shape (uppercase, no loader keys);
-/// the launch builder still re-checks at plan time.
+/// the launch plan's allowlist shape (uppercase, no loader or
+/// plan-owned keys); the launch builder still re-checks at plan
+/// time, and `apply_to_request` re-validates because a parsed
+/// store never passed through `ProfileStore::add`.
 pub fn validate_settings(settings: &CompatSettings) -> Vec<String> {
     let mut errors = Vec::new();
+    if settings.dll_overrides.len() > MAX_PROFILE_DLL_OVERRIDES {
+        errors.push(format!(
+            "{} DLL overrides, cap is {MAX_PROFILE_DLL_OVERRIDES}",
+            settings.dll_overrides.len()
+        ));
+    }
+    // Duplicate DLL/env keys are warning-level (copy/status
+    // layers report them; apply drops later duplicates), but
+    // an empty/control pinned-prefix or runtime id can never
+    // resolve and is a validation error.
+    if let Some(id) = &settings.prefix_id {
+        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+            errors.push("pinned prefix id must be 1..=128 bytes without controls".into());
+        }
+    }
+    if let Some(ProfileRuntime::ById(id)) = &settings.runtime {
+        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+            errors.push("runtime id must be 1..=128 bytes without controls".into());
+        }
+    }
     for o in &settings.dll_overrides {
-        let dll = o.dll.trim();
-        if dll.is_empty()
-            || dll.len() > 64
-            || !dll
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            || dll.to_ascii_lowercase().ends_with(".dll")
-        {
+        if !dll_name_allowed(&o.dll) {
             errors.push(format!(
                 "DLL override {:?} must be a base name like d3d11 (no .dll suffix)",
                 o.dll
             ));
         }
+    }
+    if settings.env.len() > MAX_PROFILE_ENV {
+        errors.push(format!(
+            "{} env entries, cap is {MAX_PROFILE_ENV}",
+            settings.env.len()
+        ));
     }
     for (k, v) in &settings.env {
         // Same allowlist the launch builder enforces, so a profile
@@ -285,6 +381,18 @@ pub fn validate_settings(settings: &CompatSettings) -> Vec<String> {
             errors.push(format!(
                 "env value for {k} contains NUL/newline or exceeds 4096 bytes"
             ));
+        }
+    }
+    if settings.args.len() > MAX_PROFILE_ARGS {
+        errors.push(format!(
+            "{} launch args, cap is {MAX_PROFILE_ARGS}",
+            settings.args.len()
+        ));
+    }
+    for arg in &settings.args {
+        if !arg_allowed(arg) {
+            errors.push("launch arg exceeds 8192 bytes or contains NUL".into());
+            break;
         }
     }
     if let Some((w, h)) = settings.virtual_desktop {
@@ -306,6 +414,50 @@ pub struct ResolvedProfile {
     pub provenance: Vec<String>,
 }
 
+/// Header-field bounds shared by `add`, `parse`, and save
+/// re-validation: ids/names/patterns/notes are identifiers
+/// and labels, never unbounded free text (a 1 MiB store line
+/// must not become a 1 MiB profile name rendered everywhere).
+fn profile_header_error(profile: &AppProfile) -> Option<String> {
+    let pattern = match &profile.matcher {
+        ProfileMatch::ExactPath(s) | ProfileMatch::FileName(s) | ProfileMatch::Extension(s) => s,
+    };
+    // Matcher shapes that can never match are dead profiles:
+    // an extension pattern is the bare extension (no dot, no
+    // separator), a file-name pattern is one base name.
+    let matcher_bad = match &profile.matcher {
+        ProfileMatch::Extension(ext) => {
+            ext.is_empty()
+                || !ext
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+        }
+        // A separator in a file-name pattern is warning-level
+        // (status layer); "."/".." can never be a program name.
+        ProfileMatch::FileName(name) => name.is_empty() || name == "." || name == "..",
+        ProfileMatch::ExactPath(_) => false,
+    };
+    if profile.id.is_empty() || profile.id.len() > 128 {
+        Some("profile id must be 1..=128 bytes".into())
+    } else if profile.name.len() > 256 {
+        Some(format!("profile {:?} name exceeds 256 bytes", profile.id))
+    } else if pattern.is_empty() || pattern.len() > 4096 {
+        Some(format!(
+            "profile {:?} match pattern must be 1..=4096 bytes",
+            profile.id
+        ))
+    } else if profile.notes.len() > 4096 {
+        Some(format!("profile {:?} notes exceed 4096 bytes", profile.id))
+    } else if matcher_bad {
+        Some(format!(
+            "profile {:?} match pattern can never match a program",
+            profile.id
+        ))
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProfileStore {
     pub global: CompatSettings,
@@ -322,8 +474,13 @@ impl ProfileStore {
     }
 
     pub fn add(&mut self, profile: AppProfile) -> Result<(), String> {
-        if profile.id.is_empty() {
-            return Err("profile id is empty".into());
+        if self.profiles.len() >= MAX_PROFILES {
+            return Err(format!(
+                "profile store is full ({MAX_PROFILES} profiles); remove one first"
+            ));
+        }
+        if let Some(err) = profile_header_error(&profile) {
+            return Err(err);
         }
         if self.profiles.iter().any(|p| p.id == profile.id) {
             return Err(format!("profile id {:?} already exists", profile.id));
@@ -347,11 +504,19 @@ impl ProfileStore {
     pub fn resolve(&self, program: &Path) -> ResolvedProfile {
         let mut settings = self.global.clone();
         let mut provenance = vec!["global defaults".to_string()];
-        let winner = self
-            .profiles
-            .iter()
-            .filter(|p| p.matcher.matches(program))
-            .max_by_key(|p| p.matcher.specificity());
+        // Most specific matcher wins; ties keep the earliest-added
+        // profile. (`Iterator::max_by_key` returns the *last*
+        // maximum, so fold manually with a strict comparison.)
+        let mut winner: Option<&AppProfile> = None;
+        for p in self.profiles.iter().filter(|p| p.matcher.matches(program)) {
+            let better = match winner {
+                None => true,
+                Some(w) => p.matcher.specificity() > w.matcher.specificity(),
+            };
+            if better {
+                winner = Some(p);
+            }
+        }
         let profile_id = match winner {
             Some(p) => {
                 settings.overlay(&p.settings);
@@ -438,10 +603,19 @@ impl ProfileStore {
     }
 
     pub fn parse(text: &str) -> (Self, usize) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Section {
+            None,
+            Global,
+            Profile(usize),
+            /// A corrupt/duplicate/over-cap header: its setting
+            /// lines are skipped and counted, never leaked into
+            /// the previous section (global or another profile).
+            Dead,
+        }
         let mut store = Self::new();
         let mut skipped = 0usize;
-        // Index into profiles for the current section; None = global.
-        let mut current: Option<usize> = None;
+        let mut current = Section::None;
         let mut seen_global = false;
         for line in text.lines() {
             let line = line.trim_end_matches('\r');
@@ -451,8 +625,15 @@ impl ProfileStore {
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
                 ["G"] => {
-                    current = None;
-                    seen_global = true;
+                    if seen_global {
+                        // A second global section is corruption,
+                        // not a silent overwrite/append.
+                        skipped += 1;
+                        current = Section::Dead;
+                    } else {
+                        seen_global = true;
+                        current = Section::Global;
+                    }
                 }
                 ["A", id, name, kind, pattern, notes] => {
                     let matcher = match *kind {
@@ -461,29 +642,50 @@ impl ProfileStore {
                         "ext" => Some(ProfileMatch::Extension(unesc(pattern))),
                         _ => None,
                     };
-                    match matcher {
-                        Some(matcher) => {
-                            store.profiles.push(AppProfile {
-                                id: unesc(id),
-                                name: unesc(name),
-                                matcher,
-                                settings: CompatSettings::default(),
-                                notes: unesc(notes),
-                            });
-                            current = Some(store.profiles.len() - 1);
+                    let profile = matcher.map(|matcher| AppProfile {
+                        id: unesc(id),
+                        name: unesc(name),
+                        matcher,
+                        settings: CompatSettings::default(),
+                        notes: unesc(notes),
+                    });
+                    match profile {
+                        Some(profile)
+                            if store.profiles.len() < MAX_PROFILES
+                                && profile_header_error(&profile).is_none()
+                                && !store.profiles.iter().any(|p| p.id == profile.id) =>
+                        {
+                            store.profiles.push(profile);
+                            current = Section::Profile(store.profiles.len() - 1);
                         }
-                        None => skipped += 1,
+                        _ => {
+                            skipped += 1;
+                            current = Section::Dead;
+                        }
                     }
                 }
                 ["K", key, value] | ["D", key, value] | ["E", key, value] => {
-                    if !seen_global && current.is_none() {
+                    let settings = match current {
+                        Section::Global => &mut store.global,
+                        Section::Profile(i) => &mut store.profiles[i].settings,
+                        Section::None | Section::Dead => {
+                            skipped += 1;
+                            continue;
+                        }
+                    };
+                    // Per-section count caps at parse time: an
+                    // over-cap list is skipped line by line and
+                    // counted, never materialized whole for
+                    // resolve/apply to clone and scan.
+                    let over_cap = match f[0] {
+                        "D" => settings.dll_overrides.len() >= MAX_PROFILE_DLL_OVERRIDES,
+                        "E" => settings.env.len() >= MAX_PROFILE_ENV,
+                        _ => false,
+                    };
+                    if over_cap {
                         skipped += 1;
                         continue;
                     }
-                    let settings = match current {
-                        Some(i) => &mut store.profiles[i].settings,
-                        None => &mut store.global,
-                    };
                     let ok = match (f[0], *key) {
                         ("K", "runtime") => ProfileRuntime::from_text(&unesc(value))
                             .map(|r| settings.runtime = Some(r))
@@ -528,13 +730,18 @@ impl ProfileStore {
                     }
                 }
                 ["R", arg] => {
-                    if !seen_global && current.is_none() {
+                    let settings = match current {
+                        Section::Global => &mut store.global,
+                        Section::Profile(i) => &mut store.profiles[i].settings,
+                        Section::None | Section::Dead => {
+                            skipped += 1;
+                            continue;
+                        }
+                    };
+                    if settings.args.len() >= MAX_PROFILE_ARGS {
                         skipped += 1;
-                        continue;
-                    }
-                    match current {
-                        Some(i) => store.profiles[i].settings.args.push(unesc(arg)),
-                        None => store.global.args.push(unesc(arg)),
+                    } else {
+                        settings.args.push(unesc(arg));
                     }
                 }
                 _ => skipped += 1,
@@ -547,11 +754,25 @@ impl ProfileStore {
 /// Apply resolved settings to a launch request. Returns notes for
 /// settings that cannot be expressed in the request (the caller
 /// surfaces them; nothing is silently dropped).
+///
+/// Settings are re-validated here, item by item: a parsed or
+/// hand-built store never passed `ProfileStore::add`, so an
+/// injected DLL name (`d3d11=n;evil`), a loader env key, or an
+/// over-cap list must be dropped with a note rather than ride
+/// into `WINEDLLOVERRIDES` / extra env / argv. Valid items in the
+/// same block still apply.
 pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> Vec<String> {
     let s = &resolved.settings;
     let mut notes = Vec::new();
     if let Some(runtime) = &s.runtime {
-        req.choice = runtime.to_choice();
+        match runtime {
+            ProfileRuntime::ById(id)
+                if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) =>
+            {
+                notes.push("dropped profile runtime with invalid id".into());
+            }
+            _ => req.choice = runtime.to_choice(),
+        }
     }
     if let Some(v) = s.dxvk {
         req.dxvk = v;
@@ -565,29 +786,118 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
     if let Some(v) = s.fsync {
         req.fsync = v;
     }
-    if !s.dll_overrides.is_empty() {
-        let value = s
-            .dll_overrides
-            .iter()
-            .map(|o| format!("{}={}", o.dll, o.mode.token()))
-            .collect::<Vec<_>>()
-            .join(";");
-        req.extra_env.push(("WINEDLLOVERRIDES".into(), value));
+    let mut overrides: Vec<String> = Vec::new();
+    let mut dropped_dll = 0usize;
+    let mut first_dropped_dll: Option<String> = None;
+    for o in &s.dll_overrides {
+        if overrides.len() >= MAX_PROFILE_DLL_OVERRIDES {
+            notes.push(format!(
+                "dropped DLL overrides past the {MAX_PROFILE_DLL_OVERRIDES} cap"
+            ));
+            break;
+        }
+        if dll_name_allowed(&o.dll)
+            && overrides.iter().any(|r: &String| {
+                r.split('=')
+                    .next()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(&o.dll))
+            })
+        {
+            notes.push(format!("dropped duplicate DLL override {:?}", o.dll));
+        } else if dll_name_allowed(&o.dll) {
+            overrides.push(format!("{}={}", o.dll, o.mode.token()));
+        } else {
+            // Counted, not noted per item: a hand-built store
+            // with a flood of invalid entries must not expand
+            // into a flood of notes. The first offender is
+            // named (truncated) so the note stays actionable.
+            dropped_dll += 1;
+            if first_dropped_dll.is_none() {
+                first_dropped_dll = Some(o.dll.chars().take(64).collect());
+            }
+        }
     }
+    if dropped_dll > 0 {
+        notes.push(format!(
+            "dropped {dropped_dll} invalid DLL override(s) (first: {:?}): \
+             must be base names like d3d11",
+            first_dropped_dll.unwrap_or_default()
+        ));
+    }
+    if !overrides.is_empty() {
+        req.extra_env
+            .push(("WINEDLLOVERRIDES".into(), overrides.join(";")));
+    }
+    let mut env_applied = 0usize;
+    let mut dropped_env = 0usize;
+    let mut first_dropped_env: Option<String> = None;
     for (k, v) in &s.env {
-        req.extra_env.push((k.clone(), v.clone()));
+        if env_applied >= MAX_PROFILE_ENV {
+            notes.push(format!(
+                "dropped profile env past the {MAX_PROFILE_ENV}-entry cap"
+            ));
+            break;
+        }
+        if !crate::launch::env_key_allowed(k) || !crate::launch::env_value_allowed(v) {
+            // Values are never echoed in notes (env can carry
+            // secrets); drops are counted in one summary note
+            // naming only the first key (truncated), rather
+            // than one note per entry.
+            dropped_env += 1;
+            if first_dropped_env.is_none() {
+                first_dropped_env = Some(k.chars().take(64).collect());
+            }
+        } else if req.extra_env.iter().any(|(ek, _)| ek == k) {
+            notes.push(format!("dropped duplicate profile env key {k:?}"));
+        } else {
+            req.extra_env.push((k.clone(), v.clone()));
+            env_applied += 1;
+        }
     }
-    if !s.args.is_empty() {
-        let mut args = s.args.clone();
+    if dropped_env > 0 {
+        notes.push(format!(
+            "dropped {dropped_env} profile env entr{} (first key: {:?}): key not allowed \
+             or value contains NUL/newline or exceeds 4096 bytes",
+            if dropped_env == 1 { "y" } else { "ies" },
+            first_dropped_env.unwrap_or_default()
+        ));
+    }
+    let mut args: Vec<String> = Vec::new();
+    let mut dropped_args = 0usize;
+    for arg in &s.args {
+        if args.len() >= MAX_PROFILE_ARGS {
+            notes.push(format!(
+                "dropped profile args past the {MAX_PROFILE_ARGS} cap"
+            ));
+            break;
+        }
+        if arg_allowed(arg) {
+            args.push(arg.clone());
+        } else {
+            dropped_args += 1;
+        }
+    }
+    if dropped_args > 0 {
+        notes.push(format!(
+            "dropped {dropped_args} profile arg(s): exceeds 8192 bytes or contains NUL"
+        ));
+    }
+    if !args.is_empty() {
         args.extend(req.args.iter().cloned());
         req.args = args;
     }
     if let Some((w, h)) = s.virtual_desktop {
-        req.desktop = Some(DesktopSpec {
-            name: "crabby".into(),
-            width: w,
-            height: h,
-        });
+        if (320..=7680).contains(&w) && (200..=4320).contains(&h) {
+            req.desktop = Some(DesktopSpec {
+                name: "crabby".into(),
+                width: w,
+                height: h,
+            });
+        } else {
+            notes.push(format!(
+                "dropped virtual desktop {w}x{h}: outside 320x200..7680x4320"
+            ));
+        }
     }
     if let Some(w) = s.windows_version {
         // Windows version lives in the prefix registry, not in a
@@ -601,10 +911,15 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
         ));
     }
     if let Some(prefix_id) = &s.prefix_id {
-        notes.push(format!(
-            "profile pins managed prefix {prefix_id:?}; caller must \
-             resolve it to a path via the prefix registry"
-        ));
+        if prefix_id.is_empty() || prefix_id.len() > 128 || prefix_id.chars().any(char::is_control)
+        {
+            notes.push("dropped profile pinned prefix with invalid id".into());
+        } else {
+            notes.push(format!(
+                "profile pins managed prefix {prefix_id:?}; caller must \
+                 resolve it to a path via the prefix registry"
+            ));
+        }
     }
     notes
 }
@@ -703,7 +1018,61 @@ pub fn load_profile_store_file(path: &Path) -> std::io::Result<(ProfileStore, us
 /// the prefix/image/VM registries: writing through a symlink
 /// could clobber an unrelated file, and profiles can carry
 /// local paths and env values.
+/// Re-validate a store about to be saved, mirroring the
+/// VM/image registries: `global` is a pub field and `parse`
+/// deliberately keeps item-level problems for status to
+/// surface, so save is the last gate. Profile count,
+/// duplicate/empty/over-long headers, invalid settings
+/// (global included), and a serialized form over the load
+/// cap are refused rather than written as a store the
+/// loader or launch plan would then reject piecemeal.
+pub(crate) fn validate_profile_store_for_save(store: &ProfileStore) -> std::io::Result<String> {
+    let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    if store.profiles().len() > MAX_PROFILES {
+        return Err(invalid(format!(
+            "profile store holds {} profiles (max {MAX_PROFILES}); refusing to save",
+            store.profiles().len()
+        )));
+    }
+    let global_errors = validate_settings(&store.global);
+    if !global_errors.is_empty() {
+        return Err(invalid(format!(
+            "global profile settings are invalid ({}); refusing to save",
+            global_errors.join("; ")
+        )));
+    }
+    for (i, profile) in store.profiles().iter().enumerate() {
+        if let Some(err) = profile_header_error(profile) {
+            return Err(invalid(format!("{err}; refusing to save")));
+        }
+        if store.profiles()[..i].iter().any(|p| p.id == profile.id) {
+            return Err(invalid(format!(
+                "profile {:?} is registered twice; refusing to save",
+                profile.id
+            )));
+        }
+        let errors = validate_settings(&profile.settings);
+        if !errors.is_empty() {
+            return Err(invalid(format!(
+                "profile {:?} settings are invalid ({}); refusing to save",
+                profile.id,
+                errors.join("; ")
+            )));
+        }
+    }
+    let text = store.to_text();
+    if text.len() as u64 > MAX_PROFILE_STORE_BYTES {
+        return Err(invalid(format!(
+            "serialized profile store is {} bytes, over the {MAX_PROFILE_STORE_BYTES}-byte \
+             load cap; refusing to save",
+            text.len()
+        )));
+    }
+    Ok(text)
+}
+
 pub fn save_profile_store_file(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
+    let text = validate_profile_store_for_save(store)?;
     refuse_symlinked_store_parent(path, "profile store")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -742,7 +1111,7 @@ pub fn save_profile_store_file(path: &Path, store: &ProfileStore) -> std::io::Re
         }
         let mut file = opts.open(&tmp)?;
         created = true;
-        file.write_all(store.to_text().as_bytes())?;
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
@@ -973,5 +1342,279 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&stale).unwrap(), "not ours");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_tie_keeps_earliest_added_profile() {
+        let mut store = ProfileStore::new();
+        for (id, dxvk) in [("first", true), ("second", false)] {
+            store
+                .add(AppProfile {
+                    id: id.into(),
+                    name: id.into(),
+                    matcher: ProfileMatch::FileName("game.exe".into()),
+                    settings: CompatSettings {
+                        dxvk: Some(dxvk),
+                        ..Default::default()
+                    },
+                    notes: String::new(),
+                })
+                .unwrap();
+        }
+        // A later, more specific profile still beats both.
+        store
+            .add(AppProfile {
+                id: "exact".into(),
+                name: "exact".into(),
+                matcher: ProfileMatch::ExactPath("/games/other.exe".into()),
+                settings: CompatSettings::default(),
+                notes: String::new(),
+            })
+            .unwrap();
+        let resolved = store.resolve(Path::new("/games/Game.exe"));
+        assert_eq!(resolved.profile_id.as_deref(), Some("first"));
+        assert_eq!(resolved.settings.dxvk, Some(true));
+    }
+
+    #[test]
+    fn apply_drops_injected_dll_env_and_overcap_items() {
+        // Hand-built/parsed settings that never passed `add`:
+        // DLL-name injection, a loader env key, a plan-owned env
+        // key, and over-cap lists are dropped with notes; the
+        // valid items still apply.
+        let mut settings = CompatSettings {
+            dll_overrides: vec![
+                DllOverride {
+                    dll: "d3d11=n;evil".into(),
+                    mode: DllMode::Native,
+                },
+                DllOverride {
+                    dll: "d3d12".into(),
+                    mode: DllMode::Native,
+                },
+            ],
+            env: vec![
+                ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
+                ("WINEARCH".into(), "win32".into()),
+                ("DXVK_HUD".into(), "fps".into()),
+            ],
+            virtual_desktop: Some((100, 100)),
+            ..Default::default()
+        };
+        settings.args = (0..MAX_PROFILE_ARGS + 5)
+            .map(|i| format!("-a{i}"))
+            .collect();
+        let resolved = ResolvedProfile {
+            profile_id: Some("hostile".into()),
+            settings,
+            provenance: Vec::new(),
+        };
+        let mut req = LaunchRequest::new(
+            PathBuf::from("/games/Game.exe"),
+            BinaryKind::PeExecutable,
+            PathBuf::from("/home/u/compat/game"),
+        );
+        let notes = apply_to_request(&resolved, &mut req);
+        assert!(req
+            .extra_env
+            .contains(&("WINEDLLOVERRIDES".into(), "d3d12=n".into())));
+        assert!(req
+            .extra_env
+            .iter()
+            .all(|(k, v)| { k != "LD_PRELOAD" && k != "WINEARCH" && !v.contains("evil") }));
+        assert!(req.extra_env.contains(&("DXVK_HUD".into(), "fps".into())));
+        assert_eq!(req.args.len(), MAX_PROFILE_ARGS);
+        assert!(req.desktop.is_none());
+        assert!(
+            notes.iter().any(|n| n.contains("invalid DLL override")),
+            "{notes:?}"
+        );
+        assert!(notes.iter().any(|n| n.contains("LD_PRELOAD")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("cap")), "{notes:?}");
+
+        // Same through apply_store with a hostile global layer
+        // (the parse path): notes surface, request stays clean.
+        let mut store = ProfileStore::new();
+        store.global.dll_overrides.push(DllOverride {
+            dll: "d3d11=n;evil".into(),
+            mode: DllMode::Native,
+        });
+        let mut req = LaunchRequest::new(
+            PathBuf::from("/games/Game.exe"),
+            BinaryKind::PeExecutable,
+            PathBuf::from("/home/u/compat/game"),
+        );
+        let lines = apply_store(&store, Path::new("/games/Game.exe"), &mut req);
+        assert!(req.extra_env.is_empty(), "{:?}", req.extra_env);
+        assert!(
+            lines.iter().any(|l| l.contains("invalid DLL override")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn validate_settings_enforces_count_caps() {
+        let settings = CompatSettings {
+            dll_overrides: (0..MAX_PROFILE_DLL_OVERRIDES + 1)
+                .map(|i| DllOverride {
+                    dll: format!("dll{i}"),
+                    mode: DllMode::Native,
+                })
+                .collect(),
+            env: (0..MAX_PROFILE_ENV + 1)
+                .map(|i| (format!("CUSTOM_{i}"), "1".to_string()))
+                .collect(),
+            args: (0..MAX_PROFILE_ARGS + 1)
+                .map(|i| format!("-a{i}"))
+                .collect(),
+            ..Default::default()
+        };
+        let errors = validate_settings(&settings);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors.iter().all(|e| e.contains("cap")), "{errors:?}");
+    }
+
+    #[test]
+    fn proof7_matcher_shape_and_settings_duplicates() {
+        let profile = |matcher: ProfileMatch| AppProfile {
+            id: "p".into(),
+            name: "P".into(),
+            matcher,
+            settings: CompatSettings::default(),
+            notes: String::new(),
+        };
+        // Matchers that can never match (dotted extension, path
+        // as file name) and control-char labels are dead/forged
+        // profiles, refused at add/parse/save alike.
+        for matcher in [
+            ProfileMatch::Extension(".exe".into()),
+            ProfileMatch::Extension("tar.gz".into()),
+            ProfileMatch::Extension("e xe".into()),
+            ProfileMatch::FileName("..".into()),
+        ] {
+            let mut store = ProfileStore::new();
+            assert!(store.add(profile(matcher)).is_err());
+        }
+        // Duplicate DLL/env keys (case-insensitive for DLLs) and
+        // empty/control prefix or runtime ids fail validation.
+        let settings = CompatSettings {
+            dll_overrides: vec![
+                DllOverride {
+                    dll: "d3d11".into(),
+                    mode: DllMode::Native,
+                },
+                DllOverride {
+                    dll: "D3D11".into(),
+                    mode: DllMode::Builtin,
+                },
+            ],
+            env: vec![
+                ("DXVK_HUD".into(), "fps".into()),
+                ("DXVK_HUD".into(), "full".into()),
+            ],
+            prefix_id: Some(String::new()),
+            runtime: Some(ProfileRuntime::ById("bad\u{7}id".into())),
+            ..Default::default()
+        };
+        let errors = validate_settings(&settings);
+        assert!(errors.len() >= 2, "{errors:?}");
+        // Apply drops the second duplicate instead of rendering
+        // an ambiguous WINEDLLOVERRIDES / duplicate env entry.
+        let resolved = ResolvedProfile {
+            profile_id: None,
+            settings,
+            provenance: Vec::new(),
+        };
+        let mut req = LaunchRequest::new(
+            PathBuf::from("/games/x.exe"),
+            BinaryKind::PeExecutable,
+            PathBuf::from("/home/u/compat/x"),
+        );
+        let notes = apply_to_request(&resolved, &mut req);
+        assert_eq!(
+            req.extra_env
+                .iter()
+                .filter(|(k, _)| k == "WINEDLLOVERRIDES")
+                .count(),
+            1
+        );
+        assert_eq!(
+            req.extra_env
+                .iter()
+                .filter(|(k, _)| k == "DXVK_HUD")
+                .count(),
+            1
+        );
+        assert!(notes.iter().any(|n| n.contains("duplicate")), "{notes:?}");
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_overlay_caps_keep_profile_entries() {
+        // Global and profile each validate alone, but the
+        // resolved union exceeds every cap: profile entries
+        // (the specific ones) must survive, not be truncated
+        // behind global entries at apply time.
+        let mut store = ProfileStore::new();
+        store.global.env = (0..MAX_PROFILE_ENV)
+            .map(|i| (format!("GLOBAL_KEY_{i}"), "g".into()))
+            .collect();
+        store.global.dll_overrides = (0..MAX_PROFILE_DLL_OVERRIDES)
+            .map(|i| DllOverride {
+                dll: format!("gdll{i}"),
+                mode: DllMode::Builtin,
+            })
+            .collect();
+        store.global.args = (0..MAX_PROFILE_ARGS)
+            .map(|i| format!("--global-{i}"))
+            .collect();
+        store
+            .add(AppProfile {
+                id: "game".into(),
+                name: "Game".into(),
+                matcher: ProfileMatch::FileName("game.exe".into()),
+                settings: CompatSettings {
+                    env: vec![("PROFILE_KEY".into(), "p".into())],
+                    dll_overrides: vec![
+                        DllOverride {
+                            dll: "pdll".into(),
+                            mode: DllMode::Native,
+                        },
+                        // Case-variant of a global override: the
+                        // profile mode must win, not be dropped
+                        // as a duplicate at apply time.
+                        DllOverride {
+                            dll: "GDLL0".into(),
+                            mode: DllMode::Native,
+                        },
+                    ],
+                    args: vec!["--profile-arg".into()],
+                    ..Default::default()
+                },
+                notes: String::new(),
+            })
+            .unwrap();
+        let resolved = store.resolve(Path::new("/games/game.exe"));
+        assert!(resolved.settings.env.len() <= MAX_PROFILE_ENV);
+        assert!(resolved
+            .settings
+            .env
+            .iter()
+            .any(|(k, _)| k == "PROFILE_KEY"));
+        assert!(resolved.settings.dll_overrides.len() <= MAX_PROFILE_DLL_OVERRIDES);
+        assert!(resolved
+            .settings
+            .dll_overrides
+            .iter()
+            .any(|d| d.dll.eq_ignore_ascii_case("pdll")));
+        let gdll0: Vec<_> = resolved
+            .settings
+            .dll_overrides
+            .iter()
+            .filter(|d| d.dll.eq_ignore_ascii_case("gdll0"))
+            .collect();
+        assert_eq!(gdll0.len(), 1);
+        assert_eq!(gdll0[0].mode, DllMode::Native);
+        assert!(resolved.settings.args.len() <= MAX_PROFILE_ARGS);
+        assert!(resolved.settings.args.iter().any(|a| a == "--profile-arg"));
     }
 }

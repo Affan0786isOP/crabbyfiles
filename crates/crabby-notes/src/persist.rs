@@ -23,7 +23,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::model::{
-    normalize_tag, valid_reminder_at, Attachment, Id, Note, NoteRevision, Notebook, Reminder, Store,
+    normalize_tag, valid_reminder_at, Attachment, Id, Note, NoteRevision, Notebook, Reminder,
+    ReminderRepeat, Store,
 };
 
 #[derive(Debug)]
@@ -337,10 +338,21 @@ pub fn serialize_store(store: &Store) -> String {
         if let Some(r) = note.reminder {
             // Optional record (older v2 files simply lack it and
             // load with no reminder).
-            out.push_str(&format!(
-                "note-reminder\t{}\t{}\t{}\n",
-                note.id, r.at, r.done as u8
-            ));
+            // Plain reminders keep the original 4-field record;
+            // recurring ones append the encoded repeat rule.
+            match r.repeat {
+                Some(rep) => out.push_str(&format!(
+                    "note-reminder\t{}\t{}\t{}\t{}\n",
+                    note.id,
+                    r.at,
+                    r.done as u8,
+                    rep.encode()
+                )),
+                None => out.push_str(&format!(
+                    "note-reminder\t{}\t{}\t{}\n",
+                    note.id, r.at, r.done as u8
+                )),
+            }
         }
         for att in &note.attachments {
             out.push_str(&format!(
@@ -604,7 +616,7 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     relative_path,
                 });
             }
-            "note-reminder" if fields.len() == 4 => {
+            "note-reminder" if fields.len() == 4 || fields.len() == 5 => {
                 let id = parse_u64(fields[1], "note-reminder note id")?;
                 let due = parse_i64(fields[2], "reminder_at")?;
                 if !valid_reminder_at(due) {
@@ -617,7 +629,20 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                 if store.notes[idx].reminder.is_some() {
                     return Err(at(format!("duplicate note-reminder record for note {id}")));
                 }
-                store.notes[idx].reminder = Some(Reminder { at: due, done });
+                let repeat = if fields.len() == 5 {
+                    Some(
+                        ReminderRepeat::decode(fields[4])
+                            .filter(|rep| rep.is_valid(due))
+                            .ok_or_else(|| at(format!("bad reminder repeat for note {id}")))?,
+                    )
+                } else {
+                    None
+                };
+                store.notes[idx].reminder = Some(Reminder {
+                    at: due,
+                    done,
+                    repeat,
+                });
             }
             "note-tag" if fields.len() == 3 => {
                 let id = parse_u64(fields[1], "note-tag note id")?;
@@ -887,7 +912,9 @@ fn validate_store_for_save(store: &Store) -> Result<()> {
                 note.id
             )));
         }
-        if note.reminder.is_some_and(|r| !valid_reminder_at(r.at)) {
+        if note.reminder.is_some_and(|r| {
+            !valid_reminder_at(r.at) || r.repeat.is_some_and(|rep| !rep.is_valid(r.at))
+        }) {
             return Err(fmt_err(
                 "reminder out of range; refusing to save a store the loader would reject",
             ));
@@ -1215,6 +1242,9 @@ pub fn export_note_markdown(store: &Store, note: &Note) -> String {
         out.push_str(&format!("reminder_at: {}\n", r.at));
         out.push_str(&format!("reminder: {}\n", yaml_quote(&rfc3339_utc(r.at))));
         out.push_str(&format!("reminder_done: {}\n", r.done));
+        if let Some(rep) = r.repeat {
+            out.push_str(&format!("reminder_repeat: {}\n", rep.encode()));
+        }
     }
     out.push_str(&format!("archived: {}\n", note.archived));
     out.push_str(&format!("created_at: {}\n", note.created_at));
@@ -1405,6 +1435,7 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
     let mut archived = false;
     let mut reminder_at: Option<i64> = None;
     let mut reminder_done = false;
+    let mut reminder_repeat: Option<ReminderRepeat> = None;
     let mut created_at = None;
     let mut updated_at = None;
     let mut attachments: Vec<ImportedAttachment> = Vec::new();
@@ -1446,6 +1477,9 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
                             .or_else(|| parse_rfc3339_utc(value).filter(|v| valid_reminder_at(*v)))
                     }
                     "reminder_done" => reminder_done = value == "true",
+                    "reminder_repeat" => {
+                        reminder_repeat = ReminderRepeat::decode(value.trim_matches('"'))
+                    }
                     "archived" => archived = value == "true",
                     // Epoch fields are authoritative; the RFC
                     // 3339 `created`/`updated` pair (written by
@@ -1532,6 +1566,7 @@ pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote
         reminder: reminder_at.map(|at| Reminder {
             at,
             done: reminder_done,
+            repeat: reminder_repeat.filter(|rep| rep.is_valid(at)),
         }),
     }
 }
@@ -3062,7 +3097,8 @@ mod tests {
             back.note(id).unwrap().reminder,
             Some(Reminder {
                 at: 1_800_000_000,
-                done: true
+                done: true,
+                repeat: None,
             })
         );
         // Export/import front matter carries it too.
@@ -3073,12 +3109,37 @@ mod tests {
             imported.reminder,
             Some(Reminder {
                 at: 1_800_000_000,
-                done: true
+                done: true,
+                repeat: None,
             })
         );
         let mut s2 = Store::new();
         let id2 = import_into(&mut s2, imported, 200);
         assert_eq!(s2.note(id2).unwrap().reminder, s.note(id).unwrap().reminder);
+        // Recurring reminder round-trips store + front matter;
+        // a corrupt repeat record is a format error.
+        let mut rep = crate::model::ReminderRepeat::new(
+            crate::model::ReminderFreq::Monthly,
+            1,
+            1_800_000_000,
+        );
+        rep.remaining = Some(3);
+        assert!(s.set_recurring_reminder(id, 1_800_000_000, rep, 100));
+        let text = serialize_store(&s);
+        assert!(text.contains("monthly:1:3:-:"), "{text}");
+        let back = deserialize_store(&text).unwrap();
+        assert_eq!(
+            back.note(id).unwrap().reminder,
+            s.note(id).unwrap().reminder
+        );
+        let md = export_note_markdown(&s, s.note(id).unwrap());
+        assert!(md.contains("reminder_repeat: monthly:1:3:-:"), "{md}");
+        assert_eq!(
+            parse_imported_markdown(&md, "x").reminder,
+            s.note(id).unwrap().reminder
+        );
+        let corrupt = text.replace("monthly:1:3", "monthly:0:3");
+        assert!(deserialize_store(&corrupt).is_err());
         // Bogus front matter is dropped, not invented.
         let bad = parse_imported_markdown(
             "---\ntitle: X\nreminder_at: 99999999999\n---\n\nbody\n",
@@ -3183,6 +3244,7 @@ mod tests {
         bad_reminder.notes[0].reminder = Some(Reminder {
             at: i64::MAX,
             done: false,
+            repeat: None,
         });
         let mut stale_next = good.clone();
         stale_next.next_id = 1;

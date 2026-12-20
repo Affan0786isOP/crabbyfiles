@@ -141,6 +141,12 @@ pub enum Key {
     MarkDone,
     MarkNotDone,
     ClearReminder,
+    Repeat,
+    RepeatOff,
+    RepeatDaily,
+    RepeatWeekly,
+    RepeatMonthly,
+    RepeatYearly,
 }
 
 const EN: &[(Key, &str)] = &[
@@ -234,6 +240,12 @@ const EN: &[(Key, &str)] = &[
     (Key::MarkDone, "Mark done"),
     (Key::MarkNotDone, "Mark not done"),
     (Key::ClearReminder, "Clear reminder"),
+    (Key::Repeat, "Repeat"),
+    (Key::RepeatOff, "Off"),
+    (Key::RepeatDaily, "Daily"),
+    (Key::RepeatWeekly, "Weekly"),
+    (Key::RepeatMonthly, "Monthly"),
+    (Key::RepeatYearly, "Yearly"),
 ];
 const FR: &[(Key, &str)] = &[
     (Key::NewNote, "Nouvelle note"),
@@ -323,6 +335,12 @@ const FR: &[(Key, &str)] = &[
     (Key::MarkDone, "Marquer terminé"),
     (Key::MarkNotDone, "Marquer non terminé"),
     (Key::ClearReminder, "Effacer le rappel"),
+    (Key::Repeat, "Répéter"),
+    (Key::RepeatOff, "Jamais"),
+    (Key::RepeatDaily, "Chaque jour"),
+    (Key::RepeatWeekly, "Chaque semaine"),
+    (Key::RepeatMonthly, "Chaque mois"),
+    (Key::RepeatYearly, "Chaque année"),
 ];
 const DE: &[(Key, &str)] = &[
     (Key::NewNote, "Neue Notiz"),
@@ -412,6 +430,12 @@ const DE: &[(Key, &str)] = &[
     (Key::MarkDone, "Als erledigt markieren"),
     (Key::MarkNotDone, "Als offen markieren"),
     (Key::ClearReminder, "Erinnerung löschen"),
+    (Key::Repeat, "Wiederholen"),
+    (Key::RepeatOff, "Aus"),
+    (Key::RepeatDaily, "Täglich"),
+    (Key::RepeatWeekly, "Wöchentlich"),
+    (Key::RepeatMonthly, "Monatlich"),
+    (Key::RepeatYearly, "Jährlich"),
 ];
 const ES: &[(Key, &str)] = &[
     (Key::NewNote, "Nueva nota"),
@@ -501,6 +525,12 @@ const ES: &[(Key, &str)] = &[
     (Key::MarkDone, "Marcar hecho"),
     (Key::MarkNotDone, "Marcar no hecho"),
     (Key::ClearReminder, "Borrar recordatorio"),
+    (Key::Repeat, "Repetir"),
+    (Key::RepeatOff, "Nunca"),
+    (Key::RepeatDaily, "Cada día"),
+    (Key::RepeatWeekly, "Cada semana"),
+    (Key::RepeatMonthly, "Cada mes"),
+    (Key::RepeatYearly, "Cada año"),
 ];
 
 pub fn tr(locale: Locale, key: Key) -> &'static str {

@@ -63,12 +63,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use foundation::crypto::Sha256;
 
 use crate::lock::JobLock;
-use crate::{hex, invalid, is_sha256_hex, BackupError, BackupJob, Result, SnapshotManifest};
+use crate::{
+    create_unique_temp, ensure_real_dir, hex, invalid, is_sha256_hex, BackupError, BackupJob,
+    Result, SnapshotManifest,
+};
 
 /// Smallest chunk the boundary search may emit (the final chunk of
 /// a file, and a whole small file, may be smaller; an empty file
@@ -196,13 +198,17 @@ pub fn chunk_path(store: &Path, sha256_hex: &str) -> Result<PathBuf> {
 }
 
 /// The chunk store belonging to a snapshot directory
-/// (`<job>/snapshots/<id>` -> `<job>/chunks`), if the snapshot
-/// sits in the expected layout.
+/// (`<job>/snapshots/<id>` -> `<job>/chunks`, or the Leap-20
+/// shared store named by the job's `shared-store.txt`
+/// marker), if the snapshot sits in the expected layout.
 pub fn store_for_snapshot(snapshot_dir: &Path) -> Option<PathBuf> {
     snapshot_dir
         .parent()
         .and_then(|snapshots| snapshots.parent())
-        .map(|job_dir| job_dir.join("chunks"))
+        .map(|job_dir| {
+            crate::shared_store::shared_store_for_job_dir(job_dir)
+                .unwrap_or_else(|| job_dir.join("chunks"))
+        })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -212,8 +218,6 @@ pub struct IngestStats {
     pub new_bytes: u64,
     pub reused_bytes: u64,
 }
-
-static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// Store one chunk if absent. A present chunk must be a regular
 /// non-symlink file of exactly the chunk length; anything else is
@@ -237,14 +241,17 @@ fn store_chunk(store: &Path, chunk: &[u8], sha256_hex: &str) -> Result<bool> {
         Err(e) => return Err(e.into()),
     }
     let fanout = path.parent().expect("chunk path has a fanout parent");
-    fs::create_dir_all(fanout)?;
+    if let Some(store_parent) = fanout.parent() {
+        ensure_real_dir(store_parent)?;
+    }
+    ensure_real_dir(fanout)?;
     // Write-then-rename in the same directory: a crash leaves a
     // `.tmp-` file (reported by GC planning, never deleted by it),
-    // never a truncated chunk under its final hash name.
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
-    let temp = fanout.join(format!(".tmp-{sha256_hex}-{}-{seq}", std::process::id()));
+    // never a truncated chunk under its final hash name. The
+    // temp is create_new (see create_unique_temp): a planted
+    // symlink at a guessed name is never followed.
+    let (temp, mut f) = create_unique_temp(fanout, &format!("tmp-{sha256_hex}"))?;
     {
-        let mut f = fs::File::create(&temp)?;
         if chunk.iter().all(|&b| b == 0) {
             // Zero chunk as a hole (see crate docs): same length,
             // same bytes on read, no allocation where the
@@ -401,26 +408,44 @@ fn assemble_inner(
     let mut total = 0u64;
     let mut holes = 0u64;
     for r in refs {
-        let path = chunk_path(store, &r.sha256_hex).map_err(|_| ChunkFault::Corrupt)?;
-        if fs::symlink_metadata(&path)
-            .map(|md| md.file_type().is_symlink() || !md.is_file())
-            .unwrap_or(false)
-        {
+        // A reference over the format maximum is corrupt by
+        // construction, whatever is (or is not) on disk.
+        if r.len as usize > CHUNK_MAX_LEN {
             return Err(ChunkFault::Corrupt);
         }
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
+        let path = chunk_path(store, &r.sha256_hex).map_err(|_| ChunkFault::Corrupt)?;
+        match fs::symlink_metadata(&path) {
+            Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
+                return Err(ChunkFault::Corrupt)
+            }
+            // Size first: a chunk file replaced by a huge
+            // (sparse) file must be refused by metadata, not
+            // read whole into memory before the length check.
+            Ok(md) if md.len() != u64::from(r.len) => return Err(ChunkFault::Corrupt),
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ChunkFault::Missing),
             Err(_) => return Err(ChunkFault::Corrupt),
-        };
+        }
+        let mut bytes = Vec::new();
+        let read = fs::File::open(&path)
+            .and_then(|f| f.take(u64::from(r.len) + 1).read_to_end(&mut bytes));
+        match read {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ChunkFault::Missing),
+            Err(_) => return Err(ChunkFault::Corrupt),
+        }
         if bytes.len() != r.len as usize
             || hex(&foundation::crypto::sha256(&bytes)) != r.sha256_hex.to_ascii_lowercase()
         {
             return Err(ChunkFault::Corrupt);
         }
         file_hasher.update(&bytes);
-        total += bytes.len() as u64;
-        holes += sink(&bytes)?;
+        total = total
+            .checked_add(bytes.len() as u64)
+            .ok_or(ChunkFault::Corrupt)?;
+        holes = holes
+            .checked_add(sink(&bytes)?)
+            .ok_or(ChunkFault::Corrupt)?;
     }
     Ok((total, hex(&file_hasher.finalize()), holes))
 }
@@ -476,7 +501,7 @@ impl GcPlan {
 /// interrupted), a symlinked/non-directory entry, or a snapshot
 /// whose manifest is missing/unparseable makes the referenced
 /// set unknowable, so GC planning refuses rather than guess.
-fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<String>)> {
+pub(crate) fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<String>)> {
     let snapshots_dir = job.snapshots_dir();
     let mut referenced = BTreeSet::new();
     let mut scanned = 0usize;
@@ -523,7 +548,7 @@ fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<String>)> {
 }
 
 /// On-disk chunks as hash -> length, plus unrecognized entries.
-fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<String>)> {
+pub(crate) fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<String>)> {
     let mut chunks = BTreeMap::new();
     let mut invalid_entries = Vec::new();
     let fanouts = match fs::read_dir(store) {
@@ -572,7 +597,17 @@ fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<String>)> {
 }
 
 /// Plan chunk garbage collection for a job. Deletes nothing.
+/// Leap-20: a job repointed at a shared store refuses — its
+/// unreferenced set is not the store's, and collecting from
+/// one job's references would delete other jobs' chunks.
 pub fn plan_gc(job: &BackupJob) -> Result<GcPlan> {
+    if let Some(shared) = crate::shared_store::shared_store_for_job_dir(&job.job_dir()) {
+        return invalid(format!(
+            "chunk GC refused for job {}: it uses shared store {}; collecting a shared store needs every job's references",
+            job.id,
+            shared.display()
+        ));
+    }
     let (scanned, referenced) = referenced_chunks(job)?;
     let (on_disk, invalid_entries) = store_chunks(&job.chunk_store_dir())?;
     let missing_referenced: Vec<String> = referenced
@@ -661,7 +696,7 @@ pub fn execute_gc(job: &BackupJob, plan: &GcPlan) -> Result<GcReport> {
 mod tests {
     use super::*;
     use crate::{run_backup, verify_snapshot};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -995,6 +1030,37 @@ mod tests {
         let mut sink = fs::File::create(tmp.path().join("nope.img")).unwrap();
         assert_eq!(
             assemble_chunks_sparse(&store, &refs, &mut sink),
+            Err(ChunkFault::Corrupt)
+        );
+    }
+
+    #[test]
+    fn oversized_chunk_file_is_corrupt_without_reading_it_whole() {
+        let tmp = TempDir::new("oversized-chunk");
+        let store = tmp.path().join("chunks");
+        let hash = "ab".repeat(32);
+        let path = chunk_path(&store, &hash).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Sparse 64 MiB file under a 3-byte chunk reference.
+        let f = fs::File::create(&path).unwrap();
+        f.set_len(64 * 1024 * 1024).unwrap();
+        drop(f);
+        let refs = vec![ChunkRef {
+            sha256_hex: hash,
+            len: 3,
+        }];
+        assert_eq!(
+            assemble_chunks(&store, &refs, None),
+            Err(ChunkFault::Corrupt)
+        );
+        // A reference over the format maximum is corrupt even
+        // before touching disk contents.
+        let refs = vec![ChunkRef {
+            sha256_hex: "cd".repeat(32),
+            len: (CHUNK_MAX_LEN + 1) as u32,
+        }];
+        assert_eq!(
+            assemble_chunks(&store, &refs, None),
             Err(ChunkFault::Corrupt)
         );
     }

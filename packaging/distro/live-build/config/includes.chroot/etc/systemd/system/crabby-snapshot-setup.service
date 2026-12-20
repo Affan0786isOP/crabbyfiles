@@ -1,0 +1,19 @@
+[Unit]
+Description=Crabby snapshot setup (stage snapper config on installed btrfs root)
+# Runs every boot; the tool itself decides applicability and
+# skips (exit 0, reason logged) on live, recovery and smoke
+# boots, non-btrfs roots, absent snapper, and systems where a
+# snapshot tool is already configured, so this unit never
+# fails a normal boot. It stages config only: no snapshot is
+# taken and /.snapshots subvolume conversion stays owed.
+ConditionKernelCommandLine=!crabby.recovery=1
+ConditionKernelCommandLine=!crabby.smoke=1
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/crabby-snapshot-setup --boot-apply
+StandardOutput=journal
+
+[Install]
+WantedBy=multi-user.target

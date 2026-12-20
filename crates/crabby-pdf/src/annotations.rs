@@ -625,6 +625,17 @@ impl AnnotationStore {
                 }
             }
         }
+        if self.items.len() > MAX_ANNOTATIONS {
+            // `items` is public, so an over-cap store is
+            // reachable: never present the capped export as
+            // the complete annotation list.
+            out.push_str(&format!(
+                "\n> Export truncated at cap: showing {} of {} annotations; {} omitted.\n",
+                MAX_ANNOTATIONS,
+                self.items.len(),
+                self.items.len() - MAX_ANNOTATIONS
+            ));
+        }
         out
     }
 
@@ -731,7 +742,24 @@ impl AnnotationStore {
         store
     }
 
+    /// Refuse to persist an over-cap store: `to_json` caps
+    /// at [`MAX_ANNOTATIONS`], so saving would silently
+    /// destroy the excess annotations on disk.
+    fn check_saveable(&self) -> std::io::Result<()> {
+        if self.items.len() > MAX_ANNOTATIONS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "annotation store holds {} items (cap {MAX_ANNOTATIONS}); refusing to save a truncated sidecar",
+                    self.items.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn save(&self, sidecar: &Path, document_name: &str) -> std::io::Result<()> {
+        self.check_saveable()?;
         crate::atomic_write(sidecar, self.to_json(document_name).to_pretty().as_bytes())
     }
 
@@ -741,6 +769,7 @@ impl AnnotationStore {
     /// file planted between probe and write is preserved and
     /// reported instead of clobbered.
     pub fn save_new(&self, sidecar: &Path, document_name: &str) -> std::io::Result<()> {
+        self.check_saveable()?;
         crate::atomic_write_new(sidecar, self.to_json(document_name).to_pretty().as_bytes())
     }
 
@@ -757,9 +786,15 @@ impl AnnotationStore {
     /// in the first case and refuse an unreadable existing
     /// file in the second. Valid JSON that is not a sidecar
     /// (not an object, no `annotations` array, another app's
-    /// marker, a newer format version) is corrupt for this
-    /// purpose: treating it as an empty store would let the
+    /// marker, a newer format version, an entry that does not
+    /// parse as an annotation) is corrupt for this purpose:
+    /// treating it as an empty or partial store would let the
     /// next save silently destroy whatever it actually was.
+    /// A dangling symlink at the sidecar path is likewise
+    /// present-but-unreadable, not absent: reporting `None`
+    /// would send the saver down the create path and either
+    /// fail with a bare `AlreadyExists` or, after a host
+    /// load-failed acknowledgement, rename over the link.
     pub fn load_if_present(sidecar: &Path) -> Result<Option<AnnotationStore>, String> {
         match crate::read_text_capped(sidecar, 16 * 1024 * 1024) {
             Ok(Some(text)) => {
@@ -767,7 +802,16 @@ impl AnnotationStore {
                 validate_sidecar_json(&json)?;
                 Ok(Some(Self::from_json(&json)))
             }
-            Ok(None) => Ok(None),
+            // `read_text_capped` follows symlinks, so a
+            // dangling link reads as missing. Only a path
+            // that is itself absent counts as "no sidecar".
+            Ok(None) => match std::fs::symlink_metadata(sidecar) {
+                Ok(_) => Err("annotations sidecar exists but its target is missing \
+                     (dangling symlink)"
+                    .into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.to_string()),
+            },
             Err(e) => Err(e.to_string()),
         }
     }
@@ -866,7 +910,13 @@ impl AnnotationStore {
 /// sidecars carry only `annotations`; `app`/`version` are
 /// checked when present so a foreign or newer-format file at
 /// the sidecar path is refused, never read as empty and then
-/// overwritten by the next save.
+/// overwritten by the next save. Entries are checked too:
+/// [`AnnotationStore::from_json`] is deliberately lenient
+/// (it skips what it cannot read), so without this an
+/// unknown-kind, duplicate-id or bad-rect entry would load
+/// as a partial store and the next save would destroy the
+/// skipped data. Refusing here routes the file through the
+/// corrupt-sidecar backup path instead, byte-for-byte.
 fn validate_sidecar_json(v: &Json) -> Result<(), String> {
     if !matches!(v, Json::Obj(_)) {
         return Err("annotations sidecar is not a JSON object".into());
@@ -887,11 +937,51 @@ fn validate_sidecar_json(v: &Json) -> Result<(), String> {
             _ => return Err("annotations sidecar has an invalid format version".into()),
         }
     }
-    match v.get("annotations") {
-        Some(Json::Arr(_)) => Ok(()),
-        Some(_) => Err("annotations sidecar: \"annotations\" is not an array".into()),
-        None => Err("annotations sidecar has no \"annotations\" array".into()),
+    let arr = match v.get("annotations") {
+        Some(Json::Arr(arr)) => arr,
+        Some(_) => {
+            return Err("annotations sidecar: \"annotations\" is not an array".into());
+        }
+        None => return Err("annotations sidecar has no \"annotations\" array".into()),
+    };
+    if arr.len() > MAX_ANNOTATIONS {
+        return Err(format!(
+            "annotations sidecar has {} entries, over the {MAX_ANNOTATIONS} cap; \
+             refusing to load a truncated store",
+            arr.len()
+        ));
     }
+    let mut seen = std::collections::HashSet::new();
+    for (index, item) in arr.iter().enumerate() {
+        let Some(annotation) = Annotation::from_json(item) else {
+            return Err(format!(
+                "annotations sidecar entry {index} is not a readable annotation"
+            ));
+        };
+        if !seen.insert(annotation.id) {
+            return Err(format!(
+                "annotations sidecar entry {index} duplicates annotation id {}",
+                annotation.id
+            ));
+        }
+        // `from_json` drops unreadable rects and truncates
+        // past the cap; either would lose markup on save.
+        if let Some(rects) = item.get("rects").and_then(|r| r.as_arr()) {
+            if rects.len() > MAX_RECTS_PER_ANNOTATION {
+                return Err(format!(
+                    "annotations sidecar entry {index} has {} rects, over the \
+                     {MAX_RECTS_PER_ANNOTATION} cap; refusing to load a truncated store",
+                    rects.len()
+                ));
+            }
+            if rects.iter().any(|r| PageRect::from_json(r).is_none()) {
+                return Err(format!(
+                    "annotations sidecar entry {index} has an unreadable rect"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Undo/redo over whole-store snapshots. Annotation sets are small
@@ -1007,10 +1097,12 @@ fn flatten_line(s: &str) -> String {
 /// overwrites it: copy it byte-for-byte to
 /// `<sidecar>.corrupt-<unix_seconds>` (suffixed `-1`, `-2`, ...
 /// on collision, never clobbering an earlier backup) and
-/// return the backup path. `Ok(None)` = the sidecar no longer
-/// exists, so there is nothing to preserve. The original is
-/// left untouched; the caller only proceeds to save after
-/// this succeeds, so a corrupt-but-maybe-recoverable sidecar
+/// return the backup path. `Ok(None)` = the sidecar path
+/// itself no longer exists, so there is nothing to preserve
+/// (a dangling symlink still exists as a link, has no bytes
+/// to copy, and is refused rather than renamed over).
+/// The original is left untouched; the caller only proceeds
+/// to save after this succeeds, so a corrupt-but-recoverable sidecar
 /// is never silently destroyed by the next Ctrl+S.
 pub fn backup_corrupt_sidecar(
     sidecar: &Path,
@@ -1026,6 +1118,22 @@ pub fn backup_corrupt_sidecar(
     // the partial backup is removed and the caller refuses
     // the save, so the original is still never destroyed.
     const MAX_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
+    // A follow-the-link `NotFound` is only "nothing to
+    // preserve" when the path itself is gone. A dangling
+    // symlink is still there: it has no bytes to copy, and
+    // reporting `Ok(None)` would let the caller rename a
+    // fresh sidecar over the link and call it removed.
+    let missing_or_dangling = |sidecar: &Path| -> std::io::Result<Option<PathBuf>> {
+        match std::fs::symlink_metadata(sidecar) {
+            Ok(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "annotations sidecar is a dangling symlink; refusing to \
+                 overwrite it — remove or repair the link first",
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
     match std::fs::metadata(sidecar) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => {
@@ -1034,12 +1142,16 @@ pub fn backup_corrupt_sidecar(
                 "annotations sidecar is not a regular file; refusing to back it up",
             ));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return missing_or_dangling(sidecar);
+        }
         Err(e) => return Err(e),
     }
     let mut source = match std::fs::File::open(sidecar) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return missing_or_dangling(sidecar);
+        }
         Err(e) => return Err(e),
     };
     if !source.metadata()?.is_file() {
@@ -1248,6 +1360,47 @@ mod tests {
     }
 
     #[test]
+    fn proof4_over_cap_store_export_notices_and_save_refuses() {
+        // `items` is public: a store can hold more than the
+        // cap. Export must say it omitted some, and save
+        // must refuse rather than silently truncating the
+        // sidecar (destroying the excess on disk).
+        let mut store = AnnotationStore::new();
+        for i in 0..MAX_ANNOTATIONS + 2 {
+            store.items.push(Annotation {
+                id: i as u64 + 1,
+                page: 0,
+                kind: AnnotationKind::Note {
+                    at: (0.0, 0.0),
+                    text: format!("n{i}"),
+                },
+                created_unix: 0,
+                quote: None,
+                author: None,
+                modified_unix: 0,
+                resolved: false,
+            });
+        }
+        let md = store.export_markdown("doc.pdf");
+        assert!(
+            md.contains("truncated"),
+            "export must notice: tail={}",
+            &md[md.len().saturating_sub(200)..]
+        );
+        assert!(md.contains("2 omitted"), "export must count omissions");
+        let dir = std::env::temp_dir().join(format!("crabby-proof4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("doc.pdf.crabby.json");
+        let err = store.save(&sidecar, "doc.pdf").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!sidecar.exists(), "refused save writes nothing");
+        let err = store.save_new(&sidecar, "doc.pdf").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!sidecar.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn non_finite_rects_and_notes_dropped_round_trip_stays_valid() {
         // 1e999 parses to f64 infinity; 1e39 is finite in f64
         // but overflows f32. Both rects must drop, the finite
@@ -1375,6 +1528,18 @@ mod tests {
             "{\"app\":\"crabby-pdf\",\"version\":2,\"annotations\":[]}",
             "{\"app\":\"crabby-pdf\",\"version\":\"1\",\"annotations\":[]}",
             "",
+            // Entry-level structural damage: `from_json`
+            // would skip these and load a partial store, so
+            // the next save would destroy the skipped data.
+            "{\"annotations\":[123]}",
+            "{\"annotations\":[{\"id\":1,\"page\":0,\"kind\":\"future-kind\"}]}",
+            "{\"annotations\":[{\"page\":0,\"kind\":\"note\",\"x\":1,\"y\":2}]}",
+            "{\"annotations\":[{\"id\":0,\"page\":0,\"kind\":\"note\",\"x\":1,\"y\":2}]}",
+            "{\"annotations\":[\
+               {\"id\":1,\"page\":0,\"kind\":\"note\",\"x\":1,\"y\":2,\"text\":\"a\"},\
+               {\"id\":1,\"page\":0,\"kind\":\"note\",\"x\":3,\"y\":4,\"text\":\"b\"}]}",
+            "{\"annotations\":[{\"id\":1,\"page\":0,\"kind\":\"highlight\",\
+               \"rects\":[{\"x\":0,\"y\":0,\"w\":1,\"h\":1},{\"x\":\"no\"}]}]}",
         ] {
             std::fs::write(&sidecar, bad).unwrap();
             assert!(
@@ -1404,6 +1569,33 @@ mod tests {
         assert!(AnnotationStore::load_if_present(&missing)
             .unwrap()
             .is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_sidecar_is_unreadable_not_absent() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-pdf-sidecar-dangling-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("report.pdf.crabby.json");
+        let target = dir.join("gone.json");
+        std::os::unix::fs::symlink(&target, &sidecar).unwrap();
+        // Present-but-unreadable, never `Ok(None)` absent:
+        // absent would send savers down the create path.
+        let err = AnnotationStore::load_if_present(&sidecar).unwrap_err();
+        assert!(err.contains("dangling symlink"), "{err}");
+        assert!(AnnotationStore::load(&sidecar).is_err());
+        // Backup cannot copy a missing target and must not
+        // report "already removed" (which would let the
+        // caller rename over the link).
+        let err = backup_corrupt_sidecar(&sidecar, 1).unwrap_err();
+        assert!(err.to_string().contains("dangling symlink"), "{err}");
+        assert_eq!(std::fs::read_link(&sidecar).unwrap(), target);
+        assert!(!target.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

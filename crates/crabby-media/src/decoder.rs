@@ -253,8 +253,30 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         let bytes = read_whole_audio(&mut file, path)?;
         return Ok(Box::new(AiffDecoder::new(bytes)?));
     }
+    if crate::matroska::looks_like_ebml(head) {
+        // Matroska/WebM: play the audio track when its codec
+        // decodes (PCM/MPEG/AAC/FLAC/Vorbis); frames are the
+        // UI's job (crate::video). Otherwise name the codec.
+        let video = crate::video::open_video(path)?;
+        return match video.audio_decoder() {
+            Some(dec) => Ok(dec),
+            None => Err(DecodeError::Unsupported(match &video.info().audio {
+                Some(a) => format!(
+                    "{} {} video with {} audio (audio codec not decoded yet)",
+                    video.info().container,
+                    video.info().codec,
+                    a.codec
+                ),
+                None => format!(
+                    "{} {} video has no audio track",
+                    video.info().container,
+                    video.info().codec
+                ),
+            })),
+        };
+    }
     Err(DecodeError::Unsupported(format!(
-        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis, MPEG Layers I/II/III, AAC-LC ADTS and MP4/M4A AAC-LC/explicit HE-AAC SBR decode; Ogg Opus, HE-AAC v2 (PS) and other AAC profiles/layouts and inter-frame video are indexed only)",
+        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis, MPEG Layers I/II/III, AAC-LC ADTS, MP4/M4A AAC-LC/explicit HE-AAC SBR, ALAC, and Matroska PCM/MPEG/AAC/FLAC/Vorbis audio decode; Ogg Opus, HE-AAC v2 (PS) and other AAC profiles/layouts and inter-frame video are indexed only)",
         path.display()
     )))
 }
@@ -400,16 +422,31 @@ pub fn waveform_peaks(
     path: &Path,
     buckets: usize,
 ) -> DecodeResult<(Vec<(f32, f32)>, AudioFormat, Option<u64>)> {
+    let (peaks, format, total, _, _) = waveform_peaks_with_loudness(path, buckets)?;
+    Ok((peaks, format, total))
+}
+
+/// [`waveform_peaks`] plus whole-track (peak, RMS) measured
+/// in the same decode pass, for normalization gain.
+pub fn waveform_peaks_with_loudness(
+    path: &Path,
+    buckets: usize,
+) -> DecodeResult<(Vec<(f32, f32)>, AudioFormat, Option<u64>, f32, f32)> {
     let mut dec = open_decoder(path)?;
     let format = dec.format();
     let total = dec.total_frames();
-    let buckets = buckets.max(1);
+    // Caller-supplied bucket count is an allocation size;
+    // cap it (display columns never need more).
+    let buckets = buckets.clamp(1, 100_000);
     let mut peaks = vec![(0.0f32, 0.0f32); buckets];
     // Unknown length: bucket by a provisional 3-minute span, then
     // the caller just draws what filled. Known length: exact map.
     let span = total.unwrap_or(format.sample_rate as u64 * 180).max(1);
     let mut buf: Vec<f32> = Vec::new();
     let mut frame_pos: u64 = 0;
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    let mut sample_count = 0u64;
     loop {
         buf.clear();
         let got = dec.read_frames(&mut buf, 8192)?;
@@ -434,9 +471,21 @@ pub fn waveform_peaks(
             p.0 = p.0.min(lo);
             p.1 = p.1.max(hi);
         }
+        for &s in &buf {
+            if s.is_finite() {
+                peak = peak.max(s.abs());
+                sum_sq += (s as f64) * (s as f64);
+                sample_count += 1;
+            }
+        }
         frame_pos += got as u64;
     }
-    Ok((peaks, format, total))
+    let rms = if sample_count > 0 {
+        (sum_sq / sample_count as f64).sqrt() as f32
+    } else {
+        0.0
+    };
+    Ok((peaks, format, total, peak, rms))
 }
 
 // ---------- WAV / PCM ----------
@@ -457,6 +506,42 @@ impl WavEncoding {
     fn is_adpcm(self) -> bool {
         matches!(self, WavEncoding::ImaAdpcm | WavEncoding::MsAdpcm)
     }
+}
+
+/// Fail-closed format-field validation shared by WAV/AIFF:
+/// forged channel/rate/bit-depth fields must not decode as
+/// silence, misaligned samples, or giant frame strides.
+/// `bits` is the container width the sample conversion
+/// actually reads.
+fn validate_format_fields(
+    channels: u16,
+    sample_rate: u32,
+    bits: u16,
+    encoding: WavEncoding,
+    what: &str,
+) -> DecodeResult<()> {
+    if channels == 0 || channels > 64 {
+        return Err(DecodeError::Invalid(format!(
+            "{what} claims {channels} channels (cap 64)"
+        )));
+    }
+    if !(1_000..=768_000).contains(&sample_rate) {
+        return Err(DecodeError::Invalid(format!(
+            "{what} claims sample rate {sample_rate} Hz (outside 1000..=768000)"
+        )));
+    }
+    let ok = match encoding {
+        WavEncoding::Int => matches!(bits, 8 | 16 | 24 | 32),
+        WavEncoding::Float => matches!(bits, 32 | 64),
+        WavEncoding::MuLaw | WavEncoding::ALaw => bits == 8,
+        WavEncoding::ImaAdpcm | WavEncoding::MsAdpcm => bits == 4,
+    };
+    if !ok {
+        return Err(DecodeError::Invalid(format!(
+            "{what} bits_per_sample {bits} does not match its encoding"
+        )));
+    }
+    Ok(())
 }
 
 /// Streaming RIFF/RF64/RIFX WAV decoder over any Read+Seek.
@@ -517,9 +602,17 @@ impl<R: Read + Seek> WavDecoder<R> {
 
         let mut fmt: Option<(WavEncoding, AudioFormat, u16, u16, u32, Vec<(i32, i32)>)> = None;
         let mut ds64_data_len: Option<u64> = None;
+        let mut saw_ds64 = false;
         let mut data: Option<(u64, u64)> = None;
 
+        let mut chunk_count = 0usize;
         loop {
+            chunk_count += 1;
+            if chunk_count > 100_000 {
+                return Err(DecodeError::Invalid(
+                    "WAV has too many chunks before data".into(),
+                ));
+            }
             let chunk_pos = reader.stream_position()?;
             let mut header = [0u8; 8];
             if reader.read_exact(&mut header).is_err() {
@@ -530,6 +623,9 @@ impl<R: Read + Seek> WavDecoder<R> {
             let body = chunk_pos + 8;
             match &id {
                 b"fmt " => {
+                    if fmt.is_some() {
+                        return Err(DecodeError::Invalid("WAV has duplicate fmt chunk".into()));
+                    }
                     let take = size.min(1024) as usize;
                     let mut buf = vec![0u8; take];
                     reader
@@ -538,22 +634,74 @@ impl<R: Read + Seek> WavDecoder<R> {
                     if buf.len() < 16 {
                         return Err(DecodeError::Invalid("fmt chunk too small".into()));
                     }
+                    // cbSize declares how much extra data
+                    // follows it; claiming more than the fmt
+                    // chunk holds means the fields it covers
+                    // are not in the file, and reading them
+                    // from the 1024-byte scratch (or the next
+                    // chunk) would invent a format. A 17-byte
+                    // fmt truncates cbSize itself.
+                    let cb_size = if size > 16 {
+                        if buf.len() < 18 {
+                            return Err(DecodeError::Invalid(
+                                "WAV fmt chunk truncates cbSize".into(),
+                            ));
+                        }
+                        let cb = u16e(&buf[16..18]) as u64;
+                        if cb > size - 18 {
+                            return Err(DecodeError::Invalid(format!(
+                                "WAV fmt cbSize {cb} exceeds the {} extra bytes                                  in its fmt chunk",
+                                size - 18
+                            )));
+                        }
+                        cb as usize
+                    } else {
+                        0
+                    };
                     let mut audio_format = u16e(&buf[0..2]);
                     let channels = u16e(&buf[2..4]);
                     let sample_rate = u32e(&buf[4..8]);
                     let block_align = u16e(&buf[12..14]);
-                    let mut bits = u16e(&buf[14..16]);
+                    let bits = u16e(&buf[14..16]);
                     if audio_format == 0xFFFE {
-                        // WAVE_FORMAT_EXTENSIBLE: SubFormat GUID at 24,
-                        // first two bytes are the real format tag; valid
-                        // bits at offset 18.
-                        if buf.len() >= 40 {
-                            let valid_bits = u16e(&buf[18..20]);
-                            if valid_bits > 0 {
-                                bits = valid_bits;
-                            }
-                            audio_format = u16::from_le_bytes([buf[24], buf[25]]);
+                        // WAVE_FORMAT_EXTENSIBLE: cbSize(2) at 16,
+                        // valid bits at 18, channel mask at 20,
+                        // SubFormat GUID at 24. The GUID's first
+                        // two bytes are the real format tag, but
+                        // only inside the KSDATAFORMAT subtype
+                        // GUID: a zeroed/random tail is some
+                        // other subformat, not PCM by prefix.
+                        if buf.len() < 40 {
+                            return Err(DecodeError::Invalid(
+                                "WAV extensible fmt chunk too small for its GUID".into(),
+                            ));
                         }
+                        if u16e(&buf[16..18]) < 22 {
+                            return Err(DecodeError::Invalid(
+                                "WAV extensible fmt cbSize does not cover its fields".into(),
+                            ));
+                        }
+                        const GUID_TAIL: [u8; 14] = [
+                            0, 0, 0, 0, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+                        ];
+                        if buf[26..40] != GUID_TAIL {
+                            return Err(DecodeError::Unsupported(
+                                "WAV extensible subformat GUID is not a KSDATAFORMAT subtype"
+                                    .into(),
+                            ));
+                        }
+                        // `bits` stays the container width
+                        // (the stride conversion reads);
+                        // valid bits only describe how
+                        // many of them carry signal and
+                        // must not exceed the container.
+                        let valid_bits = u16e(&buf[18..20]);
+                        if valid_bits > bits {
+                            return Err(DecodeError::Invalid(
+                                "WAV extensible valid bits exceed container bits".into(),
+                            ));
+                        }
+                        audio_format = u16::from_le_bytes([buf[24], buf[25]]);
                     }
                     let encoding = match audio_format {
                         1 => WavEncoding::Int,
@@ -571,21 +719,44 @@ impl<R: Read + Seek> WavDecoder<R> {
                     // ADPCM fmt extra data: cbSize(2) at 16,
                     // wSamplesPerBlock(2) at 18; MS ADPCM then
                     // carries wNumCoef(2) + coefficient pairs.
+                    // Fields are read only where cbSize covers
+                    // them: bytes past cbSize are not declared
+                    // extra data, and a coefficient table
+                    // cbSize/chunk does not contain must refuse
+                    // instead of truncating to whatever pairs
+                    // happen to fit and decoding under them.
                     let mut samples_per_block = 0u32;
                     let mut ms_coeffs: Vec<(i32, i32)> = Vec::new();
-                    if encoding.is_adpcm() && buf.len() >= 20 {
+                    if encoding.is_adpcm() && cb_size >= 2 && buf.len() >= 20 {
                         samples_per_block = u16e(&buf[18..20]) as u32;
-                        if encoding == WavEncoding::MsAdpcm && buf.len() >= 22 {
-                            let ncoef = u16e(&buf[20..22]) as usize;
-                            for i in 0..ncoef.min(64) {
-                                let off = 22 + i * 4;
-                                if off + 4 > buf.len() {
-                                    break;
-                                }
-                                ms_coeffs.push((
-                                    i16::from_le_bytes([buf[off], buf[off + 1]]) as i32,
-                                    i16::from_le_bytes([buf[off + 2], buf[off + 3]]) as i32,
+                        if encoding == WavEncoding::MsAdpcm && cb_size >= 4 {
+                            if buf.len() < 22 {
+                                return Err(DecodeError::Invalid(
+                                    "MS ADPCM fmt extra data truncates wNumCoef".into(),
                                 ));
+                            }
+                            let ncoef = u16e(&buf[20..22]) as usize;
+                            if ncoef == 0 || ncoef > 64 {
+                                return Err(DecodeError::Invalid(format!(
+                                    "MS ADPCM fmt claims {ncoef} coefficient pairs                                      (supported 1..=64)"
+                                )));
+                            }
+                            if cb_size < 4 + 4 * ncoef || buf.len() < 22 + 4 * ncoef {
+                                return Err(DecodeError::Invalid(format!(
+                                    "MS ADPCM fmt claims {ncoef} coefficient pairs                                      its cbSize/fmt chunk does not contain"
+                                )));
+                            }
+                            let i16e = |b: &[u8]| -> i32 {
+                                if big_endian {
+                                    i16::from_be_bytes([b[0], b[1]]) as i32
+                                } else {
+                                    i16::from_le_bytes([b[0], b[1]]) as i32
+                                }
+                            };
+                            for i in 0..ncoef {
+                                let off = 22 + i * 4;
+                                ms_coeffs
+                                    .push((i16e(&buf[off..off + 2]), i16e(&buf[off + 2..off + 4])));
                             }
                         }
                     }
@@ -594,6 +765,7 @@ impl<R: Read + Seek> WavDecoder<R> {
                             "WAV fmt has zero channels/rate".into(),
                         ));
                     }
+                    validate_format_fields(channels, sample_rate, bits, encoding, "WAV")?;
                     fmt = Some((
                         encoding,
                         AudioFormat {
@@ -608,22 +780,39 @@ impl<R: Read + Seek> WavDecoder<R> {
                     reader.seek(SeekFrom::Start(body + size + (size & 1)))?;
                 }
                 b"ds64" => {
-                    // RF64: riffSize(8) dataSize(8) sampleCount(8) ...
-                    let mut buf = [0u8; 24];
-                    let take = size.min(24) as usize;
-                    reader
-                        .read_exact(&mut buf[..take])
-                        .map_err(|_| DecodeError::Invalid("truncated ds64 chunk".into()))?;
-                    if take >= 16 {
-                        ds64_data_len = Some(u64::from_le_bytes([
-                            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-                        ]));
+                    if saw_ds64 {
+                        return Err(DecodeError::Invalid("WAV has duplicate ds64 chunk".into()));
                     }
+                    saw_ds64 = true;
+                    // RF64 ds64: riffSize(8) dataSize(8)
+                    // sampleCount(8) tableLength(4) table...
+                    // 28 bytes is the smallest honest ds64.
+                    if size < 28 {
+                        return Err(DecodeError::Invalid(format!(
+                            "ds64 chunk is {size} bytes (minimum 28)"
+                        )));
+                    }
+                    let mut buf = [0u8; 24];
+                    reader
+                        .read_exact(&mut buf)
+                        .map_err(|_| DecodeError::Invalid("truncated ds64 chunk".into()))?;
+                    ds64_data_len = Some(u64::from_le_bytes([
+                        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+                    ]));
                     reader.seek(SeekFrom::Start(body + size + (size & 1)))?;
                 }
                 b"data" => {
                     let len = if rf64 && size == 0xFFFF_FFFF {
-                        ds64_data_len.unwrap_or(0)
+                        // The sentinel means "real size in
+                        // ds64"; without a preceding ds64 the
+                        // length is unknown, not zero. Opening
+                        // as a silent empty file is false-ready.
+                        ds64_data_len.ok_or_else(|| {
+                            DecodeError::Invalid(
+                                "RF64 data chunk uses the size sentinel but no ds64 chunk precedes it"
+                                    .into(),
+                            )
+                        })?
                     } else {
                         size
                     };
@@ -666,6 +855,19 @@ impl<R: Read + Seek> WavDecoder<R> {
                     "ADPCM WAV has zero block align / samples per block".into(),
                 ));
             }
+            // A forged samples-per-block larger than the block
+            // can hold would inflate total_frames/duration by
+            // orders of magnitude while decoding far fewer.
+            let capacity = adpcm_block_capacity(
+                encoding,
+                format.channels.max(1) as usize,
+                block_align as usize,
+            );
+            if samples_per_block as usize > capacity {
+                return Err(DecodeError::Invalid(format!(
+                    "ADPCM WAV claims {samples_per_block} samples per {block_align}-byte block (capacity {capacity})"
+                )));
+            }
         }
         if bytes_per_sample == 0 {
             return Err(DecodeError::Invalid("WAV bits_per_sample is 0".into()));
@@ -681,6 +883,11 @@ impl<R: Read + Seek> WavDecoder<R> {
         } else {
             natural_frame
         };
+        // A forged data-chunk length must not claim frames
+        // past the actual file: total/duration/seek are
+        // bounded by the bytes that exist.
+        let file_len = reader.seek(SeekFrom::End(0))?;
+        let data_len = data_len.min(file_len.saturating_sub(data_start));
         reader.seek(SeekFrom::Start(data_start))?;
         Ok(Self {
             reader,
@@ -719,37 +926,12 @@ impl<R: Read + Seek> WavDecoder<R> {
     /// Samples (per channel) decodable from an ADPCM block of
     /// `block_len` bytes (full or truncated final block).
     fn adpcm_block_samples(&self, block_len: usize) -> usize {
-        let ch = self.format.channels.max(1) as usize;
-        match self.encoding {
-            WavEncoding::ImaAdpcm => {
-                if block_len < 4 * ch {
-                    return 0;
-                }
-                // After the 4-byte/channel headers, nibbles come
-                // in 4-byte groups rotating across channels.
-                let payload = block_len - 4 * ch;
-                let groups = payload / (4 * ch);
-                let rem = payload % (4 * ch);
-                // Frames are limited by the channel with the
-                // fewest nibbles in the partial group.
-                let extra = if rem == 0 {
-                    0
-                } else if rem <= 4 * (ch - 1) {
-                    0
-                } else {
-                    (rem - 4 * (ch - 1)).min(4) * 2
-                };
-                (1 + groups * 8 + extra).min(self.samples_per_block as usize)
-            }
-            WavEncoding::MsAdpcm => {
-                if block_len < 7 * ch {
-                    return 0;
-                }
-                let nibbles = (block_len - 7 * ch) * 2;
-                (2 + nibbles / ch).min(self.samples_per_block as usize)
-            }
-            _ => 0,
-        }
+        adpcm_block_capacity(
+            self.encoding,
+            self.format.channels.max(1) as usize,
+            block_len,
+        )
+        .min(self.samples_per_block as usize)
     }
 
     /// Decode the next ADPCM block into `pending`. Returns false
@@ -770,6 +952,40 @@ impl<R: Read + Seek> WavDecoder<R> {
             }
         }
         self.next_block += want as u64;
+        // Block-header predictor/step indices past their
+        // tables are corrupt, not values to clamp: clamping
+        // decodes invented audio and reports it as the
+        // file's. (The block decoders still clamp as a
+        // defence for direct callers.)
+        let channels = self.format.channels.max(1) as usize;
+        match self.encoding {
+            WavEncoding::ImaAdpcm if filled >= 4 * channels => {
+                for ch in 0..channels {
+                    let index = self.scratch[ch * 4 + 2];
+                    if index > 88 {
+                        return Err(DecodeError::Invalid(format!(
+                            "IMA ADPCM block step index {index} exceeds 88"
+                        )));
+                    }
+                }
+            }
+            WavEncoding::MsAdpcm if filled >= channels => {
+                let coeff_count = if self.ms_coeffs.is_empty() {
+                    MS_DEFAULT_COEFFS.len()
+                } else {
+                    self.ms_coeffs.len()
+                };
+                for ch in 0..channels {
+                    let index = self.scratch[ch] as usize;
+                    if index >= coeff_count {
+                        return Err(DecodeError::Invalid(format!(
+                            "MS ADPCM block predictor index {index} exceeds                              its {coeff_count} coefficient pairs"
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
         let block = std::mem::take(&mut self.scratch);
         self.pending = match self.encoding {
             WavEncoding::ImaAdpcm => decode_ima_block(
@@ -859,9 +1075,50 @@ impl<R: Read + Seek> WavDecoder<R> {
                         _ => 0.0,
                     },
                 };
-                out.push(v.clamp(-1.0, 1.0));
+                // Float WAV can carry NaN/Inf; PCM handed to
+                // callers is finite and in [-1, 1].
+                out.push(if v.is_finite() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
             }
         }
+    }
+}
+
+/// Samples (per channel) an ADPCM block of `block_len` bytes
+/// can physically hold, regardless of the fmt claim.
+fn adpcm_block_capacity(encoding: WavEncoding, ch: usize, block_len: usize) -> usize {
+    match encoding {
+        WavEncoding::ImaAdpcm => {
+            if block_len < 4 * ch {
+                return 0;
+            }
+            // After the 4-byte/channel headers, nibbles come
+            // in 4-byte groups rotating across channels.
+            let payload = block_len - 4 * ch;
+            let groups = payload / (4 * ch);
+            let rem = payload % (4 * ch);
+            // Frames are limited by the channel with the
+            // fewest nibbles in the partial group.
+            let extra = if rem == 0 {
+                0
+            } else if rem <= 4 * (ch - 1) {
+                0
+            } else {
+                (rem - 4 * (ch - 1)).min(4) * 2
+            };
+            1 + groups * 8 + extra
+        }
+        WavEncoding::MsAdpcm => {
+            if block_len < 7 * ch {
+                return 0;
+            }
+            let nibbles = (block_len - 7 * ch) * 2;
+            2 + nibbles / ch
+        }
+        _ => 0,
     }
 }
 
@@ -933,7 +1190,11 @@ impl<R: Read + Seek + Send> Decoder for WavDecoder<R> {
             return Ok(produced);
         }
         let remaining = self.total().saturating_sub(self.position);
-        let want = (max_frames as u64).min(remaining) as usize;
+        // Cap one call's scratch: a forged data length plus
+        // a huge max_frames must not overflow or allocate
+        // proportional to the lie. Returning fewer frames
+        // than asked is within the Decoder contract.
+        let want = (max_frames as u64).min(remaining).min(1 << 18) as usize;
         if want == 0 {
             return Ok(0);
         }
@@ -1028,23 +1289,42 @@ impl AiffDecoder {
         let mut comm: Option<(u16, u64, u16, u32, WavEncoding, bool)> = None;
         let mut ssnd: Option<(usize, usize)> = None; // start, len
         let mut pos = 12usize;
+        let mut chunk_count = 0usize;
         while pos + 8 <= data.len() {
+            chunk_count += 1;
+            if chunk_count > 100_000 {
+                return Err(DecodeError::Invalid("AIFF has too many chunks".into()));
+            }
             let id = &data[pos..pos + 4];
             let size = be32(&data[pos + 4..pos + 8]) as usize;
             let body = pos + 8;
             let body_end = (body + size).min(data.len());
             match id {
                 b"COMM" if body_end - body >= 18 => {
+                    if comm.is_some() {
+                        return Err(DecodeError::Invalid("AIFF has duplicate COMM".into()));
+                    }
                     let b = &data[body..body_end];
                     let channels = u16::from_be_bytes([b[0], b[1]]);
                     let frames = be32(&b[2..6]) as u64;
                     let bits = u16::from_be_bytes([b[6], b[7]]);
                     let rate = extended80(&b[8..18]).round() as u32;
-                    let (encoding, little) = if aifc && b.len() >= 22 {
+                    if aifc && b.len() < 22 {
+                        return Err(DecodeError::Invalid(
+                            "AIFC COMM lacks compression type".into(),
+                        ));
+                    }
+                    let (encoding, little) = if aifc {
                         match &b[18..22] {
                             b"NONE" | b"twos" => (WavEncoding::Int, false),
                             b"sowt" => (WavEncoding::Int, true),
-                            b"fl32" | b"fl64" => (WavEncoding::Float, false),
+                            b"fl32" if bits == 32 => (WavEncoding::Float, false),
+                            b"fl64" if bits == 64 => (WavEncoding::Float, false),
+                            b"fl32" | b"fl64" => {
+                                return Err(DecodeError::Invalid(
+                                    "AIFC float tag does not match sample size".into(),
+                                ))
+                            }
                             b"alaw" | b"ALAW" => (WavEncoding::ALaw, false),
                             b"ulaw" | b"ULAW" => (WavEncoding::MuLaw, false),
                             other => {
@@ -1060,6 +1340,9 @@ impl AiffDecoder {
                     comm = Some((channels, frames, bits, rate, encoding, little));
                 }
                 b"SSND" if body_end - body >= 8 => {
+                    if ssnd.is_some() {
+                        return Err(DecodeError::Invalid("AIFF has duplicate SSND".into()));
+                    }
                     let offset = be32(&data[body..body + 4]) as usize;
                     let start = (body + 8 + offset).min(body_end);
                     ssnd = Some((start, body_end - start));
@@ -1077,6 +1360,7 @@ impl AiffDecoder {
                 "AIFF COMM has zero channels/rate".into(),
             ));
         }
+        validate_format_fields(channels, rate, bits, encoding, "AIFF")?;
         let bytes_per_frame = match encoding {
             WavEncoding::MuLaw | WavEncoding::ALaw => channels as usize,
             _ => channels as usize * ((bits as usize + 7) / 8).max(1),
@@ -1192,7 +1476,11 @@ impl Decoder for AiffDecoder {
                         _ => 0.0,
                     },
                 };
-                out.push(v.clamp(-1.0, 1.0));
+                out.push(if v.is_finite() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
             }
         }
         self.position += want as u64;
@@ -1694,6 +1982,91 @@ mod tests {
     }
 
     #[test]
+    fn proof10_wav_adpcm_fmt_extra_and_predictor_index_strict() {
+        // Mono ADPCM WAV with caller-built fmt extra data.
+        fn adpcm_wav(tag: u16, block_align: u16, extra: &[u8], data: &[u8]) -> Vec<u8> {
+            let mut fmt = Vec::new();
+            fmt.extend_from_slice(&tag.to_le_bytes());
+            fmt.extend_from_slice(&1u16.to_le_bytes()); // channels
+            fmt.extend_from_slice(&22050u32.to_le_bytes());
+            fmt.extend_from_slice(&(22050u32 * block_align as u32).to_le_bytes());
+            fmt.extend_from_slice(&block_align.to_le_bytes());
+            fmt.extend_from_slice(&4u16.to_le_bytes()); // bits
+            fmt.extend_from_slice(extra);
+            let mut out = Vec::new();
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(b"WAVEfmt ");
+            out.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+            out.extend_from_slice(&fmt);
+            if fmt.len() % 2 == 1 {
+                out.push(0);
+            }
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+            out
+        }
+        // MS ADPCM declaring 100 coefficient pairs while the
+        // fmt chunk carries only the standard seven: the
+        // table the file claims is not there, so opening with
+        // a silently truncated table is false-ready.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&32u16.to_le_bytes()); // cbSize
+        extra.extend_from_slice(&50u16.to_le_bytes()); // samples/block
+        extra.extend_from_slice(&100u16.to_le_bytes()); // ncoef (lying)
+        for (a, b) in MS_DEFAULT_COEFFS {
+            extra.extend_from_slice(&(a as i16).to_le_bytes());
+            extra.extend_from_slice(&(b as i16).to_le_bytes());
+        }
+        let block = [0u8; 32];
+        assert!(
+            WavDecoder::new(Cursor::new(adpcm_wav(0x02, 32, &extra, &block))).is_err(),
+            "ncoef past the fmt chunk must be refused"
+        );
+        // cbSize claiming extra data past the fmt chunk.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&500u16.to_le_bytes()); // cbSize (lying)
+        extra.extend_from_slice(&50u16.to_le_bytes());
+        assert!(
+            WavDecoder::new(Cursor::new(adpcm_wav(0x11, 32, &extra, &block))).is_err(),
+            "cbSize past the fmt chunk must be refused"
+        );
+        // IMA block header step index 200 (valid 0..=88) used
+        // to clamp to 88 and decode invented audio.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&2u16.to_le_bytes());
+        extra.extend_from_slice(&57u16.to_le_bytes()); // samples/block
+        let mut ima_block = [0u8; 32];
+        ima_block[2] = 200; // step index
+        let mut dec =
+            WavDecoder::new(Cursor::new(adpcm_wav(0x11, 32, &extra, &ima_block))).unwrap();
+        let mut out = Vec::new();
+        assert!(
+            dec.read_frames(&mut out, 57).is_err(),
+            "IMA step index past 88 must be refused, not clamped"
+        );
+        // MS block predictor index 7 with seven coefficient
+        // pairs (valid 0..=6) used to clamp to the last pair.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&32u16.to_le_bytes());
+        extra.extend_from_slice(&50u16.to_le_bytes());
+        extra.extend_from_slice(&7u16.to_le_bytes());
+        for (a, b) in MS_DEFAULT_COEFFS {
+            extra.extend_from_slice(&(a as i16).to_le_bytes());
+            extra.extend_from_slice(&(b as i16).to_le_bytes());
+        }
+        let mut ms_block = [0u8; 32];
+        ms_block[0] = 7; // predictor index
+        let mut dec = WavDecoder::new(Cursor::new(adpcm_wav(0x02, 32, &extra, &ms_block))).unwrap();
+        let mut out = Vec::new();
+        assert!(
+            dec.read_frames(&mut out, 50).is_err(),
+            "MS predictor index past the coefficient table must be refused"
+        );
+    }
+
+    #[test]
     fn adpcm_fixtures_match_ffmpeg_stats_and_seek() {
         // FFmpeg-encoded stereo 440 Hz sine, 0.25 s at 22050 Hz.
         // Reference (FFmpeg decode): IMA 6102 frames peak 0.0908
@@ -1817,7 +2190,10 @@ mod tests {
         fmt.extend_from_slice(&16u16.to_le_bytes()); // valid bits
         fmt.extend_from_slice(&0u32.to_le_bytes()); // channel mask
         fmt.extend_from_slice(&1u16.to_le_bytes()); // subformat = PCM
-        fmt.extend_from_slice(&[0u8; 14]); // rest of GUID
+                                                    // KSDATAFORMAT_SUBTYPE_PCM GUID tail.
+        fmt.extend_from_slice(&[
+            0, 0, 0, 0, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+        ]);
         let mut out = Vec::new();
         out.extend_from_slice(b"RIFF");
         out.extend_from_slice(&0u32.to_le_bytes());
@@ -1835,5 +2211,147 @@ mod tests {
         let (format, samples) = decode_all(out);
         assert_eq!(format.sample_rate, 22050);
         assert_eq!(samples, vec![0.5, -0.5]);
+    }
+}
+
+#[cfg(test)]
+mod proof8_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn fmt_pcm() -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&22050u32.to_le_bytes());
+        fmt.extend_from_slice(&44100u32.to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+        chunk(b"fmt ", &fmt)
+    }
+
+    fn riff(form: &[u8; 4], chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(form);
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        for c in chunks {
+            out.extend_from_slice(c);
+        }
+        out
+    }
+
+    fn ds64(data_size: u64, sample_count: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u64.to_le_bytes()); // riffSize
+        body.extend_from_slice(&data_size.to_le_bytes());
+        body.extend_from_slice(&sample_count.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes()); // tableLength
+        chunk(b"ds64", &body)
+    }
+
+    fn data_sentinel(samples: &[i16]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        for s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn proof8_rf64_sentinel_without_ds64_is_refused() {
+        // RF64 data size is the 0xFFFFFFFF sentinel and the
+        // real size lives in ds64. Without a preceding ds64
+        // the decoder must refuse, not open as a silent
+        // zero-frame file.
+        let bytes = riff(b"RF64", &[fmt_pcm(), data_sentinel(&[16384, -16384])]);
+        match WavDecoder::new(Cursor::new(bytes)) {
+            Err(DecodeError::Invalid(m)) => assert!(m.contains("ds64"), "{m}"),
+            other => panic!(
+                "expected Invalid ds64 error, got {:?}",
+                other.map(|d| d.total_frames())
+            ),
+        }
+        // A ds64 too small to carry dataSize is the same lie.
+        let tiny = chunk(b"ds64", &[0u8; 8]);
+        let bytes = riff(b"RF64", &[tiny, fmt_pcm(), data_sentinel(&[1, 2])]);
+        assert!(WavDecoder::new(Cursor::new(bytes)).is_err());
+    }
+
+    #[test]
+    fn proof8_rf64_ds64_data_size_honoured() {
+        let bytes = riff(
+            b"RF64",
+            &[ds64(4, 2), fmt_pcm(), data_sentinel(&[16384, -16384])],
+        );
+        let mut dec = WavDecoder::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(dec.total_frames(), Some(2));
+        let mut out = Vec::new();
+        assert_eq!(dec.read_frames(&mut out, 8).unwrap(), 2);
+        assert_eq!(out, vec![0.5, -0.5]);
+    }
+
+    #[test]
+    fn proof8_wav_duplicate_fmt_and_ds64_refused() {
+        // A second fmt silently replacing the first is a
+        // Franken-format (AIFF duplicate COMM already refuses).
+        let data = chunk(b"data", &[0, 0, 0, 0]);
+        let bytes = riff(b"RIFF", &[fmt_pcm(), fmt_pcm(), data]);
+        match WavDecoder::new(Cursor::new(bytes)) {
+            Err(DecodeError::Invalid(m)) => assert!(m.contains("duplicate"), "{m}"),
+            other => panic!("expected duplicate fmt error, got {:?}", other.map(|_| ())),
+        }
+        let bytes = riff(
+            b"RF64",
+            &[ds64(4, 2), ds64(4, 2), fmt_pcm(), data_sentinel(&[1, 2])],
+        );
+        assert!(WavDecoder::new(Cursor::new(bytes)).is_err());
+    }
+
+    #[test]
+    fn proof8_wav_extensible_guid_and_cbsize_validated() {
+        let build = |cb_size: u16, guid_tail: [u8; 14]| {
+            let mut fmt = Vec::new();
+            fmt.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            fmt.extend_from_slice(&1u16.to_le_bytes());
+            fmt.extend_from_slice(&22050u32.to_le_bytes());
+            fmt.extend_from_slice(&44100u32.to_le_bytes());
+            fmt.extend_from_slice(&2u16.to_le_bytes());
+            fmt.extend_from_slice(&16u16.to_le_bytes());
+            fmt.extend_from_slice(&cb_size.to_le_bytes());
+            fmt.extend_from_slice(&16u16.to_le_bytes()); // valid bits
+            fmt.extend_from_slice(&0u32.to_le_bytes()); // channel mask
+            fmt.extend_from_slice(&1u16.to_le_bytes()); // subformat PCM
+            fmt.extend_from_slice(&guid_tail);
+            let data = chunk(b"data", &[0, 64, 0, 192]);
+            riff(b"RIFF", &[chunk(b"fmt ", &fmt), data])
+        };
+        // Real KSDATAFORMAT_SUBTYPE_PCM tail.
+        let real_tail = [
+            0, 0, 0, 0, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+        ];
+        let mut dec = WavDecoder::new(Cursor::new(build(22, real_tail))).unwrap();
+        assert_eq!(dec.total_frames(), Some(2));
+        // A zeroed GUID tail is not the PCM subformat GUID:
+        // the first two bytes alone must not claim PCM.
+        match WavDecoder::new(Cursor::new(build(22, [0u8; 14]))) {
+            Err(DecodeError::Unsupported(m)) => assert!(m.contains("GUID"), "{m}"),
+            other => panic!("expected GUID refusal, got {:?}", other.map(|_| ())),
+        }
+        // cbSize must cover the extensible fields it claims.
+        assert!(WavDecoder::new(Cursor::new(build(0, real_tail))).is_err());
     }
 }

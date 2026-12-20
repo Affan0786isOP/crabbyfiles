@@ -187,6 +187,27 @@ pub fn parse_wine_windows_version(user_reg: &str) -> Option<String> {
     None
 }
 
+/// A structural marker counts only when it is really there:
+/// `symlink_metadata` must show a plain directory/file, never a
+/// symlink. A symlinked marker points outside the prefix tree
+/// (another prefix, the user's documents, `/`), so following it
+/// would report some other tree as this prefix's state.
+/// Returns `(present, is_symlink)`.
+fn marker_state(path: &Path, want_dir: bool) -> (bool, bool) {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => (false, true),
+        Ok(meta) => (
+            if want_dir {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            },
+            false,
+        ),
+        Err(_) => (false, false),
+    }
+}
+
 fn inspect_wine_tree(
     root: &Path,
 ) -> (
@@ -194,18 +215,31 @@ fn inspect_wine_tree(
     Option<PrefixArch>,
     Option<String>,
     Vec<DriveMapping>,
+    Vec<String>,
 ) {
-    let markers: [(&'static str, bool); 4] = [
-        ("drive_c", root.join("drive_c").is_dir()),
-        ("system.reg", root.join("system.reg").is_file()),
-        ("user.reg", root.join("user.reg").is_file()),
-        ("dosdevices", root.join("dosdevices").is_dir()),
-    ];
+    let mut warnings = Vec::new();
+    let mut markers: Vec<(&'static str, bool)> = Vec::new();
+    for (name, want_dir) in [
+        ("drive_c", true),
+        ("system.reg", false),
+        ("user.reg", false),
+        ("dosdevices", true),
+    ] {
+        let (present, is_symlink) = marker_state(&root.join(name), want_dir);
+        if is_symlink {
+            warnings.push(format!(
+                "structural marker {name} is a symlink; it is not counted as \
+                 present, so this prefix is not initialized as spelled"
+            ));
+        }
+        markers.push((name, present));
+    }
     let present = markers.iter().filter(|(_, p)| *p).count();
     let health = if present == markers.len() {
         PrefixHealth::Initialized
     } else if present == 0 {
         // Caller distinguishes Empty vs Foreign by directory content.
+        // Symlinked markers alone do not make this a prefix either.
         PrefixHealth::Foreign
     } else {
         PrefixHealth::Partial {
@@ -216,51 +250,67 @@ fn inspect_wine_tree(
                 .collect(),
         }
     };
+    // Arch evidence only from a real drive_c/windows tree, never
+    // through a symlinked drive_c (or windows) component.
     let windows = root.join("drive_c/windows");
-    let arch = if windows.join("syswow64").is_dir() {
-        Some(PrefixArch::Win64)
-    } else if windows.join("system32").is_dir() {
-        Some(PrefixArch::Win32)
+    let arch = if marker_state(&root.join("drive_c"), true).0 && marker_state(&windows, true).0 {
+        if marker_state(&windows.join("syswow64"), true).0 {
+            Some(PrefixArch::Win64)
+        } else if marker_state(&windows.join("system32"), true).0 {
+            Some(PrefixArch::Win32)
+        } else {
+            None
+        }
     } else {
         None
     };
     // user.reg is parsed for one version value; cap the read so
     // a planted multi-GB registry is not loaded whole. Real
     // registries are far below this; oversize is honest
-    // "no evidence", like an unreadable file.
+    // "no evidence", like an unreadable file. A symlinked
+    // user.reg is not read through the link at all.
     const MAX_USER_REG_BYTES: u64 = 16 * 1024 * 1024;
-    let windows_version = read_bounded_text(&root.join("user.reg"), MAX_USER_REG_BYTES)
-        .ok()
-        .and_then(|text| parse_wine_windows_version(&text));
+    let windows_version = if marker_state(&root.join("user.reg"), false).0 {
+        read_bounded_text(&root.join("user.reg"), MAX_USER_REG_BYTES)
+            .ok()
+            .and_then(|text| parse_wine_windows_version(&text))
+    } else {
+        None
+    };
     let mut mappings = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(root.join("dosdevices")) {
-        // Only drive letters matter (at most 26 mappings); cap
-        // the listing so a planted dosdevices with millions of
-        // entries is not collected whole.
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).take(4096).collect();
-        entries.sort();
-        for entry in entries {
-            let name = entry
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let mut chars = name.chars();
-            let (Some(letter), Some(':'), None) = (chars.next(), chars.next(), chars.next()) else {
-                continue; // com1, lpt1, c:: (device links) are not drives
-            };
-            if !letter.is_ascii_alphabetic() {
-                continue;
-            }
-            if let Ok(target) = std::fs::read_link(&entry) {
-                mappings.push(DriveMapping {
-                    letter: letter.to_ascii_lowercase(),
-                    target_exists: entry.exists(),
-                    target,
-                });
+    // Drive mappings only from a real dosdevices directory, never
+    // through a symlinked one.
+    if marker_state(&root.join("dosdevices"), true).0 {
+        if let Ok(rd) = std::fs::read_dir(root.join("dosdevices")) {
+            // Only drive letters matter (at most 26 mappings); cap
+            // the listing so a planted dosdevices with millions of
+            // entries is not collected whole.
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).take(4096).collect();
+            entries.sort();
+            for entry in entries {
+                let name = entry
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut chars = name.chars();
+                let (Some(letter), Some(':'), None) = (chars.next(), chars.next(), chars.next())
+                else {
+                    continue; // com1, lpt1, c:: (device links) are not drives
+                };
+                if !letter.is_ascii_alphabetic() {
+                    continue;
+                }
+                if let Ok(target) = std::fs::read_link(&entry) {
+                    mappings.push(DriveMapping {
+                        letter: letter.to_ascii_lowercase(),
+                        target_exists: entry.exists(),
+                        target,
+                    });
+                }
             }
         }
     }
-    (health, arch, windows_version, mappings)
+    (health, arch, windows_version, mappings, warnings)
 }
 
 /// Probe a directory and report what kind of prefix (if any) it is.
@@ -308,12 +358,50 @@ pub fn inspect_prefix(path: &Path) -> PrefixInspection {
         }
     }
 
-    // Proton compatdata wraps the Wine prefix in pfx/.
-    let (kind, tree_root, proton_version) = if path.join("pfx").is_dir() {
-        let version = read_bounded_text(&path.join("version"), 4096)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+    // Proton compatdata wraps the Wine prefix in pfx/. A
+    // symlinked pfx/ is a structural marker pointing outside
+    // this tree: it must not report Initialized by following the
+    // link into some other prefix, so it is Partial (missing a
+    // real pfx) with a warning, and the link target is not
+    // inspected as this prefix's tree.
+    let (pfx_present, pfx_is_symlink) = marker_state(&path.join("pfx"), true);
+    // A stray symlinked pfx inside an otherwise initialized Wine
+    // prefix is not this prefix's structure; only when the root
+    // itself is not an initialized Wine tree does a symlinked
+    // pfx make this (uninitialized) compatdata.
+    if pfx_is_symlink && inspect_wine_tree(path).0 != PrefixHealth::Initialized {
+        warnings.push(
+            "structural marker pfx is a symlink; it is not counted as present, \
+             so this compatdata is not initialized as spelled"
+                .into(),
+        );
+        let (size_bytes, size_truncated) = bounded_size(path);
+        return PrefixInspection {
+            path: path.to_path_buf(),
+            kind: Some(PrefixKind::ProtonCompatData),
+            health: PrefixHealth::Partial {
+                missing: vec!["pfx"],
+            },
+            arch: None,
+            windows_version: None,
+            proton_version: None,
+            drive_mappings: Vec::new(),
+            size_bytes,
+            size_truncated,
+            warnings,
+        };
+    }
+    let (kind, tree_root, proton_version) = if pfx_present {
+        // The version file is read only when it is a real file,
+        // never through a symlink.
+        let version = if marker_state(&path.join("version"), false).0 {
+            read_bounded_text(&path.join("version"), 4096)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        };
         (
             Some(PrefixKind::ProtonCompatData),
             path.join("pfx"),
@@ -322,7 +410,8 @@ pub fn inspect_prefix(path: &Path) -> PrefixInspection {
     } else {
         (Some(PrefixKind::Wine), path.to_path_buf(), None)
     };
-    let (health, arch, windows_version, mappings) = inspect_wine_tree(&tree_root);
+    let (health, arch, windows_version, mappings, tree_warnings) = inspect_wine_tree(&tree_root);
+    warnings.extend(tree_warnings);
     let kind = if health == PrefixHealth::Foreign {
         None
     } else {
@@ -398,9 +487,69 @@ pub fn slugify(name: &str) -> String {
     }
 }
 
+/// Lexically normalize `.`/`..` components without touching the
+/// filesystem (`/a/b/../c` -> `/a/c`). A leading `..` in a
+/// relative path is kept; `..` at the root is dropped.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => out.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().last(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The path a registry entry really names, for duplicate
+/// comparison: absolutized, with the longest existing ancestor
+/// canonicalized (so a symlinked ancestor resolves to its target)
+/// and the remainder appended and lexically normalized (so
+/// `../` spellings of a not-yet-existing directory still compare
+/// equal). Best-effort where the filesystem gives no answer.
+fn normalized_path_for_compare(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut ancestor = absolute.as_path();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            let rest = absolute.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            return lexical_normalize(&canonical.join(rest));
+        }
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent,
+            None => return lexical_normalize(&absolute),
+        }
+    }
+}
+
+/// Cap on registered prefixes, so a hostile or corrupted
+/// registry file cannot materialize an unbounded entry list
+/// (each entry also costs a canonicalizing duplicate check).
+pub const MAX_REGISTERED_PREFIXES: usize = 512;
+
 #[derive(Clone, Debug, Default)]
 pub struct PrefixRegistry {
     prefixes: Vec<ManagedPrefix>,
+    /// `normalized_path_for_compare` per entry, parallel to
+    /// `prefixes`, computed once at add time so duplicate checks
+    /// stay a plain comparison per entry.
+    normalized_paths: Vec<PathBuf>,
 }
 
 impl PrefixRegistry {
@@ -418,26 +567,124 @@ impl PrefixRegistry {
 
     /// Add a prefix. Rejects duplicate ids and duplicate paths —
     /// two registry entries owning one directory is how one app's
-    /// "reset prefix" deletes another app's saves.
+    /// "reset prefix" deletes another app's saves. Paths are
+    /// compared after normalization (see
+    /// `normalized_path_for_compare`), so the same directory
+    /// spelled with `../`, `.` components, or through a symlinked
+    /// ancestor is still a duplicate.
     pub fn add(&mut self, prefix: ManagedPrefix) -> Result<(), String> {
+        if self.prefixes.len() >= MAX_REGISTERED_PREFIXES {
+            return Err(format!(
+                "prefix registry is full ({MAX_REGISTERED_PREFIXES} prefixes); remove one first"
+            ));
+        }
         if prefix.id.is_empty() || slugify(&prefix.id) != prefix.id {
             return Err(format!("prefix id {:?} is not a slug", prefix.id));
+        }
+        if prefix.name.is_empty()
+            || prefix.name.len() > 256
+            || prefix.name.chars().any(char::is_control)
+        {
+            return Err("prefix name must be 1..=256 bytes without control characters".into());
+        }
+        // Stored paths are absolute (register_prefix_path
+        // absolutizes): a relative path would silently rebind
+        // to whatever the process cwd is at load/delete time.
+        // A Windows drive spelling is accepted so a registry
+        // written on Windows still parses elsewhere. The root
+        // itself is never a managed prefix.
+        let path_text = prefix.path.to_str().ok_or_else(|| {
+            format!(
+                "prefix path {} is not valid UTF-8; refusing to store it lossy",
+                prefix.path.display()
+            )
+        })?;
+        let windows_drive = path_text.len() >= 3
+            && path_text.as_bytes()[0].is_ascii_alphabetic()
+            && path_text.as_bytes()[1] == b':'
+            && matches!(path_text.as_bytes()[2], b'/' | b'\\');
+        // Shallow targets the delete plan would refuse are
+        // not registrable either (a `..` spelling of the root
+        // is caught by the normalized-depth check below).
+        let windows_shallow = windows_drive
+            && path_text[3..]
+                .split(['/', '\\'])
+                .filter(|seg| !seg.is_empty())
+                .count()
+                < 2;
+        if path_text.is_empty()
+            || !(prefix.path.is_absolute() || windows_drive)
+            || prefix.path.parent().is_none()
+            || windows_shallow
+        {
+            return Err(format!(
+                "prefix path {} must be an absolute directory path",
+                prefix.path.display()
+            ));
+        }
+        if let Some(runtime) = &prefix.runtime_id {
+            // "-" is the on-disk None sentinel: storing it as a
+            // runtime id would round-trip to None.
+            if runtime.is_empty()
+                || runtime == "-"
+                || runtime.len() > 128
+                || runtime.chars().any(char::is_control)
+            {
+                return Err(format!("runtime id {runtime:?} is not a valid identifier"));
+            }
+        }
+        // Timestamps are Unix seconds a real registry wrote:
+        // negative, last-used before created, or absurd
+        // far-future values are corrupt-store material.
+        const MAX_UNIX: i64 = 253_402_300_799; // 9999-12-31
+        if !(0..=MAX_UNIX).contains(&prefix.created_unix)
+            || prefix
+                .last_used_unix
+                .is_some_and(|t| !(prefix.created_unix..=MAX_UNIX).contains(&t))
+        {
+            return Err("prefix timestamps are not plausible Unix seconds".into());
         }
         if self.get(&prefix.id).is_some() {
             return Err(format!("prefix id {:?} already exists", prefix.id));
         }
-        if self.prefixes.iter().any(|p| p.path == prefix.path) {
+        let normalized = normalized_path_for_compare(&prefix.path);
+        if !windows_drive && normalized.components().count() < 3 {
+            return Err(format!(
+                "prefix path {} is too shallow to be a managed prefix",
+                prefix.path.display()
+            ));
+        }
+        if self.prefixes.iter().any(|p| p.path == prefix.path)
+            || self.normalized_paths.contains(&normalized)
+        {
             return Err(format!(
                 "path {} is already registered to another prefix",
                 prefix.path.display()
             ));
         }
+        // Nested ownership is the duplicate-path hazard one
+        // level down: deleting/resetting the outer prefix tree
+        // would delete the inner prefix's saves with it.
+        if self
+            .normalized_paths
+            .iter()
+            .any(|other| normalized.starts_with(other) || other.starts_with(&normalized))
+        {
+            return Err(format!(
+                "path {} overlaps another registered prefix",
+                prefix.path.display()
+            ));
+        }
         self.prefixes.push(prefix);
+        self.normalized_paths.push(normalized);
         Ok(())
     }
 
     pub fn remove(&mut self, id: &str) -> Option<ManagedPrefix> {
         let pos = self.prefixes.iter().position(|p| p.id == id)?;
+        if pos < self.normalized_paths.len() {
+            self.normalized_paths.remove(pos);
+        }
         Some(self.prefixes.remove(pos))
     }
 
@@ -461,11 +708,16 @@ impl PrefixRegistry {
 
     pub fn mark_used(&mut self, id: &str, at_unix: i64) -> bool {
         match self.prefixes.iter_mut().find(|p| p.id == id) {
-            Some(p) => {
+            // Same timestamp rule as add: a mark before the
+            // prefix existed (or absurd) is refused, not stored.
+            Some(p)
+                if (p.created_unix..=253_402_300_799).contains(&at_unix)
+                    && p.last_used_unix.is_none_or(|last| at_unix >= last) =>
+            {
                 p.last_used_unix = Some(at_unix);
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -517,24 +769,31 @@ impl PrefixRegistry {
             let f: Vec<&str> = line.split('\t').collect();
             let parsed = match f.as_slice() {
                 ["P", id, name, path, kind, arch, runtime, created, last_used] => {
+                    let last_used_unix = match *last_used {
+                        "-" => Some(None),
+                        other => other.parse::<i64>().ok().map(Some),
+                    };
                     match (
                         PrefixKind::from_str(kind),
                         PrefixArch::from_str(arch),
                         created.parse::<i64>(),
+                        last_used_unix,
                     ) {
-                        (Some(kind), Some(arch), Ok(created_unix)) => Some(ManagedPrefix {
-                            id: unesc(id),
-                            name: unesc(name),
-                            path: PathBuf::from(unesc(path)),
-                            kind,
-                            arch,
-                            runtime_id: match unesc(runtime).as_str() {
-                                "-" => None,
-                                other => Some(other.to_string()),
-                            },
-                            created_unix,
-                            last_used_unix: last_used.parse().ok(),
-                        }),
+                        (Some(kind), Some(arch), Ok(created_unix), Some(last_used_unix)) => {
+                            Some(ManagedPrefix {
+                                id: unesc(id),
+                                name: unesc(name),
+                                path: PathBuf::from(unesc(path)),
+                                kind,
+                                arch,
+                                runtime_id: match unesc(runtime).as_str() {
+                                    "-" => None,
+                                    other => Some(other.to_string()),
+                                },
+                                created_unix,
+                                last_used_unix,
+                            })
+                        }
                         _ => None,
                     }
                 }
@@ -593,6 +852,18 @@ pub fn load_registry_file(path: &Path) -> std::io::Result<(PrefixRegistry, usize
 /// failure-learning store: writing through a symlink could clobber
 /// an unrelated file, and the registry records local paths.
 pub fn save_registry_file(path: &Path, registry: &PrefixRegistry) -> std::io::Result<()> {
+    // Never write a registry the loader would refuse for size.
+    let text = registry.to_text();
+    if text.len() as u64 > MAX_REGISTRY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "serialized prefix registry is {} bytes, over the {MAX_REGISTRY_BYTES}-byte \
+                 load cap; refusing to save",
+                text.len()
+            ),
+        ));
+    }
     refuse_symlinked_store_parent(path, "prefix registry")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -615,6 +886,10 @@ pub fn save_registry_file(path: &Path, registry: &PrefixRegistry) -> std::io::Re
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "registry".to_string());
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Only remove the temp file if we created it: if create_new
+    // failed because something already sat at the predictable
+    // temp path, that pre-existing file is not ours to delete.
+    let mut created = false;
     let write = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -625,12 +900,13 @@ pub fn save_registry_file(path: &Path, registry: &PrefixRegistry) -> std::io::Re
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
-        file.write_all(registry.to_text().as_bytes())?;
+        created = true;
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
     })();
-    if write.is_err() {
+    if write.is_err() && created {
         let _ = std::fs::remove_file(&tmp);
     }
     write
@@ -1208,12 +1484,17 @@ pub fn execute_delete_prefix(
 
 /// Iterative post-order removal: explicit stack, so a pathologically
 /// deep prefix cannot overflow the call stack. Every node is checked
-/// with `symlink_metadata` immediately before removal, so interior
-/// symlinks are unlinked, never followed — including one swapped in
-/// mid-delete. (The root itself was canonicalized and name-checked by
-/// the caller; a hostile local actor swapping the root between that
-/// check and here, keeping the name, is out of scope for a
-/// user-invoked CLI — there is no fd-relative unlink in std.)
+/// with `symlink_metadata` immediately before removal, so a symlink
+/// at the node itself is unlinked, never followed — including one
+/// swapped in mid-delete. Honest limit: std has no fd-relative
+/// unlink (`unlinkat` needs a dirfd), so an intermediate directory
+/// component swapped for a symlink between listing and removal
+/// could still redirect a child's unlink into the link target, as
+/// could swapping the root (canonicalized and name-checked by the
+/// caller) between that check and here. Closing that needs
+/// dirfd-relative traversal, which pure std cannot express; the
+/// per-node check narrows it to a hostile local actor racing a
+/// user-invoked delete inside a tree they can already write.
 fn remove_tree(root: &Path, report: &mut PrefixDeleteReport) -> std::io::Result<()> {
     // (path, children_expanded)
     let mut stack: Vec<(std::path::PathBuf, bool)> = vec![(root.to_path_buf(), false)];
@@ -2190,5 +2471,257 @@ mod tests {
         assert!(execute_add_drive_mapping(&victim.join("game-pfx"), 'd', &games).is_ok());
         assert!(execute_remove_drive_mapping(&victim.join("game-pfx"), 'd').is_ok());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_structural_markers_are_not_initialized() {
+        let home = fixture_dir("prefix-symlink-markers");
+        // A real, initialized prefix elsewhere: every marker of
+        // the candidate below is a symlink into it, so following
+        // the links would (wrongly) report Initialized.
+        let real = home.join("real");
+        make_wine_prefix(&real, true);
+
+        for marker in ["drive_c", "system.reg", "user.reg", "dosdevices"] {
+            let cand = home.join(format!("cand-{marker}"));
+            make_wine_prefix(&cand, true);
+            // Replace one real marker with a symlink to the real
+            // prefix's marker.
+            let target = cand.join(marker);
+            if target.is_dir() {
+                std::fs::remove_dir_all(&target).unwrap();
+            } else {
+                std::fs::remove_file(&target).unwrap();
+            }
+            std::os::unix::fs::symlink(real.join(marker), &target).unwrap();
+            let got = inspect_prefix(&cand);
+            assert_ne!(
+                got.health,
+                PrefixHealth::Initialized,
+                "symlinked {marker} must not initialize: {got:?}"
+            );
+            match &got.health {
+                PrefixHealth::Partial { missing } => {
+                    assert!(missing.contains(&marker), "{marker}: {missing:?}");
+                }
+                other => panic!("symlinked {marker}: expected partial, got {other:?}"),
+            }
+            assert!(
+                got.warnings
+                    .iter()
+                    .any(|w| w.contains(marker) && w.contains("symlink")),
+                "{marker}: {:?}",
+                got.warnings
+            );
+            // Nothing is read through the symlinked marker.
+            if marker == "user.reg" {
+                assert_eq!(got.windows_version, None);
+            }
+            if marker == "dosdevices" {
+                assert!(got.drive_mappings.is_empty(), "{:?}", got.drive_mappings);
+            }
+            if marker == "drive_c" {
+                assert_eq!(got.arch, None);
+            }
+        }
+
+        // All markers symlinked: not a prefix as spelled.
+        let cand = home.join("cand-all");
+        std::fs::create_dir_all(&cand).unwrap();
+        for marker in ["drive_c", "system.reg", "user.reg", "dosdevices"] {
+            std::os::unix::fs::symlink(real.join(marker), cand.join(marker)).unwrap();
+        }
+        let got = inspect_prefix(&cand);
+        assert_ne!(got.health, PrefixHealth::Initialized, "{got:?}");
+        assert_eq!(got.health, PrefixHealth::Foreign, "{got:?}");
+
+        // Proton compatdata whose pfx/ is a symlink into a real
+        // prefix: Partial (missing a real pfx), never Initialized,
+        // and the target tree is not reported as this prefix's.
+        let compat = home.join("compatdata");
+        std::fs::create_dir_all(&compat).unwrap();
+        std::fs::write(compat.join("version"), "9.0-4\n").unwrap();
+        std::os::unix::fs::symlink(&real, compat.join("pfx")).unwrap();
+        let got = inspect_prefix(&compat);
+        assert_eq!(got.kind, Some(PrefixKind::ProtonCompatData), "{got:?}");
+        assert_eq!(
+            got.health,
+            PrefixHealth::Partial {
+                missing: vec!["pfx"]
+            },
+            "{got:?}"
+        );
+        assert!(
+            got.warnings.iter().any(|w| w.contains("pfx")),
+            "{:?}",
+            got.warnings
+        );
+        assert_eq!(got.windows_version, None);
+        assert!(got.drive_mappings.is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn registry_entry(id: &str, path: PathBuf) -> ManagedPrefix {
+        ManagedPrefix {
+            id: id.into(),
+            name: id.into(),
+            path,
+            kind: PrefixKind::Wine,
+            arch: PrefixArch::Win64,
+            runtime_id: None,
+            created_unix: 0,
+            last_used_unix: None,
+        }
+    }
+
+    #[test]
+    fn registry_rejects_duplicate_path_spelled_differently() {
+        let home = fixture_dir("registry-dup-spellings");
+        let real = home.join("real-pfx");
+        std::fs::create_dir_all(&real).unwrap();
+        let mut reg = PrefixRegistry::new();
+        reg.add(registry_entry("game", real.clone())).unwrap();
+        // `../` and `.` spellings of the same existing directory.
+        assert!(reg
+            .add(registry_entry("other", home.join("sub/../real-pfx")))
+            .is_err());
+        assert!(reg
+            .add(registry_entry("other", home.join("./real-pfx")))
+            .is_err());
+        assert!(reg.add(registry_entry("other", real.join("."))).is_err());
+        // A genuinely different directory still registers, and
+        // removing an entry frees its path for reuse.
+        let other = home.join("other-pfx");
+        std::fs::create_dir_all(&other).unwrap();
+        reg.add(registry_entry("other", other)).unwrap();
+        assert!(reg.remove("game").is_some());
+        reg.add(registry_entry("game-again", home.join("sub/../real-pfx")))
+            .unwrap();
+
+        // Not-yet-existing directories: lexical `../` spellings
+        // of one path are still duplicates.
+        let mut reg = PrefixRegistry::new();
+        reg.add(registry_entry("planned", home.join("planned-pfx")))
+            .unwrap();
+        assert!(reg
+            .add(registry_entry("dupe", home.join("nope/../planned-pfx")))
+            .is_err());
+        #[cfg(unix)]
+        {
+            // Through a symlinked ancestor resolving to the same
+            // directory (existing and not-yet-existing leaves).
+            let link = home.join("link-home");
+            std::os::unix::fs::symlink(&home, &link).unwrap();
+            let mut reg = PrefixRegistry::new();
+            reg.add(registry_entry("game", real.clone())).unwrap();
+            assert!(reg
+                .add(registry_entry("dupe", link.join("real-pfx")))
+                .is_err());
+            // The symlinked spelling itself, registered first,
+            // also blocks the real spelling.
+            let mut reg = PrefixRegistry::new();
+            reg.add(registry_entry("game", link.join("real-pfx")))
+                .unwrap();
+            assert!(reg.add(registry_entry("dupe", real.clone())).is_err());
+            let mut reg = PrefixRegistry::new();
+            reg.add(registry_entry("planned", home.join("planned-pfx")))
+                .unwrap();
+            assert!(reg
+                .add(registry_entry("dupe", link.join("planned-pfx")))
+                .is_err());
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn registry_save_never_deletes_preexisting_temp_file() {
+        let home = fixture_dir("registry-foreign-tmp");
+        let file = home.join("registry.txt");
+        // A foreign file already sits at the predictable temp
+        // path: the save fails (create_new) and must leave that
+        // file exactly as it was, writing nothing.
+        let tmp = home.join(format!(".registry.txt.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, "foreign sentinel").unwrap();
+        let reg = PrefixRegistry::new();
+        assert!(save_registry_file(&file, &reg).is_err());
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "foreign sentinel");
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof7_nested_prefix_and_timestamp_rules() {
+        let entry = |id: &str, path: &str| ManagedPrefix {
+            id: id.into(),
+            name: id.into(),
+            path: PathBuf::from(path),
+            kind: PrefixKind::Wine,
+            arch: PrefixArch::Win64,
+            runtime_id: None,
+            created_unix: 1_700_000_000,
+            last_used_unix: None,
+        };
+        let mut reg = PrefixRegistry::new();
+        reg.add(entry("outer", "/home/u/compat/outer")).unwrap();
+        // A prefix inside another prefix: deleting/resetting the
+        // outer tree deletes the inner app's saves. Both orders.
+        assert!(reg
+            .add(entry("inner", "/home/u/compat/outer/drive_c/inner"))
+            .is_err());
+        let mut reg = PrefixRegistry::new();
+        reg.add(entry("inner", "/home/u/compat/outer/drive_c/inner"))
+            .unwrap();
+        assert!(reg.add(entry("outer", "/home/u/compat/outer")).is_err());
+        // Siblings sharing a name prefix are not nested.
+        let mut reg = PrefixRegistry::new();
+        reg.add(entry("outer", "/home/u/compat/outer")).unwrap();
+        reg.add(entry("outer2", "/home/u/compat/outer-2")).unwrap();
+        // Timestamps: negative, last-used before created, and
+        // absurd far-future values are corrupt-store material.
+        for (created, last) in [(-1, None), (100, Some(99)), (i64::MAX, None)] {
+            let mut reg = PrefixRegistry::new();
+            let mut p = entry("x", "/home/u/compat/x");
+            p.created_unix = created;
+            p.last_used_unix = last;
+            assert!(reg.add(p).is_err(), "created {created} last {last:?}");
+        }
+        assert!(!reg.mark_used("outer", -1));
+        assert!(!reg.mark_used("outer", 1_600_000_000));
+        assert!(reg.mark_used("outer", 1_700_000_100));
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_registry_path_spelling_and_mark_used_monotonic() {
+        let entry = |id: &str, path: &str| ManagedPrefix {
+            id: id.into(),
+            name: "P".into(),
+            path: PathBuf::from(path),
+            kind: PrefixKind::Wine,
+            arch: PrefixArch::Win64,
+            runtime_id: None,
+            created_unix: 1_700_000_000,
+            last_used_unix: None,
+        };
+        // `..` / `.` spellings rebind through symlinked
+        // ancestors and can name the root itself.
+        for path in [
+            "/tmp/x/../..",
+            "/home/u/..",
+            "/",
+            "/prefix",
+            "C:/",
+            "C:\\",
+            "C:/prefix",
+        ] {
+            let mut reg = PrefixRegistry::new();
+            assert!(reg.add(entry("p", path)).is_err(), "path {path}");
+        }
+        // last_used never moves backwards.
+        let mut reg = PrefixRegistry::new();
+        reg.add(entry("p", "/home/u/compat/p")).unwrap();
+        assert!(reg.mark_used("p", 1_700_000_100));
+        assert!(!reg.mark_used("p", 1_700_000_050));
+        assert_eq!(reg.get("p").unwrap().last_used_unix, Some(1_700_000_100));
     }
 }

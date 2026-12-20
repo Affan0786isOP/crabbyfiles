@@ -18,6 +18,7 @@
 //! follow-up (see README), this module is the tested model.
 
 use crate::model::{parse_query, tokenize_query, Category, QueryToken, ScoredItem};
+use crate::unit_convert;
 
 /// Caps so a hostile query or result list cannot turn one
 /// keystroke into unbounded work.
@@ -46,6 +47,10 @@ pub struct QueryExplanation {
     /// True when nothing positive remains (empty or only
     /// negations): the engine answers with recents/suggestions.
     pub is_browse: bool,
+    /// Set when the query parses completely as a unit
+    /// conversion (`5 km in miles`): the quick-answer line the
+    /// overlay will offer. Currency/cross-dimension stay None.
+    pub conversion: Option<String>,
 }
 
 fn is_operator(token: &QueryToken) -> Option<(String, String)> {
@@ -83,6 +88,7 @@ pub fn explain_query(raw: &str) -> QueryExplanation {
         }
     }
     let is_browse = terms.is_empty() && phrases.is_empty() && operators.is_empty();
+    let conversion = unit_convert::parse_conversion(&parsed.text).map(|c| c.answer_line());
     QueryExplanation {
         scope: parsed.scope,
         text: parsed.text,
@@ -91,6 +97,7 @@ pub fn explain_query(raw: &str) -> QueryExplanation {
         exclusions,
         operators,
         is_browse,
+        conversion,
     }
 }
 
@@ -117,6 +124,9 @@ impl QueryExplanation {
         }
         for (key, value) in &self.operators {
             parts.push(format!("{key}={value}"));
+        }
+        if let Some(answer) = &self.conversion {
+            parts.push(format!("conversion: {answer}"));
         }
         parts.join(" · ")
     }

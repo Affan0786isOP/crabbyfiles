@@ -414,6 +414,225 @@ fn unesc(s: &str) -> String {
         .replace("%25", "%")
 }
 
+// ---------------------------------------------------------------------
+// Host executor round 2: Explorer Options -> host
+// ---------------------------------------------------------------------
+// The model was pure; this applies it to the host file manager.
+// Windows: HKCU Explorer Advanced values Explorer reads. Linux:
+// GNOME Nautilus + GTK file-chooser preferences (read back).
+// macOS: Finder defaults. Panes, Quick Access contents, search
+// scope and per-folder view memory are CrabbyFiles behaviour with
+// no host equivalent and are refused by name.
+
+use crate::settings_backends::{CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+pub fn apply_explorer_options_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    o: &ExplorerOptions,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            a.gsettings_bool(
+                runner,
+                "show hidden files (Nautilus)",
+                "org.gnome.nautilus.preferences",
+                "show-hidden-files",
+                o.show_hidden_files,
+            );
+            a.gsettings_bool(
+                runner,
+                "show hidden files (file chooser)",
+                "org.gtk.Settings.FileChooser",
+                "show-hidden",
+                o.show_hidden_files,
+            );
+            a.gsettings(
+                runner,
+                "click policy",
+                "org.gnome.nautilus.preferences",
+                "click-policy",
+                if o.single_click_open {
+                    "single"
+                } else {
+                    "double"
+                },
+            );
+            a.gsettings_bool(
+                runner,
+                "restore previous folders",
+                "org.gnome.nautilus.preferences",
+                "restore-session",
+                o.restore_previous_folders,
+            );
+            a.leg_refused(
+                "show file extensions",
+                "Nautilus/GTK always show extensions; no host toggle exists",
+            );
+            a.leg_refused("protected system files",
+                "Linux has no protected-system-file visibility class; hidden-file policy above is the equivalent");
+        }
+        OsKind::Windows => {
+            let advanced = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+            a.reg_dword(
+                runner,
+                "show hidden files",
+                advanced,
+                "Hidden",
+                if o.show_hidden_files { 1 } else { 2 },
+            );
+            a.reg_dword(
+                runner,
+                "hide file extensions",
+                advanced,
+                "HideFileExt",
+                u32::from(!o.show_file_extensions),
+            );
+            a.reg_dword(
+                runner,
+                "show protected system files",
+                advanced,
+                "ShowSuperHidden",
+                u32::from(!o.hide_protected_system_files),
+            );
+            a.reg_dword(
+                runner,
+                "launch folder windows in separate process",
+                advanced,
+                "SeparateProcess",
+                u32::from(o.launch_folder_windows_separate_process),
+            );
+            a.reg_dword(
+                runner,
+                "restore previous folders",
+                advanced,
+                "PersistBrowsers",
+                u32::from(o.restore_previous_folders),
+            );
+            a.reg_dword(
+                runner,
+                "recent files in Quick Access",
+                advanced,
+                "Start_TrackDocs",
+                u32::from(o.recent_files_in_quick_access),
+            );
+            a.reg_dword(
+                runner,
+                "frequent folders in Quick Access",
+                advanced,
+                "Start_TrackProgs",
+                u32::from(o.frequent_folders_in_quick_access),
+            );
+            a.reg_dword(
+                runner,
+                "default open location",
+                advanced,
+                "LaunchTo",
+                match o.default_open_location {
+                    DefaultOpenLocation::QuickAccess => 2,
+                    DefaultOpenLocation::ThisPc => 1,
+                },
+            );
+            a.leg_refused(
+                "single-click open",
+                "stored in the binary ShellState value; not rewriting an undocumented binary blob",
+            );
+        }
+        OsKind::MacOs => {
+            a.defaults_bool(
+                runner,
+                "show hidden files",
+                "com.apple.finder",
+                "AppleShowAllFiles",
+                o.show_hidden_files,
+            );
+            a.defaults_bool(
+                runner,
+                "show all file extensions",
+                "NSGlobalDomain",
+                "AppleShowAllExtensions",
+                o.show_file_extensions,
+            );
+            a.defaults_bool(
+                runner,
+                "recent files in Finder sidebar",
+                "com.apple.finder",
+                "ShowRecentTags",
+                o.recent_files_in_quick_access,
+            );
+            a.leg_refused(
+                "single-click open and protected system files",
+                "Finder has no single-click-open or protected-file visibility setting",
+            );
+            a.leg_refused(
+                "default open location",
+                "Finder new-window target is a path value this layer does not guess",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "explorer options",
+                "no host file-manager backend known for this OS",
+            );
+        }
+    }
+    if os != OsKind::Other {
+        a.leg_refused(
+            "navigation/preview/details panes",
+            "CrabbyFiles pane layout with no host equivalent",
+        );
+        a.leg_refused(
+            "search scope (subfolders/system files)",
+            "CrabbyFiles search policy; host search indexing is a Search-settings leg",
+        );
+        a.leg_refused(
+            "per-folder view memory",
+            "CrabbyFiles-owned state; host folder-view stores are binary/proprietary",
+        );
+    }
+    a.finish("Explorer Options")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn explorer_options_all_oses() {
+        let o = ExplorerOptions::default();
+        let probe = apply_explorer_options_host_with(&MockRunner::new(), OsKind::Linux, &o);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_explorer_options_host_with(&mock, OsKind::Linux, &o);
+        assert_eq!(out.applied_legs, 4, "{}", out.message);
+        let out = apply_explorer_options_host_with(&MockRunner::new(), OsKind::Windows, &o);
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out
+            .attempted
+            .iter()
+            .any(|a| a.contains(&"HideFileExt".to_string())));
+        let out = apply_explorer_options_host_with(&MockRunner::new(), OsKind::MacOs, &o);
+        assert!(out.attempted.iter().all(|a| a[0] == "defaults"));
+        let out = apply_explorer_options_host_with(&MockRunner::new(), OsKind::Other, &o);
+        assert_eq!(out.status, HostStatus::Refused);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

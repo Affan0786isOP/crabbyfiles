@@ -572,6 +572,12 @@ pub fn is_multi_arg_function(name: &str) -> bool {
             | "geomean"
             | "harmmean"
             | "rms"
+            | "hurwitzzeta"
+            | "legendrep"
+            | "hermite"
+            | "laguerre"
+            | "bvncdf"
+            | "kepler"
     )
 }
 
@@ -644,6 +650,19 @@ pub fn is_function(name: &str) -> bool {
                 | "zeta"
                 | "dilog"
                 | "harmonic"
+                | "airyai"
+                | "airybi"
+                | "airyaiprime"
+                | "airybiprime"
+                | "fresnelc"
+                | "fresnels"
+                | "expinte1"
+                | "si"
+                | "ci"
+                | "dawson"
+                | "eta"
+                | "ellipk"
+                | "ellipe"
         )
 }
 
@@ -836,6 +855,24 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
             }
             return applied_fn(name, x, crate::applied::harmonic_number(x as u64, 1.0));
         }
+        // Leap-19 special functions: the library returns None
+        // outside each documented domain (Airy series |x| <= 12,
+        // Fresnel |x| <= 20, elliptic parameter m in [0, 1)),
+        // which is a typed domain error here, never an
+        // extrapolated value.
+        "airyai" => return applied_fn(name, x, crate::leap19::airy_ai(x)),
+        "airybi" => return applied_fn(name, x, crate::leap19::airy_bi(x)),
+        "airyaiprime" => return applied_fn(name, x, crate::leap19::airy_ai_prime(x)),
+        "airybiprime" => return applied_fn(name, x, crate::leap19::airy_bi_prime(x)),
+        "fresnelc" => return applied_fn(name, x, crate::leap19::fresnel_c(x)),
+        "fresnels" => return applied_fn(name, x, crate::leap19::fresnel_s(x)),
+        "expinte1" => return applied_fn(name, x, crate::leap19::expint_e1(x)),
+        "si" => return applied_fn(name, x, crate::leap19::sine_integral(x)),
+        "ci" => return applied_fn(name, x, crate::leap19::cosine_integral(x)),
+        "dawson" => return applied_fn(name, x, crate::leap19::dawson_integral(x)),
+        "eta" => return applied_fn(name, x, crate::leap19::dirichlet_eta(x)),
+        "ellipk" => return applied_fn(name, x, crate::leap19::elliptic_k(x)),
+        "ellipe" => return applied_fn(name, x, crate::leap19::elliptic_e(x)),
         "deg" => x * 180.0 / std::f64::consts::PI,
         "rad" => x * std::f64::consts::PI / 180.0,
         _ => return Err(CalcError::UnknownName(name.to_string())),
@@ -1224,6 +1261,65 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
                             .collect::<Vec<_>>(),
                     )
                     .sqrt()
+            }
+        }
+        // Leap-18/19/20 two/three-argument functions. Degree
+        // arguments must be exact integers in range: answering
+        // legendrep(2.5, x) about a rounded degree would be a
+        // fabricated value, so it is a domain error.
+        "hurwitzzeta" => {
+            let (s_arg, a) = two(name)?;
+            match crate::leap19::hurwitz_zeta(s_arg, a) {
+                Some(v) => v,
+                None => {
+                    return Err(CalcError::Domain(
+                        "hurwitzzeta needs s in (1, 200] and a in (0, 1e6]".into(),
+                    ))
+                }
+            }
+        }
+        "legendrep" | "hermite" | "laguerre" => {
+            let (n, x) = two(name)?;
+            if n.fract() != 0.0 || !(0.0..=500.0).contains(&n) {
+                return Err(CalcError::Domain(format!(
+                    "{name} needs an integer degree in [0, 500]"
+                )));
+            }
+            let value = match name {
+                "legendrep" => crate::leap20::legendre_p(n as usize, x),
+                "hermite" => crate::leap20::hermite_physicists(n as usize, x),
+                _ => crate::leap20::laguerre_generalized(n as usize, 0.0, x),
+            };
+            match value {
+                Some(v) => v,
+                None => return Err(CalcError::Overflow),
+            }
+        }
+        "bvncdf" => match args {
+            [h, k, rho] => match crate::leap18::bivariate_normal_cdf(*h, *k, *rho) {
+                Some(v) => v,
+                None => {
+                    return Err(CalcError::Domain(
+                        "bvncdf needs finite h, k and |rho| < 1".into(),
+                    ))
+                }
+            },
+            _ => {
+                return Err(CalcError::WrongArity(format!(
+                    "bvncdf takes exactly 3 arguments, got {}",
+                    args.len()
+                )))
+            }
+        },
+        "kepler" => {
+            let (mean, ecc) = two(name)?;
+            match crate::leap20::kepler_solve_elliptic(mean, ecc) {
+                Some(v) => v,
+                None => {
+                    return Err(CalcError::Domain(
+                        "kepler needs eccentricity in [0, 1)".into(),
+                    ))
+                }
             }
         }
         _ => return Err(CalcError::UnknownName(name.to_string())),
@@ -2554,5 +2650,50 @@ mod tests {
         }
         assert!(is_function("digamma") && is_multi_arg_function("beta"));
         assert!(is_multi_arg_function("variance"));
+    }
+    #[test]
+    fn leap18_19_20_engine_functions() {
+        let ev = |e: &str| evaluate(e, AngleMode::Rad).unwrap();
+        assert!((ev("airyai(0)") - 0.355_028_053_887_817).abs() < 1e-12);
+        assert!((ev("ellipk(0)") - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!((ev("ellipe(1)") - 1.0).abs() < 1e-12);
+        assert!((ev("fresnelc(0)")).abs() < 1e-15);
+        assert!((ev("si(0)")).abs() < 1e-15);
+        assert!((ev("dawson(0)")).abs() < 1e-15);
+        // eta(1) = ln 2; hurwitzzeta(2, 1) = pi^2/6.
+        assert!((ev("eta(1)") - std::f64::consts::LN_2).abs() < 1e-12);
+        assert!((ev("hurwitzzeta(2,1)") - std::f64::consts::PI.powi(2) / 6.0).abs() < 1e-10);
+        // P2(x) = (3x^2 - 1)/2; H2(x) = 4x^2 - 2; L1(x) = 1 - x.
+        assert!((ev("legendrep(2,0.5)") - (-0.125)).abs() < 1e-12);
+        assert!((ev("hermite(2,1)") - 2.0).abs() < 1e-12);
+        assert!((ev("laguerre(1,3)") - (-2.0)).abs() < 1e-12);
+        assert!((ev("bvncdf(0,0,0)") - 0.25).abs() < 1e-6);
+        assert_eq!(ev("kepler(0,0.5)"), 0.0);
+        // Implicit multiplication and graphing x still work.
+        assert!((ev("2airyai(0)") - 2.0 * 0.355_028_053_887_817).abs() < 1e-12);
+        for bad in [
+            "airyai(100)",
+            "fresnelc(100)",
+            "expinte1(0)",
+            "expinte1(-1)",
+            "ci(0)",
+            "eta(0)",
+            "ellipk(1)",
+            "ellipk(-0.5)",
+            "hurwitzzeta(1,1)",
+            "hurwitzzeta(2,0)",
+            "legendrep(2.5,0.5)",
+            "legendrep(-1,0.5)",
+            "legendrep(501,0.5)",
+            "hermite(2)",
+            "bvncdf(0,0,1)",
+            "bvncdf(0,0)",
+            "kepler(1,1)",
+            "kepler(1,-0.5)",
+        ] {
+            assert!(evaluate(bad, AngleMode::Rad).is_err(), "{bad}");
+        }
+        assert!(is_function("airyai") && is_multi_arg_function("legendrep"));
+        assert!(is_multi_arg_function("bvncdf") && is_function("kepler"));
     }
 }

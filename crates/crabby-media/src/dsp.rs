@@ -6,6 +6,44 @@
 //! without a device and reusable by the engine sink chain.
 
 pub const EQ_BANDS_HZ: [f32; 5] = [60.0, 230.0, 910.0, 3600.0, 14000.0];
+
+/// Live output-chain configuration pushed from settings to
+/// the engine: EQ, normalization, varispeed, crossfade /
+/// gapless arming, and the sleep-timer fade countdown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DspConfig {
+    pub eq_enabled: bool,
+    pub eq_gains_db: [f32; 5],
+    pub normalize: crate::settings::NormalizeMode,
+    pub normalize_preamp_db: f32,
+    /// Varispeed factor (pitch follows speed).
+    pub speed: f32,
+    pub crossfade_secs: f32,
+    pub gapless: bool,
+    /// Seconds until the sleep timer pauses playback;
+    /// the engine fades over the last
+    /// [`SLEEP_FADE_SECS`].
+    pub sleep_remaining_secs: Option<f64>,
+}
+
+pub const SLEEP_FADE_SECS: f64 = 30.0;
+/// Normalization target for track/album modes.
+pub const NORMALIZE_TARGET_DBFS: f32 = -14.0;
+
+impl Default for DspConfig {
+    fn default() -> Self {
+        Self {
+            eq_enabled: false,
+            eq_gains_db: [0.0; 5],
+            normalize: crate::settings::NormalizeMode::Off,
+            normalize_preamp_db: 0.0,
+            speed: 1.0,
+            crossfade_secs: 0.0,
+            gapless: true,
+            sleep_remaining_secs: None,
+        }
+    }
+}
 const EQ_Q: f32 = 1.0;
 
 /// One RBJ peaking biquad (direct form I), per channel state.
@@ -23,13 +61,28 @@ pub struct Biquad {
 }
 impl Biquad {
     pub fn peaking(sample_rate: f32, freq_hz: f32, gain_db: f32, q: f32) -> Self {
-        let (sr, f) = (
-            sample_rate.max(1.0),
-            freq_hz.clamp(10.0, sample_rate.max(20.0) * 0.49),
-        );
+        // Hostile sample rates / gains must not panic the
+        // clamp (min > max at sr < ~21) or poison the
+        // coefficients with NaN/inf.
+        let sr = if sample_rate.is_finite() {
+            sample_rate.max(40.0)
+        } else {
+            48_000.0
+        };
+        let f = if freq_hz.is_finite() {
+            freq_hz.clamp(10.0, sr * 0.49)
+        } else {
+            1_000.0_f32.clamp(10.0, sr * 0.49)
+        };
+        let gain_db = if gain_db.is_finite() {
+            gain_db.clamp(-24.0, 24.0)
+        } else {
+            0.0
+        };
+        let q = if q.is_finite() { q.clamp(0.1, 18.0) } else { 1.0 };
         let a = 10f32.powf(gain_db / 40.0);
         let w = 2.0 * std::f32::consts::PI * f / sr;
-        let alpha = w.sin() / (2.0 * q.max(0.1));
+        let alpha = w.sin() / (2.0 * q);
         let (cw, a0) = (w.cos(), 1.0 + alpha / a);
         Self {
             b0: (1.0 + alpha * a) / a0,
@@ -81,7 +134,7 @@ impl Equalizer {
                         .collect()
                 })
                 .collect(),
-            enabled: enabled && gains_db.iter().any(|g| *g != 0.0),
+            enabled: enabled && gains_db.iter().any(|g| g.is_finite() && *g != 0.0),
         }
     }
     pub fn process_interleaved(&mut self, pcm: &mut [f32]) {
@@ -126,10 +179,13 @@ pub fn crossfade_mix(
         return;
     }
     for (i, s) in outgoing.iter_mut().enumerate() {
-        let t = start_t + (offset_samples + i) as f32 / total_samples as f32;
+        let t = start_t
+            + offset_samples.saturating_add(i) as f32 / total_samples as f32;
         let (g_out, g_in) = crossfade_gains(t);
         let inc = incoming.get(i).copied().unwrap_or(0.0);
-        *s = (*s * g_out + inc * g_in).clamp(-1.0, 1.0);
+        let inc = if inc.is_finite() { inc } else { 0.0 };
+        let cur = if s.is_finite() { *s } else { 0.0 };
+        *s = (cur * g_out + inc * g_in).clamp(-1.0, 1.0);
     }
 }
 
@@ -137,7 +193,13 @@ pub fn crossfade_mix(
 /// never pushing peak above -1 dBFS, clamped to +/-12 dB.
 /// Silent/empty input returns unity.
 pub fn normalize_gain(peak: f32, rms: f32, target_dbfs: f32, preamp_db: f32) -> f32 {
-    if !peak.is_finite() || !rms.is_finite() || rms <= 1e-9 || peak <= 0.0 {
+    if !peak.is_finite()
+        || !rms.is_finite()
+        || !target_dbfs.is_finite()
+        || !preamp_db.is_finite()
+        || rms <= 1e-9
+        || peak <= 0.0
+    {
         return 1.0;
     }
     let want_db = target_dbfs - 20.0 * rms.log10() + preamp_db;
@@ -149,10 +211,10 @@ pub fn normalize_gain(peak: f32, rms: f32, target_dbfs: f32, preamp_db: f32) -> 
 /// Sleep-timer fade gain: 1.0 until the last `fade_secs`,
 /// then linear to 0 at expiry.
 pub fn sleep_fade_gain(remaining_secs: f64, fade_secs: f64) -> f32 {
-    if remaining_secs <= 0.0 {
+    if !remaining_secs.is_finite() || remaining_secs <= 0.0 {
         return 0.0;
     }
-    if fade_secs <= 0.0 || remaining_secs >= fade_secs {
+    if !fade_secs.is_finite() || fade_secs <= 0.0 || remaining_secs >= fade_secs {
         return 1.0;
     }
     (remaining_secs / fade_secs).clamp(0.0, 1.0) as f32
@@ -163,15 +225,26 @@ pub fn sleep_fade_gain(remaining_secs: f64, fade_secs: f64) -> f32 {
 /// time-stretch). Speed 1.0 returns a copy unchanged.
 pub fn varispeed(pcm: &[f32], channels: usize, speed: f32) -> Vec<f32> {
     let ch = channels.max(1);
-    if !speed.is_finite() || (speed - 1.0).abs() < 1e-6 || pcm.len() < ch {
+    if !speed.is_finite() || pcm.len() < ch {
+        return pcm.to_vec();
+    }
+    // Clamp once and use the clamped value everywhere:
+    // sizing with the clamp but stepping with the raw speed
+    // indexed past the buffer for speed > 3 and silently
+    // truncated / amplified for speed <= 0.
+    let speed = speed.clamp(0.25, 3.0);
+    if (speed - 1.0).abs() < 1e-6 {
         return pcm.to_vec();
     }
     let frames = pcm.len() / ch;
-    let out_frames = ((frames as f32) / speed.clamp(0.25, 3.0)).floor() as usize;
+    let out_frames = ((frames as f32) / speed).floor() as usize;
     let mut out = Vec::with_capacity(out_frames * ch);
     for i in 0..out_frames {
         let pos = i as f32 * speed;
-        let (a, frac) = (pos.floor() as usize, pos.fract());
+        let (a, frac) = (
+            (pos.floor() as usize).min(frames - 1),
+            pos.fract(),
+        );
         let b = (a + 1).min(frames - 1);
         for c in 0..ch {
             out.push(pcm[a * ch + c] * (1.0 - frac) + pcm[b * ch + c] * frac);
@@ -221,6 +294,39 @@ mod tests {
         let g2 = normalize_gain(0.1, 0.05, -14.0, 0.0);
         assert!(g2 > 1.0 && g2 <= 4.0);
     }
+    #[test]
+    fn proof_dsp_hostile_params_never_panic_or_nan() {
+        let pcm: Vec<f32> = (0..100).map(|i| i as f32 / 100.0).collect();
+        // Speed past the clamp, negative, zero, sub-clamp:
+        // consistent clamped resample, finite bounded output.
+        for speed in [100.0f32, 3.5, -1.0, 0.0, 0.1, f32::NAN, f32::INFINITY] {
+            let out = varispeed(&pcm, 1, speed);
+            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0), "speed {speed}");
+            assert!(out.len() <= 400, "speed {speed} len {}", out.len());
+        }
+        assert_eq!(varispeed(&pcm, 1, 100.0).len(), varispeed(&pcm, 1, 3.0).len());
+        assert_eq!(varispeed(&pcm, 1, 0.1).len(), 400);
+        // Low/zero sample rate and hostile gains: no clamp
+        // panic, no NaN coefficients poisoning the chain.
+        for sr in [0u32, 1, 10, 20, 8000] {
+            let mut p = vec![0.5f32; 64];
+            Equalizer::new(sr, 2, [f32::NAN, f32::INFINITY, 1.0e9, -1.0e9, 6.0], true)
+                .process_interleaved(&mut p);
+            assert!(p.iter().all(|s| s.is_finite()), "sr {sr}");
+        }
+        // NaN normalize parameters give a finite gain.
+        assert!(normalize_gain(0.5, 0.1, f32::NAN, 0.0).is_finite());
+        assert!(normalize_gain(0.5, 0.1, -14.0, f32::NAN).is_finite());
+        assert!(normalize_gain(0.5, 0.1, f32::INFINITY, f32::INFINITY).is_finite());
+        // NaN sleep timing is a finite gain.
+        assert!(sleep_fade_gain(f64::NAN, 10.0).is_finite());
+        assert!(sleep_fade_gain(5.0, f64::NAN).is_finite());
+        // Crossfade offset overflow does not panic.
+        let mut out = vec![1.0f32; 4];
+        crossfade_mix(&mut out, &[0.0; 4], 0.0, 4, usize::MAX);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
     #[test]
     fn sleep_fade_and_varispeed_lengths() {
         assert_eq!(sleep_fade_gain(60.0, 10.0), 1.0);

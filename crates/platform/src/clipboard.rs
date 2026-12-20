@@ -1,12 +1,41 @@
 //! Clipboard logic shared by backends: target negotiation, owned-content
 //! state, and the ICCCM INCR incremental-transfer state machines.
 //! The X11 backend serves/consumes selections; this module is display-free.
+//!
+//! Ownership is multi-target: a file copy/cut owns every target a
+//! paste destination might ask for (`x-special/gnome-copied-files`
+//! carrying the cut effect, `text/uri-list`, plain paths as text,
+//! the CrabbyFiles marker on its private target), so Nautilus /
+//! Dolphin / Finder-shaped paste targets get files instead of
+//! marker prose. The canonical encoders live in crabby-core's
+//! `clipboard_formats`; the small encoders here exist because the
+//! platform crate must not depend on core (dependency direction).
 
-/// Targets we offer when we own the clipboard, in preference order.
+use std::path::PathBuf;
+
+/// Targets we offer when we own the clipboard as text, in
+/// preference order.
 pub const OFFERED_TARGETS: [&str; 4] = [
     "TARGETS",
     "UTF8_STRING",
     "text/plain;charset=utf-8",
+    "STRING",
+];
+
+/// Private target carrying the CrabbyFiles marker (exact effect).
+pub const CRABBY_CLIP_TARGET: &str = "application/x-crabbyfiles-files";
+/// GNOME/Nautilus copied-files target (first line copy|cut).
+pub const GNOME_COPIED_FILES: &str = "x-special/gnome-copied-files";
+/// Targets offered for a file copy/cut, in preference order.
+pub const FILE_TARGETS: [&str; 9] = [
+    "TARGETS",
+    GNOME_COPIED_FILES,
+    "text/uri-list",
+    CRABBY_CLIP_TARGET,
+    "UTF8_STRING",
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "TEXT",
     "STRING",
 ];
 
@@ -40,10 +69,117 @@ pub fn can_serve(target: &str) -> bool {
     OFFERED_TARGETS.contains(&target) || target == "TEXT" || target == "text/plain"
 }
 
+/// Pick the best target to request for a *file* paste: GNOME
+/// first (only Linux target carrying cut), then URI list, then
+/// plain text (effect lost, pastes as copy — the safe reading).
+pub fn best_file_target<'a>(offered: &[&'a str]) -> Option<&'a str> {
+    let offered = &offered[..offered.len().min(MAX_OFFERED_TARGETS)];
+    for want in [
+        GNOME_COPIED_FILES,
+        CRABBY_CLIP_TARGET,
+        "text/uri-list",
+        "UTF8_STRING",
+        "text/plain;charset=utf-8",
+        "text/plain",
+        "STRING",
+        "TEXT",
+    ] {
+        if let Some(found) = offered
+            .iter()
+            .find(|o| o.split(';').next().unwrap_or("").trim() == want)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Marker text for a file copy/cut (crabby-core parses this).
+pub fn encode_marker(paths: &[PathBuf], cut: bool) -> String {
+    let mut out = format!(
+        "crabbyfiles-clipboard-v1:{}",
+        if cut { "cut" } else { "copy" }
+    );
+    for path in paths {
+        out.push('\n');
+        out.push_str(&path.display().to_string());
+    }
+    out
+}
+
+/// GNOME copied-files payload: `copy|cut` then file URIs.
+pub fn encode_gnome_copied_files(paths: &[PathBuf], cut: bool) -> String {
+    let mut out = String::from(if cut { "cut\n" } else { "copy\n" });
+    out.push_str(&crate::dnd::encode_uri_list(paths).replace("\r\n", "\n"));
+    out
+}
+
+/// Windows `CF_HDROP` bytes (DROPFILES + UTF-16LE path list).
+pub fn encode_cf_hdrop(paths: &[PathBuf]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out.extend_from_slice(&[0; 12]);
+    out.extend_from_slice(&1i32.to_le_bytes()); // fWide
+    for path in paths.iter().take(crate::dnd::MAX_DROP_PATHS) {
+        for unit in path.display().to_string().encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.extend_from_slice(&[0, 0]);
+    }
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// Decode `CF_HDROP` paths (wide or ANSI), capped, never panics.
+pub fn decode_cf_hdrop_paths(data: &[u8]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if data.len() < 20 || data.len() > MAX_CLIPBOARD_BYTES {
+        return out;
+    }
+    let offset = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    let wide = i32::from_le_bytes(data[16..20].try_into().unwrap()) != 0;
+    let Some(body) = data.get(offset..) else {
+        return out;
+    };
+    if wide {
+        let mut current: Vec<u16> = Vec::new();
+        for pair in body.chunks_exact(2) {
+            let unit = u16::from_le_bytes([pair[0], pair[1]]);
+            if unit == 0 {
+                if current.is_empty() {
+                    break;
+                }
+                out.push(PathBuf::from(String::from_utf16_lossy(&current)));
+                current.clear();
+                if out.len() >= crate::dnd::MAX_DROP_PATHS {
+                    break;
+                }
+            } else if current.len() <= 32_768 {
+                current.push(unit);
+            }
+        }
+    } else {
+        for chunk in body.split(|&b| b == 0) {
+            if chunk.is_empty() || out.len() >= crate::dnd::MAX_DROP_PATHS {
+                break;
+            }
+            if chunk.len() <= 32_768 {
+                out.push(PathBuf::from(String::from_utf8_lossy(chunk).into_owned()));
+            }
+        }
+    }
+    out
+}
+
 /// Owned clipboard content state (what we serve on SelectionRequest).
+/// Multi-target: `entries` is the exact target/bytes map; text
+/// ownership fills the text targets, file ownership fills every
+/// file target at once.
 #[derive(Clone, Debug, Default)]
 pub struct OwnedClipboard {
     text: Option<String>,
+    files: Option<(Vec<PathBuf>, bool)>,
+    entries: Vec<(&'static str, Vec<u8>)>,
 }
 
 impl OwnedClipboard {
@@ -55,34 +191,126 @@ impl OwnedClipboard {
     /// it replaced). Returns whether it was accepted.
     pub fn try_set(&mut self, text: String) -> bool {
         if text.len() > MAX_CLIPBOARD_BYTES {
-            self.text = None;
+            self.clear();
             return false;
         }
+        self.files = None;
+        self.entries = [
+            "UTF8_STRING",
+            "text/plain;charset=utf-8",
+            "text/plain",
+            "TEXT",
+            "STRING",
+        ]
+        .iter()
+        .map(|name| (*name, text.as_bytes().to_vec()))
+        .collect();
         self.text = Some(text);
         true
     }
     pub fn set(&mut self, text: String) {
         let _ = self.try_set(text);
     }
+    /// Own a file copy/cut under every file target. Relative or
+    /// empty paths are refused per-path (they cannot round-trip
+    /// as file URIs); an all-refused or oversize offer clears
+    /// previous content and returns false.
+    pub fn set_files(&mut self, paths: &[PathBuf], cut: bool) -> bool {
+        let accepted: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| {
+                let raw = p.display().to_string();
+                !raw.is_empty() && !raw.contains('\0') && raw.len() <= 32_768 && p.is_absolute()
+            })
+            .take(crate::dnd::MAX_DROP_PATHS)
+            .cloned()
+            .collect();
+        if accepted.is_empty() {
+            self.clear();
+            return false;
+        }
+        let plain = accepted
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let line_safe = accepted
+            .iter()
+            .all(|p| !p.display().to_string().contains(['\n', '\r']));
+        let mut entries: Vec<(&'static str, Vec<u8>)> = vec![
+            (
+                GNOME_COPIED_FILES,
+                encode_gnome_copied_files(&accepted, cut).into_bytes(),
+            ),
+            (
+                "text/uri-list",
+                crate::dnd::encode_uri_list(&accepted).into_bytes(),
+            ),
+        ];
+        if line_safe {
+            entries.push((
+                CRABBY_CLIP_TARGET,
+                encode_marker(&accepted, cut).into_bytes(),
+            ));
+            for name in [
+                "UTF8_STRING",
+                "text/plain;charset=utf-8",
+                "text/plain",
+                "TEXT",
+                "STRING",
+            ] {
+                entries.push((name, plain.as_bytes().to_vec()));
+            }
+        }
+        if entries.iter().map(|(_, b)| b.len()).sum::<usize>() > MAX_CLIPBOARD_BYTES {
+            self.clear();
+            return false;
+        }
+        self.text = Some(plain);
+        self.files = Some((accepted, cut));
+        self.entries = entries;
+        true
+    }
     pub fn clear(&mut self) {
         self.text = None;
+        self.files = None;
+        self.entries.clear();
     }
     pub fn text(&self) -> Option<&str> {
         self.text.as_deref()
     }
+    /// Owned files and cut flag, when file ownership is active.
+    pub fn files(&self) -> Option<(&[PathBuf], bool)> {
+        self.files
+            .as_ref()
+            .map(|(paths, cut)| (paths.as_slice(), *cut))
+    }
     pub fn owns(&self) -> bool {
-        self.text.is_some()
+        !self.entries.is_empty()
+    }
+    /// Target names currently offered, TARGETS first.
+    pub fn targets(&self) -> Vec<&'static str> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let mut names = vec!["TARGETS"];
+        names.extend(self.entries.iter().map(|(name, _)| *name));
+        names
     }
 
     /// Bytes to serve for a target, or None to refuse the conversion.
     /// TARGETS is served by the backend as an atom list, not bytes.
     pub fn serve(&self, target: &str) -> Option<Vec<u8>> {
-        let text = self.text.as_ref()?;
-        if can_serve(target) && target != "TARGETS" {
-            Some(text.as_bytes().to_vec())
-        } else {
-            None
+        if target == "TARGETS" {
+            return None;
         }
+        let essence = target.split(';').next().unwrap_or("").trim();
+        self.entries
+            .iter()
+            .find(|(name, _)| {
+                name.split(';').next().unwrap_or("").trim() == essence || *name == target
+            })
+            .map(|(_, bytes)| bytes.clone())
     }
 }
 
@@ -304,5 +532,54 @@ mod tests {
             .chain(["UTF8_STRING"])
             .collect();
         assert_eq!(best_target(&many), None); // beyond scan cap
+    }
+
+    #[test]
+    fn owned_files_multi_target() {
+        let mut c = OwnedClipboard::new();
+        let paths = vec![
+            PathBuf::from("/tmp/a b.txt"),
+            PathBuf::from("relative.txt"),
+            PathBuf::from("/tmp/c.txt"),
+        ];
+        assert!(c.set_files(&paths, true));
+        assert_eq!(c.files().map(|(p, cut)| (p.len(), cut)), Some((2, true)));
+        let targets = c.targets();
+        assert_eq!(targets[0], "TARGETS");
+        assert!(targets.contains(&GNOME_COPIED_FILES));
+        assert!(targets.contains(&"text/uri-list"));
+        assert!(targets.contains(&CRABBY_CLIP_TARGET));
+        // Cut rides the GNOME target; plain text is plain paths.
+        let gnome = String::from_utf8(c.serve(GNOME_COPIED_FILES).unwrap()).unwrap();
+        assert!(gnome.starts_with("cut\nfile:///tmp/a%20b.txt"), "{gnome}");
+        assert_eq!(
+            c.serve("UTF8_STRING"),
+            Some(b"/tmp/a b.txt\n/tmp/c.txt".to_vec())
+        );
+        let marker = String::from_utf8(c.serve(CRABBY_CLIP_TARGET).unwrap()).unwrap();
+        assert!(marker.starts_with("crabbyfiles-clipboard-v1:cut\n"));
+        assert!(c.serve("image/png").is_none());
+        assert!(c.serve("TARGETS").is_none()); // atom list, backend-served
+        assert_eq!(
+            best_file_target(&["text/plain", "text/uri-list", GNOME_COPIED_FILES]),
+            Some(GNOME_COPIED_FILES)
+        );
+        // Text ownership replaces file ownership completely.
+        c.set("hello".into());
+        assert!(c.files().is_none());
+        assert!(c.serve(GNOME_COPIED_FILES).is_none());
+        assert_eq!(c.serve("UTF8_STRING"), Some(b"hello".to_vec()));
+        // All-relative offer refused and cleared.
+        assert!(!c.set_files(&[PathBuf::from("rel.txt")], false));
+        assert!(!c.owns());
+    }
+
+    #[test]
+    fn cf_hdrop_platform_round_trip() {
+        let paths = vec![PathBuf::from("C:\\a\\b.txt"), PathBuf::from("D:\\c d.txt")];
+        let bytes = encode_cf_hdrop(&paths);
+        assert_eq!(decode_cf_hdrop_paths(&bytes), paths);
+        assert!(decode_cf_hdrop_paths(&[0; 4]).is_empty());
+        assert!(decode_cf_hdrop_paths(&bytes[..24]).len() <= 1);
     }
 }

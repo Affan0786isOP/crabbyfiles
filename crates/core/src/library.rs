@@ -863,6 +863,7 @@ fn sort_key_str(key: SortKey) -> &'static str {
         SortKey::Type => "type",
         SortKey::Size => "size",
         SortKey::Modified => "modified",
+        SortKey::Extension => "extension",
     }
 }
 
@@ -968,6 +969,8 @@ pub struct FolderViewState {
     pub sort_spec: SortSpec,
     pub group_key: GroupKey,
     pub collapsed_groups: CollapsedGroups,
+    /// Details columns shown in list view (visibility + widths).
+    pub columns: crate::detail_columns::ColumnLayout,
 }
 
 impl FolderViewState {
@@ -1044,6 +1047,10 @@ impl FolderViewStore {
                 .map(|s| s.to_string())
                 .collect();
             out.push_str(&format!("collapsed = {}\n", quote_array(&collapsed)));
+            out.push_str(&format!(
+                "columns = {}\n",
+                quote(&state.columns.serialize())
+            ));
         }
         out
     }
@@ -1074,6 +1081,10 @@ impl FolderViewStore {
                 collapsed_groups: section
                     .get_array("collapsed")
                     .map(|ids| CollapsedGroups::parse(&ids.join("\n")))
+                    .unwrap_or_default(),
+                columns: section
+                    .get_string("columns")
+                    .map(|c| crate::detail_columns::ColumnLayout::parse(&c))
                     .unwrap_or_default(),
             };
             store.remember(PathBuf::from(path), state);
@@ -2168,10 +2179,14 @@ mod tests {
         let dir = TempDir::new("folder-views");
         let mut store = FolderViewStore::new();
         let downloads = PathBuf::from("/home/user/Downloads");
+        let mut columns = crate::detail_columns::ColumnLayout::default();
+        columns.toggle(crate::detail_columns::DetailColumn::Tags);
+        columns.set_width(crate::detail_columns::DetailColumn::Size, 140);
         let state = FolderViewState {
             sort_spec: SortSpec::parse("modified:desc,name:asc"),
             group_key: GroupKey::Modified,
             collapsed_groups: CollapsedGroups::parse("long-ago\nlast-year"),
+            columns,
         };
         store.remember(downloads.clone(), state.clone());
         // Default state is never stored; remembering it forgets.

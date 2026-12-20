@@ -6,15 +6,22 @@
 //!   crabby-search [--theme light|dark|glass] [--demo]
 //!                 [--query TEXT] [--select N] [--store PATH]
 //!                 [--scan-root PATH] [--clipboard-store PATH]
+//!                 [--index-maintain] [--index-state PATH]
+//!   --index-maintain runs one index-maintenance pass over
+//!   the scan roots (executor + planner), prints the plan,
+//!   per-root results and the armed next run, then exits.
+//!   In the overlay, the same host ticks on the event loop:
+//!   native watcher (inotify/ReadDirectoryChangesW/FSEvents, polling fallback) + next_run_at arming (see index_executor).
 //!   crabby-search --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_SEARCH_THEME / _RENDER / _QUERY.
 //!
 //! Keyboard-first: type to search, Up/Down select, Enter
 //! executes, Tab cycles category, Ctrl+1..9 quick-executes,
 //! Ctrl+Z undoes, Esc clears then closes. Honest labels:
-//! catalog/demo/not-wired providers say so on every result;
-//! only calculator copy, clipboard copy, theme switching and
-//! clear-recents actually act today (see docs/SEARCH_OVERLAY.md).
+//! catalog/demo providers say so on every result; Enter acts:
+//! calculator/clipboard copy, theme, clear-recents in-overlay,
+//! and launch/open/settings/system actions via the validated
+//! host plan (spawn chains, trash, new folder; demo dry-runs).
 
 use crabby_suite_ui::chrome;
 
@@ -22,10 +29,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
+use crabby_search::index_executor::{manifest_path_for, HostTick, IndexHost, ManagedRoot};
+use crabby_search::index_maintenance::{MaintenanceConditions, MaintenancePolicy, RootKind};
 use crabby_search::model::{relative_time, Category, Engine, History, ScoredItem, SourceStatus};
 use crabby_search::{
     demo_history, demo_providers, encode_png_argb, live_providers_indexed_with_clipboard,
-    live_providers_with_clipboard, AgentApi, AgentPermissions,
+    live_providers_with_clipboard, AgentApi, AgentPermissions, HostPlan,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -60,6 +69,9 @@ struct App {
     can_undo: bool,
     store_path: Option<PathBuf>,
     close_requested: bool,
+    /// Index maintenance host (watcher + armed timer), live
+    /// mode with a scan root / index only; demo never ticks.
+    index_host: Option<IndexHost>,
 }
 
 impl App {
@@ -116,9 +128,9 @@ impl App {
         let status = if demo {
             "Demo data: fixture files and clipboard, seeded recents. Catalogs and calculator are real.".into()
         } else if clipboard_store.is_some() {
-            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard entries loaded from the Crabby Clipboard store at startup; sensitive entries are hidden. Suite apps/settings/actions are catalogs and OS installed apps are enumerated read-only; launching needs shell integration.".into()
+            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard entries loaded from the Crabby Clipboard store at startup; sensitive entries are hidden. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
         } else {
-            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard needs --clipboard-store PATH to show Crabby Clipboard entries. Suite apps/settings/actions are catalogs and OS installed apps are enumerated read-only; launching needs shell integration.".into()
+            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard needs --clipboard-store PATH to show Crabby Clipboard entries. Enter launches apps, opens files/settings pages and runs system actions via the host backend.".into()
         };
         Self {
             kind,
@@ -137,6 +149,7 @@ impl App {
             can_undo: false,
             store_path,
             close_requested: false,
+            index_host: None,
         }
     }
 
@@ -184,7 +197,20 @@ impl App {
                     }
                 }
                 self.can_undo = exec.undoable;
-                self.status = exec.message;
+                self.status = match &exec.host_plan {
+                    Some(plan) => {
+                        let (status, acted) = run_host_plan(plan, self.demo);
+                        // Spotlight behaviour: a plan that really
+                        // spawned/changed something closes the
+                        // overlay; failures and demo dry-runs
+                        // stay open with the honest status.
+                        if acted {
+                            self.close_requested = true;
+                        }
+                        status
+                    }
+                    None => exec.message,
+                };
                 self.persist();
             }
             Err(e) => self.status = e,
@@ -930,12 +956,22 @@ fn draw_preview(
     // Action button + undo.
     let by = y + h - 62.0;
     let confirming = app.pending_confirm.as_deref() == Some(item.id.as_str());
+    let has_host_plan = crabby_search::host_plan(
+        &item.action,
+        &item.preview.meta,
+        &std::env::var("HOME").unwrap_or_default(),
+    )
+    .is_some();
     let verb = if confirming {
         format!("Confirm: {}", item.action.verb().to_lowercase())
-    } else if item.action.is_wired() {
+    } else if has_host_plan && app.demo {
+        // Demo dry-runs host plans; say so on the button even
+        // though the action counts as wired in live mode.
+        format!("{}  (Enter dry-runs in demo)", item.action.verb())
+    } else if item.action.is_wired() || has_host_plan {
         format!("{}  (Enter)", item.action.verb())
     } else {
-        format!("{} - not wired yet  (Enter explains)", item.action.verb())
+        format!("{} - details  (Enter)", item.action.verb())
     };
     let bw = if app.can_undo {
         w - 44.0 - 118.0
@@ -970,6 +1006,222 @@ fn draw_preview(
     }
 }
 
+/// Resolve a bare program name next to this executable first
+/// (suite siblings), then PATH. Absolute/relative argv[0]
+/// passes through unchanged.
+fn resolve_program(program: &str) -> Option<PathBuf> {
+    if program.contains('/') {
+        let p = PathBuf::from(program);
+        return p.is_file().then_some(p);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(program);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            let sibling_exe = dir.join(format!("{program}.exe"));
+            if sibling_exe.is_file() {
+                return Some(sibling_exe);
+            }
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(program))
+        .find(|p| p.is_file())
+}
+
+/// Execute a validated host plan and report what actually
+/// happened. Demo mode dry-runs: seeded fixture items must
+/// never spawn real programs or delete a real trash.
+/// Returns (status, acted): `acted` is true only when a
+/// program really spawned or the filesystem really changed.
+fn run_host_plan(plan: &HostPlan, demo: bool) -> (String, bool) {
+    if demo {
+        return (
+            format!(
+                "Demo dry run: {} (nothing spawned or changed).",
+                plan.describe()
+            ),
+            false,
+        );
+    }
+    match plan {
+        HostPlan::SpawnChain {
+            description,
+            argv_chain,
+        } => {
+            let mut tried: Vec<String> = Vec::new();
+            for argv in argv_chain {
+                let Some(program) = argv.first() else {
+                    continue;
+                };
+                tried.push(program.clone());
+                let Some(resolved) = resolve_program(program) else {
+                    continue;
+                };
+                match std::process::Command::new(&resolved)
+                    .args(&argv[1..])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Ok(child) => {
+                        return (
+                            format!(
+                                "{description}: started {} (pid {}).",
+                                resolved.display(),
+                                child.id()
+                            ),
+                            true,
+                        );
+                    }
+                    Err(e) => {
+                        return (
+                            format!("{description}: {} failed to start: {e}", resolved.display()),
+                            false,
+                        );
+                    }
+                }
+            }
+            (
+                format!(
+                    "{description}: not installed (tried {}); nothing started.",
+                    tried.join(", ")
+                ),
+                false,
+            )
+        }
+        HostPlan::EmptyTrash { dirs } => {
+            let mut removed = 0usize;
+            let mut errors = 0usize;
+            for dir in dirs {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let result = if path.is_dir() && !path.is_symlink() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                    match result {
+                        Ok(()) => removed += 1,
+                        Err(_) => errors += 1,
+                    }
+                }
+            }
+            if errors == 0 {
+                (
+                    format!("Trash emptied: {removed} item(s) permanently deleted."),
+                    removed > 0,
+                )
+            } else {
+                (
+                    format!(
+                        "Trash partially emptied: {removed} deleted, {errors} could not be removed."
+                    ),
+                    removed > 0,
+                )
+            }
+        }
+        HostPlan::CreateFolder { parent } => {
+            for n in 0..100 {
+                let name = if n == 0 {
+                    "New Folder".to_string()
+                } else {
+                    format!("New Folder {n}")
+                };
+                let path = PathBuf::from(parent).join(&name);
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return (format!("Created {}.", path.display()), true),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return (format!("Could not create folder in {parent}: {e}"), false),
+                }
+            }
+            (
+                format!("Could not create folder in {parent}: too many New Folder names taken."),
+                false,
+            )
+        }
+    }
+}
+
+/// Build the index host for the overlay / --index-maintain:
+/// scan root (or the home document roots), manifests under
+/// the state dir, privacy exclusions on by default.
+fn build_index_host(scan_root: Option<PathBuf>, state_dir: PathBuf) -> IndexHost {
+    let roots: Vec<PathBuf> = match scan_root {
+        Some(root) => vec![root],
+        None => crabby_search::providers::home_document_roots(),
+    };
+    let managed: Vec<ManagedRoot> = roots
+        .into_iter()
+        .map(|root| {
+            let label = root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "root".into());
+            let manifest = manifest_path_for(&state_dir, &label);
+            ManagedRoot::open(&label, RootKind::Documents, root, manifest)
+        })
+        .collect();
+    let policy = MaintenancePolicy {
+        exclusion_patterns: vec![
+            ".git".into(),
+            "node_modules".into(),
+            "target".into(),
+            "*.key".into(),
+            "*.pem".into(),
+        ],
+        ..MaintenancePolicy::default()
+    };
+    IndexHost::new(managed, policy)
+}
+
+/// Default index state dir: $XDG_DATA_HOME/crabby-search or
+/// ~/.local/share/crabby-search (manifests only).
+fn default_index_state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CRABBY_SEARCH_INDEX_STATE") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("crabby-search");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/share/crabby-search")
+}
+
+/// Battery discharging, from /sys where present. Unknown
+/// (no battery / unreadable) is false: maintenance may run,
+/// and the planner's other guards still apply.
+fn on_battery() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_name().to_string_lossy().starts_with("BAT")
+            && std::fs::read_to_string(entry.path().join("status"))
+                .map(|s| s.trim() == "Discharging")
+                .unwrap_or(false)
+    })
+}
+
+fn index_conditions(now: i64) -> MaintenanceConditions {
+    MaintenanceConditions {
+        now,
+        on_battery: on_battery(),
+        user_active: false,
+        ..MaintenanceConditions::default()
+    }
+}
+
 // ---------- args + main ----------
 
 struct Args {
@@ -984,6 +1236,8 @@ struct Args {
     scan_root: Option<PathBuf>,
     index: bool,
     index_cache: Option<PathBuf>,
+    index_maintain: bool,
+    index_state: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -999,6 +1253,8 @@ fn parse_args() -> Result<Args, String> {
         scan_root: None,
         index: false,
         index_cache: None,
+        index_maintain: false,
+        index_state: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -1039,6 +1295,10 @@ fn parse_args() -> Result<Args, String> {
             "--index-cache" => {
                 a.index_cache = Some(PathBuf::from(value(&mut it, "--index-cache")?))
             }
+            "--index-maintain" => a.index_maintain = true,
+            "--index-state" => {
+                a.index_state = Some(PathBuf::from(value(&mut it, "--index-state")?))
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -1053,6 +1313,7 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
                      [--store PATH] [--scan-root PATH]
                      [--clipboard-store PATH]
                      [--index | --index-cache PATH]
+                     [--index-maintain] [--index-state PATH]
                      [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -1074,6 +1335,11 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
                    kind: content:) instead of the bounded scan
   --index-cache <p> Like --index, persisted at <p> and
                    incrementally updated on later runs
+  --index-maintain Run one index-maintenance pass over the
+                   scan roots, print plan/results/next run,
+                   and exit (no window)
+  --index-state <p> Directory for index manifests (default:
+                   $XDG_DATA_HOME/crabby-search)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_SEARCH_RENDER works too)
   --help           This text
@@ -1084,10 +1350,14 @@ Up/Down select, Enter runs, Tab cycles category, Ctrl+1-9
 quick-runs, Ctrl+Z undoes, Esc clears then closes.
 
 Honest limits: apps/settings/system actions are catalogs
-until Crabby Shell integration lands (Enter explains, never
-pretends); files are a bounded live scan of home folders by
+whose Enter runs a validated host plan (spawn/open; a missing
+program is reported, never faked; demo dry-runs); files are a
+bounded live scan of home folders by
 default, or the persistent index with --index/--index-cache
-(synchronous at startup, capped, no watcher yet); clipboard
+(synchronous at startup, capped); index maintenance runs on
+the overlay loop with a native watcher (polling fallback) and an armed
+next-run timer (--index-maintain for a one-shot pass);
+clipboard
 entries come from --clipboard-store, loaded once at startup
 (restart to refresh), with sensitive entries always hidden.
 ";
@@ -1138,6 +1408,37 @@ fn main() {
     } else {
         None
     };
+    if args.index_maintain {
+        let state_dir = args
+            .index_state
+            .clone()
+            .unwrap_or_else(default_index_state_dir);
+        let mut host = build_index_host(args.scan_root.clone(), state_dir);
+        let now = crabby_search::now_unix();
+        // First tick is due immediately and runs the pass.
+        match host.tick(now, index_conditions(now)) {
+            HostTick::Ran {
+                summary,
+                next_run_at,
+            } => {
+                println!("{summary}");
+                for root in &host.roots {
+                    println!(
+                        "  {}: {} entries indexed",
+                        root.label,
+                        root.manifest.entries.len()
+                    );
+                }
+                match next_run_at {
+                    Some(at) => println!("next run armed at {at} (in {}s)", (at - now).max(0)),
+                    None => println!("no next run armed"),
+                }
+                println!("{}", host.status_line(now));
+            }
+            other => println!("index maintenance: {other:?}"),
+        }
+        return;
+    }
     let mut app = App::new(
         kind,
         demo,
@@ -1148,6 +1449,13 @@ fn main() {
         query,
         args.select,
     );
+    if !demo && (args.scan_root.is_some() || args.index || args.index_cache.is_some()) {
+        let state_dir = args
+            .index_state
+            .clone()
+            .unwrap_or_else(default_index_state_dir);
+        app.index_host = Some(build_index_host(args.scan_root.clone(), state_dir));
+    }
     let text = Text::load();
 
     if let Some(path) = render {
@@ -1281,6 +1589,19 @@ fn main() {
         }
         if app.close_requested {
             break;
+        }
+        // Index host tick on the existing 100ms loop timeout:
+        // drains the watcher, runs maintenance when the armed
+        // time passes or a change settles, re-arms itself.
+        if let Some(host) = &mut app.index_host {
+            let now = crabby_search::now_unix();
+            match host.tick(now, index_conditions(now)) {
+                HostTick::Ran { .. } | HostTick::ChangeDetected { .. } => {
+                    app.status = host.status_line(now);
+                    dirty = true;
+                }
+                HostTick::Armed { .. } => {}
+            }
         }
         if let Some(copy) = app.pending_copy.take() {
             window.set_clipboard_text(copy);

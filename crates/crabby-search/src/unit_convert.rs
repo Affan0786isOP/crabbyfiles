@@ -398,7 +398,89 @@ impl Conversion {
     }
 }
 
-fn display_symbol(unit: &Unit) -> String {
+/// Parse a leading number: plain, grouped (`1,000`), fraction
+/// (`1/2`, `3/4`), or scientific (`1.5e3`, `2E-2`). Finite only;
+/// a zero denominator or malformed exponent is `None`, never a
+/// guessed value.
+pub fn parse_number(raw: &str) -> Option<f64> {
+    let text = raw.trim().replace(',', "");
+    if text.is_empty() || text.chars().count() > 40 {
+        return None;
+    }
+    let value = if let Some((num, den)) = text.split_once('/') {
+        if den.contains('/') {
+            return None;
+        }
+        let n: f64 = num.parse().ok()?;
+        let d: f64 = den.parse().ok()?;
+        if d == 0.0 {
+            return None;
+        }
+        n / d
+    } else {
+        text.parse::<f64>().ok()?
+    };
+    value.is_finite().then_some(value)
+}
+
+impl Conversion {
+    /// Text Enter copies: result with its unit, so a pasted
+    /// answer is never a bare ambiguous number.
+    pub fn copy_text(&self) -> String {
+        format!("{} {}", format_number(self.result), display_symbol(self.to))
+    }
+
+    /// The reverse conversion (`3.10686 mi = 5 km`), for the
+    /// preview pane. Temperature round-trips through Celsius.
+    pub fn inverse(&self) -> Option<Conversion> {
+        Some(Conversion {
+            value: self.result,
+            from: self.to,
+            result: convert(self.result, self.to, self.from)?,
+            to: self.from,
+        })
+    }
+
+    /// How the answer was derived, honestly: a ratio for
+    /// linear dimensions, the affine rule for temperature.
+    pub fn factor_line(&self) -> String {
+        if self.from.dimension == Dimension::Temperature {
+            return "Temperature converts through Celsius (affine, not a ratio).".into();
+        }
+        let per = self.from.to_base / self.to.to_base;
+        format!(
+            "1 {} = {} {}",
+            display_symbol(self.from),
+            format_number(per),
+            display_symbol(self.to)
+        )
+    }
+
+    /// Same value in other units of the dimension (preview
+    /// context), excluding the two already shown, capped.
+    /// Order follows the unit table (small to large).
+    pub fn related(&self, cap: usize) -> Vec<Conversion> {
+        UNITS
+            .iter()
+            .filter(|u| {
+                u.dimension == self.from.dimension
+                    && u.symbol != self.from.symbol
+                    && u.symbol != self.to.symbol
+            })
+            .filter_map(|u| {
+                convert(self.value, self.from, u).map(|result| Conversion {
+                    value: self.value,
+                    from: self.from,
+                    result,
+                    to: u,
+                })
+            })
+            .take(cap.min(8))
+            .collect()
+    }
+}
+
+pub fn display_symbol(unit: &Unit) -> String {
     if unit.dimension == Dimension::Temperature && unit.symbol != "k" {
         format!("°{}", unit.symbol.to_uppercase())
     } else if unit.dimension == Dimension::Data {
@@ -514,12 +596,34 @@ pub fn parse_conversion(raw: &str) -> Option<Conversion> {
     let num_end = left
         .char_indices()
         .take_while(|(i, c)| {
-            c.is_ascii_digit() || *c == '.' || *c == ',' || (*i == 0 && (*c == '-' || *c == '+'))
+            c.is_ascii_digit()
+                || *c == '.'
+                || *c == ','
+                || *c == '/'
+                || *c == 'e'
+                || *c == 'E'
+                || ((*i > 0) && (*c == '-' || *c == '+'))
+                || (*i == 0 && (*c == '-' || *c == '+'))
         })
         .map(|(i, c)| i + c.len_utf8())
         .last()?;
     let (num_text, unit_text) = left.split_at(num_end);
-    let value: f64 = num_text.replace(',', "").parse().ok()?;
+    // The scan may have absorbed a unit's leading 'e' (no unit
+    // starts with e today, but stay safe): if the number does
+    // not parse, retry without a trailing e/E/sign.
+    let (value, unit_text) = match parse_number(num_text) {
+        Some(v) => (v, unit_text),
+        None => {
+            let trimmed = num_text.trim_end_matches(['e', 'E', '+', '-']);
+            let extra = &num_text[trimmed.len()..];
+            (parse_number(trimmed)?, {
+                // leak-free: rebuild via a thread-local is overkill;
+                // unit_text is re-sliced below from `left`.
+                let _ = extra;
+                &left[trimmed.len()..]
+            })
+        }
+    };
     let from = lookup_unit(unit_text.trim())?;
     let result = convert(value, from, to)?;
     Some(Conversion {
@@ -691,5 +795,36 @@ mod tests {
         let km = lookup_unit("km").unwrap();
         let mi = lookup_unit("mi").unwrap();
         approx(convert(convert(7.0, km, mi).unwrap(), mi, km).unwrap(), 7.0);
+    }
+    #[test]
+    fn fractions_and_scientific_notation() {
+        approx(conv("1/2 inch in mm").result, 12.7);
+        approx(conv("3/4 cup in ml").result, 177.441_177_375);
+        approx(conv("1.5e3 m in km").result, 1.5);
+        approx(conv("2E-2 kg in g").result, 20.0);
+        assert!(parse_conversion("1/0 inch in mm").is_none());
+        assert!(parse_conversion("1/2/3 inch in mm").is_none());
+        assert_eq!(parse_number("1,000.5"), Some(1000.5));
+        assert_eq!(parse_number(""), None);
+        assert_eq!(parse_number("inf"), None);
+    }
+
+    #[test]
+    fn inverse_factor_related_and_copy() {
+        let c = conv("5 km in miles");
+        assert_eq!(c.copy_text(), "3.10686 mi");
+        let inv = c.inverse().unwrap();
+        approx(inv.result, 5.0);
+        assert!(c.factor_line().starts_with("1 km = 0.621371 mi"));
+        let rel = c.related(3);
+        assert_eq!(rel.len(), 3);
+        assert!(rel.iter().all(|r| r.to.dimension == Dimension::Length));
+        assert!(rel
+            .iter()
+            .all(|r| r.to.symbol != "km" && r.to.symbol != "mi"));
+        let t = conv("100 f to c");
+        assert!(t.factor_line().contains("Celsius"));
+        approx(t.inverse().unwrap().result, 100.0);
+        assert_eq!(conv("1 GiB in MB").copy_text(), "1,073.74 MB");
     }
 }

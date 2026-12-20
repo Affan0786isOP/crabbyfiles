@@ -791,6 +791,12 @@ pub struct Event {
     pub reminders: Vec<Reminder>,
     pub status: EventStatus,
     pub attendees: Vec<String>,
+    /// RSVP state per attendee address (RFC 5545 `PARTSTAT`
+    /// name), Leap-15: attendee replies used to be lost
+    /// because only bare addresses were stored. Entries are
+    /// (address, partstat) with the address matching an entry
+    /// in `attendees` case-insensitively; absent = NEEDS-ACTION.
+    pub attendee_partstats: Vec<(String, String)>,
     /// `ORGANIZER` (display name or mailto address, as imported).
     pub organizer: String,
     /// `CATEGORIES` tags.
@@ -832,6 +838,7 @@ impl Event {
             reminders: Vec::new(),
             status: EventStatus::Confirmed,
             attendees: Vec::new(),
+            attendee_partstats: Vec::new(),
             organizer: String::new(),
             categories: Vec::new(),
             url: String::new(),
@@ -1366,7 +1373,9 @@ impl Event {
                     month_candidate_dates(rule, self.start.date, anchor.year, anchor.month)
                 }
                 Frequency::Yearly => {
-                    let year = self.start.date.year + (period * interval) as i32;
+                    let year = (i64::from(self.start.date.year) + period.saturating_mul(interval))
+                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                        as i32;
                     if !rule.by_week_no.is_empty() {
                         // BYWEEKNO expands to the days of the named
                         // weeks (which may spill into the adjacent
@@ -1429,7 +1438,8 @@ impl Event {
                             > hard_stop.date
                     }
                     Frequency::Yearly => {
-                        self.start.date.year + (period * interval) as i32 > hard_stop.date.year
+                        (i64::from(self.start.date.year) + period.saturating_mul(interval))
+                            > i64::from(hard_stop.date.year)
                     }
                     _ => false,
                 };

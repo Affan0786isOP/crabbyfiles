@@ -183,15 +183,18 @@ pub fn detect_swtpm(path_dirs: &[PathBuf]) -> Option<PathBuf> {
 }
 
 fn is_executable_file(p: &Path) -> bool {
-    if !p.is_file() {
+    // Non-symlink regular executable: a symlinked binary would
+    // run whatever the link currently points at.
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(p)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+        meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
@@ -203,8 +206,10 @@ fn socket_ready(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
-        std::fs::metadata(path)
-            .map(|m| m.file_type().is_socket())
+        // symlink_metadata: a symlink to a socket is not our
+        // socket appearing; readiness must not follow it.
+        std::fs::symlink_metadata(path)
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_socket())
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
@@ -297,8 +302,11 @@ pub struct SwtpmSupervisor {
 fn socket_identity(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.file_type().is_socket())
+            .map(|m| (m.dev(), m.ino()))
     }
     #[cfg(not(unix))]
     {
@@ -323,9 +331,38 @@ impl SwtpmSupervisor {
     /// running; an existing socket path is refused, never
     /// replaced (another VM's TPM may be using it).
     pub fn spawn(spec: &SwtpmSpec, binary: &Path, ready_timeout: Duration) -> Result<Self, String> {
+        // Deadline computed (checked, capped) before anything is
+        // spawned: an overflowing Duration must refuse here, not
+        // panic with a live child orphaned.
+        const MAX_READY_TIMEOUT: Duration = Duration::from_secs(600);
+        if ready_timeout > MAX_READY_TIMEOUT {
+            return Err(format!(
+                "swtpm ready timeout {ready_timeout:?} exceeds the {MAX_READY_TIMEOUT:?} cap"
+            ));
+        }
+        let deadline = Instant::now()
+            .checked_add(ready_timeout)
+            .ok_or_else(|| format!("swtpm ready timeout {ready_timeout:?} overflows the clock"))?;
         // Re-validate the spec itself: it may have been built by
         // hand or long ago.
         let spec = parse_swtpm_argv(&spec.argv())?;
+        // The control socket is the TPM security boundary: its
+        // parent must not be group/world accessible, or another
+        // local user could reach (or replace) the socket.
+        #[cfg(unix)]
+        if let Some(parent) = spec.socket_path.parent() {
+            use std::os::unix::fs::PermissionsExt;
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) if meta.is_dir() && meta.permissions().mode() & 0o077 != 0 => {
+                    return Err(format!(
+                        "swtpm socket parent {:?} is group/world accessible; \
+                         chmod 700 it first",
+                        parent.display()
+                    ));
+                }
+                _ => {}
+            }
+        }
         if !binary.is_absolute()
             || binary.file_name().map(|n| n != "swtpm").unwrap_or(true)
             || !is_executable_file(binary)
@@ -355,7 +392,29 @@ impl SwtpmSupervisor {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("cannot spawn swtpm for {:?}: {e}", spec.state_dir.display()))?;
-        let deadline = Instant::now() + ready_timeout;
+        // Failure cleanup: remove the socket this spawn created
+        // (identity captured, then re-verified before removal,
+        // parent still plain) so a respawn is not blocked by a
+        // stale socket. A socket whose identity was never
+        // captured as ours is left alone.
+        let cleanup_socket = |identity: Option<(u64, u64)>| {
+            if let Some(identity) = identity {
+                let parent_plain = spec
+                    .socket_path
+                    .parent()
+                    .map(|parent| {
+                        crate::detection::refuse_symlinked_dir_components(
+                            parent,
+                            "swtpm socket parent",
+                        )
+                        .is_ok()
+                    })
+                    .unwrap_or(false);
+                if parent_plain && socket_identity(&spec.socket_path) == Some(identity) {
+                    let _ = std::fs::remove_file(&spec.socket_path);
+                }
+            }
+        };
         let identity = loop {
             // Child-exit checked first: if another process bound
             // the socket path after our existence check, swtpm
@@ -363,20 +422,57 @@ impl SwtpmSupervisor {
             // not readiness on a foreign socket.
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    // Socket appeared during this spawn (absent
+                    // at the pre-check) and the child is gone:
+                    // it is this spawn's stale socket unless an
+                    // identity captured while alive says
+                    // otherwise. Remove identity-checked so
+                    // respawn works.
+                    let identity = socket_identity(&spec.socket_path);
+                    cleanup_socket(identity);
                     return Err(format!(
                         "swtpm for {:?} exited ({status}) before its socket appeared",
                         spec.state_dir.display()
                     ));
                 }
                 Ok(None) => {}
-                Err(e) => return Err(format!("cannot poll swtpm child: {e}")),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    cleanup_socket(socket_identity(&spec.socket_path));
+                    return Err(format!("cannot poll swtpm child: {e}"));
+                }
             }
             if socket_ready(&spec.socket_path) {
-                break socket_identity(&spec.socket_path);
+                let identity = socket_identity(&spec.socket_path);
+                // Re-check the child is still alive after the
+                // socket appears: a daemon that bound then died
+                // is not ready, and its stale socket is removed.
+                // Brief settle, then re-check: catches the
+                // bind-then-die daemon whose exit lands just
+                // after the socket appears.
+                std::thread::sleep(Duration::from_millis(25));
+                match child.try_wait() {
+                    Ok(None) => break identity,
+                    Ok(Some(status)) => {
+                        cleanup_socket(identity);
+                        return Err(format!(
+                            "swtpm for {:?} exited ({status}) as its socket appeared",
+                            spec.state_dir.display()
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        cleanup_socket(identity);
+                        return Err(format!("cannot poll swtpm child: {e}"));
+                    }
+                }
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                cleanup_socket(socket_identity(&spec.socket_path));
                 return Err(format!(
                     "swtpm for {:?} did not create its socket within {:?}",
                     spec.state_dir.display(),
@@ -410,7 +506,13 @@ impl SwtpmSupervisor {
                         .is_ok()
                 })
                 .unwrap_or(false);
-            if parent_plain && socket_ready(socket) && socket_identity(socket) == *identity {
+            // Only the socket pinned at readiness: an unpinned
+            // identity (capture failed) removes nothing.
+            if parent_plain
+                && identity.is_some()
+                && socket_ready(socket)
+                && socket_identity(socket) == *identity
+            {
                 let _ = std::fs::remove_file(socket);
             }
         }
@@ -486,6 +588,8 @@ mod tests {
     fn supervisor_spawns_waits_and_cleans_up_keeping_state() {
         use std::os::unix::fs::PermissionsExt;
         let dir = fixture_dir("swtpm-sup");
+        // Socket parent must not be group/world accessible.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let bin = fake_swtpm(&dir);
         assert_eq!(detect_swtpm(&[dir.clone()]), Some(bin.clone()));
         let socket = dir.join("tpm.sock");
@@ -517,6 +621,8 @@ mod tests {
     fn supervisor_refusals_leave_nothing_running() {
         use std::os::unix::fs::PermissionsExt;
         let dir = fixture_dir("swtpm-refuse");
+        // Socket parent must not be group/world accessible.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let bin = fake_swtpm(&dir);
         let socket = dir.join("tpm.sock");
         let state = dir.join("tpm-state");
@@ -552,6 +658,8 @@ mod tests {
     fn symlinked_socket_or_state_parent_refused_victim_intact() {
         use std::os::unix::fs::PermissionsExt;
         let dir = fixture_dir("swtpm-parent-link");
+        // Socket parent must not be group/world accessible.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let bin = fake_swtpm(&dir);
         let victim = dir.join("victim");
         std::fs::create_dir_all(&victim).unwrap();
@@ -592,6 +700,8 @@ mod tests {
     fn supervisor_reports_early_exit_and_timeout() {
         use std::os::unix::fs::PermissionsExt;
         let dir = fixture_dir("swtpm-fail");
+        // Socket parent must not be group/world accessible.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = dir.join("tpm.sock");
         let state = dir.join("tpm-state");
         let spec = plan_swtpm(&socket, &state).unwrap();
@@ -605,5 +715,74 @@ mod tests {
         let err = SwtpmSupervisor::spawn(&spec, &bin, Duration::from_millis(200)).unwrap_err();
         assert!(err.contains("did not create"), "{err}");
         assert!(!socket.exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn spawn_guards_parent_binary_timeout_and_stale_socket_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture_dir("swtpm-guards");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bin = fake_swtpm(&dir);
+        let socket = dir.join("tpm.sock");
+        let state = dir.join("tpm-state");
+        let spec = plan_swtpm(&socket, &state).unwrap();
+
+        // Over-cap / overflowing timeout refuses before spawn.
+        assert!(SwtpmSupervisor::spawn(&spec, &bin, Duration::MAX).is_err());
+        assert!(!socket.exists());
+
+        // Symlinked binary refuses (detect and spawn).
+        let link_dir = dir.join("link-bin");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        std::os::unix::fs::symlink(&bin, link_dir.join("swtpm")).unwrap();
+        assert!(detect_swtpm(&[link_dir.clone()]).is_none());
+        assert!(
+            SwtpmSupervisor::spawn(&spec, &link_dir.join("swtpm"), Duration::from_secs(5)).is_err()
+        );
+        assert!(!socket.exists());
+
+        // Group/world-accessible socket parent refuses.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = SwtpmSupervisor::spawn(&spec, &bin, Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("group/world accessible"), "{err}");
+        assert!(!socket.exists());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Child that binds the socket then exits: failure cleans
+        // the stale socket so respawn works.
+        let bind_exit = dir.join("bind-exit");
+        std::fs::create_dir_all(&bind_exit).unwrap();
+        let flaky = bind_exit.join("swtpm");
+        std::fs::write(
+            &flaky,
+            "#!/bin/sh\n\
+             for a in \"$@\"; do case \"$a\" in type=unixio,path=*) S=${a#type=unixio,path=};; esac; done\n\
+             python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' \"$S\"\n\
+             exit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&flaky, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(SwtpmSupervisor::spawn(&spec, &flaky, Duration::from_secs(5)).is_err());
+        assert!(!socket.exists(), "stale socket cleaned after failure");
+        // Respawn with the good binary now succeeds.
+        let mut sup = SwtpmSupervisor::spawn(&spec, &bin, Duration::from_secs(5)).unwrap();
+        assert!(sup.is_running());
+        sup.stop();
+        assert!(!socket.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_ready_refuses_symlink_to_socket() {
+        let dir = fixture_dir("swtpm-sock-link");
+        let real = dir.join("real.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&real).unwrap();
+        assert!(socket_ready(&real));
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(!socket_ready(&link));
+        assert!(socket_identity(&link).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

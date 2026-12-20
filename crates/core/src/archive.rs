@@ -77,6 +77,16 @@ pub enum ArchiveError {
     /// volume file name when naming determines it, so the user
     /// knows exactly which file to provide.
     MissingVolume(String),
+    /// The progress callback asked to stop (user cancellation).
+    /// `written` counts files already fully written before the
+    /// stop; they remain on disk (extraction overwrites in
+    /// place, so deleting them could destroy pre-existing
+    /// files a second time). Cancellation is checked between
+    /// entries, never mid-file, so no partial file is left by
+    /// the extractors that report this.
+    Cancelled {
+        written: usize,
+    },
 }
 impl fmt::Display for ArchiveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -106,6 +116,9 @@ impl fmt::Display for ArchiveError {
             Self::MissingVolume(name) => {
                 write!(f, "missing archive volume: {name}")
             }
+            Self::Cancelled { written } => {
+                write!(f, "cancelled after writing {written} file(s)")
+            }
         }
     }
 }
@@ -116,6 +129,18 @@ impl From<io::Error> for ArchiveError {
     }
 }
 pub type Result<T> = std::result::Result<T, ArchiveError>;
+
+/// Progress callback for the `*_progress_*` extractors:
+/// `progress(done_bytes, total_bytes)` is called between
+/// entries (and between verify/decode and write passes where
+/// an extractor runs both; each pass then contributes half of
+/// the reported bytes, so the numbers stay in uncompressed
+/// bytes and never go backwards). Returning `false` requests
+/// cancellation: the extractor stops before the next entry
+/// and returns [`ArchiveError::Cancelled`] naming how many
+/// files were already written. A `total_bytes` of 0 means the
+/// total is unknown (indeterminate).
+pub type ExtractProgress<'a> = &'a mut dyn FnMut(u64, u64) -> bool;
 
 // ---------- CRC-32 (IEEE 802.3, reflected) ----------
 const fn make_table() -> [u32; 256] {
@@ -331,8 +356,27 @@ pub fn inflate_consumed(data: &[u8]) -> Result<(Vec<u8>, usize)> {
 
 /// [`inflate_consumed`] with a hard output cap (see [`inflate_capped`]).
 pub fn inflate_consumed_capped(data: &[u8], max_output: u64) -> Result<(Vec<u8>, usize)> {
+    inflate_seeded(data, &[], max_output)
+}
+
+/// Inflate with a preset dictionary: match distances may reach back
+/// into `dictionary` (the MSZIP cabinet block chaining rule, where
+/// each block's dictionary is the previous block's output). The cap
+/// bounds the *new* output; the dictionary is not returned.
+pub(crate) fn inflate_with_dictionary(
+    data: &[u8],
+    dictionary: &[u8],
+    max_output: u64,
+) -> Result<Vec<u8>> {
+    Ok(inflate_seeded(data, dictionary, max_output)?.0)
+}
+
+fn inflate_seeded(data: &[u8], dictionary: &[u8], max_output: u64) -> Result<(Vec<u8>, usize)> {
     let mut br = BitReader::new(data);
-    let mut out = Vec::new();
+    let mut out = dictionary.to_vec();
+    // Internal cap includes the seeded dictionary so the per-block
+    // checks below bound new output at `max_output`.
+    let max_output = max_output.saturating_add(dictionary.len() as u64);
     loop {
         let bfinal = br.bits(1)?;
         let btype = br.bits(2)?;
@@ -434,6 +478,7 @@ pub fn inflate_consumed_capped(data: &[u8], max_output: u64) -> Result<(Vec<u8>,
         }
     }
     let consumed = br.pos + usize::from(br.bit != 0);
+    out.drain(..dictionary.len());
     Ok((out, consumed))
 }
 
@@ -1899,6 +1944,20 @@ pub fn extract_zip_with_password_and_report(
     dest: &Path,
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
+    extract_zip_with_password_progress_and_report(data, dest, password, &mut |_, _| true)
+}
+
+/// [`extract_zip_with_password_and_report`] with progress and
+/// cooperative cancellation between entries (see
+/// [`ExtractProgress`]). With a password the verify pass and
+/// the write pass each contribute half of the reported bytes;
+/// cancelling during verify leaves `dest` untouched.
+pub fn extract_zip_with_password_progress_and_report(
+    data: &[u8],
+    dest: &Path,
+    password: Option<&[u8]>,
+    progress: ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
     let entries = list_zip(data)?;
     // Pre-pass: symlink entries, unsafe names, encryption
     // refusals, and the bomb budget are all refused before
@@ -1934,27 +1993,46 @@ pub fn extract_zip_with_password_and_report(
     // writing, discarding the bytes; memory stays bounded by
     // the largest single entry. Only needed when a password
     // is in play — plain extraction keeps its single pass.
+    let total: u64 = entries
+        .iter()
+        .filter(|e| !e.is_dir)
+        .map(|e| e.uncompressed_size)
+        .sum();
+    let passes: u64 = if password.is_some() { 2 } else { 1 };
     if password.is_some() {
+        let mut verified: u64 = 0;
         for entry in &entries {
             if !entry.is_dir {
+                if !progress(verified / passes, total) {
+                    return Err(ArchiveError::Cancelled { written: 0 });
+                }
                 read_zip_entry_with_password(data, entry, password)?;
+                verified += entry.uncompressed_size;
             }
         }
     }
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
+    let mut done: u64 = 0;
     for entry in &entries {
         if entry.is_dir {
             let path = create_contained_dir(&dest, &entry.name)?;
             mtimes.dir(&path, entry.modified_unix);
         } else {
+            if !progress((total * (passes - 1) + done) / passes, total) {
+                return Err(ArchiveError::Cancelled {
+                    written: written.len(),
+                });
+            }
             let bytes = read_zip_entry_with_password(data, entry, password)?;
             let path = write_contained_file(&dest, &entry.name, &bytes)?;
             mtimes.file(&path, entry.modified_unix);
             written.push(path);
+            done += entry.uncompressed_size;
         }
     }
+    let _ = progress(total, total);
     let (mtimes_restored, mtime_warnings) = mtimes.finish();
     Ok(ExtractionReport {
         written,
@@ -2220,6 +2298,15 @@ pub enum ArchiveFormat {
 
 /// Detect the archive format from magic bytes (tar via ustar magic or a
 /// valid first-header checksum). Returns `None` for unrecognized data.
+///
+/// Cabinet (`.cab`), LZ4 (`.lz4`/`.tar.lz4`), RPM (`.rpm`), and Debian
+/// packages (`.deb`, an `ar` archive with a `debian-binary` first
+/// member) are deliberately not
+/// variants yet: [`ArchiveFormat`] is matched exhaustively by the
+/// Archive app, so adding variants is that lane's integration step.
+/// The list/read/extract facade below handles both by magic today;
+/// callers that need a label check [`crate::cab::is_cab`] /
+/// [`crate::lz4::is_lz4`] alongside this.
 pub fn detect_format(data: &[u8]) -> Option<ArchiveFormat> {
     if data.starts_with(b"PK\x03\x04")
         || data.starts_with(b"PK\x05\x06")
@@ -2332,8 +2419,70 @@ fn tar_entries(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
         .collect())
 }
 
-/// List any supported archive. A gzip/xz/bzip2/zstd stream wrapping a
-/// tar lists the tar's entries; a plain stream lists its single file.
+/// Listing for a single-file wrapper's decoded inner bytes: a tar
+/// lists its entries, anything else is the one file it wraps.
+fn single_file_entries(
+    inner: &[u8],
+    name: Option<String>,
+    mtime: Option<i64>,
+) -> Result<Vec<ArchiveEntry>> {
+    if crate::tar::looks_like_tar(inner) {
+        tar_entries(inner)
+    } else {
+        Ok(vec![ArchiveEntry {
+            name: name.unwrap_or_else(|| "data".to_string()),
+            size: inner.len() as u64,
+            is_dir: false,
+            modified_unix: mtime,
+            mode: None,
+            encrypted: false,
+            decryptable: false,
+        }])
+    }
+}
+
+fn read_single_file_entry(inner: &[u8], index: usize) -> Result<Vec<u8>> {
+    if crate::tar::looks_like_tar(inner) {
+        let entries = crate::tar::list_tar(inner)?;
+        let entry = entries
+            .get(index)
+            .ok_or(ArchiveError::Invalid("archive entry index"))?;
+        crate::tar::read_tar_entry(inner, entry)
+    } else if index == 0 {
+        Ok(inner.to_vec())
+    } else {
+        Err(ArchiveError::Invalid("archive entry index"))
+    }
+}
+
+/// Decode an LZ4 stream as a single-file wrapper, budget-checked
+/// like the other wrappers (see [`unwrap_single_file`]).
+fn unwrap_lz4(data: &[u8]) -> Result<Vec<u8>> {
+    let inner = crate::lz4::decode_lz4_capped(data, ExtractionLimits::default().max_total_bytes)?;
+    let budget = ExtractionBudget::default();
+    budget.check_single(inner.len() as u64, None)?;
+    budget.check_archive_ratio(inner.len() as u64, data.len() as u64)?;
+    Ok(inner)
+}
+
+fn cab_entries(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
+    Ok(crate::cab::list_cab(data)?
+        .into_iter()
+        .map(|e| ArchiveEntry {
+            name: e.name,
+            size: e.size,
+            is_dir: e.is_dir,
+            modified_unix: e.modified_unix,
+            mode: None,
+            encrypted: false,
+            decryptable: false,
+        })
+        .collect())
+}
+
+/// List any supported archive. A gzip/xz/bzip2/zstd/LZ4 stream wrapping
+/// a tar lists the tar's entries; a plain stream lists its single
+/// file. Cabinet archives list their folder entries.
 pub fn list_archive(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
     list_archive_with_password(data, None)
 }
@@ -2349,6 +2498,40 @@ pub fn list_archive_with_password(
     data: &[u8],
     password: Option<&[u8]>,
 ) -> Result<Vec<ArchiveEntry>> {
+    if crate::cab::is_cab(data) {
+        return cab_entries(data);
+    }
+    if crate::deb::is_deb(data) {
+        return Ok(crate::deb::list_deb(data)?
+            .into_iter()
+            .map(|e| ArchiveEntry {
+                is_dir: e.is_dir(),
+                name: e.name,
+                size: e.size,
+                modified_unix: Some(e.mtime),
+                mode: Some(e.mode),
+                encrypted: false,
+                decryptable: false,
+            })
+            .collect());
+    }
+    if crate::rpm::is_rpm(data) {
+        return Ok(crate::rpm::list_rpm(data)?
+            .into_iter()
+            .map(|e| ArchiveEntry {
+                name: e.name,
+                size: e.size,
+                is_dir: e.is_dir,
+                modified_unix: e.modified_unix,
+                mode: e.mode,
+                encrypted: false,
+                decryptable: false,
+            })
+            .collect());
+    }
+    if crate::lz4::is_lz4(data) {
+        return single_file_entries(&unwrap_lz4(data)?, None, None);
+    }
     match detect_format(data) {
         Some(ArchiveFormat::Zip) => Ok(list_zip(data)?
             .into_iter()
@@ -2368,19 +2551,7 @@ pub fn list_archive_with_password(
         Some(ArchiveFormat::Tar) => tar_entries(data),
         Some(format) if is_single_file_wrapper(format) => {
             let (inner, name, mtime) = unwrap_single_file(format, data)?;
-            if crate::tar::looks_like_tar(&inner) {
-                tar_entries(&inner)
-            } else {
-                Ok(vec![ArchiveEntry {
-                    name: name.unwrap_or_else(|| "data".to_string()),
-                    size: inner.len() as u64,
-                    is_dir: false,
-                    modified_unix: mtime,
-                    mode: None,
-                    encrypted: false,
-                    decryptable: false,
-                }])
-            }
+            single_file_entries(&inner, name, mtime)
         }
         Some(ArchiveFormat::Rar) => Ok(crate::rar::list_rar_with_password(data, password)?
             .into_iter()
@@ -2463,6 +2634,22 @@ pub fn read_archive_entry_with_password(
     index: usize,
     password: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    if crate::cab::is_cab(data) {
+        let entries = crate::cab::list_cab(data)?;
+        let entry = entries
+            .get(index)
+            .ok_or(ArchiveError::Invalid("archive entry index"))?;
+        return crate::cab::read_cab_entry(data, entry);
+    }
+    if crate::lz4::is_lz4(data) {
+        return read_single_file_entry(&unwrap_lz4(data)?, index);
+    }
+    if crate::rpm::is_rpm(data) {
+        return crate::rpm::read_rpm_entry(data, index);
+    }
+    if crate::deb::is_deb(data) {
+        return crate::deb::read_deb_entry(data, index);
+    }
     match detect_format(data) {
         Some(ArchiveFormat::Zip) => {
             let entries = list_zip(data)?;
@@ -2480,17 +2667,7 @@ pub fn read_archive_entry_with_password(
         }
         Some(format) if is_single_file_wrapper(format) => {
             let (inner, _, _) = unwrap_single_file(format, data)?;
-            if crate::tar::looks_like_tar(&inner) {
-                let entries = crate::tar::list_tar(&inner)?;
-                let entry = entries
-                    .get(index)
-                    .ok_or(ArchiveError::Invalid("archive entry index"))?;
-                crate::tar::read_tar_entry(&inner, entry)
-            } else if index == 0 {
-                Ok(inner)
-            } else {
-                Err(ArchiveError::Invalid("archive entry index"))
-            }
+            read_single_file_entry(&inner, index)
         }
         Some(ArchiveFormat::Rar) => {
             crate::rar::read_rar_entry_index_with_password(data, index, password)
@@ -2518,10 +2695,27 @@ pub fn read_archive_entry_with_password(
 /// rules as every other format: budget checked against declared
 /// sizes before writing, link/special entries refused before
 /// anything is written, contained writes, mtime restoration.
-fn extract_container(format: ArchiveFormat, data: &[u8], dest: &Path) -> Result<ExtractionReport> {
+fn extract_container(
+    format: ArchiveFormat,
+    data: &[u8],
+    dest: &Path,
+    progress: ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
     let entries = list_container(format, data)?;
+    extract_container_entries(&entries, data, dest, progress)
+}
+
+/// [`extract_container`] over already-listed entries whose
+/// extents address `data` (RPM payloads decode to cpio bytes
+/// first, then share this path).
+fn extract_container_entries(
+    entries: &[crate::containers::ContainerEntry],
+    data: &[u8],
+    dest: &Path,
+    progress: ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
     let mut budget = ExtractionBudget::default();
-    for entry in &entries {
+    for entry in entries {
         budget.check_entry(entry.size, None)?;
         if entry.is_link() || entry.detail.contains("lists only") {
             return Err(ArchiveError::UnsafePath(entry.name.clone()));
@@ -2529,26 +2723,148 @@ fn extract_container(format: ArchiveFormat, data: &[u8], dest: &Path) -> Result<
         // Validate every destination before writing anything.
         safe_join(dest, &entry.name)?;
     }
+    // Checked: declared sizes are hostile input, and a wrapping
+    // total would corrupt progress/cancellation accounting.
+    let mut total: u64 = 0;
+    for entry in entries.iter().filter(|e| !e.is_dir) {
+        total = total
+            .checked_add(entry.size)
+            .ok_or(ArchiveError::Invalid("container total size overflow"))?;
+    }
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
-    for entry in &entries {
+    let mut done: u64 = 0;
+    for entry in entries {
         if entry.is_dir {
             let path = create_contained_dir(&dest, &entry.name)?;
             mtimes.dir(&path, entry.modified_unix);
         } else {
+            if !progress(done, total) {
+                return Err(ArchiveError::Cancelled {
+                    written: written.len(),
+                });
+            }
             let bytes = crate::containers::read_container_entry(data, entry)?;
             let path = write_contained_file(&dest, &entry.name, &bytes)?;
             mtimes.file(&path, entry.modified_unix);
             written.push(path);
+            done += entry.size;
         }
     }
+    let _ = progress(total, total);
     let (mtimes_restored, mtime_warnings) = mtimes.finish();
     Ok(ExtractionReport {
         written,
         mtimes_restored,
         mtime_warnings,
     })
+}
+
+/// Extract a cabinet with the same containment rules as every
+/// other format. Every entry is validated (budget, destination,
+/// decodability) before anything is written, so a Quantum/LZX or
+/// multi-cabinet entry refuses the whole extraction up front
+/// rather than leaving a partial tree. Each folder is decoded
+/// once and its entries sliced from the stream.
+fn extract_cab(
+    data: &[u8],
+    dest: &Path,
+    progress: ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
+    let entries = crate::cab::list_cab(data)?;
+    let mut budget = ExtractionBudget::default();
+    let mut total: u64 = 0;
+    for entry in &entries {
+        budget.check_entry(entry.size, None)?;
+        if let Some(reason) = entry.unsupported_reason() {
+            return Err(ArchiveError::Unsupported(reason));
+        }
+        safe_join(dest, &entry.name)?;
+        if !entry.is_dir {
+            total = total
+                .checked_add(entry.size)
+                .ok_or(ArchiveError::Invalid("cabinet total size overflow"))?;
+        }
+    }
+    let dest = prepare_dest(dest)?;
+    let mut written = Vec::new();
+    let mut mtimes = MtimeRestorer::new();
+    let mut done: u64 = 0;
+    let mut folder_streams: std::collections::HashMap<usize, Vec<u8>> =
+        std::collections::HashMap::new();
+    for entry in &entries {
+        if entry.is_dir {
+            let path = create_contained_dir(&dest, &entry.name)?;
+            mtimes.dir(&path, entry.modified_unix);
+            continue;
+        }
+        if !progress(done, total) {
+            return Err(ArchiveError::Cancelled {
+                written: written.len(),
+            });
+        }
+        let folder_index = entry
+            .folder
+            .ok_or(ArchiveError::Unsupported("file continued across cabinets"))?;
+        if !folder_streams.contains_key(&folder_index) {
+            let stream = crate::cab::decode_cab_folder(data, folder_index)?;
+            folder_streams.insert(folder_index, stream);
+        }
+        let stream = &folder_streams[&folder_index];
+        let start = usize::try_from(entry.folder_offset)
+            .map_err(|_| ArchiveError::Invalid("cabinet entry offset out of range"))?;
+        let end = start
+            .checked_add(
+                usize::try_from(entry.size)
+                    .map_err(|_| ArchiveError::Invalid("cabinet entry size out of range"))?,
+            )
+            .ok_or(ArchiveError::Invalid("cabinet entry size overflow"))?;
+        let bytes = stream.get(start..end).ok_or(ArchiveError::Invalid(
+            "cabinet entry extends past its folder",
+        ))?;
+        let path = write_contained_file(&dest, &entry.name, bytes)?;
+        mtimes.file(&path, entry.modified_unix);
+        written.push(path);
+        done += entry.size;
+    }
+    let _ = progress(total, total);
+    let (mtimes_restored, mtime_warnings) = mtimes.finish();
+    Ok(ExtractionReport {
+        written,
+        mtimes_restored,
+        mtime_warnings,
+    })
+}
+
+/// Extract a single-file wrapper's decoded inner bytes (tar or the
+/// one wrapped file) with progress/cancellation.
+fn extract_single_file(
+    inner: &[u8],
+    name: Option<String>,
+    mtime: Option<i64>,
+    dest: &Path,
+    progress: ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
+    if crate::tar::looks_like_tar(inner) {
+        crate::tar::extract_tar_progress_with_report(inner, dest, progress)
+    } else {
+        let name = name.unwrap_or_else(|| "data".to_string());
+        if !progress(0, inner.len() as u64) {
+            return Err(ArchiveError::Cancelled { written: 0 });
+        }
+        let dest = prepare_dest(dest)?;
+        let path = write_contained_file(&dest, &name, inner)?;
+        let mut mtimes = MtimeRestorer::new();
+        mtimes.file(&path, mtime);
+        let (mtimes_restored, mtime_warnings) = mtimes.finish();
+        let _ = progress(inner.len() as u64, inner.len() as u64);
+        Ok(ExtractionReport {
+            written: vec![path],
+            mtimes_restored,
+            mtime_warnings,
+        })
+    }
 }
 
 /// [`extract_archive_with_report`] discarding the
@@ -2582,35 +2898,62 @@ pub fn extract_archive_with_password_and_report(
     dest: &Path,
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
+    extract_archive_with_password_progress_and_report(data, dest, password, &mut |_, _| true)
+}
+
+/// [`extract_archive_with_password_and_report`] with progress
+/// and cooperative cancellation between entries (see
+/// [`ExtractProgress`]) for every format. Cancelling stops
+/// before the next entry; files already written remain and
+/// are counted in [`ArchiveError::Cancelled`]. A single-file
+/// wrapper (gzip/xz/...) is one entry: cancellation is
+/// checked after the in-memory unwrap, before writing.
+pub fn extract_archive_with_password_progress_and_report(
+    data: &[u8],
+    dest: &Path,
+    password: Option<&[u8]>,
+    progress: ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
+    if crate::cab::is_cab(data) {
+        return extract_cab(data, dest, progress);
+    }
+    if crate::lz4::is_lz4(data) {
+        let inner = unwrap_lz4(data)?;
+        return extract_single_file(&inner, None, None, dest, progress);
+    }
+    if crate::deb::is_deb(data) {
+        // Payload tar extraction: regular files/dirs written
+        // contained, links/devices skipped (tar semantics).
+        // Maintainer scripts are never extracted or run.
+        let payload = crate::deb::deb_payload(data)?;
+        return crate::tar::extract_tar_progress_with_report(&payload, dest, progress);
+    }
+    if crate::rpm::is_rpm(data) {
+        let payload = crate::rpm::rpm_payload(data)?;
+        let entries = crate::containers::list_cpio(&payload)?;
+        return extract_container_entries(&entries, &payload, dest, progress);
+    }
     match detect_format(data) {
-        Some(ArchiveFormat::Zip) => extract_zip_with_password_and_report(data, dest, password),
-        Some(ArchiveFormat::Tar) => crate::tar::extract_tar_with_report(data, dest),
+        Some(ArchiveFormat::Zip) => {
+            extract_zip_with_password_progress_and_report(data, dest, password, progress)
+        }
+        Some(ArchiveFormat::Tar) => {
+            crate::tar::extract_tar_progress_with_report(data, dest, progress)
+        }
         Some(format) if is_single_file_wrapper(format) => {
             let (inner, name, mtime) = unwrap_single_file(format, data)?;
-            if crate::tar::looks_like_tar(&inner) {
-                crate::tar::extract_tar_with_report(&inner, dest)
-            } else {
-                let name = name.unwrap_or_else(|| "data".to_string());
-                let dest = prepare_dest(dest)?;
-                let path = write_contained_file(&dest, &name, &inner)?;
-                let mut mtimes = MtimeRestorer::new();
-                mtimes.file(&path, mtime);
-                let (mtimes_restored, mtime_warnings) = mtimes.finish();
-                Ok(ExtractionReport {
-                    written: vec![path],
-                    mtimes_restored,
-                    mtime_warnings,
-                })
-            }
+            extract_single_file(&inner, name, mtime, dest, progress)
         }
         Some(ArchiveFormat::SevenZip) => {
-            crate::sevenzip::extract_7z_with_password_with_report(data, dest, password)
+            crate::sevenzip::extract_7z_with_password_progress_with_report(
+                data, dest, password, progress,
+            )
         }
-        Some(ArchiveFormat::Rar) => {
-            crate::rar::extract_rar_with_password_and_report(data, dest, password)
-        }
+        Some(ArchiveFormat::Rar) => crate::rar::extract_rar_with_password_progress_and_report(
+            data, dest, password, progress,
+        ),
         Some(format @ (ArchiveFormat::Ar | ArchiveFormat::Cpio | ArchiveFormat::Iso)) => {
-            extract_container(format, data, dest)
+            extract_container(format, data, dest, progress)
         }
         _ => Err(ArchiveError::Unsupported("archive format")),
     }
@@ -2629,6 +2972,109 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn extract_progress_cancel_between_entries() {
+        // ZIP: cancel after the first file lands; the typed
+        // error counts written files and they remain on disk.
+        let mut w = ZipWriter::new();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            w.add_file(name, &vec![7u8; 1000], true);
+        }
+        let zip = w.finish();
+        let dir = tempdir("progress-cancel-zip");
+        let mut calls: Vec<(u64, u64)> = Vec::new();
+        let err = extract_archive_with_password_progress_and_report(
+            &zip,
+            &dir,
+            None,
+            &mut |done, total| {
+                calls.push((done, total));
+                done == 0 // stop before the second file
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::Cancelled { written: 1 }),
+            "{err}"
+        );
+        assert!(dir.join("a.txt").exists());
+        assert!(!dir.join("b.txt").exists());
+        assert!(calls.iter().all(|(_, total)| *total == 3000));
+        // Full run reports monotonic progress ending at total.
+        let dir2 = tempdir("progress-full-zip");
+        let mut last = 0;
+        let report = extract_archive_with_password_progress_and_report(
+            &zip,
+            &dir2,
+            None,
+            &mut |done, total| {
+                assert!(done >= last && done <= total);
+                last = done;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(report.written.len(), 3);
+        assert_eq!(last, 3000);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn extract_progress_cancel_tar_7z_and_single_file() {
+        // TAR through the dispatch.
+        let mut tw = crate::tar::TarWriter::new();
+        tw.add_file("a.txt", &vec![1u8; 500], 0o644, 0);
+        tw.add_file("b.txt", &vec![2u8; 500], 0o644, 0);
+        let tar = tw.finish();
+        let dir = tempdir("progress-cancel-tar");
+        let err =
+            extract_archive_with_password_progress_and_report(&tar, &dir, None, &mut |done, _| {
+                done == 0
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::Cancelled { written: 1 }),
+            "{err}"
+        );
+        assert!(dir.join("a.txt").exists() && !dir.join("b.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+
+        // 7z through the dispatch.
+        let mut sw = crate::sevenzip::SevenZipWriter::new();
+        sw.add_file("a.txt", &vec![3u8; 500]);
+        sw.add_file("b.txt", &vec![4u8; 500]);
+        let seven = sw.finish(true);
+        let dir = tempdir("progress-cancel-7z");
+        let err = extract_archive_with_password_progress_and_report(
+            &seven,
+            &dir,
+            None,
+            &mut |done, _| done == 0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::Cancelled { written: 1 }),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Single-file gzip: cancel before writing leaves dest
+        // uncreated.
+        let gz = crate::tar::gzip(b"hello single file", 0, Some("note.txt"));
+        let dir = tempdir("progress-cancel-gz");
+        let dest = dir.join("out");
+        let err =
+            extract_archive_with_password_progress_and_report(&gz, &dest, None, &mut |_, _| false)
+                .unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::Cancelled { written: 0 }),
+            "{err}"
+        );
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2822,6 +3268,82 @@ mod tests {
         assert_eq!(listed[1].modified_unix, Some(1_709_251_199));
         // Payloads still read back through the extra fields.
         assert_eq!(read_zip_entry(&zip, &entries[1]).unwrap(), b"odd");
+    }
+
+    #[test]
+    fn cab_and_lz4_facade() {
+        // Cabinet: list/read/extract through the format-neutral
+        // facade, backslash paths contained under dest.
+        let cab = hex_fixture(include_str!("cab_fixture_mszip.hex"));
+        let entries = list_archive(&cab).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "big.bin");
+        assert_eq!(
+            read_archive_entry(&cab, 1).unwrap(),
+            b"second file in mszip folder\n"
+        );
+        let dir = tempdir("cab-facade");
+        let report = extract_archive_with_report(&cab, &dir).unwrap();
+        assert_eq!(report.written.len(), 2);
+        assert_eq!(fs::read(dir.join("big.bin")).unwrap().len(), 40_000);
+        let _ = fs::remove_dir_all(&dir);
+
+        // LZX folder: lists, but extraction refuses before writing.
+        let mut lzx = hex_fixture(include_str!("cab_fixture_stored.hex"));
+        lzx[42] = 3; // CFFOLDER.typeCompress low byte
+        assert_eq!(list_archive(&lzx).unwrap().len(), 2);
+        let dir = tempdir("cab-lzx");
+        let err = extract_archive(&lzx, &dir).unwrap_err();
+        assert!(err.to_string().contains("LZX"), "{err}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+
+        // tar.lz4: wrapper lists/reads/extracts the tar entries.
+        let tar_lz4 = hex_fixture(include_str!("lz4_fixture_tar.hex"));
+        let entries = list_archive(&tar_lz4).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "docs/readme.txt");
+        assert_eq!(
+            read_archive_entry(&tar_lz4, 0).unwrap(),
+            b"lz4 tar readme\n"
+        );
+        assert_eq!(read_archive_entry(&tar_lz4, 1).unwrap().len(), 1024);
+        let dir = tempdir("tar-lz4");
+        extract_archive(&tar_lz4, &dir).unwrap();
+        assert_eq!(
+            fs::read(dir.join("docs/readme.txt")).unwrap(),
+            b"lz4 tar readme\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Plain .lz4 single file.
+        let plain = hex_fixture(include_str!("lz4_fixture_small.hex"));
+        let entries = list_archive(&plain).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "data");
+        assert_eq!(
+            read_archive_entry(&plain, 0).unwrap(),
+            b"hello lz4 world\n".repeat(4)
+        );
+        assert!(read_archive_entry(&plain, 1).is_err());
+    }
+
+    #[test]
+    fn rpm_facade() {
+        let rpm = hex_fixture(include_str!("rpm_fixture_gzip.hex"));
+        let entries = list_archive(&rpm).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].name, "./usr/share/crabby-demo/hello.txt");
+        assert_eq!(
+            read_archive_entry(&rpm, 1).unwrap(),
+            b"hello from an rpm payload\n"
+        );
+        // The payload carries a symlink: extraction refuses the
+        // whole package before writing, like cpio/ISO links.
+        let dir = tempdir("rpm-facade");
+        assert!(extract_archive(&rpm, &dir).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

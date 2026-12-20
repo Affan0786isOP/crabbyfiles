@@ -188,22 +188,10 @@ impl Form {
                 backend,
             )
         } else {
-            let t = self.target.trim();
-            let ports = if let Some((a, b)) = t.split_once('-') {
-                match (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
-                    (Ok(a), Ok(b)) => (a, b),
-                    _ => {
-                        return Err(format!(
-                            "'{t}' is not a port or range like 8080 or 8000-8010"
-                        ))
-                    }
-                }
-            } else {
-                match t.parse::<u16>() {
-                    Ok(p) => (p, p),
-                    Err(_) => return Err(format!("'{t}' is not a port number (1-65535)")),
-                }
-            };
+            // Strict shared parser: "+80" / "080" / "0" / backwards
+            // ranges are errors, never silently normalised.
+            let ports = crabby_firewall::analysis::parse_port_spec(&self.target)
+                .map_err(|e| format!("port: {e} (like 8080 or 8000-8010)"))?;
             Rule::new_port(
                 &self.name,
                 self.action,
@@ -241,6 +229,10 @@ struct App {
     status: String,
     dialog: Option<Dialog>,
     locale: bundle::Locale,
+    /// Hash-chained audit of confirmed actions, persisted across
+    /// runs (loaded on start, saved on action; demo never touches it).
+    audit: AgentSession,
+    audit_load_failed: bool,
 }
 
 impl App {
@@ -257,7 +249,34 @@ impl App {
             status: String::new(),
             dialog: None,
             locale: bundle::Locale::En,
+            audit: AgentSession::new(
+                "local user",
+                [
+                    Permission::Read,
+                    Permission::CreateRule,
+                    Permission::DeleteRule,
+                    Permission::ToggleFirewall,
+                ],
+            ),
+            audit_load_failed: false,
         };
+        if !demo {
+            if let Some(path) = bundle::audit_path() {
+                if path.exists() {
+                    match bundle::load_audit_checkpoint(&path)
+                        .and_then(|(e, d, s, h)| app.audit.restore_audit(e, d, s, h))
+                    {
+                        Ok(()) => {}
+                        Err(e) => {
+                            // Never clobber a log that failed
+                            // verification; surface it and skip saves.
+                            app.audit_load_failed = true;
+                            app.status = format!("Audit log not loaded ({e}); saves disabled");
+                        }
+                    }
+                }
+            }
+        }
         app.refresh();
         app
     }
@@ -372,7 +391,20 @@ impl App {
             return;
         }
         let backend = self.snap.status.backend;
-        match form.to_rule(backend).and_then(|r| plan_create(&r, backend)) {
+        let planned = form.to_rule(backend).and_then(|r| {
+            let mut plan = plan_create(&r, backend)?;
+            if self.snap.rules.len() < crabby_firewall::analysis::MAX_ANALYZE_RULES {
+                let mut all = self.snap.rules.clone();
+                all.push(r);
+                for f in crabby_firewall::analysis::analyze_rules(&all) {
+                    if f.later == self.snap.rules.len() {
+                        plan.push_warning(f.message);
+                    }
+                }
+            }
+            Ok(plan)
+        });
+        match planned {
             Ok(plan) => {
                 self.dialog = Some(Dialog::Confirm {
                     title: "Create this rule?".into(),
@@ -390,7 +422,28 @@ impl App {
         let Some(Dialog::Confirm { plan, .. }) = self.dialog.take() else {
             return;
         };
-        self.status = match execute_plan(&plan, true) {
+        let result = execute_plan(&plan, true);
+        if !self.demo {
+            let (outcome, detail) = match &result {
+                Ok(msg) => ("executed", msg.as_str()),
+                Err(e) => ("failed", e.as_str()),
+            };
+            self.audit
+                .record_external("firewall.execute_plan", plan.summary(), outcome, detail);
+            if !self.audit_load_failed {
+                if let Some(path) = bundle::audit_path() {
+                    let (anchor_seq, anchor_hash) = self.audit.audit_anchor();
+                    let _ = bundle::save_audit_checkpoint(
+                        &path,
+                        self.audit.audit_log(),
+                        self.audit.audit_dropped(),
+                        anchor_seq,
+                        anchor_hash,
+                    );
+                }
+            }
+        }
+        self.status = match result {
             Ok(msg) => msg,
             Err(e) => e,
         };
@@ -1270,7 +1323,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
             );
             text.draw(p, title, d.x() + 72.0, d.y() + 50.0, 19.0, t.text);
             let mut y = d.y() + 88.0;
-            for line in text.wrap(&plan.summary(), 14.0, d.width() - 56.0) {
+            for line in text.wrap(plan.summary(), 14.0, d.width() - 56.0) {
                 text.draw(p, &line, d.x() + 28.0, y, 14.0, t.text);
                 y += 21.0;
             }
@@ -1624,13 +1677,19 @@ fn theme_from(choice: ThemeChoice) -> Theme {
     }
 }
 
+/// Strip control characters (incl. ESC/newlines) from untrusted
+/// backend text before terminal output.
+fn clean(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn print_once(snap: &Snapshot, json: bool) {
     if json {
         println!("{}", snapshot_to_json(snap));
         return;
     }
     println!("Crabby Firewall — {}", snap.status.headline());
-    println!("{}", snap.status.detail);
+    println!("{}", clean(&snap.status.detail));
     println!(
         "backend={} available={} enabled={:?} profile={} default-in={:?} default-out={:?} privileged={}",
         snap.status.backend.label(),
@@ -1642,7 +1701,7 @@ fn print_once(snap: &Snapshot, json: bool) {
         snap.status.privileged
     );
     for warn in &snap.warnings {
-        println!("warning: {warn}");
+        println!("warning: {}", clean(warn));
     }
     println!(
         "{:<7} {:<24} {:<9} {:<28} {:<12} {}",
@@ -1652,18 +1711,25 @@ fn print_once(snap: &Snapshot, json: bool) {
         println!(
             "{:<7} {:<24.24} {:<9} {:<28.28} {:<12} {}",
             r.action.label(),
-            r.name,
+            clean(&r.name),
             r.direction.label(),
-            r.target_label(),
+            clean(&r.target_label()),
             r.profile.label(),
-            r.remote.as_deref().unwrap_or("Anywhere")
+            clean(r.remote.as_deref().unwrap_or("Anywhere"))
         );
     }
     println!("{} rules", snap.rules.len());
 }
 
 fn main() {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let argv = match utf8_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-firewall: {e}");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-firewall: {e}");
@@ -1787,7 +1853,10 @@ fn main() {
         let mut fb = Framebuffer::new(w, h);
         draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        std::fs::write(&path, png).expect("write screenshot png");
+        if let Err(e) = write_render_png(&path, &png) {
+            eprintln!("crabby-firewall: {e}");
+            std::process::exit(1);
+        }
         println!("rendered {path} ({w}x{h})");
         return;
     }
@@ -1831,14 +1900,23 @@ fn main() {
             }
             Some(Event::Text(s)) => {
                 if let Some(Dialog::NewRule(form)) = &mut app.dialog {
-                    form.field_mut().push_str(&s);
+                    let field = form.field_mut();
+                    for c in s.chars() {
+                        if field.len() < 1024 {
+                            field.push(c);
+                        }
+                    }
                 } else if app.dialog.is_none() {
                     // 'n' opens the new-rule form only from an empty search,
                     // so searching for "nginx" still works.
                     if s == "n" && app.query.is_empty() {
                         click_new_rule(&mut app);
                     } else {
-                        app.query.push_str(&s);
+                        for c in s.chars() {
+                            if app.query.len() < 512 {
+                                app.query.push(c);
+                            }
+                        }
                         app.scroll = 0;
                     }
                 }

@@ -1,0 +1,75 @@
+[Unit]
+Description=CrabbyFiles session services (idle watcher, family session watcher, policy audit)
+Documentation=https://github.com/crabbyfiles/crabbyfiles/blob/main/docs/SETTINGS_BACKENDS.md
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# Packaged default is --dry-run: idle deadlines are planned
+# and audited but nothing is executed. The Balanced power
+# defaults are nonzero, so enabling real blank/lock/suspend
+# must be an explicit choice: add a drop-in that replaces
+# ExecStart without --dry-run once the activity seam below is
+# actually being touched, e.g.
+#   [Service]
+#   ExecStart=
+#   ExecStart=/usr/local/bin/crabby-shell session-services --activity-file %t/crabby-session/activity.seam
+# Activity defaults to the mtime seam file only. A drop-in
+# may instead/additionally append --activity-input-dir
+# /dev/input for opt-in input-device activity: only
+# event<digits> entry mtime metadata is scanned (bounded;
+# input devices are never opened and no input events are
+# read; a missing/unreadable directory counts as no
+# activity). The packaged default does not enable it.
+# The shell/session touches the seam on user activity via:
+#   crabby-shell session-services --touch-activity --activity-file %t/crabby-session/activity.seam
+# If nothing touches the seam, idle time accrues from service
+# start, which is exactly why real actions are opt-in.
+# Family watching and timezone are also drop-in choices:
+# append --family-child NAME and/or --tz-offset-secs N (fixed
+# offset) or --tz-file PATH (TZif database, DST-aware; the
+# two timezone options conflict). A family block is surfaced
+# and audited; with --family-child the loop also publishes
+# the family-gate seam (applets/family-gate.txt under the
+# settings tree, already in ReadWritePaths below) whenever
+# the verdict changes -- even with the packaged --dry-run,
+# which only stops the idle actuators -- so crabby-login/
+# crabby-lock can enforce it. Point their
+# CRABBY_FAMILY_GATE_FILE at that seam file, or append
+# --no-family-gate-publish to keep the block surface/audit
+# only. The packaged unit has no family child, so nothing
+# is published by default.
+# The loop also publishes a counts-only status seam at
+# %t/crabby-session/status.txt (--status-file below): state
+# (starting/running/finished), tick/action/family/audit/
+# status-error counts, next wake, dry-run and family-child
+# flags, and epoch stamps -- no names, paths, or command
+# text -- refreshed on start, each tick, and finish.
+# Publishing errors are counted in the seam/summary, never
+# fatal to the loop. Read it back with:
+#   crabby-shell session-services --status --status-file %t/crabby-session/status.txt
+# A live UI consumer of the seam is still owed; the reader
+# above is the current consumer.
+# The foreground-app identity this loop reads each tick is
+# published by crabby-wm under the separate opt-in unit
+# crabby-foreground-app.service (same directory; packaging
+# enables neither unit). Plan/status surface:
+#   crabby-shell foreground-producer --plan
+#   crabby-shell foreground-producer --status
+RuntimeDirectory=crabby-session
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/bin/crabby-shell session-services --dry-run --activity-file %t/crabby-session/activity.seam --status-file %t/crabby-session/status.txt
+Restart=on-failure
+RestartSec=5
+# State lives under the settings/applet config tree
+# (~/.config/crabby, family usage + policy audit) plus the
+# runtime seam dir; keep the sandbox tight.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%t/crabby-session %h/.config/crabby
+
+[Install]
+WantedBy=graphical-session.target

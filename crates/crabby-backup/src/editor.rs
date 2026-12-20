@@ -46,6 +46,14 @@ pub struct JobDraft {
     pub retention: Retention,
     pub enabled: bool,
     pub excludes: Vec<String>,
+    /// Orchestration settings (Leap-22), edited in the GUI as
+    /// one text field ([`orchestration_text`]); an edit must
+    /// never silently drop dependencies from the jobs file.
+    pub orchestration: crate::orchestration::JobOrchestration,
+    /// Auto-sign key path (Leap-25), edited in the GUI as a
+    /// path field (empty = no auto-sign); never silently
+    /// dropped by an unrelated edit.
+    pub signing_key_file: Option<PathBuf>,
 }
 
 impl Default for JobDraft {
@@ -59,6 +67,8 @@ impl Default for JobDraft {
             retention: Retention::default(),
             enabled: true,
             excludes: vec!["*.tmp".into(), ".DS_Store".into()],
+            orchestration: Default::default(),
+            signing_key_file: None,
         }
     }
 }
@@ -74,6 +84,8 @@ impl JobDraft {
             retention: job.retention,
             enabled: job.enabled,
             excludes: job.excludes.clone(),
+            orchestration: job.orchestration.clone(),
+            signing_key_file: job.signing_key_file.clone(),
         }
     }
 
@@ -113,6 +125,8 @@ impl JobDraft {
             retention: self.retention,
             enabled: self.enabled,
             excludes: self.excludes.clone(),
+            orchestration: self.orchestration.clone(),
+            signing_key_file: self.signing_key_file.clone(),
         };
         job.validate()?;
         Ok(job)
@@ -176,8 +190,9 @@ pub fn parse_excludes_field(text: &str) -> Vec<String> {
 }
 
 /// Schedule as editable text: `manual`, `hourly`,
-/// `daily HH:MM`, `weekly <0-6 Sun..Sat> HH:MM` (UTC), the
-/// same grammar the jobs file uses.
+/// `daily HH:MM`, `weekly <0-6 Sun..Sat> HH:MM`,
+/// `monthly <1-31> HH:MM` (UTC), the same grammar the jobs
+/// file uses.
 pub fn schedule_text(schedule: Schedule) -> String {
     match schedule {
         Schedule::Manual => "manual".into(),
@@ -188,6 +203,9 @@ pub fn schedule_text(schedule: Schedule) -> String {
             hour,
             minute,
         } => format!("weekly {weekday} {hour:02}:{minute:02}"),
+        Schedule::Monthly { day, hour, minute } => {
+            format!("monthly {day} {hour:02}:{minute:02}")
+        }
     }
 }
 
@@ -223,9 +241,16 @@ pub fn parse_schedule_text(text: &str) -> Result<Schedule> {
                 minute,
             }
         }
+        ["monthly", d, t] => {
+            let day: u8 = d.parse().map_err(|_| {
+                crate::BackupError::Invalid(format!("bad monthly day {d:?} (want 1 .. 31)"))
+            })?;
+            let (hour, minute) = hm(t)?;
+            Schedule::Monthly { day, hour, minute }
+        }
         _ => {
             return invalid(format!(
-            "bad schedule {text:?} (want manual, hourly, daily HH:MM, or weekly <0-6> HH:MM, UTC)"
+            "bad schedule {text:?} (want manual, hourly, daily HH:MM, weekly <0-6> HH:MM, or monthly <1-31> HH:MM, UTC)"
         ))
         }
     };
@@ -244,7 +269,12 @@ pub fn cycle_schedule(schedule: Schedule) -> Schedule {
             hour,
             minute,
         },
-        Schedule::Weekly { .. } => Schedule::Manual,
+        Schedule::Weekly { hour, minute, .. } => Schedule::Monthly {
+            day: 1,
+            hour,
+            minute,
+        },
+        Schedule::Monthly { .. } => Schedule::Manual,
     }
 }
 
@@ -281,6 +311,101 @@ pub fn parse_retention_text(text: &str) -> Result<Retention> {
         keep_last,
         keep_days,
     })
+}
+
+/// Orchestration as one editable line: space-separated
+/// `key:value` pairs, defaults omitted, empty = default.
+/// Grammar: `after:job-a,job-b group:name priority:5 cpu:2
+/// io:1 est-bytes:123 est-secs:60`. This is the GUI field
+/// form; the jobs file keeps its structured records.
+pub fn orchestration_text(orch: &crate::orchestration::JobOrchestration) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !orch.depends_on.is_empty() {
+        parts.push(format!("after:{}", orch.depends_on.join(",")));
+    }
+    if let Some(group) = &orch.exclusive_group {
+        parts.push(format!("group:{group}"));
+    }
+    if orch.priority != 0 {
+        parts.push(format!("priority:{}", orch.priority));
+    }
+    if orch.cpu_units != 1 {
+        parts.push(format!("cpu:{}", orch.cpu_units));
+    }
+    if orch.io_units != 1 {
+        parts.push(format!("io:{}", orch.io_units));
+    }
+    if orch.est_bytes != 0 {
+        parts.push(format!("est-bytes:{}", orch.est_bytes));
+    }
+    if orch.est_secs != 0 {
+        parts.push(format!("est-secs:{}", orch.est_secs));
+    }
+    parts.join(" ")
+}
+
+pub fn parse_orchestration_text(
+    text: &str,
+) -> Result<crate::orchestration::JobOrchestration> {
+    let mut orch = crate::orchestration::JobOrchestration::default();
+    let mut seen: Vec<&str> = Vec::new();
+    for pair in text.split_whitespace() {
+        let Some((key, value)) = pair.split_once(':') else {
+            return invalid(format!(
+                "bad orchestration {pair:?} (want key:value pairs: after:, group:, priority:, cpu:, io:, est-bytes:, est-secs:)"
+            ));
+        };
+        if seen.contains(&key) {
+            return invalid(format!("orchestration key {key:?} listed twice"));
+        }
+        seen.push(key);
+        let num = |what: &str| -> Result<u64> {
+            value.parse().map_err(|_| {
+                crate::BackupError::Invalid(format!(
+                    "bad {what} {value:?} in orchestration (want a number)"
+                ))
+            })
+        };
+        match key {
+            "after" => {
+                orch.depends_on = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if orch.depends_on.is_empty() {
+                    return invalid("orchestration after: needs at least one job id");
+                }
+            }
+            "group" => {
+                if value.is_empty() {
+                    return invalid("orchestration group: needs a group name");
+                }
+                orch.exclusive_group = Some(value.to_string());
+            }
+            "priority" => {
+                orch.priority = value.parse().map_err(|_| {
+                    crate::BackupError::Invalid(format!(
+                        "bad priority {value:?} in orchestration (want -10000..=10000)"
+                    ))
+                })?;
+            }
+            "cpu" => orch.cpu_units = u32::try_from(num("cpu")?).unwrap_or(u32::MAX),
+            "io" => orch.io_units = u32::try_from(num("io")?).unwrap_or(u32::MAX),
+            "est-bytes" => orch.est_bytes = num("est-bytes")?,
+            "est-secs" => orch.est_secs = num("est-secs")?,
+            other => {
+                return invalid(format!(
+                    "unknown orchestration key {other:?} (want after:, group:, priority:, cpu:, io:, est-bytes:, est-secs:)"
+                ));
+            }
+        }
+    }
+    // Shape validation without a job id (self-dependency is
+    // checked again in to_job against the real id).
+    orch.validate("").map_err(crate::BackupError::Invalid)?;
+    Ok(orch)
 }
 
 fn load_or_empty(path: &Path) -> Result<Vec<BackupJob>> {
@@ -462,6 +587,18 @@ mod tests {
     }
 
     #[test]
+    fn signing_key_custody_survives_draft_round_trip() {
+        let dir = temp_dir("signing-carry");
+        let mut job = BackupJob::new("Docs", vec![dir.join("src")], dir.join("dest"));
+        job.signing_key_file = Some(dir.join("seed.txt"));
+        let draft = JobDraft::from_job(&job);
+        assert_eq!(draft.signing_key_file, job.signing_key_file);
+        let back = draft.to_job(&[]).unwrap();
+        assert_eq!(back.signing_key_file, job.signing_key_file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn malformed_existing_file_is_never_clobbered() {
         let dir = temp_dir("malformed");
         let path = dir.join("jobs.txt");
@@ -538,5 +675,25 @@ mod tests {
         d = draft(&dir, "Docs");
         d.excludes = vec!["[unclosed".into()];
         assert!(d.to_job(&[]).is_err(), "malformed exclude named");
+    }
+
+    #[test]
+    fn orchestration_text_round_trips_and_refuses_bad_input() {
+        let orch = parse_orchestration_text(
+            "after:docs,photos group:heavy priority:5 cpu:2 io:3 est-bytes:1024 est-secs:60",
+        )
+        .unwrap();
+        assert_eq!(orch.depends_on, vec!["docs", "photos"]);
+        assert_eq!(orch.exclusive_group.as_deref(), Some("heavy"));
+        assert_eq!(orch.priority, 5);
+        assert_eq!((orch.cpu_units, orch.io_units), (2, 3));
+        assert_eq!((orch.est_bytes, orch.est_secs), (1024, 60));
+        assert_eq!(parse_orchestration_text(&orchestration_text(&orch)).unwrap(), orch);
+        assert_eq!(orchestration_text(&Default::default()), "");
+        assert!(parse_orchestration_text("").unwrap().is_default());
+        for bad in ["after:", "group:", "cpu:0", "cpu:99999", "priority:99999",
+                    "bogus:1", "cpu:2 cpu:3", "after:docs,docs", "nocolon"] {
+            assert!(parse_orchestration_text(bad).is_err(), "{bad}");
+        }
     }
 }

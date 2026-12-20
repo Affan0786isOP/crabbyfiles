@@ -1384,6 +1384,8 @@ mod tests {
             list_id: None,
             auto_submitted: None,
             authentication: None,
+            autocrypt: None,
+            autocrypt_gossip: Vec::new(),
         }
     }
 

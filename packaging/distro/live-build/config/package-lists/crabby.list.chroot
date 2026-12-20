@@ -7,6 +7,16 @@ xserver-xorg-input-all
 x11-xserver-utils
 openbox
 lightdm
+# Greeter pinned explicitly: lightdm alone only Recommends a
+# greeter, and live-build may not install Recommends -- without
+# this the display manager could come up with no login screen.
+lightdm-gtk-greeter
+# Polkit authentication agent: polkitd+pkexec (below) can only
+# prompt if an agent runs in the session; without one auth_admin
+# requests fail silently. lxpolkit is the small X11/GTK agent
+# (mate-polkit would pull in MATE libraries for no gain here);
+# the Openbox autostarts launch it.
+lxpolkit
 network-manager
 dbus-x11
 libx11-6
@@ -52,3 +62,80 @@ pipewire-pulse
 pipewire-alsa
 wireplumber
 alsa-utils
+# Privilege + install execution: the helper polkit policy is
+# staged in the image and helper_client pins /usr/bin/pkexec,
+# but neither the daemon nor pkexec shipped -- the auth_admin
+# prompt could never appear. cryptsetup is the LUKS tool the
+# installer/persistence plans name; efibootmgr is the argv
+# configgen generates; the bootloader packages match the three
+# choices the installer offers (GRUB UEFI/BIOS, systemd-boot);
+# dosfstools formats the ESP, e2fsprogs/btrfs-progs the two
+# RootFs choices. Presence only: real execution stays refused
+# until gates 3/5, function on hardware is unverified.
+polkitd
+pkexec
+cryptsetup
+efibootmgr
+grub-efi-amd64
+grub-pc
+systemd-boot-efi
+dosfstools
+e2fsprogs
+btrfs-progs
+# Update rollback: crabby-update apply requires a configured
+# snapshot tool (snapper or timeshift) or an explicit
+# --i-understand-no-snapshot override; shipping neither made
+# the override the only path. Configuration (snapper config /
+# timeshift.json) is installer/first-boot work still owed --
+# presence only, no snapshot has been taken or restored.
+snapper
+timeshift
+# Settings/quick-settings userspace the suite invokes by name:
+# pactl (quicksettings audio), udisksctl (disk manager mount
+# plans), upower (battery detail), rfkill (wifi/bluetooth
+# toggles), brightnessctl (brightness). nmcli/bluetoothctl/
+# wpctl/xrandr already ship via network-manager/bluez/
+# wireplumber/x11-xserver-utils above.
+pulseaudio-utils
+udisks2
+upower
+rfkill
+brightnessctl
+# Locale/keyboard/timezone application: first-boot and Settings
+# apply language, keymap and timezone choices through
+# localectl/timedatectl, which need locale data, keymap
+# configuration and tzdata behind them.
+locales
+keyboard-configuration
+console-setup
+tzdata
+# Suite-invoked session tools (Settings/quick-settings/shell call
+# these by name; absent, the feature dead-ends): gsettings/gio
+# (libglib2.0-bin) with the schemas + dconf service behind them,
+# setxkbmap (x11-xkb-utils) for keyboard layout apply,
+# xdg-user-dirs for home folder creation, power-profiles-daemon
+# for power mode, CUPS client+server for printing, notify-send
+# (libnotify-bin) for shell notifications.
+libglib2.0-bin
+gsettings-desktop-schemas
+dconf-service
+x11-xkb-utils
+xdg-user-dirs
+power-profiles-daemon
+cups-client
+cups
+libnotify-bin
+# Filesystem tools for the disk manager / removable media:
+# exFAT, XFS and NTFS volumes must mount/format/check. (The
+# installer's root-filesystem choices stay ext4/btrfs; xfsprogs
+# is for managing existing XFS volumes, not a root choice.)
+exfatprogs
+xfsprogs
+ntfs-3g
+# Time sync: systemd-timesyncd is split out of systemd in trixie;
+# without it the clock never NTP-syncs.
+systemd-timesyncd
+# Emoji + CJK coverage: DejaVu/Noto core have neither colour
+# emoji nor CJK glyphs, so chat/web content would tofu.
+fonts-noto-color-emoji
+fonts-noto-cjk

@@ -167,3 +167,34 @@ tokens live in the OS keychain; access tokens stay in memory.
   Agent facade: `assess_message_safety` (read, audited; body
   links only with the body grant). GUI banner wiring in the
   reading pane is owed.
+- **IMAP quota** (`src/quota.rs`, Leap-15): RFC 2087 with
+  RFC 9208 `QUOTA=RES-*` capabilities. Bounded no-panic
+  `QUOTAROOT`/`QUOTA` parsing (unknown resources preserved,
+  malformed lines refused whole), pressure classification
+  (warning 80%, critical 95%, over), headroom/reclaim math
+  (`STORAGE` KiB; `MESSAGE`/`MAILBOX` counts; other units
+  never guessed), validated `SETQUOTA`. Client verbs
+  `get_quota_root`/`get_quota`/`set_quota` refuse locally
+  when quota is known unadvertised; server refusals surface.
+  Sync refreshes the INBOX root best-effort when advertised
+  and persists snapshots (stale after 24h); a quota failure
+  is reported and never fails sync. Agent facade:
+  `mailbox_quota` (read, audited; empty means unknown, never
+  assumed ok; no live fetch). No real-server proof or GUI
+  quota surface yet.
+- **CardDAV sync planning** (`src/carddav.rs`): RFC 6352
+  discovery builders + bounded multistatus parser (DOCTYPE
+  refused), RFC 6578 sync-collection / multiget / query
+  REPORT builders, conditional PUT/DELETE (`If-None-Match` /
+  `If-Match`) as host-transported `DavRequest` data with no
+  credentials, persisted sync state (token/ctag/href/ETag/base
+  hash), and a three-way planner (deletes opt-in only,
+  incremental absence is not deletion, both-sides edits
+  conflict). Downloaded cards apply with duplicate-e-mail
+  refusal. No transport/auth/GUI or real-server proof yet.
+
+DSN/MDN: `crates/crabby-mail/src/dsn.rs` parses RFC 3464 delivery-status and RFC 3798 disposition notifications (bounded) and plans follow-ups against the sent set; permanent failures are never auto-resent and delayed notices are never final. Library/planner only; GUI surface and real-server proof owed.
+
+ARC: `crates/crabby-mail/src/arc.rs` parses RFC 8617 ARC header sets (AAR/AMS/ARC-Seal) and validates chain structure (instance sequencing, complete sets, cv= progression, From signed); trust and sealing planners are advisory only. No cryptographic signature verification, DNS, GUI banner, or real-server proof yet; a structurally valid chain is never treated as authenticated.
+
+JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client planning layer (session/capability negotiation with https-only credential-free endpoints, method-call request/response with result references, /get /changes /query /set planners, Email/Mailbox/Thread/Identity parsing with keyword<->flag mapping preserving unknown keywords, EmailSubmission and VacationResponse plans, blob/event-source URL templates, StateChange + sync-round planning, push-subscription and SearchSnippet plans). Planner/parser only: no transport, credentials, GUI account type, or real JMAP server proof yet.

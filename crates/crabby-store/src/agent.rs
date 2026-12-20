@@ -26,28 +26,36 @@
 //!   closed instead of silently bypassing the publisher's
 //!   staging. Fresh installs are not rollout-gated, matching
 //!   the GUI (the wave stages update offers).
-//! - Honest scope: this drives the install *state machine*
-//!   after real signature/hash verification. There is still
-//!   no network downloader or on-disk installer in P1, and
-//!   audit entries say so; wiring staged install must keep
-//!   this verification order (manifest -> artifact -> install).
+//! - Honest scope: the in-memory verbs drive the install
+//!   *state machine* after real signature/hash verification.
+//!   Leap-25 adds home-bound on-disk batch verbs
+//!   (`install_batch_on_disk`, `uninstall_batch_on_disk`, and
+//!   their journal-recovery companions) for hosts that supply
+//!   a store home via [`AgentApi::with_store_home`]: they run
+//!   the same journaled executors as the CLI, under the same
+//!   gate/confirmation/audit, and refuse without a home (and,
+//!   for installs, without a verified manifest). There is
+//!   still no network downloader in this facade; artifact
+//!   files are host-supplied paths the executor re-hashes.
 //!
 //! Library facade only, not a network service / MCP endpoint.
 //! A future MCP transport must authenticate the caller and map
 //! tools onto these methods, not bypass them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::channels::{Channel, UpdatePolicy, VersionHistory};
 use crate::deps::{
-    merge_relations, relations_from_manifest, resolve_install, signed_install_blockers,
-    AppRelations, ResolutionPlan,
+    merge_ranged_relations, merge_relations, plan_uninstall, relations_from_manifest,
+    resolve_install_full, signed_install_blockers, AppRelations, FullResolutionPlan,
+    ResolutionPlan, UninstallPlan, UninstallPolicy,
 };
 use crate::entitlement::{
     plan_update_access, resolve_channel, ChannelOffer, ChannelResolution, UpdateAccessInput,
     UpdateAccessPlan,
 };
 use crate::offline_bundle::{plan_offline_bundle, BundlePolicy, OfflineBundlePlan};
+use crate::remote::RemoteConfig;
 use crate::rollout_plan::{
     device_wave_decision, plan_channel_promotion, plan_rollout, DeviceWave, PromotionFacts,
     PromotionGate, PromotionPlan, RolloutPlan, RolloutSchedule, WaveOutcomes,
@@ -60,11 +68,13 @@ use crate::update_plan::{
     build_update_plan, channel_switch_report, plan_rollback_detailed, ChannelSwitchReport,
     DetailedRollbackPlan, MigrationFlags, RetentionPolicy, RollbackRequest, UpdatePlan,
 };
+use crate::version_range::{ranged_relations_from_manifest, OptionalPolicy, RangedRelation};
 use crate::{
     apply_update_offers, assess_manifest_freshness, build_install_plan, builtin_catalog,
-    check_updates, generated_at_epoch, load_signed_manifest_file, merge_remote_catalog,
-    rollout_bucket, verify_artifact, Catalog, InstallState, Manifest, ManifestFreshness, Store,
-    StoreEvent, UpdateOffer,
+    check_updates, execute_install_batch, execute_uninstall_batch, generated_at_epoch,
+    load_signed_manifest_file, load_state, merge_remote_catalog, recover_install_batch,
+    recover_uninstalls, rollout_bucket, verify_artifact, Catalog, InstallBatchReport, InstallState,
+    Manifest, ManifestFreshness, Store, StoreEvent, UninstallExecReport, UpdateOffer,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -167,6 +177,64 @@ pub struct HealthView {
     pub blockers: Vec<String>,
 }
 
+/// Remote manifest configuration status (Leap-18).
+/// Read-only and network-free: it reports what the host
+/// configured (primary, mirrors, source label) and the
+/// honest blockers, never a guessed production server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteStatusView {
+    pub configured: bool,
+    pub source_label: Option<String>,
+    pub manifest_url: Option<String>,
+    pub mirror_urls: Vec<String>,
+    pub pinned_key_configured: bool,
+    pub blockers: Vec<String>,
+}
+
+/// Outcome of a batch install (Leap-21): the unified
+/// resolution plan that was executed, what actually
+/// installed (dependencies first), what was already
+/// satisfied, and the verified byte total. Skipped
+/// recommendations/optionals ride in `plan.skipped`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchInstallReport {
+    pub plan: FullResolutionPlan,
+    pub installed: Vec<(String, String)>,
+    pub already_satisfied: Vec<String>,
+    pub total_bytes: u64,
+}
+
+impl BatchInstallReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "batch install: {} installed ({} verified byte(s)), {} already satisfied, {} skipped",
+            self.installed.len(),
+            self.total_bytes,
+            self.already_satisfied.len(),
+            self.plan.skipped.len()
+        )
+    }
+}
+
+/// Result of a batch uninstall (Leap-22).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchUninstallReport {
+    pub plan: UninstallPlan,
+    /// (app_id, version) actually removed, in removal order.
+    pub removed: Vec<(String, String)>,
+}
+
+impl BatchUninstallReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "batch uninstall: {} removed, {} warning(s), {} orphan(s) kept",
+            self.removed.len(),
+            self.plan.warnings.len(),
+            self.plan.kept_orphans.len()
+        )
+    }
+}
+
 pub struct AgentApi {
     pub catalog: Catalog,
     pub store: Store,
@@ -184,6 +252,13 @@ pub struct AgentApi {
     /// Host-supplied persisted activity journal (read-only
     /// here; the GUI/state layer records it).
     journal: Vec<crate::JournalEntry>,
+    /// Host-supplied remote manifest config (Leap-18);
+    /// `None` = no remote store configured (shipped state).
+    remote_config: Option<RemoteConfig>,
+    /// Host-supplied store home for the on-disk batch verbs
+    /// (Leap-25); `None` = those verbs refuse, in-memory
+    /// verbs unaffected.
+    store_home: Option<PathBuf>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
@@ -203,6 +278,8 @@ impl AgentApi {
             verified_manifest: None,
             device_id: String::new(),
             journal: Vec::new(),
+            remote_config: None,
+            store_home: None,
             permissions,
             audit: Vec::new(),
         }
@@ -222,6 +299,103 @@ impl AgentApi {
             String::new()
         };
         self
+    }
+
+    /// Supply the host-resolved remote manifest config for
+    /// the `remote_status` read verb. The facade itself
+    /// never fetches: update checks stay with the host's
+    /// gated path (`check_remote_updates_gated_report`).
+    pub fn with_remote_config(mut self, config: Option<RemoteConfig>) -> Self {
+        self.remote_config = config;
+        self
+    }
+
+    /// Supply the store home the on-disk batch verbs operate
+    /// on (Leap-25): the same directory the GUI/CLI persist
+    /// state and journals in. Without it those verbs refuse;
+    /// nothing here creates the directory implicitly beyond
+    /// what the journaled executors themselves do.
+    pub fn with_store_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.store_home = Some(home.into());
+        self
+    }
+
+    /// Whether a store home is configured (approver display).
+    pub fn has_store_home(&self) -> bool {
+        self.store_home.is_some()
+    }
+
+    /// Re-read persisted installed state into the in-memory
+    /// state machine after an on-disk verb: disk is the truth
+    /// once the journaled executor has run. Transient states
+    /// (downloading etc.) do not survive a sync.
+    fn sync_installed_from_disk(&mut self) {
+        if let Some(home) = &self.store_home {
+            if let Ok(state) = load_state(home) {
+                let mut store = Store::new();
+                if let Some(state) = state {
+                    for (id, version) in &state.installed {
+                        store.set_installed(id, version.clone());
+                    }
+                }
+                self.store = store;
+            }
+        }
+    }
+
+    /// Remote configuration status (Leap-18). Read-only,
+    /// audited, no network.
+    pub fn remote_status(&mut self, now: i64) -> Result<RemoteStatusView, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "remote_status",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let mut blockers = Vec::new();
+        if self.pinned_key.is_none() {
+            blockers.push(
+                "no pinned signing key configured by host (no production key exists yet)".into(),
+            );
+        }
+        let view = match &self.remote_config {
+            Some(config) => RemoteStatusView {
+                configured: true,
+                source_label: Some(config.source_label.clone()),
+                manifest_url: Some(config.manifest_url.clone()),
+                mirror_urls: config.mirror_urls.clone(),
+                pinned_key_configured: self.pinned_key.is_some(),
+                blockers,
+            },
+            None => {
+                blockers
+                    .push("no remote store configured (no server or pinned signing key)".into());
+                RemoteStatusView {
+                    configured: false,
+                    source_label: None,
+                    manifest_url: None,
+                    mirror_urls: Vec::new(),
+                    pinned_key_configured: self.pinned_key.is_some(),
+                    blockers,
+                }
+            }
+        };
+        self.log(
+            now,
+            "remote_status",
+            format!(
+                "configured={} mirrors={}",
+                view.configured,
+                view.mirror_urls.len()
+            ),
+            true,
+            "read-only; no network fetch",
+        );
+        Ok(view)
     }
 
     /// Supply the persisted activity journal for the `history`
@@ -651,6 +825,27 @@ impl AgentApi {
         relations: &[AppRelations],
         now: i64,
     ) -> Result<ResolutionPlan, String> {
+        Ok(self
+            .resolve_plan_full(requested, relations, &[], &OptionalPolicy::new(), now)?
+            .plan)
+    }
+
+    /// Leap-20 unified resolution: like [`Self::resolve_plan`]
+    /// plus signed ranged relations from the verified manifest
+    /// (required ranges pull/block, recommended included when
+    /// clean, optional only on `policy` opt-in, budget drops
+    /// optional then recommended). Caller `ranged` relations
+    /// may add/tighten, never drop/weaken signed ones. The
+    /// returned plan names every skipped recommendation.
+    /// Read-only; audited; plan only.
+    pub fn resolve_plan_full(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+        policy: &OptionalPolicy,
+        now: i64,
+    ) -> Result<FullResolutionPlan, String> {
         if !self.permissions.can_read {
             self.log(
                 now,
@@ -663,6 +858,7 @@ impl AgentApi {
         }
         if requested.len() > crate::deps::MAX_RESOLVE_APPS
             || relations.len() > crate::deps::MAX_RELATIONS
+            || ranged.len() > crate::version_range::MAX_OPTIONAL_RELATIONS
         {
             self.log(
                 now,
@@ -703,7 +899,21 @@ impl AgentApi {
             .map(relations_from_manifest)
             .unwrap_or_default();
         let merged = merge_relations(&signed_relations, relations);
-        let mut plan = resolve_install(requested, &merged, &offered, &installed);
+        let signed_ranged = self
+            .verified_manifest
+            .as_ref()
+            .map(ranged_relations_from_manifest)
+            .unwrap_or_default();
+        let merged_ranged = merge_ranged_relations(&signed_ranged, ranged);
+        let mut full = resolve_install_full(
+            requested,
+            &merged,
+            &merged_ranged,
+            &offered,
+            &installed,
+            policy,
+        );
+        let plan = &mut full.plan;
         if let Some(blocker) = manifest_blocker {
             // An all-satisfied plan needs no offered bytes, so
             // the missing manifest only blocks when something
@@ -731,7 +941,7 @@ impl AgentApi {
             plan.can_proceed(),
             "plan only; nothing downloaded, installed or removed",
         );
-        Ok(plan)
+        Ok(full)
     }
 
     /// Unified update plan (Leap-10): channel/pin/skip/hold/
@@ -1286,6 +1496,42 @@ impl AgentApi {
         Ok(probe)
     }
 
+    /// Preview importing a portability bundle against the
+    /// persisted state in the host-configured store home.
+    /// Plan only: applying stays with the user/CLI `--apply`,
+    /// so an agent can never silently replace store state.
+    pub fn import_preview(
+        &mut self,
+        bundle_text: &str,
+        policy: crate::ImportPolicy,
+        now: i64,
+    ) -> Result<crate::ImportPreview, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read".into());
+        }
+        let Some(home) = self.store_home.clone() else {
+            self.log(
+                now,
+                "import_preview",
+                "refused: no store home".into(),
+                false,
+                "no state changed",
+            );
+            return Err("refused: no store home configured by host".into());
+        };
+        let current = load_state(&home)?.unwrap_or_default();
+        let bundle = crate::parse_bundle(bundle_text)?;
+        let preview = crate::preview_import(&current, &bundle, policy);
+        self.log(
+            now,
+            "import_preview",
+            preview.summary(),
+            true,
+            "read-only preview; nothing applied",
+        );
+        Ok(preview)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -1302,6 +1548,15 @@ impl AgentApi {
             "allowed".to_string()
         };
         let control_allowed = self.permissions.can_control && self.pinned_key.is_some();
+        let disk_reason = if !self.permissions.can_control {
+            "permission denied: agent has read-only access".to_string()
+        } else if self.store_home.is_none() {
+            "refused: no store home configured by host".to_string()
+        } else if self.permissions.require_confirmation {
+            "allowed with explicit confirmation".to_string()
+        } else {
+            "allowed".to_string()
+        };
         let mk = |name, description, allowed, confirmation, reason: String| ActionInfo {
             name,
             description,
@@ -1355,6 +1610,13 @@ impl AgentApi {
             mk(
                 "health",
                 "Aggregate store health: counts, manifest state, blockers",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "remote_status",
+                "Remote manifest config: primary, mirrors, source label, blockers (no network)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -1416,6 +1678,17 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             mk(
+                "import_preview",
+                "Preview a state portability bundle import (plan only, never applies)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
                 "resolve_plan",
                 "Dependency/conflict resolution over signed manifest relations plus caller additions (plan only)",
                 self.permissions.can_read,
@@ -1441,7 +1714,7 @@ impl AgentApi {
                 "Detailed rollback plan with retention/migration gates and confirmation fingerprint (preview only)",
                 self.permissions.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
             ),
             mk(
                 "load_manifest",
@@ -1458,8 +1731,75 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "install_batch",
+                "Batch install/update in dependency order over the unified resolver (all artifacts pre-verified; nothing installs on a bad batch)",
+                control_allowed,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "uninstall_plan",
+                "Dependency-aware removal plan: dependents block or cascade, orphans named; removes nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "uninstall_batch",
+                "Batch uninstall in dependents-first order over the uninstall plan (preflighted; blocked plan removes nothing)",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                if !self.permissions.can_control {
+                    "permission denied: agent has read-only access".into()
+                } else if self.permissions.require_confirmation {
+                    "allowed with explicit confirmation".into()
+                } else {
+                    "allowed".into()
+                },
+            ),
+            mk(
+                "install_batch_on_disk",
+                "Journaled on-disk batch install from host-supplied artifact files (needs store home + verified manifest)",
+                control_allowed && self.store_home.is_some() && self.verified_manifest.is_some(),
+                self.permissions.require_confirmation,
+                if !self.permissions.can_control {
+                    "permission denied: agent has read-only access".into()
+                } else if self.pinned_key.is_none() {
+                    "permission denied: no pinned signing key configured by host".into()
+                } else if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else if self.verified_manifest.is_none() {
+                    "refused: no verified manifest loaded".into()
+                } else if self.permissions.require_confirmation {
+                    "allowed with explicit confirmation".into()
+                } else {
+                    "allowed".into()
+                },
+            ),
+            mk(
+                "recover_install_batch_on_disk",
+                "Roll an interrupted on-disk install batch forward/back from its journal (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "uninstall_batch_on_disk",
+                "Journaled on-disk batch uninstall, dependents-first (needs store home; no signing key: it removes, never trusts new bytes)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "recover_uninstalls_on_disk",
+                "Finish an interrupted on-disk uninstall batch from its journal (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason,
+            ),
+            mk(
                 "uninstall",
-                "Uninstall an app (state machine)",
+                "Uninstall an app (state machine; refuses while installed dependents require it)",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 // Uninstall needs no signing key: it removes, it
@@ -1811,6 +2151,627 @@ impl AgentApi {
         Ok(state)
     }
 
+    /// Batch install/update (Leap-21): execute the unified
+    /// resolver's plan instead of only printing it. The
+    /// whole batch is preflighted before anything installs
+    /// — resolution must proceed, every non-satisfied app
+    /// needs exactly one artifact whose size+SHA-256 verify
+    /// against the signed manifest, no revoked/expired/
+    /// downgrade/rollout-deferred entry, no extra or
+    /// duplicate artifacts — so a bad artifact late in the
+    /// order cannot strand earlier installs. Execution then
+    /// installs dependencies first through [`Self::install`]
+    /// (each step re-checks signed relations against the
+    /// now-installed set). Already-satisfied apps need no
+    /// artifact. Control + confirmation, audited as
+    /// `install_batch` plus each `install`.
+    pub fn install_batch(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+        policy: &OptionalPolicy,
+        artifacts: &[(String, Vec<u8>)],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<BatchInstallReport, String> {
+        self.gate("install_batch", confirmed, now)?;
+        let refuse = |api: &mut Self, detail: String| -> String {
+            api.log(
+                now,
+                "install_batch",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            detail
+        };
+        if artifacts.len() > crate::deps::MAX_RESOLVE_APPS {
+            return Err(refuse(
+                self,
+                format!(
+                    "refused: {} artifacts over the {} cap",
+                    artifacts.len(),
+                    crate::deps::MAX_RESOLVE_APPS
+                ),
+            ));
+        }
+        let full = match self.resolve_plan_full(requested, relations, ranged, policy, now) {
+            Ok(full) => full,
+            Err(e) => return Err(refuse(self, format!("refused: {e}"))),
+        };
+        if !full.can_proceed() {
+            return Err(refuse(
+                self,
+                format!(
+                    "refused: resolution blocked: {}",
+                    full.plan.blockers.join("; ")
+                ),
+            ));
+        }
+        // Artifact map: duplicates and extras refuse.
+        let mut by_id: std::collections::BTreeMap<&str, &[u8]> = std::collections::BTreeMap::new();
+        for (app_id, bytes) in artifacts {
+            if by_id.insert(app_id.as_str(), bytes.as_slice()).is_some() {
+                return Err(refuse(
+                    self,
+                    format!("refused: duplicate artifact for {app_id:?}"),
+                ));
+            }
+        }
+        let wanted: std::collections::BTreeSet<&str> = full
+            .plan
+            .ordered
+            .iter()
+            .filter(|a| a.action != crate::ResolveAction::AlreadySatisfied)
+            .map(|a| a.app_id.as_str())
+            .collect();
+        for app_id in by_id.keys() {
+            if !wanted.contains(app_id) {
+                return Err(refuse(
+                    self,
+                    format!(
+                        "refused: artifact for {app_id:?} is not needed by the plan (unknown, satisfied, or skipped)"
+                    ),
+                ));
+            }
+        }
+        // Preflight every install step against the signed
+        // manifest before the first state change.
+        let Some(manifest) = self.verified_manifest.clone() else {
+            return Err(refuse(self, "refused: no verified manifest loaded".into()));
+        };
+        if let ManifestFreshness::Expired { .. } =
+            assess_manifest_freshness(&manifest, now, None, i64::MAX / 2)
+        {
+            return Err(refuse(
+                self,
+                "refused: accepted manifest is past its publisher-signed expiry; load a fresh manifest".into(),
+            ));
+        }
+        let mut total_bytes = 0u64;
+        for app in &full.plan.ordered {
+            if app.action == crate::ResolveAction::AlreadySatisfied {
+                continue;
+            }
+            if self.catalog.get(&app.app_id).is_none() {
+                return Err(refuse(
+                    self,
+                    format!("refused: {:?} is not in the catalog", app.app_id),
+                ));
+            }
+            let Some(entry) = manifest.entry(&app.app_id) else {
+                return Err(refuse(
+                    self,
+                    format!("refused: no manifest entry for {:?}", app.app_id),
+                ));
+            };
+            if entry.version != app.version {
+                return Err(refuse(
+                    self,
+                    format!(
+                        "refused: plan version {} for {} does not match signed entry {}",
+                        app.version, app.app_id, entry.version
+                    ),
+                ));
+            }
+            if let Some(r) = entry.revocation(&entry.version) {
+                return Err(refuse(
+                    self,
+                    format!(
+                        "refused: {} v{} was revoked by the publisher ({})",
+                        app.app_id, entry.version, r.reason
+                    ),
+                ));
+            }
+            if let Some(installed) = self.store.state(&app.app_id).installed_version().cloned() {
+                if entry.version <= installed {
+                    return Err(refuse(
+                        self,
+                        format!(
+                            "refused: manifest version {} is not newer than installed {installed} for {} (no downgrade/reinstall)",
+                            entry.version, app.app_id
+                        ),
+                    ));
+                }
+                if let Some(reason) =
+                    self.rollout_deferral(&manifest, &app.app_id, Some(&installed))
+                {
+                    return Err(refuse(self, format!("refused: {reason}")));
+                }
+            }
+            let Some(bytes) = by_id.get(app.app_id.as_str()) else {
+                return Err(refuse(
+                    self,
+                    format!("refused: no artifact supplied for {:?}", app.app_id),
+                ));
+            };
+            if !verify_artifact(bytes, entry) {
+                return Err(refuse(
+                    self,
+                    format!(
+                        "refused: artifact for {:?} failed size/SHA-256 verification against signed manifest; nothing installed",
+                        app.app_id
+                    ),
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(entry.size_bytes);
+        }
+        // Execute in resolver order (dependencies first).
+        let mut installed = Vec::new();
+        let mut already_satisfied = Vec::new();
+        for app in &full.plan.ordered {
+            if app.action == crate::ResolveAction::AlreadySatisfied {
+                already_satisfied.push(app.app_id.clone());
+                continue;
+            }
+            let bytes = by_id[app.app_id.as_str()].to_vec();
+            match self.install(&app.app_id, &bytes, true, now) {
+                Ok(state) => installed.push((
+                    app.app_id.clone(),
+                    state
+                        .installed_version()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| app.version.to_string()),
+                )),
+                Err(e) => {
+                    let done: Vec<String> = installed
+                        .iter()
+                        .map(|(id, v)| format!("{id} {v}"))
+                        .collect();
+                    let detail = format!(
+                        "batch stopped at {}: {e}; already installed in this batch: [{}]",
+                        app.app_id,
+                        done.join(", ")
+                    );
+                    self.log(
+                        now,
+                        "install_batch",
+                        detail.clone(),
+                        false,
+                        "uninstall completed apps to undo; preflight makes this a state-machine refusal, not a verification failure",
+                    );
+                    return Err(detail);
+                }
+            }
+        }
+        let report = BatchInstallReport {
+            plan: full,
+            installed,
+            already_satisfied,
+            total_bytes,
+        };
+        self.log(
+            now,
+            "install_batch",
+            report.summary(),
+            true,
+            "uninstall each app to undo",
+        );
+        Ok(report)
+    }
+
+    /// Relations for uninstall planning: signed (from the
+    /// verified manifest, when loaded) merged with caller
+    /// relations, union-style like resolution. Without a
+    /// verified manifest only caller relations are known and
+    /// the plan says so via the audit detail at the call site.
+    fn uninstall_relations(
+        &self,
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+    ) -> (Vec<AppRelations>, Vec<RangedRelation>) {
+        let signed = self
+            .verified_manifest
+            .as_ref()
+            .map(relations_from_manifest)
+            .unwrap_or_default();
+        let signed_ranged = self
+            .verified_manifest
+            .as_ref()
+            .map(ranged_relations_from_manifest)
+            .unwrap_or_default();
+        (
+            merge_relations(&signed, relations),
+            merge_ranged_relations(&signed_ranged, ranged),
+        )
+    }
+
+    fn installed_pairs(&self) -> Vec<(String, crate::Version)> {
+        self.store
+            .installed()
+            .into_iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Dependency-aware uninstall plan (Leap-22). Read-only;
+    /// audited; removes nothing. Signed relations from the
+    /// verified manifest always apply; caller relations may
+    /// add/tighten, never weaken.
+    pub fn uninstall_plan(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+        policy: &UninstallPolicy,
+        now: i64,
+    ) -> Result<UninstallPlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "uninstall_plan",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (relations, ranged) = self.uninstall_relations(relations, ranged);
+        let plan = plan_uninstall(
+            requested,
+            &self.installed_pairs(),
+            &relations,
+            &ranged,
+            policy,
+        );
+        self.log(
+            now,
+            "uninstall_plan",
+            format!(
+                "{}{}",
+                plan.summary(),
+                if self.verified_manifest.is_none() {
+                    " (no verified manifest: signed relations unknown, caller relations only)"
+                } else {
+                    ""
+                }
+            ),
+            true,
+            "plan only; nothing removed",
+        );
+        Ok(plan)
+    }
+
+    /// Batch uninstall (Leap-22): execute the uninstall plan
+    /// dependents-first. The whole batch is preflighted
+    /// before any state change — plan must proceed, every
+    /// app in the catalog and currently installed at the
+    /// planned version — so a blocked plan removes nothing.
+    /// Control + confirmation, audited as `uninstall_batch`
+    /// plus each `uninstall`.
+    pub fn uninstall_batch(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+        policy: &UninstallPolicy,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<BatchUninstallReport, String> {
+        self.gate("uninstall_batch", confirmed, now)?;
+        let refuse = |api: &mut Self, detail: String| -> String {
+            api.log(
+                now,
+                "uninstall_batch",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            detail
+        };
+        let (relations, ranged) = self.uninstall_relations(relations, ranged);
+        let plan = plan_uninstall(
+            requested,
+            &self.installed_pairs(),
+            &relations,
+            &ranged,
+            policy,
+        );
+        if !plan.can_proceed() {
+            return Err(refuse(
+                self,
+                format!("refused: {}", plan.blockers.join("; ")),
+            ));
+        }
+        for app in &plan.ordered {
+            if self.catalog.get(&app.app_id).is_none() {
+                return Err(refuse(
+                    self,
+                    format!("refused: {:?} is not in the catalog", app.app_id),
+                ));
+            }
+            match self.store.state(&app.app_id).installed_version() {
+                Some(v) if *v == app.version => {}
+                Some(v) => {
+                    return Err(refuse(
+                        self,
+                        format!(
+                            "refused: {} installed version {v} changed since planning ({})",
+                            app.app_id, app.version
+                        ),
+                    ))
+                }
+                None => {
+                    return Err(refuse(
+                        self,
+                        format!("refused: {} is not installed", app.app_id),
+                    ))
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for app in &plan.ordered {
+            match self.uninstall(&app.app_id, true, now) {
+                Ok(_) => removed.push((app.app_id.clone(), app.version.to_string())),
+                Err(e) => {
+                    let done: Vec<String> =
+                        removed.iter().map(|(id, v)| format!("{id} {v}")).collect();
+                    let detail = format!(
+                        "batch stopped at {}: {e}; already removed in this batch: [{}]",
+                        app.app_id,
+                        done.join(", ")
+                    );
+                    self.log(
+                        now,
+                        "uninstall_batch",
+                        detail.clone(),
+                        false,
+                        "reinstall removed apps from a verified manifest to undo",
+                    );
+                    return Err(detail);
+                }
+            }
+        }
+        let report = BatchUninstallReport { plan, removed };
+        self.log(
+            now,
+            "uninstall_batch",
+            report.summary(),
+            true,
+            "reinstall from a verified manifest to undo",
+        );
+        Ok(report)
+    }
+
+    /// Journaled on-disk batch install (Leap-25): the CLI
+    /// executor under this facade's gate/confirmation/audit.
+    /// Artifact *files* are host-supplied paths; the executor
+    /// re-hashes every one against the verified manifest
+    /// before anything lands, and a pending journal of any
+    /// kind refuses. Signed relations from the verified
+    /// manifest always apply; caller relations may add or
+    /// tighten, never weaken (same merge as the CLI).
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_batch_on_disk(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+        policy: &OptionalPolicy,
+        artifacts: &[(String, PathBuf)],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<InstallBatchReport, String> {
+        self.gate("install_batch_on_disk", confirmed, now)?;
+        let refuse = |api: &mut Self, detail: String| -> String {
+            api.log(
+                now,
+                "install_batch_on_disk",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            detail
+        };
+        let Some(home) = self.store_home.clone() else {
+            return Err(refuse(
+                self,
+                "refused: no store home configured by host".into(),
+            ));
+        };
+        let Some(manifest) = self.verified_manifest.clone() else {
+            return Err(refuse(self, "refused: no verified manifest loaded".into()));
+        };
+        if let ManifestFreshness::Expired { .. } =
+            assess_manifest_freshness(&manifest, now, None, i64::MAX / 2)
+        {
+            return Err(refuse(
+                self,
+                "refused: accepted manifest is past its publisher-signed expiry; load a fresh manifest".into(),
+            ));
+        }
+        // Leap-26: a partial staged-rollout wave refuses here.
+        // Wave bucketing gates updates (fresh installs are not
+        // wave-gated in `install`), and a batch can mix both;
+        // the host GUI path applies the bucket, this verb waits
+        // for the full wave rather than guessing.
+        if manifest.effective_rollout_percent() < 100 {
+            return Err(refuse(
+                self,
+                "refused: manifest is at a partial staged-rollout wave; on-disk batch install waits for the full wave (host GUI path applies wave bucketing)".into(),
+            ));
+        }
+        let (relations, ranged) = self.uninstall_relations(relations, ranged);
+        match execute_install_batch(
+            &home, requested, &manifest, &relations, &ranged, policy, artifacts, now,
+        ) {
+            Ok(report) => {
+                self.sync_installed_from_disk();
+                self.log(
+                    now,
+                    "install_batch_on_disk",
+                    report.summary(),
+                    true,
+                    "uninstall the batch (on-disk verb) to undo",
+                );
+                Ok(report)
+            }
+            Err(e) => Err(refuse(self, format!("refused: {e}"))),
+        }
+    }
+
+    /// Recover an interrupted on-disk install batch from its
+    /// journal (Leap-25): recorded items roll forward,
+    /// unrecorded staged items roll back; drift refuses with
+    /// the journal kept. No journal is a clean no-op report.
+    pub fn recover_install_batch_on_disk(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<InstallBatchReport, String> {
+        self.gate("recover_install_batch_on_disk", confirmed, now)?;
+        let Some(home) = self.store_home.clone() else {
+            let detail = "refused: no store home configured by host".to_string();
+            self.log(
+                now,
+                "recover_install_batch_on_disk",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(detail);
+        };
+        match recover_install_batch(&home, now) {
+            Ok(report) => {
+                self.sync_installed_from_disk();
+                self.log(
+                    now,
+                    "recover_install_batch_on_disk",
+                    report.summary(),
+                    true,
+                    "journal already reconciled; no undo",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                let detail = format!("refused: {e}");
+                self.log(
+                    now,
+                    "recover_install_batch_on_disk",
+                    detail.clone(),
+                    false,
+                    "journal kept for a human decision",
+                );
+                Err(detail)
+            }
+        }
+    }
+
+    /// Journaled on-disk batch uninstall (Leap-25),
+    /// dependents-first under the uninstall plan; a blocked
+    /// plan removes nothing. Needs no signing key: it
+    /// removes, it never trusts new bytes. Signed relations
+    /// from any verified manifest still apply.
+    pub fn uninstall_batch_on_disk(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        ranged: &[RangedRelation],
+        policy: &UninstallPolicy,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<UninstallExecReport, String> {
+        self.gate("uninstall_batch_on_disk", confirmed, now)?;
+        let refuse = |api: &mut Self, detail: String| -> String {
+            api.log(
+                now,
+                "uninstall_batch_on_disk",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            detail
+        };
+        let Some(home) = self.store_home.clone() else {
+            return Err(refuse(
+                self,
+                "refused: no store home configured by host".into(),
+            ));
+        };
+        let (relations, ranged) = self.uninstall_relations(relations, ranged);
+        match execute_uninstall_batch(&home, requested, &relations, &ranged, policy, now) {
+            Ok(report) => {
+                self.sync_installed_from_disk();
+                self.log(
+                    now,
+                    "uninstall_batch_on_disk",
+                    report.summary(),
+                    true,
+                    "reinstall from a verified manifest to undo",
+                );
+                Ok(report)
+            }
+            Err(e) => Err(refuse(self, format!("refused: {e}"))),
+        }
+    }
+
+    /// Finish an interrupted on-disk uninstall batch from
+    /// its journal (Leap-25); drift refuses with the journal
+    /// kept. No journal is a clean no-op report.
+    pub fn recover_uninstalls_on_disk(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<UninstallExecReport, String> {
+        self.gate("recover_uninstalls_on_disk", confirmed, now)?;
+        let Some(home) = self.store_home.clone() else {
+            let detail = "refused: no store home configured by host".to_string();
+            self.log(
+                now,
+                "recover_uninstalls_on_disk",
+                detail.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(detail);
+        };
+        match recover_uninstalls(&home, now) {
+            Ok(report) => {
+                self.sync_installed_from_disk();
+                self.log(
+                    now,
+                    "recover_uninstalls_on_disk",
+                    report.summary(),
+                    true,
+                    "journal already reconciled; no undo",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                let detail = format!("refused: {e}");
+                self.log(
+                    now,
+                    "recover_uninstalls_on_disk",
+                    detail.clone(),
+                    false,
+                    "journal kept for a human decision",
+                );
+                Err(detail)
+            }
+        }
+    }
+
     pub fn uninstall(
         &mut self,
         app_id: &str,
@@ -1827,6 +2788,36 @@ impl AgentApi {
                 "no state changed",
             );
             return Err(format!("{app_id:?} is not in the catalog"));
+        }
+        // Leap-22: never strand an installed dependent. With
+        // a verified manifest loaded, signed relations decide;
+        // batch uninstall is the way to remove a set together.
+        if self.verified_manifest.is_some() {
+            let (relations, ranged) = self.uninstall_relations(&[], &[]);
+            let plan = plan_uninstall(
+                &[app_id.to_string()],
+                &self.installed_pairs(),
+                &relations,
+                &ranged,
+                &UninstallPolicy::default(),
+            );
+            let dependent_blockers: Vec<&String> = plan
+                .blockers
+                .iter()
+                .filter(|b| b.contains("requires"))
+                .collect();
+            if !dependent_blockers.is_empty() {
+                let detail = format!(
+                    "refused: {}; use uninstall_batch with cascade to remove the set",
+                    dependent_blockers
+                        .iter()
+                        .map(|b| b.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
+                self.log(now, "uninstall", detail.clone(), false, "no state changed");
+                return Err(detail);
+            }
         }
         let result = self
             .store
@@ -1887,6 +2878,7 @@ mod tests {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -2073,6 +3065,7 @@ mod tests {
                     revoked: Vec::new(),
                     depends_on: Vec::new(),
                     conflicts_with: Vec::new(),
+                    range_relations: Vec::new(),
                 }],
             };
             let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -2129,6 +3122,7 @@ mod tests {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -2175,6 +3169,7 @@ mod tests {
             revoked,
             depends_on: Vec::new(),
             conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
         };
         let write = |name: &str, rollout: Option<u8>, e: ManifestEntry| {
             let signed = SignedManifest::sign(
@@ -2292,6 +3287,7 @@ mod tests {
                     revoked: Vec::new(),
                     depends_on: Vec::new(),
                     conflicts_with: Vec::new(),
+                    range_relations: Vec::new(),
                 }],
             };
             let signed = SignedManifest::sign(manifest, &SEED).unwrap();
@@ -2365,6 +3361,7 @@ mod tests {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         };
         let path = dir.join("manifest-expiry.txt");
@@ -2652,6 +3649,7 @@ mod tests {
                     min_version: Some(Version::parse("0.9.0").unwrap()),
                 }],
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         };
         let signed = crate::SignedManifest::sign(manifest, &SEED).unwrap();
@@ -2903,5 +3901,475 @@ mod tests {
         assert!(blind
             .offline_bundle_plan(&[], &[], &BundlePolicy::default(), 1)
             .is_err());
+    }
+
+    #[test]
+    fn leap21_install_batch_preflights_and_installs_in_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-batch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let store_bytes: &[u8] = b"store-artifact-bytes-v1";
+        let files_bytes: &[u8] = b"files-artifact-bytes-v1";
+        let office_bytes: &[u8] = b"office-artifact-bytes-1";
+        let entry = |app_id: &str, bytes: &[u8]| ManifestEntry {
+            app_id: app_id.into(),
+            version: Version::parse("1.0.0").unwrap(),
+            size_bytes: bytes.len() as u64,
+            sha256_hex: crate::hex_encode(&foundation::crypto::sha256(bytes)),
+            url: format!("https://crabbyfiles.com/releases/{app_id}-1.0.0.zip"),
+            release_notes: String::new(),
+            deltas: Vec::new(),
+            security_floor: None,
+            revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
+        };
+        let mut files = entry("com.crabbyfiles.files", files_bytes);
+        files.depends_on = vec![crate::deps::Dependency {
+            app_id: "com.crabbyfiles.store".into(),
+            min_version: Some(Version::parse("0.9.0").unwrap()),
+        }];
+        files.range_relations = vec![crate::version_range::SignedRangeRelation::new(
+            "com.crabbyfiles.office",
+            crate::version_range::RelationKind::Recommended,
+            ">=1.0.0",
+        )
+        .unwrap()];
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: None,
+            entries: vec![
+                entry("com.crabbyfiles.store", store_bytes),
+                files,
+                entry("com.crabbyfiles.office", office_bytes),
+            ],
+        };
+        let signed = SignedManifest::sign(manifest, &SEED).unwrap();
+        let path = dir.join("batch-manifest.txt");
+        std::fs::write(&path, signed.to_text()).unwrap();
+        let now = 1_797_379_200 + 300;
+        let requested = vec!["com.crabbyfiles.files".to_string()];
+        let artifacts = vec![
+            ("com.crabbyfiles.files".to_string(), files_bytes.to_vec()),
+            ("com.crabbyfiles.store".to_string(), store_bytes.to_vec()),
+            ("com.crabbyfiles.office".to_string(), office_bytes.to_vec()),
+        ];
+
+        // Bad artifact late in the order: preflight refuses
+        // the whole batch, nothing installs.
+        let mut api = AgentApi::new(Some(pubkey), "stable", perms);
+        api.load_manifest(&path, true, now).unwrap();
+        let mut bad = artifacts.clone();
+        bad[2].1 = b"tampered-office-bytes!!".to_vec();
+        let err = api
+            .install_batch(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &bad,
+                true,
+                now + 1,
+            )
+            .unwrap_err();
+        assert!(err.contains("nothing installed"), "{err}");
+        for id in [
+            "com.crabbyfiles.store",
+            "com.crabbyfiles.files",
+            "com.crabbyfiles.office",
+        ] {
+            assert_eq!(api.store.state(id), InstallState::NotInstalled, "{id}");
+        }
+        // Missing + extra + duplicate artifacts refuse too.
+        assert!(api
+            .install_batch(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &artifacts[..2],
+                true,
+                now + 2
+            )
+            .is_err());
+        let mut extra = artifacts.clone();
+        extra.push(("com.crabbyfiles.notes".into(), b"x".to_vec()));
+        assert!(api
+            .install_batch(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &extra,
+                true,
+                now + 3
+            )
+            .is_err());
+        // Unconfirmed refuses.
+        assert!(api
+            .install_batch(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &artifacts,
+                false,
+                now + 4
+            )
+            .is_err());
+
+        // Good batch: dependency + recommended + requested,
+        // dependencies first.
+        let report = api
+            .install_batch(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &artifacts,
+                true,
+                now + 5,
+            )
+            .unwrap();
+        let ids: Vec<&str> = report.installed.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "{}", report.summary());
+        assert!(
+            ids.iter().position(|id| *id == "com.crabbyfiles.store")
+                < ids.iter().position(|id| *id == "com.crabbyfiles.files"),
+            "{ids:?}"
+        );
+        assert_eq!(
+            report.total_bytes,
+            (store_bytes.len() + files_bytes.len() + office_bytes.len()) as u64
+        );
+        for id in ids {
+            assert_eq!(
+                api.store
+                    .state(id)
+                    .installed_version()
+                    .map(|v| v.to_string()),
+                Some("1.0.0".into())
+            );
+        }
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "install_batch" && a.allowed));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "install_batch" && e.ok));
+
+        // Re-running the batch: everything already satisfied
+        // at the offered version resolves as satisfied or
+        // blocks honestly, never reinstalls.
+        let again = api.install_batch(
+            &requested,
+            &[],
+            &[],
+            &OptionalPolicy::new(),
+            &[],
+            true,
+            now + 6,
+        );
+        match again {
+            Ok(report) => assert!(report.installed.is_empty(), "{}", report.summary()),
+            Err(e) => assert!(!e.is_empty()),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap22_uninstall_plan_and_batch() {
+        let mut api = AgentApi::new(
+            None,
+            "stable",
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        api.store
+            .set_installed("com.crabbyfiles.files", Version::parse("1.0.0").unwrap());
+        api.store
+            .set_installed("com.crabbyfiles.store", Version::parse("1.0.0").unwrap());
+        let relations = vec![AppRelations {
+            app_id: "com.crabbyfiles.files".into(),
+            depends_on: vec![crate::Dependency {
+                app_id: "com.crabbyfiles.store".into(),
+                min_version: None,
+            }],
+            conflicts_with: Vec::new(),
+        }];
+        // Plan blocks without cascade; nothing removed.
+        let plan = api
+            .uninstall_plan(
+                &["com.crabbyfiles.store".into()],
+                &relations,
+                &[],
+                &UninstallPolicy::default(),
+                100,
+            )
+            .unwrap();
+        assert!(!plan.can_proceed());
+        // Batch with the same policy refuses, removes nothing.
+        let err = api
+            .uninstall_batch(
+                &["com.crabbyfiles.store".into()],
+                &relations,
+                &[],
+                &UninstallPolicy::default(),
+                true,
+                101,
+            )
+            .unwrap_err();
+        assert!(err.contains("requires"), "{err}");
+        assert_eq!(api.installed().unwrap().len(), 2);
+        // Confirmation gate.
+        assert!(api
+            .uninstall_batch(
+                &["com.crabbyfiles.store".into()],
+                &relations,
+                &[],
+                &UninstallPolicy {
+                    cascade_dependents: true,
+                    remove_orphans: false,
+                },
+                false,
+                102,
+            )
+            .is_err());
+        // Cascade batch: dependent first, then the dependency.
+        let report = api
+            .uninstall_batch(
+                &["com.crabbyfiles.store".into()],
+                &relations,
+                &[],
+                &UninstallPolicy {
+                    cascade_dependents: true,
+                    remove_orphans: false,
+                },
+                true,
+                103,
+            )
+            .unwrap();
+        assert_eq!(
+            report.removed,
+            vec![
+                ("com.crabbyfiles.files".to_string(), "1.0.0".to_string()),
+                ("com.crabbyfiles.store".to_string(), "1.0.0".to_string()),
+            ]
+        );
+        assert!(api.installed().unwrap().is_empty());
+        for name in ["uninstall_plan", "uninstall_batch"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+            assert!(
+                api.audit().iter().any(|e| e.action == name),
+                "{name} audited"
+            );
+        }
+    }
+
+    #[test]
+    fn leap25_on_disk_batch_verbs_need_home_and_sync_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-ondisk-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = dir.join("home");
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let now = 1_797_379_200 + 300;
+        let requested = vec!["com.crabbyfiles.files".to_string()];
+        let artifact_path = dir.join("files.zip");
+        std::fs::write(&artifact_path, ARTIFACT).unwrap();
+        let artifacts = vec![("com.crabbyfiles.files".to_string(), artifact_path)];
+
+        // No home: every on-disk verb refuses, actions say why.
+        let mut api = AgentApi::new(Some(pubkey), "stable", perms);
+        let manifest = manifest_file(&dir, "2026-12-16T00:00:00Z", "stable");
+        api.load_manifest(&manifest, true, now).unwrap();
+        let err = api
+            .install_batch_on_disk(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &artifacts,
+                true,
+                now + 1,
+            )
+            .unwrap_err();
+        assert!(err.contains("no store home"), "{err}");
+        assert!(api.recover_install_batch_on_disk(true, now + 1).is_err());
+        assert!(api.recover_uninstalls_on_disk(true, now + 1).is_err());
+        let action = api
+            .actions()
+            .into_iter()
+            .find(|a| a.name == "install_batch_on_disk")
+            .unwrap();
+        assert!(!action.allowed && action.reason.contains("no store home"));
+
+        // With a home: unconfirmed refuses; confirmed installs
+        // on disk and syncs the in-memory state machine.
+        let mut api = AgentApi::new(Some(pubkey), "stable", perms).with_store_home(&home);
+        assert!(api.has_store_home());
+        api.load_manifest(&manifest, true, now).unwrap();
+        assert!(api
+            .install_batch_on_disk(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &artifacts,
+                false,
+                now + 2,
+            )
+            .is_err());
+        let report = api
+            .install_batch_on_disk(
+                &requested,
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &artifacts,
+                true,
+                now + 3,
+            )
+            .unwrap();
+        assert_eq!(report.installed.len(), 1, "{}", report.summary());
+        assert_eq!(
+            api.store
+                .state("com.crabbyfiles.files")
+                .installed_version()
+                .map(|v| v.to_string()),
+            Some("0.1.4".into())
+        );
+        assert!(load_state(&home).unwrap().unwrap().installed.len() == 1);
+        // Recovery with no journal: clean no-op reports.
+        assert!(api
+            .recover_install_batch_on_disk(true, now + 4)
+            .unwrap()
+            .installed
+            .is_empty());
+        assert!(api
+            .recover_uninstalls_on_disk(true, now + 4)
+            .unwrap()
+            .removed
+            .is_empty());
+        // On-disk uninstall removes and syncs.
+        let report = api
+            .uninstall_batch_on_disk(
+                &requested,
+                &[],
+                &[],
+                &UninstallPolicy::default(),
+                true,
+                now + 5,
+            )
+            .unwrap();
+        assert_eq!(report.removed.len(), 1, "{}", report.summary());
+        assert_eq!(
+            api.store.state("com.crabbyfiles.files"),
+            InstallState::NotInstalled
+        );
+        for name in [
+            "install_batch_on_disk",
+            "recover_install_batch_on_disk",
+            "uninstall_batch_on_disk",
+            "recover_uninstalls_on_disk",
+        ] {
+            assert!(
+                api.audit().iter().any(|e| e.action == name && e.ok),
+                "{name} audited ok"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap26_on_disk_batch_install_refuses_partial_wave() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-ondisk-wave-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: Some(65),
+            entries: vec![ManifestEntry {
+                app_id: "com.crabbyfiles.files".into(),
+                version: Version::parse("0.1.4").unwrap(),
+                size_bytes: ARTIFACT.len() as u64,
+                sha256_hex: crate::hex_encode(&foundation::crypto::sha256(ARTIFACT)),
+                url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.4.zip".into(),
+                release_notes: "Staged".into(),
+                deltas: Vec::new(),
+                security_floor: None,
+                revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
+            }],
+        };
+        let signed = SignedManifest::sign(manifest, &SEED).unwrap();
+        let path = dir.join("manifest-staged.txt");
+        std::fs::write(&path, signed.to_text()).unwrap();
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let mut api = AgentApi::new(
+            Some(pubkey),
+            "stable",
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        )
+        .with_store_home(dir.clone());
+        let now = 1_797_379_200 + 300;
+        api.load_manifest(&path, true, now).unwrap();
+        let artifact = dir.join("artifact.bin");
+        std::fs::write(&artifact, ARTIFACT).unwrap();
+        let err = api
+            .install_batch_on_disk(
+                &["com.crabbyfiles.files".to_string()],
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &[("com.crabbyfiles.files".to_string(), artifact)],
+                true,
+                now + 1,
+            )
+            .unwrap_err();
+        assert!(err.contains("partial staged-rollout wave"), "{err}");
+        assert!(!dir.join("install").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

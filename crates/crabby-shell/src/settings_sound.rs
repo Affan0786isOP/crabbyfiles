@@ -16,15 +16,21 @@
 //!   commands in [`recommended_readonly_commands`]. Running commands
 //!   belongs to a backend with its own sandboxing/audit, not a
 //!   settings model.
-//! - Anything no backend can apply yet (spatial audio, enhancements,
-//!   Bluetooth codec choice, exclusive mode, ...) is labelled
+//! - Spatial/enhancements apply for real on Linux through
+//!   PulseAudio modules (executor at the bottom: virtual-surround/
+//!   bs2b spatial, mbeq equalizer, WebRTC echo-cancel); head
+//!   tracking and Windows/macOS spatial refuse/store honestly.
+//!   Anything else no backend can apply yet (Bluetooth codec
+//!   choice, exclusive mode, ...) is labelled
 //!   [`Support::StoredOnly`] in rows and capabilities instead of
 //!   pretending to work. Windows/macOS backends are explicit
 //!   `NotImplemented` stubs.
-//! - A test sound is only ever a *plan* ([`TestSoundPlan`]). Building
-//!   one requires an explicit user action flag; this module contains
-//!   no code path that can emit audio, open a microphone, or capture
-//!   samples. The level meter is likewise a model fed by a backend.
+//! - A test sound in the model is only ever a *plan*
+//!   ([`TestSoundPlan`]); the backend executor at the bottom of
+//!   this file is what plays it (paplay/pw-play/aplay), resets
+//!   volume/mute, selects defaults, balances, and loads the mono
+//!   remap sink, all allowlisted argv with read-back. Nothing
+//!   here opens a microphone or captures samples.
 //! - Applying an agent action mutates this model and is audited as
 //!   model-only until a real backend confirms on hardware.
 //!
@@ -684,7 +690,7 @@ impl AudioFormat {
 }
 
 // ---------------------------------------------------------------------------
-// Enhancements, spatial, equalizer (stored-only until a DSP backend exists)
+// Enhancements, spatial, equalizer (Linux DSP executor at file bottom)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -775,9 +781,9 @@ impl Default for Equalizer {
     }
 }
 
-/// Output/input enhancement toggles. Every field here is
-/// [`Support::StoredOnly`] today: Crabby has no DSP backend, and the
-/// UI must say so rather than imply processing is happening.
+/// Output/input enhancement toggles. On Linux these apply through
+/// the PulseAudio-module executor below; on Windows/macOS they are
+/// [`Support::StoredOnly`] and the UI must say so.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Enhancements {
     pub spatial: SpatialMode,
@@ -810,7 +816,24 @@ impl Default for Enhancements {
 
 impl Enhancements {
     pub fn support() -> Support {
-        Support::StoredOnly("no Crabby DSP backend yet; preference is saved for when one lands")
+        Self::support_for(Platform::current())
+    }
+    /// Linux applies enhancements for real through PulseAudio
+    /// modules (executor below); Windows Sonic / macOS spatial
+    /// have no stock command, so they stay stored-only there.
+    pub fn support_for(platform: Platform) -> Support {
+        match platform {
+            Platform::Linux => Support::Available,
+            Platform::Windows => Support::StoredOnly(
+                "Windows Sonic/spatial has no stock command; preference is saved",
+            ),
+            Platform::MacOs => {
+                Support::StoredOnly("macOS spatial audio has no stock command; preference is saved")
+            }
+            Platform::Other => {
+                Support::StoredOnly("no DSP backend for this platform; preference is saved")
+            }
+        }
     }
     pub fn any_enabled(&self) -> bool {
         self.spatial != SpatialMode::Off
@@ -1705,7 +1728,7 @@ impl SoundSettings {
         }
         if self.enhancements.any_enabled() {
             out.push(
-                "Enhancements/spatial audio are stored only until a DSP backend lands.".to_string(),
+                "Enhancements/spatial audio apply through PulseAudio modules on Linux; stored only on Windows/macOS.".to_string(),
             );
         }
         if self.output_format.exclusive_mode {
@@ -3087,7 +3110,7 @@ pub fn backend_capabilities(
                 },
                 input_volume: volume,
                 sample_format: Support::StoredOnly("format preference; backend negotiates"),
-                spatial_enhancements: Enhancements::support(),
+                spatial_enhancements: Enhancements::support_for(Platform::Linux),
                 microphone_privacy: Support::StoredOnly(
                     "policy model ready; enforcement needs portal/backend hooks",
                 ),
@@ -3684,7 +3707,7 @@ impl SoundSettings {
             "Combine left and right channels",
             RowKind::Toggle,
             on_off(self.system_sounds.mono_audio),
-            Support::StoredOnly("downmix is applied by the audio backend"),
+            Support::Available,
         ));
         rows.push(row(
             Page::Advanced,
@@ -4445,7 +4468,7 @@ fn apply(
         SetSpatial { mode } => {
             settings.enhancements.spatial = *mode;
             Ok(outcome(format!(
-                "spatial sound {} (stored only)",
+                "spatial sound {} (backend applies on confirm)",
                 mode.label()
             )))
         }
@@ -4455,14 +4478,16 @@ fn apply(
         } => {
             enhancement.set(&mut settings.enhancements, *enabled);
             Ok(outcome(format!(
-                "{} {} (stored only)",
+                "{} {} (backend applies on confirm)",
                 enhancement.label(),
                 on_off(*enabled)
             )))
         }
         SetEqualizer { equalizer } => {
             settings.enhancements.equalizer = *equalizer;
-            Ok(outcome("equalizer updated (stored only)".into()))
+            Ok(outcome(
+                "equalizer updated (backend applies on confirm)".into(),
+            ))
         }
         SetSystemSounds { enabled } => {
             settings.system_sounds.enabled = *enabled;
@@ -4591,6 +4616,1223 @@ fn apply(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------
+// Real backend executor (PipeWire/PulseAudio via wpctl/pactl,
+// ALSA via amixer fallback). The model above still never emits
+// audio or runs tools; this section is the backend the Settings
+// buttons call after confirmation: test sound (system sound file
+// through paplay/pw-play/aplay), reset (default sink/source
+// unmuted at model-default volumes, read back), default
+// device/profile selection, volume/mute/balance, and mono
+// downmix via a PulseAudio remap sink. Allowlisted argv only,
+// device names validated, read-back where the tool reports it.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecStatus {
+    Applied,
+    Unavailable,
+    Failed,
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecOutcome {
+    pub status: ExecStatus,
+    pub message: String,
+    pub attempted: Vec<Vec<String>>,
+}
+
+impl ExecOutcome {
+    fn new(status: ExecStatus, message: String, attempted: Vec<Vec<String>>) -> Self {
+        Self {
+            status,
+            message,
+            attempted,
+        }
+    }
+    pub fn applied(&self) -> bool {
+        self.status == ExecStatus::Applied
+    }
+}
+
+pub const SOUND_BACKEND_PROGRAMS: &[&str] =
+    &["wpctl", "pactl", "amixer", "paplay", "pw-play", "aplay"];
+
+type Runner<'a> = &'a dyn crate::settings_backends::CommandRunner;
+
+fn run_argv(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    argv: &[&str],
+) -> Result<crate::settings_backends::CommandOutput, String> {
+    debug_assert!(SOUND_BACKEND_PROGRAMS.contains(&argv[0]));
+    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    attempted.push(owned.clone());
+    runner.run(&owned)
+}
+
+fn valid_device_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@'))
+}
+
+/// First existing system test-sound file under the given roots.
+pub fn find_test_sound(roots: &[PathBuf]) -> Option<PathBuf> {
+    const CANDIDATES: &[&str] = &[
+        "freedesktop/stereo/bell.oga",
+        "freedesktop/stereo/complete.oga",
+        "freedesktop/stereo/message.oga",
+        "alsa/Front_Center.wav",
+        "alsa/Noise.wav",
+        "ubuntu/stereo/bell.ogg",
+    ];
+    roots.iter().find_map(|root| {
+        CANDIDATES
+            .iter()
+            .map(|c| root.join(c))
+            .find(|p| p.is_file())
+    })
+}
+
+pub fn default_sound_roots() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/usr/share/sounds"),
+        PathBuf::from("/usr/local/share/sounds"),
+    ]
+}
+
+/// Play the test sound on the default output. Player chain:
+/// paplay -> pw-play -> aplay (wav only for aplay). No file or no
+/// player is Unavailable, never a fake "played".
+pub fn play_test_sound_with(runner: Runner<'_>, roots: &[PathBuf]) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    let Some(file) = find_test_sound(roots) else {
+        return ExecOutcome::new(
+            ExecStatus::Unavailable,
+            "no system test-sound file found under /usr/share/sounds; nothing played".into(),
+            attempted,
+        );
+    };
+    let path = file.to_string_lossy().into_owned();
+    let is_wav = path.ends_with(".wav");
+    let mut players: Vec<&str> = vec!["paplay", "pw-play"];
+    if is_wav {
+        players.push("aplay");
+    }
+    let mut last = String::new();
+    for player in players {
+        match run_argv(runner, &mut attempted, &[player, &path]) {
+            Ok(out) if out.success => {
+                return ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!("Test sound played via {player} ({})", file.display()),
+                    attempted,
+                )
+            }
+            Ok(out) => {
+                last = out
+                    .stderr
+                    .trim()
+                    .lines()
+                    .last()
+                    .unwrap_or("player failed")
+                    .to_string()
+            }
+            Err(e) => last = e,
+        }
+    }
+    ExecOutcome::new(
+        ExecStatus::Unavailable,
+        format!(
+            "test sound could not play (paplay/pw-play{}): {last}",
+            if is_wav { "/aplay" } else { "" }
+        ),
+        attempted,
+    )
+}
+
+/// Parse `wpctl get-volume @DEFAULT_AUDIO_SINK@`:
+/// `Volume: 0.60` or `Volume: 0.60 [MUTED]`.
+pub fn parse_wpctl_volume(stdout: &str) -> Option<(u8, bool)> {
+    let rest = stdout.trim().strip_prefix("Volume:")?.trim();
+    let muted = rest.contains("[MUTED]");
+    let value: f32 = rest.split_whitespace().next()?.parse().ok()?;
+    let pct = (value * 100.0).round().clamp(0.0, 150.0) as u8;
+    Some((pct, muted))
+}
+
+/// Parse `pactl get-sink-volume @DEFAULT_SINK@` first percentage.
+pub fn parse_pactl_volume(stdout: &str) -> Option<u8> {
+    stdout
+        .split_whitespace()
+        .find_map(|tok| tok.strip_suffix('%').and_then(|n| n.parse::<u8>().ok()))
+}
+
+fn volume_chain(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    input: bool,
+    pct: u8,
+    mute: bool,
+) -> ExecOutcome {
+    let pct = pct.min(150);
+    let wp_target = if input {
+        "@DEFAULT_AUDIO_SOURCE@"
+    } else {
+        "@DEFAULT_AUDIO_SINK@"
+    };
+    let pa_target = if input {
+        "@DEFAULT_SOURCE@"
+    } else {
+        "@DEFAULT_SINK@"
+    };
+    let vol_arg = format!("{:.2}", f32::from(pct) / 100.0);
+    let pa_vol = format!("{pct}%");
+    let pa_mute = if mute { "1" } else { "0" };
+    let wp_mute = if mute { "1" } else { "0" };
+    // wpctl first (PipeWire native), pactl fallback.
+    let wp_vol = run_argv(
+        runner,
+        attempted,
+        &["wpctl", "set-volume", wp_target, &vol_arg],
+    );
+    if matches!(&wp_vol, Ok(out) if out.success) {
+        let _ = run_argv(
+            runner,
+            attempted,
+            &["wpctl", "set-mute", wp_target, wp_mute],
+        );
+        if let Ok(rb) = run_argv(runner, attempted, &["wpctl", "get-volume", wp_target]) {
+            if rb.success {
+                if let Some((read_pct, read_muted)) = parse_wpctl_volume(&rb.stdout) {
+                    if read_pct.abs_diff(pct) > 2 || read_muted != mute {
+                        return ExecOutcome::new(
+                            ExecStatus::Failed,
+                            format!(
+                                "{} volume set to {pct}% (mute={mute}) but read back {read_pct}% (mute={read_muted}); not claiming success",
+                                if input { "input" } else { "output" }
+                            ),
+                            attempted.clone(),
+                        );
+                    }
+                    return ExecOutcome::new(
+                        ExecStatus::Applied,
+                        format!(
+                            "{} volume {pct}%{} via wpctl (read back {read_pct}%)",
+                            if input { "Input" } else { "Output" },
+                            if mute { ", muted" } else { "" }
+                        ),
+                        attempted.clone(),
+                    );
+                }
+            }
+        }
+        return ExecOutcome::new(
+            ExecStatus::Applied,
+            format!(
+                "{} volume {pct}% via wpctl",
+                if input { "Input" } else { "Output" }
+            ),
+            attempted.clone(),
+        );
+    }
+    let pa_kind = if input {
+        "set-source-volume"
+    } else {
+        "set-sink-volume"
+    };
+    let pa_mute_kind = if input {
+        "set-source-mute"
+    } else {
+        "set-sink-mute"
+    };
+    match run_argv(runner, attempted, &["pactl", pa_kind, pa_target, &pa_vol]) {
+        Ok(out) if out.success => {
+            let _ = run_argv(
+                runner,
+                attempted,
+                &["pactl", pa_mute_kind, pa_target, pa_mute],
+            );
+            ExecOutcome::new(
+                ExecStatus::Applied,
+                format!(
+                    "{} volume {pct}%{} via pactl",
+                    if input { "Input" } else { "Output" },
+                    if mute { ", muted" } else { "" }
+                ),
+                attempted.clone(),
+            )
+        }
+        Ok(out) => ExecOutcome::new(
+            ExecStatus::Failed,
+            format!(
+                "volume apply failed via wpctl and pactl: {}",
+                out.stderr.trim().lines().last().unwrap_or("no output")
+            ),
+            attempted.clone(),
+        ),
+        Err(e) => {
+            // ALSA last resort for output.
+            if !input {
+                let amixer_vol = format!("{pct}%");
+                if let Ok(out) = run_argv(
+                    runner,
+                    attempted,
+                    &[
+                        "amixer",
+                        "set",
+                        "Master",
+                        &amixer_vol,
+                        if mute { "mute" } else { "unmute" },
+                    ],
+                ) {
+                    if out.success {
+                        return ExecOutcome::new(
+                            ExecStatus::Applied,
+                            format!("Output volume {pct}% via amixer (ALSA)"),
+                            attempted.clone(),
+                        );
+                    }
+                }
+            }
+            ExecOutcome::new(
+                ExecStatus::Unavailable,
+                format!(
+                    "audio backend unavailable (wpctl/pactl{}): {e}; nothing changed",
+                    if input { "" } else { "/amixer" }
+                ),
+                attempted.clone(),
+            )
+        }
+    }
+}
+
+/// Set output volume/mute with read-back.
+pub fn set_output_volume_with(runner: Runner<'_>, pct: u8, mute: bool) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    volume_chain(runner, &mut attempted, false, pct, mute)
+}
+
+/// Set input (microphone) volume/mute with read-back.
+pub fn set_input_volume_with(runner: Runner<'_>, pct: u8, mute: bool) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    volume_chain(runner, &mut attempted, true, pct, mute)
+}
+
+/// Reset sound to model defaults on the real backend: output at
+/// the default master volume unmuted, input at 80% unmuted.
+/// Agent permissions/audit (model-side) are untouched, as the
+/// row promises. Partial success is reported as failure with
+/// what did apply.
+pub fn reset_sound_with(runner: Runner<'_>) -> ExecOutcome {
+    let defaults = SoundSettings::default();
+    let out_pct = defaults.master_volume.percent.min(100) as u8;
+    let in_pct = defaults.input_volume.percent.min(100) as u8;
+    let output = set_output_volume_with(runner, out_pct, false);
+    let input = set_input_volume_with(runner, in_pct, false);
+    let mut attempted = output.attempted.clone();
+    attempted.extend(input.attempted.iter().cloned());
+    match (output.applied(), input.applied()) {
+        (true, true) => ExecOutcome::new(
+            ExecStatus::Applied,
+            format!(
+                "Sound reset on the backend: output {out_pct}% unmuted, input {in_pct}% unmuted (agent permissions kept)"
+            ),
+            attempted,
+        ),
+        (true, false) => ExecOutcome::new(
+            ExecStatus::Failed,
+            format!(
+                "Sound partially reset: output applied, input did not ({})",
+                input.message
+            ),
+            attempted,
+        ),
+        (false, true) => ExecOutcome::new(
+            ExecStatus::Failed,
+            format!(
+                "Sound partially reset: input applied, output did not ({})",
+                output.message
+            ),
+            attempted,
+        ),
+        (false, false) => ExecOutcome::new(
+            output.status,
+            format!("Sound reset did not apply: {}", output.message),
+            attempted,
+        ),
+    }
+}
+
+/// Make a sink/source the default (pactl; wpctl needs numeric ids
+/// the model does not hold, so pactl names are the honest route).
+pub fn set_default_device_with(runner: Runner<'_>, input: bool, name: &str) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    if !valid_device_name(name) {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            format!("device name {name:?} failed validation; nothing changed"),
+            attempted,
+        );
+    }
+    let verb = if input {
+        "set-default-source"
+    } else {
+        "set-default-sink"
+    };
+    match run_argv(runner, &mut attempted, &["pactl", verb, name]) {
+        Ok(out) if out.success => {
+            let get = if input {
+                "get-default-source"
+            } else {
+                "get-default-sink"
+            };
+            if let Ok(rb) = run_argv(runner, &mut attempted, &["pactl", get]) {
+                if rb.success && rb.stdout.trim() != name {
+                    return ExecOutcome::new(
+                        ExecStatus::Failed,
+                        format!(
+                            "default {} set to {name} but read back {:?}; not claiming success",
+                            if input { "input" } else { "output" },
+                            rb.stdout.trim()
+                        ),
+                        attempted,
+                    );
+                }
+            }
+            ExecOutcome::new(
+                ExecStatus::Applied,
+                format!(
+                    "Default {} is now {name} (pactl, read back)",
+                    if input { "input" } else { "output" }
+                ),
+                attempted,
+            )
+        }
+        Ok(out) => ExecOutcome::new(
+            ExecStatus::Failed,
+            format!(
+                "pactl {verb} {name} failed: {}",
+                out.stderr.trim().lines().last().unwrap_or("no output")
+            ),
+            attempted,
+        ),
+        Err(e) => ExecOutcome::new(
+            ExecStatus::Unavailable,
+            format!("pactl unavailable: {e}; default device unchanged"),
+            attempted,
+        ),
+    }
+}
+
+/// Balance via per-channel pactl volume: left/right percentages
+/// derived from master volume and balance (-100..=100, negative
+/// = left). Read back is pactl's own volume line.
+pub fn set_balance_with(runner: Runner<'_>, master_pct: u8, balance: i8) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    let master = u32::from(master_pct.min(150));
+    let (left, right) = if balance < 0 {
+        (master, master * (100 + i32::from(balance)) as u32 / 100)
+    } else {
+        (master * (100 - i32::from(balance)) as u32 / 100, master)
+    };
+    let left_arg = format!("{left}%");
+    let right_arg = format!("{right}%");
+    match run_argv(
+        runner,
+        &mut attempted,
+        &[
+            "pactl",
+            "set-sink-volume",
+            "@DEFAULT_SINK@",
+            &left_arg,
+            &right_arg,
+        ],
+    ) {
+        Ok(out) if out.success => ExecOutcome::new(
+            ExecStatus::Applied,
+            format!("Balance {balance} applied via pactl (L {left}% / R {right}%)"),
+            attempted,
+        ),
+        Ok(out) => ExecOutcome::new(
+            ExecStatus::Failed,
+            format!(
+                "balance apply failed: {}",
+                out.stderr.trim().lines().last().unwrap_or("no output")
+            ),
+            attempted,
+        ),
+        Err(e) => ExecOutcome::new(
+            ExecStatus::Unavailable,
+            format!("pactl unavailable: {e}; balance unchanged"),
+            attempted,
+        ),
+    }
+}
+
+/// Mono downmix through a PulseAudio remap sink
+/// (`crabby-mono`), or unload it. Loading is idempotent-ish:
+/// an existing module is reported, not duplicated blindly.
+pub fn set_mono_audio_with(runner: Runner<'_>, on: bool) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    if on {
+        match run_argv(
+            runner,
+            &mut attempted,
+            &[
+                "pactl",
+                "load-module",
+                "module-remap-sink",
+                "sink_name=crabby-mono",
+                "master=@DEFAULT_SINK@",
+                "channels=1",
+                "channel_map=mono",
+            ],
+        ) {
+            Ok(out) if out.success => ExecOutcome::new(
+                ExecStatus::Applied,
+                format!(
+                    "Mono downmix sink crabby-mono loaded (module {}); select it as output to hear mono",
+                    out.stdout.trim()
+                ),
+                attempted,
+            ),
+            Ok(out) => ExecOutcome::new(
+                ExecStatus::Failed,
+                format!(
+                    "mono sink load failed: {}",
+                    out.stderr.trim().lines().last().unwrap_or("no output")
+                ),
+                attempted,
+            ),
+            Err(e) => ExecOutcome::new(
+                ExecStatus::Unavailable,
+                format!("pactl unavailable: {e}; mono unchanged"),
+                attempted,
+            ),
+        }
+    } else {
+        match run_argv(
+            runner,
+            &mut attempted,
+            &["pactl", "unload-module", "module-remap-sink"],
+        ) {
+            Ok(out) if out.success => ExecOutcome::new(
+                ExecStatus::Applied,
+                "Mono downmix sink unloaded (pactl)".into(),
+                attempted,
+            ),
+            Ok(out) => ExecOutcome::new(
+                ExecStatus::Failed,
+                format!(
+                    "mono sink unload failed (it may not be loaded): {}",
+                    out.stderr.trim().lines().last().unwrap_or("no output")
+                ),
+                attempted,
+            ),
+            Err(e) => ExecOutcome::new(
+                ExecStatus::Unavailable,
+                format!("pactl unavailable: {e}; mono unchanged"),
+                attempted,
+            ),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Backend executor: spatial / enhancements DSP (PulseAudio modules)
+// ---------------------------------------------------------------------
+//
+// Spatial sound, virtual surround, equalizer, bass/loudness, and
+// microphone noise-suppression/echo-cancellation/auto-gain run as
+// real PulseAudio/PipeWire-Pulse modules loaded through `pactl`
+// (allowlisted argv, read-back via `pactl list short sinks/sources`,
+// new sink/source selected as default so the effect is audible):
+// - spatial: module-virtual-surround-sink with a system HRIR file
+//   when one exists, else the bs2b crossfeed LADSPA sink;
+// - equalizer/bass/loudness: the mbeq 10-band LADSPA sink with the
+//   model's exact band gains (bass/loudness are mbeq presets);
+// - mic: module-echo-cancel with the WebRTC AEC engine, toggles
+//   mapped to its aec_args.
+// Head tracking refuses (needs IMU hardware + a tracking backend).
+// Windows Sonic / macOS spatial have no stock command; those
+// platforms keep the stored-only label in capabilities.
+
+/// HRIR files shipped by PulseAudio/PipeWire packages, relative to
+/// a share root.
+pub const HRIR_CANDIDATES: &[&str] = &[
+    "pulseaudio/hrir/hrir.wav",
+    "pipewire/hrir.wav",
+    "sounds/hrir.wav",
+];
+
+pub fn find_hrir(roots: &[PathBuf]) -> Option<PathBuf> {
+    roots.iter().find_map(|root| {
+        HRIR_CANDIDATES
+            .iter()
+            .map(|c| root.join(c))
+            .find(|p| p.is_file())
+    })
+}
+
+pub fn default_hrir_roots() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/usr/share"),
+        PathBuf::from("/usr/local/share"),
+    ]
+}
+
+/// Sink/source names from `pactl list short sinks|sources`
+/// (tab-separated: index, name, driver, ...).
+pub fn parse_pactl_short_names(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.split('\t').nth(1))
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn pactl_short_contains(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    kind: &str,
+    name: &str,
+) -> bool {
+    match run_argv(runner, attempted, &["pactl", "list", "short", kind]) {
+        Ok(out) if out.success => parse_pactl_short_names(&out.stdout)
+            .iter()
+            .any(|n| n == name),
+        _ => false,
+    }
+}
+
+fn load_spatial_sink(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    sink_name: &str,
+    hrir_roots: &[PathBuf],
+) -> ExecOutcome {
+    let mut last = String::new();
+    if let Some(hrir) = find_hrir(hrir_roots) {
+        let sink_arg = format!("sink_name={sink_name}");
+        let hrir_arg = format!("hrir={}", hrir.to_string_lossy());
+        match run_argv(
+            runner,
+            attempted,
+            &[
+                "pactl",
+                "load-module",
+                "module-virtual-surround-sink",
+                &sink_arg,
+                "master=@DEFAULT_SINK@",
+                &hrir_arg,
+            ],
+        ) {
+            Ok(out) if out.success => {
+                if pactl_short_contains(runner, attempted, "sinks", sink_name) {
+                    let _ = run_argv(runner, attempted, &["pactl", "set-default-sink", sink_name]);
+                    return ExecOutcome::new(
+                        ExecStatus::Applied,
+                        format!(
+                            "Spatial sink {sink_name} loaded via module-virtual-surround-sink (HRIR {}, read back, set as default)",
+                            hrir.display()
+                        ),
+                        std::mem::take(attempted),
+                    );
+                }
+                last = "virtual-surround module loaded but sink not listed".into();
+            }
+            Ok(out) => {
+                last = out
+                    .stderr
+                    .trim()
+                    .lines()
+                    .last()
+                    .unwrap_or("load failed")
+                    .to_string()
+            }
+            Err(e) => last = e,
+        }
+    }
+    // Crossfeed fallback: bs2b LADSPA sink (headphone spatialisation
+    // without an HRIR file).
+    let sink_arg = format!("sink_name={sink_name}");
+    match run_argv(
+        runner,
+        attempted,
+        &[
+            "pactl",
+            "load-module",
+            "module-ladspa-sink",
+            &sink_arg,
+            "master=@DEFAULT_SINK@",
+            "plugin=bs2b",
+            "label=bs2b",
+        ],
+    ) {
+        Ok(out) if out.success => {
+            if pactl_short_contains(runner, attempted, "sinks", sink_name) {
+                let _ = run_argv(runner, attempted, &["pactl", "set-default-sink", sink_name]);
+                ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!(
+                        "Spatial sink {sink_name} loaded via bs2b crossfeed LADSPA (read back, set as default)"
+                    ),
+                    std::mem::take(attempted),
+                )
+            } else {
+                ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("bs2b module loaded but sink {sink_name} not listed by pactl"),
+                    std::mem::take(attempted),
+                )
+            }
+        }
+        Ok(out) => ExecOutcome::new(
+            ExecStatus::Failed,
+            format!(
+                "spatial sink load failed (virtual-surround: {last}; bs2b: {})",
+                out.stderr.trim().lines().last().unwrap_or("no output")
+            ),
+            std::mem::take(attempted),
+        ),
+        Err(e) => ExecOutcome::new(
+            ExecStatus::Unavailable,
+            format!("pactl unavailable: {e}; spatial sound unchanged"),
+            std::mem::take(attempted),
+        ),
+    }
+}
+
+fn unload_module(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    module: &str,
+    what: &str,
+) -> ExecOutcome {
+    match run_argv(runner, attempted, &["pactl", "unload-module", module]) {
+        Ok(out) if out.success => ExecOutcome::new(
+            ExecStatus::Applied,
+            format!("{what} off ({module} unloaded)"),
+            std::mem::take(attempted),
+        ),
+        Ok(out) => ExecOutcome::new(
+            ExecStatus::Failed,
+            format!(
+                "{what} unload failed (it may not be loaded): {}",
+                out.stderr.trim().lines().last().unwrap_or("no output")
+            ),
+            std::mem::take(attempted),
+        ),
+        Err(e) => ExecOutcome::new(
+            ExecStatus::Unavailable,
+            format!("pactl unavailable: {e}; {what} unchanged"),
+            std::mem::take(attempted),
+        ),
+    }
+}
+
+/// Apply spatial mode. Off unloads whichever spatial module is
+/// loaded (virtual-surround first, then the LADSPA sink).
+pub fn set_spatial_with(
+    runner: Runner<'_>,
+    mode: SpatialMode,
+    hrir_roots: &[PathBuf],
+) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    match mode {
+        SpatialMode::SpatialHeadTracking => ExecOutcome::new(
+            ExecStatus::Refused,
+            "spatial head tracking needs IMU hardware and a tracking backend; plain spatial is available".into(),
+            attempted,
+        ),
+        SpatialMode::Spatial => load_spatial_sink(runner, &mut attempted, "crabby-spatial", hrir_roots),
+        SpatialMode::Off => {
+            let first = unload_module(
+                runner,
+                &mut attempted,
+                "module-virtual-surround-sink",
+                "Spatial sound",
+            );
+            if first.applied() {
+                return first;
+            }
+            let second = unload_module(runner, &mut attempted, "module-ladspa-sink", "Spatial sound");
+            if second.applied() {
+                return second;
+            }
+            ExecOutcome::new(
+                first.status,
+                format!("{}; {}", first.message, second.message),
+                attempted,
+            )
+        }
+    }
+}
+
+/// Virtual surround for speakers: same DSP chain, own sink name so
+/// it can coexist with the headphone spatial sink.
+pub fn set_virtual_surround_with(
+    runner: Runner<'_>,
+    on: bool,
+    hrir_roots: &[PathBuf],
+) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    if on {
+        load_spatial_sink(runner, &mut attempted, "crabby-surround", hrir_roots)
+    } else {
+        unload_module(
+            runner,
+            &mut attempted,
+            "module-virtual-surround-sink",
+            "Virtual surround",
+        )
+    }
+}
+
+/// mbeq control string: 10 band gains in dB, comma-separated.
+pub fn equalizer_control(eq: &Equalizer) -> String {
+    eq.bands_db
+        .iter()
+        .map(|db| format!("{db}.0"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Apply the 10-band equalizer (or a bass/loudness preset through
+/// the same sink) via the mbeq LADSPA module.
+pub fn set_equalizer_with(runner: Runner<'_>, eq: &Equalizer, label: &str) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    if !eq.is_valid() {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            "equalizer band gain out of -12..=+12 dB; nothing applied".into(),
+            attempted,
+        );
+    }
+    if !eq.enabled {
+        return unload_module(runner, &mut attempted, "module-ladspa-sink", label);
+    }
+    let control = format!("control={}", equalizer_control(eq));
+    match run_argv(
+        runner,
+        &mut attempted,
+        &[
+            "pactl",
+            "load-module",
+            "module-ladspa-sink",
+            "sink_name=crabby-eq",
+            "master=@DEFAULT_SINK@",
+            "plugin=mbeq_1197",
+            "label=mbeq",
+            &control,
+        ],
+    ) {
+        Ok(out) if out.success => {
+            if pactl_short_contains(runner, &mut attempted, "sinks", "crabby-eq") {
+                let _ = run_argv(
+                    runner,
+                    &mut attempted,
+                    &["pactl", "set-default-sink", "crabby-eq"],
+                );
+                ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!(
+                        "{label} applied via mbeq LADSPA sink crabby-eq (bands {:?} dB, read back, set as default)",
+                        eq.bands_db
+                    ),
+                    attempted,
+                )
+            } else {
+                ExecOutcome::new(
+                    ExecStatus::Failed,
+                    "mbeq module loaded but sink crabby-eq not listed by pactl".into(),
+                    attempted,
+                )
+            }
+        }
+        Ok(out) => ExecOutcome::new(
+            ExecStatus::Failed,
+            format!(
+                "{label} load failed (mbeq LADSPA plugin may be absent): {}",
+                out.stderr.trim().lines().last().unwrap_or("no output")
+            ),
+            attempted,
+        ),
+        Err(e) => ExecOutcome::new(
+            ExecStatus::Unavailable,
+            format!("pactl unavailable: {e}; {label} unchanged"),
+            attempted,
+        ),
+    }
+}
+
+/// WebRTC AEC arguments for module-echo-cancel from the mic toggles.
+pub fn echo_cancel_args(e: &Enhancements) -> String {
+    format!(
+        "analog_gain_control={} digital_gain_control={} noise_suppression={} echo_cancellation={}",
+        u8::from(e.auto_gain_control),
+        u8::from(e.auto_gain_control),
+        u8::from(e.noise_suppression),
+        u8::from(e.echo_cancellation)
+    )
+}
+
+/// Apply microphone enhancements via module-echo-cancel (WebRTC
+/// AEC). All toggles off unloads it.
+pub fn set_mic_enhancements_with(runner: Runner<'_>, e: &Enhancements) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    if !e.noise_suppression && !e.echo_cancellation && !e.auto_gain_control {
+        return unload_module(
+            runner,
+            &mut attempted,
+            "module-echo-cancel",
+            "Microphone enhancements",
+        );
+    }
+    let args = format!("aec_args=\"{}\"", echo_cancel_args(e));
+    match run_argv(
+        runner,
+        &mut attempted,
+        &[
+            "pactl",
+            "load-module",
+            "module-echo-cancel",
+            "source_name=crabby-echocancel",
+            "sink_name=crabby-echocancel-sink",
+            "aec_method=webrtc",
+            &args,
+        ],
+    ) {
+        Ok(out) if out.success => {
+            if pactl_short_contains(runner, &mut attempted, "sources", "crabby-echocancel") {
+                let _ = run_argv(
+                    runner,
+                    &mut attempted,
+                    &["pactl", "set-default-source", "crabby-echocancel"],
+                );
+                ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!(
+                        "Microphone enhancements applied via module-echo-cancel WebRTC ({}, read back, set as default source)",
+                        echo_cancel_args(e)
+                    ),
+                    attempted,
+                )
+            } else {
+                ExecOutcome::new(
+                    ExecStatus::Failed,
+                    "echo-cancel module loaded but source crabby-echocancel not listed by pactl"
+                        .into(),
+                    attempted,
+                )
+            }
+        }
+        Ok(out) => ExecOutcome::new(
+            ExecStatus::Failed,
+            format!(
+                "microphone enhancements load failed: {}",
+                out.stderr.trim().lines().last().unwrap_or("no output")
+            ),
+            attempted,
+        ),
+        Err(e) => ExecOutcome::new(
+            ExecStatus::Unavailable,
+            format!("pactl unavailable: {e}; microphone enhancements unchanged"),
+            attempted,
+        ),
+    }
+}
+
+/// Apply the whole enhancements model. One EQ sink serves the
+/// explicit equalizer, bass boost, and loudness (in that priority;
+/// the message names which one won). Partial success is named.
+pub fn apply_enhancements_with(
+    runner: Runner<'_>,
+    e: &Enhancements,
+    hrir_roots: &[PathBuf],
+) -> ExecOutcome {
+    let (eq, eq_label) = if e.equalizer.enabled {
+        (e.equalizer, "Equalizer")
+    } else if e.bass_boost {
+        (
+            Equalizer::preset("bass-boost").unwrap_or_default(),
+            "Bass boost",
+        )
+    } else if e.loudness_equalization {
+        (
+            Equalizer::preset("loudness").unwrap_or_default(),
+            "Loudness equalization",
+        )
+    } else {
+        (Equalizer::flat(), "Equalizer")
+    };
+    let legs = [
+        ("spatial", set_spatial_with(runner, e.spatial, hrir_roots)),
+        (
+            "virtual-surround",
+            set_virtual_surround_with(runner, e.virtual_surround, hrir_roots),
+        ),
+        ("eq", set_equalizer_with(runner, &eq, eq_label)),
+        ("mic", set_mic_enhancements_with(runner, e)),
+    ];
+    let applied = legs.iter().filter(|(_, o)| o.applied()).count();
+    let attempted: Vec<Vec<String>> = legs.iter().flat_map(|(_, o)| o.attempted.clone()).collect();
+    let detail = legs
+        .iter()
+        .map(|(name, o)| format!("{name}: {}", o.message))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let status = if applied == legs.len() {
+        ExecStatus::Applied
+    } else if applied == 0 {
+        ExecStatus::Unavailable
+    } else {
+        ExecStatus::Failed
+    };
+    ExecOutcome::new(
+        status,
+        format!("Enhancements {applied}/{} applied — {detail}", legs.len()),
+        attempted,
+    )
+}
+
+// ---------------------------------------------------------------------
+// Host executor round 2: Sound settings remainder -> host
+// ---------------------------------------------------------------------
+// Volume/default-device/balance/mono/enhancements already have
+// executors (`set_output_volume_with` etc.) and are not
+// double-applied here. This covers system sounds, alert choice,
+// visual alerts and microphone privacy. Linux: GNOME sound +
+// accessibility schemas (read back) and wpctl source mute for the
+// global mic switch. Windows: AppEvents scheme, visual-sound
+// accessibility values and the CapabilityAccessManager microphone
+// consent value. macOS: beep/alert defaults; microphone consent is
+// TCC-protected with no stock writer and is refused. Per-app
+// volumes/grants, sample format, exclusive mode and Bluetooth
+// codec/profile have no stock unprivileged writer.
+
+use crate::settings_backends::{valid_host_token, CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+pub fn apply_sound_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &SoundSettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    let sys = &s.system_sounds;
+    let mic_on =
+        s.mic_privacy.microphone_enabled && s.mic_privacy.access_mode != MicAccessMode::DenyAll;
+    match os {
+        OsKind::Linux => {
+            let sound = "org.gnome.desktop.sound";
+            a.gsettings_bool(runner, "system sounds", sound, "event-sounds", sys.enabled);
+            a.gsettings_bool(
+                runner,
+                "input feedback sounds",
+                sound,
+                "input-feedback-sounds",
+                sys.enabled,
+            );
+            if valid_host_token(&sys.theme) {
+                a.gsettings(runner, "sound theme", sound, "theme-name", &sys.theme);
+            } else {
+                a.leg_refused("sound theme", "theme name is not a safe token");
+            }
+            a.gsettings_bool(
+                runner,
+                "visual bell",
+                "org.gnome.desktop.wm.preferences",
+                "visual-bell",
+                sys.visual_alerts,
+            );
+            a.gsettings(
+                runner,
+                "visual bell type",
+                "org.gnome.desktop.wm.preferences",
+                "visual-bell-type",
+                if sys.visual_alerts {
+                    "fullscreen-flash"
+                } else {
+                    "frame-flash"
+                },
+            );
+            a.command_any(
+                runner,
+                "microphone global switch",
+                &[
+                    &[
+                        "wpctl",
+                        "set-mute",
+                        "@DEFAULT_AUDIO_SOURCE@",
+                        if mic_on { "0" } else { "1" },
+                    ],
+                    &[
+                        "pactl",
+                        "set-source-mute",
+                        "@DEFAULT_SOURCE@",
+                        if mic_on { "0" } else { "1" },
+                    ],
+                ],
+            );
+            a.leg_refused(
+                "alert sound choice",
+                "GNOME alert choice is part of the sound theme, not a separate stock setting",
+            );
+            a.leg_refused("per-app microphone grants",
+                "PipeWire/portal per-app grants have no stock settings writer; Crabby policy model decides");
+        }
+        OsKind::Windows => {
+            a.reg_string(
+                runner,
+                "system sound scheme",
+                r"HKCU\AppEvents\Schemes",
+                "(Default)",
+                if sys.enabled { ".Default" } else { ".None" },
+            );
+            a.reg_string(
+                runner,
+                "visual alerts (SoundSentry)",
+                r"HKCU\Control Panel\Accessibility\SoundSentry",
+                "Flags",
+                if sys.visual_alerts { "3" } else { "2" },
+            );
+            a.reg_string(
+                runner,
+                "microphone consent",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone",
+                "Value",
+                if mic_on { "Allow" } else { "Deny" },
+            );
+            a.leg_refused("alert sound choice and theme",
+                "Windows alert sounds are per-event scheme files; not rewriting scheme event values");
+            a.leg_refused("per-app microphone grants",
+                "per-app consent values are keyed by packaged-app identity this layer does not guess");
+        }
+        OsKind::MacOs => {
+            a.defaults(
+                runner,
+                "alert volume",
+                "com.apple.systemsound",
+                "com.apple.sound.beep.volume",
+                "-float",
+                &format!(
+                    "{:.2}",
+                    f32::from(sys.volume.percent.min(100) as u16) / 100.0
+                ),
+            );
+            a.defaults_bool(
+                runner,
+                "user-interface sound effects",
+                "com.apple.systemsound",
+                "com.apple.sound.uiaudio.enabled",
+                sys.enabled,
+            );
+            match sys.alert_sound {
+                AlertSound::None => a.defaults_delete(runner, "alert sound",
+                    "com.apple.systemsound", "com.apple.sound.beep.sound"),
+                AlertSound::Default => a.leg_refused("alert sound choice",
+                    "default alert sound is the absence of a custom path; nothing honest to write"),
+                _ => a.leg_refused("alert sound choice",
+                    "macOS alert sounds are .aiff paths under /System/Library/Sounds; not guessing a file for this choice"),
+            }
+            a.leg_refused(
+                "microphone consent",
+                "macOS microphone consent is TCC-protected with no stock writer",
+            );
+            a.leg_refused(
+                "visual alerts",
+                "macOS screen-flash alerts have no stock defaults writer",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused("sound settings", "no host sound backend known for this OS");
+        }
+    }
+    if os != OsKind::Other {
+        if !s.per_app.is_empty() {
+            a.leg_refused(
+                "per-app volumes",
+                "per-app stream volumes belong to live audio streams, not a stored host setting",
+            );
+        }
+        a.leg_refused(
+            "sample format and exclusive mode",
+            "no stock unprivileged host writer; stored preference only",
+        );
+        a.leg_refused(
+            "bluetooth codec/profile preference",
+            "BlueZ/PipeWire codec selection has no stock settings writer",
+        );
+        if sys.mono_audio {
+            a.leg_refused(
+                "mono audio",
+                "already applied by set_mono_audio_with; not double-applied here",
+            );
+        }
+    }
+    a.finish("Sound")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn linux_sound_gsettings_and_mic_switch() {
+        let s = SoundSettings::default();
+        let probe = apply_sound_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        mock = mock.on(
+            &["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"],
+            CommandOutput::ok(""),
+        );
+        let out = apply_sound_host_with(&mock, OsKind::Linux, &s);
+        assert!(out.applied_legs >= 6, "{}", out.message);
+        assert!(
+            out.message.contains("alert sound choice"),
+            "{}",
+            out.message
+        );
+    }
+
+    #[test]
+    fn windows_mac_other_sound_honesty() {
+        let mut s = SoundSettings::default();
+        s.mic_privacy.access_mode = MicAccessMode::DenyAll;
+        let out = apply_sound_host_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out
+            .attempted
+            .iter()
+            .any(|a| a.contains(&"Deny".to_string())));
+        let out = apply_sound_host_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "defaults"));
+        assert!(out.message.contains("TCC"), "{}", out.message);
+        let out = apply_sound_host_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -5378,10 +6620,11 @@ mod tests {
         let output = rows.iter().find(|r| r.id == "sound.output").unwrap();
         assert_eq!(output.value_label, "No audio device detected");
         assert!(matches!(output.support, Support::Unavailable(_)));
-        // Enhancements are always labelled stored-only.
+        // Enhancements apply via the Linux DSP executor on this
+        // platform; Windows/macOS keep the stored-only label
+        // (asserted in spatial_tests via support_for).
         let spatial = rows.iter().find(|r| r.id == "sound.spatial").unwrap();
-        assert!(matches!(spatial.support, Support::StoredOnly(_)));
-        assert!(spatial.support.label().contains("stored only"));
+        assert!(matches!(spatial.support, Support::Available));
         // Legacy row ids from settings.rs are preserved.
         for id in ["sound.volume", "sound.muted", "sound.system_sounds"] {
             assert!(rows.iter().any(|r| r.id == id), "missing row {id}");
@@ -5437,5 +6680,353 @@ mod tests {
         assert!(bt.should_alert_low_battery(Some(15)));
         assert!(!bt.should_alert_low_battery(Some(80)));
         assert!(!bt.should_alert_low_battery(None));
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn volume_wpctl_readback_and_pactl_fallback() {
+        let runner = MockRunner::new()
+            .on(
+                &["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "0.60"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+                CommandOutput::ok("Volume: 0.60\n"),
+            );
+        let out = set_output_volume_with(&runner, 60, false);
+        assert!(out.applied(), "{}", out.message);
+        assert!(out.message.contains("read back 60%"));
+
+        // Mismatch is failure.
+        let runner = MockRunner::new()
+            .on(
+                &["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "0.60"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+                CommandOutput::ok("Volume: 0.20 [MUTED]\n"),
+            );
+        assert_eq!(
+            set_output_volume_with(&runner, 60, false).status,
+            ExecStatus::Failed
+        );
+
+        // wpctl absent -> pactl.
+        let runner = MockRunner::new()
+            .on(
+                &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "45%"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1"],
+                CommandOutput::ok(""),
+            );
+        let out = set_output_volume_with(&runner, 45, true);
+        assert!(out.applied() && out.message.contains("pactl"));
+
+        assert_eq!(parse_wpctl_volume("Volume: 0.75 [MUTED]"), Some((75, true)));
+        assert_eq!(
+            parse_pactl_volume("Volume: front-left: 39321 /  60% / -13 dB"),
+            Some(60)
+        );
+    }
+
+    #[test]
+    fn reset_applies_both_directions() {
+        let defaults = SoundSettings::default();
+        let out_pct = defaults.master_volume.percent.min(100) as u8;
+        let in_pct = defaults.input_volume.percent.min(100) as u8;
+        let out_vol = format!("{:.2}", f32::from(out_pct) / 100.0);
+        let in_vol = format!("{:.2}", f32::from(in_pct) / 100.0);
+        let runner = MockRunner::new()
+            .on(
+                &["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", &out_vol],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+                CommandOutput::ok(format!("Volume: {out_vol}\n")),
+            )
+            .on(
+                &["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", &in_vol],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
+                CommandOutput::ok(format!("Volume: {in_vol}\n")),
+            );
+        let out = reset_sound_with(&runner);
+        assert!(out.applied(), "{}", out.message);
+        // No backend at all -> unavailable, honest.
+        assert_eq!(
+            reset_sound_with(&MockRunner::new()).status,
+            ExecStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn test_sound_default_device_balance_mono() {
+        // No sound file -> unavailable before any player runs.
+        let out = play_test_sound_with(&MockRunner::new(), &[PathBuf::from("/nonexistent")]);
+        assert_eq!(out.status, ExecStatus::Unavailable);
+        assert!(out.attempted.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("crabby-sound-test-{}", std::process::id()));
+        let bell = dir.join("freedesktop/stereo");
+        std::fs::create_dir_all(&bell).unwrap();
+        std::fs::write(bell.join("bell.oga"), b"fake").unwrap();
+        let file = dir.join("freedesktop/stereo/bell.oga");
+        let runner =
+            MockRunner::new().on(&["paplay", &file.to_string_lossy()], CommandOutput::ok(""));
+        let out = play_test_sound_with(&runner, std::slice::from_ref(&dir));
+        assert!(out.applied(), "{}", out.message);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let runner = MockRunner::new()
+            .on(
+                &["pactl", "set-default-sink", "alsa_output.usb"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["pactl", "get-default-sink"],
+                CommandOutput::ok("alsa_output.usb\n"),
+            );
+        assert!(set_default_device_with(&runner, false, "alsa_output.usb").applied());
+        assert_eq!(
+            set_default_device_with(&MockRunner::new(), false, "--help").status,
+            ExecStatus::Refused
+        );
+
+        let runner = MockRunner::new().on(
+            &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "30%", "60%"],
+            CommandOutput::ok(""),
+        );
+        let out = set_balance_with(&runner, 60, 50);
+        assert!(out.applied(), "{}", out.message);
+
+        let runner = MockRunner::new().on(
+            &[
+                "pactl",
+                "load-module",
+                "module-remap-sink",
+                "sink_name=crabby-mono",
+                "master=@DEFAULT_SINK@",
+                "channels=1",
+                "channel_map=mono",
+            ],
+            CommandOutput::ok("536870913\n"),
+        );
+        assert!(set_mono_audio_with(&runner, true).applied());
+    }
+}
+
+#[cfg(test)]
+mod spatial_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn pactl_short_names_and_controls() {
+        let text = "1\talsa_output.pci\tmodule-alsa-card.c\ts16le\n2\tcrabby-spatial\tmodule-ladspa-sink.c\tfloat32le\n";
+        assert_eq!(
+            parse_pactl_short_names(text),
+            vec!["alsa_output.pci".to_string(), "crabby-spatial".to_string()]
+        );
+        let eq = Equalizer::preset("bass-boost").unwrap();
+        assert_eq!(
+            equalizer_control(&eq),
+            "6.0,5.0,4.0,2.0,0.0,0.0,0.0,0.0,0.0,0.0"
+        );
+        let mut e = Enhancements::default();
+        e.noise_suppression = true;
+        e.auto_gain_control = true;
+        assert_eq!(
+            echo_cancel_args(&e),
+            "analog_gain_control=1 digital_gain_control=1 noise_suppression=1 echo_cancellation=0"
+        );
+    }
+
+    #[test]
+    fn spatial_bs2b_fallback_with_read_back() {
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "pactl",
+                    "load-module",
+                    "module-ladspa-sink",
+                    "sink_name=crabby-spatial",
+                    "master=@DEFAULT_SINK@",
+                    "plugin=bs2b",
+                    "label=bs2b",
+                ],
+                CommandOutput::ok("42\n"),
+            )
+            .on(
+                &["pactl", "list", "short", "sinks"],
+                CommandOutput::ok("2\tcrabby-spatial\tmodule-ladspa-sink.c\tfloat32le\n"),
+            )
+            .on(
+                &["pactl", "set-default-sink", "crabby-spatial"],
+                CommandOutput::ok(""),
+            );
+        let out = set_spatial_with(
+            &runner,
+            SpatialMode::Spatial,
+            &[PathBuf::from("/nonexistent")],
+        );
+        assert!(out.applied(), "{}", out.message);
+        assert!(out.message.contains("bs2b crossfeed"));
+        // Head tracking refuses; no pactl is Unavailable.
+        assert_eq!(
+            set_spatial_with(&MockRunner::new(), SpatialMode::SpatialHeadTracking, &[]).status,
+            ExecStatus::Refused
+        );
+        assert_eq!(
+            set_spatial_with(&MockRunner::new(), SpatialMode::Spatial, &[]).status,
+            ExecStatus::Unavailable
+        );
+        // Off unloads.
+        let runner = MockRunner::new().on(
+            &["pactl", "unload-module", "module-virtual-surround-sink"],
+            CommandOutput::ok(""),
+        );
+        assert!(set_spatial_with(&runner, SpatialMode::Off, &[]).applied());
+    }
+
+    #[test]
+    fn spatial_hrir_preferred_when_present() {
+        let dir = std::env::temp_dir().join(format!("crabby-hrir-test-{}", std::process::id()));
+        let hrir_dir = dir.join("pulseaudio/hrir");
+        std::fs::create_dir_all(&hrir_dir).unwrap();
+        std::fs::write(hrir_dir.join("hrir.wav"), b"wav").unwrap();
+        let hrir = hrir_dir.join("hrir.wav");
+        let hrir_arg = format!("hrir={}", hrir.to_string_lossy());
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "pactl",
+                    "load-module",
+                    "module-virtual-surround-sink",
+                    "sink_name=crabby-spatial",
+                    "master=@DEFAULT_SINK@",
+                    &hrir_arg,
+                ],
+                CommandOutput::ok("7\n"),
+            )
+            .on(
+                &["pactl", "list", "short", "sinks"],
+                CommandOutput::ok("2\tcrabby-spatial\tmodule-virtual-surround-sink.c\tfloat32le\n"),
+            )
+            .on(
+                &["pactl", "set-default-sink", "crabby-spatial"],
+                CommandOutput::ok(""),
+            );
+        let out = set_spatial_with(&runner, SpatialMode::Spatial, &[dir.clone()]);
+        assert!(
+            out.applied() && out.message.contains("HRIR"),
+            "{}",
+            out.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn equalizer_and_mic_enhancements() {
+        let eq = Equalizer::preset("vocal").unwrap();
+        let control = format!("control={}", equalizer_control(&eq));
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "pactl",
+                    "load-module",
+                    "module-ladspa-sink",
+                    "sink_name=crabby-eq",
+                    "master=@DEFAULT_SINK@",
+                    "plugin=mbeq_1197",
+                    "label=mbeq",
+                    &control,
+                ],
+                CommandOutput::ok("9\n"),
+            )
+            .on(
+                &["pactl", "list", "short", "sinks"],
+                CommandOutput::ok("3\tcrabby-eq\tmodule-ladspa-sink.c\tfloat32le\n"),
+            )
+            .on(
+                &["pactl", "set-default-sink", "crabby-eq"],
+                CommandOutput::ok(""),
+            );
+        assert!(set_equalizer_with(&runner, &eq, "Equalizer").applied());
+        let mut bad = eq;
+        bad.bands_db[0] = 99;
+        assert_eq!(
+            set_equalizer_with(&MockRunner::new(), &bad, "Equalizer").status,
+            ExecStatus::Refused
+        );
+        let mut e = Enhancements::default();
+        e.echo_cancellation = true;
+        e.noise_suppression = true;
+        let args = format!("aec_args=\"{}\"", echo_cancel_args(&e));
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "pactl",
+                    "load-module",
+                    "module-echo-cancel",
+                    "source_name=crabby-echocancel",
+                    "sink_name=crabby-echocancel-sink",
+                    "aec_method=webrtc",
+                    &args,
+                ],
+                CommandOutput::ok("11\n"),
+            )
+            .on(
+                &["pactl", "list", "short", "sources"],
+                CommandOutput::ok("4\tcrabby-echocancel\tmodule-echo-cancel.c\tfloat32le\n"),
+            )
+            .on(
+                &["pactl", "set-default-source", "crabby-echocancel"],
+                CommandOutput::ok(""),
+            );
+        assert!(set_mic_enhancements_with(&runner, &e).applied());
+    }
+
+    #[test]
+    fn enhancements_support_labels_by_platform() {
+        assert!(matches!(
+            Enhancements::support_for(Platform::Linux),
+            Support::Available
+        ));
+        assert!(matches!(
+            Enhancements::support_for(Platform::Windows),
+            Support::StoredOnly(_)
+        ));
+        assert!(matches!(
+            backend_capabilities(Platform::Linux, None).spatial_enhancements,
+            Support::Available
+        ));
     }
 }

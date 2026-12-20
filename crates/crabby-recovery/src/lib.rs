@@ -308,6 +308,14 @@ impl RecoveryState {
     }
 
     pub fn readiness(&self, now_unix: i64) -> (u32, Vec<String>) {
+        // Sample data is fabricated: it scores nothing, however
+        // available/verified its invented providers look.
+        if self.sample_data {
+            return (
+                0,
+                vec!["Sample data (--demo): readiness is not measured on this machine".into()],
+            );
+        }
         let mut score = 0u32;
         let mut reasons = Vec::new();
         if self.usable_providers() > 0 {
@@ -316,25 +324,58 @@ impl RecoveryState {
         } else {
             reasons.push("No usable snapshot provider detected".into());
         }
-        if !self.points.is_empty() {
+        // Only verified points score: an unverified date-named
+        // directory (or sample data) is listed, never counted as
+        // protection. Freshness likewise needs a verified, sane,
+        // non-future point.
+        let verified_points = self.points.iter().filter(|p| p.verified).count();
+        let unverified_points = self.points.len() - verified_points;
+        let latest = self
+            .points
+            .iter()
+            .filter(|p| p.verified)
+            .filter_map(|p| p.created_unix)
+            .filter(|t| sane_point_time(*t, now_unix))
+            .max();
+        if verified_points > 0 {
             score += 30;
-            reasons.push(format!("{} restore point(s) found", self.points.len()));
-            if let Some(latest) = self.latest_point().and_then(|p| p.created_unix) {
-                let age_days = (now_unix - latest).max(0) / 86_400;
+            reasons.push(format!("{verified_points} verified restore point(s) found"));
+            if let Some(latest) = latest {
+                let age_days = now_unix.saturating_sub(latest).max(0) / 86_400;
                 if age_days <= 7 {
                     score += 25;
-                    reasons.push(format!("Latest point is {age_days} day(s) old"));
+                    reasons.push(format!("Latest verified point is {age_days} day(s) old"));
                 } else if age_days <= 30 {
                     score += 12;
-                    reasons.push(format!("Latest point is {age_days} days old"));
+                    reasons.push(format!("Latest verified point is {age_days} days old"));
                 } else {
-                    reasons.push(format!("Latest point is {age_days} days old (stale)"));
+                    reasons.push(format!(
+                        "Latest verified point is {age_days} days old (stale)"
+                    ));
                 }
             }
         } else {
-            reasons.push("No restore points found".into());
+            reasons.push("No verified restore points found".into());
         }
-        if self.backups.iter().any(|b| b.state == BackupState::Healthy) {
+        if unverified_points > 0 {
+            reasons.push(format!(
+                "{unverified_points} unverified restore point(s) do not count toward readiness"
+            ));
+        }
+        if self
+            .points
+            .iter()
+            .filter_map(|p| p.created_unix)
+            .any(|t| t > now_unix.saturating_add(86_400))
+        {
+            reasons.push("A restore point is future-dated and does not count as fresh".into());
+        }
+        // A Healthy backup only scores when a verified fresh
+        // point backs it; a bare state value proves nothing.
+        let fresh_verified = latest
+            .map(|t| now_unix.saturating_sub(t) <= 7 * 86_400)
+            .unwrap_or(false);
+        if fresh_verified && self.backups.iter().any(|b| b.state == BackupState::Healthy) {
             score += 15;
             reasons.push("A backup is up to date".into());
         } else {
@@ -344,7 +385,7 @@ impl RecoveryState {
     }
 
     pub fn readiness_label(score: u32) -> &'static str {
-        match score {
+        match score.min(100) {
             85..=100 => "Well covered",
             55..=84 => "Partially covered",
             25..=54 => "Thin coverage",
@@ -481,11 +522,49 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Escape control/ANSI characters for plain-text output: scan
+/// data (labels, root= values, provider details) must not be
+/// able to inject terminal escape sequences or fake lines into
+/// a report a human or agent reads.
+pub fn sanitize_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(c,
+                    '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
+            {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A timestamp is sane for a restore point when it is after
+/// 2000-01-01 and not more than a day in the future (clock
+/// skew allowance). Future-dated points are never "fresh".
+pub fn sane_point_time(t: i64, now: i64) -> bool {
+    t >= 946_684_800 && t <= now.saturating_add(86_400)
+}
+
 fn find_in_path(name: &str) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
+            // Empty/relative PATH entries resolve under the launch
+            // cwd: a planted ./timeshift must not count as an
+            // installed provider.
+            if !dir.is_absolute() {
+                continue;
+            }
             let cand = dir.join(name);
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return Some(cand);
             }
         }
@@ -496,25 +575,60 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         format!("/bin/{name}"),
     ] {
         let p = PathBuf::from(&cand);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Some(p);
         }
     }
     None
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub fn root_fstype_from_mounts(mounts: &str) -> Option<String> {
+    // Last root mount wins: a later overmount of / is the
+    // effective root filesystem, not the first line in the table.
+    // A malformed root line (missing/invalid fstype) clears any
+    // earlier verdict: the effective root is then unknown, not
+    // whatever an earlier, overmounted line claimed. Fstype is
+    // a kernel token ([a-z0-9._-]); anything else (control or
+    // escape bytes, uppercase inventions) is not a fstype.
+    let mut found = None;
     for line in mounts.lines() {
         let mut f = line.split_whitespace();
-        // A malformed/short line must not hide a later root line.
-        let (Some(_dev), Some(mount), Some(fstype)) = (f.next(), f.next(), f.next()) else {
+        let (Some(_dev), Some(mount)) = (f.next(), f.next()) else {
             continue;
         };
         if mount == "/" {
-            return Some(fstype.to_string());
+            found = f
+                .next()
+                .filter(|t| {
+                    !t.is_empty()
+                        && t.len() <= 64
+                        && t.bytes().all(|b| {
+                            b.is_ascii_lowercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'.' | b'_' | b'-')
+                        })
+                })
+                .map(str::to_string);
         }
     }
-    None
+    found
 }
 
 /// Read a kernel-generated text file (`/proc/...`, `/sys/...`)
@@ -522,62 +636,486 @@ pub fn root_fstype_from_mounts(mounts: &str) -> Option<String> {
 /// `/proc/mounts` must not fail the whole read and leave the root
 /// filesystem "unreadable"; lossy conversion keeps every parseable
 /// line. No regular-file requirement: kernel files report size 0
-/// and are not all regular. Mirrors the installer helper (#518).
+/// and are not all regular. Mirrors the installer helper (#518),
+/// including fail-closed oversize: a table cut at the cap could
+/// hide the root line, so oversize errors (root fstype then
+/// reports unknown) instead of parsing a truncated prefix.
 fn read_kernel_text(path: &Path, cap: u64) -> std::io::Result<String> {
     use std::io::Read;
+    if cap == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "kernel-text cap must be positive",
+        ));
+    }
     let file = std::fs::File::open(path)?;
     let mut buf = Vec::new();
-    file.take(cap).read_to_end(&mut buf)?;
+    file.take(cap + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds {cap}-byte kernel-text cap", path.display()),
+        ));
+    }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Strict JSON object field extraction. The whole document must
+/// be one well-formed JSON object (no trailing garbage, no
+/// duplicate top-level keys, strict string escapes, no raw
+/// control characters, bounded nesting) and the field must be a
+/// top-level string. A `"comments"` buried in a nested object, a
+/// string value, or a malformed document proves nothing about a
+/// snapshot, so it must not verify one.
 pub fn json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = json[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            },
-            _ => out.push(c),
+    struct P<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl P<'_> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+                self.i += 1;
+            }
+        }
+        fn peek(&mut self) -> Option<u8> {
+            self.ws();
+            self.b.get(self.i).copied()
+        }
+        fn eat(&mut self, c: u8) -> Option<()> {
+            if self.peek() == Some(c) {
+                self.i += 1;
+                Some(())
+            } else {
+                None
+            }
+        }
+        fn string(&mut self) -> Option<String> {
+            self.eat(b'"')?;
+            let mut out = String::new();
+            loop {
+                let c = *self.b.get(self.i)?;
+                self.i += 1;
+                match c {
+                    b'"' => return Some(out),
+                    b'\\' => {
+                        let e = *self.b.get(self.i)?;
+                        self.i += 1;
+                        match e {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{8}'),
+                            b'f' => out.push('\u{c}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let hex = |p: &mut Self| -> Option<u32> {
+                                    let mut v = 0u32;
+                                    for _ in 0..4 {
+                                        let d = *p.b.get(p.i)? as char;
+                                        p.i += 1;
+                                        v = v * 16 + d.to_digit(16)?;
+                                    }
+                                    Some(v)
+                                };
+                                let mut cp = hex(self)?;
+                                if (0xd800..0xdc00).contains(&cp) {
+                                    // High surrogate needs its pair.
+                                    if self.b.get(self.i) != Some(&b'\\')
+                                        || self.b.get(self.i + 1) != Some(&b'u')
+                                    {
+                                        return None;
+                                    }
+                                    self.i += 2;
+                                    let lo = hex(self)?;
+                                    if !(0xdc00..0xe000).contains(&lo) {
+                                        return None;
+                                    }
+                                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                                } else if (0xdc00..0xe000).contains(&cp) {
+                                    return None;
+                                }
+                                out.push(char::from_u32(cp)?);
+                            }
+                            _ => return None,
+                        }
+                    }
+                    0x00..=0x1f => return None,
+                    _ => {
+                        // Copy one UTF-8 scalar (input is &str, so
+                        // sequences are well-formed; step by its
+                        // leading-byte length).
+                        let len = if c < 0x80 {
+                            1
+                        } else if c >= 0xf0 {
+                            4
+                        } else if c >= 0xe0 {
+                            3
+                        } else {
+                            2
+                        };
+                        let end = self.i - 1 + len;
+                        out.push_str(std::str::from_utf8(self.b.get(self.i - 1..end)?).ok()?);
+                        self.i = end;
+                    }
+                }
+            }
+        }
+        fn value(&mut self, depth: usize) -> Option<Option<String>> {
+            if depth > 32 {
+                return None;
+            }
+            match self.peek()? {
+                b'"' => self.string().map(Some),
+                b'{' => {
+                    self.i += 1;
+                    let mut seen: Vec<String> = Vec::new();
+                    if self.eat(b'}').is_some() {
+                        return Some(None);
+                    }
+                    loop {
+                        let k = self.string()?;
+                        if seen.contains(&k) {
+                            return None;
+                        }
+                        seen.push(k);
+                        self.eat(b':')?;
+                        self.value(depth + 1)?;
+                        if self.eat(b',').is_some() {
+                            continue;
+                        }
+                        self.eat(b'}')?;
+                        return Some(None);
+                    }
+                }
+                b'[' => {
+                    self.i += 1;
+                    if self.eat(b']').is_some() {
+                        return Some(None);
+                    }
+                    loop {
+                        self.value(depth + 1)?;
+                        if self.eat(b',').is_some() {
+                            continue;
+                        }
+                        self.eat(b']')?;
+                        return Some(None);
+                    }
+                }
+                b't' => self.lit("true"),
+                b'f' => self.lit("false"),
+                b'n' => self.lit("null"),
+                b'-' | b'0'..=b'9' => self.number(),
+                _ => None,
+            }
+        }
+        fn lit(&mut self, word: &str) -> Option<Option<String>> {
+            if self.b[self.i..].starts_with(word.as_bytes()) {
+                self.i += word.len();
+                Some(None)
+            } else {
+                None
+            }
+        }
+        fn number(&mut self) -> Option<Option<String>> {
+            let start = self.i;
+            if self.b.get(self.i) == Some(&b'-') {
+                self.i += 1;
+            }
+            match self.b.get(self.i) {
+                Some(b'0') => self.i += 1,
+                Some(b'1'..=b'9') => {
+                    while self
+                        .b
+                        .get(self.i)
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false)
+                    {
+                        self.i += 1;
+                    }
+                }
+                _ => return None,
+            }
+            if self.b.get(self.i) == Some(&b'.') {
+                self.i += 1;
+                if !self
+                    .b
+                    .get(self.i)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                while self
+                    .b
+                    .get(self.i)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
+                    self.i += 1;
+                }
+            }
+            if matches!(self.b.get(self.i), Some(b'e') | Some(b'E')) {
+                self.i += 1;
+                if matches!(self.b.get(self.i), Some(b'+') | Some(b'-')) {
+                    self.i += 1;
+                }
+                if !self
+                    .b
+                    .get(self.i)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                while self
+                    .b
+                    .get(self.i)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
+                    self.i += 1;
+                }
+            }
+            if self.i == start {
+                return None;
+            }
+            Some(None)
         }
     }
-    None
+    let mut p = P {
+        b: json.as_bytes(),
+        i: 0,
+    };
+    p.eat(b'{')?;
+    let mut seen: Vec<String> = Vec::new();
+    let mut found: Option<String> = None;
+    if p.eat(b'}').is_none() {
+        loop {
+            let k = p.string()?;
+            if seen.contains(&k) {
+                return None;
+            }
+            seen.push(k.clone());
+            p.eat(b':')?;
+            let v = p.value(0)?;
+            if k == key {
+                found = v;
+                if found.is_none() {
+                    // Present but not a string: not a string field.
+                    // Still validate the rest of the document.
+                }
+            }
+            if p.eat(b',').is_some() {
+                continue;
+            }
+            p.eat(b'}')?;
+            break;
+        }
+    }
+    p.ws();
+    if p.i != p.b.len() {
+        return None;
+    }
+    found
 }
 
+/// Strict-enough XML field extraction for snapper `info.xml`:
+/// comments/CDATA/processing instructions are skipped (a field
+/// inside a comment is not a field), duplicate fields are
+/// ambiguous and refuse, nested markup inside the field refuses,
+/// and entities are decoded (invalid entities refuse). Text is
+/// trimmed; empty is `None`.
 pub fn xml_field(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    let text = xml[start..end].trim();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.to_string())
+    if tag.is_empty()
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
     }
+    // A DOCTYPE can define entities / carry fake fields in its
+    // internal subset; snapper info.xml never needs one.
+    if xml.contains("<!DOCTYPE") || xml.contains("<!ENTITY") {
+        return None;
+    }
+    // Strip comments, CDATA and PIs; an unterminated one refuses.
+    let mut cleaned = String::with_capacity(xml.len());
+    let mut rest = xml;
+    loop {
+        let next = ["<!--", "<![CDATA[", "<?"]
+            .iter()
+            .filter_map(|m| rest.find(m).map(|i| (i, *m)))
+            .min_by_key(|(i, _)| *i);
+        let Some((i, marker)) = next else {
+            cleaned.push_str(rest);
+            break;
+        };
+        cleaned.push_str(&rest[..i]);
+        let close = match marker {
+            "<!--" => "-->",
+            "<![CDATA[" => "]]>",
+            _ => "?>",
+        };
+        let after = &rest[i + marker.len()..];
+        let end = after.find(close)?;
+        rest = &after[end + close.len()..];
+    }
+    let open = format!("<{tag}>");
+    let open_attr = format!("<{tag} ");
+    let close = format!("</{tag}>");
+    let mut found: Option<String> = None;
+    let mut hay = cleaned.as_str();
+    loop {
+        let plain = hay.find(&open);
+        let attr = hay.find(&open_attr);
+        let (idx, is_attr) = match (plain, attr) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    (a, false)
+                } else {
+                    (b, true)
+                }
+            }
+            (Some(a), None) => (a, false),
+            (None, Some(b)) => (b, true),
+            (None, None) => break,
+        };
+        if found.is_some() {
+            return None; // duplicate field: ambiguous
+        }
+        let after_open = if is_attr {
+            // Quote-aware '>': an attribute value may contain
+            // '>' (or a fake close tag) without ending the tag.
+            let bytes = hay.as_bytes();
+            let mut gt = None;
+            let mut quote: Option<u8> = None;
+            for i in idx..bytes.len() {
+                match (quote, bytes[i]) {
+                    (Some(q), b) if b == q => quote = None,
+                    (Some(_), _) => {}
+                    (None, b'"' | b'\'') => quote = Some(bytes[i]),
+                    (None, b'>') => {
+                        gt = Some(i);
+                        break;
+                    }
+                    (None, _) => {}
+                }
+            }
+            let gt = gt?;
+            if hay[idx..gt].trim_end().ends_with('/') {
+                return None; // self-closing: no text field
+            }
+            &hay[gt + 1..]
+        } else {
+            &hay[idx + open.len()..]
+        };
+        let end = after_open.find(&close)?;
+        let raw = &after_open[..end];
+        if raw.contains('<') {
+            return None; // nested markup is not a text field
+        }
+        let text = decode_xml_entities(raw)?.trim().to_string();
+        if text.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        found = if text.is_empty() { None } else { Some(text) };
+        hay = &after_open[end + close.len()..];
+        // A second occurrence (even empty) is ambiguity; the
+        // loop's found check only fires when first was non-empty,
+        // so check explicitly here.
+        if hay.contains(&open) || hay.contains(&open_attr) {
+            return None;
+        }
+        break;
+    }
+    found
+}
+
+fn decode_xml_entities(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let semi = rest[i..].find(';')? + i;
+        let ent = &rest[i + 1..semi];
+        let ch = match ent {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let cp = if let Some(hex) = ent.strip_prefix("#x").or(ent.strip_prefix("#X")) {
+                    if hex.is_empty() || hex.len() > 6 {
+                        return None;
+                    }
+                    u32::from_str_radix(hex, 16).ok()?
+                } else if let Some(dec) = ent.strip_prefix('#') {
+                    if dec.is_empty() || dec.len() > 7 || !dec.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    dec.parse().ok()?
+                } else {
+                    return None;
+                };
+                char::from_u32(cp).filter(|c| !c.is_control())?
+            }
+        };
+        out.push(ch);
+        rest = &rest[semi + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 pub fn unix_from_ymd_hms(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+    // Real calendar validation: days-in-month with leap years,
+    // a bounded year range, and checked arithmetic throughout,
+    // so hostile fields (2026-02-30, year 10^18) refuse instead
+    // of rolling over or overflowing.
+    if !(1900..=9999).contains(&y) || !(1..=12).contains(&mo) || h > 23 || mi > 59 || s > 59 {
         return None;
     }
-    let y_adj = if mo <= 2 { y - 1 } else { y };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = y_adj - era * 400;
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in_month = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        _ => 28,
+    };
+    if d == 0 || d > days_in_month {
+        return None;
+    }
+    let y_adj = if mo <= 2 { y.checked_sub(1)? } else { y };
+    let era = if y_adj >= 0 {
+        y_adj
+    } else {
+        y_adj.checked_sub(399)?
+    } / 400;
+    let yoe = y_adj.checked_sub(era.checked_mul(400)?)?;
     let mp = ((mo + 9) % 12) as i64;
     let doy = (153 * mp + 2) / 5 + d as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + h as i64 * 3600 + mi as i64 * 60 + s as i64)
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)?;
+    days.checked_mul(86_400)?
+        .checked_add(h as i64 * 3600 + mi as i64 * 60 + s as i64)
+}
+
+/// Strict unsigned decimal field of an exact width: digits only
+/// (no sign, spaces or leading `+` that `parse` would otherwise
+/// accept), and exactly `width` of them, so a 10-digit field can
+/// never wrap through an `as u32` cast into a valid month/hour.
+fn parse_digits_width(s: &str, width: usize) -> Option<i64> {
+    if s.len() != width || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 pub fn parse_timeshift_dir_name(name: &str) -> Option<i64> {
@@ -588,12 +1126,12 @@ pub fn parse_timeshift_dir_name(name: &str) -> Option<i64> {
         return None;
     }
     unix_from_ymd_hms(
-        d[0].parse().ok()?,
-        d[1].parse().ok()?,
-        d[2].parse().ok()?,
-        t[0].parse().ok()?,
-        t[1].parse().ok()?,
-        t[2].parse().ok()?,
+        parse_digits_width(d[0], 4)?,
+        parse_digits_width(d[1], 2)? as u32,
+        parse_digits_width(d[2], 2)? as u32,
+        parse_digits_width(t[0], 2)? as u32,
+        parse_digits_width(t[1], 2)? as u32,
+        parse_digits_width(t[2], 2)? as u32,
     )
 }
 
@@ -605,19 +1143,19 @@ pub fn parse_snapper_date(s: &str) -> Option<i64> {
         return None;
     }
     unix_from_ymd_hms(
-        d[0].parse().ok()?,
-        d[1].parse().ok()?,
-        d[2].parse().ok()?,
-        t[0].parse().ok()?,
-        t[1].parse().ok()?,
-        t[2].parse().ok()?,
+        parse_digits_width(d[0], 4)?,
+        parse_digits_width(d[1], 2)? as u32,
+        parse_digits_width(d[2], 2)? as u32,
+        parse_digits_width(t[0], 2)? as u32,
+        parse_digits_width(t[1], 2)? as u32,
+        parse_digits_width(t[2], 2)? as u32,
     )
 }
 
 /// Cap for snapshot metadata text (`info.json` / `info.xml`): a
 /// planted multi-GB or fifo file in a snapshot store must not be
 /// loaded whole (or block detection) before field extraction.
-const MAX_SNAPSHOT_INFO_BYTES: u64 = 1_048_576;
+const MAX_SNAPSHOT_INFO_BYTES: u64 = 65_536;
 
 fn read_snapshot_info(path: &Path) -> String {
     use std::io::Read;
@@ -629,11 +1167,23 @@ fn read_snapshot_info(path: &Path) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "linux")]
-        const O_NONBLOCK: i32 = 0o4000;
-        #[cfg(not(target_os = "linux"))]
-        const O_NONBLOCK: i32 = 0x0004;
-        opts.custom_flags(O_NONBLOCK);
+        // O_NOFOLLOW | O_NONBLOCK: a symlinked info/config file
+        // must not fabricate a verified point (or a valid config)
+        // from outside the store, and a fifo must not block.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const FLAGS: i32 = 0o400000 | 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const FLAGS: i32 = 0x0100 | 0x0004;
+        opts.custom_flags(FLAGS);
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            return String::new();
+        }
     }
     let Ok(file) = opts.open(path) else {
         return String::new();
@@ -657,7 +1207,7 @@ fn read_snapshot_info(path: &Path) -> String {
 /// must not exhaust memory or stall detection by sheer entry
 /// count. Real timeshift/snapper stores hold far fewer entries.
 const MAX_STORE_ENTRIES_SCANNED: usize = 8192;
-const MAX_STORE_SUBDIRS: usize = 4096;
+const MAX_STORE_SUBDIRS: usize = 1024;
 const MAX_SNAPPER_CONFIGS: usize = 256;
 
 fn list_subdirs(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
@@ -673,7 +1223,8 @@ fn list_subdirs_capped(
     // Cap during iteration, not after collecting: collecting
     // first is exactly the unbounded allocation being refused.
     for entry in std::fs::read_dir(path)?.take(max_scanned) {
-        let entry = entry?;
+        // One unreadable entry must not hide every other point.
+        let Ok(entry) = entry else { continue };
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             out.push(entry.path());
             if out.len() >= max_collected {
@@ -688,15 +1239,202 @@ fn list_subdirs_capped(
 /// Snapper config names, bounded the same way: only the first
 /// `MAX_SNAPPER_CONFIGS` names are kept for the status detail.
 fn snapper_config_names(dir: &Path) -> Vec<String> {
+    if has_symlink_component(dir) {
+        return Vec::new();
+    }
     std::fs::read_dir(dir)
         .map(|rd| {
             rd.take(MAX_STORE_ENTRIES_SCANNED)
                 .filter_map(|e| e.ok())
+                // Regular files only: a directory or symlink in
+                // the configs dir is not a snapper config.
+                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
                 .take(MAX_SNAPPER_CONFIGS)
                 .map(|e| e.file_name().to_string_lossy().to_string())
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Minimal timeshift.json validity: a JSON object carrying a
+/// backup-device choice. A garbage or empty file is not a
+/// configuration, however it got there.
+pub fn timeshift_config_valid(text: &str) -> bool {
+    json_string_field(text, "backup_device_uuid")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+        || json_string_field(text, "backup_device_path")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+}
+
+/// Build a Timeshift point from a store directory name + its
+/// info.json text. `verified` only when the metadata parses
+/// (JSON object with a known field) and the date is sane; a
+/// bare directory with a date-shaped name is listed honestly
+/// as unverified, never claimed as a proven restore point.
+fn timeshift_point(name: &str, info: &str, now: i64) -> Option<RestorePoint> {
+    let created = parse_timeshift_dir_name(name)?;
+    // Cap retained text: a planted store must not pin megabytes
+    // of label/tags per point in memory (and every export).
+    let comment: String = json_string_field(info, "comments")
+        .unwrap_or_default()
+        .chars()
+        .take(256)
+        .collect();
+    let tags_raw = json_string_field(info, "tags").unwrap_or_default();
+    let tags: Vec<String> = tags_raw
+        .split_whitespace()
+        .take(16)
+        .map(|t| t.chars().take(64).collect())
+        .collect();
+    let kind = if tags.iter().any(|t| t == "ondemand") {
+        SnapshotKind::Manual
+    } else if tags.is_empty() {
+        SnapshotKind::Unknown
+    } else {
+        SnapshotKind::Scheduled
+    };
+    // json_string_field validates the whole document; a present
+    // `created` must also agree with the directory date, so
+    // metadata copied from another snapshot verifies nothing.
+    let created_field = json_string_field(info, "created");
+    let created_agrees = match &created_field {
+        None => true,
+        Some(c) => {
+            let c = c.trim();
+            c == name.replace('_', " ")
+                || (c.len() <= 19
+                    && c.bytes().all(|b| b.is_ascii_digit())
+                    && c.parse::<i64>().map(|t| t == created).unwrap_or(false))
+        }
+    };
+    // Present-but-empty fields prove nothing: {"comments":""}
+    // is a planted shell, not metadata.
+    let nonempty = |k: &str| json_string_field(info, k).is_some_and(|v| !v.trim().is_empty());
+    let metadata_ok =
+        created_agrees && (nonempty("comments") || nonempty("tags") || created_field.is_some());
+    let verified = metadata_ok && sane_point_time(created, now);
+    Some(RestorePoint {
+        id: format!("timeshift:{name}"),
+        provider_id: "timeshift".into(),
+        label: if comment.is_empty() {
+            format!("Timeshift {name}")
+        } else {
+            comment.clone()
+        },
+        created_unix: Some(created),
+        created_label: name.replace('_', " "),
+        kind,
+        size_bytes: None,
+        description: if verified {
+            "Read from the Timeshift snapshot store on disk. Size is not computed (would need a privileged scan).".into()
+        } else {
+            "Directory in the Timeshift store, but its info.json metadata is missing/unparseable or its date is not sane: unverified, not a proven restore point.".into()
+        },
+        verified,
+        tags,
+    })
+}
+
+/// Build a snapper point from a numeric store directory + its
+/// info.xml text. `verified` only when the metadata parses
+/// (snapshot element, known type, sane date).
+fn snapper_point(num: &str, info: &str, now: i64) -> Option<RestorePoint> {
+    // Canonical number only: "01" and "1" are one snapshot,
+    // not two points; unbounded digit strings are not ids.
+    if num.is_empty()
+        || num.len() > 10
+        || !num.bytes().all(|b| b.is_ascii_digit())
+        || (num.len() > 1 && num.starts_with('0'))
+    {
+        return None;
+    }
+    // Fields count only inside the single <snapshot> element:
+    // a date/type after </snapshot> (or in a second element)
+    // verifies nothing.
+    let inner = (|| {
+        let t = info.trim();
+        let t = t
+            .strip_prefix("<?xml")
+            .and_then(|r| r.split_once("?>").map(|(_, rest)| rest.trim()))
+            .unwrap_or(t);
+        let body = t.strip_prefix("<snapshot>")?.strip_suffix("</snapshot>")?;
+        if body.contains("<snapshot>") || body.contains("</snapshot>") {
+            return None;
+        }
+        Some(body)
+    })()
+    .unwrap_or("");
+    let date_label = xml_field(inner, "date").unwrap_or_default();
+    let desc: String = xml_field(inner, "description")
+        .unwrap_or_default()
+        .chars()
+        .take(256)
+        .collect();
+    let typ = xml_field(inner, "type").unwrap_or_default();
+    let kind = match typ.as_str() {
+        "single" => SnapshotKind::Manual,
+        "pre" | "post" => SnapshotKind::PreUpdate,
+        _ => SnapshotKind::Unknown,
+    };
+    let created = parse_snapper_date(&date_label);
+    let info_t = info.trim();
+    let info_t = info_t
+        .strip_prefix("<?xml")
+        .and_then(|r| r.split_once("?>").map(|(_, rest)| rest.trim()))
+        .unwrap_or(info_t);
+    let verified = info_t.starts_with("<snapshot>")
+        && info_t.ends_with("</snapshot>")
+        && matches!(typ.as_str(), "single" | "pre" | "post")
+        && created.map(|t| sane_point_time(t, now)).unwrap_or(false);
+    Some(RestorePoint {
+        id: format!("snapper:{num}"),
+        provider_id: "snapper".into(),
+        label: if desc.is_empty() {
+            format!("Snapper #{num}")
+        } else {
+            desc.clone()
+        },
+        created_unix: created,
+        created_label: if date_label.is_empty() {
+            format!("snapshot {num}")
+        } else {
+            date_label
+        },
+        kind,
+        size_bytes: None,
+        description: if verified {
+            "Read from /.snapshots info.xml. Size is not computed (needs a privileged btrfs scan)."
+                .into()
+        } else {
+            "Directory in /.snapshots, but its info.xml metadata is missing/unparseable or its date is not sane: unverified, not a proven restore point.".into()
+        },
+        verified,
+        tags: if typ.is_empty() {
+            Vec::new()
+        } else {
+            vec![typ]
+        },
+    })
+}
+
+/// True when any existing component of `path` (including
+/// itself) is a symlink: a linked parent (/timeshift -> /tmp/x)
+/// makes the store under it prove nothing, even when the leaf
+/// directory itself is real.
+fn has_symlink_component(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if std::fs::symlink_metadata(&cur)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
@@ -709,7 +1447,9 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
     let mut denied = false;
     for store in stores {
         let p = Path::new(store);
-        if !p.is_dir() {
+        // A symlinked store root points outside the expected
+        // store; its contents prove nothing about Timeshift.
+        if has_symlink_component(p) || !p.is_dir() {
             continue;
         }
         match list_subdirs(p) {
@@ -721,37 +1461,10 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_string();
-                    let Some(created) = parse_timeshift_dir_name(&name) else {
-                        continue;
-                    };
                     let info = read_snapshot_info(&dir.join("info.json"));
-                    let comment = json_string_field(&info, "comments").unwrap_or_default();
-                    let tags_raw = json_string_field(&info, "tags").unwrap_or_default();
-                    let tags: Vec<String> =
-                        tags_raw.split_whitespace().map(str::to_string).collect();
-                    let kind = if tags.iter().any(|t| t == "ondemand") {
-                        SnapshotKind::Manual
-                    } else if tags.is_empty() {
-                        SnapshotKind::Unknown
-                    } else {
-                        SnapshotKind::Scheduled
-                    };
-                    points.push(RestorePoint {
-                        id: format!("timeshift:{name}"),
-                        provider_id: "timeshift".into(),
-                        label: if comment.is_empty() {
-                            format!("Timeshift {name}")
-                        } else {
-                            comment.clone()
-                        },
-                        created_unix: Some(created),
-                        created_label: name.replace('_', " "),
-                        kind,
-                        size_bytes: None,
-                        description: "Read from the Timeshift snapshot store on disk. Size is not computed (would need a privileged scan).".into(),
-                        verified: true,
-                        tags,
-                    });
+                    if let Some(point) = timeshift_point(&name, &info, now_unix()) {
+                        points.push(point);
+                    }
                 }
                 break;
             }
@@ -759,12 +1472,31 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
             Err(_) => {}
         }
     }
-    let config = Path::new("/etc/timeshift/timeshift.json").is_file();
+    let config = timeshift_config_valid(&read_snapshot_info(Path::new(
+        "/etc/timeshift/timeshift.json",
+    )));
+    // Available requires proof: a valid config plus the binary,
+    // or at least one verified point in the readable store. An
+    // empty/garbage store directory alone proves nothing.
+    let verified_points = points
+        .iter()
+        .filter(|pt| pt.provider_id == "timeshift" && pt.verified)
+        .count();
     let (status, detail) = if let Some(store) = &store_found {
-        (
-            ProviderStatus::Available,
-            format!("Snapshot store readable at {}.", store.display()),
-        )
+        if (config && exe.is_some()) || verified_points > 0 {
+            (
+                ProviderStatus::Available,
+                format!("Snapshot store readable at {}.", store.display()),
+            )
+        } else {
+            (
+                ProviderStatus::NotConfigured,
+                format!(
+                    "Snapshot store at {} is readable but holds no verified point and Timeshift is not fully configured (valid config + binary required).",
+                    store.display()
+                ),
+            )
+        }
     } else if denied {
         (
             ProviderStatus::PermissionDenied,
@@ -796,7 +1528,7 @@ fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
     let store = Path::new("/.snapshots");
     let mut denied = false;
     let mut readable = false;
-    if store.is_dir() {
+    if store.is_dir() && !has_symlink_component(store) {
         match list_subdirs(store) {
             Ok(dirs) => {
                 readable = true;
@@ -806,56 +1538,39 @@ fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_string();
-                    if num.parse::<u64>().is_err() {
-                        continue;
-                    }
                     let info = read_snapshot_info(&dir.join("info.xml"));
-                    let date_label = xml_field(&info, "date").unwrap_or_default();
-                    let desc = xml_field(&info, "description").unwrap_or_default();
-                    let typ = xml_field(&info, "type").unwrap_or_default();
-                    let kind = match typ.as_str() {
-                        "single" => SnapshotKind::Manual,
-                        "pre" | "post" => SnapshotKind::PreUpdate,
-                        _ => SnapshotKind::Unknown,
-                    };
-                    points.push(RestorePoint {
-                        id: format!("snapper:{num}"),
-                        provider_id: "snapper".into(),
-                        label: if desc.is_empty() {
-                            format!("Snapper #{num}")
-                        } else {
-                            desc.clone()
-                        },
-                        created_unix: parse_snapper_date(&date_label),
-                        created_label: if date_label.is_empty() {
-                            format!("snapshot {num}")
-                        } else {
-                            date_label
-                        },
-                        kind,
-                        size_bytes: None,
-                        description: "Read from /.snapshots info.xml. Size is not computed (needs a privileged btrfs scan).".into(),
-                        verified: true,
-                        tags: if typ.is_empty() { Vec::new() } else { vec![typ] },
-                    });
+                    if let Some(point) = snapper_point(&num, &info, now_unix()) {
+                        points.push(point);
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied = true,
             Err(_) => {}
         }
     }
+    let verified_points = points
+        .iter()
+        .filter(|pt| pt.provider_id == "snapper" && pt.verified)
+        .count();
     let (status, detail) = if readable {
-        (
-            ProviderStatus::Available,
-            format!(
-                "/.snapshots is readable{}.",
-                if config_names.is_empty() {
-                    String::new()
-                } else {
-                    format!("; config(s): {}", config_names.join(", "))
-                }
-            ),
-        )
+        if (!config_names.is_empty() && exe.is_some()) || verified_points > 0 {
+            (
+                ProviderStatus::Available,
+                format!(
+                    "/.snapshots is readable{}.",
+                    if config_names.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; config(s): {}", config_names.join(", "))
+                    }
+                ),
+            )
+        } else {
+            (
+                ProviderStatus::NotConfigured,
+                "/.snapshots is readable but holds no verified point and snapper is not fully configured (config + binary required).".into(),
+            )
+        }
     } else if denied {
         (
             ProviderStatus::PermissionDenied,
@@ -942,20 +1657,45 @@ fn derive_backups(providers: &[Provider], points: &[RestorePoint], now: i64) -> 
     providers
         .iter()
         .map(|p| {
+            // Freshness from sane, non-future points only; a
+            // future-dated point is reported, never counted fresh.
             let last = points
+                .iter()
+                .filter(|pt| pt.provider_id == p.id() && pt.verified)
+                .filter_map(|pt| pt.created_unix)
+                .filter(|t| sane_point_time(*t, now))
+                .max();
+            let has_unverified = points
+                .iter()
+                .any(|pt| pt.provider_id == p.id() && !pt.verified);
+            let has_future = points
                 .iter()
                 .filter(|pt| pt.provider_id == p.id())
                 .filter_map(|pt| pt.created_unix)
-                .max();
+                .any(|t| t > now.saturating_add(86_400));
             let (state, detail) = match p.status {
                 ProviderStatus::Available => match last {
-                    Some(t) if now - t <= 7 * 86_400 => (
+                    Some(t) if now.saturating_sub(t) <= 7 * 86_400 => (
                         BackupState::Healthy,
                         format!("Latest {} point is within 7 days.", p.name()),
                     ),
                     Some(_) => (
                         BackupState::Stale,
                         format!("Latest {} point is older than 7 days.", p.name()),
+                    ),
+                    None if has_future => (
+                        BackupState::Unknown,
+                        format!(
+                            "{} points are future-dated; freshness cannot be trusted.",
+                            p.name()
+                        ),
+                    ),
+                    None if has_unverified => (
+                        BackupState::Unknown,
+                        format!(
+                            "{} has only unverified points; no backup is confirmed.",
+                            p.name()
+                        ),
                     ),
                     None => (
                         BackupState::NeverRun,
@@ -1064,7 +1804,7 @@ pub fn sample_state(now: i64) -> RecoveryState {
     ];
     let mk =
         |id: &str, label: &str, age_days: i64, kind: SnapshotKind, size: u64, tags: &[&str]| {
-            let created = now - age_days * day - 3600;
+            let created = now.saturating_sub(age_days * day + 3600);
             RestorePoint {
                 id: format!("timeshift:sample-{id}"),
                 provider_id: "timeshift".into(),
@@ -1140,6 +1880,8 @@ pub fn sample_state(now: i64) -> RecoveryState {
 // ------------------------------------------------------------------
 
 pub fn format_unix_utc(unix: i64) -> String {
+    // i128 throughout: hostile i64 extremes must not overflow.
+    let unix = unix as i128;
     let days = unix.div_euclid(86_400);
     let secs = unix.rem_euclid(86_400);
     let z = days + 719_468;
@@ -1160,7 +1902,10 @@ pub fn format_unix_utc(unix: i64) -> String {
 }
 
 pub fn format_age(now: i64, then: i64) -> String {
-    let diff = (now - then).max(0);
+    if then > now {
+        return "in the future".into();
+    }
+    let diff = now.saturating_sub(then).max(0);
     match diff {
         0..=3599 => format!("{} min ago", (diff / 60).max(1)),
         3600..=86_399 => format!("{} h ago", diff / 3600),
@@ -1227,10 +1972,60 @@ pub fn validate_label(label: &str) -> Result<String, String> {
     if label.chars().count() > 80 {
         return Err("Label must be 80 characters or fewer.".into());
     }
-    if label.chars().any(|c| c.is_control()) {
+    if label.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2028}' | '\u{2029}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    }) {
         return Err("Label must not contain control characters.".into());
     }
+    // The label lands in a command preview a user may paste into
+    // an admin shell, so shell metacharacters are refused
+    // outright (previews additionally quote-escape: belt and
+    // braces). A leading '-' would read as a flag.
+    if label.starts_with('-')
+        || label.chars().any(|c| {
+            matches!(
+                c,
+                '\'' | '"'
+                    | '`'
+                    | '$'
+                    | '\\'
+                    | ';'
+                    | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '!'
+                    | '#'
+                    | '~'
+                    | '*'
+                    | '?'
+                    | '\n'
+                    | '\r'
+            )
+        })
+    {
+        return Err("Label must not contain shell metacharacters or start with '-'.".into());
+    }
     Ok(label.to_string())
+}
+
+/// POSIX single-quote a string for a command preview:
+/// `a'b` becomes `'a'\''b'`, inert in any POSIX shell.
+pub fn shell_quote_posix(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// PowerShell single-quote a string: embedded quotes double.
+pub fn shell_quote_powershell(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 pub fn plan_create_point(
@@ -1257,7 +2052,10 @@ pub fn plan_create_point(
         passed: provider_ok,
         detail: match provider {
             Some(p) => format!("{}: {}", p.name(), p.status.label()),
-            None => format!("Unknown provider \"{provider_id}\""),
+            None => format!(
+                "Unknown provider \"{}\"",
+                sanitize_text(&provider_id.chars().take(128).collect::<String>())
+            ),
         },
     });
     checks.push(GateCheck {
@@ -1290,11 +2088,30 @@ pub fn plan_create_point(
             "Live scan.".into()
         },
     });
-    let label = label_ok.unwrap_or_else(|_| label.trim().to_string());
+    // Cap retained label/provider text: a rejected multi-MB label
+    // is still copied into the plan and preview otherwise.
+    let label: String = label_ok
+        .unwrap_or_else(|_| label.trim().to_string())
+        .chars()
+        .take(128)
+        .collect();
+    let provider_id_owned: String = provider_id.chars().take(128).collect();
+    let provider_id = provider_id_owned.as_str();
+    // Preview is quoted even for a rejected label, so copying it
+    // can never turn label text into shell syntax.
     let command_preview = match provider_id {
-        "timeshift" => format!("timeshift --create --comments \"{label}\" --tags O"),
-        "snapper" => format!("snapper -c root create --description \"{label}\""),
-        "windows-restore" => format!("Checkpoint-Computer -Description \"{label}\""),
+        "timeshift" => format!(
+            "timeshift --create --comments {} --tags O",
+            shell_quote_posix(&label)
+        ),
+        "snapper" => format!(
+            "snapper -c root create --description {}",
+            shell_quote_posix(&label)
+        ),
+        "windows-restore" => format!(
+            "Checkpoint-Computer -Description {}",
+            shell_quote_powershell(&label)
+        ),
         "time-machine" => "tmutil snapshot".to_string(),
         _ => "(no command: provider not supported)".to_string(),
     };
@@ -1315,14 +2132,20 @@ pub fn plan_create_point(
 
 pub fn gate_restore(state: &RecoveryState, point_id: &str) -> Result<(), String> {
     if state.point(point_id).is_none() {
-        return Err(format!("Unknown restore point \"{point_id}\"."));
+        return Err(format!(
+            "Unknown restore point \"{}\".",
+            sanitize_text(&point_id.chars().take(128).collect::<String>())
+        ));
     }
     Err("Restore is disabled in Crabby Recovery: rolling back replaces system files and needs a privileged, reboot-aware helper that does not exist yet. Use the provider's own restore flow (Timeshift/Snapper/WinRE/macOS Recovery).".into())
 }
 
 pub fn gate_reset(state: &RecoveryState, reset_id: &str) -> Result<(), String> {
     match state.reset_options.iter().find(|r| r.id == reset_id) {
-        None => Err(format!("Unknown reset option \"{reset_id}\".")),
+        None => Err(format!(
+            "Unknown reset option \"{}\".",
+            sanitize_text(&reset_id.chars().take(128).collect::<String>())
+        )),
         Some(r) if !r.enabled => Err(r.gate_reason.clone()),
         Some(_) => Err("Reset is disabled.".into()),
     }
@@ -1376,8 +2199,14 @@ pub fn plan_recovery_drive(candidate: &DriveCandidate) -> RecoveryDrivePlan {
         blockers
             .push("Target has no label; refusing to plan against an unidentified device.".into());
     }
+    if candidate.label.chars().count() > 128 || candidate.label.chars().any(|c| c.is_control()) {
+        blockers.push(
+            "Target label is oversized or contains control characters; refusing to plan against an unidentified device."
+                .into(),
+        );
+    }
     RecoveryDrivePlan {
-        candidate_label: candidate.label.clone(),
+        candidate_label: candidate.label.chars().take(128).collect(),
         required_bytes: RECOVERY_DRIVE_MIN_BYTES,
         target_filesystem: "FAT32 (UEFI-bootable)".into(),
         steps: vec![
@@ -1476,14 +2305,25 @@ impl AuditLog {
         detail: &str,
     ) -> &AuditEntry {
         let seq = self.entries.len() as u64 + 1;
+        // Cap stored fields: a hostile caller must not pin
+        // unbounded strings in the log (or its hash input).
+        let cap = |v: &str| -> String {
+            if v.chars().count() > 512 {
+                let mut t: String = v.chars().take(512).collect();
+                t.push_str("...[truncated]");
+                t
+            } else {
+                v.to_string()
+            }
+        };
         let mut entry = AuditEntry {
             seq,
             unix: now_unix(),
             actor,
-            action: action.into(),
-            target: target.into(),
-            outcome: outcome.into(),
-            detail: detail.into(),
+            action: cap(action),
+            target: cap(target),
+            outcome: cap(outcome),
+            detail: cap(detail),
             prev_hash: self
                 .entries
                 .last()
@@ -1520,7 +2360,7 @@ impl AuditLog {
             .iter()
             .map(|e| {
                 Json::obj(vec![
-                    ("seq", Json::num(e.seq as i64)),
+                    ("seq", Json::UNum(e.seq)),
                     ("unix", Json::num(e.unix)),
                     ("actor", Json::str(e.actor.label())),
                     ("action", Json::str(&e.action)),
@@ -1542,6 +2382,7 @@ pub enum Json {
     Null,
     Bool(bool),
     Num(i64),
+    UNum(u64),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
@@ -1563,28 +2404,58 @@ impl Json {
         )
     }
     pub fn to_string(&self) -> String {
-        match self {
-            Json::Null => "null".into(),
-            Json::Bool(b) => b.to_string(),
-            Json::Num(n) => n.to_string(),
-            Json::Str(s) => format!("\"{}\"", escape_json(s)),
-            Json::Arr(items) => format!(
-                "[{}]",
-                items
-                    .iter()
-                    .map(|i| i.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Json::Obj(fields) => format!(
-                "{{{}}}",
-                fields
-                    .iter()
-                    .map(|(k, v)| format!("\"{}\":{}", escape_json(k), v.to_string()))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+        // Iterative serializer: deeply nested Json (pub enum)
+        // must not overflow the stack.
+        enum Work<'a> {
+            Val(&'a Json),
+            Raw(&'static str),
+            Key(&'a str),
         }
+        let mut out = String::new();
+        let mut stack = vec![Work::Val(self)];
+        while let Some(work) = stack.pop() {
+            match work {
+                Work::Raw(r) => out.push_str(r),
+                Work::Key(k) => {
+                    out.push('"');
+                    out.push_str(&escape_json(k));
+                    out.push_str("\":");
+                }
+                Work::Val(v) => match v {
+                    Json::Null => out.push_str("null"),
+                    Json::Bool(b) => out.push_str(&b.to_string()),
+                    Json::Num(n) => out.push_str(&n.to_string()),
+                    Json::UNum(n) => out.push_str(&n.to_string()),
+                    Json::Str(s) => {
+                        out.push('"');
+                        out.push_str(&escape_json(s));
+                        out.push('"');
+                    }
+                    Json::Arr(items) => {
+                        out.push('[');
+                        stack.push(Work::Raw("]"));
+                        for (i, item) in items.iter().enumerate().rev() {
+                            stack.push(Work::Val(item));
+                            if i > 0 {
+                                stack.push(Work::Raw(","));
+                            }
+                        }
+                    }
+                    Json::Obj(fields) => {
+                        out.push('{');
+                        stack.push(Work::Raw("}"));
+                        for (i, (k, val)) in fields.iter().enumerate().rev() {
+                            stack.push(Work::Val(val));
+                            stack.push(Work::Key(k));
+                            if i > 0 {
+                                stack.push(Work::Raw(","));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        out
     }
 }
 
@@ -1597,7 +2468,12 @@ pub fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20
+                || (0x7f..=0x9f).contains(&(c as u32))
+                || matches!(c, '\u{2028}' | '\u{2029}') =>
+            {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -1664,9 +2540,7 @@ fn point_json(p: &RestorePoint) -> Json {
         ("kind", Json::str(p.kind.label())),
         (
             "size_bytes",
-            p.size_bytes
-                .map(|n| Json::num(n as i64))
-                .unwrap_or(Json::Null),
+            p.size_bytes.map(Json::UNum).unwrap_or(Json::Null),
         ),
         ("verified", Json::Bool(p.verified)),
         (
@@ -1729,21 +2603,42 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
                 .into(),
         );
     }
+    let verified_latest = state
+        .points
+        .iter()
+        .filter(|p| p.verified)
+        .filter_map(|p| p.created_unix)
+        .filter(|t| sane_point_time(*t, now_unix))
+        .max();
     if state.points.is_empty() {
         out.push("No restore points found: create one before the next system change.".into());
-    } else if let Some(latest) = state.latest_point().and_then(|p| p.created_unix) {
-        let age_days = (now_unix - latest).max(0) / 86_400;
+    } else if verified_latest.is_none() {
+        out.push(
+            "No verified restore point with a sane date: existing points are unproven.".into(),
+        );
+    } else if let Some(latest) = verified_latest {
+        let age_days = now_unix.saturating_sub(latest).max(0) / 86_400;
         if age_days > 30 {
             out.push(format!(
-                "Latest restore point is {age_days} days old: create a fresh one."
+                "Latest verified restore point is {age_days} days old: create a fresh one."
             ));
         }
-        let unverified = state.points.iter().filter(|p| !p.verified).count();
-        if unverified > 0 {
-            out.push(format!(
-                "{unverified} restore point(s) are unverified: integrity is unproven."
-            ));
-        }
+    }
+    let unverified = state.points.iter().filter(|p| !p.verified).count();
+    if unverified > 0 {
+        out.push(format!(
+            "{unverified} restore point(s) are unverified: integrity is unproven."
+        ));
+    }
+    if state
+        .points
+        .iter()
+        .filter_map(|p| p.created_unix)
+        .any(|t| t > now_unix.saturating_add(86_400))
+    {
+        out.push(
+            "A restore point is future-dated: check the system clock and provider metadata.".into(),
+        );
     }
     if !state
         .backups
@@ -1758,12 +2653,19 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
     out
 }
 
-fn csv_field(s: &str) -> String {
+fn csv_field(raw: &str) -> String {
+    // Control/ANSI characters are escaped first: a scan-derived
+    // label must not smuggle terminal escapes into an export.
+    let sanitized = sanitize_text(raw);
+    let s = &sanitized;
     // Spreadsheet formula-injection guard: provider/point labels
     // are scan data, so a leading = + - @ (or tab/CR) is quoted
     // with a leading apostrophe before any CSV quoting.
     let guarded;
-    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    // Spreadsheets trim leading spaces/BOM before evaluating a
+    // formula, so the guard must look past them too.
+    let probe = s.trim_start_matches(|c: char| c == ' ' || c == '\u{feff}' || c.is_whitespace());
+    let s = if probe.starts_with(['=', '+', '-', '@', '\t', '\r', '|', '%']) {
         guarded = format!("'{s}");
         &guarded
     } else {
@@ -1806,8 +2708,8 @@ pub fn export_inventory_csv(state: &RecoveryState) -> String {
     }
     for b in &state.backups {
         out.push_str(&format!(
-            "backup,backup:{},{},,{},{},{}\n",
-            csv_field(&b.provider_id),
+            "backup,{},{},,{},{},{}\n",
+            csv_field(&format!("backup:{}", b.provider_id)),
             csv_field(&b.provider_id),
             b.last_backup_unix
                 .map(|n| n.to_string())
@@ -1982,12 +2884,18 @@ pub fn agent_dispatch(
                 state.point(target).map(point_json)
             };
             match found {
-                Some(data) => respond(audit, true, "ok", format!("Found {target}."), data),
+                Some(data) => respond(
+                    audit,
+                    true,
+                    "ok",
+                    format!("Found {}.", sanitize_text(target)),
+                    data,
+                ),
                 None => respond(
                     audit,
                     false,
                     "not_found",
-                    format!("No recovery object with id \"{target}\"."),
+                    format!("No recovery object with id \"{}\".", sanitize_text(target)),
                     Json::Null,
                 ),
             }
@@ -2041,12 +2949,27 @@ pub fn agent_dispatch(
                     Json::Null,
                 );
             }
-            let keep_last = req
-                .label
-                .trim()
-                .parse::<usize>()
-                .unwrap_or(3)
-                .clamp(1, 100);
+            // Strict: a malformed keep_last is an error, never a
+            // silently substituted default the caller did not ask
+            // for. Empty means the documented default of 3.
+            let label = req.label.trim();
+            let keep_last = if label.is_empty() {
+                3
+            } else if label.len() <= 3
+                && label.bytes().all(|b| b.is_ascii_digit())
+                && label.parse::<usize>().map(|n| (1..=100).contains(&n)).unwrap_or(false)
+            {
+                label.parse().unwrap()
+            } else {
+                return respond(
+                    audit,
+                    false,
+                    "invalid_argument",
+                    "recovery.plan_retention label must be empty (default 3) or an integer 1..=100."
+                        .into(),
+                    Json::Null,
+                );
+            };
             let policy = RetentionPolicy {
                 keep_last,
                 ..RetentionPolicy::default()
@@ -2199,7 +3122,7 @@ pub fn agent_dispatch(
             audit,
             false,
             "unknown_action",
-            format!("Unknown action \"{other}\". Known: recovery.summary, recovery.list, recovery.get, recovery.health, recovery.export, recovery.plan_retention, recovery.plan_create, recovery.plan_drive, recovery.execute_create, recovery.restore, recovery.reset, recovery.write_drive."),
+            format!("Unknown action \"{}\". Known: recovery.summary, recovery.list, recovery.get, recovery.health, recovery.export, recovery.plan_retention, recovery.plan_create, recovery.plan_drive, recovery.execute_create, recovery.restore, recovery.reset, recovery.write_drive.", sanitize_text(other)),
             Json::Null,
         ),
     }
@@ -2437,8 +3360,39 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
     if a.cmdline_file.is_some() && !a.boot_status {
         return Err("--cmdline-file only applies with --boot-status/--boot-status-json".into());
     }
+    // --help stands alone and --boot-status takes only
+    // --cmdline-file: GUI/demo flags beside them would be
+    // silently ignored by main's dispatch.
+    if a.help
+        && (a.theme.is_some()
+            || a.section.is_some()
+            || a.dialog.is_some()
+            || a.locale.is_some()
+            || a.demo
+            || a.cmdline_file.is_some())
+    {
+        return Err("--help cannot be combined with other flags (try --help)".into());
+    }
+    if a.boot_status
+        && (a.theme.is_some()
+            || a.section.is_some()
+            || a.dialog.is_some()
+            || a.locale.is_some()
+            || a.demo)
+    {
+        return Err("--boot-status only combines with --cmdline-file (try --help)".into());
+    }
     if a.dialog.is_some() && (a.once || a.json || a.export_csv || a.boot_status) {
         return Err("--dialog only applies to the GUI/--render (try --help)".into());
+    }
+    // One-shot modes ignore GUI presentation flags in main's
+    // dispatch; refuse instead of silently dropping them.
+    if (a.once || a.json || a.export_csv)
+        && (a.theme.is_some() || a.section.is_some() || a.locale.is_some())
+    {
+        return Err(
+            "--theme/--section/--locale only apply to the GUI/--render (try --help)".into(),
+        );
     }
     Ok(a)
 }
@@ -2644,10 +3598,22 @@ fn deflate_fixed(data: &[u8]) -> Vec<u8> {
     w.finish()
 }
 
+/// Encode ARGB pixels as a PNG. Returns an empty vec for
+/// zero/oversized dimensions or a pixel-count mismatch instead
+/// of overflowing, aborting on a huge allocation, or emitting
+/// an invalid PNG that looks like success.
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
-    let stride = w * 3;
-    let mut raw = Vec::with_capacity(h * (1 + stride));
+    let Some(stride) = w.checked_mul(3) else {
+        return Vec::new();
+    };
+    let Some(raw_len) = h.checked_mul(stride + 1) else {
+        return Vec::new();
+    };
+    if w == 0 || h == 0 || raw_len > 64 * 1024 * 1024 || pixels.len() != w * h {
+        return Vec::new();
+    }
+    let mut raw = Vec::with_capacity(raw_len);
     let mut prev = vec![0u8; stride];
     for y in 0..h {
         let mut row = vec![0u8; stride];
@@ -2659,8 +3625,8 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
         }
         let cost = |f: &[u8]| {
             f.iter()
-                .map(|b| (*b as i8).unsigned_abs() as u32)
-                .sum::<u32>()
+                .map(|b| (*b as i8).unsigned_abs() as u64)
+                .sum::<u64>()
         };
         let sub: Vec<u8> = (0..stride)
             .map(|i| row[i].wrapping_sub(if i >= 3 { row[i - 3] } else { 0 }))
@@ -2746,7 +3712,7 @@ mod tests {
         assert_eq!(super::list_subdirs(&dir).unwrap().len(), 20);
         // Snapper config names are capped too.
         let names = super::snapper_config_names(&dir);
-        assert_eq!(names.len(), 40.min(super::MAX_SNAPPER_CONFIGS));
+        assert_eq!(names.len(), 20, "only regular files count as configs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2768,6 +3734,77 @@ mod tests {
         assert_eq!(format_age(t + 3600, t), "1 h ago");
         assert_eq!(format_age(t + 2 * 86_400, t), "2 days ago");
         assert_eq!(format_bytes(2_415_919_104), "2.2 GiB");
+        // Calendar validation: Feb 30, non-leap Feb 29, Apr 31.
+        assert_eq!(parse_snapper_date("2026-02-30 09:30:00"), None);
+        assert_eq!(parse_snapper_date("2025-02-29 09:30:00"), None);
+        assert!(parse_snapper_date("2024-02-29 09:30:00").is_some());
+        assert_eq!(parse_snapper_date("2026-04-31 09:30:00"), None);
+        assert_eq!(parse_timeshift_dir_name("2026-02-30_09-30-00"), None);
+        // Hostile years refuse, never overflow-panic.
+        assert_eq!(unix_from_ymd_hms(i64::MAX, 1, 1, 0, 0, 0), None);
+        assert_eq!(unix_from_ymd_hms(i64::MIN, 1, 1, 0, 0, 0), None);
+        assert_eq!(unix_from_ymd_hms(10000, 1, 1, 0, 0, 0), None);
+        // i64 extremes format without panic.
+        let _ = format_unix_utc(i64::MAX);
+        let _ = format_unix_utc(i64::MIN);
+        assert_eq!(format_age(i64::MAX, i64::MIN).contains("days ago"), true);
+        assert_eq!(format_age(i64::MIN, i64::MAX), "in the future");
+        assert_eq!(format_age(t, t + 3600), "in the future");
+    }
+
+    #[test]
+    fn verified_requires_metadata_and_sane_date() {
+        let now = 1_800_000_000;
+        let good = super::timeshift_point(
+            "2026-12-14_09-30-00",
+            "{\"comments\":\"x\",\"tags\":\"ondemand\"}",
+            now,
+        )
+        .unwrap();
+        assert!(good.verified);
+        for info in ["", "garbage", "{}", "{\"unrelated\":\"y\"}"] {
+            let pt = super::timeshift_point("2026-12-14_09-30-00", info, now).unwrap();
+            assert!(!pt.verified, "{info}");
+        }
+        // Future-dated metadata point is not verified/fresh.
+        let future =
+            super::timeshift_point("2099-12-14_09-30-00", "{\"comments\":\"x\"}", now).unwrap();
+        assert!(!future.verified);
+        let xml = "<snapshot><type>pre</type><date>2026-12-14 09:30:00</date><description>u</description></snapshot>";
+        assert!(super::snapper_point("3", xml, now).unwrap().verified);
+        for bad in ["", "garbage", "<snapshot><type>pre</type></snapshot>"] {
+            assert!(
+                !super::snapper_point("3", bad, now).unwrap().verified,
+                "{bad}"
+            );
+        }
+        assert!(super::snapper_point("x", xml, now).is_none());
+        assert!(super::timeshift_config_valid(
+            "{\"backup_device_uuid\":\"abc\"}"
+        ));
+        assert!(!super::timeshift_config_valid("garbage"));
+        assert!(!super::timeshift_config_valid("{}"));
+        assert!(!super::timeshift_config_valid(
+            "{\"backup_device_uuid\":\"\"}"
+        ));
+    }
+
+    #[test]
+    fn future_points_not_fresh() {
+        let now = 1_800_000_000;
+        let mut state = sample_state(now);
+        state.sample_data = false;
+        for pt in &mut state.points {
+            pt.created_unix = Some(now + 365 * 86_400);
+        }
+        state.backups = super::derive_backups(&state.providers, &state.points, now);
+        assert!(state
+            .backups
+            .iter()
+            .all(|b| b.state != BackupState::Healthy));
+        let (score, reasons) = state.readiness(now);
+        assert!(score < 100, "{score} {reasons:?}");
+        assert!(reasons.iter().any(|r| r.contains("future-dated")));
     }
 
     #[test]
@@ -2807,11 +3844,16 @@ mod tests {
         assert!(std::fs::read_to_string(&mounts).is_err());
         let text = super::read_kernel_text(&mounts, 4 * 1024 * 1024).unwrap();
         assert_eq!(root_fstype_from_mounts(&text).as_deref(), Some("btrfs"));
-        // Oversize is truncated at the cap, never loaded whole.
+        // Oversize errors, never a truncated prefix that could
+        // hide the root line; exactly-at-cap still reads.
         let big = dir.join("big");
         std::fs::write(&big, vec![b'x'; 8192]).unwrap();
-        assert_eq!(super::read_kernel_text(&big, 1024).unwrap().len(), 1024);
+        assert!(super::read_kernel_text(&big, 1024).is_err());
+        let exact = dir.join("exact");
+        std::fs::write(&exact, vec![b'x'; 1024]).unwrap();
+        assert_eq!(super::read_kernel_text(&exact, 1024).unwrap().len(), 1024);
         assert!(super::read_kernel_text(&dir.join("missing"), 1024).is_err());
+        assert!(super::read_kernel_text(&exact, 0).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2870,9 +3912,11 @@ mod tests {
         assert_eq!(RecoveryState::readiness_label(score), "Not protected");
         assert!(reasons.len() >= 3);
 
+        // Sample data scores nothing at all: fabricated
+        // providers/points must never read as coverage.
         let demo = sample_state(now);
         let (score, _) = demo.readiness(now);
-        assert_eq!(score, 100);
+        assert_eq!(score, 0);
         assert_eq!(demo.points.len(), 5);
         assert!(demo.sample_data);
         assert!(demo.points.iter().all(|p| !p.verified));
@@ -2921,6 +3965,42 @@ mod tests {
         // Omitting the phrase must fail the gate, not skip it.
         assert!(!plan_create_point(&state, "timeshift", "x", true, None).gates_passed());
         assert!(validate_label(&"x".repeat(81)).is_err());
+        // Hostile labels: shell metacharacters refused, and the
+        // preview stays inert even when a plan is built anyway.
+        for hostile in [
+            "x\"; rm -rf /; echo \"",
+            "$(reboot)",
+            "`reboot`",
+            "a'b",
+            "x && reboot",
+            "-rf",
+            "a|b",
+        ] {
+            assert!(validate_label(hostile).is_err(), "{hostile}");
+            let plan = plan_create_point(&state, "timeshift", hostile, true, Some(CREATE_PHRASE));
+            assert!(!plan.gates_passed(), "{hostile}");
+            assert!(
+                plan.command_preview.contains(&shell_quote_posix(hostile)),
+                "{}",
+                plan.command_preview
+            );
+            let plan = plan_create_point(
+                &state,
+                "windows-restore",
+                hostile,
+                true,
+                Some(CREATE_PHRASE),
+            );
+            assert!(
+                plan.command_preview
+                    .contains(&shell_quote_powershell(hostile)),
+                "{}",
+                plan.command_preview
+            );
+        }
+        assert_eq!(shell_quote_posix("a'b"), "'a'\\''b'");
+        assert_eq!(shell_quote_powershell("a'b"), "'a''b'");
+        assert!(validate_label("Before kernel 6.12 update").is_ok());
     }
 
     #[test]
@@ -3104,6 +4184,12 @@ mod tests {
             vec!["--cmdline-file", "/tmp/cmdline"],
             vec!["--once", "--dialog", "create"],
             vec!["--locale"],
+            vec!["--help", "--theme", "dark"],
+            vec!["--help", "--demo"],
+            vec!["--boot-status", "--theme", "dark"],
+            vec!["--boot-status", "--demo"],
+            vec!["--boot-status-json", "--section", "points"],
+            vec!["--boot-status", "--locale", "fr"],
         ] {
             assert!(
                 parse_args(bad.iter().copied().map(String::from)).is_err(),
@@ -3118,9 +4204,15 @@ mod tests {
         )
         .unwrap();
         assert!(a.boot_status && a.boot_status_json);
-        let a = parse_args(["--locale=fr", "--once"].into_iter().map(String::from)).unwrap();
+        let a = parse_args(
+            ["--locale=fr", "--render", "x.png"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
         assert_eq!(a.locale, Some(Locale::Fr));
-        assert!(a.once);
+        assert!(a.render.is_some());
+        assert!(parse_args(["--locale=fr", "--once"].into_iter().map(String::from)).is_err());
     }
 
     #[test]
@@ -3166,7 +4258,8 @@ mod tests {
         // Formula-injection guard + CR quoting on scan-derived text.
         assert_eq!(csv_field("=2+5"), "'=2+5");
         assert_eq!(csv_field("@SUM(A1)"), "'@SUM(A1)");
-        assert_eq!(csv_field("a\rb"), "\"a\rb\"");
+        assert_eq!(csv_field("a\rb"), "a\\rb");
+        assert_eq!(csv_field("a\u{1b}[31mb"), "a\\u{1b}[31mb");
         assert_eq!(csv_field("plain"), "plain");
         let mut req = AgentRequest::new("recovery.plan_retention");
         req.label = "2".into();
@@ -3181,14 +4274,21 @@ mod tests {
             &mut audit,
         );
         assert_eq!(denied.code, "permission_denied");
-        let args = parse_args(
+        // --locale only applies to GUI/--render; with --export-csv
+        // it is refused rather than silently ignored.
+        assert!(parse_args(
             ["--locale", "fr", "--export-csv"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
+        let args = parse_args(
+            ["--locale", "fr", "--render", "x.png"]
                 .into_iter()
                 .map(String::from),
         )
         .unwrap();
         assert_eq!(args.locale, Some(Locale::Fr));
-        assert!(args.export_csv);
     }
 
     #[test]
@@ -3202,10 +4302,136 @@ mod tests {
                 provider.status.is_usable(),
                 "point claimed for unusable provider"
             );
-            assert!(point.verified);
+            // Points may be listed unverified (metadata absent);
+            // what must never happen is claiming a point for an
+            // unusable provider (asserted above).
         }
         assert!(state.reset_options.iter().all(|r| !r.enabled));
         assert!(!state.sample_data);
         assert_eq!(state.backups.len(), state.providers.len());
+    }
+}
+
+#[cfg(test)]
+mod hostile_audit_tests {
+    use super::*;
+
+    #[test]
+    fn strict_json_and_xml_metadata() {
+        // Malformed / nested / duplicate / trailing-garbage JSON
+        // must not extract (and therefore not verify) a field.
+        for bad in [
+            "{\"comments\":\"x\" GARBAGE}",
+            "{\"x\":{\"comments\":\"hi\"}}",
+            "{\"comments\":\"a\",\"comments\":\"b\"}",
+            "{\"comments\":\"x\",}",
+            "{\"comments\":\"\\x\"}",
+            "{\"comments\":\"a\u{1b}b\"}",
+            "{\"comments\":123}",
+            "garbage {\"comments\":\"x\"}",
+        ] {
+            assert_eq!(json_string_field(bad, "comments"), None, "{bad}");
+        }
+        assert_eq!(
+            json_string_field("{\"comments\":\"a\\u0041\\n\"}", "comments").as_deref(),
+            Some("aA\n")
+        );
+        assert!(!timeshift_config_valid("{\"backup_device_uuid\":\"x\",}"));
+        assert!(!timeshift_config_valid(
+            "{\"x\":{\"backup_device_uuid\":\"u\"}}"
+        ));
+        assert!(timeshift_config_valid(
+            "{\"backup_device_uuid\":\"u\",\"n\":[1,true,null]}"
+        ));
+        // XML: comment-hidden, duplicate and nested fields refuse;
+        // entities decode.
+        assert_eq!(xml_field("<!-- <type>single</type> -->", "type"), None);
+        assert_eq!(
+            xml_field("<type>single</type><type>pre</type>", "type"),
+            None
+        );
+        assert_eq!(xml_field("<type><b>single</b></type>", "type"), None);
+        assert_eq!(
+            xml_field("<description>a &amp; b</description>", "description").as_deref(),
+            Some("a & b")
+        );
+        assert_eq!(
+            xml_field("<description>a &bogus; b</description>", "description"),
+            None
+        );
+    }
+
+    #[test]
+    fn date_fields_do_not_wrap() {
+        assert_eq!(
+            parse_timeshift_dir_name("2026-4294967297-15_10-00-00"),
+            None
+        );
+        assert_eq!(
+            parse_timeshift_dir_name("2026-01-15_4294967306-00-00"),
+            None
+        );
+        assert_eq!(parse_timeshift_dir_name("2026-1-15_10-00-00"), None);
+        assert_eq!(parse_snapper_date("2026-4294967297-15 10:00:00"), None);
+        assert!(parse_timeshift_dir_name("2026-01-15_10-00-00").is_some());
+    }
+
+    #[test]
+    fn unverified_points_do_not_score_or_healthy() {
+        let now = 1_800_000_000;
+        let mut state = sample_state(now);
+        state.sample_data = false;
+        state.backups = derive_backups(&state.providers, &state.points, now);
+        assert!(state
+            .backups
+            .iter()
+            .all(|b| b.state != BackupState::Healthy));
+        let (score, reasons) = state.readiness(now);
+        assert!(score < 85, "{score} {reasons:?}");
+        assert!(reasons.iter().any(|r| r.contains("unverified")));
+        // Verified fresh point + healthy backup reaches 100.
+        for p in &mut state.points {
+            p.verified = true;
+        }
+        state.backups = derive_backups(&state.providers, &state.points, now);
+        assert_eq!(state.readiness(now).0, 100);
+    }
+
+    #[test]
+    fn csv_and_sanitize_hostile() {
+        assert!(sanitize_text("a\u{202e}b\u{2028}c").contains("\\u{202e}"));
+        assert!(escape_json("a\u{85}b").contains("\\u0085"));
+        let mut state = sample_state(1_800_000_000);
+        state.backups[0].provider_id = "x,\"=cmd\n".into();
+        state.points[0].label = " =2+2".into();
+        let csv = export_inventory_csv(&state);
+        assert!(csv.contains("' =2+2"), "{csv}");
+        assert!(csv.contains("\"backup:x,\"\"=cmd"), "{csv}");
+    }
+
+    #[test]
+    fn png_and_format_extremes() {
+        assert!(encode_png_argb(&[], 0, 0).is_empty());
+        assert!(encode_png_argb(&[0], u32::MAX, u32::MAX).is_empty());
+        assert!(encode_png_argb(&[0, 0], 1, 1).is_empty());
+        assert!(!encode_png_argb(&[0xff000000], 1, 1).is_empty());
+        let _ = format_unix_utc(i64::MIN);
+        let _ = format_unix_utc(i64::MAX);
+        let _ = sample_state(i64::MIN);
+    }
+
+    #[test]
+    fn audit_fields_capped_and_json_deep() {
+        let mut audit = AuditLog::new();
+        audit.record(Actor::Agent, &"a".repeat(5000), "t", "ok", "d");
+        assert!(audit.entries()[0].action.len() < 600);
+        assert!(audit.verify().is_ok());
+        let mut v = Json::Num(1);
+        for _ in 0..500 {
+            v = Json::Arr(vec![v]);
+        }
+        assert!(v.to_string().starts_with("[[["));
+        // Avoid recursive drop of the deep value in the test.
+        std::mem::forget(v);
     }
 }

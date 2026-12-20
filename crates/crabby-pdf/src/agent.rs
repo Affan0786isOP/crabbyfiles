@@ -299,6 +299,26 @@ impl AgentApi {
         Ok(text)
     }
 
+    /// Validate a split range spec (`"1-3, 5"`) against this
+    /// document and return the page groups (zero-based) a
+    /// split would produce. Plan only; writing split files
+    /// stays with the host/CLI, like organize output paths.
+    pub fn split_plan(&mut self, ranges: &str, now: i64) -> Result<Vec<Vec<usize>>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read".into());
+        }
+        let groups = crate::merge::parse_page_groups(ranges, self.document.page_count())
+            .map_err(|e| e.to_string())?;
+        self.log(
+            now,
+            "split_plan",
+            format!("{} output group(s)", groups.len()),
+            true,
+            "read-only plan; nothing written",
+        );
+        Ok(groups)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -433,6 +453,13 @@ impl AgentApi {
             mk(
                 "list_pages",
                 "Page labels and sizes (metadata)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "split_plan",
+                "Validate split ranges, return page groups (plan only)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -1366,6 +1393,18 @@ mod tests {
                 "future.json",
                 &b"{\"app\":\"crabby-pdf\",\"version\":2,\"annotations\":[]}"[..],
             ),
+            // Missing body and non-UTF-8 bytes are corrupt,
+            // not an empty store waiting to be replaced.
+            ("empty.json", &b""[..]),
+            ("binary.json", &b"\xff\xfe\x00not utf-8"[..]),
+            // Entry-level damage inside an otherwise valid
+            // sidecar envelope: a lenient load would skip
+            // the entry and the save would destroy it.
+            (
+                "bad-entry.json",
+                &b"{\"app\":\"crabby-pdf\",\"version\":1,\"annotations\":[\
+                   {\"id\":1,\"page\":0,\"kind\":\"future-kind\"}]}"[..],
+            ),
         ] {
             let sidecar = dir.join(name);
             std::fs::write(&sidecar, corrupt).unwrap();
@@ -1430,6 +1469,36 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
             .collect();
         assert!(backups.is_empty(), "valid sidecar needs no backup");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_annotations_refuses_dangling_symlink_sidecar() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-agent-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("doc.pdf.crabby.json");
+        let target = dir.join("gone.json");
+        std::os::unix::fs::symlink(&target, &sidecar).unwrap();
+        let mut api = agent_with_sidecar(sidecar.clone());
+        api.add_note(0, "fresh note", 850).unwrap();
+        // Unflagged: the probe reports the dangling link as
+        // unreadable (not absent), so no create is attempted.
+        let err = api.save_annotations(true, 851).unwrap_err();
+        assert!(err.contains("dangling symlink"), "{err}");
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(std::fs::read_link(&sidecar).unwrap(), target);
+        // Even after the host acknowledges the load failure,
+        // there are no bytes to back up: the save still
+        // refuses instead of renaming over the link.
+        api.set_sidecar_load_failed(true);
+        let err = api.save_annotations(true, 852).unwrap_err();
+        assert!(err.contains("dangling symlink"), "{err}");
+        assert_eq!(std::fs::read_link(&sidecar).unwrap(), target);
+        assert!(!target.exists());
+        assert!(!api.audit().last().unwrap().ok, "refusal audited");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

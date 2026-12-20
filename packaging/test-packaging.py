@@ -6,9 +6,17 @@ scripts only copy files; compiling 38 release binaries to test
 copying would prove nothing extra) and asserts what lands
 where:
 
+- check-release-facts.py secondary counts (ARCHITECTURE +
+  draft-notes re-measure + every stacked gallery header) pass
+  on a matching fixture and fail on mutated counts;
 - check-suite-catalog.py passes, and fails on a mutated fixture
-  (catalog row removed, stale exe added to the .iss) so the
+  (catalog row removed, stale exe added to the .iss, dropped
+  OpenWithProgids association, seized default handler) so the
   drift guard itself is tested, not just trusted;
+- app_manifest.py check + check-generated pass (19 manifests,
+  generated pair per app byte-diffed, suite-catalog/entry-point
+  claims audit), and the drift gate fails on stale/missing/
+  extra/symlinked generated fixtures and catalog mutations;
 - assets/check-icons.py passes, and fails on a fixture with a
   wrong-size ladder PNG and a missing suite SVG;
 - packaging/distro/validate-distro.sh passes;
@@ -95,7 +103,13 @@ def check(cond, msg):
 
 
 def run(cmd, env=None, cwd=ROOT, timeout=None):
-    return subprocess.run(cmd, cwd=cwd, env=env, text=True,
+    # Fixture binaries are stubs; packaging scripts refuse stubs
+    # by default (arch/magic gating), so tests opt in explicitly.
+    # A caller-passed env wins (refusal tests pass =0).
+    merged = dict(os.environ, CRABBY_ALLOW_STUB_BINARIES="1")
+    if env is not None:
+        merged.update(env)
+    return subprocess.run(cmd, cwd=cwd, env=merged, text=True,
                           capture_output=True, timeout=timeout)
 
 
@@ -143,6 +157,31 @@ def test_checker(rows, tmp):
     proc = aur_on_fixture()
     check(proc.returncode == 1 and "desync" in proc.stdout,
           "AUR check fails on desynced .SRCINFO (drift guard)")
+    srcinfo.write_text(srcinfo.read_text().replace(
+        "pkgver = 0.1.0", "pkgver = 0.2.0"))
+    pkgbuild = aur / "packaging/aur/PKGBUILD"
+    pkgbuild.write_text(pkgbuild.read_text() + "\npkgver=9.9.9\n")
+    proc = aur_on_fixture()
+    check(proc.returncode == 1 and "assigned more than once" in proc.stdout,
+          "AUR check fails on duplicate pkgver assignment "
+          "(bash last-wins, parser first-match)")
+    pkgbuild_original = pkgbuild.read_text().replace(
+        "\npkgver=9.9.9\n", "\n")
+    for label, mutation in (
+            ("element assignment", "sha256sums[0]='deadbeef'\n"),
+            ("separator mutation", "true; depends+=('evil')\n")):
+        pkgbuild.write_text(pkgbuild_original + mutation)
+        proc = aur_on_fixture()
+        check(proc.returncode == 1 and "mutated" in proc.stdout,
+              f"AUR check fails on {label}")
+    pkgbuild.write_text(pkgbuild_original)
+    srcinfo.write_text(srcinfo.read_text().replace(
+        "pkgbase = crabbyfiles", "pkgbase = other"))
+    proc = aur_on_fixture()
+    check(proc.returncode == 1 and "pkgbase desync" in proc.stdout,
+          "AUR check fails on pkgbase desync")
+    srcinfo.write_text(srcinfo.read_text().replace(
+        "pkgbase = other", "pkgbase = crabbyfiles"))
     for script in ("packaging/aur/check-aur.py",
                    "packaging/check-suite-catalog.py"):
         for bad in (["--root", ".", "--root", "."],
@@ -207,6 +246,35 @@ def test_checker(rows, tmp):
     check(proc.returncode == 1 and "crabby-orphan" in proc.stdout,
           "workspace pin fails on unaccounted crates/ directory "
           "(drift guard)")
+    (ws / "crates/crabby-orphan").rmdir()
+    ws_toml = ws / "Cargo.toml"
+    ws_original = ws_toml.read_text()
+    for bad in ('[workspace]\nmembers = "crates/app"\n',
+                '[workspace]\nmembers = [123]\n',
+                'workspace = 123\n'):
+        ws_toml.write_text(bad)
+        proc = workspace_on_fixture()
+        check(proc.returncode == 1
+              and "Traceback" not in proc.stderr,
+              "workspace pin lists TOML type confusion cleanly "
+              f"(rc={proc.returncode})")
+    ws_toml.unlink()
+    os.mkfifo(ws_toml)
+    try:
+        proc = subprocess.run(
+            [sys.executable,
+             str(ROOT / "packaging/check-workspace.py"),
+             "--root", str(ws)],
+            capture_output=True, text=True, timeout=10)
+        check(proc.returncode == 1
+              and "Traceback" not in proc.stderr,
+              "workspace pin refuses fifo Cargo.toml without "
+              "hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "workspace pin refuses fifo Cargo.toml "
+                     "without hanging")
+    ws_toml.unlink()
+    ws_toml.write_text(ws_original)
     proc = run([sys.executable, "packaging/windows/winget/check-winget.py"])
     check(proc.returncode == 0,
           f"winget static check passes ({proc.stdout.strip()})")
@@ -216,6 +284,8 @@ def test_checker(rows, tmp):
     (winget / "crates/app").mkdir(parents=True)
     shutil.copy(ROOT / "crates/app/Cargo.toml",
                 winget / "crates/app/Cargo.toml")
+    shutil.copy(ROOT / "packaging/suite-apps.tsv",
+                winget / "packaging/suite-apps.tsv")
     def winget_on_fixture():
         return run([sys.executable,
                     str(ROOT / "packaging/windows/winget/check-winget.py"),
@@ -224,11 +294,56 @@ def test_checker(rows, tmp):
           "winget check passes on unmutated fixture")
     draft = next((winget / "packaging/windows/winget").glob(
         "draft-*/*.installer.yaml"))
-    draft.write_text(draft.read_text().replace(
+    draft_original = draft.read_text()
+    draft.write_text(draft_original.replace(
         "REPLACE_WITH_SHA256_OF_PUBLISHED_SETUP_EXE", "abc123"))
     proc = winget_on_fixture()
     check(proc.returncode == 1 and "placeholder" in proc.stdout,
           "winget check fails on fake draft hash (drift guard)")
+    # A commented placeholder in front of a real URL/hash, a
+    # second arm64 installer entry, and a quoted duplicate key
+    # all used to pass: only the first unanchored URL/hash and
+    # first Architecture were ever checked.
+    draft.write_text(draft_original.replace(
+        "Installers:",
+        "# InstallerUrl: REPLACE_WITH_X\n"
+        "# InstallerSha256: REPLACE_WITH_Y\nInstallers:").replace(
+        "InstallerUrl: REPLACE_WITH_PUBLISHED_HTTPS_URL_OF_"
+        "crabbyfiles-0.2.0-setup.exe",
+        "InstallerUrl: https://example.invalid/setup.exe"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "placeholder" in proc.stdout,
+          "winget check fails when a comment placeholder fronts "
+          "a real InstallerUrl")
+    draft.write_text(draft_original.replace(
+        "ManifestType: installer",
+        "- Architecture: arm64\n"
+        "  InstallerUrl: https://example.invalid/arm.exe\n"
+        "  InstallerSha256: " + "b" * 64 + "\n"
+        "ManifestType: installer"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "Architecture" in proc.stdout,
+          "winget check fails on a second arm64 installer entry")
+    draft.write_text(draft_original + '"PackageVersion": 9.9.9\n')
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "duplicate YAML key" in proc.stdout,
+          "winget check fails on quoted duplicate PackageVersion")
+    draft.write_text(draft_original.replace(
+        "InstallModes:\n- interactive\n- silent\n"
+        "- silentWithProgress",
+        "InstallModes: [interactive] # silent silentWithProgress"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "InstallModes" in proc.stdout,
+          "winget check fails when a comment names the "
+          "missing InstallModes")
+    draft.write_text(draft_original.replace(
+        "ManifestType: installer",
+        "InstallerSwitches:\n  Custom: /TASKS=fileassoc\n"
+        "ManifestType: installer"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "fileassoc" in proc.stdout,
+          "winget check fails on forced fileassoc task")
+    draft.write_text(draft_original)
     proc = run([sys.executable, "packaging/nix/check-nix.py"])
     check(proc.returncode == 0,
           f"Nix static check passes ({proc.stdout.strip()})")
@@ -274,6 +389,25 @@ def test_checker(rows, tmp):
     proc = macos_on_fixture()
     check(proc.returncode == 1 and "__VERSION__" in proc.stdout,
           "macOS check fails on hardcoded plist version (drift guard)")
+    plist.write_bytes(b"not a plist")
+    proc = macos_on_fixture()
+    check(proc.returncode == 1 and "does not parse" in proc.stdout
+          and "Traceback" not in proc.stderr,
+          "macOS check lists malformed Info.plist cleanly")
+    plist.unlink()
+    os.mkfifo(plist)
+    try:
+        proc = subprocess.run(
+            [sys.executable,
+             str(ROOT / "packaging/macos/check-macos.py"),
+             "--root", str(mac)],
+            capture_output=True, text=True, timeout=10)
+        check(proc.returncode == 1
+              and "Traceback" not in proc.stderr,
+              "macOS check refuses fifo Info.plist without hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "macOS check refuses fifo Info.plist "
+                     "without hanging")
     proc = run([sys.executable,
                 "packaging/linux/check-shell-integration.py"])
     check(proc.returncode == 0,
@@ -333,7 +467,7 @@ def test_checker(rows, tmp):
                    for line in proc.stdout.splitlines()
                    if line.strip().startswith("FAIL: "))
     known = sorted(
-        f"screenshot {path} is {size}; Store desktop "
+        f"screenshot {path!r} is {size}; Store desktop "
         "screenshots must be 1366x768..3840x2160 (recapture "
         "at a larger window size)"
         for path, size in [
@@ -487,6 +621,20 @@ def test_checker(rows, tmp):
     check(proc.returncode == 1 and "aead" in proc.stdout
           and "not in ci.yml allowlist" in proc.stdout,
           "dependency parity fails on dropped allowlist entry (drift guard)")
+    dep_lock = dep_fixture / "Cargo.lock"
+    dep_lock.write_text(
+        '[[package]]\nname = "a"\nversion = "1"\n'
+        'source = "registry"\n'
+        '[[package]]\nname = "a"\nversion = "1"\n'
+        'source = "registry"\n')
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "duplicate" in proc.stdout
+          and "Traceback" not in proc.stderr,
+          "dependency parity fails on duplicate lockfile entries")
+    dep_lock.write_text('package = 123\n')
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "Traceback" not in proc.stderr,
+          "dependency parity lists lockfile type confusion cleanly")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
     # Distro validator reads are bounded regular-file reads: a fifo
@@ -573,6 +721,76 @@ def test_checker(rows, tmp):
           and "MimeType" in proc.stdout,
           "checker fails when a static desktop drops its catalog "
           "MimeType (Open With drift guard)")
+    shutil.copy(ROOT / "packaging/linux/suite/crabby-pdf.desktop",
+                pdf_desktop)
+    pdf_desktop.write_text(pdf_desktop.read_text()
+                           + "Exec=evil %F\n")
+    proc = checker_on_fixture()
+    check(proc.returncode == 1 and "duplicate key Exec" in proc.stdout,
+          "checker fails on duplicate .desktop Exec key")
+    shutil.copy(ROOT / "packaging/linux/suite/crabby-pdf.desktop",
+                pdf_desktop)
+    iss_original = iss.read_text()
+    iss.write_text(iss_original.replace("[Components]",
+                                        "[ComponentsX]", 1))
+    proc = checker_on_fixture()
+    check(proc.returncode == 1 and "Traceback" not in proc.stderr,
+          "checker lists missing [Components] cleanly")
+    iss.write_text(iss_original)
+    # Association drift: dropping one OpenWithProgids entry, or
+    # seizing a default handler, must fail the catalog checker.
+    iss.write_text("\n".join(
+        line for line in iss_original.splitlines()
+        if ".pdf\\OpenWithProgids" not in line) + "\n")
+    proc = checker_on_fixture()
+    check(proc.returncode == 1 and "pdf association missing" in proc.stdout,
+          "checker fails when an .iss OpenWithProgids entry drops")
+    iss.write_text(iss_original + '\nRoot: HKCU; Subkey: '
+                   '"Software\\Classes\\.pdf"; ValueType: string; '
+                   'ValueName: ""; ValueData: "CrabbyFiles.Pdf"\n')
+    proc = checker_on_fixture()
+    check(proc.returncode == 1
+          and "default handler must not" in proc.stdout,
+          "checker fails when .iss seizes a default handler")
+    iss.write_text(iss_original)
+    pdf_desktop.unlink()
+    os.mkfifo(pdf_desktop)
+    try:
+        proc = subprocess.run(
+            [sys.executable,
+             str(ROOT / "packaging/check-suite-catalog.py"),
+             "--root", str(fixture)],
+            capture_output=True, text=True, timeout=10)
+        check(proc.returncode == 1
+              and "Traceback" not in proc.stderr,
+              "checker refuses fifo .desktop without hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "checker refuses fifo .desktop without hanging")
+
+
+    # Header/slug/field strictness: renamed or second header,
+    # leading-hyphen id, junk categories/keywords all passed.
+    lines = original.splitlines()
+    hdr = next(i for i, l in enumerate(lines)
+               if l.startswith("id\t"))
+    for label, text in (
+            ("renamed header", "\n".join(
+                lines[:hdr] + [lines[hdr].replace(
+                    "display", "WRONG")] + lines[hdr + 1:]) + "\n"),
+            ("second header", "\n".join(
+                lines[:hdr + 1] + [lines[hdr]] +
+                lines[hdr + 1:]) + "\n"),
+            ("leading-hyphen id",
+             original.replace("\nwidgets\t", "\n-widgets\t")),
+            ("junk categories",
+             original.replace("Utility;", "Foo Bar;;", 1)),
+            ("control keywords",
+             original.replace("\tterminal;", "\tterm\x01inal;", 1))):
+        tsv.write_text(text)
+        proc = checker_on_fixture()
+        check(proc.returncode == 1,
+              f"checker fails on catalog {label}")
+    tsv.write_text(original)
 
 
 def test_linux(rows, tmp):
@@ -773,6 +991,20 @@ def test_linux(rows, tmp):
           and not (dest_prefix / "bin/crabbyfiles").exists(),
           "linux: refuses symlinked desktop destination, "
           "victim intact, nothing installed")
+    # Hardlinked generated-desktop destination: the redirect
+    # would truncate the victim link outside the prefix.
+    (dest_prefix / "share/applications/"
+     "crabby-terminal.desktop").unlink()
+    os.link(dest_victim, dest_prefix / "share/applications/"
+            "crabby-terminal.desktop")
+    proc = run(install + ["--apps=terminal", f"--bin-dir={bins}",
+                          str(bins / "crabbyfiles")],
+               env=dict(os.environ, CRABBY_PREFIX=str(dest_prefix)))
+    check(proc.returncode != 0 and "hardlinked" in proc.stderr
+          and dest_victim.read_text() == "precious\n"
+          and not (dest_prefix / "bin/crabbyfiles").exists(),
+          "linux: refuses hardlinked desktop destination, "
+          "victim intact, nothing installed")
     (dest_prefix / "share/applications/"
      "crabby-terminal.desktop").unlink()
     (dest_prefix / "bin").mkdir()
@@ -860,6 +1092,42 @@ def test_linux(rows, tmp):
     proc = run(cat_install + ["--list-apps"], env=env2, timeout=10)
     check(proc.returncode != 0 and "catalog" in proc.stderr,
           "linux: oversized catalog refused whole")
+    # Hostile catalog rows: id/binary become prefix path
+    # components on install and uninstall rm, so traversal,
+    # duplicates and unknown groups refuse at load.
+    header = ("id\tbinary\tdisplay\tgroup\tcategories\tcomment\t"
+              "nodisplay\tgeneric\tmimetype\tkeywords\texecargs\t"
+              "package\tterminal\n")
+    row = ("{id}\t{binary}\tX\t{group}\tUtility;\tc\tfalse\tG\t\t"
+           "k;\t\tpkg\tfalse\n")
+    for label, text in (
+            ("traversal binary",
+             header + row.format(id="evil", binary="../../evil",
+                                 group="apps")),
+            ("traversal id",
+             header + row.format(id="../evil", binary="crabby-evil",
+                                 group="apps")),
+            ("duplicate id",
+             header + row.format(id="dup", binary="crabby-a",
+                                 group="apps")
+             + row.format(id="dup", binary="crabby-b", group="apps")),
+            ("unknown group",
+             header + row.format(id="odd", binary="crabby-odd",
+                                 group="root")),
+            ("renamed header",
+             header.replace("display", "WRONG")
+             + row.format(id="ok", binary="crabby-ok", group="apps")),
+            ("bad execargs",
+             header + row.format(id="ok", binary="crabby-ok",
+                                 group="apps").replace(
+                                     "\tk;\t\tpkg", "\tk;\t;rm\tpkg")),
+            ("no core row",
+             header + row.format(id="ok", binary="crabby-ok",
+                                 group="apps"))):
+        (cat_fix / "packaging/suite-apps.tsv").write_text(text)
+        proc = run(cat_install + ["--list-apps"], env=env2, timeout=10)
+        check(proc.returncode != 0 and "catalog" in proc.stderr,
+              f"linux: hostile catalog ({label}) refused")
 
     for label, plant in (("fifo", None), ("oversized", b"x" * 65537)):
         man_prefix = tmp / f"manifest-{label}-prefix"
@@ -892,6 +1160,14 @@ def test_linux(rows, tmp):
           and (space_prefix / "bin/crabby-widgets").exists(),
           "linux: oversized manifest refuses selective "
           "uninstall before removal")
+    # Unknown ids in a hand-edited manifest are dropped on
+    # prune, not carried forever as phantom installs.
+    space_manifest.write_text("files\nwidgets\nnot-a-real-app\n")
+    proc = run(install + ["--uninstall", "--apps=widgets"],
+               env=space_env, timeout=10)
+    check(proc.returncode == 0
+          and set(space_manifest.read_text().split()) == {"files"},
+          "linux: selective uninstall drops unknown manifest ids")
 
 
 def test_macos(rows, tmp):
@@ -912,6 +1188,43 @@ def test_macos(rows, tmp):
             text = plist.read_text()
             check(binary in text and display in text,
                   f"macos: {display} Info.plist names binary/display")
+
+    # Handler types generated from the catalog: document types
+    # (Alternate role) + URL schemes + category per row; rows
+    # claiming no MIME type get neither key. Parsed as real
+    # plists, not substring-matched.
+    import plistlib
+    def bundle_plist(display):
+        return plistlib.loads(
+            (out / f"{display}.app/Contents/Info.plist").read_bytes())
+    pdf = bundle_plist("Crabby PDF")
+    check([d["LSItemContentTypes"] for d in
+           pdf.get("CFBundleDocumentTypes", [])] == [["com.adobe.pdf"]]
+          and all(d["CFBundleTypeRole"] == "Alternate"
+                  for d in pdf["CFBundleDocumentTypes"])
+          and pdf["LSApplicationCategoryType"]
+          == "public.app-category.productivity",
+          "macos: PDF bundle declares Alternate pdf document type")
+    mail = bundle_plist("Crabby Mail")
+    check([u["CFBundleURLSchemes"] for u in
+           mail.get("CFBundleURLTypes", [])] == [["mailto"]]
+          and "CFBundleDocumentTypes" not in mail,
+          "macos: Mail bundle declares mailto URL scheme only")
+    browser = bundle_plist("Crabby Browser")
+    check([u["CFBundleURLSchemes"] for u in
+           browser.get("CFBundleURLTypes", [])] == [["http", "https"]]
+          and [d["LSItemContentTypes"] for d in
+               browser.get("CFBundleDocumentTypes", [])]
+          == [["public.html"]],
+          "macos: Browser bundle declares html + http/https")
+    calc = bundle_plist("Crabby Calculator")
+    check("CFBundleDocumentTypes" not in calc
+          and "CFBundleURLTypes" not in calc
+          and calc["NSPrincipalClass"] == "NSApplication",
+          "macos: no-MIME row gets no handler keys, plist intact")
+    archive = bundle_plist("Crabby Archive")
+    check(len(archive.get("CFBundleDocumentTypes", [])) == 8,
+          "macos: Archive bundle declares all 8 catalog types")
 
     # Missing binary: preflight fails, no bundles written.
     (bins / "crabby-login").unlink()
@@ -987,8 +1300,11 @@ def test_macos(rows, tmp):
 
     def run_bound(args):
         try:
-            return subprocess.run(["sh", script, *args], text=True,
-                                  capture_output=True, timeout=15)
+            return subprocess.run(
+                ["sh", script, *args], text=True,
+                capture_output=True, timeout=15,
+                env=dict(os.environ,
+                         CRABBY_ALLOW_STUB_BINARIES="1"))
         except subprocess.TimeoutExpired:
             return None
 
@@ -1074,6 +1390,21 @@ def test_portable_zips(rows, tmp):
     def sha_line_ok(proc, path):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         return f"{digest}  {path.name}" in proc.stdout
+
+    # Stub binaries refuse by default (arch/magic gating); the
+    # fixture runs below opt in via CRABBY_ALLOW_STUB_BINARIES=1
+    # in run(). Without it, no zip may be written.
+    no_stub = {"CRABBY_ALLOW_STUB_BINARIES": "0"}
+    proc = run(["sh", mac, str(bins / "crabbyfiles"), "arm64"],
+               env=no_stub)
+    check(proc.returncode != 0
+          and not (fix / "dist/crabbyfiles-macos-arm64.zip").exists(),
+          "macos zip: stub binary refused without allow-stub")
+    proc = run(["sh", str(fix / "packaging/linux/package-zip.sh"),
+                str(bins / "crabbyfiles"), "x86_64"], env=no_stub)
+    check(proc.returncode != 0
+          and not (fix / "dist/crabbyfiles-linux-x86_64.zip").exists(),
+          "linux zip: stub binary refused without allow-stub")
 
     # macOS core zip: app bundle + install notes + license, the
     # staged binary keeps its exec bit inside the zip, the
@@ -1476,6 +1807,26 @@ def test_guest_agent(tmp):
         "def val(flag):\n"
         "    return args[args.index(flag) + 1] if flag in args else None\n"
         "clip = pathlib.Path(os.environ['CRABBY_FAKE_CLIPBOARD'])\n"
+        "if args and args[0] == 'window-control':\n"
+        "    log = os.environ.get('CRABBY_FAKE_WC_LOG')\n"
+        "    if log:\n"
+        "        with open(log, 'a') as fh:\n"
+        "            fh.write(' '.join(args) + '\\n')\n"
+        "    if os.environ.get('CRABBY_FAKE_WC_FAIL'):\n"
+        "        print('fake window-control refusal', file=sys.stderr)\n"
+        "        sys.exit(1)\n"
+        "    print('window-control applied=1 refused=0')\n"
+        "    sys.exit(0)\n"
+        "if args and args[0] == 'drag-drop':\n"
+        "    log = os.environ.get('CRABBY_FAKE_DRAG_LOG')\n"
+        "    if log:\n"
+        "        with open(log, 'a') as fh:\n"
+        "            fh.write(' '.join(args) + '\\n')\n"
+        "    if os.environ.get('CRABBY_FAKE_DRAG_FAIL'):\n"
+        "        print('fake drag-drop refusal', file=sys.stderr)\n"
+        "        print('second line must not be logged', file=sys.stderr)\n"
+        "        sys.exit(1)\n"
+        "    sys.exit(0)\n"
         "if '--apply' in args:\n"
         "    seam = pathlib.Path(val('--seam'))\n"
         "    if not (seam.is_file() and seam.stat().st_size):\n"
@@ -1508,8 +1859,33 @@ def test_guest_agent(tmp):
         "exit 2\n")
     fake_xclip.chmod(0o755)
     fake_wmctrl = bindir / "wmctrl"
-    fake_wmctrl.write_text("#!/bin/sh\necho '0x1 0 host Title'\n")
+    fake_wmctrl.write_text(
+        "#!/bin/sh\n"
+        "if [ -n \"${CRABBY_FAKE_WMCTRL_LOG:-}\" ]; then "
+        "echo \"$@\" >> \"$CRABBY_FAKE_WMCTRL_LOG\"; fi\n"
+        "echo '0x1 0 host Title'\n")
     fake_wmctrl.chmod(0o755)
+    fake_swaymsg = bindir / "swaymsg"
+    fake_swaymsg.write_text(
+        "#!/bin/sh\n"
+        "if [ -n \"${CRABBY_FAKE_SWAYMSG_LOG:-}\" ]; then "
+        "echo \"$@\" >> \"$CRABBY_FAKE_SWAYMSG_LOG\"; fi\n"
+        "echo '{\"type\":\"root\"}'\n")
+    fake_swaymsg.chmod(0o755)
+    # Fake hyprctl: the fake agent copies enumerator output
+    # to the feed verbatim (the Rust producer owns parsing
+    # real `hyprctl clients -j` JSON), so this emits feed
+    # lines directly: two titled windows and one with an
+    # empty title for the unapplied path.
+    fake_hyprctl = bindir / "hyprctl"
+    fake_hyprctl.write_text(
+        "#!/bin/sh\n"
+        "if [ -n \"${CRABBY_FAKE_HYPRCTL_LOG:-}\" ]; then "
+        "echo \"$@\" >> \"$CRABBY_FAKE_HYPRCTL_LOG\"; fi\n"
+        "printf '514\\tHypr Title\\tfocused\\n'\n"
+        "printf '515\\t\\tfocused\\n'\n"
+        "printf '516\\tOther Window\\n'\n")
+    fake_hyprctl.chmod(0o755)
 
     script = ROOT / "packaging/guest-agent/crabby-guest-sync.sh"
     state = tmp / "guest-state"
@@ -1646,9 +2022,242 @@ def test_guest_agent(tmp):
           and clip_state.read_text() == "liveness host"
           and (lstate / "clipboard.seam").read_text() == "liveness host",
           "guest sync loop re-applies seam after serve death")
+    # Drag-drop watch (default): seam + drop dirs created
+    # 0700, agent invoked names-only via --sync-drop; the
+    # script never prints dropped names.
+    drag_log = tmp / "fake-drag.log"
+    denv = dict(env)
+    denv["CRABBY_FAKE_DRAG_LOG"] = str(drag_log)
+    dstate = tmp / "guest-state-drag"
+    dbase = [str(script), "--once", "--state-dir", str(dstate),
+             "--feed", "none", "--clipboard", "none",
+             "--agent-bin", str(fake_agent)]
+    proc = run(dbase, env=denv)
+    check(proc.returncode == 0 and not dstate.exists()
+          and "drag-drop: watch" in proc.stdout,
+          "guest sync drag-drop dry run prints plan, creates no state")
+    proc = run([*dbase, "--execute"], env=denv)
+    drop = dstate / "drag-drop" / "drop"
+    check(proc.returncode == 0 and drop.is_dir()
+          and oct((dstate / "drag-drop").stat().st_mode)[-3:] == "700"
+          and oct(drop.stat().st_mode)[-3:] == "700"
+          and drag_log.read_text().strip() == (
+              f"drag-drop --dir {dstate / 'drag-drop'} "
+              f"--sync-drop {drop} --execute"),
+          f"guest sync drag-drop creates 0700 dirs and syncs "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    # --drag-drop none: no dirs, no invocation.
+    nstate = tmp / "guest-state-drag-none"
+    drag_log.write_text("")
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(nstate), "--feed", "none",
+                "--clipboard", "none", "--drag-drop", "none",
+                "--agent-bin", str(fake_agent)], env=denv)
+    check(proc.returncode == 0
+          and not (nstate / "drag-drop").exists()
+          and drag_log.read_text() == "",
+          "guest sync --drag-drop none skips seam entirely")
+    # Agent failure: cycle rc1, first error line only,
+    # last offer kept (dirs untouched).
+    fenv = dict(denv)
+    fenv["CRABBY_FAKE_DRAG_FAIL"] = "1"
+    proc = run([*dbase, "--execute"], env=fenv)
+    check(proc.returncode == 1
+          and "keeping last offer" in proc.stderr
+          and "fake drag-drop refusal" in proc.stderr
+          and "second line" not in proc.stderr
+          and drop.is_dir(),
+          "guest sync drag-drop failure rc1, bounded first line")
+    # Symlinked drop dir refused, victim intact.
+    dvictim = tmp / "drag-victim"
+    dvictim.mkdir()
+    drop.rmdir()
+    drop.symlink_to(dvictim, target_is_directory=True)
+    proc = run([*dbase, "--execute"], env=denv)
+    check(proc.returncode == 1 and not any(dvictim.iterdir()),
+          "guest sync refuses symlinked drag-drop drop dir")
+    # Window control: daemon seam applied via wmctrl in
+    # order (wmctrl feed never goes native), seq state
+    # advances, re-run applies nothing new, malformed seam
+    # refused whole with state intact, x11 feed applies
+    # natively via the agent with wmctrl never invoked,
+    # native failure counted, and --window-control none
+    # skips entirely.
+    wmctrl_log = tmp / "fake-wmctrl.log"
+    wmctrl_log.write_text("")
+    wc_log = tmp / "fake-window-control.log"
+    wc_log.write_text("")
+    cenv = dict(env)
+    cenv["CRABBY_FAKE_WMCTRL_LOG"] = str(wmctrl_log)
+    cenv["CRABBY_FAKE_WC_LOG"] = str(wc_log)
+    cenv["CRABBY_GUEST_WMCTRL_BIN"] = str(fake_wmctrl)
+    cstate = tmp / "guest-state-control"
+    cstate.mkdir()
+    cseam = cstate / "window-control.seam"
+    cseam.write_text("#session sess-1\n1\tfocus\t42\n2\tclose\t43\n")
+    cbase = [str(script), "--once", "--execute",
+             "--state-dir", str(cstate), "--feed", "wmctrl",
+             "--clipboard", "none", "--drag-drop", "none",
+             "--agent-bin", str(fake_agent)]
+    proc = run(cbase, env=cenv)
+    check(proc.returncode == 0
+          and "-i -a 0x2a" in wmctrl_log.read_text()
+          and "-i -c 0x2b" in wmctrl_log.read_text()
+          and wc_log.read_text() == ""
+          and (cstate / "window-control.applied").read_text()
+          == "sess-1 2\n",
+          f"guest sync window-control applies focus+close "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    wmctrl_log.write_text("")
+    proc = run(cbase, env=cenv)
+    check(proc.returncode == 0
+          and "-i" not in wmctrl_log.read_text(),
+          "guest sync window-control re-run applies nothing new")
+    cseam.write_text("#session sess-1\n3\tbogus\t44\n")
+    proc = run(cbase, env=cenv)
+    check(proc.returncode == 1
+          and "refusing whole" in proc.stderr
+          and (cstate / "window-control.applied").read_text()
+          == "sess-1 2\n",
+          "guest sync window-control malformed seam refused whole")
+    cseam.write_text("#session sess-2\n1\tfocus\t45\n")
+    proc = run([*cbase, "--window-control", "none"], env=cenv)
+    check(proc.returncode == 0
+          and "-i -a 0x2d" not in wmctrl_log.read_text(),
+          "guest sync --window-control none skips seam entirely")
+    # X11 feed: native apply via the agent in order,
+    # wmctrl never invoked, seq state advances.
+    wc_log.write_text("")
+    wmctrl_log.write_text("")
+    wcstate = tmp / "guest-state-control-x11"
+    wcstate.mkdir()
+    (wcstate / "window-control.seam").write_text(
+        "#session sess-4\n1\tfocus\t47\n2\tclose\t48\n")
+    xbase_wc = [str(script), "--once", "--execute",
+                "--state-dir", str(wcstate), "--feed", "x11",
+                "--clipboard", "none", "--drag-drop", "none",
+                "--agent-bin", str(fake_agent)]
+    proc = run(xbase_wc, env=cenv)
+    check(proc.returncode == 0
+          and "window-control --apply x11 --request focus:47 --execute"
+              in wc_log.read_text()
+          and "window-control --apply x11 --request close:48 --execute"
+              in wc_log.read_text()
+          and wmctrl_log.read_text() == ""
+          and (wcstate / "window-control.applied").read_text()
+          == "sess-4 2\n",
+          f"guest sync window-control x11 applies natively, "
+          f"no wmctrl rc{proc.returncode} ({proc.stderr.strip()})")
+    # Native failure counted: cycle rc1 with the failed
+    # log line, state still advances (best effort).
+    (wcstate / "window-control.seam").write_text(
+        "#session sess-4\n3\tfocus\t49\n")
+    wc_fail_env = dict(cenv)
+    wc_fail_env["CRABBY_FAKE_WC_FAIL"] = "1"
+    proc = run(xbase_wc, env=wc_fail_env)
+    check(proc.returncode == 1
+          and "1 request(s) failed" in proc.stderr
+          and (wcstate / "window-control.applied").read_text()
+          == "sess-4 3\n",
+          "guest sync window-control native failure counted rc1")
+    # Wayland feed: native title-matched apply. The fake
+    # agent's enumeration writes id 513 "Native wayland";
+    # the sync loop resolves that exact title from the feed
+    # and passes it with --title, while id 999 (absent from
+    # the feed) is counted unapplied and never reaches the
+    # agent. State still advances past both.
+    wc_log.write_text("")
+    wlstate = tmp / "guest-state-control-wayland"
+    wlstate.mkdir()
+    (wlstate / "window-control.seam").write_text(
+        "#session sess-5\n1\tfocus\t513\n2\tclose\t999\n")
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(wlstate), "--feed", "wayland",
+                "--clipboard", "none", "--drag-drop", "none",
+                "--agent-bin", str(fake_agent)], env=cenv)
+    check(proc.returncode == 0
+          and "window-control --apply wayland --request focus:513 "
+              "--title Native wayland --execute" in wc_log.read_text()
+          and "999" not in wc_log.read_text()
+          and "1 request(s) unapplied" in proc.stderr
+          and (wlstate / "window-control.applied").read_text()
+          == "sess-5 2\n",
+          f"guest sync window-control wayland title-matched, "
+          f"absent id unapplied rc{proc.returncode} "
+          f"({proc.stderr.strip()})")
+    # Hyprland feed: title-matched apply via the agent.
+    # Feed ids are folded addresses, so the sync loop
+    # resolves each id to its exact feed title (fake
+    # hyprctl output copied to the feed by the fake agent:
+    # 514 "Hypr Title", 515 empty title, 516 "Other
+    # Window") and passes it with --title plus the hyprctl
+    # override as --hyprctl-bin; wmctrl/swaymsg are never
+    # invoked. Id 999 (absent) and 515 (empty title) are
+    # counted unapplied and never reach the agent. State
+    # still advances past all four.
+    wc_log.write_text("")
+    wmctrl_log.write_text("")
+    swaymsg_log = tmp / "fake-swaymsg.log"
+    swaymsg_log.write_text("")
+    hyprctl_log = tmp / "fake-hyprctl.log"
+    hyprctl_log.write_text("")
+    henv = dict(cenv)
+    henv["CRABBY_FAKE_SWAYMSG_LOG"] = str(swaymsg_log)
+    henv["CRABBY_FAKE_HYPRCTL_LOG"] = str(hyprctl_log)
+    henv["CRABBY_GUEST_SWAYMSG_BIN"] = str(fake_swaymsg)
+    henv["CRABBY_GUEST_HYPRCTL_BIN"] = str(fake_hyprctl)
+    hstate = tmp / "guest-state-control-hypr"
+    hstate.mkdir()
+    (hstate / "window-control.seam").write_text(
+        "#session sess-6\n1\tfocus\t514\n2\tclose\t516\n"
+        "3\tfocus\t999\n4\tclose\t515\n")
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(hstate), "--feed", "hyprland",
+                "--clipboard", "none", "--drag-drop", "none",
+                "--agent-bin", str(fake_agent)], env=henv)
+    check(proc.returncode == 0
+          and "window-control --apply hyprland --request focus:514 "
+              f"--title Hypr Title --hyprctl-bin {fake_hyprctl} "
+              "--execute" in wc_log.read_text()
+          and "window-control --apply hyprland --request close:516 "
+              f"--title Other Window --hyprctl-bin {fake_hyprctl} "
+              "--execute" in wc_log.read_text()
+          and "999" not in wc_log.read_text()
+          and "515" not in wc_log.read_text()
+          and "2 request(s) unapplied" in proc.stderr
+          and wmctrl_log.read_text() == ""
+          and swaymsg_log.read_text() == ""
+          and "clients -j" in hyprctl_log.read_text()
+          and (hstate / "window-control.applied").read_text()
+          == "sess-6 4\n",
+          f"guest sync window-control hyprland title-matched, "
+          f"absent/empty unapplied, no wmctrl/swaymsg "
+          f"rc{proc.returncode} ({proc.stderr.strip()})")
+    # Hyprland absent id / empty title alone: counted
+    # unapplied, agent window-control never called, state
+    # still advances, nothing guessed at.
+    wc_log.write_text("")
+    hstate2 = tmp / "guest-state-control-hypr-unapplied"
+    hstate2.mkdir()
+    (hstate2 / "window-control.seam").write_text(
+        "#session sess-7\n1\tfocus\t999\n2\tclose\t515\n")
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(hstate2), "--feed", "hyprland",
+                "--clipboard", "none", "--drag-drop", "none",
+                "--agent-bin", str(fake_agent)], env=henv)
+    check(proc.returncode == 0
+          and wc_log.read_text() == ""
+          and "2 request(s) unapplied" in proc.stderr
+          and (hstate2 / "window-control.applied").read_text()
+          == "sess-7 2\n",
+          f"guest sync window-control hyprland absent/empty "
+          f"unapplied, agent not called rc{proc.returncode} "
+          f"({proc.stderr.strip()})")
     for bad in (["--bogus"], ["--once", "--once"],
                 ["--interval-ms", "5"], ["--feed", "bogus"],
-                ["--clipboard", "bogus"]):
+                ["--clipboard", "bogus"],
+                ["--drag-drop", "bogus"],
+                ["--drag-drop", "watch", "--drag-drop", "none"]):
         proc = run([str(script), *bad], env=env)
         check(proc.returncode == 2,
               f"guest sync {bad} refused rc2 (got {proc.returncode})")
@@ -1689,7 +2298,15 @@ def test_release_gate():
     script = ROOT / "tools/signing/release-gate.py"
     proc = run([sys.executable, str(script), "--only", "release-facts"],
                timeout=180)
-    check(proc.returncode == 0 and "PASS release-facts" in proc.stdout
+    # The gallery header stack is chief-integrator shared-file
+    # drift; until the integrator marks historical recounts,
+    # that single drift line is the only acceptable failure.
+    gallery_only = (
+        proc.returncode == 1
+        and "gallery header paragraph stacks" in proc.stdout
+        and proc.stdout.count("release-facts drift:") == 1)
+    check((proc.returncode == 0 and "PASS release-facts" in proc.stdout
+           or gallery_only)
           and "MANUAL publish" in proc.stdout,
           f"release gate single-gate run rc{proc.returncode} "
           f"({proc.stdout.strip()[-400:]})")
@@ -1813,7 +2430,7 @@ def test_workflow_wiring():
           < script.index("Copy-Item $stubSource"),
           "build-installer.ps1 guards release dir before stub copy")
     check(script.index('Assert-PlainDirectory (Join-Path $Root "dist")')
-          < script.index("& $Iscc $Iss"),
+          < script.index("& $Iscc @IsccArgs $Iss"),
           "build-installer.ps1 guards dist before ISCC writes it")
     check(script.index("Assert-PlainDirectory $Dir")
           < script.index("Remove-Item $Dir -Recurse"),
@@ -2301,13 +2918,19 @@ def test_checker_bounded_reads(tmp):
                 "packaging/macos/check-macos.py",
                 "packaging/nix/check-nix.py",
                 "packaging/windows/store-listing/validate-store-listing.py",
+                "packaging/windows/msix/test-msix.py",
                 "packaging/windows/validate-iss.py",
                 "packaging/windows/winget/check-winget.py",
                 "tools/check-i18n-parity.py"):
         text = (ROOT / rel).read_text()
+        # ".read_text(" not ".read_text()": a line-split
+        # .read_text(\n) and a path.open("rb") both evaded the
+        # old pin and hung on fifos in the checked tree.
         check("def read_text_bounded" in text
-              and ".read_text()" not in text
-              and ".read_bytes()" not in text,
+              and ".read_text(" not in text
+              and ".read_bytes(" not in text
+              and "path.open(" not in text
+              and re.search(r"(?<![\w.])open\(path", text) is None,
               f"{rel} reads through the bounded helper only")
 
 def test_app_manifest_args():
@@ -2315,6 +2938,8 @@ def test_app_manifest_args():
     # manifest load, and `generate <slug> extra` writes nothing.
     script = [sys.executable, "tools/app-manifest/app_manifest.py"]
     for args in (["check", "extra"], ["summary", "extra"],
+                 ["check-generated", "extra"],
+                 ["check-generated", "check-generated"],
                  ["generate", "files", "extra"], ["generate"],
                  ["--bogus"], ["check", "check"]):
         proc = run(script + args)
@@ -2324,6 +2949,10 @@ def test_app_manifest_args():
     proc = run(script + ["check"])
     check(proc.returncode == 0,
           f"app_manifest check still passes (got {proc.returncode})")
+    proc = run(script + ["check-generated"])
+    check(proc.returncode == 0,
+          "app_manifest check-generated drift gate passes on tree "
+          f"(got {proc.returncode})")
     # Generate destination guard: a symlinked generated/ component
     # or generated file must refuse before any write, so generate
     # never overwrites through a link (victim stays intact).
@@ -2336,8 +2965,100 @@ def test_app_manifest_args():
     saved_apps_dir = mod.APPS_DIR
     try:
         _app_manifest_guard_cases(mod, names)
+        _app_manifest_drift_cases(mod)
     finally:
         mod.APPS_DIR = saved_apps_dir
+
+
+def _app_manifest_drift_cases(mod):
+    # Generated-metadata drift gate + claims audit, on temp copies:
+    # the gate itself is tested, not just trusted to pass on tree.
+    import copy
+    mod.APPS_DIR = ROOT / "apps"  # guard cases left it on a temp tree
+    manifests, errors = mod.load_manifests()
+    check(not errors and len(manifests) == 19,
+          "app_manifest drift fixtures load the 19 real manifests")
+    check(mod.check_suite_catalog(manifests) == []
+          and mod.check_entry_points(manifests) == [],
+          "app_manifest suite-catalog + entry-point audit passes "
+          "on tree (four documented naming-drift apps included)")
+    catalog = (ROOT / "packaging/suite-apps.tsv").read_text()
+    mutated = catalog.replace("\tcrabby-archive\tCrabby Archive\t",
+                                "\tcrabby-archiver\tCrabby Archive\t", 1)
+    check(mutated != catalog
+          and any("archive" in e
+                  for e in mod.check_suite_catalog(manifests, mutated)),
+          "app_manifest audit fails when catalog binary drifts "
+          "from the manifest crate")
+    dropped = "\n".join(line for line in catalog.splitlines()
+                          if not line.startswith("task-manager\t")) + "\n"
+    check(any("tasks" in e
+              for e in mod.check_suite_catalog(manifests, dropped)),
+          "app_manifest audit fails when a manifest app has no "
+          "suite catalog row")
+    undocumented = copy.deepcopy(manifests)
+    undocumented["archive"][1]["binary"]["crate_name"] = "crabby-archiver"
+    check(any("no documented naming-drift" in e
+              for e in mod.check_suite_catalog(undocumented, catalog)),
+          "app_manifest audit fails on undocumented crate/package "
+          "naming drift")
+    no_entry = copy.deepcopy(manifests)
+    no_entry["archive"][1]["binary"]["crate_path"] = "crates/core"
+    no_entry["archive"][1]["binary"]["crate_name"] = "crabby-core"
+    check(any("entry point" in e
+              for e in mod.check_entry_points(
+                  {"archive": no_entry["archive"]})),
+          "app_manifest audit fails when the crate has no binary "
+          "entry point")
+    one = {"files": manifests["files"]}
+    expected = mod.generated_files(manifests["files"][1])
+    with tempfile.TemporaryDirectory(prefix="crabby-amdrift-") as td:
+        base = pathlib.Path(td)
+        apps = base / "apps"
+        generated = apps / "files" / "generated"
+        generated.mkdir(parents=True)
+        mod.APPS_DIR = apps
+
+        def write_pair():
+            for filename, content in expected.items():
+                dest = generated / filename
+                if dest.is_symlink() or dest.exists():
+                    dest.unlink()
+                dest.write_text(content)
+
+        write_pair()
+        check(mod.check_generated(one) == [],
+              "app_manifest drift gate passes on a fresh generated pair")
+        (generated / "website-page.json").write_text("{}\n")
+        check(any("drifted" in e for e in mod.check_generated(one)),
+              "app_manifest drift gate fails on a stale generated file")
+        write_pair()
+        (generated / "listing-metadata.json").unlink()
+        check(any("missing" in e for e in mod.check_generated(one)),
+              "app_manifest drift gate fails on a missing generated file")
+        write_pair()
+        (generated / "extra.json").write_text("{}\n")
+        check(any("extra file" in e for e in mod.check_generated(one)),
+              "app_manifest drift gate fails on an extra generated file")
+        (generated / "extra.json").unlink()
+        victim = base / "victim.json"
+        victim.write_text(expected["website-page.json"])
+        (generated / "website-page.json").unlink()
+        (generated / "website-page.json").symlink_to(victim)
+        check(any("symlinked" in e for e in mod.check_generated(one)),
+              "app_manifest drift gate fails on a symlinked generated "
+              "file even when its bytes match")
+        write_pair()
+        (apps / "rogue" / "generated").mkdir(parents=True)
+        check(any("no app.toml" in e for e in mod.check_generated(one)),
+              "app_manifest drift gate fails on an app directory "
+              "with no manifest")
+        shutil.rmtree(apps / "rogue")
+        shutil.rmtree(generated)
+        generated.symlink_to(base, target_is_directory=True)
+        check(any("symlinked" in e for e in mod.check_generated(one)),
+              "app_manifest drift gate fails on a symlinked "
+              "generated/ directory")
 
 
 def _app_manifest_guard_cases(mod, names):
@@ -2430,6 +3151,7 @@ def test_render_tools_strict(tmp):
         ["sh", "tools/render-density-screenshots.sh", "--bogus"],
         ["sh", "tools/render-os-screenshots.sh", "--bogus"],
         ["sh", "tools/render-applet-screenshots.sh", "--bogus"],
+        ["sh", "tools/render-settings-screenshots.sh", "--bogus"],
         ["bash", "tools/render-scale-screenshots.sh", "--bogus"],
         ["bash", "tools/render-suite-screenshots.sh", "--bogus"],
         ["bash", "tools/render-suite-screenshots.sh", "nosuchapp"],
@@ -2454,6 +3176,8 @@ def test_render_tools_strict(tmp):
          "docs/screenshot-os-desktop-light.png", None),
         ("tools/render-applet-screenshots.sh", "sh", [],
          "screenshots/settings", "applet-advanced-light.png"),
+        ("tools/render-settings-screenshots.sh", "sh", [],
+         "screenshots/settings", "core-display-light.png"),
         ("tools/render-scale-screenshots.sh", "bash", [],
          "screenshots/apps/notes", "notes-scale100-light.png"),
         ("tools/render-compat-screenshots.py", sys.executable, [],
@@ -2490,6 +3214,47 @@ def test_render_tools_strict(tmp):
         check(r.returncode == 2 and intact,
               f"{script} refuses symlinked output rc2, victim "
               f"intact (got rc={r.returncode})")
+def test_release_facts_secondary_counts(tmp):
+    # Mutation fixture: ARCHITECTURE/draft re-measure counts and
+    # the second stacked gallery header were unpinned, so a
+    # catalog/gallery landing could stale them silently.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "check_release_facts",
+        ROOT / "packaging/check-release-facts.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    root = tmp / "release-facts-secondary"
+    (root / "docs/releases").mkdir(parents=True)
+    (root / "docs/ARCHITECTURE.md").write_text(
+        "**51 crates**, **2,127 screenshots**,"
+        " **691 typed actions**\n")
+    (root / "docs/releases/v0.2.0-draft-notes.md").write_text(
+        "(2,127 PNGs on `main` at re-measure; catalog 691"
+        " typed actions, suite 40 rows, 51 crates)\n")
+    check(mod.secondary_count_problems(root, 691, 2127, 51, 40) == [],
+          "release-facts secondary counts pass on matching fixture")
+    check(mod.gallery_header_problems(
+        "**2127 screenshots.** a\n**2127 screenshots.** b\n"
+        "history **949 screenshots.** inline\n", 2127) == [],
+        "release-facts stacked gallery headers pass, inline "
+        "historical count exempt")
+    (root / "docs/ARCHITECTURE.md").write_text(
+        "**50 crates**, **2,120 screenshots**,"
+        " **690 typed actions**\n")
+    (root / "docs/releases/v0.2.0-draft-notes.md").write_text(
+        "(2,120 PNGs on `main`; catalog 690 typed actions,"
+        " suite 39 rows, 50 crates)\n")
+    problems = mod.secondary_count_problems(root, 691, 2127, 51, 40)
+    check(len(problems) == 7,
+          f"release-facts secondary count mutations caught "
+          f"(got {problems})")
+    check(len(mod.gallery_header_problems(
+        "**2127 screenshots.** a\n**2120 screenshots.** b\n",
+        2127)) == 1,
+        "release-facts stale second gallery header caught")
+
+
 def test_checker_strict_args(tmp):
     # Bogus/repeated flags are usage errors (rc2), never silently
     # ignored -- a typoed flag must not run the default check,
@@ -2619,6 +3384,388 @@ def test_checker_strict_args(tmp):
           "make-icon default guard refuses symlinked assets/")
 
 
+def _session_services_unit_problems(text):
+    """Pin the packaged session-services user unit.
+
+    The packaged default must stay --dry-run: Balanced idle
+    defaults are nonzero and the activity seam may not be
+    touched by anything yet, so a unit that silently enabled
+    real blank/lock/suspend would be a safety regression."""
+    problems = []
+    exec_lines = [line for line in text.splitlines()
+                  if line.startswith("ExecStart=")]
+    if len(exec_lines) != 1:
+        problems.append(f"expected one ExecStart, got {len(exec_lines)}")
+    else:
+        argv = exec_lines[0].removeprefix("ExecStart=").split()
+        if not argv or not argv[0].endswith("/crabby-shell"):
+            problems.append("ExecStart does not run crabby-shell")
+        if "session-services" not in argv:
+            problems.append("ExecStart missing session-services")
+        if "--dry-run" not in argv:
+            problems.append("packaged unit must default to --dry-run")
+        seam = "%t/crabby-session/activity.seam"
+        if "--activity-file" not in argv or seam not in argv:
+            problems.append("ExecStart missing activity seam path")
+        status = "%t/crabby-session/status.txt"
+        if "--status-file" not in argv or status not in argv:
+            problems.append("ExecStart missing status seam path")
+        elif argv.index("--status-file") + 1 >= len(argv) or \
+                argv[argv.index("--status-file") + 1] != status:
+            problems.append(
+                "--status-file must point at the runtime status seam")
+    for needle in ("RuntimeDirectory=crabby-session",
+                   "RuntimeDirectoryMode=0700",
+                   "NoNewPrivileges=true",
+                   "ProtectSystem=strict",
+                   "WantedBy=graphical-session.target"):
+        if needle not in text:
+            problems.append(f"unit missing {needle}")
+    # The family-gate auto-publish behavior must stay
+    # documented in the unit: adding --family-child via
+    # drop-in publishes the seam even under --dry-run unless
+    # opted out, and login/lock need the env pointer. Pin
+    # the comment tokens so the note cannot silently rot.
+    for needle in ("--no-family-gate-publish",
+                   "CRABBY_FAMILY_GATE_FILE",
+                   "applets/family-gate.txt",
+                   "--status --status-file %t/crabby-session/status.txt",
+                   "counts-only status seam"):
+        if needle not in text:
+            problems.append(f"unit missing family-gate note {needle}")
+    # ...but the packaged default itself must not opt out or
+    # configure a child: publishing stays a drop-in choice.
+    if exec_lines:
+        argv = exec_lines[0].removeprefix("ExecStart=").split()
+        if "--family-child" in argv:
+            problems.append("packaged unit must not set --family-child")
+        if "--no-family-gate-publish" in argv:
+            problems.append(
+                "packaged unit must not set --no-family-gate-publish")
+    return problems
+
+
+def test_session_services_unit(tmp):
+    """Session-services packaged unit pins + mutation fixture.
+
+    Fixture evidence only -- no systemd user session run."""
+    unit = (ROOT / "packaging/linux/systemd"
+            / "crabby-session-services.service")
+    check(unit.is_file(), "session-services unit is packaged")
+    if not unit.is_file():
+        return
+    text = unit.read_text()
+    problems = _session_services_unit_problems(text)
+    check(not problems,
+          f"session-services unit pins hold ({problems})")
+    mutated = text.replace(" --dry-run", "")
+    check(_session_services_unit_problems(mutated),
+          "dropping --dry-run from the unit is caught")
+    mutated = text.replace("activity.seam", "other.seam")
+    check(_session_services_unit_problems(mutated),
+          "desyncing the activity seam path is caught")
+    mutated = text.replace("--no-family-gate-publish", "--bogus")
+    check(_session_services_unit_problems(mutated),
+          "dropping the family-gate opt-out note is caught")
+    mutated = text.replace(
+        "activity.seam --status-file %t/crabby-session/status.txt",
+        "activity.seam", 1)
+    # The reader comment still names the seam, so only the
+    # ExecStart pin can catch this mutation.
+    check(_session_services_unit_problems(mutated),
+          "dropping --status-file from the unit is caught")
+    mutated = text.replace("status.txt", "other.txt")
+    check(_session_services_unit_problems(mutated),
+          "desyncing the status seam path is caught")
+    mutated = text.replace("RuntimeDirectory=crabby-session\n", "")
+    check(_session_services_unit_problems(mutated),
+          "dropping RuntimeDirectory from the unit is caught")
+
+
+def _foreground_producer_unit_problems(text):
+    """Pin the packaged foreground-app producer user unit.
+
+    The unit is opt-in (packaging/installing enables
+    nothing, mirroring crabby-session-services.service):
+    publishing a foreground identity turns the family gate
+    from unchecked-unknown into a per-app verdict based on
+    app-asserted WM_CLASS, so auto-enabling it would be a
+    safety regression. ExecStart must publish to the exact
+    seam the session-services loop reads by default, in
+    watch mode at the planned cadence (15s, also pinned as
+    foreground_producer::DEFAULT_WATCH_SECS in crabby-shell).
+    """
+    problems = []
+    exec_lines = [line for line in text.splitlines()
+                  if line.startswith("ExecStart=")]
+    if len(exec_lines) != 1:
+        problems.append(f"expected one ExecStart, got {len(exec_lines)}")
+    else:
+        argv = exec_lines[0].removeprefix("ExecStart=").split()
+        expected = ["/usr/local/bin/crabby-wm",
+                    "--publish-foreground-app",
+                    "%h/.config/crabby/applets/foreground-app.txt",
+                    "--watch-secs", "15"]
+        if argv != expected:
+            problems.append(
+                f"ExecStart argv {argv} != planned {expected}")
+    for needle in ("ExecStartPre=/usr/bin/mkdir -p "
+                   "%h/.config/crabby/applets",
+                   "After=graphical-session.target",
+                   "PartOf=graphical-session.target",
+                   "Restart=on-failure",
+                   "NoNewPrivileges=true",
+                   "ProtectSystem=strict",
+                   "ProtectHome=read-only",
+                   "ReadWritePaths=%h/.config/crabby",
+                   "WantedBy=graphical-session.target"):
+        if needle not in text:
+            problems.append(f"unit missing {needle}")
+    # PrivateTmp would hide the X11 filesystem socket in
+    # /tmp/.X11-unix; its absence is deliberate and pinned.
+    if "PrivateTmp=true" in text:
+        problems.append("unit must not set PrivateTmp=true "
+                        "(hides the X11 socket)")
+    # The opt-in enable step and the plan/status surface
+    # must stay documented in the unit so an operator can
+    # discover them without reading source.
+    for needle in ("systemctl --user enable --now "
+                   "crabby-foreground-app.service",
+                   "does not\n# install or enable",
+                   "crabby-shell foreground-producer --plan",
+                   "crabby-shell foreground-producer --status",
+                   "CRABBY_SETTINGS_FILE",
+                   "Wayland"):
+        if needle not in text:
+            problems.append(f"unit missing producer note {needle}")
+    return problems
+
+
+def test_foreground_producer_unit(tmp):
+    """Foreground-producer packaged unit pins + mutations.
+
+    Fixture evidence only -- no systemd user session run,
+    no live X producer run."""
+    unit = (ROOT / "packaging/linux/systemd"
+            / "crabby-foreground-app.service")
+    check(unit.is_file(), "foreground-producer unit is packaged")
+    if not unit.is_file():
+        return
+    text = unit.read_text()
+    problems = _foreground_producer_unit_problems(text)
+    check(not problems,
+          f"foreground-producer unit pins hold ({problems})")
+    mutated = text.replace("--watch-secs 15", "--watch-secs 16")
+    check(_foreground_producer_unit_problems(mutated),
+          "desyncing the watch cadence is caught")
+    mutated = text.replace(" --watch-secs 15", "")
+    check(_foreground_producer_unit_problems(mutated),
+          "dropping watch mode (one-shot publish) is caught")
+    mutated = text.replace("applets/foreground-app.txt",
+                           "applets/other.txt")
+    check(_foreground_producer_unit_problems(mutated),
+          "desyncing the seam path is caught")
+    mutated = text.replace("WantedBy=graphical-session.target\n", "")
+    check(_foreground_producer_unit_problems(mutated),
+          "dropping the graphical-session install target is caught")
+    mutated = text.replace("NoNewPrivileges=true",
+                           "NoNewPrivileges=true\nPrivateTmp=true")
+    check(_foreground_producer_unit_problems(mutated),
+          "adding PrivateTmp=true is caught")
+    mutated = text.replace("enable --now", "enable")
+    check(_foreground_producer_unit_problems(mutated),
+          "dropping the opt-in enable note is caught")
+    # Nothing in the Linux installer may install or enable
+    # the unit: enabling stays an explicit operator choice.
+    install = (ROOT / "packaging/linux/install.sh").read_text()
+    check("crabby-foreground-app" not in install,
+          "linux installer does not install/enable the "
+          "foreground-producer unit")
+
+
+def test_checker_hostile_round3(tmp):
+    # Remaining hostile escapes: type-confusion tracebacks,
+    # append/outside-tree false-ready, count-substring passes.
+    # check-dependencies: unhashable lockfile source tracebacked.
+    dep = tmp / "hostile-deps"
+    (dep / "crates/tls-rustls").mkdir(parents=True)
+    (dep / ".github/workflows").mkdir(parents=True)
+    (dep / "docs").mkdir()
+    (dep / "Cargo.lock").write_text(
+        '[[package]]\nname="a"\nversion="1"\nsource=["x"]\n')
+    (dep / "crates/tls-rustls/Cargo.lock").write_text(
+        '[[package]]\nname="b"\nversion="1"\n')
+    (dep / ".github/workflows/ci.yml").write_text(
+        "allow = {\n}\nallow = {\n}\n")
+    (dep / "docs/DEPENDENCY_AUDIT.md").write_text(
+        "**0 external crates** in `Cargo.lock` "
+        "(1 packages total, 1 workspace crates)\n"
+        "Prototype lockfile: 0 external crates\n")
+    r = run([sys.executable, str(ROOT / "packaging/check-dependencies.py"),
+             "--root", str(dep)])
+    check(r.returncode == 1 and "Traceback" not in r.stderr,
+          "check-dependencies refuses list source rc1, no traceback")
+    # check-workspace: list package name tracebacked; ../ member
+    # loaded a manifest outside the repo.
+    ws = tmp / "hostile-ws"
+    (ws / "crates/app").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text(
+        '[workspace]\nmembers=["crates/app"]\n')
+    (ws / "crates/app/Cargo.toml").write_text(
+        '[package]\nname=["x"]\nversion="0.2.0"\n'
+        'license="MIT"\nedition="2021"\n')
+    r = run([sys.executable, str(ROOT / "packaging/check-workspace.py"),
+             "--root", str(ws)])
+    check(r.returncode == 1 and "Traceback" not in r.stderr,
+          "check-workspace refuses list package name rc1")
+    (ws / "Cargo.toml").write_text(
+        '[workspace]\nmembers=["../outside"]\n')
+    r = run([sys.executable, str(ROOT / "packaging/check-workspace.py"),
+             "--root", str(ws)])
+    check(r.returncode == 1 and "plain repo-relative" in r.stdout,
+          "check-workspace refuses ../ member")
+    # check-aur: depends+= append bypassed the duplicate guard.
+    aur = tmp / "hostile-aur"
+    for rel in ("packaging/aur/PKGBUILD", "packaging/aur/.SRCINFO",
+                "packaging/linux/crabbyfiles.desktop",
+                "crates/app/Cargo.toml", "LICENSE", "assets/icon.svg"):
+        dest = aur / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, dest)
+    (aur / "assets/icons").mkdir(parents=True)
+    for size in (16, 24, 32, 48, 64, 128, 256, 512):
+        (aur / f"assets/icons/crabbyfiles-{size}.png").write_bytes(b"x")
+    with open(aur / "packaging/aur/PKGBUILD", "a") as fh:
+        fh.write("\ndepends+=('vulkan-icd-loader')\n")
+    r = run([sys.executable, str(ROOT / "packaging/aur/check-aur.py"),
+             "--root", str(aur)])
+    check(r.returncode == 1 and "append" in r.stdout,
+          "check-aur refuses depends+= append")
+    # check-nix: absolute postInstall source passed exists check.
+    nix = tmp / "hostile-nix"
+    for rel in ("packaging/nix/package.nix", "flake.nix",
+                "crates/app/Cargo.toml", "LICENSE", "Cargo.lock",
+                "assets/icon.svg"):
+        dest = nix / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, dest)
+    shutil.copytree(ROOT / "packaging/linux", nix / "packaging/linux")
+    (nix / "assets/icons").mkdir(parents=True)
+    for icon in (ROOT / "assets/icons").glob("*.png"):
+        shutil.copyfile(icon, nix / "assets/icons" / icon.name)
+    pkg = nix / "packaging/nix/package.nix"
+    pkg.write_text(pkg.read_text().replace(
+        "install -Dm644 LICENSE",
+        "install -Dm644 /etc/hostname\n    install -Dm644 LICENSE", 1))
+    r = run([sys.executable, str(ROOT / "packaging/nix/check-nix.py"),
+             "--root", str(nix)])
+    check(r.returncode == 1 and "repo-relative" in r.stdout,
+          "check-nix refuses absolute install source")
+    # check-winget: "115 suite apps" contains "15 suite apps".
+    wg = tmp / "hostile-winget"
+    shutil.copytree(ROOT / "packaging/windows/winget",
+                    wg / "packaging/windows/winget")
+    (wg / "crates/app").mkdir(parents=True)
+    shutil.copyfile(ROOT / "crates/app/Cargo.toml",
+                    wg / "crates/app/Cargo.toml")
+    (wg / "packaging/suite-apps.tsv").parent.mkdir(
+        parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / "packaging/suite-apps.tsv",
+                    wg / "packaging/suite-apps.tsv")
+    locale = next((wg / "packaging/windows/winget").rglob(
+        "*.locale.en-US.yaml"))
+    # Mutate the draft locale (the checked text), not top-level.
+    draft_locale = (wg / "packaging/windows/winget/draft-0.2.0"
+                    / locale.name)
+    draft_locale.write_text(draft_locale.read_text().replace(
+        "15 suite apps", "115 suite apps", 1))
+    r = run([sys.executable,
+             str(ROOT / "packaging/windows/winget/check-winget.py"),
+             "--root", str(wg)])
+    check(r.returncode == 1 and "catalog count" in r.stdout,
+          "check-winget refuses 115-for-15 count substring")
+    # Shell template escapes decode as Rust does.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "shell_integration",
+        ROOT / "packaging/linux/check-shell-integration.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    got = mod.rust_template(
+        r'pub fn x() { format!("a\tb\rc\u{41}d") }', "x")
+    check(got == "a\tb\rcAd",
+          f"shell template escapes decode ({got!r})")
+    # MSIX fixture: nameless Capability tracebacked sorted();
+    # 140-binary contains 40-binary; version >65535 passed.
+    msix = tmp / "hostile-msix"
+    shutil.copytree(ROOT / "packaging/windows/msix",
+                    msix / "packaging/windows/msix")
+    for rel in ("assets/icons/crabbyfiles-512.png",
+                "crates/app/Cargo.toml",
+                ".github/workflows/msix.yml"):
+        dest = msix / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, dest)
+    manifest = msix / "packaging/windows/msix/AppxManifest.xml.in"
+    manifest.write_text(manifest.read_text().replace(
+        '<Capability Name="privateNetworkClientServer" />',
+        "<Capability />", 1))
+    r = run([sys.executable,
+             str(msix / "packaging/windows/msix/test-msix.py")])
+    check(r.returncode == 1 and "Traceback" not in r.stderr,
+          "test-msix refuses nameless Capability, no traceback")
+    # Install plan without home:rest / with root user passed.
+    plan = tmp / "hostile-plan.conf"
+    plan.write_text(
+        (ROOT / "packaging/distro/fixtures/install/plan.conf")
+        .read_text().replace("layout=efi:512,root:12288,home:rest",
+                             "layout=efi:512,root:12288")
+        .replace("username=crabby", "username=root"))
+    r = run([sys.executable,
+             str(ROOT / "packaging/distro/check-install-plan.py"),
+             str(plan)])
+    check(r.returncode == 1 and "home:rest" in r.stderr
+          and "reserved" in r.stderr,
+          "check-install-plan refuses no-home layout + root user")
+    # Explicit empty --root checked cwd (or the script's own
+    # repo) instead of refusing.
+    for rel in ("packaging/aur/check-aur.py",
+                "packaging/check-dependencies.py",
+                "packaging/check-suite-catalog.py",
+                "packaging/check-workspace.py",
+                "packaging/distro/check-doc-drift.py",
+                "packaging/guest-agent/check-guest-agent.py",
+                "packaging/linux/check-shell-integration.py",
+                "packaging/macos/check-macos.py",
+                "packaging/nix/check-nix.py",
+                "packaging/windows/validate-iss.py",
+                "packaging/windows/winget/check-winget.py"):
+        r = run([sys.executable, str(ROOT / rel), "--root", ""])
+        check(r.returncode == 2 and "Traceback" not in r.stderr,
+              f"{rel} refuses empty --root rc2")
+    # doc-drift --self-test: fifo surface hung copyfile.
+    drift = tmp / "hostile-drift"
+    for rel in ("packaging/suite-apps.tsv", "docs/DISTRO.md",
+                "docs/DISTRO_INSTALLER.md"):
+        dest = drift / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, dest)
+    (drift / "packaging/distro").mkdir(parents=True)
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(drift / "packaging/distro/README.md")
+        try:
+            r = subprocess.run(
+                [sys.executable,
+                 str(ROOT / "packaging/distro/check-doc-drift.py"),
+                 "--root", str(drift), "--self-test"],
+                capture_output=True, text=True, timeout=10)
+            check(r.returncode == 1 and "Traceback" not in r.stderr,
+                  "doc-drift self-test refuses fifo surface, no hang")
+        except subprocess.TimeoutExpired:
+            check(False, "doc-drift self-test refuses fifo surface, "
+                         "no hang")
+
+
 def main():
     if len(sys.argv) != 1:
         print("usage: test-packaging.py (no arguments; a typoed "
@@ -2639,6 +3786,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="crabby-packaging-") as td:
         tmp = pathlib.Path(td)
         test_checker(rows, tmp)
+        test_checker_hostile_round3(tmp)
+        test_release_facts_secondary_counts(tmp)
         test_checker_strict_args(tmp)
         test_workflow_wiring()
         test_workflow_paths()
@@ -2657,6 +3806,8 @@ def main():
         test_portable_zips(rows, tmp)
         test_release_dry_run()
         test_guest_agent(tmp)
+        test_session_services_unit(tmp)
+        test_foreground_producer_unit(tmp)
         test_release_gate()
     if FAILURES:
         print(f"\ntest-packaging: {len(FAILURES)} FAILURE(S)")

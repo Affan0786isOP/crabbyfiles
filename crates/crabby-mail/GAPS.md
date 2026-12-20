@@ -62,6 +62,35 @@ Known gaps / not proven:
   window sizes owed.
 - Screen-reader pass (Orca/Narrator/VoiceOver) over the a11y
   registry owed; real Windows/macOS runs owed.
+- Address book (Leap-9): local contacts/groups/vCard/CSV/
+  autocomplete in `src/contacts.rs`; CardDAV sync planning
+  (discovery/reports/three-way planner/state) in
+  `src/carddav.rs`, and since the 2026-12-18 swoop a live
+  transport + sync-round executor in
+  `src/carddav_transport.rs` (bounded HTTP/1.1 over a
+  host-provided stream, Basic/Bearer only over HTTPS or
+  loopback, same-origin redirects, discovery chain,
+  sync-collection with full-listing fallback, batched
+  multiget, conditional uploads/deletes, token advances
+  only on a clean round) plus a `carddav_sync_preview`
+  agent verb and a tested sync UI model. Since Chunk 3
+  (2026-12-18) the GUI dialog paints that model (sidebar
+  Contacts entry, server/username/session-only password,
+  deletes toggle, conflict/failure rows) and dials for real
+  on a worker thread (foundation TLS, plain loopback only,
+  discovery when unconfigured, address book/state/server
+  sidecars, password never persisted). Still owed: Digest
+  auth, OAuth, and real-server proof.
+- DSN/MDN (2026-12-18): RFC 3464 delivery-status + RFC 3798
+  disposition parsing and a safe follow-up planner in
+  `src/dsn.rs` (delayed is never final, permanent failures are
+  never auto-resent, unmatched recipients flagged); no GUI
+  bounce/receipt surface or real-server DSN corpus proof yet.
+- ARC (2026-12-18): RFC 8617 chain structural validation and
+  advisory trust/sealing planners in `src/arc.rs`; no
+  cryptographic signature verification, DNS key lookup, GUI
+  banner, or real-server corpus proof yet, so ARC never
+  overrides DMARC here.
 - Not yet released as a standalone download; .eml/mbox
   associations proposed only, nothing registered with any OS.
 

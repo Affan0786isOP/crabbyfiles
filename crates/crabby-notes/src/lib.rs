@@ -20,6 +20,7 @@
 pub mod agent;
 pub mod attachments;
 pub mod editing;
+pub mod enex;
 pub mod i18n;
 pub mod links;
 pub mod markdown;
@@ -39,6 +40,12 @@ pub use attachments::{
     verify as verify_attachment, AttachmentReport, Integrity,
 };
 pub use editing::EditorBuffer;
+pub use enex::{
+    export_enex, import_enex_to_dir, md5_hex, parse_enex, EnexError, EnexImport,
+    EnexImportReport, EnexNote, EnexResource, MAX_ENEX_BYTES, MAX_ENEX_NOTES,
+    MAX_ENEX_RESOURCES_PER_NOTE, MAX_ENEX_RESOURCE_BYTES, MAX_ENEX_TOTAL_RESOURCE_BYTES,
+    MAX_ENML_BYTES,
+};
 pub use i18n::{tr as tr_chrome, Key as ChromeKey, Locale};
 pub use links::{
     backlinks, broken_links, cooccurring_tags, link_summary, orphan_notes, outgoing_links,
@@ -49,8 +56,9 @@ pub use links::{
 pub use markdown::{parse_inline, parse_markdown, Align, Block, Span};
 pub use model::{
     demo_store, diff_bodies, valid_reminder_at, Attachment, Id, LibraryStats, Note, NoteRevision,
-    NoteTemplate, Notebook, Reminder, ReminderState, RevisionDiff, SortOrder, Store,
-    TagChangeReport, View, MAX_REMINDER_AT, MAX_REVISIONS_PER_NOTE, REVISION_COALESCE_SECONDS,
+    NoteTemplate, Notebook, Reminder, ReminderFreq, ReminderRepeat, ReminderState, RevisionDiff,
+    SortOrder, Store, TagChangeReport, View, MAX_REMINDER_AT, MAX_REVISIONS_PER_NOTE,
+    REVISION_COALESCE_SECONDS,
 };
 pub use persist::{
     deserialize_store, export_all_markdown, export_all_markdown_with_attachments,

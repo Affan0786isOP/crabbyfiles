@@ -1,0 +1,1400 @@
+//! Multiplexer session / window / pane layout model with
+//! tmux layout-string compatibility (Leap-9).
+//!
+//! `panes.rs` models exactly two panes with a draggable
+//! divider — right for a first split, wrong for anyone who
+//! lives in tmux/screen. This module is the general model
+//! underneath a real multiplexer surface:
+//!
+//! - A pane tree (leaves and horizontal/vertical containers)
+//!   with cell geometry, 1-cell borders, and proportional
+//!   re-layout on resize.
+//! - tmux layout strings (`<checksum>,80x24,0,0{40x24,0,0,1,
+//!   39x24,41,0,2}`) parsed, checksum-verified, validated
+//!   for tiling, and serialised back — so a layout can be
+//!   imported from / exported to tmux verbatim.
+//! - The five tmux preset layouts (even-horizontal,
+//!   even-vertical, main-horizontal, main-vertical, tiled)
+//!   solved for an arbitrary pane count and area, with
+//!   honest refusal when the area cannot give every pane
+//!   its minimum size.
+//! - Structural operations as pure tree transforms: split,
+//!   kill (with container collapse), swap, rotate, border
+//!   resize, directional focus by geometry, hit-testing.
+//! - A session model (named windows, active window/pane,
+//!   zoom) with bounded counts and validated names.
+//!
+//! Everything is bounded (panes, depth, windows, name
+//! length, input bytes) and nothing here spawns a shell: a
+//! layout describes rectangles, the session layer owns PTYs.
+
+/// Most panes in one window layout.
+pub const MAX_PANES: usize = 64;
+/// Deepest container nesting accepted.
+pub const MAX_DEPTH: usize = 16;
+/// Longest layout string accepted.
+pub const MAX_LAYOUT_BYTES: usize = 16 * 1024;
+/// Most windows in one session.
+pub const MAX_WINDOWS: usize = 64;
+/// Longest session/window name.
+pub const MAX_NAME_CHARS: usize = 64;
+/// Smallest pane dimension the solver will produce.
+pub const MIN_PANE_CELLS: u16 = 2;
+/// Largest grid dimension accepted (cells).
+pub const MAX_CELLS: u16 = 4096;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub w: u16,
+    pub h: u16,
+    pub x: u16,
+    pub y: u16,
+}
+
+impl Rect {
+    pub fn new(w: u16, h: u16, x: u16, y: u16) -> Self {
+        Self { w, h, x, y }
+    }
+    pub fn area(&self) -> u32 {
+        self.w as u32 * self.h as u32
+    }
+    pub fn contains(&self, x: u16, y: u16) -> bool {
+        x >= self.x
+            && x < self.x.saturating_add(self.w)
+            && y >= self.y
+            && y < self.y.saturating_add(self.h)
+    }
+    fn right(&self) -> u32 {
+        self.x as u32 + self.w as u32
+    }
+    fn bottom(&self) -> u32 {
+        self.y as u32 + self.h as u32
+    }
+}
+
+/// Container direction: `Horizontal` lays children side by
+/// side (tmux `{…}`, a vertical divider); `Vertical` stacks
+/// them (tmux `[…]`, a horizontal divider).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Node {
+    Leaf {
+        id: u32,
+        rect: Rect,
+    },
+    Split {
+        dir: Dir,
+        rect: Rect,
+        children: Vec<Node>,
+    },
+}
+
+impl Node {
+    pub fn rect(&self) -> Rect {
+        match self {
+            Node::Leaf { rect, .. } => *rect,
+            Node::Split { rect, .. } => *rect,
+        }
+    }
+
+    fn rect_mut(&mut self) -> &mut Rect {
+        match self {
+            Node::Leaf { rect, .. } => rect,
+            Node::Split { rect, .. } => rect,
+        }
+    }
+
+    /// Leaf pane ids in layout order.
+    pub fn leaf_ids(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.collect_ids(&mut out);
+        out
+    }
+
+    fn collect_ids(&self, out: &mut Vec<u32>) {
+        match self {
+            Node::Leaf { id, .. } => out.push(*id),
+            Node::Split { children, .. } => {
+                for child in children {
+                    child.collect_ids(out);
+                }
+            }
+        }
+    }
+
+    pub fn leaf_count(&self) -> usize {
+        match self {
+            Node::Leaf { .. } => 1,
+            Node::Split { children, .. } => children.iter().map(Node::leaf_count).sum(),
+        }
+    }
+
+    pub fn find(&self, id: u32) -> Option<Rect> {
+        match self {
+            Node::Leaf { id: leaf, rect } => (*leaf == id).then_some(*rect),
+            Node::Split { children, .. } => children.iter().find_map(|c| c.find(id)),
+        }
+    }
+
+    /// Pane id at a cell, if any (borders hit nothing).
+    pub fn pane_at(&self, x: u16, y: u16) -> Option<u32> {
+        match self {
+            Node::Leaf { id, rect } => rect.contains(x, y).then_some(*id),
+            Node::Split { children, .. } => children.iter().find_map(|c| c.pane_at(x, y)),
+        }
+    }
+}
+
+/// tmux layout checksum (layout-custom.c): rotate-right by
+/// one through the carry, add each byte.
+pub fn layout_checksum(body: &str) -> u16 {
+    let mut csum: u16 = 0;
+    for byte in body.bytes() {
+        csum = (csum >> 1) + ((csum & 1) << 15);
+        csum = csum.wrapping_add(byte as u16);
+    }
+    csum
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    panes: usize,
+    next_auto_id: u32,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+    fn eat(&mut self, byte: u8) -> Result<(), String> {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(format!(
+                "expected '{}' at offset {}",
+                byte as char, self.pos
+            ))
+        }
+    }
+    fn number(&mut self) -> Result<u32, String> {
+        let start = self.pos;
+        let mut value: u32 = 0;
+        while let Some(b) = self.peek() {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            value = value
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((b - b'0') as u32))
+                .ok_or_else(|| "number overflow in layout".to_string())?;
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(format!("expected number at offset {start}"));
+        }
+        Ok(value)
+    }
+    fn cells(&mut self) -> Result<u16, String> {
+        let value = self.number()?;
+        if value == 0 || value > MAX_CELLS as u32 {
+            return Err(format!("cell dimension {value} out of range"));
+        }
+        Ok(value as u16)
+    }
+    fn coord(&mut self) -> Result<u16, String> {
+        let value = self.number()?;
+        if value > MAX_CELLS as u32 {
+            return Err(format!("coordinate {value} out of range"));
+        }
+        Ok(value as u16)
+    }
+
+    fn node(&mut self, depth: usize) -> Result<Node, String> {
+        if depth > MAX_DEPTH {
+            return Err(format!("layout nesting deeper than {MAX_DEPTH}"));
+        }
+        let w = self.cells()?;
+        self.eat(b'x')?;
+        let h = self.cells()?;
+        self.eat(b',')?;
+        let x = self.coord()?;
+        self.eat(b',')?;
+        let y = self.coord()?;
+        let rect = Rect::new(w, h, x, y);
+        match self.peek() {
+            Some(b'{') | Some(b'[') => {
+                let open = self.peek().unwrap_or(b'{');
+                let dir = if open == b'{' {
+                    Dir::Horizontal
+                } else {
+                    Dir::Vertical
+                };
+                let close = if open == b'{' { b'}' } else { b']' };
+                self.pos += 1;
+                let mut children = Vec::new();
+                loop {
+                    children.push(self.node(depth + 1)?);
+                    if self.peek() == Some(b',') {
+                        // Ambiguity: a comma separates children,
+                        // but a leaf's pane id also follows a
+                        // comma — that was consumed inside the
+                        // child parse, so here it is a separator.
+                        self.pos += 1;
+                        continue;
+                    }
+                    break;
+                }
+                self.eat(close)?;
+                if children.len() < 2 {
+                    return Err("container with fewer than two children".into());
+                }
+                Ok(Node::Split {
+                    dir,
+                    rect,
+                    children,
+                })
+            }
+            _ => {
+                self.panes += 1;
+                if self.panes > MAX_PANES {
+                    return Err(format!("more than {MAX_PANES} panes"));
+                }
+                // Optional `,pane_id`: present when a comma is
+                // followed by digits and then a separator/end.
+                // Look ahead without consuming on failure.
+                let id = if self.peek() == Some(b',') {
+                    let save = self.pos;
+                    self.pos += 1;
+                    match self.number() {
+                        Ok(id)
+                            if matches!(
+                                self.peek(),
+                                None | Some(b',') | Some(b'}') | Some(b']')
+                            ) =>
+                        {
+                            id
+                        }
+                        _ => {
+                            self.pos = save;
+                            self.auto_id()
+                        }
+                    }
+                } else {
+                    self.auto_id()
+                };
+                Ok(Node::Leaf { id, rect })
+            }
+        }
+    }
+
+    fn auto_id(&mut self) -> u32 {
+        let id = self.next_auto_id;
+        self.next_auto_id += 1;
+        id
+    }
+}
+
+/// Parse a tmux layout string, with or without the leading
+/// `checksum,`. A present-but-wrong checksum is an error:
+/// the string was truncated or hand-edited, and guessing at
+/// geometry is how panes overlap.
+pub fn parse_layout(text: &str) -> Result<Node, String> {
+    let text = text.trim();
+    if text.len() > MAX_LAYOUT_BYTES {
+        return Err(format!("layout string over {MAX_LAYOUT_BYTES} bytes"));
+    }
+    let body = match text.split_once(',') {
+        Some((head, rest)) if head.len() == 4 && head.chars().all(|c| c.is_ascii_hexdigit()) => {
+            let claimed =
+                u16::from_str_radix(head, 16).map_err(|_| "bad layout checksum".to_string())?;
+            let actual = layout_checksum(rest);
+            if claimed != actual {
+                return Err(format!(
+                    "layout checksum mismatch: claimed {claimed:04x}, computed {actual:04x}"
+                ));
+            }
+            rest
+        }
+        _ => text,
+    };
+    let mut parser = Parser {
+        bytes: body.as_bytes(),
+        pos: 0,
+        panes: 0,
+        next_auto_id: 0,
+    };
+    let node = parser.node(0)?;
+    if parser.pos != body.len() {
+        return Err(format!("trailing bytes at offset {}", parser.pos));
+    }
+    // Duplicate pane ids would make every later operation
+    // ambiguous.
+    let mut ids = node.leaf_ids();
+    ids.sort_unstable();
+    if ids.windows(2).any(|w| w[0] == w[1]) {
+        return Err("duplicate pane id in layout".into());
+    }
+    validate_tiling(&node)?;
+    Ok(node)
+}
+
+/// Children must tile their container exactly: same cross
+/// size, 1-cell borders, no gaps, no overlaps, in order.
+pub fn validate_tiling(node: &Node) -> Result<(), String> {
+    if let Node::Split {
+        dir,
+        rect,
+        children,
+    } = node
+    {
+        let mut cursor = match dir {
+            Dir::Horizontal => rect.x as u32,
+            Dir::Vertical => rect.y as u32,
+        };
+        for (i, child) in children.iter().enumerate() {
+            let cr = child.rect();
+            match dir {
+                Dir::Horizontal => {
+                    if cr.y != rect.y || cr.h != rect.h {
+                        return Err(format!("child {i} does not span container height"));
+                    }
+                    if cr.x as u32 != cursor {
+                        return Err(format!("child {i} starts at x={} expected {cursor}", cr.x));
+                    }
+                    cursor = cr.right() + 1; // border
+                }
+                Dir::Vertical => {
+                    if cr.x != rect.x || cr.w != rect.w {
+                        return Err(format!("child {i} does not span container width"));
+                    }
+                    if cr.y as u32 != cursor {
+                        return Err(format!("child {i} starts at y={} expected {cursor}", cr.y));
+                    }
+                    cursor = cr.bottom() + 1;
+                }
+            }
+            validate_tiling(child)?;
+        }
+        let end = cursor - 1;
+        let expected = match dir {
+            Dir::Horizontal => rect.right(),
+            Dir::Vertical => rect.bottom(),
+        };
+        if end != expected {
+            return Err(format!(
+                "children end at {end}, container ends at {expected}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_node(node: &Node, out: &mut String) {
+    let r = node.rect();
+    out.push_str(&format!("{}x{},{},{}", r.w, r.h, r.x, r.y));
+    match node {
+        Node::Leaf { id, .. } => out.push_str(&format!(",{id}")),
+        Node::Split { dir, children, .. } => {
+            out.push(match dir {
+                Dir::Horizontal => '{',
+                Dir::Vertical => '[',
+            });
+            for (i, child) in children.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_node(child, out);
+            }
+            out.push(match dir {
+                Dir::Horizontal => '}',
+                Dir::Vertical => ']',
+            });
+        }
+    }
+}
+
+/// Serialise with tmux checksum prefix.
+pub fn serialize_layout(node: &Node) -> String {
+    let mut body = String::new();
+    write_node(node, &mut body);
+    format!("{:04x},{}", layout_checksum(&body), body)
+}
+
+/// Distribute `available` cells among `weights` (each at
+/// least 1), remainder to the earliest children. Returns
+/// `None` when there is not even one cell per child.
+fn distribute(available: u32, weights: &[u32]) -> Option<Vec<u16>> {
+    let n = weights.len() as u32;
+    if available < n || n == 0 {
+        return None;
+    }
+    let total: u32 = weights.iter().map(|w| (*w).max(1)).sum();
+    let mut sizes: Vec<u32> = weights
+        .iter()
+        .map(|w| (available * (*w).max(1) / total).max(1))
+        .collect();
+    // Fix rounding drift against the largest child so the
+    // sum is exact and no child drops below one cell.
+    loop {
+        let sum: u32 = sizes.iter().sum();
+        if sum == available {
+            break;
+        }
+        // First-largest, so remainder cells land on the
+        // earliest panes the way tmux distributes them
+        // (max_by_key would pick the last of equals).
+        let mut idx = 0;
+        for (i, size) in sizes.iter().enumerate() {
+            if *size > sizes[idx] {
+                idx = i;
+            }
+        }
+        if sum < available {
+            sizes[idx] += available - sum;
+        } else {
+            let excess = sum - available;
+            if sizes[idx] > excess && sizes[idx] - excess >= 1 {
+                sizes[idx] -= excess;
+            } else {
+                // Shave one cell from the largest >1 child.
+                match sizes.iter().rposition(|s| *s > 1) {
+                    Some(i) => sizes[i] -= 1,
+                    None => return None,
+                }
+            }
+        }
+    }
+    Some(sizes.iter().map(|s| *s as u16).collect())
+}
+
+/// Re-assign geometry inside `rect`, keeping each child's
+/// proportional share along its container axis. This is the
+/// resize path: structure and ratios survive, cells change.
+pub fn relayout(node: &mut Node, rect: Rect) -> Result<(), String> {
+    match node {
+        Node::Leaf { rect: r, .. } => {
+            *r = rect;
+            Ok(())
+        }
+        Node::Split {
+            dir,
+            rect: r,
+            children,
+        } => {
+            *r = rect;
+            let borders = children.len().saturating_sub(1) as u32;
+            let (axis_total, weights): (u32, Vec<u32>) = match dir {
+                Dir::Horizontal => (
+                    rect.w as u32,
+                    children.iter().map(|c| c.rect().w as u32).collect(),
+                ),
+                Dir::Vertical => (
+                    rect.h as u32,
+                    children.iter().map(|c| c.rect().h as u32).collect(),
+                ),
+            };
+            let available = axis_total
+                .checked_sub(borders)
+                .ok_or_else(|| "area too small for borders".to_string())?;
+            let sizes = distribute(available, &weights)
+                .ok_or_else(|| "area too small for pane count".to_string())?;
+            let mut cursor = match dir {
+                Dir::Horizontal => rect.x,
+                Dir::Vertical => rect.y,
+            };
+            for (child, size) in children.iter_mut().zip(sizes) {
+                let child_rect = match dir {
+                    Dir::Horizontal => Rect::new(size, rect.h, cursor, rect.y),
+                    Dir::Vertical => Rect::new(rect.w, size, rect.x, cursor),
+                };
+                cursor = cursor.saturating_add(size).saturating_add(1);
+                relayout(child, child_rect)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The five tmux preset layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    EvenHorizontal,
+    EvenVertical,
+    MainHorizontal,
+    MainVertical,
+    Tiled,
+}
+
+impl Preset {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "even-horizontal" => Some(Self::EvenHorizontal),
+            "even-vertical" => Some(Self::EvenVertical),
+            "main-horizontal" => Some(Self::MainHorizontal),
+            "main-vertical" => Some(Self::MainVertical),
+            "tiled" => Some(Self::Tiled),
+            _ => None,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::EvenHorizontal => "even-horizontal",
+            Self::EvenVertical => "even-vertical",
+            Self::MainHorizontal => "main-horizontal",
+            Self::MainVertical => "main-vertical",
+            Self::Tiled => "tiled",
+        }
+    }
+}
+
+fn leaf(id: u32) -> Node {
+    Node::Leaf {
+        id,
+        rect: Rect::new(1, 1, 0, 0),
+    }
+}
+
+fn split(dir: Dir, children: Vec<Node>) -> Node {
+    Node::Split {
+        dir,
+        rect: Rect::new(1, 1, 0, 0),
+        children,
+    }
+}
+
+/// Build a preset layout for `ids` inside `area`.
+/// `main_cells` sizes the main pane for main-* presets
+/// (0 = tmux-ish default of ~60% of the axis).
+pub fn preset_layout(
+    preset: Preset,
+    ids: &[u32],
+    area: Rect,
+    main_cells: u16,
+) -> Result<Node, String> {
+    if ids.is_empty() {
+        return Err("preset layout needs at least one pane".into());
+    }
+    if ids.len() > MAX_PANES {
+        return Err(format!("more than {MAX_PANES} panes"));
+    }
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|w| w[0] == w[1]) {
+        return Err("duplicate pane id".into());
+    }
+    if area.w < MIN_PANE_CELLS || area.h < MIN_PANE_CELLS {
+        return Err("area smaller than one minimum pane".into());
+    }
+    let n = ids.len();
+    let tree = if n == 1 {
+        leaf(ids[0])
+    } else {
+        match preset {
+            Preset::EvenHorizontal => {
+                split(Dir::Horizontal, ids.iter().map(|i| leaf(*i)).collect())
+            }
+            Preset::EvenVertical => split(Dir::Vertical, ids.iter().map(|i| leaf(*i)).collect()),
+            Preset::MainHorizontal => split(
+                Dir::Vertical,
+                vec![
+                    leaf(ids[0]),
+                    split(Dir::Horizontal, ids[1..].iter().map(|i| leaf(*i)).collect()),
+                ],
+            ),
+            Preset::MainVertical => split(
+                Dir::Horizontal,
+                vec![
+                    leaf(ids[0]),
+                    split(Dir::Vertical, ids[1..].iter().map(|i| leaf(*i)).collect()),
+                ],
+            ),
+            Preset::Tiled => {
+                // As square as possible: cols = ceil(sqrt(n)),
+                // rows filled left-to-right, last row may be
+                // short (its panes stretch via relayout).
+                let cols = (n as f64).sqrt().ceil() as usize;
+                let rows: Vec<Node> = ids
+                    .chunks(cols)
+                    .map(|chunk| {
+                        if chunk.len() == 1 {
+                            leaf(chunk[0])
+                        } else {
+                            split(Dir::Horizontal, chunk.iter().map(|i| leaf(*i)).collect())
+                        }
+                    })
+                    .collect();
+                if rows.len() == 1 {
+                    rows.into_iter().next().unwrap_or_else(|| leaf(ids[0]))
+                } else {
+                    split(Dir::Vertical, rows)
+                }
+            }
+        }
+    };
+    // Seed weights: equal, except main pane gets main_cells
+    // share so relayout's proportional pass honours it.
+    let mut tree = tree;
+    seed_weights(&mut tree, preset, area, main_cells);
+    relayout(&mut tree, area)?;
+    // Minimum-size honesty: a solved layout where some pane
+    // is a sliver is a refusal, not a surprise.
+    for id in ids {
+        if let Some(r) = tree.find(*id) {
+            if r.w < MIN_PANE_CELLS || r.h < MIN_PANE_CELLS {
+                return Err(format!(
+                    "{} layout in {}x{} leaves pane {id} at {}x{} (minimum {MIN_PANE_CELLS})",
+                    preset.name(),
+                    area.w,
+                    area.h,
+                    r.w,
+                    r.h
+                ));
+            }
+        }
+    }
+    Ok(tree)
+}
+
+fn seed_weights(node: &mut Node, preset: Preset, area: Rect, main_cells: u16) {
+    // Give every leaf a 10x10 weight, then inflate the main
+    // pane along the main axis so proportional distribution
+    // lands near the requested main size.
+    fn seed(node: &mut Node) {
+        match node {
+            Node::Leaf { rect, .. } => *rect = Rect::new(10, 10, 0, 0),
+            Node::Split { rect, children, .. } => {
+                *rect = Rect::new(10, 10, 0, 0);
+                for child in children {
+                    seed(child);
+                }
+            }
+        }
+    }
+    seed(node);
+    let main = match preset {
+        Preset::MainHorizontal => Some((Dir::Vertical, area.h)),
+        Preset::MainVertical => Some((Dir::Horizontal, area.w)),
+        _ => None,
+    };
+    if let (Some((axis, total)), Node::Split { children, .. }) = (main, node) {
+        if children.len() == 2 {
+            let want = if main_cells == 0 {
+                (total as u32 * 3 / 5).max(1)
+            } else {
+                main_cells as u32
+            };
+            let rest = (total as u32).saturating_sub(want).saturating_sub(1).max(1);
+            // Weights are relative: main=want, rest=rest.
+            for (child, weight) in children.iter_mut().zip([want, rest]) {
+                let r = child.rect_mut();
+                match axis {
+                    Dir::Vertical => r.h = weight.min(u16::MAX as u32) as u16,
+                    Dir::Horizontal => r.w = weight.min(u16::MAX as u32) as u16,
+                }
+            }
+        }
+    }
+}
+
+/// Split pane `target` in `dir`, giving the new pane
+/// `percent` (5..=95) of the target's axis. Same-direction
+/// parents absorb the new child (tmux flattening) instead of
+/// nesting a redundant container.
+pub fn split_pane(
+    root: &mut Node,
+    target: u32,
+    dir: Dir,
+    new_id: u32,
+    percent: u16,
+) -> Result<(), String> {
+    if root.leaf_count() >= MAX_PANES {
+        return Err(format!("pane cap ({MAX_PANES}) reached"));
+    }
+    if root.find(new_id).is_some() {
+        return Err(format!("pane id {new_id} already exists"));
+    }
+    if !(5..=95).contains(&percent) {
+        return Err("split percent must be 5..=95".into());
+    }
+    let area = root.rect();
+    if !split_in(root, target, dir, new_id, percent, None) {
+        return Err(format!("no pane {target}"));
+    }
+    relayout(root, area)
+}
+
+fn split_in(
+    node: &mut Node,
+    target: u32,
+    dir: Dir,
+    new_id: u32,
+    percent: u16,
+    parent_dir: Option<Dir>,
+) -> bool {
+    match node {
+        Node::Leaf { id, rect } if *id == target => {
+            let old = *rect;
+            let (keep, fresh) = match dir {
+                Dir::Horizontal => {
+                    let fresh_w = ((old.w as u32 * percent as u32) / 100).max(1) as u16;
+                    (
+                        Rect::new(old.w.saturating_sub(fresh_w).max(1), old.h, old.x, old.y),
+                        Rect::new(fresh_w, old.h, 0, 0),
+                    )
+                }
+                Dir::Vertical => {
+                    let fresh_h = ((old.h as u32 * percent as u32) / 100).max(1) as u16;
+                    (
+                        Rect::new(old.w, old.h.saturating_sub(fresh_h).max(1), old.x, old.y),
+                        Rect::new(old.w, fresh_h, 0, 0),
+                    )
+                }
+            };
+            let _ = parent_dir;
+            *node = Node::Split {
+                dir,
+                rect: old,
+                children: vec![
+                    Node::Leaf {
+                        id: target,
+                        rect: keep,
+                    },
+                    Node::Leaf {
+                        id: new_id,
+                        rect: fresh,
+                    },
+                ],
+            };
+            true
+        }
+        Node::Split {
+            dir: node_dir,
+            children,
+            ..
+        } => {
+            // Flatten: splitting a direct leaf child along the
+            // container's own axis inserts a sibling.
+            if *node_dir == dir {
+                if let Some(pos) = children
+                    .iter()
+                    .position(|c| matches!(c, Node::Leaf { id, .. } if *id == target))
+                {
+                    let old = children[pos].rect();
+                    let fresh_size = match dir {
+                        Dir::Horizontal => ((old.w as u32 * percent as u32) / 100).max(1) as u16,
+                        Dir::Vertical => ((old.h as u32 * percent as u32) / 100).max(1) as u16,
+                    };
+                    {
+                        let r = children[pos].rect_mut();
+                        match dir {
+                            Dir::Horizontal => r.w = r.w.saturating_sub(fresh_size).max(1),
+                            Dir::Vertical => r.h = r.h.saturating_sub(fresh_size).max(1),
+                        }
+                    }
+                    let fresh_rect = match dir {
+                        Dir::Horizontal => Rect::new(fresh_size, old.h, 0, 0),
+                        Dir::Vertical => Rect::new(old.w, fresh_size, 0, 0),
+                    };
+                    children.insert(
+                        pos + 1,
+                        Node::Leaf {
+                            id: new_id,
+                            rect: fresh_rect,
+                        },
+                    );
+                    return true;
+                }
+            }
+            let nd = *node_dir;
+            children
+                .iter_mut()
+                .any(|c| split_in(c, target, dir, new_id, percent, Some(nd)))
+        }
+        _ => false,
+    }
+}
+
+/// Remove a pane; containers left with one child collapse.
+/// Killing the last pane is refused (a window with no panes
+/// is a closed window — the session layer decides that).
+pub fn kill_pane(root: &mut Node, target: u32) -> Result<(), String> {
+    if root.leaf_count() <= 1 {
+        return Err("cannot kill the last pane".into());
+    }
+    if root.find(target).is_none() {
+        return Err(format!("no pane {target}"));
+    }
+    let area = root.rect();
+    fn remove(node: &mut Node, target: u32) -> bool {
+        if let Node::Split { children, .. } = node {
+            if let Some(pos) = children
+                .iter()
+                .position(|c| matches!(c, Node::Leaf { id, .. } if *id == target))
+            {
+                children.remove(pos);
+                return true;
+            }
+            return children.iter_mut().any(|c| remove(c, target));
+        }
+        false
+    }
+    fn collapse(node: &mut Node) {
+        if let Node::Split { children, .. } = node {
+            for child in children.iter_mut() {
+                collapse(child);
+            }
+        }
+        let single = match node {
+            Node::Split { children, .. } if children.len() == 1 => Some(children.remove(0)),
+            _ => None,
+        };
+        if let Some(child) = single {
+            *node = child;
+        }
+    }
+    remove(root, target);
+    collapse(root);
+    relayout(root, area)
+}
+
+/// Swap two panes' positions (ids move, geometry stays).
+pub fn swap_panes(root: &mut Node, a: u32, b: u32) -> Result<(), String> {
+    if a == b {
+        return Ok(());
+    }
+    if root.find(a).is_none() || root.find(b).is_none() {
+        return Err("swap needs two existing panes".into());
+    }
+    fn rename(node: &mut Node, from: u32, to: u32) {
+        match node {
+            Node::Leaf { id, .. } if *id == from => *id = to,
+            Node::Split { children, .. } => {
+                for child in children {
+                    rename(child, from, to);
+                }
+            }
+            _ => {}
+        }
+    }
+    // u32::MAX sentinel: ids are bounded by MAX_PANES count
+    // but values are caller-chosen; ensure sentinel is free.
+    if root.find(u32::MAX).is_some() {
+        return Err("pane id space exhausted".into());
+    }
+    rename(root, a, u32::MAX);
+    rename(root, b, a);
+    rename(root, u32::MAX, b);
+    Ok(())
+}
+
+/// Rotate pane ids one position through layout order
+/// (tmux `rotate-window`): geometry fixed, contents move.
+pub fn rotate_panes(root: &mut Node, forward: bool) {
+    let ids = root.leaf_ids();
+    if ids.len() < 2 {
+        return;
+    }
+    let mut rotated = ids.clone();
+    if forward {
+        rotated.rotate_right(1);
+    } else {
+        rotated.rotate_left(1);
+    }
+    fn assign(node: &mut Node, ids: &[u32], idx: &mut usize) {
+        match node {
+            Node::Leaf { id, .. } => {
+                *id = ids[*idx];
+                *idx += 1;
+            }
+            Node::Split { children, .. } => {
+                for child in children {
+                    assign(child, ids, idx);
+                }
+            }
+        }
+    }
+    assign(root, &rotated, &mut 0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Directional focus: the neighbouring pane whose edge faces
+/// `from` with the best overlap, then shortest gap. Pure
+/// geometry, so it behaves the same however the tree was
+/// built.
+pub fn focus_neighbour(root: &Node, from: u32, dir: FocusDir) -> Option<u32> {
+    let origin = root.find(from)?;
+    let mut best: Option<(i64, u32)> = None;
+    for id in root.leaf_ids() {
+        if id == from {
+            continue;
+        }
+        let r = root.find(id)?;
+        let (gap, overlap) = match dir {
+            FocusDir::Right => (
+                r.x as i64 - origin.right() as i64,
+                overlap(origin.y, origin.h, r.y, r.h),
+            ),
+            FocusDir::Left => (
+                origin.x as i64 - r.right() as i64,
+                overlap(origin.y, origin.h, r.y, r.h),
+            ),
+            FocusDir::Down => (
+                r.y as i64 - origin.bottom() as i64,
+                overlap(origin.x, origin.w, r.x, r.w),
+            ),
+            FocusDir::Up => (
+                origin.y as i64 - r.bottom() as i64,
+                overlap(origin.x, origin.w, r.x, r.w),
+            ),
+        };
+        if gap < 0 || overlap <= 0 {
+            continue;
+        }
+        // Prefer more overlap, then smaller gap.
+        let score = gap * 4096 - overlap;
+        if best.map(|(s, _)| score < s).unwrap_or(true) {
+            best = Some((score, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn overlap(a_start: u16, a_len: u16, b_start: u16, b_len: u16) -> i64 {
+    let start = (a_start as i64).max(b_start as i64);
+    let end = (a_start as i64 + a_len as i64).min(b_start as i64 + b_len as i64);
+    (end - start).max(0)
+}
+
+/// Move the border beside `target` by `delta` cells
+/// (positive grows the pane toward `dir`). Walks ancestors
+/// for the first container on that axis with a neighbour.
+pub fn resize_pane(root: &mut Node, target: u32, dir: FocusDir, delta: i32) -> Result<(), String> {
+    if delta == 0 {
+        return Ok(());
+    }
+    if root.find(target).is_none() {
+        return Err(format!("no pane {target}"));
+    }
+    let area = root.rect();
+    if !resize_in(root, target, dir, delta) {
+        return Err("no border to move in that direction".into());
+    }
+    relayout(root, area)
+}
+
+fn resize_in(node: &mut Node, target: u32, dir: FocusDir, delta: i32) -> bool {
+    let Node::Split {
+        dir: node_dir,
+        children,
+        ..
+    } = node
+    else {
+        return false;
+    };
+    let node_dir = *node_dir;
+    // Deepest container first: try children before handling
+    // at this level, so nested borders win.
+    for child in children.iter_mut() {
+        if child.find(target).is_some() && resize_in(child, target, dir, delta) {
+            return true;
+        }
+    }
+    let axis_matches = matches!(
+        (node_dir, dir),
+        (Dir::Horizontal, FocusDir::Left | FocusDir::Right)
+            | (Dir::Vertical, FocusDir::Up | FocusDir::Down)
+    );
+    if !axis_matches {
+        return false;
+    }
+    let Some(pos) = children.iter().position(|c| c.find(target).is_some()) else {
+        return false;
+    };
+    let neighbour = match dir {
+        FocusDir::Right | FocusDir::Down => pos + 1,
+        FocusDir::Left | FocusDir::Up => match pos.checked_sub(1) {
+            Some(p) => p,
+            None => return false,
+        },
+    };
+    if neighbour >= children.len() {
+        return false;
+    }
+    // Grow target's child by delta, shrink the neighbour,
+    // both floored at MIN_PANE_CELLS along the axis.
+    let size_of = |n: &Node| match node_dir {
+        Dir::Horizontal => n.rect().w as i32,
+        Dir::Vertical => n.rect().h as i32,
+    };
+    let mine = size_of(&children[pos]);
+    let theirs = size_of(&children[neighbour]);
+    let applied = delta
+        .min(theirs - MIN_PANE_CELLS as i32)
+        .max(-(mine - MIN_PANE_CELLS as i32));
+    if applied == 0 {
+        return false;
+    }
+    for (idx, change) in [(pos, applied), (neighbour, -applied)] {
+        let r = children[idx].rect_mut();
+        match node_dir {
+            Dir::Horizontal => r.w = (r.w as i32 + change).max(1) as u16,
+            Dir::Vertical => r.h = (r.h as i32 + change).max(1) as u16,
+        }
+    }
+    true
+}
+
+/// Validate a session/window name: printable, bounded, no
+/// leading dash (it would read as a flag in tmux commands).
+pub fn valid_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("name is empty".into());
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(format!("name over {MAX_NAME_CHARS} chars"));
+    }
+    if name.starts_with('-') {
+        return Err("name must not start with '-'".into());
+    }
+    if name.chars().any(|c| c.is_control() || c == ':' || c == '.') {
+        return Err("name must not contain control characters, ':' or '.'".into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub name: String,
+    pub layout: Node,
+    pub active_pane: u32,
+    pub zoomed_pane: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub name: String,
+    pub windows: Vec<Window>,
+    pub active_window: usize,
+}
+
+impl Session {
+    pub fn new(name: &str, area: Rect) -> Result<Self, String> {
+        valid_name(name)?;
+        Ok(Self {
+            name: name.to_string(),
+            windows: vec![Window {
+                name: "shell".into(),
+                layout: Node::Leaf { id: 0, rect: area },
+                active_pane: 0,
+                zoomed_pane: None,
+            }],
+            active_window: 0,
+        })
+    }
+
+    pub fn new_window(&mut self, name: &str, area: Rect) -> Result<usize, String> {
+        valid_name(name)?;
+        if self.windows.len() >= MAX_WINDOWS {
+            return Err(format!("window cap ({MAX_WINDOWS}) reached"));
+        }
+        let next_id = self
+            .windows
+            .iter()
+            .flat_map(|w| w.layout.leaf_ids())
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        self.windows.push(Window {
+            name: name.to_string(),
+            layout: Node::Leaf {
+                id: next_id,
+                rect: area,
+            },
+            active_pane: next_id,
+            zoomed_pane: None,
+        });
+        self.active_window = self.windows.len() - 1;
+        Ok(self.active_window)
+    }
+
+    pub fn kill_window(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.windows.len() {
+            return Err(format!("no window {index}"));
+        }
+        if self.windows.len() == 1 {
+            return Err("cannot kill the last window of a session".into());
+        }
+        self.windows.remove(index);
+        if self.active_window >= self.windows.len() {
+            self.active_window = self.windows.len() - 1;
+        }
+        Ok(())
+    }
+
+    pub fn select_window(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.windows.len() {
+            return Err(format!("no window {index}"));
+        }
+        self.active_window = index;
+        Ok(())
+    }
+
+    pub fn cycle_window(&mut self, forward: bool) {
+        if self.windows.is_empty() {
+            return;
+        }
+        let n = self.windows.len();
+        self.active_window = if forward {
+            (self.active_window + 1) % n
+        } else {
+            (self.active_window + n - 1) % n
+        };
+    }
+
+    pub fn rename_window(&mut self, index: usize, name: &str) -> Result<(), String> {
+        valid_name(name)?;
+        let window = self
+            .windows
+            .get_mut(index)
+            .ok_or_else(|| format!("no window {index}"))?;
+        window.name = name.to_string();
+        Ok(())
+    }
+
+    /// Toggle zoom on the active window's active pane.
+    /// Zoom is a view state: geometry is untouched, the
+    /// renderer draws the zoomed pane full-area.
+    pub fn toggle_zoom(&mut self) {
+        if let Some(window) = self.windows.get_mut(self.active_window) {
+            window.zoomed_pane = match window.zoomed_pane {
+                Some(id) if id == window.active_pane => None,
+                _ => Some(window.active_pane),
+            };
+        }
+    }
+
+    pub fn pane_count(&self) -> usize {
+        self.windows.iter().map(|w| w.layout.leaf_count()).sum()
+    }
+
+    /// Counts-and-names summary; no pane content exists at
+    /// this layer to leak.
+    pub fn summary(&self) -> String {
+        let windows: Vec<String> = self
+            .windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                format!(
+                    "{}{}:{}({} pane(s){})",
+                    if i == self.active_window { "*" } else { "" },
+                    i,
+                    w.name,
+                    w.layout.leaf_count(),
+                    if w.zoomed_pane.is_some() {
+                        ", zoomed"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .collect();
+        format!(
+            "session {}: {} window(s), {} pane(s) [{}]",
+            self.name,
+            self.windows.len(),
+            self.pane_count(),
+            windows.join(" ")
+        )
+    }
+}
+
+/// One-line description of a layout for agent/UI summaries.
+pub fn describe(node: &Node) -> String {
+    let r = node.rect();
+    format!(
+        "{} pane(s) in {}x{} at {},{}; ids {:?}",
+        node.leaf_count(),
+        r.w,
+        r.h,
+        r.x,
+        r.y,
+        node.leaf_ids()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area() -> Rect {
+        Rect::new(80, 24, 0, 0)
+    }
+
+    #[test]
+    fn parses_and_round_trips_tmux_layout() {
+        let node = parse_layout("80x24,0,0{40x24,0,0,1,39x24,41,0,2}").unwrap();
+        assert_eq!(node.leaf_ids(), vec![1, 2]);
+        let text = serialize_layout(&node);
+        let reparsed = parse_layout(&text).unwrap();
+        assert_eq!(node, reparsed);
+        // Checksum prefix is 4 hex digits and verifies.
+        assert!(text[..4].chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn nested_layout_and_checksum_tamper() {
+        let node =
+            parse_layout("80x24,0,0[80x12,0,0,1,80x11,0,13{40x11,0,13,2,39x11,41,13,3}]").unwrap();
+        assert_eq!(node.leaf_ids(), vec![1, 2, 3]);
+        let text = serialize_layout(&node);
+        let tampered = format!("0000,{}", &text[5..]);
+        assert!(parse_layout(&tampered).is_err());
+    }
+
+    #[test]
+    fn tiling_validation_catches_gaps() {
+        // 40 + border + 38 = 79, not 80: a one-cell gap.
+        assert!(parse_layout("80x24,0,0{40x24,0,0,1,38x24,41,0,2}").is_err());
+        // Overlap: second pane starts inside the first.
+        assert!(parse_layout("80x24,0,0{40x24,0,0,1,39x24,40,0,2}").is_err());
+        // Duplicate ids.
+        assert!(parse_layout("80x24,0,0{40x24,0,0,1,39x24,41,0,1}").is_err());
+        // Trailing junk.
+        assert!(parse_layout("80x24,0,0,1junk").is_err());
+    }
+
+    #[test]
+    fn presets_solve_and_tile() {
+        for preset in [
+            Preset::EvenHorizontal,
+            Preset::EvenVertical,
+            Preset::MainHorizontal,
+            Preset::MainVertical,
+            Preset::Tiled,
+        ] {
+            let node = preset_layout(preset, &[0, 1, 2, 3], area(), 0).unwrap();
+            validate_tiling(&node).unwrap();
+            assert_eq!(node.leaf_count(), 4);
+            // Round-trips through tmux text form.
+            assert_eq!(parse_layout(&serialize_layout(&node)).unwrap(), node);
+        }
+        let main = preset_layout(Preset::MainVertical, &[0, 1, 2], area(), 50).unwrap();
+        assert_eq!(main.find(0).unwrap().w, 50);
+        let even = preset_layout(Preset::EvenHorizontal, &[0, 1], area(), 0).unwrap();
+        assert_eq!(even.find(0).unwrap().w, 40);
+        assert_eq!(even.find(1).unwrap().w, 39);
+    }
+
+    #[test]
+    fn preset_refuses_slivers() {
+        let tiny = Rect::new(10, 4, 0, 0);
+        assert!(preset_layout(Preset::EvenHorizontal, &[0, 1, 2, 3, 4, 5], tiny, 0).is_err());
+        assert!(preset_layout(Preset::Tiled, &[], area(), 0).is_err());
+        assert!(preset_layout(Preset::Tiled, &[1, 1], area(), 0).is_err());
+    }
+
+    #[test]
+    fn split_kill_collapse_and_flatten() {
+        let mut root = Node::Leaf {
+            id: 0,
+            rect: area(),
+        };
+        split_pane(&mut root, 0, Dir::Horizontal, 1, 50).unwrap();
+        assert_eq!(root.leaf_ids(), vec![0, 1]);
+        // Same-axis split of a child flattens into the parent.
+        split_pane(&mut root, 1, Dir::Horizontal, 2, 50).unwrap();
+        match &root {
+            Node::Split { children, .. } => assert_eq!(children.len(), 3),
+            _ => panic!("expected split"),
+        }
+        validate_tiling(&root).unwrap();
+        kill_pane(&mut root, 1).unwrap();
+        assert_eq!(root.leaf_ids(), vec![0, 2]);
+        kill_pane(&mut root, 2).unwrap();
+        assert!(matches!(root, Node::Leaf { id: 0, .. }));
+        assert!(kill_pane(&mut root, 0).is_err());
+    }
+
+    #[test]
+    fn swap_rotate_focus_resize() {
+        let mut root = preset_layout(Preset::Tiled, &[0, 1, 2, 3], area(), 0).unwrap();
+        assert_eq!(focus_neighbour(&root, 0, FocusDir::Right), Some(1));
+        assert_eq!(focus_neighbour(&root, 0, FocusDir::Down), Some(2));
+        assert_eq!(focus_neighbour(&root, 0, FocusDir::Left), None);
+        swap_panes(&mut root, 0, 3).unwrap();
+        assert_eq!(root.leaf_ids(), vec![3, 1, 2, 0]);
+        rotate_panes(&mut root, true);
+        assert_eq!(root.leaf_ids(), vec![0, 3, 1, 2]);
+        let before = root.find(0).unwrap().w;
+        resize_pane(&mut root, 0, FocusDir::Right, 5).unwrap();
+        assert_eq!(root.find(0).unwrap().w, before + 5);
+        validate_tiling(&root).unwrap();
+        assert!(resize_pane(&mut root, 0, FocusDir::Left, 5).is_err());
+    }
+
+    #[test]
+    fn relayout_preserves_ratios() {
+        let mut root = parse_layout("80x24,0,0{60x24,0,0,1,19x24,61,0,2}").unwrap();
+        relayout(&mut root, Rect::new(40, 12, 0, 0)).unwrap();
+        validate_tiling(&root).unwrap();
+        let w1 = root.find(1).unwrap().w;
+        let w2 = root.find(2).unwrap().w;
+        assert!(w1 > w2 * 2, "ratio roughly kept: {w1} vs {w2}");
+        assert_eq!(w1 + 1 + w2, 40);
+    }
+
+    #[test]
+    fn pane_at_hit_testing() {
+        let root = preset_layout(Preset::EvenHorizontal, &[0, 1], area(), 0).unwrap();
+        assert_eq!(root.pane_at(0, 0), Some(0));
+        assert_eq!(root.pane_at(79, 23), Some(1));
+        assert_eq!(root.pane_at(40, 0), None); // the border
+    }
+
+    #[test]
+    fn session_model() {
+        let mut session = Session::new("work", area()).unwrap();
+        session.new_window("logs", area()).unwrap();
+        assert_eq!(session.active_window, 1);
+        session.cycle_window(true);
+        assert_eq!(session.active_window, 0);
+        session.toggle_zoom();
+        assert_eq!(session.windows[0].zoomed_pane, Some(0));
+        session.toggle_zoom();
+        assert_eq!(session.windows[0].zoomed_pane, None);
+        assert!(session.rename_window(0, "bad:name").is_err());
+        assert!(Session::new("-evil", area()).is_err());
+        session.kill_window(1).unwrap();
+        assert!(session.kill_window(0).is_err());
+        assert!(session.summary().contains("work"));
+    }
+
+    #[test]
+    fn bounds_enforced() {
+        assert!(parse_layout(&"8".repeat(MAX_LAYOUT_BYTES + 1)).is_err());
+        let deep = format!("{}80x24,0,0,1{}", "80x24,0,0{".repeat(20), "}".repeat(20));
+        assert!(parse_layout(&deep).is_err());
+        let mut root = Node::Leaf {
+            id: 0,
+            rect: area(),
+        };
+        assert!(split_pane(&mut root, 0, Dir::Horizontal, 0, 50).is_err()); // dup id
+        assert!(split_pane(&mut root, 0, Dir::Horizontal, 1, 1).is_err()); // percent
+        assert!(split_pane(&mut root, 9, Dir::Horizontal, 1, 50).is_err()); // no pane
+    }
+}

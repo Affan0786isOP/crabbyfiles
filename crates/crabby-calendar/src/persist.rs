@@ -41,6 +41,7 @@ use crate::model::{
     Calendar, CalendarStore, Event, EventStatus, Reminder, ReminderAction, ReminderRepeat,
     ReminderTrigger,
 };
+use crate::scheduling::HoldBook;
 use crate::vtimezone::VTimeZone;
 use std::collections::HashMap;
 
@@ -148,17 +149,45 @@ pub struct CalDavMeta {
     pub last_error: String,
     /// Serialized `SyncSession` (ETags, dirty flags, token).
     pub sync_session: String,
+    /// Leap-19: HTTP auth mode (`auto`/`basic`/`digest`/
+    /// `bearer`, see `crate::dav_auth::AuthMode`). Empty in
+    /// stores written before it existed = auto. The secret
+    /// itself is still never persisted.
+    pub auth_mode: String,
+    /// Leap-22 Microsoft Graph delta state: account,
+    /// Graph calendar id, `@odata.deltaLink` and its fixed
+    /// window. The delta link is an opaque sync cursor, not
+    /// a credential; the access token is never persisted.
+    pub graph_account: String,
+    pub graph_calendar_id: String,
+    pub graph_local_calendar_id: String,
+    pub graph_delta_link: String,
+    pub graph_window_start_unix: i64,
+    pub graph_window_end_unix: i64,
+    /// Leap-22 serialized `GraphWriteQueue` (pending GUI
+    /// create/update/delete writes awaiting replay).
+    pub graph_pending_writes: String,
 }
 
 /// Store-level settings persisted alongside calendars/events:
 /// week start, reminder delivery state, CalDAV config.
 /// Older store files without meta records load with defaults.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StoreMeta {
     pub week_start: Weekday,
     /// Serialized `ReminderEngine` state.
     pub reminder_state: String,
     pub caldav: Option<CalDavMeta>,
+    /// Leap-15: serialized `VAVAILABILITY` documents (RFC 7953
+    /// ICS text via `write_vavailability_ics`); empty when the
+    /// user has none. Stored as ICS so the store and the wire
+    /// format cannot drift.
+    pub availability_ics: String,
+    /// Tentative scheduling holds (swoop): persisted so a
+    /// pencilled-in time survives restarts; expiry applies
+    /// on read. Empty book writes no record (old files load
+    /// with an empty book).
+    pub holds: HoldBook,
 }
 
 impl Default for StoreMeta {
@@ -167,6 +196,8 @@ impl Default for StoreMeta {
             week_start: Weekday::Mon,
             reminder_state: String::new(),
             caldav: None,
+            availability_ics: String::new(),
+            holds: HoldBook::new(),
         }
     }
 }
@@ -227,6 +258,18 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
         "meta-week-start\t{}\n",
         weekday_name(meta.week_start)
     ));
+    if !meta.availability_ics.is_empty() {
+        out.push_str(&format!(
+            "meta-availability\t{}\n",
+            escape(&meta.availability_ics)
+        ));
+    }
+    if !meta.holds.holds().is_empty() {
+        out.push_str(&format!(
+            "meta-holds\t{}\n",
+            escape(&meta.holds.serialize())
+        ));
+    }
     if !meta.reminder_state.is_empty() {
         out.push_str(&format!(
             "meta-reminders\t{}\n",
@@ -250,6 +293,26 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             out.push_str(&format!(
                 "meta-caldav-session\t{}\n",
                 escape(&c.sync_session)
+            ));
+        }
+        if !c.auth_mode.is_empty() && c.auth_mode != "auto" {
+            out.push_str(&format!("meta-caldav-auth\t{}\n", escape(&c.auth_mode)));
+        }
+        if !c.graph_delta_link.is_empty() {
+            out.push_str(&format!(
+                "meta-graph-delta\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                escape(&c.graph_account),
+                escape(&c.graph_calendar_id),
+                escape(&c.graph_local_calendar_id),
+                escape(&c.graph_delta_link),
+                c.graph_window_start_unix,
+                c.graph_window_end_unix,
+            ));
+        }
+        if !c.graph_pending_writes.is_empty() {
+            out.push_str(&format!(
+                "meta-graph-pending\t{}\n",
+                escape(&c.graph_pending_writes)
             ));
         }
     }
@@ -423,6 +486,14 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
                 escape(attendee)
             ));
         }
+        for (address, partstat) in &event.attendee_partstats {
+            out.push_str(&format!(
+                "attendee-state\t{}\t{}\t{}\n",
+                escape(&event.id),
+                escape(address),
+                escape(partstat)
+            ));
+        }
     }
     out
 }
@@ -526,6 +597,16 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 meta.week_start = parse_weekday(fields[1])
                     .ok_or_else(|| at(fmt_err(format!("bad week start {:?}", fields[1]))))?;
             }
+            "meta-availability" if fields.len() == 2 => {
+                meta.availability_ics = unescape(fields[1]).map_err(&at)?;
+            }
+            "meta-holds" if fields.len() == 2 => {
+                if !meta.holds.holds().is_empty() {
+                    return Err(at(fmt_err("duplicate meta-holds record")));
+                }
+                meta.holds = HoldBook::parse(&unescape(fields[1]).map_err(&at)?)
+                    .map_err(|e| at(fmt_err(e)))?;
+            }
             "meta-reminders" if fields.len() == 2 => {
                 meta.reminder_state = unescape(fields[1]).map_err(&at)?;
             }
@@ -542,14 +623,47 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                         Some(parse_i64(fields[6], "last sync").map_err(&at)?)
                     },
                     last_error: unescape(fields[7]).map_err(&at)?,
-                    sync_session: String::new(),
+                    ..CalDavMeta::default()
                 });
+            }
+            "meta-caldav-auth" if fields.len() == 2 => {
+                let mode = unescape(fields[1]).map_err(&at)?;
+                match &mut meta.caldav {
+                    Some(c) => c.auth_mode = mode,
+                    None => return Err(at(fmt_err("caldav auth record without caldav config"))),
+                }
             }
             "meta-caldav-session" if fields.len() == 2 => {
                 let session = unescape(fields[1]).map_err(&at)?;
                 match &mut meta.caldav {
                     Some(c) => c.sync_session = session,
                     None => return Err(at(fmt_err("caldav session record without caldav config"))),
+                }
+            }
+            "meta-graph-delta" if fields.len() == 7 => {
+                let account = unescape(fields[1]).map_err(&at)?;
+                let calendar_id = unescape(fields[2]).map_err(&at)?;
+                let local_id = unescape(fields[3]).map_err(&at)?;
+                let link = unescape(fields[4]).map_err(&at)?;
+                let window_start = parse_i64(fields[5], "graph window start").map_err(&at)?;
+                let window_end = parse_i64(fields[6], "graph window end").map_err(&at)?;
+                match &mut meta.caldav {
+                    Some(c) => {
+                        c.graph_account = account;
+                        c.graph_calendar_id = calendar_id;
+                        c.graph_local_calendar_id = local_id;
+                        c.graph_delta_link = link;
+                        c.graph_window_start_unix = window_start;
+                        c.graph_window_end_unix = window_end;
+                    }
+                    None => return Err(at(fmt_err("graph delta record without account config"))),
+                }
+            }
+            "meta-graph-pending" if fields.len() == 2 => {
+                let pending = unescape(fields[1]).map_err(&at)?;
+                match &mut meta.caldav {
+                    Some(c) => c.graph_pending_writes = pending,
+                    None => return Err(at(fmt_err("graph pending record without account config"))),
                 }
             }
             "vtimezone" if fields.len() == 3 => {
@@ -647,6 +761,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     rdates: Vec::new(),
                     reminders: Vec::new(),
                     attendees: Vec::new(),
+                    attendee_partstats: Vec::new(),
                     uid: id.clone(),
                     recurrence_id: None,
                     recurrence_id_timezone: TimeZone::floating(),
@@ -823,6 +938,15 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     .unwrap()
                     .attendees
                     .push(attendee);
+            }
+            "attendee-state" if fields.len() == 4 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let address = unescape(fields[2]).map_err(&at)?;
+                let partstat = unescape(fields[3]).map_err(&at)?;
+                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                if event.attendee_partstats.len() < 5_000 {
+                    event.attendee_partstats.push((address, partstat));
+                }
             }
             other => {
                 return Err(at(fmt_err(format!(
@@ -1495,7 +1619,27 @@ mod tests {
                 last_sync_unix: Some(1_797_422_400),
                 last_error: String::new(),
                 sync_session: "crabby-caldav-sync\tv1\nfailures\t0\n".into(),
+                auth_mode: "digest".into(),
+                graph_account: "ada@outlook.com".into(),
+                graph_calendar_id: "c1".into(),
+                graph_local_calendar_id: "personal".into(),
+                graph_delta_link:
+                    "https://graph.microsoft.com/v1.0/me/calendars/c1/calendarView/delta?$deltatoken=x"
+                        .into(),
+                graph_window_start_unix: 1_797_000_000,
+                graph_window_end_unix: 1_807_000_000,
+                graph_pending_writes: "delete\tgraph:a\ta\tA\n".into(),
             }),
+            availability_ics: "BEGIN:VAVAILABILITY\r\nUID:a1\r\nEND:VAVAILABILITY\r\n".into(),
+            holds: {
+                let mut book = HoldBook::new();
+                book.place("Planning", "org@example.com", vec!["a@example.com".into()],
+                    crate::datetime::DateTime::from_epoch_seconds_utc(1_800_000_000),
+                    crate::datetime::DateTime::from_epoch_seconds_utc(1_800_003_600),
+                    crate::datetime::DateTime::from_epoch_seconds_utc(1_799_900_000),
+                    crate::datetime::DateTime::from_epoch_seconds_utc(1_800_100_000)).unwrap();
+                book
+            },
         };
         let (back, back_meta) =
             deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();
@@ -1511,6 +1655,17 @@ mod tests {
         // Session without config is corruption, not a default.
         let orphan = format!("{HEADER}\nmeta-caldav-session\tx\n");
         assert!(deserialize_store_with_meta(&orphan).is_err());
+        // Corrupt / duplicated holds records are format errors.
+        let with_holds = serialize_store_with_meta(&store, &meta);
+        assert!(with_holds.contains("meta-holds\t"));
+        let corrupt = with_holds.replace("crabby-holds v1", "crabby-holds v9");
+        assert!(deserialize_store_with_meta(&corrupt).is_err());
+        let holds_line = with_holds
+            .lines()
+            .find(|l| l.starts_with("meta-holds"))
+            .unwrap()
+            .to_string();
+        assert!(deserialize_store_with_meta(&format!("{with_holds}{holds_line}\n")).is_err());
     }
 
     #[test]

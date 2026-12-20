@@ -387,16 +387,16 @@ pub fn estimate_plan(plan: &RestorePlan, unmatched: Vec<String>) -> RestoreEstim
         match a.kind {
             RestoreActionKind::Copy => {
                 est.files_to_write += 1;
-                est.bytes_to_write += bytes;
+                est.bytes_to_write = est.bytes_to_write.saturating_add(bytes);
             }
             RestoreActionKind::Overwrite => {
                 est.files_to_write += 1;
-                est.bytes_to_write += bytes;
+                est.bytes_to_write = est.bytes_to_write.saturating_add(bytes);
                 est.overwrites += 1;
             }
             RestoreActionKind::Rename => {
                 est.files_to_write += 1;
-                est.bytes_to_write += bytes;
+                est.bytes_to_write = est.bytes_to_write.saturating_add(bytes);
                 est.renamed += 1;
             }
             RestoreActionKind::Skip => est.skipped_identical_or_existing += 1,
@@ -582,6 +582,8 @@ mod tests {
             schedule: crate::Schedule::Manual,
             retention: crate::Retention::default(),
             excludes: vec![],
+            orchestration: Default::default(),
+            signing_key_file: None,
             enabled: true,
         };
         let report = crate::run_backup(&job, 1_700_000_000).unwrap();

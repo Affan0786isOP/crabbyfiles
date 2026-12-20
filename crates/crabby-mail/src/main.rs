@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -53,6 +53,493 @@ const LIST_W: f32 = 376.0;
 /// Density-scaled (was const 78.0 at 100%).
 fn row_h() -> f32 {
     78.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
+
+/// CardDAV sidecars (Chunk 3): address book as vCards, planner
+/// state, and server+username. The password is never written.
+fn load_carddav_sidecars(book: &mut AddressBook, state: &mut CardDavState, gui: &mut CardDavGui) {
+    let dir = app_data_dir();
+    if let Ok(text) = std::fs::read_to_string(dir.join("carddav-addressbook.vcf")) {
+        let (contacts, _report) = parse_vcards(&text);
+        for contact in contacts {
+            let _ = book.add(contact, now_unix());
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("carddav-state.txt")) {
+        if let Ok(parsed) = CardDavState::parse(&text) {
+            *state = parsed;
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("carddav-server.txt")) {
+        let mut lines = text.lines();
+        if let Some(server) = lines.next() {
+            if gui.server.is_empty() {
+                gui.server = server.to_string();
+            }
+        }
+        if let Some(username) = lines.next() {
+            if gui.username.is_empty() {
+                gui.username = username.to_string();
+            }
+        }
+    }
+}
+
+fn save_carddav_sidecars(
+    book: &AddressBook,
+    state: &CardDavState,
+    gui: &CardDavGui,
+) -> Result<(), String> {
+    let dir = app_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let write_atomic = |name: &str, text: &str| -> Result<(), String> {
+        let tmp = dir.join(format!("{name}.tmp"));
+        std::fs::write(&tmp, text).map_err(|e| format!("cannot write {name}: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("cannot save {name}: {e}"))
+    };
+    write_atomic("carddav-addressbook.vcf", &write_vcards(&book.contacts))?;
+    write_atomic("carddav-state.txt", &state.serialize())?;
+    write_atomic(
+        "carddav-server.txt",
+        &format!("{}\n{}\n", gui.server.trim(), gui.username.trim()),
+    )
+}
+
+/// One CardDAV round on the worker thread: dial, discover
+/// when needed, sync. TLS via the foundation client (system
+/// roots); plain TCP only for loopback endpoints, which the
+/// credential check has already gated.
+fn run_carddav_round(
+    endpoint: DavEndpoint,
+    auth: DavAuth,
+    book: &mut AddressBook,
+    state: &mut CardDavState,
+    options: CardDavPlanOptions,
+) -> Result<CardDavSyncRoundReport, String> {
+    fn round<S: std::io::Read + std::io::Write>(
+        stream: S,
+        endpoint: DavEndpoint,
+        auth: DavAuth,
+        book: &mut AddressBook,
+        state: &mut CardDavState,
+        options: CardDavPlanOptions,
+    ) -> Result<CardDavSyncRoundReport, String> {
+        let mut session = CardDavSession::new(stream, endpoint, auth).map_err(|e| e.to_string())?;
+        if state.collection_href.trim().is_empty() {
+            let discovery = session.discover("").map_err(|e| e.to_string())?;
+            let collection = discovery
+                .collections
+                .iter()
+                .find(|c| c.is_addressbook)
+                .or_else(|| discovery.collections.first())
+                .ok_or_else(|| "server reported no address book collection".to_string())?;
+            *state = CardDavState::new(collection.href.clone());
+        }
+        session
+            .sync_round(book, state, options, now_unix())
+            .map_err(|e| e.to_string())
+    }
+    if endpoint.secure {
+        let roots = foundation::tls_client::RootStore::system_cached()
+            .map_err(|e| format!("loading system trust roots: {e}"))?;
+        let mut cfg = foundation::tls_client::TlsConnectConfig::new(roots);
+        cfg.alpn = Vec::new();
+        cfg.timeout = Some(Duration::from_secs(30));
+        let host = endpoint.host.trim_matches(['[', ']']).to_string();
+        let stream = foundation::tls_client::TlsStream::connect(&host, endpoint.port, &cfg)
+            .map_err(|e| format!("connecting to {}: {e}", endpoint.host))?;
+        round(stream, endpoint, auth, book, state, options)
+    } else {
+        // Loopback only: may_send_credentials gated this.
+        let host = endpoint.host.trim_matches(['[', ']']).to_string();
+        let stream = std::net::TcpStream::connect((host.as_str(), endpoint.port))
+            .map_err(|e| format!("connecting to {}: {e}", endpoint.host))?;
+        stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
+        round(stream, endpoint, auth, book, state, options)
+    }
+}
+
+/// Load the OpenPGP keyring from the app-data dir. A missing
+/// or unreadable file is an empty keyring (the reading pane
+/// then honestly reports unknown keys), never a crash.
+fn load_keyring() -> Keyring {
+    let path = app_data_dir().join("pgp-keyring.txt");
+    let mut ring = Keyring::new();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let _ = ring.import_keyring(&text);
+    }
+    // Opt-in unlock for signing/decryption in the window: the
+    // passphrase comes from the environment only (never argv,
+    // never stored). A wrong passphrase leaves keys locked and
+    // the reading pane/compose say so; it is not an error.
+    if let Ok(pass) = std::env::var("CRABBY_PGP_PASSPHRASE") {
+        if !pass.is_empty() {
+            for key in &mut ring.keys {
+                if key.has_secret() {
+                    let _ = unlock_key(key, pass.as_bytes());
+                }
+            }
+        }
+    }
+    ring
+}
+
+/// Persist the keyring next to the mailbox. Refuses to write
+/// an unlocked secret unprotected (`export_keyring(false)`),
+/// writes via a temp file + rename, and tightens permissions
+/// on Unix. Callers lock/protect before saving.
+fn save_keyring(ring: &Keyring) -> Result<std::path::PathBuf, String> {
+    let dir = app_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let text = ring
+        .export_keyring(false)
+        .map_err(|e| format!("refusing to save keyring: {e}"))?;
+    let path = dir.join("pgp-keyring.txt");
+    let tmp = dir.join("pgp-keyring.txt.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Autocrypt peer state (Leap-16) next to the keyring.
+fn load_autocrypt_peers() -> AutocryptPeers {
+    let path = app_data_dir().join("autocrypt-peers.txt");
+    std::fs::read_to_string(&path)
+        .map(|t| AutocryptPeers::deserialize(&t))
+        .unwrap_or_default()
+}
+
+/// Leap-17 own mutual-preference toggle, persisted next to
+/// the peer state. Default off (nopref).
+fn load_autocrypt_preference() -> AutocryptPreference {
+    let path = app_data_dir().join("autocrypt-preference.txt");
+    std::fs::read_to_string(&path)
+        .map(|t| AutocryptPreference::deserialize(&t))
+        .unwrap_or_default()
+}
+
+fn save_autocrypt_preference(pref: AutocryptPreference) {
+    let dir = app_data_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let tmp = dir.join("autocrypt-preference.txt.tmp");
+        if std::fs::write(&tmp, pref.serialize()).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join("autocrypt-preference.txt"));
+        }
+    }
+}
+
+/// Leap-17 harvest watermark: already-processed Autocrypt
+/// headers are skipped on later receipt sweeps.
+fn load_harvest_watermark() -> HarvestWatermark {
+    let path = app_data_dir().join("autocrypt-harvest-watermark.txt");
+    std::fs::read_to_string(&path)
+        .map(|t| HarvestWatermark::deserialize(&t))
+        .unwrap_or_default()
+}
+
+fn save_harvest_watermark(watermark: &HarvestWatermark) {
+    let dir = app_data_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let tmp = dir.join("autocrypt-harvest-watermark.txt.tmp");
+        if std::fs::write(&tmp, watermark.serialize()).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join("autocrypt-harvest-watermark.txt"));
+        }
+    }
+}
+
+/// Leap-18 verification provenance next to the keyring.
+fn load_trust_records() -> TrustRecords {
+    std::fs::read_to_string(app_data_dir().join("pgp-trust-records.txt"))
+        .map(|text| TrustRecords::deserialize(&text))
+        .unwrap_or_default()
+}
+
+fn save_trust_records(records: &TrustRecords) -> Result<(), String> {
+    let dir = app_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join("pgp-trust-records.txt.tmp");
+    std::fs::write(&tmp, records.serialize()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join("pgp-trust-records.txt")).map_err(|e| e.to_string())
+}
+
+/// Leap-18 shared Calendar -> Mail handoff inbox:
+/// `CRABBY_ITIP_HANDOFF_DIR` when set, else a `crabby-handoff`
+/// sibling of this app's data dir (Calendar computes the
+/// same sibling from its own data dir, so both apps meet
+/// there without sharing a crate or a store format).
+fn itip_handoff_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("CRABBY_ITIP_HANDOFF_DIR") {
+        if !dir.is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    let data = app_data_dir();
+    match data.parent() {
+        Some(parent) => parent.join("crabby-handoff"),
+        None => data.join("crabby-handoff"),
+    }
+}
+
+/// Legacy single-file handoff (Leap-17): still read so an
+/// older Calendar build's reply is not stranded.
+/// `CRABBY_ITIP_HANDOFF` when set, else `itip-reply.handoff`
+/// in the Mail app-data dir.
+fn itip_handoff_path() -> std::path::PathBuf {
+    std::env::var("CRABBY_ITIP_HANDOFF")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| app_data_dir().join("itip-reply.handoff"))
+}
+
+/// Leap-17: consume a Calendar iTIP `ReadyToQueue` handoff
+/// into the Outbox from the command line:
+/// `crabby-mail --queue-itip-reply <handoff-file>` reviews
+/// and queues nothing; adding `--confirm-itip-queue` is the
+/// explicit Mail-side confirmation that queues it (sending
+/// still waits for SMTP acceptance on the next sync).
+fn itip_cli(args: &[String]) -> Option<i32> {
+    if args.first().map(|s| s.as_str()) != Some("--queue-itip-reply") {
+        return None;
+    }
+    let confirmed = args.iter().any(|a| a == "--confirm-itip-queue");
+    let result: Result<String, String> = (|| {
+        let file = args
+            .get(1)
+            .filter(|a| !a.starts_with("--"))
+            .ok_or("usage: --queue-itip-reply <handoff-file> [--confirm-itip-queue]")?;
+        let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+        let request = parse_itip_handoff(&text)?;
+        let store_path = store_path_in(&app_data_dir());
+        let (mut store, _note) = load_or_seed(&store_path, || demo_mailbox(now_unix()));
+        let account = store
+            .active_account()
+            .or_else(|| store.accounts.first())
+            .cloned()
+            .ok_or("no mail account exists to queue the scheduling reply from")?;
+        if !account_is_configured(Some(&account)) {
+            return Err(format!(
+                "scheduling reply is ready but NOT queued: account {} is not configured in Crabby Mail. Configure it, then re-run with --confirm-itip-queue.",
+                account.email
+            ));
+        }
+        request.validate(&account.email)?;
+        if !confirmed {
+            return Ok(format!(
+                "Scheduling reply ({}) for event {} to {} is ready to queue. Nothing was queued or sent. Re-run with --confirm-itip-queue to queue it in the Outbox.",
+                request.method.to_ascii_uppercase(),
+                request.uid,
+                request.to
+            ));
+        }
+        let from = Address::new(Some(&account.display_name), &account.email);
+        let outcome = queue_itip_reply(&mut store, &account.id, from, &request, true, now_unix())?;
+        store
+            .save_to_path(&store_path)
+            .map_err(|e| format!("queued in memory but could not save store: {e}"))?;
+        Ok(outcome.detail)
+    })();
+    match result {
+        Ok(out) => {
+            println!("{out}");
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("crabby-mail: {e}");
+            Some(2)
+        }
+    }
+}
+
+fn save_autocrypt_peers(peers: &AutocryptPeers) {
+    let dir = app_data_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let tmp = dir.join("autocrypt-peers.txt.tmp");
+        if std::fs::write(&tmp, peers.serialize()).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join("autocrypt-peers.txt"));
+        }
+    }
+}
+
+/// OpenPGP key management from the command line (Leap-15;
+/// the key dialog landed in Leap-16, the CLI remains for
+/// scripting): no hand-editing
+/// `pgp-keyring.txt`. Passphrases come from
+/// `CRABBY_PGP_PASSPHRASE` only, never argv. Returns
+/// `Some(exit_code)` when a `--pgp-*` command ran.
+fn pgp_cli(args: &[String]) -> Option<i32> {
+    let cmd = args.first().map(|s| s.as_str())?;
+    if !cmd.starts_with("--pgp-") {
+        return None;
+    }
+    let now = now_unix().max(0) as u32;
+    let mut ring = Keyring::new();
+    let path = app_data_dir().join("pgp-keyring.txt");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Err(e) = ring.import_keyring(&text) {
+            eprintln!("crabby-mail: existing keyring unreadable: {e}");
+            return Some(2);
+        }
+    }
+    let passphrase = std::env::var("CRABBY_PGP_PASSPHRASE").unwrap_or_default();
+    let result: Result<String, String> = (|| {
+        match cmd {
+            "--pgp-list" => {
+                if ring.keys.is_empty() {
+                    return Ok("OpenPGP keyring is empty. Generate one with:\n  CRABBY_PGP_PASSPHRASE=... crabby-mail --pgp-generate \"Your Name\" you@example.com".into());
+                }
+                let mut out = String::new();
+                let records = load_trust_records();
+                for key in &ring.keys {
+                    out.push_str(&key_summary(key, now));
+                    let eff = effective_trust(key, &records, now);
+                    out.push_str(&format!("\n  trust: {} - {}", eff.label, eff.detail));
+                    out.push_str(&format!("\n  {}", fingerprint_grouped(&key.primary.fingerprint)));
+                    out.push('\n');
+                }
+                Ok(out.trim_end().to_string())
+            }
+            "--pgp-generate" => {
+                let (name, email) = match (args.get(1), args.get(2)) {
+                    (Some(n), Some(e)) => (n.clone(), e.clone()),
+                    _ => return Err("usage: --pgp-generate \"Your Name\" you@example.com (passphrase via CRABBY_PGP_PASSPHRASE)".into()),
+                };
+                if passphrase.is_empty() {
+                    return Err("set CRABBY_PGP_PASSPHRASE first: generated secret keys are never stored unprotected".into());
+                }
+                let mut key = generate_key(&name, &email, now, 0).map_err(|e| e.to_string())?;
+                protect_key(&mut key, passphrase.as_bytes()).map_err(|e| e.to_string())?;
+                let fpr = fingerprint_grouped(&key.primary.fingerprint);
+                ring.keys.push(key);
+                let saved = save_keyring(&ring)?;
+                Ok(format!("generated OpenPGP key {fpr} for {email}; keyring saved to {}", saved.display()))
+            }
+            "--pgp-import" => {
+                let Some(file) = args.get(1) else {
+                    return Err("usage: --pgp-import <key-file.asc>".into());
+                };
+                let data = std::fs::read(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+                let report = ring.import(&data).map_err(|e| e.to_string())?;
+                let saved = save_keyring(&ring)?;
+                Ok(format!(
+                    "imported OpenPGP key(s): {} added, {} updated; keyring saved to {} (trust unchanged: verify fingerprints out of band, then --pgp-trust)",
+                    report.added,
+                    report.updated,
+                    saved.display()
+                ))
+            }
+            "--pgp-export" => {
+                let Some(want) = args.get(1) else {
+                    return Err("usage: --pgp-export <fingerprint-or-email>".into());
+                };
+                let key = ring
+                    .by_fingerprint(want)
+                    .or_else(|| ring.by_email(want).into_iter().next())
+                    .ok_or_else(|| format!("no OpenPGP key matches {want}"))?;
+                Ok(export_public_key(key).trim_end().to_string())
+            }
+            "--pgp-trust" => {
+                let (Some(want), Some(label)) = (args.get(1), args.get(2)) else {
+                    return Err("usage: --pgp-trust <fingerprint> verified --pgp-confirm-fingerprint <full-fingerprint-checked-out-of-band> | unverified | revoked".into());
+                };
+                let trust = match label.as_str() {
+                    "verified" => KeyTrust::Verified,
+                    "unverified" | "unknown" => KeyTrust::Unknown,
+                    "revoked" => KeyTrust::Revoked,
+                    other => return Err(format!("unknown trust label {other:?}")),
+                };
+                let fingerprint = ring
+                    .by_fingerprint(want)
+                    .map(|k| k.fingerprint_hex())
+                    .ok_or_else(|| format!("no OpenPGP key with fingerprint {want}"))?;
+                let has_secret = ring
+                    .by_fingerprint(&fingerprint)
+                    .map(|k| k.has_secret())
+                    .unwrap_or(false);
+                if has_secret && trust != KeyTrust::Revoked {
+                    return Err("that is an own key (secret held); trust stays 'own'".into());
+                }
+                // Leap-18: the CLI gets the same ceremony gate
+                // as the dialog - verifying requires re-typing
+                // the full fingerprint checked out of band,
+                // and records provenance.
+                let mut records = load_trust_records();
+                if trust == KeyTrust::Verified {
+                    let confirm = args
+                        .iter()
+                        .position(|a| a == "--pgp-confirm-fingerprint")
+                        .and_then(|i| args.get(i + 1))
+                        .ok_or(
+                            "verifying needs --pgp-confirm-fingerprint <full fingerprint you checked out of band>; a key ID is not enough",
+                        )?;
+                    let row = key_rows(&ring, now)
+                        .into_iter()
+                        .find(|r| r.fingerprint == fingerprint)
+                        .ok_or("key vanished")?;
+                    let mut ceremony = VerifyCeremony::open(&row)?;
+                    ceremony.push_text(confirm);
+                    ceremony.acknowledged = true;
+                    ceremony.check(&row)?;
+                    records.upsert(TrustRecord {
+                        fingerprint: row.fingerprint.clone(),
+                        verified_unix: now as i64,
+                        method: VerificationMethod::OtherOutOfBand,
+                        user_id: row.user_id.clone(),
+                        emails: row.emails.clone(),
+                    });
+                } else {
+                    records.remove(&fingerprint);
+                }
+                if let Some(key) = ring.by_fingerprint_mut(&fingerprint) {
+                    key.trust = trust;
+                }
+                save_trust_records(&records)
+                    .map_err(|e| format!("trust records not saved: {e}"))?;
+                let saved = save_keyring(&ring)?;
+                Ok(format!("trust updated; keyring saved to {}", saved.display()))
+            }
+            "--pgp-remove" => {
+                let Some(want) = args.get(1) else {
+                    return Err("usage: --pgp-remove <fingerprint>".into());
+                };
+                let fingerprint = ring
+                    .by_fingerprint(want)
+                    .map(|k| k.fingerprint_hex());
+                if !ring.remove(want) {
+                    return Err(format!("no OpenPGP key with fingerprint {want}"));
+                }
+                if let Some(fingerprint) = fingerprint {
+                    let mut records = load_trust_records();
+                    records.remove(&fingerprint);
+                    let _ = save_trust_records(&records);
+                }
+                let saved = save_keyring(&ring)?;
+                Ok(format!("key removed; keyring saved to {}", saved.display()))
+            }
+            other => Err(format!(
+                "unknown OpenPGP command {other:?} (--pgp-list|--pgp-generate|--pgp-import|--pgp-export|--pgp-trust|--pgp-remove)"
+            )),
+        }
+    })();
+    match result {
+        Ok(out) => {
+            println!("{out}");
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("crabby-mail: {e}");
+            Some(2)
+        }
+    }
 }
 
 fn now_unix() -> i64 {
@@ -202,12 +689,65 @@ enum Filter {
 
 struct ComposeState {
     draft: ComposeDraft,
+    /// OpenPGP toggles (Leap-15): sign with the own key /
+    /// encrypt to every recipient's key at queue time.
+    pgp_sign: bool,
+    pgp_encrypt: bool,
+    /// Leap-16: PGP/MIME multipart (default) vs inline armor.
+    pgp_mode: ComposePgpMode,
     /// 0 = To, 1 = Cc, 2 = Bcc, 3 = Subject, 4 = Body,
     /// 5 = attach-a-file path.
     field: usize,
     attach_path: String,
     note: String,
 }
+
+/// CardDAV contacts-sync dialog state (Chunk 3). The
+/// password is session-only: never persisted, never shown
+/// in the semantics tree. Server + username persist in a
+/// sidecar; the address book and sync state persist as
+/// vCards + the planner state file.
+struct CardDavGui {
+    server: String,
+    username: String,
+    password: String,
+    /// 0 = server, 1 = username, 2 = password.
+    field: usize,
+    allow_deletes: bool,
+    model: CardDavSyncModel,
+    notice: String,
+    /// Sidecars loaded once per session (persist mode), so a
+    /// pre-populated address book never skips state/server.
+    loaded: bool,
+}
+
+impl Default for CardDavGui {
+    fn default() -> Self {
+        CardDavGui {
+            server: String::new(),
+            username: String::new(),
+            password: String::new(),
+            field: 0,
+            allow_deletes: false,
+            model: CardDavSyncModel {
+                status: "Not synced yet this session.".into(),
+                rows: Vec::new(),
+                selected: 0,
+            },
+            notice: String::new(),
+            loaded: false,
+        }
+    }
+}
+
+/// Result of a background CardDAV round: updated book +
+/// state + report, or the honest failure. Credentials never
+/// travel back.
+type CardDavResult = (
+    AddressBook,
+    CardDavState,
+    Result<CardDavSyncRoundReport, String>,
+);
 
 struct SetupState {
     form: AccountSetupForm,
@@ -219,7 +759,7 @@ struct SetupState {
 }
 
 /// Result of a background OAuth sign-in: provider, email,
-/// display name, tokens, client id.
+/// display name, tokens, client id, granted scope set.
 type OAuthResult = Result<
     (
         oauth::OAuthProvider,
@@ -227,6 +767,7 @@ type OAuthResult = Result<
         String,
         oauth::TokenSet,
         String,
+        oauth::ScopeSet,
     ),
     String,
 >;
@@ -296,6 +837,43 @@ struct App {
     import_focused: bool,
     /// Last status announced to assistive technology.
     announced_status: String,
+    /// OpenPGP keyring (Leap-15), loaded from
+    /// `pgp-keyring.txt` in the app-data dir when persisting.
+    keyring: Keyring,
+    /// Message id whose decrypted/cleartext body the user
+    /// chose to reveal in the reading pane. Decrypted text
+    /// is never written back to the store.
+    pgp_revealed: Option<String>,
+    /// Cached assessment for the selected message (decrypt
+    /// once, not per frame): (message id, body hash, result).
+    pgp_cache: RefCell<Option<(String, u64, MessageSecurity)>>,
+    /// Leap-16 key-management dialog state.
+    keys_open: bool,
+    key_manager: KeyManager,
+    /// Leap-16 Autocrypt peer state (harvested on receipt).
+    autocrypt_peers: AutocryptPeers,
+    /// Leap-17 harvest watermark (skip already-processed
+    /// Autocrypt headers on receipt sweeps).
+    harvest_watermark: HarvestWatermark,
+    /// Leap-17 background WKD/keyserver fetch result:
+    /// (report or honest failure, updated keyring clone).
+    lookup_rx: Option<Receiver<(Result<KeyLookupFetchReport, String>, Keyring)>>,
+    /// Leap-18 Scheduling replies dialog (Calendar handoff
+    /// inbox): pending entries, selection, the entry armed
+    /// for the confirming second click, and its notice.
+    handoff_open: bool,
+    handoff_entries: Vec<HandoffEntry>,
+    handoff_selected: usize,
+    handoff_armed: Option<String>,
+    handoff_notice: String,
+    /// CardDAV contacts sync (Chunk 3): dialog state, the
+    /// local address book it syncs, persisted planner state,
+    /// and the background round result channel.
+    carddav_open: bool,
+    carddav: CardDavGui,
+    address_book: AddressBook,
+    carddav_state: CardDavState,
+    carddav_rx: Option<Receiver<CardDavResult>>,
 }
 
 impl App {
@@ -390,6 +968,44 @@ impl App {
             import_path: String::new(),
             import_focused: false,
             announced_status: String::new(),
+            keyring: if persist {
+                load_keyring()
+            } else {
+                Keyring::new()
+            },
+            pgp_revealed: None,
+            pgp_cache: RefCell::new(None),
+            keys_open: false,
+            key_manager: {
+                let mut mgr = KeyManager::new();
+                mgr.pager.per_page = 4;
+                if persist {
+                    mgr.own_prefer_encrypt = load_autocrypt_preference().prefer_encrypt;
+                    mgr.trust_records = load_trust_records();
+                }
+                mgr
+            },
+            autocrypt_peers: if persist {
+                load_autocrypt_peers()
+            } else {
+                AutocryptPeers::new()
+            },
+            harvest_watermark: if persist {
+                load_harvest_watermark()
+            } else {
+                HarvestWatermark::new()
+            },
+            lookup_rx: None,
+            handoff_open: false,
+            handoff_entries: Vec::new(),
+            handoff_selected: 0,
+            handoff_armed: None,
+            handoff_notice: String::new(),
+            carddav_open: false,
+            carddav: CardDavGui::default(),
+            address_book: AddressBook::new(),
+            carddav_state: CardDavState::new(""),
+            carddav_rx: None,
         }
     }
 
@@ -610,10 +1226,36 @@ impl App {
                         .first()
                         .map(|m| m.id.clone());
                 }
+                // Leap-16: harvest Autocrypt peer keys from
+                // newly received mail (stored header fields).
+                // Imported keys are unverified; failures are
+                // reported, never silently trusted.
+                let harvested = harvest_store_watermarked(
+                    &self.store.messages,
+                    &mut self.keyring,
+                    &mut self.autocrypt_peers,
+                    &mut self.harvest_watermark,
+                    now_unix().max(0) as u32,
+                );
+                let imported = harvested
+                    .iter()
+                    .filter(|h| h.action == HarvestAction::Imported)
+                    .count();
+                if self.persist && !harvested.is_empty() {
+                    let _ = save_keyring(&self.keyring);
+                    save_autocrypt_peers(&self.autocrypt_peers);
+                    save_harvest_watermark(&self.harvest_watermark);
+                }
                 let account_id = self.account_id.clone();
                 self.session
                     .finish(&self.store, &account_id, &outcome, now_unix());
                 self.status = self.session.status_line(now_unix());
+                if imported > 0 {
+                    self.status = format!(
+                        "{}; harvested {imported} Autocrypt peer key(s) (unverified)",
+                        self.status
+                    );
+                }
                 self.save();
                 if outcome.error.is_none() {
                     self.spawn_idle_watcher();
@@ -717,7 +1359,7 @@ impl App {
     /// Only completes when a client id is configured for the
     /// provider guessed from the email; otherwise the dialog
     /// says exactly what is missing instead of faking a flow.
-    fn start_oauth_sign_in(&mut self) {
+    fn start_oauth_sign_in(&mut self, scope_set: oauth::ScopeSet) {
         let Some(state) = &mut self.setup else {
             return;
         };
@@ -734,6 +1376,13 @@ impl App {
             ];
             return;
         };
+        let plan = match oauth::sign_in_plan(&provider, scope_set) {
+            Ok(plan) => plan,
+            Err(e) => {
+                state.form.errors = vec![e];
+                return;
+            }
+        };
         let Some(client_id) = oauth::client_id_from_env(&provider) else {
             state.form.errors.clear();
             state.form.notice = format!(
@@ -745,8 +1394,10 @@ impl App {
         };
         state.form.errors.clear();
         state.form.notice = format!(
-            "Opening your browser for {} sign-in; waiting for the redirect...",
-            provider.name
+            "Opening your browser for {} sign-in ({}); waiting for the redirect... {}",
+            provider.name,
+            scope_set.label(),
+            plan.notice
         );
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_thread = cancel.clone();
@@ -754,8 +1405,9 @@ impl App {
         self.oauth_rx = Some(rx);
         self.oauth_cancel = Some(cancel);
         std::thread::spawn(move || {
-            let result = complete_oauth_sign_in(
+            let result = complete_oauth_sign_in_for_scopes(
                 provider,
+                scope_set,
                 client_id.clone(),
                 Some(&email),
                 &|url| {
@@ -766,7 +1418,7 @@ impl App {
                 &cancel_thread,
                 now_unix(),
             )
-            .map(|tokens| (provider, email, display_name, tokens, client_id));
+            .map(|tokens| (provider, email, display_name, tokens, client_id, scope_set));
             let _ = tx.send(result);
         });
     }
@@ -777,7 +1429,7 @@ impl App {
             return false;
         };
         match rx.try_recv() {
-            Ok(Ok((provider, email, display_name, tokens, client_id))) => {
+            Ok(Ok((provider, email, display_name, tokens, client_id, scope_set))) => {
                 self.oauth_rx = None;
                 self.oauth_cancel = None;
                 let existing = self.account_id.clone();
@@ -841,8 +1493,10 @@ impl App {
                         self.refresh_session();
                         self.save();
                         self.status = format!(
-                            "Signed in with {}{} - syncing to verify",
-                            provider.name, note
+                            "Signed in with {} ({}){} - syncing to verify",
+                            provider.name,
+                            scope_set.label(),
+                            note
                         );
                         self.start_sync();
                     }
@@ -1672,6 +2326,9 @@ impl App {
     fn open_compose(&mut self, draft: ComposeDraft, field: usize) {
         self.compose = Some(ComposeState {
             draft,
+            pgp_sign: false,
+            pgp_encrypt: false,
+            pgp_mode: ComposePgpMode::Mime,
             field,
             attach_path: String::new(),
             note: String::new(),
@@ -1800,11 +2457,120 @@ impl App {
         }
     }
 
+    /// Apply the compose OpenPGP toggles. Leap-16: PGP/MIME
+    /// mode (default) produces an RFC 3156 multipart with
+    /// attachments inside the protected inner part; inline
+    /// mode keeps Leap-15 armor/clearsign. Returns
+    /// (body, pgp_mime_content_type). Any failure refuses to
+    /// queue: mail asked to be protected is never sent clear.
+    fn pgp_transform_draft(
+        &self,
+        state: &ComposeState,
+    ) -> Result<(String, Option<String>), String> {
+        let now = now_unix().max(0) as u32;
+        let own = self.keyring.own_signing_key(now);
+        let sign_with = if state.pgp_sign {
+            Some(own.ok_or_else(|| {
+                "OpenPGP signing needs an own unlocked key in the keyring".to_string()
+            })?)
+        } else {
+            None
+        };
+        if state.pgp_mode == ComposePgpMode::Mime {
+            let recipients = if state.pgp_encrypt {
+                let entries: Vec<String> = state
+                    .draft
+                    .to
+                    .iter()
+                    .chain(state.draft.cc.iter())
+                    .chain(state.draft.bcc.iter())
+                    .cloned()
+                    .collect();
+                Some(resolve_recipient_keys(&self.keyring, &entries, now)?)
+            } else {
+                None
+            };
+            let (content_type, body) = build_compose_pgp_mime(
+                &state.draft.body,
+                &state.draft.attachments,
+                sign_with,
+                recipients.as_deref(),
+                now,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok((body, Some(content_type)));
+        }
+        // Inline mode: attachments cannot be protected inline,
+        // so refuse rather than leak them outside the armor.
+        if state.pgp_encrypt && !state.draft.attachments.is_empty() {
+            return Err(
+                "inline PGP cannot protect attachments; switch to PGP/MIME mode (mail was not queued)"
+                    .into(),
+            );
+        }
+        if state.pgp_encrypt {
+            let entries: Vec<String> = state
+                .draft
+                .to
+                .iter()
+                .chain(state.draft.cc.iter())
+                .chain(state.draft.bcc.iter())
+                .cloned()
+                .collect();
+            let recipients = resolve_recipient_keys(&self.keyring, &entries, now)?;
+            let body = encrypt_to(
+                &recipients,
+                state.draft.body.as_bytes(),
+                sign_with,
+                &EncryptOptions {
+                    created: now,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((body, None))
+        } else {
+            let own = sign_with.expect("sign toggle checked above");
+            Ok((
+                clearsign(own, &state.draft.body, now).map_err(|e| e.to_string())?,
+                None,
+            ))
+        }
+    }
+
     /// Queue button: validate, persist as a draft, then hold
     /// for the undo-send window before it joins the Outbox.
     /// Closing the app inside the window leaves a saved draft,
     /// never a half-sent message.
     fn queue_compose(&mut self) {
+        let Some(state) = &self.compose else { return };
+        // OpenPGP transform (Leap-15) happens before queueing
+        // so what is queued/sent is exactly the armored body.
+        // Any failure refuses to queue: mail the user asked to
+        // encrypt/sign is never sent in the clear by accident.
+        if state.pgp_sign || state.pgp_encrypt {
+            match self.pgp_transform_draft(state) {
+                Ok((body, content_type)) => {
+                    if let Some(state) = &mut self.compose {
+                        state.draft.body = body;
+                        // Attachments are inside the PGP/MIME
+                        // inner part now; clearing the outer
+                        // list stops them leaking beside it.
+                        if content_type.is_some() {
+                            state.draft.attachments.clear();
+                            state.draft.attachment_names.clear();
+                        }
+                        state.draft.pgp_mime_content_type = content_type;
+                        state.pgp_sign = false;
+                        state.pgp_encrypt = false;
+                    }
+                }
+                Err(detail) => {
+                    self.status = format!("Cannot queue: {detail}");
+                    return;
+                }
+            }
+        }
         let Some(state) = &self.compose else { return };
         match state.draft.queue_outbox(now_unix()) {
             Ok(_entry) => {
@@ -1844,7 +2610,18 @@ impl App {
     /// Commit a draft to the persistent Outbox queue (after
     /// the undo window, or Send now).
     fn queue_draft_now(&mut self, draft: ComposeDraft) {
-        let outgoing = OutgoingMessage::from_draft(&draft, self.from_address(), now_unix());
+        let mut outgoing = OutgoingMessage::from_draft(&draft, self.from_address(), now_unix());
+        // Leap-16/17: distribute our public key via
+        // Autocrypt on outgoing mail when we hold an own
+        // key, carrying the user's mutual-preference toggle
+        // from the key dialog (off/nopref by default; no
+        // silent encryption expectation).
+        let now = now_unix().max(0) as u32;
+        if let Some(own) = self.keyring.own_signing_key(now) {
+            let from = self.from_address().email;
+            outgoing.autocrypt_header =
+                build_autocrypt_header(own, &from, self.key_manager.own_prefer_encrypt).ok();
+        }
         match QueuedMessage::new(
             &format!("queue-{}", draft.id),
             &self.account_id,
@@ -1886,6 +2663,520 @@ impl App {
         } else {
             self.status = "Queued in Outbox - configure an account via Account to send.".into();
         }
+    }
+
+    /// Leap-17: flip the own Autocrypt mutual-preference
+    /// toggle and persist it. This only changes the header
+    /// we send and the recommendation table; it never
+    /// auto-encrypts anything.
+    fn toggle_mutual_preference(&mut self) {
+        self.key_manager.own_prefer_encrypt = !self.key_manager.own_prefer_encrypt;
+        let pref = AutocryptPreference {
+            prefer_encrypt: self.key_manager.own_prefer_encrypt,
+        };
+        if self.persist {
+            save_autocrypt_preference(pref);
+        }
+        self.key_manager.notice = format!(
+            "Autocrypt preference: {}. Outgoing mail now carries prefer-encrypt={} with your key.",
+            pref.label(),
+            pref.header_value()
+        );
+        self.status = self.key_manager.notice.clone();
+    }
+
+    fn save_keyring_notice(&mut self) -> bool {
+        if !self.persist {
+            return true;
+        }
+        if let Err(e) = save_trust_records(&self.key_manager.trust_records) {
+            self.key_manager.notice = format!("Trust records changed in memory but not saved: {e}");
+            self.status = self.key_manager.notice.clone();
+            return false;
+        }
+        match save_keyring(&self.keyring) {
+            Ok(_) => true,
+            Err(e) => {
+                self.key_manager.notice = format!("Keyring changed in memory but not saved: {e}");
+                self.status = self.key_manager.notice.clone();
+                false
+            }
+        }
+    }
+
+    /// Leap-17 key-dialog form action (Generate / Import /
+    /// Lookup review+confirm), dispatched by the dialog's
+    /// action button and Enter.
+    fn keys_form_action(&mut self) {
+        let now = now_unix().max(0) as u32;
+        match self.key_manager.form.mode {
+            KeyFormMode::List => self.open_handoff_dialog(),
+            KeyFormMode::Generate => {
+                // Kept only to unlock the new key for this
+                // session after the protected keyring saves.
+                let passphrase = self.key_manager.form.passphrase.clone();
+                match self.key_manager.form.generate_into(&mut self.keyring, now) {
+                    Ok(fingerprint) => {
+                        if self.save_keyring_notice() {
+                            if let Some(key) = self.keyring.by_fingerprint_mut(&fingerprint) {
+                                let _ = unlock_key(key, passphrase.as_bytes());
+                            }
+                            let rows = key_rows(&self.keyring, now);
+                            if let Some(i) = rows.iter().position(|r| r.fingerprint == fingerprint)
+                            {
+                                self.key_manager.select(i, rows.len());
+                            }
+                            self.key_manager.notice = format!(
+                                "Generated own key {} (secret stored passphrase-protected, unlocked for this session). Share the public key via Export public.",
+                                fingerprint_grouped(
+                                    &self
+                                        .keyring
+                                        .by_fingerprint(&fingerprint)
+                                        .map(|k| k.primary.fingerprint)
+                                        .unwrap_or([0u8; 20])
+                                )
+                            );
+                        }
+                    }
+                    Err(e) => self.key_manager.notice = e,
+                }
+                self.status = self.key_manager.notice.clone();
+            }
+            KeyFormMode::Import => {
+                let raw = self.key_manager.form.import_path.trim().to_string();
+                if raw.is_empty() {
+                    self.key_manager.notice =
+                        "Type the path of a key file (.asc), then Import key.".into();
+                    self.status = self.key_manager.notice.clone();
+                    return;
+                }
+                let path = if let Some(rest) = raw.strip_prefix("~/") {
+                    std::env::var("HOME")
+                        .map(|h| std::path::PathBuf::from(h).join(rest))
+                        .unwrap_or_else(|_| std::path::PathBuf::from(&raw))
+                } else {
+                    std::path::PathBuf::from(&raw)
+                };
+                match std::fs::read(&path) {
+                    Ok(data) => match self
+                        .key_manager
+                        .form
+                        .import_bytes_into(&data, &mut self.keyring)
+                    {
+                        Ok(summary) => {
+                            if self.save_keyring_notice() {
+                                self.key_manager.notice = summary;
+                            }
+                        }
+                        Err(e) => self.key_manager.notice = e,
+                    },
+                    Err(e) => {
+                        self.key_manager.notice = format!("Could not read {}: {e}", path.display())
+                    }
+                }
+                self.status = self.key_manager.notice.clone();
+            }
+            KeyFormMode::Lookup => {
+                if self.lookup_rx.is_some() {
+                    self.key_manager.notice =
+                        "A key lookup is already running; wait for it to finish.".into();
+                    self.status = self.key_manager.notice.clone();
+                    return;
+                }
+                if self.key_manager.form.lookup_armed_url.is_none() {
+                    // First click only reviews: no network.
+                    match self.key_manager.form.arm_lookup() {
+                        Ok(plan) => {
+                            self.key_manager.notice = format!(
+                                "Review lookup: {} via {} would query {} - a lookup tells that server whose key you want. No request has been made. Click Confirm fetch to run it over HTTPS; the returned key is validated and imported unverified.",
+                                plan.query,
+                                plan.source.label(),
+                                plan.url
+                            );
+                        }
+                        Err(e) => self.key_manager.notice = e,
+                    }
+                    self.status = self.key_manager.notice.clone();
+                    return;
+                }
+                // Second click: confirmed fetch on a worker
+                // thread (WKD advanced falls back to direct,
+                // then keyserver; other sources fetch alone).
+                let source = self.key_manager.form.lookup_source;
+                let query = self.key_manager.form.lookup_query.clone();
+                match self.key_manager.form.confirm_lookup() {
+                    Ok(_plan) => {
+                        let plans = if source == LookupSource::WkdAdvanced {
+                            plan_key_lookup_chain(&query, None, true)
+                        } else {
+                            plan_key_lookup(&query, source, None, true).map(|p| vec![p])
+                        };
+                        match plans {
+                            Ok(plans) => {
+                                let mut ring = self.keyring.clone();
+                                let (tx, rx) = channel();
+                                self.lookup_rx = Some(rx);
+                                self.key_manager.notice = format!(
+                                    "Fetching key for {query} over HTTPS (user-confirmed lookup)..."
+                                );
+                                self.status = self.key_manager.notice.clone();
+                                std::thread::spawn(move || {
+                                    let result = fetch_key_lookup_chain(
+                                        &plans,
+                                        &HttpsKeyFetchTransport,
+                                        &mut ring,
+                                        now,
+                                    );
+                                    let _ = tx.send((result, ring));
+                                });
+                            }
+                            Err(e) => {
+                                self.key_manager.notice = e;
+                                self.status = self.key_manager.notice.clone();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.key_manager.notice = e;
+                        self.status = self.key_manager.notice.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collect a finished background key lookup, if any.
+    fn poll_lookup(&mut self) -> bool {
+        let Some(rx) = &self.lookup_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((result, ring)) => {
+                self.lookup_rx = None;
+                self.key_manager.form.lookup_confirmed = false;
+                self.key_manager.form.lookup_armed_url = None;
+                match result {
+                    Ok(report) => {
+                        self.keyring = ring;
+                        if self.save_keyring_notice() {
+                            let rows = key_rows(&self.keyring, now_unix().max(0) as u32);
+                            if let Some(i) = rows
+                                .iter()
+                                .position(|r| r.fingerprint == report.fingerprint)
+                            {
+                                self.key_manager.select(i, rows.len());
+                            }
+                            self.key_manager.form.mode = KeyFormMode::List;
+                            self.key_manager.notice = report.detail;
+                        }
+                    }
+                    Err(e) => {
+                        self.key_manager.notice = e;
+                    }
+                }
+                self.status = self.key_manager.notice.clone();
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.lookup_rx = None;
+                self.key_manager.notice =
+                    "Key lookup worker stopped unexpectedly; nothing was imported.".into();
+                self.status = self.key_manager.notice.clone();
+                true
+            }
+        }
+    }
+
+    /// Leap-18: (re)scan the shared handoff inbox plus the
+    /// legacy single file. Demo/render sessions keep their
+    /// seeded entries and never read the real inbox.
+    fn refresh_handoffs(&mut self) {
+        if !self.persist {
+            return;
+        }
+        let mut files: Vec<(String, String)> = Vec::new();
+        if let Ok(read) = std::fs::read_dir(itip_handoff_dir()) {
+            let mut paths: Vec<std::path::PathBuf> = read
+                .flatten()
+                .map(|e| e.path())
+                .filter(|path| path.extension().map(|e| e == "handoff").unwrap_or(false))
+                .collect();
+            paths.sort();
+            for path in paths.into_iter().take(MAX_HANDOFF_INBOX) {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    files.push((name, text));
+                }
+            }
+        }
+        let legacy = itip_handoff_path();
+        if let Ok(text) = std::fs::read_to_string(&legacy) {
+            files.push(("itip-reply.handoff".into(), text));
+        }
+        let queued_ids: Vec<String> = self
+            .store
+            .outbox_queue
+            .iter()
+            .map(|q| q.id.clone())
+            .collect();
+        self.handoff_entries = scan_handoff_inbox(files, &self.from_address().email, &queued_ids);
+        if self.handoff_selected >= self.handoff_entries.len() {
+            self.handoff_selected = self.handoff_entries.len().saturating_sub(1);
+        }
+    }
+
+    /// Open the CardDAV dialog, loading sidecars once on
+    /// first open (persist mode only; render/demo stays in
+    /// memory). Loading merges by e-mail, so contacts already
+    /// in memory are never duplicated or skipped over.
+    fn open_carddav_dialog(&mut self) {
+        self.keys_open = false;
+        self.handoff_open = false;
+        if self.persist && !self.carddav.loaded {
+            load_carddav_sidecars(
+                &mut self.address_book,
+                &mut self.carddav_state,
+                &mut self.carddav,
+            );
+            self.carddav.loaded = true;
+        }
+        self.carddav_open = true;
+        self.carddav.notice = format!(
+            "{} local contact(s). HTTPS only (loopback http for test servers); password stays in this session. Conflicts are listed, never auto-resolved.",
+            self.address_book.contacts.len()
+        );
+        self.status = self.carddav.notice.clone();
+    }
+
+    /// Validate + start one CardDAV round on a worker thread:
+    /// dial (TLS, or plain loopback), discover when no
+    /// collection is configured, then the executor's sync
+    /// round. Deletes only when the toggle allows them.
+    fn start_carddav_sync(&mut self) {
+        if self.carddav_rx.is_some() {
+            self.carddav.notice = "CardDAV sync already running.".into();
+            return;
+        }
+        let endpoint = match DavEndpoint::parse(&self.carddav.server) {
+            Ok(e) => e,
+            Err(e) => {
+                self.carddav.notice = format!("CardDAV server: {e}");
+                self.status = self.carddav.notice.clone();
+                return;
+            }
+        };
+        if self.carddav.username.trim().is_empty() || self.carddav.password.is_empty() {
+            self.carddav.notice =
+                "Enter the CardDAV username and password (session-only) first.".into();
+            self.status = self.carddav.notice.clone();
+            return;
+        }
+        if !endpoint.may_send_credentials() {
+            self.carddav.notice =
+                "Refusing to send credentials over plaintext: use https:// (http only for loopback test servers).".into();
+            self.status = self.carddav.notice.clone();
+            return;
+        }
+        let auth = DavAuth::Basic {
+            username: self.carddav.username.trim().to_string(),
+            password: self.carddav.password.clone(),
+        };
+        let mut book = std::mem::replace(&mut self.address_book, AddressBook::new());
+        let mut state = std::mem::replace(&mut self.carddav_state, CardDavState::new(""));
+        let options = CardDavPlanOptions {
+            allow_deletes: self.carddav.allow_deletes,
+            full_listing: false,
+        };
+        let (tx, rx) = channel();
+        self.carddav_rx = Some(rx);
+        self.carddav.notice = "CardDAV sync running...".into();
+        self.status = self.carddav.notice.clone();
+        std::thread::spawn(move || {
+            let report = run_carddav_round(endpoint, auth, &mut book, &mut state, options);
+            let result = (book, state, report);
+            let _ = tx.send(result);
+        });
+    }
+
+    /// Collect a finished CardDAV round, if any.
+    fn poll_carddav(&mut self) -> bool {
+        let Some(rx) = &self.carddav_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((book, state, Ok(report))) => {
+                self.carddav_rx = None;
+                self.address_book = book;
+                self.carddav_state = state;
+                self.carddav.model = CardDavSyncModel::from_report(&report);
+                self.carddav.notice = format!(
+                    "CardDAV: {}. {} local contact(s) now.",
+                    report.summary(),
+                    self.address_book.contacts.len()
+                );
+                if self.persist {
+                    if let Err(e) = save_carddav_sidecars(
+                        &self.address_book,
+                        &self.carddav_state,
+                        &self.carddav,
+                    ) {
+                        self.carddav.notice =
+                            format!("{} (sidecars not saved: {e})", self.carddav.notice);
+                    }
+                }
+                self.status = self.carddav.notice.clone();
+                true
+            }
+            Ok((book, state, Err(e))) => {
+                self.carddav_rx = None;
+                // The worker returns book/state even on
+                // failure, so local contacts are never lost
+                // to a failed round.
+                self.address_book = book;
+                self.carddav_state = state;
+                self.carddav.notice = format!("CardDAV sync failed: {e}");
+                self.status = self.carddav.notice.clone();
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.carddav_rx = None;
+                self.carddav.notice = "CardDAV worker stopped unexpectedly.".into();
+                self.status = self.carddav.notice.clone();
+                true
+            }
+        }
+    }
+
+    /// Leap-18: open the Scheduling replies dialog over the
+    /// Calendar handoff inbox. Opening reviews; it queues
+    /// and sends nothing.
+    fn open_handoff_dialog(&mut self) {
+        self.keys_open = false;
+        self.key_manager.verify = None;
+        self.refresh_handoffs();
+        self.handoff_open = true;
+        self.handoff_armed = None;
+        let (queueable, blocked, queued) = handoff_counts(&self.handoff_entries);
+        self.handoff_notice = if self.handoff_entries.is_empty() {
+            format!(
+                "No scheduling replies are waiting. Calendar writes one here ({}) when an imported invitation owes a reply, or when you invite attendees from an event. Nothing is queued or sent automatically.",
+                itip_handoff_dir().display()
+            )
+        } else {
+            format!(
+                "{queueable} ready to review and queue, {blocked} blocked, {queued} already queued. Queueing is not sending: a reply is sent only when the SMTP server accepts it."
+            )
+        };
+        self.status = self.handoff_notice.clone();
+    }
+
+    /// Leap-18 queue action: first click arms the selected
+    /// entry with its review text, second click is the
+    /// explicit Mail-side confirmation that queues it.
+    fn handoff_queue_action(&mut self) {
+        let Some(entry) = self.handoff_entries.get(self.handoff_selected).cloned() else {
+            self.handoff_notice = "No scheduling reply is selected.".into();
+            self.status = self.handoff_notice.clone();
+            return;
+        };
+        if !entry.queueable() {
+            self.handoff_armed = None;
+            self.handoff_notice = entry
+                .review_lines()
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "This handoff cannot be queued.".into());
+            self.status = self.handoff_notice.clone();
+            return;
+        }
+        if self.handoff_armed.as_deref() != Some(entry.file_name.as_str()) {
+            self.handoff_armed = Some(entry.file_name.clone());
+            self.handoff_notice = format!(
+                "Review: {}. Nothing is queued yet. Click Queue reply again to queue it in the Outbox.",
+                entry.summary()
+            );
+            self.status = self.handoff_notice.clone();
+            return;
+        }
+        self.handoff_armed = None;
+        let Some(request) = entry.request.clone() else {
+            return;
+        };
+        if !account_is_configured(self.account()) {
+            self.handoff_notice = format!(
+                "Scheduling reply is ready but NOT queued: account {} is not configured in Crabby Mail. Configure it via Account, then queue the reply here.",
+                self.from_address().email
+            );
+            self.status = self.handoff_notice.clone();
+            return;
+        }
+        let from = self.from_address();
+        match queue_itip_reply(
+            &mut self.store,
+            &self.account_id.clone(),
+            from,
+            &request,
+            true,
+            now_unix(),
+        ) {
+            Ok(outcome) => {
+                self.save();
+                if self.persist {
+                    // Archive the consumed handoff so it is
+                    // not offered again; a failed rename is
+                    // harmless (already-queued dedupe).
+                    let dir = itip_handoff_dir();
+                    let src = if entry.file_name == "itip-reply.handoff" {
+                        itip_handoff_path()
+                    } else {
+                        dir.join(&entry.file_name)
+                    };
+                    let _ = std::fs::rename(&src, src.with_extension("handoff.queued"));
+                }
+                self.refresh_session();
+                self.refresh_handoffs();
+                self.handoff_notice = outcome.detail;
+            }
+            Err(e) => self.handoff_notice = e,
+        }
+        self.status = self.handoff_notice.clone();
+    }
+
+    /// Leap-18: dismiss a pending handoff without queueing
+    /// (archived as `.dismissed`, never deleted silently).
+    fn handoff_dismiss_action(&mut self) {
+        let Some(entry) = self.handoff_entries.get(self.handoff_selected).cloned() else {
+            return;
+        };
+        self.handoff_armed = None;
+        if self.persist {
+            let src = if entry.file_name == "itip-reply.handoff" {
+                itip_handoff_path()
+            } else {
+                itip_handoff_dir().join(&entry.file_name)
+            };
+            match std::fs::rename(&src, src.with_extension("handoff.dismissed")) {
+                Ok(()) => {
+                    self.handoff_notice = format!(
+                        "Dismissed {} without queueing. The file was archived as .dismissed, not deleted.",
+                        entry.summary()
+                    );
+                }
+                Err(e) => {
+                    self.handoff_notice = format!("Could not dismiss {}: {e}", entry.file_name);
+                }
+            }
+            self.refresh_handoffs();
+        } else {
+            self.handoff_entries.remove(self.handoff_selected);
+            self.handoff_notice = format!("Dismissed {} without queueing (demo).", entry.summary());
+        }
+        self.status = self.handoff_notice.clone();
     }
 
     /// Attach the file named in the compose attach-path field.
@@ -2183,6 +3474,47 @@ fn invite_rects(app: &App, l: &Layout) -> Option<(Rect, [Rect; 3])> {
 
 /// Top of the thread strip / body, below actions + secondary
 /// row + invite card when present.
+/// OpenPGP assessment for a message, cached per message id +
+/// body hash so decryption/verification runs once, not per
+/// frame.
+fn pgp_assessment(app: &App, msg: &Message) -> MessageSecurity {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in msg.body_text.bytes().chain(msg.subject.bytes()) {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if let Some((id, cached_hash, result)) = app.pgp_cache.borrow().as_ref() {
+        if id == &msg.id && *cached_hash == hash {
+            return result.clone();
+        }
+    }
+    let result = assess_message(msg, &app.keyring, None, now_unix().max(0) as u32);
+    *app.pgp_cache.borrow_mut() = Some((msg.id.clone(), hash, result.clone()));
+    result
+}
+
+/// Reading-pane OpenPGP banner geometry, shared by draw and
+/// click. `None` when the selected message has no OpenPGP
+/// content.
+fn pgp_banner_rect(app: &App, l: &Layout) -> Option<Rect> {
+    let msg = app.selected_message()?;
+    if pgp_assessment(app, &msg).kind == MessageSecurityKind::None {
+        return None;
+    }
+    let x = l.reading.x() + 28.0;
+    let content_w = l.reading.width() - 56.0;
+    let threads = app.store.threads_in_folder(&app.folder_id);
+    let in_thread = threads
+        .iter()
+        .any(|th| th.message_ids.contains(&msg.id) && th.count() > 1);
+    let body_top = if in_thread {
+        reading_body_top(app, l) + 56.0
+    } else {
+        reading_body_top(app, l) + 6.0
+    };
+    Some(Rect::new(x, body_top - 4.0, content_w, 54.0))
+}
+
 fn reading_body_top(app: &App, l: &Layout) -> f32 {
     match invite_rects(app, l) {
         Some((card, _)) => card.bottom() + 14.0,
@@ -2247,15 +3579,35 @@ fn rules_card_rect(app: &App, l: &Layout) -> Option<Rect> {
         l.sidebar.width() - 28.0,
         34.0 + app.store.rules.len() as f32 * 24.0,
     );
-    (card.bottom() < l.sidebar.bottom() - 140.0).then_some(card)
+    (card.bottom() < l.sidebar.bottom() - 284.0).then_some(card)
 }
 
 fn smart_btn_rect(app: &App, l: &Layout) -> Rect {
     let y = match rules_card_rect(app, l) {
         Some(card) => card.bottom() + 12.0,
-        None => l.sidebar.bottom() - 132.0,
+        None => l.sidebar.bottom() - 276.0,
     };
     Rect::new(l.sidebar.x() + 14.0, y, l.sidebar.width() - 28.0, 40.0)
+}
+
+/// Leap-16 key-management entry, below Smart folders.
+fn keys_btn_rect(app: &App, l: &Layout) -> Rect {
+    let smart = smart_btn_rect(app, l);
+    Rect::new(smart.x(), smart.bottom() + 8.0, smart.width(), 40.0)
+}
+
+/// Leap-18 Scheduling replies entry, below OpenPGP keys:
+/// the Calendar handoff inbox gets a first-class door
+/// instead of hiding inside the key dialog.
+fn handoff_btn_rect(app: &App, l: &Layout) -> Rect {
+    let keys = keys_btn_rect(app, l);
+    Rect::new(keys.x(), keys.bottom() + 8.0, keys.width(), 40.0)
+}
+
+/// CardDAV contacts entry, below Scheduling replies.
+fn carddav_btn_rect(app: &App, l: &Layout) -> Rect {
+    let handoff = handoff_btn_rect(app, l);
+    Rect::new(handoff.x(), handoff.bottom() + 8.0, handoff.width(), 40.0)
 }
 
 fn attachment_rects(app: &App, l: &Layout) -> Vec<Rect> {
@@ -2315,6 +3667,22 @@ fn compose_rects(card: Rect, attachment_count: usize) -> ([Rect; 6], [Rect; 4]) 
     let discard = Rect::new(x, card.bottom() - 60.0, 104.0, 38.0);
     let attach = Rect::new(x + w - 104.0, card.y() + 266.0, 104.0, 38.0);
     (fields, [discard, save, queue, attach])
+}
+
+/// OpenPGP sign/encrypt toggle rects on the compose footer,
+/// right of Discard.
+fn compose_pgp_rects(card: Rect) -> [Rect; 2] {
+    let x = card.x() + 28.0;
+    [
+        Rect::new(x + 116.0, card.bottom() - 60.0, 104.0, 38.0),
+        Rect::new(x + 228.0, card.bottom() - 60.0, 118.0, 38.0),
+    ]
+}
+
+/// Leap-16 PGP mode chip in the compose header (PGP/MIME
+/// multipart vs inline armor), left of the autosave label.
+fn compose_pgp_mode_rect(card: Rect) -> Rect {
+    Rect::new(card.right() - 28.0 - 118.0, card.y() + 16.0, 118.0, 30.0)
 }
 
 fn compose_chip_rects(card: Rect, count: usize) -> Vec<Rect> {
@@ -2715,6 +4083,15 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.accounts_open {
         draw_accounts_panel(app, text, &mut p, w, h);
     }
+    if app.keys_open {
+        draw_keys_dialog(app, text, &mut p, w, h);
+    }
+    if app.handoff_open {
+        draw_handoff_dialog(app, text, &mut p, w, h);
+    }
+    if app.carddav_open {
+        draw_carddav_dialog(app, text, &mut p, w, h);
+    }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
@@ -3090,6 +4467,147 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             NAVY_MUTED,
         );
     }
+
+    // Leap-16: OpenPGP key management entry.
+    let keys_btn = keys_btn_rect(app, l);
+    p.rounded_rect(
+        keys_btn,
+        11.0,
+        if keys_btn.contains(app.hover) {
+            Color::WHITE.with_alpha(30)
+        } else {
+            Color::WHITE.with_alpha(16)
+        },
+    );
+    p.border(keys_btn, 11.0, 1.0, Color::WHITE.with_alpha(36));
+    // Key glyph: ring + stem, drawn vector (no emoji).
+    p.circle_border(
+        Point::new(keys_btn.x() + 18.0, keys_btn.center().y),
+        6.0,
+        1.8,
+        BRAND,
+    );
+    p.line(
+        Point::new(keys_btn.x() + 23.0, keys_btn.center().y + 4.0),
+        Point::new(keys_btn.x() + 30.0, keys_btn.center().y + 9.0),
+        1.8,
+        BRAND,
+    );
+    text.draw_bold(
+        p,
+        "OpenPGP keys",
+        keys_btn.x() + 38.0,
+        keys_btn.center().y + 5.0,
+        13.0,
+        NAVY_TEXT,
+    );
+    text.draw_right(
+        p,
+        &format!("{} in keyring", app.keyring.keys.len()),
+        keys_btn.right() - 12.0,
+        keys_btn.center().y + 4.5,
+        11.5,
+        NAVY_MUTED,
+    );
+
+    // Leap-18: Scheduling replies (Calendar handoff inbox).
+    let handoff_btn = handoff_btn_rect(app, l);
+    p.rounded_rect(
+        handoff_btn,
+        11.0,
+        if handoff_btn.contains(app.hover) {
+            Color::WHITE.with_alpha(30)
+        } else {
+            Color::WHITE.with_alpha(16)
+        },
+    );
+    p.border(handoff_btn, 11.0, 1.0, Color::WHITE.with_alpha(36));
+    // Calendar glyph: page + rings, drawn vector.
+    p.border(
+        Rect::new(
+            handoff_btn.x() + 13.0,
+            handoff_btn.center().y - 8.0,
+            16.0,
+            16.0,
+        ),
+        3.0,
+        1.8,
+        BRAND,
+    );
+    p.line(
+        Point::new(handoff_btn.x() + 13.0, handoff_btn.center().y - 3.0),
+        Point::new(handoff_btn.x() + 29.0, handoff_btn.center().y - 3.0),
+        1.8,
+        BRAND,
+    );
+    text.draw_bold(
+        p,
+        "Scheduling replies",
+        handoff_btn.x() + 38.0,
+        handoff_btn.center().y + 5.0,
+        13.0,
+        NAVY_TEXT,
+    );
+    let (queueable, blocked, _) = handoff_counts(&app.handoff_entries);
+    text.draw_right(
+        p,
+        &if queueable + blocked == 0 {
+            "none".to_string()
+        } else {
+            format!("{}", queueable + blocked)
+        },
+        handoff_btn.right() - 12.0,
+        handoff_btn.center().y + 4.5,
+        11.5,
+        NAVY_MUTED,
+    );
+
+    // CardDAV contacts sync entry.
+    let carddav_btn = carddav_btn_rect(app, l);
+    p.rounded_rect(
+        carddav_btn,
+        11.0,
+        if carddav_btn.contains(app.hover) {
+            Color::WHITE.with_alpha(30)
+        } else {
+            Color::WHITE.with_alpha(16)
+        },
+    );
+    p.border(carddav_btn, 11.0, 1.0, Color::WHITE.with_alpha(36));
+    // Address-book glyph: book + tab, drawn vector.
+    p.border(
+        Rect::new(
+            carddav_btn.x() + 14.0,
+            carddav_btn.center().y - 8.0,
+            14.0,
+            16.0,
+        ),
+        3.0,
+        1.8,
+        BRAND,
+    );
+    p.line(
+        Point::new(carddav_btn.x() + 18.0, carddav_btn.center().y - 8.0),
+        Point::new(carddav_btn.x() + 18.0, carddav_btn.center().y + 8.0),
+        1.8,
+        BRAND,
+    );
+    text.draw_bold(
+        p,
+        "Contacts (CardDAV)",
+        carddav_btn.x() + 38.0,
+        carddav_btn.center().y + 5.0,
+        13.0,
+        NAVY_TEXT,
+    );
+    text.draw_right(
+        p,
+        &format!("{}", app.address_book.contacts.len()),
+        carddav_btn.right() - 12.0,
+        carddav_btn.center().y + 4.5,
+        11.5,
+        NAVY_MUTED,
+    );
 
     // Rules + store summary pinned to the bottom of the pane.
     let info_y = l.sidebar.bottom() - 74.0;
@@ -3603,6 +5121,57 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         t.border,
     );
 
+    // OpenPGP banner (Leap-15): signature verdict / encrypted
+    // state, with click-to-reveal for decrypted text. The
+    // recovered text is shown only after the click and is
+    // never written back to the store.
+    let pgp = pgp_assessment(app, &msg);
+    if pgp.kind != MessageSecurityKind::None {
+        if let Some(note) = pgp_banner_rect(app, l) {
+            p.rounded_rect(note, 8.0, t.control);
+            let valid = pgp.verdicts.iter().any(|v| v.is_valid());
+            let invalid = pgp
+                .verdicts
+                .iter()
+                .any(|v| v.kind == SigVerdictKind::Invalid);
+            let edge = if invalid {
+                t.danger
+            } else if valid || pgp.recovered_text.is_some() {
+                BRAND
+            } else {
+                t.border
+            };
+            p.border(note, 8.0, 1.0, edge);
+            // Lock glyph: shackle + body.
+            let lx = note.x() + 18.0;
+            let ly = note.center().y;
+            p.border(Rect::new(lx - 5.0, ly - 12.0, 10.0, 12.0), 5.0, 2.0, edge);
+            p.rounded_rect(Rect::new(lx - 8.0, ly - 3.0, 16.0, 13.0), 3.0, edge);
+            let lines = text.wrap(&pgp.banner, 12.5, content_w - 60.0);
+            let mut ty = note.y() + 20.0;
+            for line in lines.iter().take(2) {
+                text.draw_bold(p, line, note.x() + 38.0, ty, 12.5, t.text);
+                ty += 16.0;
+            }
+            if pgp.recovered_text.is_some() {
+                let revealed = app.pgp_revealed.as_deref() == Some(msg.id.as_str());
+                text.draw(
+                    p,
+                    if revealed {
+                        app.t("pgp_hide")
+                    } else {
+                        app.t("pgp_reveal")
+                    },
+                    note.x() + 38.0,
+                    note.bottom() - 8.0,
+                    11.5,
+                    BRAND,
+                );
+            }
+            body_top = note.bottom() + 14.0;
+        }
+    }
+
     // Sender-authentication banner (Leap-8): only failed /
     // caution verdicts banner; verified and unknown mail
     // stays quiet. Detail line is the recorded SPF/DKIM/DMARC
@@ -3656,8 +5225,18 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         body_top = note.bottom() + 14.0;
     }
 
-    // Body.
-    let lines = text.wrap(&msg.display_body(), 14.5, content_w);
+    // Body. Revealed OpenPGP text replaces the armor only in
+    // the pane, only after the user's click on the banner.
+    let revealed_body = if app.pgp_revealed.as_deref() == Some(msg.id.as_str()) {
+        pgp.recovered_text.clone()
+    } else {
+        None
+    };
+    let lines = text.wrap(
+        revealed_body.as_deref().unwrap_or(&msg.display_body()),
+        14.5,
+        content_w,
+    );
     let max_lines = ((l.reading.bottom() - body_top - 84.0) / 21.0)
         .floor()
         .max(0.0) as usize;
@@ -3879,10 +5458,23 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     text.draw_right(
         p,
         &autosave,
-        card.right() - 28.0,
+        compose_pgp_mode_rect(card).x() - 14.0,
         card.y() + 40.0,
         12.5,
         if draft.dirty { BRAND } else { t.text_muted },
+    );
+    // Leap-16 PGP mode chip.
+    let mode_rect = compose_pgp_mode_rect(card);
+    let mode_on = state.pgp_sign || state.pgp_encrypt;
+    p.rounded_rect(mode_rect, 9.0, if mode_on { BRAND } else { t.control });
+    p.border(mode_rect, 9.0, 1.0, if mode_on { BRAND } else { t.border });
+    text.draw_center(
+        p,
+        state.pgp_mode.label(),
+        mode_rect.center().x,
+        mode_rect.center().y + 4.5,
+        12.5,
+        if mode_on { Color::WHITE } else { t.text },
     );
 
     let (fields, buttons) = compose_rects(card, draft.attachments.len());
@@ -4021,12 +5613,39 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else {
         format!("To queue: {}", errors.join("; "))
     };
+    // OpenPGP toggles (Leap-15).
+    for (rect, label, on) in [
+        (
+            compose_pgp_rects(card)[0],
+            app.t("pgp_sign"),
+            state.pgp_sign,
+        ),
+        (
+            compose_pgp_rects(card)[1],
+            app.t("pgp_encrypt"),
+            state.pgp_encrypt,
+        ),
+    ] {
+        p.rounded_rect(rect, 9.0, if on { BRAND } else { t.control });
+        p.border(rect, 9.0, 1.0, if on { BRAND } else { t.border });
+        text.draw_center(
+            p,
+            label,
+            rect.center().x,
+            rect.center().y + 4.5,
+            12.5,
+            if on { Color::WHITE } else { t.text },
+        );
+    }
+    // Note sits in the gap above the footer buttons, full
+    // card width (Leap-16: the old slot between Encrypt and
+    // Save draft was ~20px and clipped to "Que...").
     text.draw(
         p,
-        &text.fit(&note, 12.0, buttons[1].x() - buttons[0].right() - 24.0),
-        buttons[0].right() + 16.0,
-        buttons[0].center().y + 4.0,
-        12.0,
+        &text.fit(&note, 11.5, card.width() - 56.0),
+        card.x() + 28.0,
+        card.bottom() - 66.0,
+        11.5,
         t.text_muted,
     );
     button(
@@ -4078,7 +5697,7 @@ fn setup_card(w: f32, h: f32) -> Rect {
 /// Field rects in SetupState::field order, plus the two TLS
 /// cycle buttons (IMAP, SMTP) and footer buttons
 /// (Cancel, Save, Save + Sync).
-fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3], [Rect; 2]) {
+fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3], [Rect; 3]) {
     let x = card.x() + 28.0;
     let w = card.width() - 56.0;
     let half = (w - 16.0) / 2.0;
@@ -4107,11 +5726,25 @@ fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3], [Rect; 2]) {
     );
     let save = Rect::new(sync.x() - 12.0 - 104.0, card.bottom() - 58.0, 104.0, 38.0);
     let cancel = Rect::new(x, card.bottom() - 58.0, 104.0, 38.0);
-    // OAuth sign-in + remember-in-keychain row, between the
-    // password field and the notes.
-    let oauth_btn = Rect::new(x, row(486.0), 360.0, 38.0);
-    let remember_btn = Rect::new(x + 376.0, row(486.0), w - 376.0, 38.0);
-    (fields, tls, [cancel, save, sync], [oauth_btn, remember_btn])
+    // OAuth sign-in row (Leap-21): mail-only and combined
+    // mail + calendar grants side by side, then the
+    // remember-in-keychain toggle. Between the password
+    // field and the notes.
+    let oauth_w = (w - 24.0) * 0.36;
+    let oauth_btn = Rect::new(x, row(486.0), oauth_w, 38.0);
+    let combined_btn = Rect::new(x + oauth_w + 12.0, row(486.0), oauth_w, 38.0);
+    let remember_btn = Rect::new(
+        x + 2.0 * oauth_w + 24.0,
+        row(486.0),
+        w - 2.0 * oauth_w - 24.0,
+        38.0,
+    );
+    (
+        fields,
+        tls,
+        [cancel, save, sync],
+        [oauth_btn, combined_btn, remember_btn],
+    )
 }
 
 fn tls_label(tls: TlsMode) -> &'static str {
@@ -4155,6 +5788,1070 @@ fn setup_field_mut<'a>(form: &'a mut AccountSetupForm, field: usize) -> &'a mut 
         6 => &mut form.smtp_port,
         7 => &mut form.smtp_username,
         _ => &mut form.password,
+    }
+}
+
+// ---------- OpenPGP key-management dialog (Leap-16/17) ----------
+
+fn keys_card(w: f32, h: f32) -> Rect {
+    let cw = 860.0f32.min(w - 48.0);
+    let ch = 660.0f32.min(h - 48.0);
+    Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
+}
+
+/// (visible row rects for the current page, primary buttons:
+/// Verify, Unverify, Export public, Lookup, Remove, Close;
+/// secondary buttons: Generate, Import, Mutual toggle,
+/// Prev page, Next page, form/iTIP action)
+fn keys_rects(card: Rect, visible_rows: usize) -> (Vec<Rect>, [Rect; 6], [Rect; 6]) {
+    let x = card.x() + 28.0;
+    let w = card.width() - 56.0;
+    let rows = (0..visible_rows.min(4))
+        .map(|i| Rect::new(x, card.y() + 92.0 + i as f32 * 58.0, w, 50.0))
+        .collect();
+    let bw = (w - 5.0 * 10.0) / 6.0;
+    let secondary = std::array::from_fn(|i| {
+        Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 110.0, bw, 36.0)
+    });
+    let primary = std::array::from_fn(|i| {
+        Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0)
+    });
+    (rows, primary, secondary)
+}
+
+/// Form field rects inside the panel below the key list.
+fn keys_form_rects(card: Rect, field_count: usize) -> Vec<Rect> {
+    let x = card.x() + 28.0;
+    let w = card.width() - 56.0;
+    (0..field_count)
+        .map(|i| Rect::new(x, card.y() + 392.0 + i as f32 * 44.0, w, 36.0))
+        .collect()
+}
+
+/// Lookup-source cycle button (lookup form only).
+fn keys_source_rect(card: Rect) -> Rect {
+    Rect::new(card.right() - 288.0, card.y() + 338.0, 260.0, 34.0)
+}
+
+fn keys_action_label(app: &App) -> &'static str {
+    match app.key_manager.form.mode {
+        KeyFormMode::List => "Scheduling replies",
+        KeyFormMode::Generate => "Generate key",
+        KeyFormMode::Import => "Import key",
+        KeyFormMode::Lookup => {
+            if app.lookup_rx.is_some() {
+                "Fetching..."
+            } else if app.key_manager.form.lookup_armed_url.is_some() {
+                "Confirm fetch"
+            } else {
+                "Review lookup"
+            }
+        }
+    }
+}
+
+fn draw_keys_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let card = keys_card(w, h);
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 16.0, t.dialog_surface());
+    p.border(card, 16.0, 1.0, t.border);
+    crab_mark(p, card.x() + 36.0, card.y() + 36.0, 11.0);
+    text.draw_bold(
+        p,
+        "OpenPGP keys",
+        card.x() + 58.0,
+        card.y() + 42.0,
+        18.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            "Harvested and fetched keys stay unverified until you check a fingerprint out of band.",
+            12.5,
+            card.width() - 56.0,
+        ),
+        card.x() + 28.0,
+        card.y() + 70.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw_right(
+        p,
+        &format!(
+            "{} key(s), {} Autocrypt peer(s)",
+            app.keyring.keys.len(),
+            app.autocrypt_peers.peers.len()
+        ),
+        card.right() - 28.0,
+        card.y() + 42.0,
+        12.5,
+        t.text_muted,
+    );
+
+    let rows = key_rows_with_trust(
+        &app.keyring,
+        now_unix().max(0) as u32,
+        &app.key_manager.trust_records,
+    );
+    let (start, end) = app.key_manager.pager.range(rows.len());
+    let (row_rects, buttons, secondary) = keys_rects(card, end - start);
+    if rows.is_empty() {
+        text.draw(
+            p,
+            "Keyring is empty. Use Generate below to create your own key, or Import for a key file.",
+            card.x() + 28.0,
+            card.y() + 128.0,
+            13.5,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            "Peer keys also arrive (unverified) from Autocrypt headers, or via a confirmed WKD/keyserver lookup.",
+            card.x() + 28.0,
+            card.y() + 154.0,
+            13.5,
+            t.text_muted,
+        );
+    }
+    for (offset, rect) in row_rects.iter().enumerate() {
+        let i = start + offset;
+        let row = &rows[i];
+        let selected = i == app.key_manager.selected.min(rows.len().saturating_sub(1));
+        p.rounded_rect(
+            *rect,
+            10.0,
+            if selected { t.control } else { t.dialog_card() },
+        );
+        p.border(
+            *rect,
+            10.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { BRAND } else { t.border },
+        );
+        text.draw_bold(
+            p,
+            &text.fit(&row.user_id, 14.0, rect.width() - 220.0),
+            rect.x() + 16.0,
+            rect.y() + 21.0,
+            14.0,
+            t.text,
+        );
+        text.draw_right(
+            p,
+            row.trust_label,
+            rect.right() - 16.0,
+            rect.y() + 21.0,
+            12.5,
+            if row.trust == KeyTrust::Verified || row.has_secret {
+                BRAND
+            } else {
+                t.text_muted
+            },
+        );
+        text.draw(
+            p,
+            &text.fit(
+                &format!(
+                    "{}  {}",
+                    row.fingerprint_grouped,
+                    if row.status_label.is_empty() {
+                        "no usable component".to_string()
+                    } else {
+                        row.status_label.clone()
+                    }
+                ),
+                12.0,
+                rect.width() - 32.0,
+            ),
+            rect.x() + 16.0,
+            rect.y() + 40.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+    // Pager + preference status line under the list.
+    text.draw(
+        p,
+        &format!(
+            "{}   Autocrypt preference: {}",
+            app.key_manager.pager.label(rows.len()),
+            AutocryptPreference {
+                prefer_encrypt: app.key_manager.own_prefer_encrypt
+            }
+            .label()
+        ),
+        card.x() + 28.0,
+        card.y() + 92.0 + 4.0 * 58.0 + 6.0,
+        12.0,
+        t.text_muted,
+    );
+
+    let panel_y = card.y() + 92.0 + 4.0 * 58.0 + 22.0;
+    if app.key_manager.form.mode == KeyFormMode::List {
+        // Selected-key detail panel (exactly what Verify
+        // would be trusting).
+        if let Some(row) = rows.get(app.key_manager.selected.min(rows.len().saturating_sub(1))) {
+            text.draw_bold(
+                p,
+                "Selected key",
+                card.x() + 28.0,
+                panel_y + 14.0,
+                13.5,
+                t.text,
+            );
+            let peer_note = row
+                .emails
+                .first()
+                .and_then(|e| app.autocrypt_peers.peer(e))
+                .map(|peer| {
+                    format!(
+                        "Autocrypt peer: prefer-encrypt={}, last seen {}, via {}",
+                        if peer.prefer_encrypt {
+                            "mutual"
+                        } else {
+                            "nopref"
+                        },
+                        format_date_full(peer.last_seen_unix),
+                        if peer.via_gossip {
+                            "gossip"
+                        } else {
+                            "direct header"
+                        }
+                    )
+                })
+                .unwrap_or_else(|| "Autocrypt peer: none recorded".into());
+            let lines = [
+                format!("Fingerprint: {}", row.fingerprint_grouped),
+                format!("Key ID: {}   Trust: {}", row.key_id, row.trust_label),
+                row.trust_detail.clone(),
+                format!(
+                    "Capabilities: {}{}",
+                    if row.can_sign { "sign " } else { "" },
+                    if row.can_encrypt { "encrypt" } else { "" }
+                ),
+                peer_note,
+            ];
+            for (i, line) in lines.iter().enumerate() {
+                text.draw(
+                    p,
+                    &text.fit(line, 12.5, card.width() - 56.0),
+                    card.x() + 28.0,
+                    panel_y + 38.0 + i as f32 * 20.0,
+                    12.5,
+                    t.text_muted,
+                );
+            }
+        }
+    } else {
+        // Generate / Import / Lookup form panel.
+        let form = &app.key_manager.form;
+        text.draw_bold(
+            p,
+            form.mode.label(),
+            card.x() + 28.0,
+            panel_y + 14.0,
+            13.5,
+            t.text,
+        );
+        if form.mode == KeyFormMode::Lookup {
+            let rect = keys_source_rect(card);
+            button(
+                text,
+                p,
+                rect,
+                &format!("Source: {}", form.lookup_source.label()),
+                suite::Btn::Normal,
+                app.hover,
+                app.theme.kind,
+            );
+        }
+        for (i, rect) in keys_form_rects(card, form.field_count()).iter().enumerate() {
+            let focused = i == form.field;
+            p.rounded_rect(*rect, 9.0, t.dialog_card());
+            p.border(
+                *rect,
+                9.0,
+                if focused { 1.6 } else { 1.0 },
+                if focused { BRAND } else { t.border },
+            );
+            let label = form.field_label(i);
+            let value = form.field_value(i);
+            let shown = if value.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label}: {value}")
+            };
+            text.draw(
+                p,
+                &text.fit(&shown, 13.0, rect.width() - 24.0),
+                rect.x() + 12.0,
+                rect.y() + 23.0,
+                13.0,
+                if value.is_empty() {
+                    t.text_muted
+                } else {
+                    t.text
+                },
+            );
+        }
+        let hint = match form.mode {
+            KeyFormMode::Generate => {
+                "Tab moves between fields. The secret key is stored passphrase-protected; the passphrase is never saved."
+            }
+            KeyFormMode::Import => {
+                "Public keys import unverified. A secret-key file needs the passphrase field so it is stored protected."
+            }
+            KeyFormMode::Lookup => {
+                "Review shows the exact URL first; only Confirm fetch makes an HTTPS request. Fetched keys import unverified."
+            }
+            KeyFormMode::List => "",
+        };
+        if app.key_manager.notice.is_empty() {
+            text.draw(
+                p,
+                &text.fit(hint, 12.0, card.width() - 56.0),
+                card.x() + 28.0,
+                card.bottom() - 126.0,
+                12.0,
+                t.text_muted,
+            );
+        }
+    }
+
+    // Notice / exported armor above the buttons (list mode).
+    if app.key_manager.form.mode == KeyFormMode::List {
+        if let Some(armor) = &app.key_manager.exported_public_key {
+            let mut ly = card.bottom() - 176.0;
+            for line in armor.lines().take(1) {
+                text.draw(
+                    p,
+                    &text.fit(line, 11.0, card.width() - 56.0),
+                    card.x() + 28.0,
+                    ly,
+                    11.0,
+                    t.text_muted,
+                );
+                ly += 15.0;
+            }
+        }
+    }
+    if !app.key_manager.notice.is_empty() {
+        let (notice_y, max_lines) = if app.key_manager.form.mode == KeyFormMode::List {
+            (card.bottom() - 158.0, 3)
+        } else {
+            (card.bottom() - 140.0, 2)
+        };
+        for (i, line) in text
+            .wrap(&app.key_manager.notice, 12.5, card.width() - 56.0)
+            .iter()
+            .take(max_lines)
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                card.x() + 28.0,
+                notice_y + i as f32 * 17.0,
+                12.5,
+                t.text,
+            );
+        }
+    }
+
+    let secondary_labels = [
+        "Generate",
+        "Import",
+        if app.key_manager.own_prefer_encrypt {
+            "Mutual: on"
+        } else {
+            "Mutual: off"
+        },
+        "Prev page",
+        "Next page",
+        keys_action_label(app),
+    ];
+    for (i, (rect, label)) in secondary.iter().zip(secondary_labels).enumerate() {
+        let active = (i == 0 && app.key_manager.form.mode == KeyFormMode::Generate)
+            || (i == 1 && app.key_manager.form.mode == KeyFormMode::Import)
+            || (i == 2 && app.key_manager.own_prefer_encrypt)
+            || i == 5;
+        button(
+            text,
+            p,
+            *rect,
+            label,
+            if active {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
+            app.hover,
+            app.theme.kind,
+        );
+    }
+    let labels = [
+        if app.key_manager.verify.is_some() {
+            "Verifying..."
+        } else {
+            "Verify"
+        },
+        "Unverify",
+        "Export public",
+        "Lookup",
+        if app.key_manager.confirm_remove {
+            "Confirm remove"
+        } else {
+            "Remove"
+        },
+        "Close",
+    ];
+    for (i, (rect, label)) in buttons.iter().zip(labels).enumerate() {
+        button(
+            text,
+            p,
+            *rect,
+            label,
+            if i == 4 {
+                suite::Btn::Danger
+            } else if i == 5 {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
+            app.hover,
+            app.theme.kind,
+        );
+    }
+    // Leap-18 ceremony overlays the list while open.
+    draw_verify_ceremony(app, text, p, card);
+}
+
+/// Leap-18 verification ceremony geometry: (panel, typed
+/// field, method button, acknowledgement toggle, confirm,
+/// cancel). The panel overlays the key list so the whole
+/// comparison is visible at once.
+fn verify_rects(card: Rect) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
+    let panel = Rect::new(card.x() + 28.0, card.y() + 92.0, card.width() - 56.0, 372.0);
+    let x = panel.x() + 24.0;
+    let w = panel.width() - 48.0;
+    let field = Rect::new(x, panel.y() + 118.0, w, 40.0);
+    let method = Rect::new(x, panel.y() + 196.0, 300.0, 38.0);
+    let ack = Rect::new(x, panel.y() + 246.0, w, 38.0);
+    let confirm = Rect::new(
+        panel.right() - 24.0 - 190.0,
+        panel.bottom() - 58.0,
+        190.0,
+        40.0,
+    );
+    let cancel = Rect::new(x, panel.bottom() - 58.0, 120.0, 40.0);
+    (panel, field, method, ack, confirm, cancel)
+}
+
+fn draw_verify_ceremony(app: &App, text: &Text, p: &mut Painter, card: Rect) {
+    let Some(ceremony) = &app.key_manager.verify else {
+        return;
+    };
+    let t = &app.theme;
+    let (panel, field, method, ack, confirm, cancel) = verify_rects(card);
+    p.shadow(
+        panel,
+        14.0,
+        Point::new(0.0, 8.0),
+        22.0,
+        Color::BLACK.with_alpha(110),
+    );
+    p.rounded_rect(panel, 14.0, t.dialog_surface());
+    p.border(panel, 14.0, 1.6, BRAND);
+    let x = panel.x() + 24.0;
+    text.draw_bold(
+        p,
+        &text.fit(
+            &format!("Verify fingerprint - {}", ceremony.user_id),
+            16.0,
+            panel.width() - 48.0,
+        ),
+        x,
+        panel.y() + 34.0,
+        16.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        "Compare against the fingerprint from the out-of-band source (in person, a call,",
+        x,
+        panel.y() + 58.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        "their official site). Type or paste that fingerprint; a key ID is not enough.",
+        x,
+        panel.y() + 76.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw_bold(
+        p,
+        &format!(
+            "This key: {}",
+            fingerprint_chunks(&ceremony.fingerprint).join(" ")
+        ),
+        x,
+        panel.y() + 102.0,
+        13.5,
+        t.text,
+    );
+    p.rounded_rect(field, 9.0, t.dialog_card());
+    p.border(field, 9.0, 1.6, BRAND);
+    let shown = if ceremony.typed.is_empty() {
+        "Fingerprint you checked out of band".to_string()
+    } else {
+        ceremony.typed.clone()
+    };
+    text.draw(
+        p,
+        &text.fit(&shown, 13.0, field.width() - 24.0),
+        field.x() + 12.0,
+        field.center().y + 4.5,
+        13.0,
+        if ceremony.typed.is_empty() {
+            t.text_muted
+        } else {
+            t.text
+        },
+    );
+    // Chunk-by-chunk comparison: matched groups in brand,
+    // divergent groups in danger, untyped groups muted.
+    let chunks = fingerprint_chunks(&ceremony.fingerprint);
+    let states = ceremony.chunk_states();
+    let mut cx = x;
+    for (chunk, state) in chunks.iter().zip(states.iter()) {
+        let color = match state {
+            Some(true) => BRAND,
+            Some(false) => t.danger,
+            None => t.text_muted,
+        };
+        text.draw_bold(p, chunk, cx, panel.y() + 182.0, 13.5, color);
+        cx += 52.0;
+    }
+    text.draw(
+        p,
+        &text.fit(&ceremony.guidance(), 12.0, panel.width() - 48.0 - 316.0),
+        method.x() + 316.0,
+        method.center().y + 4.0,
+        12.0,
+        t.text_muted,
+    );
+    button(
+        text,
+        p,
+        method,
+        &format!("Checked: {}", ceremony.method.label()),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    p.rounded_rect(ack, 9.0, t.dialog_card());
+    p.border(
+        ack,
+        9.0,
+        if ceremony.acknowledged { 1.6 } else { 1.0 },
+        if ceremony.acknowledged {
+            BRAND
+        } else {
+            t.border
+        },
+    );
+    // Checkbox: square + tick, drawn vector.
+    let box_rect = Rect::new(ack.x() + 12.0, ack.center().y - 9.0, 18.0, 18.0);
+    p.border(
+        box_rect,
+        4.0,
+        1.6,
+        if ceremony.acknowledged {
+            BRAND
+        } else {
+            t.border
+        },
+    );
+    if ceremony.acknowledged {
+        p.line(
+            Point::new(box_rect.x() + 3.0, box_rect.center().y),
+            Point::new(box_rect.x() + 7.0, box_rect.bottom() - 4.0),
+            2.2,
+            BRAND,
+        );
+        p.line(
+            Point::new(box_rect.x() + 7.0, box_rect.bottom() - 4.0),
+            Point::new(box_rect.right() - 3.0, box_rect.y() + 4.0),
+            2.2,
+            BRAND,
+        );
+    }
+    text.draw(
+        p,
+        "I compared this fingerprint through the channel above, not from this key itself.",
+        ack.x() + 42.0,
+        ack.center().y + 4.5,
+        12.5,
+        t.text,
+    );
+    button(
+        text,
+        p,
+        cancel,
+        "Cancel",
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        confirm,
+        "Verify this key",
+        suite::Btn::Accent,
+        app.hover,
+        app.theme.kind,
+    );
+}
+
+// ---------- Scheduling replies dialog (Leap-18) ----------
+
+fn handoff_card(w: f32, h: f32) -> Rect {
+    let cw = 860.0f32.min(w - 48.0);
+    let ch = 660.0f32.min(h - 48.0);
+    Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
+}
+
+/// (visible row rects, buttons: Queue, Dismiss, Refresh,
+/// Close). Four rows per page, window follows selection.
+fn handoff_rects(card: Rect, visible_rows: usize) -> (Vec<Rect>, [Rect; 4]) {
+    let x = card.x() + 28.0;
+    let w = card.width() - 56.0;
+    let rows = (0..visible_rows.min(4))
+        .map(|i| Rect::new(x, card.y() + 92.0 + i as f32 * 58.0, w, 50.0))
+        .collect();
+    let bw = (w - 3.0 * 10.0) / 4.0;
+    let buttons = std::array::from_fn(|i| {
+        Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0)
+    });
+    (rows, buttons)
+}
+
+fn handoff_window(app: &App) -> (usize, usize) {
+    let total = app.handoff_entries.len();
+    let start = (app.handoff_selected / 4) * 4;
+    (start, (start + 4).min(total))
+}
+
+fn carddav_card(w: f32, h: f32) -> Rect {
+    let cw = 760.0f32.min(w - 48.0);
+    let ch = 660.0f32.min(h - 48.0);
+    Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
+}
+
+/// (fields, visible result rows, buttons: deletes toggle,
+/// Sync now, Close). Four rows per page.
+fn carddav_rects(card: Rect, total_rows: usize) -> ([Rect; 3], Vec<Rect>, [Rect; 3]) {
+    let x = card.x() + 28.0;
+    let w = card.width() - 56.0;
+    let fields = std::array::from_fn(|i| Rect::new(x, card.y() + 104.0 + i as f32 * 54.0, w, 40.0));
+    let visible = total_rows.min(4);
+    let rows = (0..visible)
+        .map(|i| Rect::new(x, card.y() + 330.0 + i as f32 * 52.0, w, 44.0))
+        .collect();
+    let bw = (w - 20.0) / 3.0;
+    let buttons = std::array::from_fn(|i| {
+        Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0)
+    });
+    (fields, rows, buttons)
+}
+
+fn carddav_window(app: &App) -> (usize, usize) {
+    let total = app.carddav.model.rows.len();
+    let start = (app.carddav.model.selected / 4) * 4;
+    (start, (start + 4).min(total))
+}
+
+fn draw_carddav_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let card = carddav_card(w, h);
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 16.0, t.dialog_surface());
+    p.border(card, 16.0, 1.0, t.border);
+    crab_mark(p, card.x() + 36.0, card.y() + 36.0, 11.0);
+    text.draw_bold(
+        p,
+        "Contacts (CardDAV)",
+        card.x() + 58.0,
+        card.y() + 42.0,
+        18.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            "Sync the local address book with a CardDAV server. Discovery runs automatically; conflicts are listed for review, never auto-resolved.",
+            12.5,
+            card.width() - 56.0,
+        ),
+        card.x() + 28.0,
+        card.y() + 70.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw_right(
+        p,
+        &format!("{} local contact(s)", app.address_book.contacts.len()),
+        card.right() - 28.0,
+        card.y() + 42.0,
+        12.5,
+        t.text_muted,
+    );
+    let (fields, row_rects, buttons) = carddav_rects(card, app.carddav.model.rows.len());
+    let labels = [
+        "Server (https://...)",
+        "Username",
+        "Password (session only)",
+    ];
+    let values = [
+        app.carddav.server.clone(),
+        app.carddav.username.clone(),
+        "\u{2022}".repeat(app.carddav.password.chars().count()),
+    ];
+    let placeholders = [
+        "https://dav.example.com/",
+        "you@example.com",
+        "app password",
+    ];
+    for i in 0..3 {
+        let fr = fields[i];
+        text.draw(p, labels[i], fr.x(), fr.y() - 6.0, 12.0, t.text_muted);
+        p.rounded_rect(fr, 9.0, t.dialog_card());
+        p.border(
+            fr,
+            9.0,
+            if app.carddav.field == i { 1.6 } else { 1.0 },
+            if app.carddav.field == i {
+                BRAND
+            } else {
+                t.border
+            },
+        );
+        if values[i].is_empty() {
+            text.draw(
+                p,
+                placeholders[i],
+                fr.x() + 14.0,
+                fr.center().y + 5.0,
+                13.5,
+                t.text_faint,
+            );
+        } else {
+            text.draw(
+                p,
+                &text.fit(&values[i], 13.5, fr.width() - 28.0),
+                fr.x() + 14.0,
+                fr.center().y + 5.0,
+                13.5,
+                t.text,
+            );
+        }
+    }
+    text.draw_bold(
+        p,
+        &text.fit(&app.carddav.model.status, 13.0, card.width() - 56.0),
+        card.x() + 28.0,
+        card.y() + 306.0,
+        13.0,
+        t.text,
+    );
+    if app.carddav.model.rows.is_empty() {
+        text.draw(
+            p,
+            "No conflicts, failures or skips to review.",
+            card.x() + 28.0,
+            card.y() + 356.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    let (start, _end) = carddav_window(app);
+    for (offset, rect) in row_rects.iter().enumerate() {
+        let i = start + offset;
+        let row = &app.carddav.model.rows[i];
+        let selected = i == app.carddav.model.selected;
+        p.rounded_rect(
+            *rect,
+            10.0,
+            if selected { t.control } else { t.dialog_card() },
+        );
+        p.border(
+            *rect,
+            10.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { BRAND } else { t.border },
+        );
+        text.draw_bold(
+            p,
+            &row.label,
+            rect.x() + 14.0,
+            rect.y() + 19.0,
+            13.0,
+            if row.needs_review { t.danger } else { t.text },
+        );
+        text.draw(
+            p,
+            &text.fit(&row.detail, 12.0, rect.width() - 28.0),
+            rect.x() + 14.0,
+            rect.y() + 37.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+    if !app.carddav.notice.is_empty() {
+        for (i, line) in text
+            .wrap(&app.carddav.notice, 12.5, card.width() - 56.0)
+            .iter()
+            .take(2)
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                card.x() + 28.0,
+                card.bottom() - 96.0 + i as f32 * 17.0,
+                12.5,
+                t.text_muted,
+            );
+        }
+    }
+    let labels = [
+        if app.carddav.allow_deletes {
+            "Deletes: allowed"
+        } else {
+            "Deletes: off"
+        },
+        if app.carddav_rx.is_some() {
+            "Syncing..."
+        } else {
+            "Sync now"
+        },
+        "Close",
+    ];
+    for (i, (rect, label)) in buttons.iter().zip(labels).enumerate() {
+        button(
+            text,
+            p,
+            *rect,
+            label,
+            if i == 1 {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
+            app.hover,
+            app.theme.kind,
+        );
+    }
+}
+
+fn draw_handoff_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let card = handoff_card(w, h);
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 16.0, t.dialog_surface());
+    p.border(card, 16.0, 1.0, t.border);
+    crab_mark(p, card.x() + 36.0, card.y() + 36.0, 11.0);
+    text.draw_bold(
+        p,
+        "Scheduling replies",
+        card.x() + 58.0,
+        card.y() + 42.0,
+        18.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            "Calendar hands invitations and RSVP replies to Mail here. Review each one; queueing is not sending.",
+            12.5,
+            card.width() - 56.0,
+        ),
+        card.x() + 28.0,
+        card.y() + 70.0,
+        12.5,
+        t.text_muted,
+    );
+    let (queueable, blocked, queued) = handoff_counts(&app.handoff_entries);
+    text.draw_right(
+        p,
+        &format!("{queueable} ready, {blocked} blocked, {queued} queued"),
+        card.right() - 28.0,
+        card.y() + 42.0,
+        12.5,
+        t.text_muted,
+    );
+    let (start, end) = handoff_window(app);
+    let (row_rects, buttons) = handoff_rects(card, end - start);
+    if app.handoff_entries.is_empty() {
+        text.draw(
+            p,
+            "No scheduling replies are waiting.",
+            card.x() + 28.0,
+            card.y() + 128.0,
+            13.5,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            "Calendar writes one when an imported invitation owes a reply, or when you invite attendees from an event.",
+            card.x() + 28.0,
+            card.y() + 154.0,
+            13.5,
+            t.text_muted,
+        );
+    }
+    for (offset, rect) in row_rects.iter().enumerate() {
+        let i = start + offset;
+        let entry = &app.handoff_entries[i];
+        let selected = i == app.handoff_selected;
+        p.rounded_rect(
+            *rect,
+            10.0,
+            if selected { t.control } else { t.dialog_card() },
+        );
+        p.border(
+            *rect,
+            10.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { BRAND } else { t.border },
+        );
+        text.draw_bold(
+            p,
+            &text.fit(&entry.summary(), 13.5, rect.width() - 180.0),
+            rect.x() + 16.0,
+            rect.y() + 21.0,
+            13.5,
+            t.text,
+        );
+        let state = if entry.already_queued {
+            "already queued"
+        } else if entry.queueable() {
+            if app.handoff_armed.as_deref() == Some(entry.file_name.as_str()) {
+                "reviewed - confirm"
+            } else {
+                "ready to review"
+            }
+        } else {
+            "blocked"
+        };
+        text.draw_right(
+            p,
+            state,
+            rect.right() - 16.0,
+            rect.y() + 21.0,
+            12.5,
+            if entry.queueable() {
+                BRAND
+            } else {
+                t.text_muted
+            },
+        );
+        text.draw(
+            p,
+            &text.fit(&entry.file_name, 12.0, rect.width() - 32.0),
+            rect.x() + 16.0,
+            rect.y() + 40.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+    // Review panel for the selected entry.
+    let panel_y = card.y() + 92.0 + 4.0 * 58.0 + 22.0;
+    if let Some(entry) = app.handoff_entries.get(app.handoff_selected) {
+        text.draw_bold(p, "Review", card.x() + 28.0, panel_y + 14.0, 13.5, t.text);
+        let mut ly = panel_y + 38.0;
+        for line in entry.review_lines() {
+            for wrapped in text.wrap(&line, 12.5, card.width() - 56.0).iter().take(2) {
+                text.draw(p, wrapped, card.x() + 28.0, ly, 12.5, t.text_muted);
+                ly += 19.0;
+            }
+        }
+    }
+    if !app.handoff_notice.is_empty() {
+        for (i, line) in text
+            .wrap(&app.handoff_notice, 12.5, card.width() - 56.0)
+            .iter()
+            .take(3)
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                card.x() + 28.0,
+                card.bottom() - 158.0 + i as f32 * 17.0,
+                12.5,
+                t.text,
+            );
+        }
+    }
+    let armed = app
+        .handoff_entries
+        .get(app.handoff_selected)
+        .map(|e| app.handoff_armed.as_deref() == Some(e.file_name.as_str()))
+        .unwrap_or(false);
+    let labels = [
+        if armed {
+            "Confirm queue"
+        } else {
+            "Queue reply"
+        },
+        "Dismiss",
+        "Refresh",
+        "Close",
+    ];
+    for (i, (rect, label)) in buttons.iter().zip(labels).enumerate() {
+        button(
+            text,
+            p,
+            *rect,
+            label,
+            if i == 0 {
+                suite::Btn::Accent
+            } else if i == 1 {
+                suite::Btn::Danger
+            } else {
+                suite::Btn::Normal
+            },
+            app.hover,
+            app.theme.kind,
+        );
     }
 }
 
@@ -4672,25 +7369,30 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
     }
 
-    // OAuth sign-in (only completable with a configured client
-    // id; the label says so when it is not) + keychain opt-in.
+    // OAuth sign-in: mail-only and combined mail + calendar
+    // buttons (Leap-21). Only completable with a configured
+    // client id; labels say so when it is not, and the
+    // combined label is honest per provider (Graph for
+    // Microsoft, unsupported for Yahoo).
     let provider = oauth::provider_for_email(&form.email);
-    let oauth_label = if app.oauth_rx.is_some() {
-        "Waiting for browser sign-in...".to_string()
-    } else {
+    let plan_label = |scope_set: oauth::ScopeSet, generic: &str| -> String {
+        if app.oauth_rx.is_some() {
+            return "Waiting for browser sign-in...".to_string();
+        }
         match provider {
-            Some(p) if oauth::sign_in_available(&p) => {
-                format!("Sign in with {} (OAuth)", p.name)
-            }
-            Some(p) => format!("{} sign-in: client id needed", p.name),
-            None => "OAuth sign-in (Gmail / Outlook / Yahoo)".to_string(),
+            Some(p) => match oauth::sign_in_plan(&p, scope_set) {
+                Ok(plan) if oauth::sign_in_available(&p) => plan.button_label,
+                Ok(plan) => format!("{} (client id needed)", plan.button_label),
+                Err(_) => "Calendar grant: unsupported".to_string(),
+            },
+            None => generic.to_string(),
         }
     };
     button(
         text,
         p,
         auth_btns[0],
-        &oauth_label,
+        &plan_label(oauth::ScopeSet::Mail, "OAuth sign-in: mail only"),
         suite::Btn::Normal,
         app.hover,
         app.theme.kind,
@@ -4699,10 +7401,19 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text,
         p,
         auth_btns[1],
+        &plan_label(oauth::ScopeSet::MailAndCalendar, "OAuth: mail + calendar"),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        auth_btns[2],
         if state.remember_keychain {
-            "Remember in OS keychain: On"
+            "Remember in keychain: On"
         } else {
-            "Remember in OS keychain: Off"
+            "Remember in keychain: Off"
         },
         suite::Btn::Normal,
         app.hover,
@@ -4734,9 +7445,9 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
         note_y += 19.0;
     }
-    let limits = "Password/app-password or OAuth (XOAUTH2) auth over TLS. Credentials go to \
-                  the OS keychain only when remembered above, never to the mailbox file. \
-                  IDLE push, incremental sync, Sent APPEND and draft upload are wired.";
+    let limits = "Password or OAuth auth over TLS. Mail + calendar grants one shared sign-in \
+                  Calendar mints from the OS keychain (Google CalDAV, Microsoft Graph; Yahoo unsupported). \
+                  Credentials are never written to the mailbox file.";
     for line in text.wrap(limits, 12.0, card.width() - 56.0).iter().take(2) {
         text.draw(p, line, card.x() + 28.0, note_y, 12.0, t.text_faint);
         note_y += 17.0;
@@ -4821,11 +7532,17 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             &mut hits,
             auth_btns[0],
             "setup-oauth".into(),
-            "Sign in with OAuth".into(),
+            "Sign in with OAuth, mail only".into(),
         );
         btn(
             &mut hits,
             auth_btns[1],
+            "setup-oauth-combined".into(),
+            "Sign in with OAuth, mail and calendar".into(),
+        );
+        btn(
+            &mut hits,
+            auth_btns[2],
             "setup-remember".into(),
             "Remember in OS keychain".into(),
         );
@@ -4842,6 +7559,223 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         }
         return hits;
     }
+    if app.carddav_open {
+        let card = carddav_card(w, h);
+        let (fields, rows, buttons) = carddav_rects(card, app.carddav.model.rows.len());
+        for (i, label) in [
+            format!("CardDAV server: {}", app.carddav.server),
+            format!("CardDAV username: {}", app.carddav.username),
+            // Never put the password itself in the tree.
+            "CardDAV password (session only)".to_string(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            hits.push_semantic(
+                fields[i],
+                format!("carddav-field-{i}"),
+                HitMeta::button(label.clone())
+                    .role(Role::TextField)
+                    .group("carddav fields"),
+            );
+        }
+        let (start, _end) = carddav_window(app);
+        for (offset, r) in rows.iter().enumerate() {
+            let i = start + offset;
+            hits.push_semantic(
+                *r,
+                format!("carddav-row-{i}"),
+                HitMeta::button(app.carddav.model.rows[i].a11y_label.clone())
+                    .role(Role::ListItem)
+                    .selected(i == app.carddav.model.selected)
+                    .group("carddav results"),
+            );
+        }
+        for (i, label) in [
+            if app.carddav.allow_deletes {
+                "Allow deletes on"
+            } else {
+                "Allow deletes off"
+            },
+            "Sync contacts now",
+            "Close CardDAV dialog",
+        ]
+        .iter()
+        .enumerate()
+        {
+            btn(
+                &mut hits,
+                buttons[i],
+                format!("carddav-btn-{i}"),
+                label.to_string(),
+            );
+        }
+        return hits;
+    }
+    if app.handoff_open {
+        let card = handoff_card(w, h);
+        let (start, end) = handoff_window(app);
+        let (row_rects, buttons) = handoff_rects(card, end - start);
+        for (offset, r) in row_rects.iter().enumerate() {
+            let i = start + offset;
+            hits.push_semantic(
+                *r,
+                format!("handoff-row-{i}"),
+                HitMeta::button(app.handoff_entries[i].summary())
+                    .role(Role::ListItem)
+                    .selected(i == app.handoff_selected)
+                    .group("scheduling replies"),
+            );
+        }
+        for (i, label) in [
+            "Queue scheduling reply",
+            "Dismiss scheduling reply",
+            "Refresh scheduling replies",
+            "Close scheduling replies",
+        ]
+        .iter()
+        .enumerate()
+        {
+            btn(
+                &mut hits,
+                buttons[i],
+                format!("handoff-btn-{i}"),
+                label.to_string(),
+            );
+        }
+        return hits;
+    }
+    if app.keys_open {
+        let card = keys_card(w, h);
+        if app.key_manager.verify.is_some() {
+            let (_panel, field, method, ack, confirm, cancel) = verify_rects(card);
+            btn(
+                &mut hits,
+                field,
+                "verify-field".into(),
+                "Fingerprint checked out of band".into(),
+            );
+            btn(
+                &mut hits,
+                method,
+                "verify-method".into(),
+                "How the fingerprint was checked".into(),
+            );
+            hits.push_semantic(
+                ack,
+                "verify-ack",
+                HitMeta::button("I compared this fingerprint out of band")
+                    .role(Role::CheckBox)
+                    .checked(
+                        app.key_manager
+                            .verify
+                            .as_ref()
+                            .map(|c| c.acknowledged)
+                            .unwrap_or(false),
+                    ),
+            );
+            btn(
+                &mut hits,
+                confirm,
+                "verify-confirm".into(),
+                "Verify this key".into(),
+            );
+            btn(
+                &mut hits,
+                cancel,
+                "verify-cancel".into(),
+                "Cancel verification".into(),
+            );
+            return hits;
+        }
+        let rows = key_rows_with_trust(
+            &app.keyring,
+            now_unix().max(0) as u32,
+            &app.key_manager.trust_records,
+        );
+        let (start, end) = app.key_manager.pager.range(rows.len());
+        let (row_rects, buttons, secondary) = keys_rects(card, end - start);
+        for (offset, r) in row_rects.iter().enumerate() {
+            let i = start + offset;
+            hits.push_semantic(
+                *r,
+                format!("key-row-{i}"),
+                HitMeta::button(format!(
+                    "{} {} {}",
+                    rows[i].user_id, rows[i].trust_label, rows[i].status_label
+                ))
+                .role(Role::ListItem)
+                .selected(i == app.key_manager.selected)
+                .group("keys"),
+            );
+        }
+        if app.key_manager.form.mode != KeyFormMode::List {
+            for (i, r) in keys_form_rects(card, app.key_manager.form.field_count())
+                .iter()
+                .enumerate()
+            {
+                btn(
+                    &mut hits,
+                    *r,
+                    format!("keys-field-{i}"),
+                    app.key_manager.form.field_label(i).to_string(),
+                );
+            }
+            if app.key_manager.form.mode == KeyFormMode::Lookup {
+                btn(
+                    &mut hits,
+                    keys_source_rect(card),
+                    "keys-lookup-source".into(),
+                    format!(
+                        "Lookup source: {}",
+                        app.key_manager.form.lookup_source.label()
+                    ),
+                );
+            }
+        }
+        for (i, label) in [
+            "Generate own key",
+            "Import key file",
+            if app.key_manager.own_prefer_encrypt {
+                "Autocrypt mutual preference on"
+            } else {
+                "Autocrypt mutual preference off"
+            },
+            "Previous keys page",
+            "Next keys page",
+            keys_action_label(app),
+        ]
+        .iter()
+        .enumerate()
+        {
+            btn(
+                &mut hits,
+                secondary[i],
+                format!("keys-secondary-{i}"),
+                label.to_string(),
+            );
+        }
+        for (i, label) in [
+            "Verify key",
+            "Unverify key",
+            "Export public key",
+            "Look up key via WKD or keyserver",
+            "Remove key",
+            "Close key dialog",
+        ]
+        .iter()
+        .enumerate()
+        {
+            btn(
+                &mut hits,
+                buttons[i],
+                format!("keys-btn-{i}"),
+                label.to_string(),
+            );
+        }
+        return hits;
+    }
+
     if app.accounts_open {
         let card = accounts_card(app, w, h);
         for (account_id, r) in account_row_rects(app, card) {
@@ -5064,6 +7998,24 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         "smart".into(),
         app.t("smart_folders").into(),
     );
+    btn(
+        &mut hits,
+        keys_btn_rect(app, &l),
+        "keys".into(),
+        "OpenPGP keys".into(),
+    );
+    btn(
+        &mut hits,
+        handoff_btn_rect(app, &l),
+        "handoff".into(),
+        "Scheduling replies".into(),
+    );
+    btn(
+        &mut hits,
+        carddav_btn_rect(app, &l),
+        "carddav".into(),
+        "Contacts CardDAV sync".into(),
+    );
     if let Some(card) = rules_card_rect(app, &l) {
         for (i, rule) in app.store.rules.iter().enumerate() {
             let row = Rect::new(
@@ -5241,10 +8193,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         if auth_btns[0].contains(pt) {
-            app.start_oauth_sign_in();
+            app.start_oauth_sign_in(oauth::ScopeSet::Mail);
             return;
         }
         if auth_btns[1].contains(pt) {
+            app.start_oauth_sign_in(oauth::ScopeSet::MailAndCalendar);
+            return;
+        }
+        if auth_btns[2].contains(pt) {
             if let Some(state) = &mut app.setup {
                 state.remember_keychain = !state.remember_keychain;
             }
@@ -5287,6 +8243,230 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         } else {
             "Syncing (IMAP + Outbox)...".into()
         };
+        return;
+    }
+
+    if app.carddav_open {
+        let card = carddav_card(w, h);
+        let (fields, rows, buttons) = carddav_rects(card, app.carddav.model.rows.len());
+        for (i, r) in fields.iter().enumerate() {
+            if r.contains(pt) {
+                app.carddav.field = i;
+                return;
+            }
+        }
+        let (start, _end) = carddav_window(app);
+        for (offset, r) in rows.iter().enumerate() {
+            if r.contains(pt) {
+                app.carddav.model.selected = start + offset;
+                return;
+            }
+        }
+        for (i, r) in buttons.iter().enumerate() {
+            if r.contains(pt) {
+                match i {
+                    0 => app.carddav.allow_deletes = !app.carddav.allow_deletes,
+                    1 => app.start_carddav_sync(),
+                    _ => app.carddav_open = false,
+                }
+                return;
+            }
+        }
+        if !card.contains(pt) {
+            app.carddav_open = false;
+        }
+        return;
+    }
+    if app.handoff_open {
+        let card = handoff_card(w, h);
+        let (start, end) = handoff_window(app);
+        let (row_rects, buttons) = handoff_rects(card, end - start);
+        for (offset, r) in row_rects.iter().enumerate() {
+            if r.contains(pt) {
+                app.handoff_selected = start + offset;
+                app.handoff_armed = None;
+                return;
+            }
+        }
+        for (i, r) in buttons.iter().enumerate() {
+            if r.contains(pt) {
+                match i {
+                    0 => app.handoff_queue_action(),
+                    1 => app.handoff_dismiss_action(),
+                    2 => {
+                        app.refresh_handoffs();
+                        app.handoff_armed = None;
+                        let (queueable, blocked, queued) = handoff_counts(&app.handoff_entries);
+                        app.handoff_notice = format!(
+                            "Refreshed: {queueable} ready, {blocked} blocked, {queued} already queued."
+                        );
+                        app.status = app.handoff_notice.clone();
+                    }
+                    _ => app.handoff_open = false,
+                }
+                return;
+            }
+        }
+        if !card.contains(pt) {
+            app.handoff_open = false;
+        }
+        return;
+    }
+    if app.keys_open {
+        let card = keys_card(w, h);
+        if app.key_manager.verify.is_some() {
+            let (panel, _field, method, ack, confirm, cancel) = verify_rects(card);
+            if method.contains(pt) {
+                if let Some(ceremony) = &mut app.key_manager.verify {
+                    ceremony.cycle_method();
+                }
+            } else if ack.contains(pt) {
+                if let Some(ceremony) = &mut app.key_manager.verify {
+                    ceremony.toggle_acknowledged();
+                }
+            } else if confirm.contains(pt) {
+                if app
+                    .key_manager
+                    .confirm_verify(&mut app.keyring, now_unix().max(0) as u32)
+                {
+                    app.save_keyring_notice();
+                }
+                app.status = app.key_manager.notice.clone();
+            } else if cancel.contains(pt) || !panel.contains(pt) {
+                app.key_manager.cancel_verify();
+                app.status = app.key_manager.notice.clone();
+            }
+            return;
+        }
+        let rows = key_rows_with_trust(
+            &app.keyring,
+            now_unix().max(0) as u32,
+            &app.key_manager.trust_records,
+        );
+        let (start, end) = app.key_manager.pager.range(rows.len());
+        let (row_rects, buttons, secondary) = keys_rects(card, end - start);
+        for (offset, r) in row_rects.iter().enumerate() {
+            if r.contains(pt) {
+                app.key_manager.select(start + offset, rows.len());
+                return;
+            }
+        }
+        // Form fields + lookup source selector.
+        if app.key_manager.form.mode != KeyFormMode::List {
+            for (i, r) in keys_form_rects(card, app.key_manager.form.field_count())
+                .iter()
+                .enumerate()
+            {
+                if r.contains(pt) {
+                    app.key_manager.form.field = i;
+                    return;
+                }
+            }
+            if app.key_manager.form.mode == KeyFormMode::Lookup
+                && keys_source_rect(card).contains(pt)
+            {
+                app.key_manager.form.cycle_lookup_source();
+                app.key_manager.notice = format!(
+                    "Lookup source: {}. Review the lookup to see the exact URL before any fetch.",
+                    app.key_manager.form.lookup_source.label()
+                );
+                app.status = app.key_manager.notice.clone();
+                return;
+            }
+        }
+        for (i, r) in secondary.iter().enumerate() {
+            if r.contains(pt) {
+                match i {
+                    0 | 1 => {
+                        let mode = if i == 0 {
+                            KeyFormMode::Generate
+                        } else {
+                            KeyFormMode::Import
+                        };
+                        if app.key_manager.form.mode == mode {
+                            app.key_manager.form.close();
+                        } else {
+                            let prefill = app.from_address().email;
+                            app.key_manager.form.open(mode, Some(&prefill));
+                            app.key_manager.notice = match mode {
+                                KeyFormMode::Generate => {
+                                    "Generate your own OpenPGP key. The secret is stored passphrase-protected.".into()
+                                }
+                                _ => {
+                                    "Import a key file. Peer keys stay unverified until you check a fingerprint out of band.".into()
+                                }
+                            };
+                        }
+                        app.status = app.key_manager.notice.clone();
+                    }
+                    2 => app.toggle_mutual_preference(),
+                    3 => {
+                        if app.key_manager.pager.prev_page(rows.len()) {
+                            let (s, _) = app.key_manager.pager.range(rows.len());
+                            app.key_manager.selected = s;
+                        }
+                    }
+                    4 => {
+                        if app.key_manager.pager.next_page(rows.len()) {
+                            let (s, _) = app.key_manager.pager.range(rows.len());
+                            app.key_manager.selected = s;
+                        }
+                    }
+                    _ => app.keys_form_action(),
+                }
+                return;
+            }
+        }
+        for (i, r) in buttons.iter().enumerate() {
+            if r.contains(pt) {
+                match i {
+                    0 | 1 | 2 | 4 => {
+                        let action = [
+                            KeyAction::Verify,
+                            KeyAction::Unverify,
+                            KeyAction::ExportPublic,
+                            KeyAction::Verify,
+                            KeyAction::Remove,
+                        ][i];
+                        let changed = app.key_manager.apply(
+                            action,
+                            &mut app.keyring,
+                            now_unix().max(0) as u32,
+                        );
+                        if changed {
+                            app.save_keyring_notice();
+                            app.key_manager.pager.clamp(app.keyring.keys.len());
+                        }
+                        app.status = app.key_manager.notice.clone();
+                    }
+                    3 => {
+                        // Open the lookup form (review first,
+                        // confirmed HTTPS fetch second).
+                        let email = rows
+                            .get(app.key_manager.selected.min(rows.len().saturating_sub(1)))
+                            .and_then(|r| r.emails.first().cloned());
+                        app.key_manager
+                            .form
+                            .open(KeyFormMode::Lookup, email.as_deref());
+                        app.key_manager.notice =
+                            "Look up a key via WKD or a keyserver. Review shows the exact URL; only Confirm fetch makes an HTTPS request, and the key imports unverified."
+                                .into();
+                        app.status = app.key_manager.notice.clone();
+                    }
+                    _ => {
+                        app.key_manager.form.close();
+                        app.handoff_armed = None;
+                        app.keys_open = false;
+                    }
+                }
+                return;
+            }
+        }
+        if !card.contains(pt) {
+            app.key_manager.form.close();
+            app.handoff_armed = None;
+            app.keys_open = false;
+        }
         return;
     }
 
@@ -5402,6 +8582,85 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
+        if compose_pgp_mode_rect(card).contains(pt) {
+            if let Some(state) = &mut app.compose {
+                state.pgp_mode = state.pgp_mode.toggled();
+                state.note = match state.pgp_mode {
+                    ComposePgpMode::Mime => {
+                        "PGP/MIME mode: RFC 3156 multipart; attachments are protected inside.".into()
+                    }
+                    ComposePgpMode::Inline => {
+                        "Inline PGP mode: armor/clearsign in the body; attachments cannot be encrypted inline.".into()
+                    }
+                };
+            }
+            return;
+        }
+        let pgp_rects = compose_pgp_rects(card);
+        if pgp_rects[0].contains(pt) {
+            if let Some(state) = &mut app.compose {
+                state.pgp_sign = !state.pgp_sign;
+                state.note = if state.pgp_sign {
+                    "OpenPGP signing on: signed at queue time (PGP/MIME multipart by default; chip in header switches to inline).".into()
+                } else {
+                    "OpenPGP signing off.".into()
+                };
+            }
+            return;
+        }
+        if pgp_rects[1].contains(pt) {
+            // Leap-17: surface the Autocrypt recommendation
+            // (own mutual toggle + peer preference) when the
+            // user turns encryption on. It recommends only;
+            // encryption itself is this explicit toggle.
+            let recipients: Vec<String> = app
+                .compose
+                .as_ref()
+                .map(|state| {
+                    state
+                        .draft
+                        .to
+                        .iter()
+                        .chain(state.draft.cc.iter())
+                        .chain(state.draft.bcc.iter())
+                        .flat_map(|t| parse_address_list(t))
+                        .map(|a| a.email)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let recommendation = encryption_recommendation(
+                &recipients,
+                app.key_manager.own_prefer_encrypt,
+                &app.keyring,
+                &app.autocrypt_peers,
+                now_unix().max(0) as u32,
+            );
+            // Leap-18: name unverified recipient keys at
+            // toggle time, not after queueing.
+            let warnings = recipient_trust_warnings(
+                &app.keyring,
+                &recipients,
+                &app.key_manager.trust_records,
+                now_unix().max(0) as u32,
+            );
+            if let Some(state) = &mut app.compose {
+                state.pgp_encrypt = !state.pgp_encrypt;
+                state.note = if state.pgp_encrypt {
+                    let mut note = format!(
+                        "OpenPGP encryption on ({}): every recipient needs a key; attachments ride inside the PGP/MIME envelope.",
+                        recommendation.label()
+                    );
+                    if !warnings.is_empty() {
+                        note.push(' ');
+                        note.push_str(&warnings.join(" "));
+                    }
+                    note
+                } else {
+                    "OpenPGP encryption off.".into()
+                };
+            }
+            return;
+        }
         if buttons[0].contains(pt) {
             app.compose = None;
             app.status = "Compose discarded".into();
@@ -5413,6 +8672,26 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             app.attach_from_path();
         }
         return;
+    }
+
+    // OpenPGP banner click toggles decrypted-text reveal.
+    if let Some(rect) = pgp_banner_rect(app, &l) {
+        if rect.contains(pt) {
+            if let Some(msg) = app.selected_message().cloned() {
+                let assessed = pgp_assessment(app, &msg);
+                if assessed.recovered_text.is_some() {
+                    app.pgp_revealed = if app.pgp_revealed.as_deref() == Some(msg.id.as_str()) {
+                        None
+                    } else {
+                        Some(msg.id.clone())
+                    };
+                    app.status = assessed.banner.clone();
+                } else {
+                    app.status = assessed.banner.clone();
+                }
+            }
+            return;
+        }
     }
 
     for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
@@ -5448,6 +8727,20 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
     if smart_btn_rect(app, &l).contains(pt) {
         app.smart_open = true;
+        return;
+    }
+    if keys_btn_rect(app, &l).contains(pt) {
+        app.keys_open = true;
+        app.key_manager.confirm_remove = false;
+        app.key_manager.trust_records.prune_to_keyring(&app.keyring);
+        return;
+    }
+    if handoff_btn_rect(app, &l).contains(pt) {
+        app.open_handoff_dialog();
+        return;
+    }
+    if carddav_btn_rect(app, &l).contains(pt) {
+        app.open_carddav_dialog();
         return;
     }
     if let Some(card) = rules_card_rect(app, &l) {
@@ -5569,7 +8862,20 @@ fn compose_edit(app: &mut App, edit: impl FnOnce(&mut ComposeDraft)) {
 }
 
 fn handle_text(app: &mut App, s: &str) {
-    if app.smart_open && app.import_focused {
+    if app.carddav_open {
+        let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
+        match app.carddav.field {
+            0 => app.carddav.server.push_str(&filtered),
+            1 => app.carddav.username.push_str(&filtered),
+            _ => app.carddav.password.push_str(&filtered),
+        }
+    } else if app.keys_open && app.key_manager.verify.is_some() {
+        if let Some(ceremony) = &mut app.key_manager.verify {
+            ceremony.push_text(s);
+        }
+    } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+        app.key_manager.form.push_text(s);
+    } else if app.smart_open && app.import_focused {
         app.import_path
             .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
     } else if app.setup.is_some() {
@@ -5623,7 +8929,19 @@ fn handle_text(app: &mut App, s: &str) {
 }
 
 fn handle_backspace(app: &mut App) {
-    if app.smart_open && app.import_focused {
+    if app.carddav_open {
+        match app.carddav.field {
+            0 => app.carddav.server.pop(),
+            1 => app.carddav.username.pop(),
+            _ => app.carddav.password.pop(),
+        };
+    } else if app.keys_open && app.key_manager.verify.is_some() {
+        if let Some(ceremony) = &mut app.key_manager.verify {
+            ceremony.backspace();
+        }
+    } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+        app.key_manager.form.backspace();
+    } else if app.smart_open && app.import_focused {
         app.import_path.pop();
     } else if app.setup.is_some() {
         let field = app.setup.as_ref().unwrap().field;
@@ -5724,6 +9042,13 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
 }
 
 fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = pgp_cli(&argv) {
+        std::process::exit(code);
+    }
+    if let Some(code) = itip_cli(&argv) {
+        std::process::exit(code);
+    }
     platform::enable_dpi_awareness();
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
@@ -5846,6 +9171,172 @@ fn main() {
             }
             app.status = "Calendar invite - RSVP opens a reply draft (screenshot demo).".into();
         }
+        if args.view == ViewChoice::Pgp {
+            // Render-only: generate a demo key in memory, sign
+            // a message with it, and select it so the OpenPGP
+            // verification banner is visible. Nothing is
+            // contacted and no real key material exists.
+            let now = now_unix().max(0) as u32;
+            if let Ok(key) = generate_key("Demo Signer", "signer@example.com", now, 0) {
+                let _ = app.keyring.import(export_public_key(&key).as_bytes());
+                if let Ok(signed) = clearsign(
+                    &key,
+                    "This demo message is OpenPGP-signed.\nThe banner above verifies it against the demo key in the keyring.",
+                    now,
+                ) {
+                    if let Some(id) = app.selected.clone() {
+                        if let Some(msg) = app.store.message_mut(&id) {
+                            msg.from = Address::new(Some("Demo Signer"), "signer@example.com");
+                            msg.subject = "Signed demo message".into();
+                            msg.body_text = signed;
+                            msg.body_html = None;
+                            msg.attachments = Vec::new();
+                        }
+                    }
+                }
+            }
+            app.status =
+                "OpenPGP signed message - verification banner (screenshot demo, demo key).".into();
+        }
+        if args.view == ViewChoice::Keys {
+            // Render-only demo keyring: an own key plus a
+            // harvested (unverified) peer key, generated in
+            // memory. Nothing is contacted or persisted.
+            let now = now_unix().max(0) as u32;
+            if let Ok(own) = generate_key("Demo User", "demo@example.com", now, 0) {
+                if let Ok(secret) = export_secret_key(&own, true) {
+                    let _ = app.keyring.import(secret.as_bytes());
+                }
+            }
+            if let Ok(peer) = generate_key("Maya Chen", "maya@example.com", now, 0) {
+                let _ = app.keyring.import(export_public_key(&peer).as_bytes());
+                app.autocrypt_peers.peers.push(AutocryptPeer {
+                    addr: "maya@example.com".into(),
+                    fingerprint: peer.fingerprint_hex(),
+                    prefer_encrypt: true,
+                    last_seen_unix: now_unix(),
+                    via_gossip: false,
+                });
+            }
+            // One peer already verified with provenance, so
+            // the badge + detail line render in screenshots.
+            if let Ok(peer) = generate_key("Aisha Rahman", "aisha@example.com", now, 0) {
+                let _ = app.keyring.import(export_public_key(&peer).as_bytes());
+                let fpr = peer.fingerprint_hex();
+                if let Some(key) = app.keyring.by_fingerprint_mut(&fpr) {
+                    key.trust = KeyTrust::Verified;
+                }
+                app.key_manager.trust_records.upsert(TrustRecord {
+                    fingerprint: fpr,
+                    verified_unix: now_unix(),
+                    method: VerificationMethod::VideoCall,
+                    user_id: "Aisha Rahman <aisha@example.com>".into(),
+                    emails: vec!["aisha@example.com".into()],
+                });
+            }
+            for (name, email) in [
+                ("Jonas Weber", "jonas@example.com"),
+                ("Priya Nair", "priya@example.com"),
+                ("Sam Ortiz", "sam@example.com"),
+                ("Lee Park", "lee@example.com"),
+            ] {
+                if let Ok(peer) = generate_key(name, email, now, 0) {
+                    let _ = app.keyring.import(export_public_key(&peer).as_bytes());
+                }
+            }
+            app.key_manager.own_prefer_encrypt = true;
+            // Render-only form state for screenshot QA:
+            // CRABBY_MAIL_KEYS_FORM=generate|import|lookup.
+            match std::env::var("CRABBY_MAIL_KEYS_FORM").as_deref() {
+                Ok("generate") => app
+                    .key_manager
+                    .form
+                    .open(KeyFormMode::Generate, Some("demo@example.com")),
+                Ok("import") => app.key_manager.form.open(KeyFormMode::Import, None),
+                Ok("lookup") => app
+                    .key_manager
+                    .form
+                    .open(KeyFormMode::Lookup, Some("maya@example.com")),
+                Ok("verify") => {
+                    // Ceremony on the unverified peer, exact
+                    // grouped fingerprint typed + acknowledged
+                    // (render-only; nothing is persisted).
+                    let rows = key_rows(&app.keyring, now);
+                    if let Some(i) = rows
+                        .iter()
+                        .position(|r| r.emails.iter().any(|e| e == "maya@example.com"))
+                    {
+                        app.key_manager.select(i, rows.len());
+                        let _ = app
+                            .key_manager
+                            .apply(KeyAction::Verify, &mut app.keyring, now);
+                        if let Some(ceremony) = &mut app.key_manager.verify {
+                            ceremony.push_text(&rows[i].fingerprint_grouped);
+                            ceremony.method = VerificationMethod::VoiceCall;
+                            ceremony.acknowledged = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.keys_open = true;
+            app.key_manager.notice =
+                "Demo keyring: own key, one verified peer, unverified peers, mutual preference on (screenshot demo)."
+                    .into();
+            app.status = "OpenPGP key management (screenshot demo, demo keys).".into();
+        }
+        if args.view == ViewChoice::Handoff {
+            // Render-only pending handoffs (one RSVP reply,
+            // one invitation, one blocked), seeded in memory
+            // through the real scan/classify path. Nothing
+            // is read from disk, queued, or contacted.
+            let demo_req = |method: &str, uid: &str, to: &str, subject: &str| {
+                let ics = format!(
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:{method}\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{subject}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                );
+                ItipQueueRequest {
+                    state: ItipQueueState::Blocked,
+                    method: method.into(),
+                    uid: uid.into(),
+                    to: to.into(),
+                    subject: subject.into(),
+                    imip_content_type:
+                        "multipart/alternative; boundary=\"crabby-imip-demo\"".into(),
+                    imip_body: format!(
+                        "--crabby-imip-demo\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nScheduling message.\r\n--crabby-imip-demo\r\nContent-Type: text/calendar; method={method}; charset=utf-8\r\n\r\n{ics}--crabby-imip-demo--\r\n"
+                    ),
+                    ics,
+                    gate: "Ready for review in Crabby Mail but NOT queued or sent.".into(),
+                }
+            };
+            let files = vec![
+                (
+                    "a-itip-reply.handoff".into(),
+                    serialize_itip_handoff(&demo_req(
+                        "REPLY",
+                        "design-review-42",
+                        "organizer@example.com",
+                        "Re: Design review",
+                    )),
+                ),
+                (
+                    "b-itip-invite.handoff".into(),
+                    serialize_itip_handoff(&demo_req(
+                        "REQUEST",
+                        "planning-7",
+                        "sam@example.com",
+                        "Invitation: Planning session",
+                    )),
+                ),
+                ("c-itip-broken.handoff".into(), "not a handoff".into()),
+            ];
+            app.handoff_entries = scan_handoff_inbox(files, &app.from_address().email, &[]);
+            app.handoff_open = true;
+            app.handoff_notice =
+                "Demo scheduling replies from Calendar - review, then queue. Nothing is sent until the SMTP server accepts it (screenshot demo)."
+                    .into();
+            app.status = "Scheduling replies (screenshot demo, demo handoffs).".into();
+        }
         if args.view == ViewChoice::Compose {
             let mut draft = ComposeDraft::new("demo-compose", &app.account_id, now_unix());
             draft.to = vec!["maya@example.com".into()];
@@ -5872,6 +9363,23 @@ fn main() {
         app.status = note;
     }
     app.refresh_session();
+    app.refresh_handoffs();
+    {
+        let (queueable, blocked, _) = handoff_counts(&app.handoff_entries);
+        if queueable + blocked > 0 && app.status.is_empty() {
+            app.status = format!(
+                "{} scheduling repl{} from Calendar waiting in Scheduling replies - review before queueing; nothing was sent.",
+                queueable + blocked,
+                if queueable + blocked == 1 { "y" } else { "ies" }
+            );
+        }
+    }
+    if args.view == ViewChoice::Keys {
+        app.keys_open = true;
+    }
+    if args.view == ViewChoice::Handoff {
+        app.open_handoff_dialog();
+    }
     if args.view == ViewChoice::Compose {
         app.new_mail();
     }
@@ -5883,6 +9391,9 @@ fn main() {
     }
     if args.view == ViewChoice::Accounts {
         app.accounts_open = true;
+    }
+    if args.view == ViewChoice::Keys {
+        app.keys_open = true;
     }
     // An env or keychain credential is an explicit opt-in to
     // live sync at startup; a session password syncs when
@@ -5913,10 +9424,12 @@ fn main() {
     };
     let (mut w, mut h) = window.size();
     loop {
-        let mut dirty = app.poll_sync()
+        let mut dirty = app.poll_lookup()
+            || app.poll_sync()
             || app.poll_refetch()
             || app.poll_idle()
             || app.poll_oauth()
+            || app.poll_carddav()
             || app.poll_productivity()
             || app.is_syncing()
             || !app.pending_sends.is_empty();
@@ -5956,7 +9469,19 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.accounts_open {
+                    if app.carddav_open {
+                        app.carddav_open = false;
+                    } else if app.handoff_open {
+                        app.handoff_open = false;
+                    } else if app.keys_open && app.key_manager.verify.is_some() {
+                        app.key_manager.cancel_verify();
+                        app.status = app.key_manager.notice.clone();
+                    } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+                        app.key_manager.form.close();
+                    } else if app.keys_open {
+                        app.handoff_armed = None;
+                        app.keys_open = false;
+                    } else if app.accounts_open {
                         app.accounts_open = false;
                     } else if app.smart_open {
                         app.smart_open = false;
@@ -5975,7 +9500,11 @@ fn main() {
                 }
                 Key::Backspace => handle_backspace(&mut app),
                 Key::Tab => {
-                    if let Some(state) = &mut app.setup {
+                    if app.carddav_open {
+                        app.carddav.field = (app.carddav.field + 1) % 3;
+                    } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+                        app.key_manager.form.next_field();
+                    } else if let Some(state) = &mut app.setup {
                         state.field = (state.field + 1) % 9;
                     } else if let Some(state) = &mut app.compose {
                         state.field = (state.field + 1) % 6;
@@ -5990,7 +9519,25 @@ fn main() {
                     }
                 }
                 Key::Enter => {
-                    if app.smart_open && app.import_focused {
+                    if app.carddav_open {
+                        if app.carddav.field < 2 {
+                            app.carddav.field += 1;
+                        } else {
+                            app.start_carddav_sync();
+                        }
+                    } else if app.handoff_open {
+                        app.handoff_queue_action();
+                    } else if app.keys_open && app.key_manager.verify.is_some() {
+                        if app
+                            .key_manager
+                            .confirm_verify(&mut app.keyring, now_unix().max(0) as u32)
+                        {
+                            app.save_keyring_notice();
+                        }
+                        app.status = app.key_manager.notice.clone();
+                    } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+                        app.keys_form_action();
+                    } else if app.smart_open && app.import_focused {
                         app.import_from_path();
                     } else if app.setup.is_none()
                         && app.compose.is_none()
@@ -6011,6 +9558,38 @@ fn main() {
                         } else if let Some(state) = &mut app.compose {
                             state.field = (state.field + 1) % 6;
                         }
+                    }
+                }
+                Key::Down if app.carddav_open => app.carddav.model.move_selection(1),
+                Key::Up if app.carddav_open => app.carddav.model.move_selection(-1),
+                Key::Down if app.handoff_open => {
+                    if app.handoff_selected + 1 < app.handoff_entries.len() {
+                        app.handoff_selected += 1;
+                        app.handoff_armed = None;
+                    }
+                }
+                Key::Up if app.handoff_open => {
+                    app.handoff_selected = app.handoff_selected.saturating_sub(1);
+                    app.handoff_armed = None;
+                }
+                Key::Down if app.keys_open => {
+                    let n = app.keyring.keys.len();
+                    app.key_manager.move_selection(1, n);
+                }
+                Key::Up if app.keys_open => {
+                    let n = app.keyring.keys.len();
+                    app.key_manager.move_selection(-1, n);
+                }
+                Key::PageDown if app.keys_open => {
+                    let n = app.keyring.keys.len();
+                    if app.key_manager.pager.next_page(n) {
+                        app.key_manager.selected = app.key_manager.pager.range(n).0;
+                    }
+                }
+                Key::PageUp if app.keys_open => {
+                    let n = app.keyring.keys.len();
+                    if app.key_manager.pager.prev_page(n) {
+                        app.key_manager.selected = app.key_manager.pager.range(n).0;
                     }
                 }
                 Key::Down if app.compose.is_none() => app.move_selection(1),
@@ -6079,6 +9658,58 @@ mod tests {
             demo_mailbox(now_unix()),
             false,
         )
+    }
+
+    #[test]
+    fn carddav_dialog_opens_validates_and_never_persists_password() {
+        let mut app = demo_app();
+        app.open_carddav_dialog();
+        assert!(app.carddav_open);
+        // Empty server: validation notice, no worker started.
+        app.start_carddav_sync();
+        assert!(app.carddav_rx.is_none());
+        assert!(
+            app.carddav.notice.contains("CardDAV"),
+            "{}",
+            app.carddav.notice
+        );
+        // Plaintext non-loopback with credentials: refused.
+        app.carddav.server = "http://dav.example.com/".into();
+        app.carddav.username = "ada@example.com".into();
+        app.carddav.password = "secret".into();
+        app.start_carddav_sync();
+        assert!(app.carddav_rx.is_none());
+        assert!(
+            app.carddav.notice.contains("plaintext"),
+            "{}",
+            app.carddav.notice
+        );
+        // Semantics tree carries fields/buttons, never the password.
+        let hits = a11y_hits(&app, 1280.0, 800.0);
+        let ids: Vec<&str> = hits.entries().map(|(_, id, _)| id).collect();
+        for expected in ["carddav-field-0", "carddav-field-2", "carddav-btn-1"] {
+            assert!(ids.contains(&expected), "{ids:?}");
+        }
+        for (_, _, meta) in hits.entries() {
+            assert!(!format!("{meta:?}").contains("secret"));
+        }
+        // Typing goes to the focused field only.
+        app.carddav.field = 0;
+        app.carddav.server.clear();
+        handle_text(&mut app, "https://dav.example.com/");
+        assert_eq!(app.carddav.server, "https://dav.example.com/");
+        handle_backspace(&mut app);
+        assert_eq!(app.carddav.server, "https://dav.example.com");
+        // Sidebar entry sits below Scheduling replies and
+        // clear of the pinned rules/queue summary.
+        let l = layout(1280.0, 800.0);
+        let btn = carddav_btn_rect(&app, &l);
+        assert!(btn.y() >= handoff_btn_rect(&app, &l).bottom());
+        assert!(
+            btn.bottom() <= l.sidebar.bottom() - 82.0,
+            "{btn:?} vs sidebar {:?}",
+            l.sidebar
+        );
     }
 
     #[test]

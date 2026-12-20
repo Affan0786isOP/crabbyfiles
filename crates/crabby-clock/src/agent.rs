@@ -28,9 +28,9 @@ use crate::leap6::{
     FiscalYearLabel, MovableFeast, TwilightBands,
 };
 use crate::model::{
-    alarm_collisions, alarms_ics, search_cities, upcoming_alarms, Alarm, AlarmCollision,
-    CountdownTimer, FocusGoalProgress, FocusPlanEntry, FocusSession, LapInsights, Stopwatch,
-    TimerState, WORLD_CITIES,
+    alarm_collisions, alarms_ics, alarms_ics_tz, search_cities, upcoming_alarms, Alarm,
+    AlarmCollision, CountdownTimer, FocusGoalProgress, FocusPlanEntry, FocusSession, LapInsights,
+    Stopwatch, TimerState, WORLD_CITIES,
 };
 use crate::planner::CivilDate;
 use crate::planner::{
@@ -480,6 +480,18 @@ impl AgentApi {
         Ok(alarms_ics(&self.alarms, now_unix, self.offset_min))
     }
 
+    /// Enabled alarms as an iCalendar calendar anchored to a
+    /// named city's wall time with a VTIMEZONE, so weekly
+    /// rules keep their local time across DST. Unknown city
+    /// is `None`, read-gated.
+    pub fn alarms_ics_tz(&self, city_name: &str, now_unix: i64) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        Ok(WORLD_CITIES
+            .iter()
+            .find(|c| c.name == city_name)
+            .map(|city| alarms_ics_tz(&self.alarms, now_unix, city)))
+    }
+
     /// Next business-hours overlap window for the named
     /// cities (exact catalogue names; unknown names are an
     /// error, not silently dropped). `None` when no day in
@@ -772,6 +784,649 @@ impl AgentApi {
         Ok(estimate_drift(samples))
     }
 
+    /// Next cron fire time (Leap-7), read-gated.
+    pub fn cron_next(
+        &self,
+        expr: &str,
+        after_unix: i64,
+        offset_min: i32,
+    ) -> Result<Option<i64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap7::cron_next_after(expr, after_unix, offset_min))
+    }
+
+    /// Jet-lag adjustment plan (Leap-7), read-gated.
+    pub fn jetlag(
+        &self,
+        from_offset_min: i32,
+        to_offset_min: i32,
+    ) -> Result<Option<crate::leap7::JetlagPlan>, String> {
+        self.read_gate()?;
+        Ok(crate::leap7::jetlag_plan(from_offset_min, to_offset_min))
+    }
+
+    /// Greenwich mean sidereal time in degrees (Leap-7),
+    /// read-gated.
+    pub fn gmst(&self, now_unix: i64) -> Result<Option<f64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap7::gmst_deg(now_unix))
+    }
+
+    /// RFC 3339 formatting at a fixed offset (Leap-7),
+    /// read-gated.
+    pub fn rfc3339(&self, unix_secs: i64, offset_min: i32) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        Ok(crate::leap7::format_rfc3339(unix_secs, offset_min, true))
+    }
+
+    /// Every calendar reading of a Gregorian date (Leap-8),
+    /// read-gated.
+    pub fn world_calendar(&self, date: CivilDate) -> Result<crate::leap8::WorldCalendar, String> {
+        self.read_gate()?;
+        Ok(crate::leap8::world_calendar(date))
+    }
+
+    /// One instant in every computing-epoch scale (Leap-8),
+    /// read-gated.
+    pub fn epoch_readings(&self, unix_secs: i64) -> Result<crate::leap8::EpochReadings, String> {
+        self.read_gate()?;
+        Ok(crate::leap8::epoch_readings(unix_secs))
+    }
+
+    /// Quiet-hours decision for one alarm instant at the
+    /// clock's offset (Leap-8), read-gated. `defer` chooses
+    /// defer-to-window-end over suppress; `exempt` marks a
+    /// critical alarm. `None` for an invalid window.
+    pub fn quiet_check(
+        &self,
+        unix_secs: i64,
+        start_min: u16,
+        end_min: u16,
+        days_mask: u8,
+        defer: bool,
+        exempt: bool,
+    ) -> Result<Option<crate::leap8::QuietDecision>, String> {
+        self.read_gate()?;
+        let Some(window) = crate::leap8::QuietWindow::new(start_min, end_min, days_mask) else {
+            return Ok(None);
+        };
+        let policy = if defer {
+            crate::leap8::QuietPolicy::Defer
+        } else {
+            crate::leap8::QuietPolicy::Suppress
+        };
+        Ok(crate::leap8::evaluate_quiet(
+            unix_secs,
+            self.offset_min,
+            window,
+            policy,
+            exempt,
+        ))
+    }
+
+    /// SMPTE timecode label for a frame count at a named
+    /// rate (`29.97df`, `25`, ...) (Leap-8), read-gated.
+    pub fn timecode(&self, frames: i64, rate_name: &str) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        let Some(rate) = crate::leap8::FrameRate::from_name(rate_name) else {
+            return Ok(None);
+        };
+        Ok(crate::leap8::frames_to_timecode(frames, rate).map(|tc| tc.format(rate)))
+    }
+
+    /// Offset/DST/abbreviation a POSIX TZ rule gives at an
+    /// instant (Leap-9), read-gated.
+    pub fn posix_tz_offset(
+        &self,
+        tz_text: &str,
+        unix_secs: i64,
+    ) -> Result<Option<(i32, bool, String)>, String> {
+        self.read_gate()?;
+        let tz = crate::leap9::parse_posix_tz(tz_text)?;
+        Ok(crate::leap9::posix_offset_at(&tz, unix_secs))
+    }
+
+    /// Parse iCalendar text into events (Leap-9), read-gated.
+    /// Floating/TZID times are read at the clock's offset.
+    pub fn ics_import(&self, text: &str) -> Result<crate::leap9::IcsCalendar, String> {
+        self.read_gate()?;
+        crate::leap9::parse_ics(text, self.offset_min)
+    }
+
+    /// Maximum-weight non-overlapping interval subset
+    /// (Leap-9), read-gated.
+    pub fn weighted_schedule(
+        &self,
+        intervals: &[crate::leap9::WeightedInterval],
+    ) -> Result<crate::leap9::WeightedSchedule, String> {
+        self.read_gate()?;
+        Ok(crate::leap9::weighted_interval_scheduling(intervals))
+    }
+
+    /// Exponential-decay habit strength over a day log
+    /// (Leap-9), read-gated.
+    pub fn habit_strength(
+        &self,
+        days: &[crate::leap9::HabitDay],
+        half_life_days: f64,
+    ) -> Result<Option<f64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap9::habit_strength(days, half_life_days))
+    }
+
+    /// Prayer times for a named city on a local date under a
+    /// named calculation method (Leap-10), read-gated. The
+    /// offset is the city's effective offset at `now_unix`;
+    /// the date is the city's local date at that instant.
+    pub fn prayer_times(
+        &self,
+        city_name: &str,
+        method_name: &str,
+        now_unix: i64,
+    ) -> Result<Option<crate::leap10::PrayerTimes>, String> {
+        self.read_gate()?;
+        let Some(city) = WORLD_CITIES.iter().find(|c| c.name == city_name) else {
+            return Ok(None);
+        };
+        let Some(method) = crate::leap10::PrayerMethod::from_name(method_name) else {
+            return Ok(None);
+        };
+        let (offset_min, _) = effective_offset(city, now_unix);
+        let local = civil_from_unix(now_unix, offset_min);
+        let Some(date) = CivilDate::new(local.year, local.month, local.day) else {
+            return Ok(None);
+        };
+        let options = crate::leap10::PrayerOptions {
+            method,
+            ..Default::default()
+        };
+        Ok(crate::leap10::prayer_times(
+            city, date, offset_min, &options,
+        ))
+    }
+
+    /// Qibla bearing/distance for a named city (Leap-10),
+    /// read-gated: (bearing degrees, distance km, compass).
+    pub fn qibla(&self, city_name: &str) -> Result<Option<(f64, f64, &'static str)>, String> {
+        self.read_gate()?;
+        let Some(city) = WORLD_CITIES.iter().find(|c| c.name == city_name) else {
+            return Ok(None);
+        };
+        let Some(bearing) = crate::leap10::qibla_bearing_deg(city.lat_deg, city.lon_deg) else {
+            return Ok(None);
+        };
+        let Some(distance) = crate::leap10::qibla_distance_km(city.lat_deg, city.lon_deg) else {
+            return Ok(None);
+        };
+        let Some(point) = crate::leap10::compass_point(bearing) else {
+            return Ok(None);
+        };
+        Ok(Some((bearing, distance, point)))
+    }
+
+    /// Every catalogue meaning of a time-zone abbreviation
+    /// (Leap-10), read-gated — ambiguity stays explicit.
+    pub fn tz_abbrev(
+        &self,
+        abbrev: &str,
+    ) -> Result<Vec<&'static crate::leap10::AbbrevMeaning>, String> {
+        self.read_gate()?;
+        Ok(crate::leap10::abbrev_meanings(abbrev))
+    }
+
+    /// Curated sample offset history for a named zone
+    /// (Leap-10), read-gated.
+    pub fn zone_history(
+        &self,
+        zone_name: &str,
+    ) -> Result<Option<crate::leap10::ZoneHistory>, String> {
+        self.read_gate()?;
+        Ok(crate::leap10::sample_zone_history(zone_name))
+    }
+
+    /// Fatigue evaluation of caller-supplied shifts against
+    /// the default rules (Leap-10), read-gated.
+    pub fn roster_fatigue(
+        &self,
+        shifts: &[crate::leap10::ShiftSpan],
+    ) -> Result<Option<crate::leap10::RosterFatigue>, String> {
+        self.read_gate()?;
+        Ok(crate::leap10::evaluate_roster(
+            shifts,
+            &crate::leap10::FatigueRules::default(),
+        ))
+    }
+
+    /// Deep analytics over the stopwatch's recorded laps
+    /// (Leap-10), read-gated.
+    pub fn lap_analytics(&self) -> Result<Option<crate::leap10::LapAnalytics>, String> {
+        self.read_gate()?;
+        let laps: Vec<i64> = self.stopwatch.laps.iter().map(|l| l.lap_ms).collect();
+        Ok(crate::leap10::lap_analytics(&laps))
+    }
+
+    /// Countdown parts to a target instant (Leap-10),
+    /// read-gated.
+    pub fn countdown(
+        &self,
+        target_unix: i64,
+        now_unix: i64,
+    ) -> Result<crate::leap10::CountdownParts, String> {
+        self.read_gate()?;
+        Ok(crate::leap10::countdown_parts(target_unix, now_unix))
+    }
+
+    /// Historical date resolution under a jurisdiction's
+    /// Julian/Gregorian cutover (Leap-11), read-gated:
+    /// (side, proleptic Gregorian date if it exists).
+    pub fn historical_date(
+        &self,
+        jurisdiction: &str,
+        date: CivilDate,
+    ) -> Result<Option<(crate::leap11::CutoverSide, Option<CivilDate>)>, String> {
+        self.read_gate()?;
+        let Some(cutover) = crate::leap11::cutover_for(jurisdiction) else {
+            return Ok(None);
+        };
+        let Some(side) = crate::leap11::cutover_side(cutover, date) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            side,
+            crate::leap11::historical_to_gregorian(cutover, date),
+        )))
+    }
+
+    /// Computus elements (golden number, epact, dominical
+    /// letter, indiction) for a year (Leap-11), read-gated.
+    pub fn computus(&self, year: i64) -> Result<Option<crate::leap11::ComputusElements>, String> {
+        self.read_gate()?;
+        Ok(crate::leap11::computus_elements(year))
+    }
+
+    /// Focus-protocol day plan fitted into one availability
+    /// window (Leap-11), read-gated.
+    pub fn focus_protocol_plan(
+        &self,
+        protocol_name: &str,
+        window_start_min: u32,
+        window_end_min: u32,
+        target_focus_min: u32,
+    ) -> Result<Option<crate::leap11::FocusDayPlan>, String> {
+        self.read_gate()?;
+        let Some(protocol) = crate::leap11::focus_protocol(protocol_name) else {
+            return Ok(None);
+        };
+        Ok(crate::leap11::plan_focus_day(
+            &[(window_start_min, window_end_min)],
+            protocol,
+            target_focus_min,
+        ))
+    }
+
+    /// Accessibility time announcement at a verbosity level
+    /// ("brief", "standard", "detailed") (Leap-11),
+    /// read-gated.
+    pub fn announce_time(
+        &self,
+        hour: u32,
+        minute: u32,
+        verbosity: &str,
+    ) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        let verbosity = match verbosity {
+            "brief" => crate::leap11::AnnounceVerbosity::Brief,
+            "standard" => crate::leap11::AnnounceVerbosity::Standard,
+            "detailed" => crate::leap11::AnnounceVerbosity::Detailed,
+            _ => return Ok(None),
+        };
+        Ok(crate::leap11::announce_time(
+            hour, minute, 0, verbosity, false,
+        ))
+    }
+
+    /// Full-depth RRULE expansion at the clock's offset
+    /// (Leap-12), read-gated.
+    pub fn rrule2_occurrences(
+        &self,
+        rule_text: &str,
+        dtstart_unix: i64,
+    ) -> Result<Option<Vec<i64>>, String> {
+        self.read_gate()?;
+        let rule = crate::leap12::parse_rrule2(rule_text)?;
+        Ok(crate::leap12::expand_rrule2(
+            &rule,
+            dtstart_unix,
+            self.offset_min,
+        ))
+    }
+
+    /// Plain-English description of an RRULE (Leap-12),
+    /// read-gated.
+    pub fn describe_rrule(&self, rule_text: &str) -> Result<String, String> {
+        self.read_gate()?;
+        let rule = crate::leap12::parse_rrule2(rule_text)?;
+        Ok(crate::leap12::describe_rrule2(&rule))
+    }
+
+    /// Minimum-cost assignment for a cost matrix (Leap-12),
+    /// read-gated.
+    pub fn assignment(
+        &self,
+        cost: &[Vec<i64>],
+    ) -> Result<Option<crate::leap12::Assignment>, String> {
+        self.read_gate()?;
+        Ok(crate::leap12::hungarian_assignment(cost))
+    }
+
+    /// Approximate planetary position by name (Leap-12),
+    /// read-gated.
+    pub fn planet_position(
+        &self,
+        planet_name: &str,
+        now_unix: i64,
+    ) -> Result<Option<crate::leap12::PlanetPosition>, String> {
+        self.read_gate()?;
+        let Some(planet) = crate::leap12::Planet::from_name(planet_name) else {
+            return Ok(None);
+        };
+        Ok(crate::leap12::planet_position(planet, now_unix))
+    }
+
+    /// Eclipse-possibility outlook for the nearest syzygy
+    /// (Leap-12), read-gated. Mean-motion possibility, not
+    /// a visibility prediction.
+    pub fn eclipse_outlook(
+        &self,
+        now_unix: i64,
+    ) -> Result<Option<crate::leap12::EclipseOutlook>, String> {
+        self.read_gate()?;
+        Ok(crate::leap12::eclipse_outlook(now_unix))
+    }
+
+    /// Weekly meeting anchored in one named city, reported
+    /// in another's local time across DST changes (Leap-12),
+    /// read-gated.
+    pub fn meeting_drift(
+        &self,
+        anchor_city: &str,
+        other_city: &str,
+        first_date: CivilDate,
+        anchor_minute_of_day: u32,
+        weeks: usize,
+    ) -> Result<Option<Vec<crate::leap12::DriftOccurrence>>, String> {
+        self.read_gate()?;
+        let Some(anchor) = WORLD_CITIES.iter().find(|c| c.name == anchor_city) else {
+            return Ok(None);
+        };
+        let Some(other) = WORLD_CITIES.iter().find(|c| c.name == other_city) else {
+            return Ok(None);
+        };
+        Ok(crate::leap12::meeting_drift(
+            anchor,
+            other,
+            first_date,
+            anchor_minute_of_day,
+            weeks,
+        ))
+    }
+
+    /// Holt trend forecast over a daily series (Leap-12),
+    /// read-gated.
+    pub fn series_forecast(
+        &self,
+        series: &[f64],
+        horizon: usize,
+    ) -> Result<Option<crate::leap12::HoltForecast>, String> {
+        self.read_gate()?;
+        Ok(crate::leap12::holt_forecast(series, horizon))
+    }
+
+    /// Bright stars above the horizon at a location
+    /// (Leap-13), read-gated.
+    pub fn visible_stars(
+        &self,
+        lat_deg: f64,
+        lon_deg: f64,
+        now_unix: i64,
+    ) -> Result<Option<Vec<crate::leap13::StarVisibility>>, String> {
+        self.read_gate()?;
+        Ok(crate::leap13::visible_stars(
+            lat_deg, lon_deg, now_unix, 0.0, 0.2,
+        ))
+    }
+
+    /// Holidays of a bundled set ("us-federal", "england")
+    /// in a year (Leap-13), read-gated.
+    pub fn holiday_calendar(
+        &self,
+        set_name: &str,
+        year: i64,
+    ) -> Result<Option<Vec<crate::leap13::Holiday>>, String> {
+        self.read_gate()?;
+        let Some(defs) = crate::leap13::holiday_set(set_name) else {
+            return Ok(None);
+        };
+        Ok(crate::leap13::holidays_in_year(defs, year))
+    }
+
+    /// Marzullo intersection of peer offset intervals,
+    /// with falseticker detection (Leap-13), read-gated.
+    pub fn sync_estimate(
+        &self,
+        peers: &[crate::leap13::PeerInterval],
+    ) -> Result<Option<crate::leap13::MarzulloResult>, String> {
+        self.read_gate()?;
+        Ok(crate::leap13::marzullo_intersection(peers))
+    }
+
+    /// Leap-second / TAI / GPS offsets at an instant
+    /// (Leap-14), read-gated.
+    pub fn leap_second_info(
+        &self,
+        now_unix: i64,
+    ) -> Result<Option<crate::leap14::LeapSecondInfo>, String> {
+        self.read_gate()?;
+        Ok(crate::leap14::leap_second_info(now_unix))
+    }
+
+    /// ISO 8601 week date of a Gregorian date (Leap-14),
+    /// read-gated.
+    pub fn iso_week_date(&self, date: CivilDate) -> Result<crate::leap14::IsoWeekDate, String> {
+        self.read_gate()?;
+        Ok(crate::leap14::iso_week_date(date))
+    }
+
+    /// Moon illumination/distance state at an instant
+    /// (Leap-14), read-gated.
+    pub fn moon_state(&self, now_unix: i64) -> Result<Option<crate::leap14::MoonState14>, String> {
+        self.read_gate()?;
+        Ok(crate::leap14::moon_state14(now_unix))
+    }
+
+    /// Next elapse of a systemd OnCalendar expression at
+    /// the clock offset (Leap-15), read-gated.
+    pub fn oncalendar_next(
+        &self,
+        expression: &str,
+        after_unix: i64,
+    ) -> Result<Option<i64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap15::oncalendar_next15(
+            expression,
+            after_unix,
+            self.offset_min,
+        ))
+    }
+
+    /// Bahá'í date of a Gregorian date (Leap-15),
+    /// read-gated.
+    pub fn bahai_date(
+        &self,
+        date: CivilDate,
+    ) -> Result<Option<crate::leap15::BahaiDate15>, String> {
+        self.read_gate()?;
+        Ok(crate::leap15::bahai_from_gregorian15(date))
+    }
+
+    /// CLDR-plural relative-time phrase for a signed delta
+    /// in a named locale (Leap-15), read-gated.
+    pub fn relative_time(
+        &self,
+        delta_secs: i64,
+        locale_code: &str,
+    ) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        let Some(locale) = crate::leap15::PluralLocale15::from_code(locale_code) else {
+            return Ok(None);
+        };
+        Ok(crate::leap15::relative_time15(delta_secs, locale))
+    }
+
+    /// Parsed TLE summary (catalog, period, perigee/apogee)
+    /// for a two-line element set (Leap-15), read-gated.
+    pub fn tle_summary(
+        &self,
+        line1: &str,
+        line2: &str,
+    ) -> Result<Option<(u32, f64, f64, f64)>, String> {
+        self.read_gate()?;
+        let Some(tle) = crate::leap15::tle_parse15(line1, line2) else {
+            return Ok(None);
+        };
+        let (perigee, apogee) = tle.perigee_apogee_km();
+        Ok(Some((tle.catalog, tle.period_min(), perigee, apogee)))
+    }
+
+    /// Next fire instant of a Quartz cron expression at
+    /// the clock offset (Leap-16), read-gated.
+    pub fn quartz_next(&self, expression: &str, after_unix: i64) -> Result<Option<i64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap16::quartz_next16(
+            expression,
+            after_unix,
+            self.offset_min,
+        ))
+    }
+
+    /// Hindu panchanga elements at an instant, weekday
+    /// read at the clock offset (Leap-16), read-gated.
+    pub fn panchanga(&self, now_unix: i64) -> Result<Option<crate::leap16::Panchanga16>, String> {
+        self.read_gate()?;
+        Ok(crate::leap16::panchanga16(now_unix, self.offset_min))
+    }
+
+    /// Next major meteor-shower peak (name, instant)
+    /// at or after an instant (Leap-16), read-gated.
+    pub fn next_meteor_peak(&self, now_unix: i64) -> Result<Option<(&'static str, i64)>, String> {
+        self.read_gate()?;
+        Ok(crate::leap16::next_meteor_peak16(now_unix).map(|(shower, when)| (shower.name, when)))
+    }
+
+    /// Decode a longwave radio time frame (`dcf77`, `wwvb`
+    /// or `jjy`) from its minute bits (Leap-17), read-gated.
+    /// Unknown signal or an invalid frame is `None`.
+    pub fn radio_frame(
+        &self,
+        signal: &str,
+        bits: &[u8],
+    ) -> Result<Option<crate::leap17::RadioTime17>, String> {
+        self.read_gate()?;
+        Ok(match signal {
+            "dcf77" => crate::leap17::dcf77_decode17(bits),
+            "wwvb" => crate::leap17::wwvb_decode17(bits),
+            "jjy" => crate::leap17::jjy_decode17(bits),
+            _ => None,
+        })
+    }
+
+    /// Pendulum period (seconds, amplitude-corrected) and
+    /// beats per hour for a length in metres at standard
+    /// gravity (Leap-18), read-gated.
+    pub fn pendulum(
+        &self,
+        length_m: f64,
+        amplitude_deg: f64,
+    ) -> Result<Option<(f64, f64)>, String> {
+        self.read_gate()?;
+        let period = crate::leap18::pendulum_period_amplitude18(length_m, 9.806_65, amplitude_deg);
+        Ok(period.and_then(|p| crate::leap18::pendulum_bph18(p).map(|bph| (p, bph))))
+    }
+
+    /// Whether an OSM `opening_hours` expression is open at
+    /// a date and minute of day (Leap-19), read-gated. A
+    /// malformed expression is an error naming the problem.
+    pub fn opening_hours(
+        &self,
+        text: &str,
+        date: CivilDate,
+        minute: u16,
+    ) -> Result<Option<bool>, String> {
+        self.read_gate()?;
+        let hours = crate::leap19::parse_opening_hours19(text)?;
+        Ok(hours.is_open19(date, minute))
+    }
+
+    /// Lorentz factor and proper time for a coordinate
+    /// duration at speed `beta` (fraction of c) (Leap-20),
+    /// read-gated.
+    pub fn relativistic(
+        &self,
+        beta: f64,
+        coordinate_secs: f64,
+    ) -> Result<Option<(f64, f64)>, String> {
+        self.read_gate()?;
+        Ok(crate::leap20::lorentz_gamma20(beta).and_then(|gamma| {
+            crate::leap20::proper_time20(beta, coordinate_secs).map(|proper| (gamma, proper))
+        }))
+    }
+
+    /// Pulsar spin-down state (age, field, luminosity) from
+    /// period and period derivative (Leap-21), read-gated.
+    pub fn pulsar(
+        &self,
+        period_secs: f64,
+        pdot: f64,
+    ) -> Result<Option<crate::leap21::PulsarState21>, String> {
+        self.read_gate()?;
+        Ok(crate::leap21::pulsar_state21(period_secs, pdot))
+    }
+
+    /// Hours until a drug level falls to `fraction_remaining`
+    /// given its half-life (Leap-22), read-gated. A planning
+    /// estimate, not dosing advice.
+    pub fn drug_washout(
+        &self,
+        half_life_h: f64,
+        fraction_remaining: f64,
+    ) -> Result<Option<f64>, String> {
+        self.read_gate()?;
+        Ok(
+            crate::leap22::elimination_rate_from_half_life22(half_life_h)
+                .and_then(|ke| crate::leap22::washout_time22(ke, fraction_remaining)),
+        )
+    }
+
+    /// Pipe transit time (seconds) and mean velocity (m/s)
+    /// for a length, diameter and volumetric flow
+    /// (Leap-23), read-gated.
+    pub fn pipe_transit(
+        &self,
+        length_m: f64,
+        diameter_m: f64,
+        flow_m3_s: f64,
+    ) -> Result<Option<(f64, f64)>, String> {
+        self.read_gate()?;
+        Ok(
+            crate::leap23::pipe_transit_time23(length_m, flow_m3_s, diameter_m).and_then(
+                |transit| {
+                    crate::leap23::mean_velocity_from_flow23(flow_m3_s, diameter_m)
+                        .map(|velocity| (transit, velocity))
+                },
+            ),
+        )
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -939,6 +1594,196 @@ impl AgentApi {
             read(
                 "pace_plan",
                 "Stopwatch pace plan against a target total and lap count",
+            ),
+            read(
+                "cron_next",
+                "Next fire time of a five-field cron expression at a fixed offset",
+            ),
+            read(
+                "jetlag",
+                "Jet-lag adjustment plan between two UTC offsets (heuristic)",
+            ),
+            read(
+                "gmst",
+                "Greenwich mean sidereal time in degrees for an instant",
+            ),
+            read("rfc3339", "Format an instant as RFC 3339 at a fixed offset"),
+            read(
+                "world_calendar",
+                "Julian/Coptic/Ethiopic/Islamic/Hebrew/Jalali/Maya/sexagenary readings of a date",
+            ),
+            read(
+                "epoch_readings",
+                "One instant in FILETIME/.NET/WebKit/Cocoa/Excel/OLE/Mac epoch scales",
+            ),
+            read(
+                "quiet_check",
+                "Quiet-hours decision (allow/defer/suppress/exempt) for an alarm instant",
+            ),
+            read(
+                "timecode",
+                "SMPTE timecode label for a frame count at a named frame rate",
+            ),
+            read(
+                "posix_tz_offset",
+                "Offset, DST flag and abbreviation from a POSIX TZ rule at an instant",
+            ),
+            read(
+                "ics_import",
+                "Parse iCalendar text into events (floating times at the clock offset)",
+            ),
+            read(
+                "weighted_schedule",
+                "Maximum-weight non-overlapping subset of weighted intervals",
+            ),
+            read(
+                "habit_strength",
+                "Exponential-decay habit strength over a caller-supplied day log",
+            ),
+            read(
+                "prayer_times",
+                "Prayer times for a named city under a named calculation method",
+            ),
+            read(
+                "qibla",
+                "Qibla bearing, distance and compass point for a named city",
+            ),
+            read(
+                "tz_abbrev",
+                "Every catalogue meaning of a time-zone abbreviation (ambiguity explicit)",
+            ),
+            read(
+                "zone_history",
+                "Curated sample offset history for a named zone",
+            ),
+            read(
+                "roster_fatigue",
+                "Shift-roster fatigue evaluation against the default rules",
+            ),
+            read(
+                "lap_analytics",
+                "Deep stopwatch lap analytics (regression, segments, outliers)",
+            ),
+            read("countdown", "Countdown parts to a target instant"),
+            read(
+                "historical_date",
+                "Resolve a historical date under a Julian/Gregorian cutover",
+            ),
+            read(
+                "computus",
+                "Golden number, epact, dominical letter and indiction for a year",
+            ),
+            read(
+                "focus_protocol_plan",
+                "Named focus-protocol day plan fitted into an availability window",
+            ),
+            read(
+                "announce_time",
+                "Accessibility time announcement at a verbosity level",
+            ),
+
+            read(
+                "rrule2_occurrences",
+                "Full-depth RRULE expansion (sub-daily, BYHOUR/BYWEEKNO/BYYEARDAY) at the clock offset",
+            ),
+            read("describe_rrule", "Plain-English description of an RRULE"),
+            read(
+                "assignment",
+                "Minimum-cost bipartite assignment for a cost matrix",
+            ),
+            read(
+                "planet_position",
+                "Approximate Keplerian planetary position, elongation and zodiac",
+            ),
+            read(
+                "eclipse_outlook",
+                "Eclipse-possibility outlook for the nearest syzygy (mean motion)",
+            ),
+            read(
+                "meeting_drift",
+                "Weekly meeting local-time drift in another city across DST changes",
+            ),
+            read(
+                "series_forecast",
+                "Holt linear-trend forecast over a daily series",
+            ),
+            read(
+                "visible_stars",
+                "Bright catalogue stars above the horizon at a location",
+            ),
+            read(
+                "holiday_calendar",
+                "Holidays of a bundled rule set (us-federal, england) in a year",
+            ),
+            read(
+                "sync_estimate",
+                "Marzullo clock-sync intersection with falseticker detection",
+            ),
+            read(
+                "leap_second_info",
+                "TAI/GPS/TT offsets and leap-second state at an instant",
+            ),
+            read("iso_week_date", "ISO 8601 week date of a Gregorian date"),
+            read(
+                "moon_state",
+                "Moon illumination, distance and elongation at an instant",
+            ),
+            read(
+                "oncalendar_next",
+                "Next elapse of a systemd OnCalendar expression at the clock offset",
+            ),
+            read("bahai_date", "Bahá'í date of a Gregorian date"),
+            read(
+                "relative_time",
+                "CLDR-plural relative-time phrase for a signed delta in a named locale",
+            ),
+            read(
+                "tle_summary",
+                "Satellite catalog, period and perigee/apogee from a TLE pair",
+            ),
+            read(
+                "quartz_next",
+                "Next fire instant of a Quartz cron expression at the clock offset",
+            ),
+            read(
+                "panchanga",
+                "Hindu panchanga elements (tithi, nakshatra, yoga, karana) at an instant",
+            ),
+            read(
+                "next_meteor_peak",
+                "Next major meteor-shower peak and its instant",
+            ),
+            read(
+                "alarms_ics_tz",
+                "Enabled alarms as iCalendar anchored to a city's wall time (VTIMEZONE, DST-safe)",
+            ),
+            read(
+                "radio_frame",
+                "Decode a DCF77/WWVB/JJY longwave radio time frame from minute bits",
+            ),
+            read(
+                "pendulum",
+                "Pendulum period and beats per hour for a length and amplitude",
+            ),
+            read(
+                "opening_hours",
+                "Whether an OSM opening_hours expression is open at a date and minute",
+            ),
+            read(
+                "relativistic",
+                "Lorentz factor and proper time at a fraction of light speed",
+            ),
+            read(
+                "pulsar",
+                "Pulsar spin-down age, field and luminosity from period and pdot",
+            ),
+            read(
+                "drug_washout",
+                "Hours for a drug level to fall to a fraction, from half-life (estimate)",
+            ),
+            read(
+                "pipe_transit",
+                "Pipe transit time and mean velocity from length, diameter and flow",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -1826,6 +2671,57 @@ mod tests {
                     "spoken_time",
                     "countdown_announcements",
                     "drift_estimate",
+                    "cron_next",
+                    "jetlag",
+                    "gmst",
+                    "rfc3339",
+                    "world_calendar",
+                    "epoch_readings",
+                    "quiet_check",
+                    "timecode",
+                    "posix_tz_offset",
+                    "ics_import",
+                    "weighted_schedule",
+                    "habit_strength",
+                    "prayer_times",
+                    "qibla",
+                    "tz_abbrev",
+                    "zone_history",
+                    "roster_fatigue",
+                    "lap_analytics",
+                    "countdown",
+                    "historical_date",
+                    "computus",
+                    "focus_protocol_plan",
+                    "announce_time",
+                    "rrule2_occurrences",
+                    "describe_rrule",
+                    "assignment",
+                    "planet_position",
+                    "eclipse_outlook",
+                    "meeting_drift",
+                    "series_forecast",
+                    "visible_stars",
+                    "holiday_calendar",
+                    "sync_estimate",
+                    "leap_second_info",
+                    "iso_week_date",
+                    "moon_state",
+                    "oncalendar_next",
+                    "bahai_date",
+                    "relative_time",
+                    "tle_summary",
+                    "quartz_next",
+                    "panchanga",
+                    "next_meteor_peak",
+                    "alarms_ics_tz",
+                    "radio_frame",
+                    "pendulum",
+                    "opening_hours",
+                    "relativistic",
+                    "pulsar",
+                    "drug_washout",
+                    "pipe_transit",
                 ]
                 .contains(&a.name)
             {
@@ -2391,5 +3287,582 @@ mod leap3_tests {
         assert!(denied
             .rrule_occurrences("FREQ=DAILY", DEMO_NOW, &[])
             .is_err());
+    }
+
+    #[test]
+    fn leap8_reads_are_read_gated() {
+        let api = api();
+        let date = crate::planner::CivilDate::new(2024, 10, 3).unwrap();
+        let world = api.world_calendar(date).unwrap();
+        assert_eq!(world.hebrew.unwrap().year, 5785);
+        let readings = api.epoch_readings(0).unwrap();
+        assert_eq!(readings.filetime, Some(116_444_736_000_000_000));
+        // Demo clock offset is -300; 2026-12-19T04:30Z is
+        // 23:30 local, inside a 22:00-07:00 window.
+        let late = crate::planner::CivilDate::new(2026, 12, 19)
+            .unwrap()
+            .to_days()
+            * 86_400
+            + 4 * 3600
+            + 1800;
+        let decision = api
+            .quiet_check(late, 22 * 60, 7 * 60, 0x7f, true, false)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            decision,
+            crate::leap8::QuietDecision::Deferred { .. }
+        ));
+        assert_eq!(
+            api.quiet_check(late, 60, 60, 0x7f, true, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            api.timecode(1800, "29.97df").unwrap().as_deref(),
+            Some("00:01:00;02")
+        );
+        assert_eq!(api.timecode(1800, "bogus").unwrap(), None);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "cron_next",
+            "jetlag",
+            "gmst",
+            "rfc3339",
+            "world_calendar",
+            "epoch_readings",
+            "quiet_check",
+            "timecode",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.world_calendar(date).is_err());
+        assert!(denied.epoch_readings(0).is_err());
+        assert!(denied
+            .quiet_check(late, 22 * 60, 7 * 60, 0x7f, true, false)
+            .is_err());
+        assert!(denied.timecode(0, "25").is_err());
+    }
+
+    #[test]
+    fn leap9_reads_are_read_gated() {
+        let api = api();
+        let (offset, is_dst, abbrev) = api
+            .posix_tz_offset("EST5EDT,M3.2.0,M11.1.0", DEMO_NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!((offset, is_dst, abbrev.as_str()), (-5 * 3600, false, "EST"));
+        assert!(api.posix_tz_offset("bogus", DEMO_NOW).is_err());
+        let cal = api
+            .ics_import(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:X\r\nDTSTART:20261220T140000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            )
+            .unwrap();
+        assert_eq!(cal.events.len(), 1);
+        let plan = api
+            .weighted_schedule(&[crate::leap9::WeightedInterval {
+                id: 1,
+                start_min: 0,
+                end_min: 60,
+                weight: 3,
+            }])
+            .unwrap();
+        assert_eq!(plan.chosen_ids, vec![1]);
+        let day = crate::planner::CivilDate::new(2026, 12, 18).unwrap();
+        let strength = api
+            .habit_strength(
+                &[crate::leap9::HabitDay {
+                    date: day,
+                    value: 1.0,
+                }],
+                13.0,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(strength > 0.0 && strength < 0.2);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "posix_tz_offset",
+            "ics_import",
+            "weighted_schedule",
+            "habit_strength",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.posix_tz_offset("EST5", DEMO_NOW).is_err());
+        assert!(denied.ics_import("BEGIN:VCALENDAR").is_err());
+        assert!(denied.weighted_schedule(&[]).is_err());
+        assert!(denied.habit_strength(&[], 13.0).is_err());
+    }
+
+    #[test]
+    fn leap10_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], -300, AgentPermissions::default());
+        // Prayer times + qibla for a catalogue city.
+        let times = api
+            .prayer_times("New York", "isna", DEMO_NOW)
+            .unwrap()
+            .unwrap();
+        assert!(times.fajr_min.is_some() && times.maghrib_min.is_some());
+        assert!(api
+            .prayer_times("Nowhere", "isna", DEMO_NOW)
+            .unwrap()
+            .is_none());
+        assert!(api
+            .prayer_times("New York", "bogus", DEMO_NOW)
+            .unwrap()
+            .is_none());
+        let (bearing, distance, _point) = api.qibla("New York").unwrap().unwrap();
+        assert!((bearing - 58.5).abs() < 2.0 && distance > 10_000.0);
+        // Abbreviation ambiguity stays explicit.
+        assert_eq!(api.tz_abbrev("IST").unwrap().len(), 3);
+        assert!(api.zone_history("Pacific/Apia").unwrap().is_some());
+        assert!(api.zone_history("Nowhere/Special").unwrap().is_none());
+        // Roster fatigue + countdown.
+        let shifts = [crate::leap10::ShiftSpan {
+            start_min: 9 * 60,
+            end_min: 17 * 60,
+            night: false,
+        }];
+        assert!(api.roster_fatigue(&shifts).unwrap().unwrap().is_compliant());
+        let parts = api.countdown(DEMO_NOW + 90_061, DEMO_NOW).unwrap();
+        assert_eq!(
+            (parts.days, parts.hours, parts.minutes, parts.seconds),
+            (1, 1, 1, 1)
+        );
+        // No laps recorded yet.
+        assert!(api.lap_analytics().unwrap().is_none());
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "prayer_times",
+            "qibla",
+            "tz_abbrev",
+            "zone_history",
+            "roster_fatigue",
+            "lap_analytics",
+            "countdown",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.prayer_times("New York", "isna", DEMO_NOW).is_err());
+        assert!(denied.qibla("New York").is_err());
+        assert!(denied.tz_abbrev("EST").is_err());
+        assert!(denied.zone_history("Pacific/Apia").is_err());
+        assert!(denied.roster_fatigue(&shifts).is_err());
+        assert!(denied.lap_analytics().is_err());
+        assert!(denied.countdown(DEMO_NOW, DEMO_NOW).is_err());
+    }
+    #[test]
+    fn leap11_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], -300, AgentPermissions::default());
+        let (side, gregorian) = api
+            .historical_date(
+                "Britain and its colonies",
+                CivilDate::new(1752, 9, 2).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(side, crate::leap11::CutoverSide::Julian);
+        assert_eq!(gregorian, CivilDate::new(1752, 9, 13));
+        assert!(api
+            .historical_date("Atlantis", CivilDate::new(1752, 9, 2).unwrap())
+            .unwrap()
+            .is_none());
+        assert_eq!(api.computus(2024).unwrap().unwrap().golden_number, 11);
+        let plan = api
+            .focus_protocol_plan("classic-pomodoro", 540, 720, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.focus_min, 100);
+        assert_eq!(
+            api.announce_time(9, 41, "standard").unwrap().as_deref(),
+            Some("nine forty-one in the morning")
+        );
+        assert!(api.announce_time(9, 41, "shouty").unwrap().is_none());
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "historical_date",
+            "computus",
+            "focus_protocol_plan",
+            "announce_time",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.computus(2024).is_err());
+        assert!(denied.announce_time(9, 41, "brief").is_err());
+        assert!(denied
+            .focus_protocol_plan("classic-pomodoro", 540, 720, 100)
+            .is_err());
+        assert!(denied
+            .historical_date("Russia", CivilDate::new(1918, 1, 31).unwrap())
+            .is_err());
+    }
+
+    #[test]
+    fn leap12_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let occurrences = api
+            .rrule2_occurrences("FREQ=DAILY;BYHOUR=9,17;COUNT=3", DEMO_NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(occurrences.len(), 3);
+        assert_eq!(
+            api.describe_rrule("FREQ=MONTHLY;BYDAY=-1FR").unwrap(),
+            "every month on the last Friday"
+        );
+        let assignment = api.assignment(&[vec![1, 9], vec![9, 1]]).unwrap().unwrap();
+        assert_eq!(assignment.total_cost, 2);
+        assert!(api.planet_position("Mars", DEMO_NOW).unwrap().is_some());
+        assert!(api.planet_position("Vulcan", DEMO_NOW).unwrap().is_none());
+        assert!(api.eclipse_outlook(DEMO_NOW).unwrap().is_some());
+        let drift = api
+            .meeting_drift(
+                "London",
+                "New York",
+                CivilDate::new(2026, 3, 2).unwrap(),
+                540,
+                4,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(drift.len(), 4);
+        let forecast = api
+            .series_forecast(&[60.0, 62.0, 64.0, 66.0, 68.0], 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(forecast.points.len(), 3);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "rrule2_occurrences",
+            "describe_rrule",
+            "assignment",
+            "planet_position",
+            "eclipse_outlook",
+            "meeting_drift",
+            "series_forecast",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied
+            .rrule2_occurrences("FREQ=DAILY;COUNT=1", DEMO_NOW)
+            .is_err());
+        assert!(denied.describe_rrule("FREQ=DAILY").is_err());
+        assert!(denied.assignment(&[vec![1]]).is_err());
+        assert!(denied.planet_position("Mars", DEMO_NOW).is_err());
+        assert!(denied.eclipse_outlook(DEMO_NOW).is_err());
+        assert!(denied
+            .meeting_drift(
+                "London",
+                "New York",
+                CivilDate::new(2026, 3, 2).unwrap(),
+                540,
+                4
+            )
+            .is_err());
+        assert!(denied.series_forecast(&[1.0; 8], 2).is_err());
+    }
+
+    #[test]
+    fn leap13_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let stars = api
+            .visible_stars(51.5, 0.0, 1_767_225_600)
+            .unwrap()
+            .unwrap();
+        assert!(stars.iter().any(|s| s.star.name == "Sirius"));
+        let holidays = api.holiday_calendar("us-federal", 2026).unwrap().unwrap();
+        assert_eq!(holidays.len(), 11);
+        assert!(api.holiday_calendar("atlantis", 2026).unwrap().is_none());
+        let sync = api
+            .sync_estimate(&[
+                crate::leap13::PeerInterval {
+                    offset_secs: 10.0,
+                    dispersion_secs: 1.0,
+                },
+                crate::leap13::PeerInterval {
+                    offset_secs: 11.0,
+                    dispersion_secs: 1.0,
+                },
+                crate::leap13::PeerInterval {
+                    offset_secs: 20.0,
+                    dispersion_secs: 1.0,
+                },
+            ])
+            .unwrap()
+            .unwrap();
+        assert_eq!(sync.falsetickers, vec![2]);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in ["visible_stars", "holiday_calendar", "sync_estimate"] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.visible_stars(51.5, 0.0, DEMO_NOW).is_err());
+        assert!(denied.holiday_calendar("england", 2026).is_err());
+        assert!(denied.sync_estimate(&[]).is_err());
+    }
+
+    #[test]
+    fn leap14_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let info = api.leap_second_info(DEMO_NOW).unwrap().unwrap();
+        assert_eq!(info.tai_minus_utc, 37);
+        let week = api
+            .iso_week_date(CivilDate::new(2026, 12, 18).unwrap())
+            .unwrap();
+        assert_eq!((week.iso_year, week.week, week.weekday), (2026, 51, 5));
+        let moon = api.moon_state(DEMO_NOW).unwrap().unwrap();
+        assert!((0.0..=1.0).contains(&moon.illumination));
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in ["leap_second_info", "iso_week_date", "moon_state"] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.leap_second_info(DEMO_NOW).is_err());
+        assert!(denied
+            .iso_week_date(CivilDate::new(2026, 12, 18).unwrap())
+            .is_err());
+        assert!(denied.moon_state(DEMO_NOW).is_err());
+    }
+
+    #[test]
+    fn leap15_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let next = api.oncalendar_next("daily", DEMO_NOW).unwrap().unwrap();
+        assert!(next > DEMO_NOW);
+        assert_eq!(next % 86_400, 0);
+        let bahai = api
+            .bahai_date(CivilDate::new(2024, 3, 21).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!((bahai.year, bahai.month, bahai.day), (181, 1, 1));
+        assert_eq!(
+            api.relative_time(-300, "en").unwrap().unwrap(),
+            "5 minutes ago"
+        );
+        assert_eq!(api.relative_time(-300, "xx").unwrap(), None);
+        let (catalog, period, perigee, apogee) = api
+            .tle_summary(
+                "1 25544U 98067A   08264.51782528 -.00002182  00000-0 -11606-4 0  2927",
+                "2 25544  51.6416 247.4627 0006703  69.9862  25.2906 15.72125391563535",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(catalog, 25544);
+        assert!((period - 91.6).abs() < 0.2);
+        assert!(perigee < apogee);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "oncalendar_next",
+            "bahai_date",
+            "relative_time",
+            "tle_summary",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.oncalendar_next("daily", DEMO_NOW).is_err());
+        assert!(denied
+            .bahai_date(CivilDate::new(2024, 3, 21).unwrap())
+            .is_err());
+        assert!(denied.relative_time(-300, "en").is_err());
+        assert!(denied.tle_summary("a", "b").is_err());
+    }
+
+    #[test]
+    fn leap16_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let next = api.quartz_next("0 0 12 * * ?", DEMO_NOW).unwrap().unwrap();
+        assert!(next > DEMO_NOW);
+        assert_eq!(next % 86_400, 12 * 3_600);
+        assert_eq!(api.quartz_next("not cron", DEMO_NOW).unwrap(), None);
+        let panchanga = api.panchanga(DEMO_NOW).unwrap().unwrap();
+        assert!(panchanga.tithi_index < 30);
+        assert!((1..=4).contains(&panchanga.pada));
+        let (name, when) = api.next_meteor_peak(DEMO_NOW).unwrap().unwrap();
+        assert!(!name.is_empty());
+        assert!(when >= DEMO_NOW);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in ["quartz_next", "panchanga", "next_meteor_peak"] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.quartz_next("0 0 12 * * ?", DEMO_NOW).is_err());
+        assert!(denied.panchanga(DEMO_NOW).is_err());
+        assert!(denied.next_meteor_peak(DEMO_NOW).is_err());
+    }
+
+    #[test]
+    fn leap17_to_23_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        // Radio frame: encode then decode through the facade.
+        let frame = crate::leap17::radio_time17(
+            CivilDate::new(2026, 12, 19).unwrap(),
+            10,
+            30,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let bits = crate::leap17::dcf77_encode17(&frame).unwrap();
+        let decoded = api.radio_frame("dcf77", &bits).unwrap().unwrap();
+        assert_eq!((decoded.hour, decoded.minute), (10, 30));
+        assert_eq!(api.radio_frame("nope", &bits).unwrap(), None);
+        assert_eq!(api.radio_frame("dcf77", &[0, 1, 2]).unwrap(), None);
+        // Pendulum: ~1 m at small amplitude beats ~3600 bph.
+        let (period, bph) = api.pendulum(0.994, 2.0).unwrap().unwrap();
+        assert!((period - 2.0).abs() < 0.01, "{period}");
+        assert!((bph - 3600.0).abs() < 20.0, "{bph}");
+        assert_eq!(api.pendulum(-1.0, 2.0).unwrap(), None);
+        // Opening hours: Saturday 2026-12-19 10:00 open,
+        // 20:00 closed; malformed is an error.
+        let sat = CivilDate::new(2026, 12, 19).unwrap();
+        assert_eq!(
+            api.opening_hours("Mo-Sa 09:00-17:00", sat, 600).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            api.opening_hours("Mo-Sa 09:00-17:00", sat, 1200).unwrap(),
+            Some(false)
+        );
+        assert!(api.opening_hours("whenever", sat, 600).is_err());
+        // Relativity: beta 0.6 => gamma 1.25, proper = 0.8x.
+        let (gamma, proper) = api.relativistic(0.6, 100.0).unwrap().unwrap();
+        assert!((gamma - 1.25).abs() < 1e-9);
+        assert!((proper - 80.0).abs() < 1e-9);
+        assert_eq!(api.relativistic(1.0, 100.0).unwrap(), None);
+        // Pulsar: Crab-like period/pdot gives a young age.
+        let crab = api.pulsar(0.033, 4.2e-13).unwrap().unwrap();
+        assert!(crab.characteristic_age_years > 0.0);
+        assert!(crab.characteristic_age_years < 10_000.0);
+        assert_eq!(api.pulsar(0.0, 1e-15).unwrap(), None);
+        // Washout: 5 half-lives to 1/32 remaining.
+        let hours = api.drug_washout(6.0, 1.0 / 32.0).unwrap().unwrap();
+        assert!((hours - 30.0).abs() < 1e-6, "{hours}");
+        assert_eq!(api.drug_washout(6.0, 1.5).unwrap(), None);
+        // Pipe: 100 m, 0.1 m bore, 0.01 m3/s.
+        let (transit, velocity) = api.pipe_transit(100.0, 0.1, 0.01).unwrap().unwrap();
+        assert!((velocity - 1.2732).abs() < 1e-3, "{velocity}");
+        assert!((transit - 100.0 / velocity).abs() < 1e-6);
+        assert_eq!(api.pipe_transit(100.0, 0.0, 0.01).unwrap(), None);
+        // ICS-TZ through the facade; unknown city is None.
+        assert!(api.alarms_ics_tz("Kyiv", DEMO_NOW).unwrap().is_some());
+        assert_eq!(api.alarms_ics_tz("Atlantis", DEMO_NOW).unwrap(), None);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "alarms_ics_tz",
+            "radio_frame",
+            "pendulum",
+            "opening_hours",
+            "relativistic",
+            "pulsar",
+            "drug_washout",
+            "pipe_transit",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.radio_frame("dcf77", &bits).is_err());
+        assert!(denied.pendulum(1.0, 2.0).is_err());
+        assert!(denied.opening_hours("24/7", sat, 0).is_err());
+        assert!(denied.relativistic(0.5, 1.0).is_err());
+        assert!(denied.pulsar(1.0, 1e-15).is_err());
+        assert!(denied.drug_washout(6.0, 0.5).is_err());
+        assert!(denied.pipe_transit(1.0, 0.1, 0.01).is_err());
+        assert!(denied.alarms_ics_tz("Kyiv", DEMO_NOW).is_err());
     }
 }

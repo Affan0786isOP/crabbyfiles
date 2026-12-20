@@ -31,26 +31,34 @@ pub struct DateTime {
 /// Days from civil date (Howard Hinnant's algorithm), epoch
 /// 1970-01-01 = 0.
 pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y } as i64;
+    // i64 throughout with saturating ops: extreme years
+    // (i32::MIN with m <= 2) must not overflow-panic in debug
+    // or wrap in release.
+    let y = i64::from(y) - if m <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
-    let mp = ((m + 9) % 12) as i64;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let mp = i64::from((m % 12 + 9) % 12);
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
+    era.saturating_mul(146097)
+        .saturating_add(doe)
+        .saturating_sub(719468)
 }
 
 pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
+    let z = z.saturating_add(719468);
+    let era = if z >= 0 { z } else { z.saturating_sub(146096) } / 146097;
+    let doe = z.saturating_sub(era.saturating_mul(146097));
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
+    let y = yoe.saturating_add(era.saturating_mul(400));
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    ((y + if m <= 2 { 1 } else { 0 }) as i32, m, d)
+    let d = (doy - (153 * mp + 2) / 5 + 1).clamp(1, 31) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }.clamp(1, 12) as u32;
+    let year = y
+        .saturating_add(if m <= 2 { 1 } else { 0 })
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    (year, m, d)
 }
 
 pub fn is_leap(year: i32) -> bool {
@@ -74,7 +82,7 @@ pub fn days_in_month(year: i32, month: u32) -> u32 {
 
 /// Weekday 0 = Sunday .. 6 = Saturday. 1970-01-01 was Thursday.
 pub fn weekday_of_days(days: i64) -> u32 {
-    (days + 4).rem_euclid(7) as u32
+    days.saturating_add(4).rem_euclid(7) as u32
 }
 
 impl DateTime {
@@ -97,9 +105,10 @@ impl DateTime {
     }
 
     pub fn to_minutes(self) -> i64 {
-        days_from_civil(self.year, self.month, self.day) * 1440
-            + self.hour as i64 * 60
-            + self.min as i64
+        days_from_civil(self.year, self.month, self.day)
+            .saturating_mul(1440)
+            .saturating_add(i64::from(self.hour).saturating_mul(60))
+            .saturating_add(i64::from(self.min))
     }
 
     pub fn from_minutes(minutes: i64) -> DateTime {
@@ -116,7 +125,7 @@ impl DateTime {
     }
 
     pub fn add_minutes(self, delta: i64) -> DateTime {
-        DateTime::from_minutes(self.to_minutes() + delta)
+        DateTime::from_minutes(self.to_minutes().saturating_add(delta))
     }
 
     pub fn weekday(self) -> u32 {
@@ -128,7 +137,7 @@ impl DateTime {
     }
 
     fn add_days(self, days: i64) -> DateTime {
-        DateTime::from_minutes(self.to_minutes() + days * 1440)
+        DateTime::from_minutes(self.to_minutes().saturating_add(days.saturating_mul(1440)))
     }
 }
 
@@ -242,6 +251,12 @@ impl Trigger {
     /// First run strictly after `after`. `None` for event
     /// triggers (logon/boot), which have no clock schedule.
     pub fn next_run(&self, after: DateTime) -> Option<DateTime> {
+        // A struct-literal trigger can bypass validate()
+        // (Interval{minutes:0} would divide by zero below);
+        // an invalid trigger simply has no next run.
+        if self.validate().is_err() {
+            return None;
+        }
         match *self {
             Trigger::Daily { hour, min } => {
                 let today = after.at(hour, min);
@@ -277,16 +292,23 @@ impl Trigger {
                     m += 1;
                     if m > 12 {
                         m = 1;
-                        y += 1;
+                        y = y.checked_add(1)?;
                     }
                 }
                 None
             }
             Trigger::Interval { minutes, anchor } => {
-                let step = minutes as i64;
-                let diff = after.to_minutes() - anchor.to_minutes();
-                let k = if diff < 0 { 0 } else { diff / step + 1 };
-                Some(anchor.add_minutes(k * step))
+                let step = i64::from(minutes);
+                if step <= 0 {
+                    return None;
+                }
+                let diff = after.to_minutes().saturating_sub(anchor.to_minutes());
+                let k = if diff < 0 {
+                    0
+                } else {
+                    (diff / step).saturating_add(1)
+                };
+                Some(anchor.add_minutes(k.saturating_mul(step)))
             }
             Trigger::AtLogon | Trigger::AtBoot => None,
         }
@@ -304,9 +326,17 @@ impl Trigger {
             Trigger::Interval { minutes, .. } => minutes as i64 + 1,
             Trigger::AtLogon | Trigger::AtBoot => return None,
         };
+        if self.validate().is_err() {
+            return None;
+        }
         let mut cursor = now.add_minutes(-lookback_min);
         let mut last = None;
-        while let Some(next) = self.next_run(cursor) {
+        // Bounded search: lookback/step already bounds this,
+        // but never loop unboundedly on a hostile trigger.
+        for _ in 0..10_000 {
+            let Some(next) = self.next_run(cursor) else {
+                break;
+            };
             if next > now {
                 break;
             }
@@ -577,7 +607,9 @@ impl Scheduler {
     }
 
     /// Bounded parse; corrupt/invalid tasks are dropped and
-    /// counted, never half-applied.
+    /// counted, never half-applied. Oversize text sets
+    /// `oversize` (and counts as dropped) instead of silently
+    /// yielding an empty, enabled scheduler.
     pub fn from_text(text: &str) -> ParsedScheduler {
         let mut sched = Scheduler {
             tasks: Vec::new(),
@@ -588,6 +620,7 @@ impl Scheduler {
             return ParsedScheduler {
                 scheduler: sched,
                 dropped: 1,
+                oversize: true,
             };
         }
         // Group fields by task id, preserving first-seen order.
@@ -603,7 +636,12 @@ impl Scheduler {
                 continue;
             };
             if key == "scheduler.enabled" {
-                sched.enabled = value.trim() == "true";
+                // Garbage is counted, never silently false
+                // (which would disable every task) or true.
+                match parse_bool(value.trim()) {
+                    Some(b) => sched.enabled = b,
+                    None => dropped += 1,
+                }
                 continue;
             }
             let Some(rest) = key.strip_prefix("task.") else {
@@ -626,28 +664,76 @@ impl Scheduler {
                     .find(|(i, f, _)| *i == id && f == field)
                     .map(|(_, _, v)| v.clone())
             };
+            // Unknown or duplicated fields for this task are
+            // corrupt lines, counted rather than ignored.
+            let mut seen: Vec<&str> = Vec::new();
+            for (i, f, _) in &fields {
+                if *i != id {
+                    continue;
+                }
+                let known = matches!(
+                    f.as_str(),
+                    "name"
+                        | "program"
+                        | "trigger"
+                        | "enabled"
+                        | "missed"
+                        | "last_run"
+                        | "last_result"
+                ) || f
+                    .strip_prefix("arg")
+                    .is_some_and(|n| n.parse::<usize>().is_ok_and(|n| n < MAX_ARGS));
+                if !known || seen.contains(&f.as_str()) {
+                    dropped += 1;
+                }
+                seen.push(f.as_str());
+            }
+            // Args must be contiguous arg0..argN; a gap means
+            // the argv in the file is not the argv recorded.
             let mut args = Vec::new();
+            let mut arg_gap = false;
             for i in 0..MAX_ARGS {
                 match get(&format!("arg{i}")) {
-                    Some(a) => args.push(a),
-                    None => break,
+                    Some(a) => {
+                        if arg_gap {
+                            break;
+                        }
+                        args.push(a);
+                    }
+                    None => arg_gap = true,
                 }
             }
+            let has_orphan_arg = (args.len()..MAX_ARGS).any(|i| get(&format!("arg{i}")).is_some());
             let task = (|| {
+                if has_orphan_arg {
+                    return None;
+                }
                 Some(Task {
                     id: id.clone(),
                     name: get("name")?,
                     program: get("program")?,
                     args,
                     trigger: trigger_from_text(&get("trigger")?)?,
-                    enabled: get("enabled").map(|v| v == "true").unwrap_or(true),
-                    missed: get("missed")
-                        .and_then(|v| MissedPolicy::from_slug(&v))
-                        .unwrap_or(MissedPolicy::Skip),
-                    last_run: get("last_run")
-                        .and_then(|v| v.parse::<i64>().ok())
-                        .map(DateTime::from_minutes),
-                    last_result: get("last_result").and_then(|v| v.parse::<i32>().ok()),
+                    // Present-but-garbage enabled/missed/
+                    // last_run/last_result drops the task
+                    // (counted) instead of guessing a default
+                    // that could enable or misreport it.
+                    enabled: match get("enabled") {
+                        Some(v) => parse_bool(&v)?,
+                        None => true,
+                    },
+                    missed: match get("missed") {
+                        Some(v) => MissedPolicy::from_slug(&v)?,
+                        None => MissedPolicy::Skip,
+                    },
+                    last_run: match get("last_run") {
+                        Some(v) => Some(minutes_to_datetime(v.parse::<i64>().ok()?)?),
+                        None => None,
+                    },
+                    last_result: match get("last_result") {
+                        Some(v) => Some(v.parse::<i32>().ok()?),
+                        None => None,
+                    },
                 })
             })();
             match task {
@@ -662,14 +748,37 @@ impl Scheduler {
         ParsedScheduler {
             scheduler: sched,
             dropped,
+            oversize: false,
         }
     }
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Minutes-since-epoch must land in a sane civil range
+/// (years 1..=9999) so it round-trips through `to_minutes`
+/// instead of saturating into a different instant.
+fn minutes_to_datetime(minutes: i64) -> Option<DateTime> {
+    const MIN_MINUTES: i64 = -719_162 * 1440; // 0001-01-01
+    const MAX_MINUTES: i64 = 2_932_897 * 1440; // 10000-01-01
+    if !(MIN_MINUTES..MAX_MINUTES).contains(&minutes) {
+        return None;
+    }
+    Some(DateTime::from_minutes(minutes))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedScheduler {
     pub scheduler: Scheduler,
     pub dropped: usize,
+    /// Text exceeded `MAX_TEXT_BYTES` and was refused whole.
+    pub oversize: bool,
 }
 
 fn trigger_to_text(t: Trigger) -> String {
@@ -705,7 +814,7 @@ fn trigger_from_text(s: &str) -> Option<Trigger> {
         },
         "interval" => Trigger::Interval {
             minutes: num(1)?,
-            anchor: DateTime::from_minutes(parts.get(2)?.parse::<i64>().ok()?),
+            anchor: minutes_to_datetime(parts.get(2)?.parse::<i64>().ok()?)?,
         },
         "logon" => Trigger::AtLogon,
         "boot" => Trigger::AtBoot,
@@ -752,6 +861,25 @@ impl SchedulerSettings {
     pub fn to_text(&self) -> String {
         self.scheduler.to_text()
     }
+    /// Counted parse for the backend boundary: oversize is
+    /// an error, corrupt lines/tasks are counted.
+    pub fn from_text_counted(text: &str) -> Result<(SchedulerSettings, usize), String> {
+        let parsed = Scheduler::from_text(text);
+        if parsed.oversize {
+            return Err(format!(
+                "scheduler settings text is {} bytes (max {MAX_TEXT_BYTES})",
+                text.len()
+            ));
+        }
+        Ok((
+            SchedulerSettings {
+                scheduler: parsed.scheduler,
+            },
+            parsed.dropped,
+        ))
+    }
+
+    /// Lossy convenience parse; backend uses counted.
     pub fn from_text(text: &str) -> SchedulerSettings {
         SchedulerSettings {
             scheduler: Scheduler::from_text(text).scheduler,
@@ -952,5 +1080,75 @@ mod rows_tests {
         let rows = SchedulerSettings::default().rows();
         assert!(rows.iter().any(|r| r.id == "scheduler.enabled"));
         assert!(rows.iter().any(|r| r.id == "scheduler.task_count"));
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn interval_zero_and_invalid_triggers_have_no_next_run() {
+        let anchor = DateTime::new(2026, 12, 18, 9, 0).unwrap();
+        let zero = Trigger::Interval { minutes: 0, anchor };
+        assert_eq!(zero.next_run(anchor), None);
+        assert_eq!(zero.previous_run(anchor), None);
+        assert_eq!(Trigger::Daily { hour: 99, min: 0 }.next_run(anchor), None);
+        assert_eq!(
+            Trigger::Monthly {
+                day: 0,
+                hour: 1,
+                min: 0
+            }
+            .next_run(anchor),
+            None
+        );
+    }
+
+    #[test]
+    fn civil_helpers_saturate_at_extremes() {
+        // Must not panic/wrap in debug or release.
+        let _ = days_from_civil(i32::MIN, 1, 1);
+        let _ = days_from_civil(i32::MAX, 12, 31);
+        let (y, m, d) = civil_from_days(i64::MAX);
+        assert!((1..=12).contains(&m) && (1..=31).contains(&d) && y == i32::MAX);
+        let (y, m, d) = civil_from_days(i64::MIN);
+        assert!((1..=12).contains(&m) && (1..=31).contains(&d) && y == i32::MIN);
+        let _ = weekday_of_days(i64::MAX);
+        let dt = DateTime::from_minutes(i64::MAX);
+        let _ = dt.to_minutes();
+        let _ = dt.add_minutes(i64::MAX);
+        let _ = DateTime::from_minutes(i64::MIN).add_minutes(i64::MIN);
+    }
+
+    #[test]
+    fn counted_parse_garbage_bool_oversize_and_bad_task_fields() {
+        let (s, skipped) =
+            SchedulerSettings::from_text_counted("scheduler.enabled=banana\n").unwrap();
+        assert_eq!(skipped, 1);
+        assert!(s.scheduler.enabled, "garbage keeps default, counted");
+        assert!(SchedulerSettings::from_text_counted(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
+        // Garbage task enabled drops the task instead of
+        // guessing enabled=true.
+        let text = "scheduler.enabled=true\n\
+                    task.a.name=A\ntask.a.program=/bin/true\n\
+                    task.a.trigger=daily:09:00\ntask.a.enabled=banana\n";
+        let (s, skipped) = SchedulerSettings::from_text_counted(text).unwrap();
+        assert!(s.scheduler.tasks.is_empty());
+        assert!(skipped >= 1);
+        // Arg gap drops the task.
+        let text = "task.a.name=A\ntask.a.program=/bin/true\n\
+                    task.a.trigger=daily:09:00\ntask.a.arg1=orphan\n";
+        let (s, skipped) = SchedulerSettings::from_text_counted(text).unwrap();
+        assert!(s.scheduler.tasks.is_empty());
+        assert!(skipped >= 1);
+        // Extreme last_run drops the task.
+        let text = format!(
+            "task.a.name=A\ntask.a.program=/bin/true\n\
+             task.a.trigger=daily:09:00\ntask.a.last_run={}\n",
+            i64::MAX
+        );
+        let (s, _) = SchedulerSettings::from_text_counted(&text).unwrap();
+        assert!(s.scheduler.tasks.is_empty());
     }
 }

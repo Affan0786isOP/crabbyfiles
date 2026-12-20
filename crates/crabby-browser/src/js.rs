@@ -29,12 +29,23 @@
 //! (`navigator.serviceWorker.register`, worker realm with no
 //! DOM, install/activate/fetch/message/sync events, Cache
 //! Storage via `caches`, live `clients.matchAll/get/claim`,
-//! `postMessage` both ways, navigation preload, fetch
-//! interception at the engine choke point; synchronous
-//! dispatch on the calling thread, worker realm retained per
-//! scope but killable -- see SERVICE_WORKER.md). Push and
-//! periodic sync are absent (no push service), so pages
-//! feature-detect and degrade honestly. Scripts (inline and external `src=`)
+//! `postMessage` both ways with transferred `MessageChannel`
+//! ports, worker `statechange` and registration
+//! `updatefound` firing over identity-cached facades,
+//! navigation preload, fetch interception at the engine
+//! choke point; synchronous dispatch on the calling thread,
+//! worker realm retained per scope but killable -- see
+//! SERVICE_WORKER.md). Leap-19 messaging shares one
+//! structured-clone core (`structuredClone`,
+//! `BroadcastChannel`, window/port/worker/client
+//! `postMessage`): payloads travel as the owned `Send` clone
+//! graph in [`crate::message_clone`] (cycles, `undefined`,
+//! `NaN`, `Map`/`Set`/`Date`/`RegExp` preserved; functions
+//! and host objects are a `DataCloneError`), and message
+//! tasks are delivered realm-correctly at the synchronous
+//! drain/checkpoints. Push and periodic sync are absent (no
+//! push service), so pages feature-detect and degrade
+//! honestly. Scripts (inline and external `src=`)
 //! run in document order
 //! against the parsed DOM; one script failing does not stop the
 //! next, matching browser behavior.
@@ -72,7 +83,31 @@
 //! shell with a loop guard, and `alert()` queues a real
 //! dialog. `confirm()`/`prompt()` cannot block the
 //! synchronous interpreter, so they return false/null and are
-//! counted in the banner (labeled). `localStorage` persists
+//! counted in the banner (labeled). The Web Animations API
+//! (Leap-22, [`crate::web_anim`]) is real: `element.animate`,
+//! `Animation`/`KeyframeEffect`, `document.timeline`,
+//! `getAnimations`, finish/cancel events and promises,
+//! sampled into layout/paint by the Leap-21 clock; play/pause
+//! apply immediately (`pending` false, `ready` resolved),
+//! CSS animations are not yet reflected in `getAnimations`,
+//! Programmatic scrolling is real: `window.scrollTo/scrollBy/
+//! scroll` (numeric and options forms), live `scrollX/scrollY`
+//! (synced with shell wheel/keyboard scrolling through the
+//! retained runtime), `element.scrollIntoView`, and
+//! `documentElement/body.scrollTop/scrollLeft` read/write all
+//! reach the shell, which clamps to the laid-out scroll range
+//! (including programmatic scroll of a `hidden` viewport axis
+//! being refused by that clamp, as in browsers). Smooth
+//! behavior is accepted and applied instantly (labeled: no
+//! scroll animation yet), and there are no scroll/view
+//! timelines or pseudo-element
+//! targets. The CSSOM surface is real: `getComputedStyle`
+//! (incl. `::before`/`::after`) reads the cascade with
+//! `!important` tiers and custom properties, and
+//! `element.style` is a full declaration API (`setProperty`
+//! incl. custom properties and priority, `removeProperty`,
+//! `cssText`, box-shorthand synthesis); only modeled
+//! properties serialize. `localStorage` persists
 //! per origin (see `storage`); `sessionStorage` is separate
 //! and per page load. Execution is bounded
 //! by a step budget and call-depth cap so a hostile or broken
@@ -81,14 +116,25 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
+use crate::css_anim::{AnimationDirection, FillMode, TimingFunction};
 use crate::engine::{
-    collapse_ws, document_cookie, escape_html, fetch_api, fetch_subresource_from,
-    fetch_worker_script, parse_html, resolve_url, set_document_cookie, set_fetch_interceptor,
-    status_text_for, Document, Element, HttpRequest, InterceptedResponse, Node, RedirectMode,
-    Selector,
+    collapse_ws, document_cookie, element_referrer_policy, escape_html, fetch_api,
+    fetch_subresource_with_referrer, fetch_worker_script, hsts_upgraded_url, parse_html,
+    resolve_url,
+    set_document_cookie, set_fetch_interceptor,
+    status_text_for, CredentialsMode, Document, Element, HttpRequest, InterceptedResponse, Node,
+    RedirectMode, Selector,
 };
+use crate::transport_security::{nosniff_block, NosniffKind, ReferrerPolicy};
+use crate::web_security::ResourceKind;
+use crate::message_clone::{CloneData, CloneGraph, CloneNode};
 use crate::service_worker as sw;
+use crate::web_anim::{
+    Composite, EffectTiming, IterationComposite, KeyframeEffectModel, PlayState, RawKeyframe,
+    SharedEffect, WebAnimEvent, WebAnimation, MAX_ANIM_ID_CHARS, MAX_WEB_ANIMATIONS,
+};
 
 /// Hard execution bounds (labeled limit, see module docs).
 pub const MAX_STEPS: u64 = 5_000_000;
@@ -97,8 +143,52 @@ pub const MAX_SCRIPTS: usize = 64;
 pub const MAX_SCRIPT_BYTES: usize = 512 * 1024;
 const MAX_STRING: usize = 1024 * 1024;
 const MAX_ARRAY: usize = 1_000_000;
+/// Hostile-page stack guard: weighted recursive-descent
+/// budget. Parser frames differ hugely in size (measured
+/// in debug builds: statement frames ~28 KiB, primary
+/// ~12-15 KiB, unary ~5 KiB), and a frame stays live while
+/// its nested construct parses, so each guarded entry point
+/// charges its live-frame cost against this budget: ~190
+/// nested blocks/assignments/patterns, ~70 nested parens/
+/// array literals, ~380 unary/`**` operators, ~50 nested
+/// functions. Parsing runs on a dedicated 16 MiB-stack
+/// thread (see `parse_script`), which this budget fits
+/// with margin in debug and release; without the budget a
+/// 512 KiB `((((...`/`{{{{...` script would overflow any
+/// stack (process abort, not a catchable JS error). The
+/// budget also bounds AST depth, so eval/drop recursion
+/// stays finite (eval/exec have their own tighter caps).
+pub const MAX_PARSE_DEPTH: usize = 1536;
+/// Cap on iterative operator/member/comma chains, whose
+/// left-deep ASTs recurse in eval/drop just like nesting.
+pub const MAX_EXPR_CHAIN: usize = 128;
+/// Evaluator expression-nesting cap within one function
+/// activation (reset at call boundaries; call depth has
+/// its own cap). AST depth beyond this throws RangeError
+/// instead of overflowing the stack in eval.
+pub const MAX_EVAL_DEPTH: usize = 96;
+/// Statement-nesting cap within one activation, same idea.
+pub const MAX_EXEC_DEPTH: usize = 64;
+/// DOM depth cap for JS mutation, aligned with the HTML
+/// parser's 256: `appendChild` must not build trees the
+/// recursive layout/paint/serialize walks cannot survive,
+/// nor exponential self-append clones.
+pub const MAX_DOM_DEPTH: usize = 256;
+/// Node budget for one appended subtree (clone cost guard).
+pub const MAX_APPEND_NODES: usize = 100_000;
 
 // ------------------------------------------------------------------ values
+
+/// Which element an `element.style` proxy addresses: an
+/// in-document child-index path, or a detached element in
+/// the interpreter's store (its style attr is real too --
+/// `createElement` + `style.setProperty` before insertion
+/// is the common pattern).
+#[derive(Clone, PartialEq, Eq)]
+pub enum StyleTarget {
+    Path(Vec<usize>),
+    Detached(usize),
+}
 
 #[derive(Clone)]
 pub enum Value {
@@ -117,7 +207,7 @@ pub enum Value {
     /// interpreter's detached store) until appended.
     Detached(usize),
     /// `element.style` proxy (writes merge into the style attr).
-    Style(Vec<usize>),
+    Style(StyleTarget),
     /// `element.classList` proxy.
     ClassList(Vec<usize>),
     Document,
@@ -129,6 +219,108 @@ pub enum Value {
     Map(Rc<RefCell<MapData>>),
     Set(Rc<RefCell<SetData>>),
     Iterator(Rc<RefCell<IteratorData>>),
+}
+
+impl Value {
+    /// Move this value's direct children into `work` when it
+    /// is the sole owner of its container and the container
+    /// is not currently borrowed. Shared (including cyclic)
+    /// and borrowed containers are left intact: shared ones
+    /// still have another owner, cyclic ones leak as they
+    /// did before (no GC in the subset), and borrowed ones
+    /// are being read up-stack.
+    fn drain_children(&mut self, work: &mut Vec<Value>) {
+        match self {
+            Value::Array(items) if Rc::strong_count(items) == 1 => {
+                if let Ok(mut items) = items.try_borrow_mut() {
+                    work.append(&mut items);
+                }
+            }
+            Value::Object(pairs) if Rc::strong_count(pairs) == 1 => {
+                if let Ok(mut pairs) = pairs.try_borrow_mut() {
+                    work.extend(pairs.drain(..).map(|(_, value)| value));
+                }
+            }
+            Value::Map(data) if Rc::strong_count(data) == 1 => {
+                if let Ok(mut data) = data.try_borrow_mut() {
+                    for slot in data.slots.drain(..).flatten() {
+                        work.push(slot.0);
+                        work.push(slot.1);
+                    }
+                    work.extend(data.props.drain(..).map(|(_, value)| value));
+                }
+            }
+            Value::Set(data) if Rc::strong_count(data) == 1 => {
+                if let Ok(mut data) = data.try_borrow_mut() {
+                    work.extend(data.slots.drain(..).flatten());
+                    work.extend(data.props.drain(..).map(|(_, value)| value));
+                }
+            }
+            Value::Iterator(data) if Rc::strong_count(data) == 1 => {
+                if let Ok(mut data) = data.try_borrow_mut() {
+                    // Source containers go through the worklist
+                    // too: dropping them in place would recurse
+                    // into whatever deep value they hold.
+                    match &mut data.source {
+                        IterSource::Snapshot(values, _) => work.append(values),
+                        IterSource::Map(map, _) => work.push(Value::Map(map.clone())),
+                        IterSource::Set(set, _) => work.push(Value::Set(set.clone())),
+                        IterSource::Array(items, _) => work.push(Value::Array(items.clone())),
+                        IterSource::Pairs(..) | IterSource::Text(_) => {}
+                    }
+                    work.extend(data.props.drain(..).map(|(_, value)| value));
+                }
+            }
+            Value::Promise(state) if Rc::strong_count(state) == 1 => {
+                if let Ok(mut state) = state.try_borrow_mut() {
+                    if let Some(Ok(value) | Err(value)) = state.settled.take() {
+                        work.push(value);
+                    }
+                    // Chained promises (`p.then(..).then(..)`)
+                    // nest through waiter states; route them
+                    // through the worklist instead of dropping
+                    // the Rc chain recursively.
+                    for (on_ok, on_err, next) in state.waiters.drain(..) {
+                        work.extend(on_ok);
+                        work.extend(on_err);
+                        work.push(Value::Promise(next));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Iterative drop: a page can build arbitrarily deep values
+/// in a loop (`let a = []; for (...) a = [a];`), and the
+/// derived recursive drop of `Rc<RefCell<Vec<Value>>>`
+/// chains overflowed the stack when the value died.
+/// Draining children into a worklist keeps drop O(1) stack
+/// for acyclic sole-owned containers.
+impl Drop for Value {
+    fn drop(&mut self) {
+        // Fast path: scalars and leaf handles have no
+        // children to drain; avoid the worklist entirely.
+        if !matches!(
+            self,
+            Value::Array(_)
+                | Value::Object(_)
+                | Value::Map(_)
+                | Value::Set(_)
+                | Value::Iterator(_)
+                | Value::Promise(_)
+        ) {
+            return;
+        }
+        let mut work: Vec<Value> = Vec::new();
+        self.drain_children(&mut work);
+        while let Some(mut value) = work.pop() {
+            value.drain_children(&mut work);
+            // `value` now drops with its container emptied
+            // (or shared/borrowed, the pre-existing path).
+        }
+    }
 }
 
 /// `Map` storage: insertion-ordered slots. Deleted entries
@@ -163,6 +355,8 @@ pub enum IterSource {
     Map(Rc<RefCell<MapData>>, IterKind),
     Set(Rc<RefCell<SetData>>, IterKind),
     Array(Rc<RefCell<Vec<Value>>>, IterKind),
+    /// Snapshot values (typed-array keys/values/entries).
+    Snapshot(Vec<Value>, IterKind),
     /// Snapshot pairs for the entry lists
     /// (Headers/FormData/URLSearchParams), whose storage is a
     /// plain pair array replaced on mutation.
@@ -221,8 +415,8 @@ pub struct NativeFn {
 pub struct Func {
     pub name: String,
     pub params: Vec<String>,
-    pub body: Rc<Vec<Stmt>>,
-    pub expr_body: Option<Rc<Expr>>,
+    pub body: Arc<Vec<Stmt>>,
+    pub expr_body: Option<Arc<Expr>>,
     pub env: EnvRef,
     pub this_capture: Option<Value>,
     pub is_async: bool,
@@ -304,6 +498,17 @@ impl Value {
         }
     }
     pub fn to_js_string(&self) -> String {
+        self.to_js_string_depth(0)
+    }
+    fn to_js_string_depth(&self, depth: usize) -> String {
+        // Cyclic arrays (`a=[];a.push(a);String(a)`) recurse
+        // forever in a naive join; browsers throw RangeError.
+        // This infallible helper truncates past the cap
+        // (empty, like null in a join) instead of aborting
+        // the process on a hostile page.
+        if depth > 64 {
+            return String::new();
+        }
         match self {
             Value::Undefined => "undefined".into(),
             Value::Null => "null".into(),
@@ -315,16 +520,42 @@ impl Value {
                 .iter()
                 .map(|v| match v {
                     Value::Undefined | Value::Null => String::new(),
-                    other => other.to_js_string(),
+                    other => other.to_js_string_depth(depth + 1),
                 })
                 .collect::<Vec<_>>()
                 .join(","),
-            Value::Object(_) => match entry_list_type(self).as_deref() {
-                Some("URLSearchParams") => {
-                    encode_entry_list(&entry_list_entries(self).unwrap_or_default())
+            Value::Object(_) => match webapi_type(self).as_deref() {
+                Some(name) if crate::webapi::TypedKind::from_name(name).is_some() => {
+                    typed_values(self)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|v| format_js_number(*v))
+                        .collect::<Vec<_>>()
+                        .join(",")
                 }
-                Some(name @ ("FormData" | "Headers")) => format!("[object {name}]"),
-                _ => "[object Object]".into(),
+                Some("DOMException") => {
+                    let name = object_get_own(self, "name")
+                        .map(|v| v.to_js_string_depth(depth + 1))
+                        .unwrap_or_default();
+                    let message = object_get_own(self, "message")
+                        .map(|v| v.to_js_string_depth(depth + 1))
+                        .unwrap_or_default();
+                    if message.is_empty() {
+                        name
+                    } else {
+                        format!("{name}: {message}")
+                    }
+                }
+                Some(name) => format!("[object {name}]"),
+                None => match entry_list_type(self).as_deref() {
+                    Some("URLSearchParams") => {
+                        encode_entry_list(&entry_list_entries(self).unwrap_or_default())
+                    }
+                    Some(name @ ("FormData" | "Headers")) => format!("[object {name}]"),
+                    _ => "[object Object]".into(),
+                },
+                Some(name) => format!("[object {name}]"),
+                None => "[object Object]".into(),
             },
             Value::Promise(_) => "[object Object]".into(),
             Value::Map(_) => "[object Map]".into(),
@@ -338,9 +569,9 @@ impl Value {
                 )
             }
             Value::Class(class) => format!("class {} {{ [crabby code] }}", class.name),
-            Value::Element(_) | Value::Detached(_) | Value::Style(_) | Value::ClassList(_) => {
-                "[object HTMLElement]".into()
-            }
+            Value::Element(_) | Value::Detached(_) => "[object HTMLElement]".into(),
+            Value::Style(_) => "[object CSSStyleDeclaration]".into(),
+            Value::ClassList(_) => "[object DOMTokenList]".into(),
             Value::Document => "[object HTMLDocument]".into(),
             Value::Window => "[object Window]".into(),
             Value::Location => "[object Location]".into(),
@@ -576,6 +807,19 @@ fn iterator_next(data: &Rc<RefCell<IteratorData>>) -> Value {
                 }),
                 None => Step::Done,
             },
+            IterSource::Snapshot(values, kind) => {
+                if index >= values.len() {
+                    Step::Done
+                } else {
+                    Step::Value(match kind {
+                        IterKind::Keys => Value::Num(index as f64),
+                        IterKind::Values => values[index].clone(),
+                        IterKind::Entries => {
+                            Value::arr(vec![Value::Num(index as f64), values[index].clone()])
+                        }
+                    })
+                }
+            }
             IterSource::Text(chars) => match chars.get(index) {
                 Some(c) => Step::Value(Value::Str(c.to_string())),
                 None => Step::Done,
@@ -622,6 +866,17 @@ fn default_iterator(value: &Value) -> Option<Value> {
             "Set Iterator",
         )),
         Value::Iterator(_) => Some(value.clone()),
+        Value::Object(_) if typed_values(value).is_some() => Some(make_iterator(
+            IterSource::Snapshot(
+                typed_values(value)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(Value::Num)
+                    .collect(),
+                IterKind::Values,
+            ),
+            "Array Iterator",
+        )),
         Value::Object(_) if entry_list_type(value).is_some() => Some(make_iterator(
             IterSource::Pairs(
                 entry_list_entries(value).unwrap_or_default(),
@@ -646,12 +901,12 @@ fn iterable_items(value: &Value) -> JsResult<Vec<Value>> {
             value.to_js_string()
         )));
     };
-    let Value::Iterator(data) = iterator else {
+    let Value::Iterator(data) = &iterator else {
         unreachable!("default_iterator returns an Iterator")
     };
     let mut out = Vec::new();
     loop {
-        let step = iterator_next(&data);
+        let step = iterator_next(data);
         if matches!(object_get_own(&step, "done"), Some(Value::Bool(true))) {
             return Ok(out);
         }
@@ -1153,8 +1408,8 @@ pub enum Expr {
     Func {
         name: String,
         params: Vec<String>,
-        body: Rc<Vec<Stmt>>,
-        expr_body: Option<Rc<Expr>>,
+        body: Arc<Vec<Stmt>>,
+        expr_body: Option<Arc<Expr>>,
         arrow: bool,
         is_async: bool,
     },
@@ -1333,7 +1588,7 @@ fn expr_to_assign_pattern(expr: &Expr) -> Option<AssignPattern> {
 pub struct ClassExpr {
     pub name: String,
     pub super_class: Option<Expr>,
-    pub ctor: Option<(Vec<String>, Rc<Vec<Stmt>>)>,
+    pub ctor: Option<(Vec<String>, Arc<Vec<Stmt>>)>,
     pub methods: Vec<ClassMemberExpr>,
     pub statics: Vec<ClassMemberExpr>,
     pub fields: Vec<(String, Option<Expr>)>,
@@ -1345,7 +1600,7 @@ pub struct ClassMemberExpr {
     pub name: String,
     pub kind: MemberKind,
     pub params: Vec<String>,
-    pub body: Rc<Vec<Stmt>>,
+    pub body: Arc<Vec<Stmt>>,
     pub is_async: bool,
 }
 
@@ -1357,7 +1612,7 @@ pub enum Stmt {
     FuncDecl {
         name: String,
         params: Vec<String>,
-        body: Rc<Vec<Stmt>>,
+        body: Arc<Vec<Stmt>>,
         is_async: bool,
     },
     ClassDecl {
@@ -1426,6 +1681,8 @@ struct Parser {
     /// body is parsed next (stack: defaults may nest functions).
     /// `parse_block_stmts` and arrow bodies consume the top.
     param_prologues: Vec<Vec<Stmt>>,
+    /// Current guarded recursion depth (see MAX_PARSE_DEPTH).
+    depth: usize,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -1519,6 +1776,58 @@ impl Parser {
     }
     fn semi(&mut self) {
         self.eat_punct(";");
+    }
+
+    fn enter(&mut self, cost: usize) -> Result<(), String> {
+        if self.depth + cost > MAX_PARSE_DEPTH {
+            return Err(format!(
+                "script nesting exceeds the {MAX_PARSE_DEPTH}-unit Crabby subset cap"
+            ));
+        }
+        self.depth += cost;
+        Ok(())
+    }
+
+    // Guarded wrappers: every recursive-descent cycle passes
+    // at least one of these (parens/literals/calls via
+    // primary, unary/await/new via unary, assignment/arrow/
+    // ternary branches via assign, `**` via binary, blocks/
+    // if/for/try via stmt, destructuring via pattern).
+    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        self.enter(8)?;
+        let out = self.parse_stmt_inner();
+        self.depth -= 8;
+        out
+    }
+    fn parse_assign(&mut self) -> Result<Expr, String> {
+        self.enter(8)?;
+        let out = self.parse_assign_inner();
+        self.depth -= 8;
+        out
+    }
+    fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
+        self.enter(4)?;
+        let out = self.parse_binary_inner(min_prec);
+        self.depth -= 4;
+        out
+    }
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        self.enter(4)?;
+        let out = self.parse_unary_inner();
+        self.depth -= 4;
+        out
+    }
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        self.enter(6)?;
+        let out = self.parse_primary_inner();
+        self.depth -= 6;
+        out
+    }
+    fn parse_pattern(&mut self) -> Result<Pattern, String> {
+        self.enter(8)?;
+        let out = self.parse_pattern_inner();
+        self.depth -= 8;
+        out
     }
 
     fn parse_program(&mut self) -> Result<Vec<Stmt>, String> {
@@ -1629,7 +1938,7 @@ impl Parser {
     /// Parse a binding/assignment pattern: identifier, array
     /// pattern (`[a, , b = 1, ...rest]`) or object pattern
     /// (`{a, b: c = 1, "k": d, [expr]: e, ...rest}`).
-    fn parse_pattern(&mut self) -> Result<Pattern, String> {
+    fn parse_pattern_inner(&mut self) -> Result<Pattern, String> {
         if self.eat_punct("[") {
             let mut elems = Vec::new();
             while !self.at_punct("]") {
@@ -1992,7 +2301,7 @@ impl Parser {
             };
             if self.at_punct("(") {
                 let params = self.parse_params()?;
-                let body = Rc::new(self.parse_block_stmts()?);
+                let body = Arc::new(self.parse_block_stmts()?);
                 if member_name == "constructor" && !is_static {
                     if class.ctor.is_some() {
                         return Err("duplicate constructor in class".into());
@@ -2132,7 +2441,7 @@ impl Parser {
                     "__default".into()
                 };
                 let params = self.parse_params()?;
-                let body = Rc::new(self.parse_block_stmts()?);
+                let body = Arc::new(self.parse_block_stmts()?);
                 return Ok(Stmt::Export {
                     stmt: Some(Box::new(Stmt::FuncDecl {
                         name: name.clone(),
@@ -2230,7 +2539,7 @@ impl Parser {
         if self.eat_ident("function") {
             let name = self.expect_ident()?;
             let params = self.parse_params()?;
-            let body = Rc::new(self.parse_block_stmts()?);
+            let body = Arc::new(self.parse_block_stmts()?);
             return Ok(Stmt::Export {
                 stmt: Some(Box::new(Stmt::FuncDecl {
                     name: name.clone(),
@@ -2262,7 +2571,7 @@ impl Parser {
         Err("unsupported export form in the Crabby JS subset".into())
     }
 
-    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         if self.eat_punct(";") {
             return Ok(Stmt::Empty);
         }
@@ -2280,7 +2589,7 @@ impl Parser {
             self.next();
             let name = self.expect_ident()?;
             let params = self.parse_params()?;
-            let body = Rc::new(self.parse_block_stmts()?);
+            let body = Arc::new(self.parse_block_stmts()?);
             return Ok(Stmt::FuncDecl {
                 name,
                 params,
@@ -2291,7 +2600,7 @@ impl Parser {
         if self.eat_ident("function") {
             let name = self.expect_ident()?;
             let params = self.parse_params()?;
-            let body = Rc::new(self.parse_block_stmts()?);
+            let body = Arc::new(self.parse_block_stmts()?);
             return Ok(Stmt::FuncDecl {
                 name,
                 params,
@@ -2560,14 +2869,21 @@ impl Parser {
     fn parse_expr(&mut self) -> Result<Expr, String> {
         // Comma operator: keep the last value.
         let mut expr = self.parse_assign()?;
+        let mut chain = 0usize;
         while self.eat_punct(",") {
+            chain += 1;
+            if chain > MAX_EXPR_CHAIN {
+                return Err(format!(
+                    "expression chain exceeds the {MAX_EXPR_CHAIN}-operator Crabby subset cap"
+                ));
+            }
             let next = self.parse_assign()?;
             expr = Expr::Binary(",".into(), Box::new(expr), Box::new(next));
         }
         Ok(expr)
     }
 
-    fn parse_assign(&mut self) -> Result<Expr, String> {
+    fn parse_assign_inner(&mut self) -> Result<Expr, String> {
         // Async arrow functions: async ident => ... /
         // async (params) => ... (`async` alone stays an ident).
         if self.at_ident("async") {
@@ -2653,14 +2969,14 @@ impl Parser {
             return Ok(Expr::Func {
                 name: String::new(),
                 params,
-                body: Rc::new(body),
+                body: Arc::new(body),
                 expr_body: None,
                 arrow: true,
                 is_async,
             });
         }
         if self.at_punct("{") {
-            let body = Rc::new(self.parse_block_stmts()?);
+            let body = Arc::new(self.parse_block_stmts()?);
             Ok(Expr::Func {
                 name: String::new(),
                 params,
@@ -2675,8 +2991,8 @@ impl Parser {
             Ok(Expr::Func {
                 name: String::new(),
                 params,
-                body: Rc::new(Vec::new()),
-                expr_body: Some(Rc::new(expr)),
+                body: Arc::new(Vec::new()),
+                expr_body: Some(Arc::new(expr)),
                 arrow: true,
                 is_async,
             })
@@ -2735,9 +3051,16 @@ impl Parser {
         }
     }
 
-    fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
+    fn parse_binary_inner(&mut self, min_prec: u8) -> Result<Expr, String> {
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            if chain > MAX_EXPR_CHAIN {
+                return Err(format!(
+                    "expression chain exceeds the {MAX_EXPR_CHAIN}-operator Crabby subset cap"
+                ));
+            }
             let Some((op, prec)) = self.binary_op() else {
                 break;
             };
@@ -2755,7 +3078,7 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_unary(&mut self) -> Result<Expr, String> {
+    fn parse_unary_inner(&mut self) -> Result<Expr, String> {
         if self.at_ident("await") {
             self.next();
             let inner = self.parse_unary()?;
@@ -2790,7 +3113,14 @@ impl Parser {
             // Member-only callee: `new Error("x")` must not parse
             // as `new (Error("x"))`.
             let mut callee = self.parse_primary()?;
+            let mut chain = 0usize;
             loop {
+                chain += 1;
+                if chain > MAX_EXPR_CHAIN {
+                    return Err(format!(
+                        "member/call chain exceeds the {MAX_EXPR_CHAIN}-link Crabby subset cap"
+                    ));
+                }
                 if self.eat_punct(".") {
                     let name = self.expect_ident()?;
                     callee = Expr::Member(Box::new(callee), name);
@@ -2842,7 +3172,14 @@ impl Parser {
     }
 
     fn apply_postfix(&mut self, mut expr: Expr) -> Result<Expr, String> {
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            if chain > MAX_EXPR_CHAIN {
+                return Err(format!(
+                    "member/call chain exceeds the {MAX_EXPR_CHAIN}-link Crabby subset cap"
+                ));
+            }
             if self.eat_punct(".") || self.eat_punct("?.") {
                 let name = self.expect_ident()?;
                 expr = Expr::Member(Box::new(expr), name);
@@ -2870,7 +3207,7 @@ impl Parser {
         Ok(expr)
     }
 
-    fn parse_primary(&mut self) -> Result<Expr, String> {
+    fn parse_primary_inner(&mut self) -> Result<Expr, String> {
         if self.at_ident("class") {
             return Ok(Expr::Class(Box::new(self.parse_class_expr()?)));
         }
@@ -2883,7 +3220,7 @@ impl Parser {
                 String::new()
             };
             let params = self.parse_params()?;
-            let body = Rc::new(self.parse_block_stmts()?);
+            let body = Arc::new(self.parse_block_stmts()?);
             return Ok(Expr::Func {
                 name: fname,
                 params,
@@ -2910,7 +3247,7 @@ impl Parser {
                         String::new()
                     };
                     let params = self.parse_params()?;
-                    let body = Rc::new(self.parse_block_stmts()?);
+                    let body = Arc::new(self.parse_block_stmts()?);
                     Ok(Expr::Func {
                         name: fname,
                         params,
@@ -3019,7 +3356,7 @@ impl Parser {
                     if self.at_punct("(") {
                         // Method shorthand { name(args) { ... } }
                         let params = self.parse_params()?;
-                        let body = Rc::new(self.parse_block_stmts()?);
+                        let body = Arc::new(self.parse_block_stmts()?);
                         pairs.push((
                             format!("{prefix}{key}"),
                             Expr::Func {
@@ -3051,12 +3388,35 @@ impl Parser {
 }
 
 pub fn parse_script(source: &str) -> Result<Vec<Stmt>, String> {
+    // Parse on a dedicated big-stack thread: recursive-descent
+    // frames are tens of KiB in debug builds, so even the
+    // weighted depth budget below needs ~3 MiB of stack --
+    // more than a default 2 MiB spawned thread (the shell's
+    // threads included) guarantees. The AST is `Arc`-shared
+    // precisely so it can cross back. Spawn failure falls
+    // back to parsing inline (the budget still bounds depth;
+    // it just needs the caller's stack to hold it).
+    let owned = source.to_string();
+    match std::thread::Builder::new()
+        .name("crabby-js-parse".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || parse_script_inner(&owned))
+    {
+        Ok(handle) => handle
+            .join()
+            .unwrap_or_else(|_| Err("script parser thread panicked".into())),
+        Err(_) => parse_script_inner(source),
+    }
+}
+
+fn parse_script_inner(source: &str) -> Result<Vec<Stmt>, String> {
     let toks = lex(source)?;
     Parser {
         toks,
         pos: 0,
         temp_counter: 0,
         param_prologues: Vec::new(),
+        depth: 0,
     }
     .parse_program()
 }
@@ -3095,17 +3455,71 @@ struct Listener {
 /// into the page. The document itself stays with the shell;
 /// dispatch borrows it back.
 pub struct PageRuntime {
+    /// Identity of this document realm for message-task
+    /// delivery (ports/broadcast/statechange listeners belong
+    /// to the document that created them).
+    realm_id: u64,
     globals: EnvRef,
     listeners: Vec<Listener>,
     detached: Vec<Element>,
     modules: HashMap<String, Value>,
     session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
     rng_state: u64,
+    /// Script animations (Leap-22) and their JS facades,
+    /// retained so the shell clock can adopt/sample them and
+    /// finish/cancel events dispatch into this realm.
+    web_animations: Vec<Rc<RefCell<WebAnimation>>>,
+    anim_facades: HashMap<u64, AnimFacade>,
+    effect_facades: HashMap<
+        u64,
+        (
+            SharedEffect,
+            Value,
+            Rc<RefCell<Option<Rc<RefCell<WebAnimation>>>>>,
+        ),
+    >,
+    /// Document-timeline epoch: `performance.now()` and
+    /// animation start times count from here, and the shell
+    /// adopts it as its animation-clock epoch so both agree.
+    timeline_epoch: std::time::Instant,
+    next_anim_id: u64,
+    timeline_facade: Option<Value>,
+    /// Live window scroll position in CSS px, shared with the
+    /// interpreter so `scrollX/scrollY` and the shell agree.
+    scroll_pos: Rc<RefCell<(f64, f64)>>,
 }
 
 impl PageRuntime {
+    /// Tell the page where the shell scrolled to (wheel,
+    /// keyboard, scrollbar, fragment): `scrollX/scrollY` and
+    /// the bare globals read this on the next dispatch.
+    pub fn set_scroll(&mut self, x: f64, y: f64) {
+        *self.scroll_pos.borrow_mut() = (x.max(0.0), y.max(0.0));
+        self.globals.declare("scrollX", Value::Num(x.max(0.0)));
+        self.globals.declare("pageXOffset", Value::Num(x.max(0.0)));
+        self.globals.declare("scrollY", Value::Num(y.max(0.0)));
+        self.globals.declare("pageYOffset", Value::Num(y.max(0.0)));
+    }
+    pub fn scroll_pos(&self) -> (f64, f64) {
+        *self.scroll_pos.borrow()
+    }
     pub fn listener_count(&self) -> usize {
         self.listeners.len()
+    }
+
+    /// Shared handles to this page's script animations, for
+    /// the shell clock to adopt (Leap-22).
+    pub fn web_animation_handles(&self) -> Vec<Rc<RefCell<WebAnimation>>> {
+        self.web_animations.clone()
+    }
+
+    pub fn has_web_animations(&self) -> bool {
+        !self.web_animations.is_empty()
+    }
+
+    /// The document-timeline epoch (see the field docs).
+    pub fn timeline_epoch(&self) -> std::time::Instant {
+        self.timeline_epoch
     }
 }
 
@@ -3116,6 +3530,7 @@ impl PageRuntime {
 /// from the bounded retained cache drops it and the next
 /// event re-evaluates the script in a fresh realm.
 struct WorkerRuntime {
+    realm_id: u64,
     globals: EnvRef,
     listeners: Vec<Listener>,
     detached: Vec<Element>,
@@ -3135,6 +3550,7 @@ const MAX_SW_DISPATCH_DEPTH: usize = 8;
 thread_local! {
     static RETAINED_WORKERS: RefCell<Vec<(String, WorkerRuntime)>> =
         const { RefCell::new(Vec::new()) };
+    static NEXT_REALM_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     /// This thread's current page document as a service-worker
     /// client: (client id, url). One document per thread is
     /// the synchronous-subset model (the shell may also report
@@ -3144,17 +3560,57 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+fn next_realm_id() -> u64 {
+    NEXT_REALM_ID.with(|next| {
+        let id = next.get();
+        next.set(id + 1);
+        id
+    })
+}
+
 /// Drop a scope's retained worker realm (unregister, update,
 /// clear-data). Next dispatch re-evaluates the script.
+/// Ports/broadcast channels the killed realm owned are
+/// disentangled/closed with it (Leap-19), matching the
+/// spec's worker-termination contract.
 pub(crate) fn sw_drop_worker_realm(scope: &str) {
     RETAINED_WORKERS.with(|retained| {
         retained.borrow_mut().retain(|(s, _)| s != scope);
     });
+    close_worker_owned_messaging(scope);
 }
 
-/// Drop every retained worker realm (clear-data).
-pub(crate) fn sw_drop_all_worker_realms() {
+/// Drop every retained worker realm (clear-data): cached
+/// worker facades transition to `redundant` (queued
+/// `statechange` for their page listeners), worker-owned
+/// ports/channels close, and pending activations drop.
+pub fn sw_drop_all_worker_realms() {
     RETAINED_WORKERS.with(|retained| retained.borrow_mut().clear());
+    let facades: Vec<(String, sw::Worker)> = WORKER_FACADES.with(|facades| {
+        facades
+            .borrow()
+            .iter()
+            .map(|facade| {
+                (
+                    facade.scope.clone(),
+                    sw::Worker {
+                        id: facade.worker_id,
+                        script_url: facade.script_url.clone(),
+                        script_hash: facade.script_hash,
+                        state: sw::WorkerState::Redundant,
+                        script_source: String::new(),
+                    },
+                )
+            })
+            .collect()
+    });
+    for (scope, worker) in &facades {
+        fire_statechange(&mut None, scope, worker, "redundant");
+    }
+    WORKER_FACADES.with(|facades| facades.borrow_mut().clear());
+    REGISTRATION_FACADES.with(|facades| facades.borrow_mut().clear());
+    PENDING_ACTIVATES.with(|pending| pending.borrow_mut().clear());
+    close_all_worker_owned_messaging();
 }
 
 /// Retained worker realms on this thread (agent/settings
@@ -3214,9 +3670,11 @@ pub(crate) fn promote_ready_workers() {
         let Some(waiting) = reg.waiting.clone() else {
             continue;
         };
+        let old_active = reg.active.clone();
         if !sw::sw_promote_waiting(&scope) {
             continue;
         }
+        fire_statechange(&mut None, &scope, &waiting, "activating");
         sw_drop_worker_realm(&scope);
         let outcome = dispatch_worker_event(
             &scope,
@@ -3227,8 +3685,27 @@ pub(crate) fn promote_ready_workers() {
         );
         if outcome.wait_until.is_ok() {
             sw::sw_activate_succeeded(&scope);
+            fire_statechange(&mut None, &scope, &waiting, "activated");
+            if let Some(old_active) = &old_active {
+                if old_active.id != waiting.id {
+                    fire_statechange(&mut None, &scope, old_active, "redundant");
+                }
+            }
+            refresh_registration_facade(&scope);
         }
     }
+}
+
+/// A programmatic scroll the page asked for. The shell owns
+/// layout, so it applies (and clamps) the request after the
+/// dispatch/load that produced it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScrollRequest {
+    /// Absolute CSS-px position (`scrollTo`/`scroll`).
+    To { x: f64, y: f64 },
+    /// `element.scrollIntoView`: DOM path + block alignment
+    /// ("start" | "center" | "end" | "nearest").
+    IntoView { path: Vec<usize>, block: String },
 }
 
 /// Outcome of one shell-dispatched page event.
@@ -3238,6 +3715,19 @@ pub struct DispatchOutcome {
     pub navigation: Option<String>,
     pub alerts: Vec<String>,
     pub errors: Vec<String>,
+    pub scroll_request: Option<ScrollRequest>,
+}
+
+/// One extra field for a dispatched event object
+/// (`animationName`, `elapsedTime`, `propertyName`, ...),
+/// supplied by the shell for Leap-21 animation/transition
+/// events so handlers see the AnimationEvent/TransitionEvent
+/// shape.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventDetailValue {
+    Str(String),
+    Num(f64),
+    Bool(bool),
 }
 
 /// Which global scope an interpreter runs in. A service
@@ -3253,6 +3743,7 @@ enum Realm {
 pub struct Interp<'d> {
     pub doc: &'d mut Document,
     realm: Realm,
+    realm_id: u64,
     /// Set by `self.skipWaiting()` during install/activate.
     sw_skip_waiting: bool,
     globals: EnvRef,
@@ -3261,6 +3752,8 @@ pub struct Interp<'d> {
     pub navigation: Option<String>,
     steps: u64,
     depth: usize,
+    eval_depth: usize,
+    exec_depth: usize,
     this_stack: Vec<Value>,
     detached: Vec<Element>,
     listeners: Vec<Listener>,
@@ -3268,15 +3761,49 @@ pub struct Interp<'d> {
     timers: Vec<Value>,
     microtasks: Vec<Microtask>,
     rng_state: u64,
+    web_animations: Vec<Rc<RefCell<WebAnimation>>>,
+    anim_facades: HashMap<u64, AnimFacade>,
+    effect_facades: HashMap<
+        u64,
+        (
+            SharedEffect,
+            Value,
+            Rc<RefCell<Option<Rc<RefCell<WebAnimation>>>>>,
+        ),
+    >,
+    timeline_epoch: std::time::Instant,
+    next_anim_id: u64,
+    timeline_facade: Option<Value>,
+    /// Shell-supplied timeline time during an animation-event
+    /// drain (screenshot-QA pinned clock); `None` = real
+    /// elapsed time since the epoch.
+    anim_now_override: Option<f64>,
     /// Home class of the currently executing function, if any.
     home_stack: Vec<Option<Value>>,
     /// Module namespace cache by resolved URL (cycle-safe:
     /// inserted before the module body runs).
     modules: HashMap<String, Value>,
     current_module_url: Option<String>,
+    scroll_pos: Rc<RefCell<(f64, f64)>>,
+    scroll_request: Option<ScrollRequest>,
 }
 
 impl<'d> Interp<'d> {
+    /// Record a programmatic scroll: update the shared
+    /// position + globals immediately (so a following
+    /// `scrollY` read in the same script sees it) and queue
+    /// the request for the shell to apply/clamp.
+    fn request_scroll_to(&mut self, x: f64, y: f64) {
+        let x = if x.is_finite() { x.max(0.0) } else { 0.0 };
+        let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        *self.scroll_pos.borrow_mut() = (x, y);
+        self.globals.declare("scrollX", Value::Num(x));
+        self.globals.declare("pageXOffset", Value::Num(x));
+        self.globals.declare("scrollY", Value::Num(y));
+        self.globals.declare("pageYOffset", Value::Num(y));
+        self.scroll_request = Some(ScrollRequest::To { x, y });
+    }
+
     pub fn new(doc: &'d mut Document) -> Interp<'d> {
         Self::with_realm(doc, Realm::Page)
     }
@@ -3299,6 +3826,7 @@ impl<'d> Interp<'d> {
         let mut interp = Interp {
             doc,
             realm,
+            realm_id: next_realm_id(),
             sw_skip_waiting: false,
             globals: Env::root(),
             console: Vec::new(),
@@ -3306,6 +3834,8 @@ impl<'d> Interp<'d> {
             navigation: None,
             steps: 0,
             depth: 0,
+            eval_depth: 0,
+            exec_depth: 0,
             this_stack: vec![Value::Window],
             detached: Vec::new(),
             listeners: Vec::new(),
@@ -3315,9 +3845,18 @@ impl<'d> Interp<'d> {
             timers: Vec::new(),
             microtasks: Vec::new(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
+            web_animations: Vec::new(),
+            anim_facades: HashMap::new(),
+            effect_facades: HashMap::new(),
+            timeline_epoch: std::time::Instant::now(),
+            next_anim_id: 1,
+            timeline_facade: None,
+            anim_now_override: None,
             home_stack: Vec::new(),
             modules: HashMap::new(),
             current_module_url: None,
+            scroll_pos: Rc::new(RefCell::new((0.0, 0.0))),
+            scroll_request: None,
         };
         interp.install_globals();
         interp
@@ -3342,12 +3881,20 @@ impl<'d> Interp<'d> {
     /// session storage) for shell event dispatch after load.
     pub fn into_runtime(self) -> PageRuntime {
         PageRuntime {
+            realm_id: self.realm_id,
             globals: self.globals,
             listeners: self.listeners,
             detached: self.detached,
             modules: self.modules,
             session_storage: self.session_storage,
             rng_state: self.rng_state,
+            web_animations: self.web_animations,
+            anim_facades: self.anim_facades,
+            effect_facades: self.effect_facades,
+            timeline_epoch: self.timeline_epoch,
+            next_anim_id: self.next_anim_id,
+            timeline_facade: self.timeline_facade,
+            scroll_pos: self.scroll_pos,
         }
     }
 
@@ -3365,6 +3912,7 @@ impl<'d> Interp<'d> {
         Interp {
             doc,
             realm: Realm::Worker { scope, script_url },
+            realm_id: runtime.realm_id,
             sw_skip_waiting: false,
             globals: runtime.globals,
             console: Vec::new(),
@@ -3372,6 +3920,8 @@ impl<'d> Interp<'d> {
             navigation: None,
             steps: 0,
             depth: 0,
+            eval_depth: 0,
+            exec_depth: 0,
             this_stack: vec![Value::Window],
             detached: runtime.detached,
             listeners: runtime.listeners,
@@ -3379,14 +3929,24 @@ impl<'d> Interp<'d> {
             timers: Vec::new(),
             microtasks: Vec::new(),
             rng_state: runtime.rng_state,
+            web_animations: Vec::new(),
+            anim_facades: HashMap::new(),
+            effect_facades: HashMap::new(),
+            timeline_epoch: std::time::Instant::now(),
+            next_anim_id: 1,
+            timeline_facade: None,
+            anim_now_override: None,
             home_stack: Vec::new(),
             modules: runtime.modules,
             current_module_url: None,
+            scroll_pos: Rc::new(RefCell::new((0.0, 0.0))),
+            scroll_request: None,
         }
     }
 
     fn into_worker_runtime(self, script_hash: u64) -> WorkerRuntime {
         WorkerRuntime {
+            realm_id: self.realm_id,
             globals: self.globals,
             listeners: self.listeners,
             detached: self.detached,
@@ -3404,6 +3964,7 @@ impl<'d> Interp<'d> {
         Interp {
             doc,
             realm: Realm::Page,
+            realm_id: runtime.realm_id,
             sw_skip_waiting: false,
             globals: runtime.globals,
             console: Vec::new(),
@@ -3411,6 +3972,8 @@ impl<'d> Interp<'d> {
             navigation: None,
             steps: 0,
             depth: 0,
+            eval_depth: 0,
+            exec_depth: 0,
             this_stack: vec![Value::Window],
             detached: runtime.detached,
             listeners: runtime.listeners,
@@ -3418,10 +3981,25 @@ impl<'d> Interp<'d> {
             timers: Vec::new(),
             microtasks: Vec::new(),
             rng_state: runtime.rng_state,
+            web_animations: runtime.web_animations,
+            anim_facades: runtime.anim_facades,
+            effect_facades: runtime.effect_facades,
+            timeline_epoch: runtime.timeline_epoch,
+            next_anim_id: runtime.next_anim_id,
+            timeline_facade: runtime.timeline_facade,
+            anim_now_override: None,
             home_stack: Vec::new(),
             modules: runtime.modules,
             current_module_url: None,
+            scroll_pos: runtime.scroll_pos,
+            scroll_request: None,
         }
+    }
+
+    /// Current document-timeline time in milliseconds.
+    pub fn timeline_now_ms(&self) -> f64 {
+        self.anim_now_override
+            .unwrap_or_else(|| self.timeline_epoch.elapsed().as_secs_f64() * 1000.0)
     }
 
     /// Dispatch one event at `target` (element path, or None
@@ -3437,6 +4015,19 @@ impl<'d> Interp<'d> {
         event_type: &str,
         key: Option<&str>,
         value: Option<&str>,
+    ) -> DispatchOutcome {
+        self.dispatch_event_detailed(target, event_type, key, value, &[])
+    }
+
+    /// [`Interp::dispatch_event`] with extra event-object
+    /// fields (Leap-21 animation/transition events).
+    pub fn dispatch_event_detailed(
+        &mut self,
+        target: Option<&[usize]>,
+        event_type: &str,
+        key: Option<&str>,
+        value: Option<&str>,
+        detail: &[(String, EventDetailValue)],
     ) -> DispatchOutcome {
         let mut outcome = DispatchOutcome::default();
         if let (Some(path), Some(value)) = (target, value) {
@@ -3473,7 +4064,20 @@ impl<'d> Interp<'d> {
                 if let Some(path) = &current {
                     if let Some(el) = element_at(&self.doc.root, path) {
                         if let Some(source) = el.attr(&format!("on{event_type}")) {
-                            handlers.push((Value::Str(source.to_string()), true));
+                            // CSP script-src-attr, checked at
+                            // dispatch so handlers inserted by
+                            // script after parse are gated too
+                            // (parse-time stripping alone would
+                            // miss those).
+                            if self.doc.csp.scripts_allowed()
+                                && self.doc.csp.allows_inline(
+                                    ResourceKind::ScriptAttr,
+                                    el.attr("nonce"),
+                                    source,
+                                )
+                            {
+                                handlers.push((Value::Str(source.to_string()), true));
+                            }
                         }
                     }
                 }
@@ -3554,6 +4158,16 @@ impl<'d> Interp<'d> {
                     pairs.push(("key".into(), Value::Str(key.to_string())));
                     pairs.push(("code".into(), Value::Str(key.to_string())));
                 }
+                for (name, field) in detail {
+                    pairs.push((
+                        name.clone(),
+                        match field {
+                            EventDetailValue::Str(v) => Value::Str(v.clone()),
+                            EventDetailValue::Num(n) => Value::Num(*n),
+                            EventDetailValue::Bool(b) => Value::Bool(*b),
+                        },
+                    ));
+                }
                 let event = Value::obj(pairs);
                 let this = current
                     .as_ref()
@@ -3596,9 +4210,15 @@ impl<'d> Interp<'d> {
                 break;
             }
         }
+        // Shell-event checkpoint: worker mailbox messages
+        // queued while the page was idle deliver now.
+        if matches!(self.realm, Realm::Page) {
+            deliver_pending_page_messages(self);
+        }
         outcome.default_prevented = prevented.get();
         outcome.navigation = self.navigation.take();
         outcome.alerts = std::mem::take(&mut self.alerts);
+        outcome.scroll_request = self.scroll_request.take();
         outcome
     }
 
@@ -3654,28 +4274,13 @@ impl<'d> Interp<'d> {
                 }
             }
         }
-        for _ in 0..100 {
-            let mut progressed = false;
-            while !self.microtasks.is_empty() {
-                progressed = true;
-                let task = self.microtasks.remove(0);
-                if let Some(error) = self.run_microtask(task) {
-                    errors.push(error);
-                }
-            }
-            if !self.timers.is_empty() {
-                progressed = true;
-                let timers = std::mem::take(&mut self.timers);
-                for timer in timers {
-                    if let Err(Flow::Throw(value)) = self.call_value(&timer, Value::Window, &[]) {
-                        errors.push(format!("timer: {}", describe_thrown(&value)));
-                    }
-                }
-            }
-            if !progressed {
-                break;
-            }
+        // Worker mailbox + message tasks deliver after load
+        // events, then the drain runs microtasks/tasks/timers
+        // until dry (bounded rounds).
+        if matches!(self.realm, Realm::Page) {
+            deliver_pending_page_messages(self);
         }
+        errors.extend(self.drain_all());
         errors
     }
 
@@ -3692,8 +4297,10 @@ impl<'d> Interp<'d> {
         errors
     }
 
-    /// Drain microtasks then timers, one round. Returns whether
-    /// anything ran. Shared by load finishing and `await`.
+    /// Drain microtasks, message tasks (Leap-19 ports/
+    /// broadcast/window/statechange), then timers, one
+    /// round. Returns whether anything ran. Shared by load
+    /// finishing and `await`.
     fn drain_round(&mut self, errors: &mut Vec<String>) -> bool {
         let mut progressed = false;
         while !self.microtasks.is_empty() {
@@ -3701,6 +4308,22 @@ impl<'d> Interp<'d> {
             let task = self.microtasks.remove(0);
             if let Some(error) = self.run_microtask(task) {
                 errors.push(error);
+            }
+        }
+        if deliver_message_tasks(self, errors) {
+            progressed = true;
+        }
+        if self.drain_web_animation_events(errors) {
+            progressed = true;
+            // Settling finished promises queues microtasks;
+            // they run before the next timer task (spec
+            // microtask checkpoint), so a setTimeout(0)
+            // observer sees finished/cancelled callbacks.
+            while !self.microtasks.is_empty() {
+                let task = self.microtasks.remove(0);
+                if let Some(error) = self.run_microtask(task) {
+                    errors.push(error);
+                }
             }
         }
         if !self.timers.is_empty() {
@@ -3726,7 +4349,8 @@ impl<'d> Interp<'d> {
     fn await_value(&mut self, value: Value) -> JsResult<Value> {
         // `await` assimilates thenables exactly like
         // `Promise.resolve` does; plain values settle at once.
-        let Value::Promise(state) = promise_resolve_value(self, value) else {
+        let resolved = promise_resolve_value(self, value);
+        let Value::Promise(state) = &resolved else {
             unreachable!("promise_resolve_value always returns a promise")
         };
         for _ in 0..1000 {
@@ -3794,6 +4418,19 @@ impl<'d> Interp<'d> {
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt, env: &EnvRef) -> JsResult<()> {
+        if self.exec_depth >= MAX_EXEC_DEPTH {
+            return Err(throw_error(
+                "RangeError",
+                "statement nesting exceeds the Crabby subset cap".into(),
+            ));
+        }
+        self.exec_depth += 1;
+        let out = self.exec_stmt_inner(stmt, env);
+        self.exec_depth -= 1;
+        out
+    }
+
+    fn exec_stmt_inner(&mut self, stmt: &Stmt, env: &EnvRef) -> JsResult<()> {
         self.tick()?;
         match stmt {
             Stmt::Empty => Ok(()),
@@ -3923,8 +4560,8 @@ impl<'d> Interp<'d> {
                 let iterator = if *keys {
                     None
                 } else {
-                    match default_iterator(&iterable) {
-                        Some(Value::Iterator(data)) => Some(data),
+                    match &default_iterator(&iterable) {
+                        Some(Value::Iterator(data)) => Some(data.clone()),
                         _ => {
                             return Err(type_error(format!(
                                 "{} is not iterable",
@@ -4071,6 +4708,19 @@ impl<'d> Interp<'d> {
     }
 
     fn eval(&mut self, expr: &Expr, env: &EnvRef) -> JsResult<Value> {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return Err(throw_error(
+                "RangeError",
+                "expression nesting exceeds the Crabby subset cap".into(),
+            ));
+        }
+        self.eval_depth += 1;
+        let out = self.eval_inner(expr, env);
+        self.eval_depth -= 1;
+        out
+    }
+
+    fn eval_inner(&mut self, expr: &Expr, env: &EnvRef) -> JsResult<Value> {
         self.tick()?;
         match expr {
             Expr::Num(n) => Ok(Value::Num(*n)),
@@ -4125,7 +4775,7 @@ impl<'d> Interp<'d> {
                     if key == "\u{0}spread" {
                         // Object spread: own enumerable pairs are
                         // copied; null/undefined are ignored.
-                        match self.eval(value_expr, env)? {
+                        match &self.eval(value_expr, env)? {
                             Value::Object(spread) => {
                                 for (k, v) in spread.borrow().iter() {
                                     if !k.starts_with("__crabby_") {
@@ -4145,7 +4795,7 @@ impl<'d> Interp<'d> {
                             }
                             Value::Null | Value::Undefined => {}
                             other => {
-                                if let Some(props) = collection_props(&other) {
+                                if let Some(props) = collection_props(other) {
                                     for (k, v) in props {
                                         if !k.starts_with("__crabby_") {
                                             set_pair(&mut out, k, v);
@@ -4441,7 +5091,15 @@ impl<'d> Interp<'d> {
             "in" => {
                 let key = left.to_js_string();
                 Value::Bool(match right {
-                    Value::Object(pairs) => pairs.borrow().iter().any(|(k, _)| *k == key),
+                    Value::Object(pairs) => {
+                        pairs.borrow().iter().any(|(k, _)| *k == key)
+                            || typed_parts(right)
+                                .map(|(_, _, _, length)| {
+                                    key == "length"
+                                        || key.parse::<usize>().map(|i| i < length).unwrap_or(false)
+                                })
+                                .unwrap_or(false)
+                    }
                     Value::Array(items) => {
                         key == "length"
                             || key
@@ -4566,6 +5224,10 @@ impl<'d> Interp<'d> {
                         .and_then(|cell| cell.borrow().clone()),
                 );
                 self.depth += 1;
+                // Expression/statement nesting budgets are
+                // per activation; call depth caps recursion.
+                let saved_eval_depth = std::mem::replace(&mut self.eval_depth, 0);
+                let saved_exec_depth = std::mem::replace(&mut self.exec_depth, 0);
                 let result = if let Some(expr) = &func.expr_body {
                     match self.eval(expr, &env) {
                         Ok(value) => Ok(value),
@@ -4579,6 +5241,8 @@ impl<'d> Interp<'d> {
                     }
                 };
                 self.depth -= 1;
+                self.eval_depth = saved_eval_depth;
+                self.exec_depth = saved_exec_depth;
                 self.this_stack.pop();
                 self.home_stack.pop();
                 if func.is_async {
@@ -4639,6 +5303,9 @@ impl<'d> Interp<'d> {
                 _ => fresh,
             });
         };
+        if is_webapi_ctor(&name) {
+            return construct_webapi(&name, args, is_new);
+        }
         let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
         Ok(match name.as_str() {
             "String" => Value::Str(arg0.to_js_string()),
@@ -4846,7 +5513,99 @@ impl<'d> Interp<'d> {
                 if url.is_empty() {
                     url = self.doc.base_url.clone();
                 }
-                request_object(&url, &method, headers, &body, "cors", "")
+                let request = request_object(&url, &method, headers, &body, "cors", "");
+                // referrer/referrerPolicy init (inherited from
+                // a Request argument, overridden by init).
+                for prop in ["referrer", "referrerPolicy"] {
+                    if let Some(value) = object_get_own(&arg0, prop) {
+                        object_set_own(&request, prop, value);
+                    }
+                    if let Some(value) = object_get_own(&init, prop) {
+                        object_set_own(&request, prop, value);
+                    }
+                }
+                request
+            }
+            "MessageChannel" => {
+                if !is_new {
+                    return Err(type_error(
+                        "Failed to construct 'MessageChannel': Please use the 'new' operator"
+                            .into(),
+                    ));
+                }
+                message_channel_object(self)?
+            }
+            "Animation" => {
+                if !is_new {
+                    return Err(type_error(
+                        "Failed to construct 'Animation': Please use the 'new' operator".into(),
+                    ));
+                }
+                self.construct_animation(args)?
+            }
+            "KeyframeEffect" => {
+                if !is_new {
+                    return Err(type_error(
+                        "Failed to construct 'KeyframeEffect': Please use the 'new' operator"
+                            .into(),
+                    ));
+                }
+                self.construct_keyframe_effect(args)?
+            }
+            "AnimationEffect" | "AnimationTimeline" => {
+                return Err(type_error(format!(
+                    "Failed to construct '{name}': Illegal constructor"
+                )));
+            }
+            "DocumentTimeline" => {
+                if !is_new {
+                    return Err(type_error(
+                        "Failed to construct 'DocumentTimeline': Please use the 'new' operator"
+                            .into(),
+                    ));
+                }
+                self.timeline_facade()
+            }
+            "MessagePort" => {
+                return Err(type_error(
+                    "Failed to construct 'MessagePort': Illegal constructor".into(),
+                ));
+            }
+            "BroadcastChannel" => {
+                if !is_new {
+                    return Err(type_error(
+                        "Failed to construct 'BroadcastChannel': Please use the 'new' operator"
+                            .into(),
+                    ));
+                }
+                if args.is_empty() {
+                    return Err(type_error(
+                        "Failed to construct 'BroadcastChannel': 1 argument required".into(),
+                    ));
+                }
+                broadcast_channel_object(self, &arg0.to_js_string())?
+            }
+            "MessageEvent" => {
+                if args.is_empty() {
+                    return Err(type_error(
+                        "Failed to construct 'MessageEvent': 1 argument required".into(),
+                    ));
+                }
+                let init = args.get(1).cloned().unwrap_or(Value::Undefined);
+                let ports = match &object_get_own(&init, "ports") {
+                    Some(Value::Array(items)) => items.borrow().clone(),
+                    _ => Vec::new(),
+                };
+                message_event_value(
+                    &arg0.to_js_string(),
+                    object_get_own(&init, "data").unwrap_or(Value::Null),
+                    &object_get_own(&init, "origin")
+                        .map(|v| v.to_js_string())
+                        .unwrap_or_default(),
+                    object_get_own(&init, "source").unwrap_or(Value::Null),
+                    ports,
+                    Value::Null,
+                )
             }
             "AggregateError" => {
                 let errors = match &arg0 {
@@ -4921,11 +5680,38 @@ fn instanceof(left: &Value, right: &Value) -> bool {
         Some("Number") => matches!(left, Value::Num(_)),
         Some("Boolean") => matches!(left, Value::Bool(_)),
         Some("Promise") => matches!(left, Value::Promise(_)),
+        Some("Animation") => {
+            matches!(object_get_own(left, "__crabby_type"), Some(Value::Str(ref t)) if t == "Animation")
+        }
+        Some("KeyframeEffect") | Some("AnimationEffect") => {
+            matches!(object_get_own(left, "__crabby_type"), Some(Value::Str(ref t)) if t == "KeyframeEffect")
+        }
+        Some("DocumentTimeline") | Some("AnimationTimeline") => {
+            matches!(object_get_own(left, "__crabby_type"), Some(Value::Str(ref t)) if t == "DocumentTimeline")
+        }
         Some("Map") => matches!(left, Value::Map(_)),
         Some("Set") => matches!(left, Value::Set(_)),
         Some(name @ ("Headers" | "FormData" | "URLSearchParams" | "Response" | "Request")) => {
             entry_list_type(left).as_deref() == Some(name)
         }
+        Some(name) if is_webapi_ctor(name) => match webapi_type(left).as_deref() {
+            Some(actual) => actual == name || (name == "Blob" && actual == "File"),
+            None => false,
+        },
+        Some(
+            name @ ("Headers"
+            | "FormData"
+            | "URLSearchParams"
+            | "Response"
+            | "Request"
+            | "Date"
+            | "MessagePort"
+            | "MessageChannel"
+            | "BroadcastChannel"
+            | "MessageEvent"
+            | "ServiceWorker"
+            | "ServiceWorkerRegistration"),
+        ) => entry_list_type(left).as_deref() == Some(name),
         Some(
             name @ ("Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
             | "AggregateError"),
@@ -5056,7 +5842,7 @@ impl<'d> Interp<'d> {
         let class_env = Env::child(env);
         let home_cell: Rc<RefCell<Option<Value>>> = Rc::new(RefCell::new(None));
         let make_func =
-            |name: &str, params: &[String], body: &Rc<Vec<Stmt>>, is_async: bool| -> Rc<Func> {
+            |name: &str, params: &[String], body: &Arc<Vec<Stmt>>, is_async: bool| -> Rc<Func> {
                 Rc::new(Func {
                     name: name.to_string(),
                     params: params.to_vec(),
@@ -5290,8 +6076,8 @@ impl<'d> Interp<'d> {
     }
 
     fn home_class(&self) -> JsResult<Rc<ClassDef>> {
-        match self.home_stack.last().cloned().flatten() {
-            Some(Value::Class(class)) => Ok(class),
+        match &self.home_stack.last().cloned().flatten() {
+            Some(Value::Class(class)) => Ok(class.clone()),
             _ => Err(throw_error(
                 "SyntaxError",
                 "super is only valid inside a class method or constructor".into(),
@@ -5370,7 +6156,27 @@ impl<'d> Interp<'d> {
     /// bare specifiers need import maps, which are not in the
     /// subset yet -- that is a labeled error, never a guess.
     pub fn load_module(&mut self, specifier: &str, referrer: &str) -> Result<Value, String> {
-        let url = resolve_module_url(specifier, referrer)?;
+        self.load_module_with_nonce(specifier, referrer, None)
+    }
+
+    pub fn load_module_with_nonce(
+        &mut self,
+        specifier: &str,
+        referrer: &str,
+        nonce: Option<&str>,
+    ) -> Result<Value, String> {
+        let resolved = resolve_module_url(specifier, referrer)?;
+        // Modules are script loads: CSP script-src + mixed
+        // content apply to the entry module and every import
+        // (imports carry no nonce; strict-dynamic trust
+        // propagation is not modeled, labeled in web_security).
+        let resolved = hsts_upgraded_url(&resolved);
+        let url = self.doc.csp.check_load(
+            ResourceKind::ScriptElem,
+            &self.doc.source_url.clone(),
+            &resolved,
+            nonce,
+        )?;
         if let Some(namespace) = self.modules.get(&url) {
             return Ok(namespace.clone());
         }
@@ -5379,8 +6185,15 @@ impl<'d> Interp<'d> {
         let namespace = Value::obj(vec![("__crabby_module".into(), Value::Str(url.clone()))]);
         self.modules.insert(url.clone(), namespace.clone());
         let result = (|| -> Result<(), String> {
-            let fetched = fetch_subresource_from(&url, &self.doc.source_url.clone())
-                .map_err(|e| format!("module {url}: {e}"))?;
+            let fetched = fetch_subresource_with_referrer(
+                &url,
+                &self.doc.source_url.clone(),
+                self.doc.referrer_policy,
+            )
+            .map_err(|e| format!("module {url}: {e}"))?;
+            if let Some(reason) = nosniff_block(&fetched.headers, NosniffKind::Script) {
+                return Err(format!("module {url}: {reason}"));
+            }
             if fetched.body.len() > MAX_SCRIPT_BYTES {
                 return Err(format!("module {url} exceeds the script size cap"));
             }
@@ -5888,9 +6701,9 @@ fn resolve_promise(interp: &mut Interp, state: &Rc<RefCell<PromiseState>>, value
     if state.borrow().settled.is_some() {
         return;
     }
-    match value {
+    match &value {
         Value::Promise(other) => {
-            if Rc::ptr_eq(state, &other) {
+            if Rc::ptr_eq(state, other) {
                 settle_promise(
                     interp,
                     state,
@@ -5903,7 +6716,7 @@ fn resolve_promise(interp: &mut Interp, state: &Rc<RefCell<PromiseState>>, value
                     ])),
                 );
             } else {
-                subscribe_promise(interp, &other, None, None, state.clone());
+                subscribe_promise(interp, other, None, None, state.clone());
             }
         }
         Value::Object(_) | Value::Class(_) => {
@@ -5933,7 +6746,7 @@ fn resolve_promise(interp: &mut Interp, state: &Rc<RefCell<PromiseState>>, value
                 settle_promise(interp, state, Ok(value));
             }
         }
-        other => settle_promise(interp, state, Ok(other)),
+        other => settle_promise(interp, state, Ok(other.clone())),
     }
 }
 
@@ -6016,7 +6829,7 @@ fn promise_combinator(interp: &mut Interp, kind: Combinator, input: &Value) -> V
     }));
     for (index, item) in items.into_iter().enumerate() {
         let wrapped = promise_resolve_value(interp, item);
-        let Value::Promise(state) = wrapped else {
+        let Value::Promise(state) = &wrapped else {
             unreachable!("promise_resolve_value always returns a promise")
         };
         let make_handler = |fulfilled: bool| {
@@ -6106,7 +6919,7 @@ fn promise_combinator(interp: &mut Interp, kind: Combinator, input: &Value) -> V
         };
         subscribe_promise(
             interp,
-            &state,
+            state,
             Some(make_handler(true)),
             Some(make_handler(false)),
             new_promise_state(),
@@ -6136,6 +6949,8 @@ fn date_object(millis: f64) -> Value {
     let iso = iso_from_millis(millis);
     let iso2 = iso.clone();
     Value::obj(vec![
+        ("__crabby_type".into(), Value::Str("Date".into())),
+        ("__crabby_millis".into(), Value::Num(millis)),
         (
             "getTime".into(),
             Value::native("getTime", move |_i, _t, _a| Ok(Value::Num(millis))),
@@ -6207,20 +7022,72 @@ fn set_attr(el: &mut Element, name: &str, value: &str) {
 }
 
 fn serialize_children(el: &Element) -> String {
+    // Iterative with an explicit stack: DOM depth is capped
+    // at parse/append time, but serialization must never be
+    // the walk that aborts on a tree built another way.
+    enum Frame<'a> {
+        Node(&'a Node),
+        Close(&'a str),
+    }
     let mut out = String::new();
-    for child in &el.children {
-        match child {
-            Node::Text(text) => out.push_str(&escape_html(text)),
-            Node::Element(child) => {
+    let mut stack: Vec<Frame> = el.children.iter().rev().map(Frame::Node).collect();
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Close(tag) => {
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+            }
+            Frame::Node(Node::Text(text)) => out.push_str(&escape_html(text)),
+            Frame::Node(Node::Element(child)) => {
                 out.push('<');
                 out.push_str(&child.tag);
                 for (name, value) in &child.attrs {
                     out.push_str(&format!(" {name}=\"{}\"", escape_html(value)));
                 }
                 out.push('>');
-                out.push_str(&serialize_children(child));
-                out.push_str(&format!("</{}>", child.tag));
+                stack.push(Frame::Close(&child.tag));
+                stack.extend(child.children.iter().rev().map(Frame::Node));
             }
+        }
+    }
+    out
+}
+
+/// Iterative subtree measure for the appendChild guard:
+/// (max element depth below `el` counting `el` as 1, node
+/// count), saturating at the caps so a hostile tree is
+/// measured in bounded time/memory.
+fn subtree_measure(el: &Element) -> (usize, usize) {
+    let mut max_depth = 1usize;
+    let mut nodes = 1usize;
+    let mut stack: Vec<(&Element, usize)> = vec![(el, 1)];
+    while let Some((cur, depth)) = stack.pop() {
+        max_depth = max_depth.max(depth);
+        for child in &cur.children {
+            nodes = nodes.saturating_add(1);
+            if nodes > MAX_APPEND_NODES || depth > MAX_DOM_DEPTH {
+                return (max_depth.max(depth + 1), nodes);
+            }
+            if let Node::Element(child_el) = child {
+                stack.push((child_el, depth + 1));
+            }
+        }
+    }
+    (max_depth, nodes)
+}
+
+fn kebab_to_camel(name: &str) -> String {
+    let mut out = String::new();
+    let mut upper = false;
+    for ch in name.chars() {
+        if ch == '-' {
+            upper = true;
+        } else if upper {
+            out.extend(ch.to_uppercase());
+            upper = false;
+        } else {
+            out.push(ch);
         }
     }
     out
@@ -6237,6 +7104,334 @@ fn camel_to_kebab(name: &str) -> String {
         }
     }
     out
+}
+
+// ------------------------------------------------------------------
+// CSSOM inline-style declaration model (element.style).
+//
+// The style attribute text is the storage; these helpers
+// parse it into a deduped declaration list (last value wins,
+// first position kept -- the CSSStyleDeclaration update
+// rule), answer shorthand/longhand reads for the box
+// shorthands the engine models (margin/padding/inset,
+// overflow), and serialize back with `!important` intact.
+// Shorthands the engine does not expand (font, border,
+// background beyond a lone color) stay single declarations:
+// reading their longhands returns "" rather than a guess.
+
+use crate::engine::Declaration;
+
+/// Box shorthands and their longhands, in TRBL order.
+const BOX_SHORTHANDS: &[(&str, [&str; 4])] = &[
+    (
+        "margin",
+        ["margin-top", "margin-right", "margin-bottom", "margin-left"],
+    ),
+    (
+        "padding",
+        [
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ],
+    ),
+    ("inset", ["top", "right", "bottom", "left"]),
+];
+
+fn box_shorthand(name: &str) -> Option<&'static [&'static str; 4]> {
+    BOX_SHORTHANDS
+        .iter()
+        .find(|(short, _)| *short == name)
+        .map(|(_, long)| long)
+}
+
+fn box_longhand_parent(name: &str) -> Option<(&'static str, usize)> {
+    for (short, longs) in BOX_SHORTHANDS {
+        if let Some(index) = longs.iter().position(|long| *long == name) {
+            return Some((short, index));
+        }
+    }
+    None
+}
+
+/// Split a declaration value on top-level whitespace
+/// (`calc(1px + 2px)` stays one token).
+fn split_css_tokens(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut current = String::new();
+    for ch in value.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            c if c.is_whitespace() && depth <= 0 => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Expand a 1-4 token box value to TRBL, CSS box rules.
+fn expand_box(value: &str) -> Option<[String; 4]> {
+    let tokens = split_css_tokens(value);
+    Some(match tokens.len() {
+        1 => [
+            tokens[0].clone(),
+            tokens[0].clone(),
+            tokens[0].clone(),
+            tokens[0].clone(),
+        ],
+        2 => [
+            tokens[0].clone(),
+            tokens[1].clone(),
+            tokens[0].clone(),
+            tokens[1].clone(),
+        ],
+        3 => [
+            tokens[0].clone(),
+            tokens[1].clone(),
+            tokens[2].clone(),
+            tokens[1].clone(),
+        ],
+        4 => [
+            tokens[0].clone(),
+            tokens[1].clone(),
+            tokens[2].clone(),
+            tokens[3].clone(),
+        ],
+        _ => return None,
+    })
+}
+
+/// Collapse TRBL values to the shortest box shorthand form.
+fn collapse_box(values: &[String; 4]) -> String {
+    let [t, r, b, l] = values;
+    if t == r && r == b && b == l {
+        t.clone()
+    } else if t == b && r == l {
+        format!("{t} {r}")
+    } else if r == l {
+        format!("{t} {r} {b}")
+    } else {
+        format!("{t} {r} {b} {l}")
+    }
+}
+
+/// Parse a style attribute into the deduped declaration
+/// list CSSOM exposes.
+fn style_decls(text: &str) -> Vec<Declaration> {
+    let mut out: Vec<Declaration> = Vec::new();
+    for decl in crate::engine::parse_declarations_full(text) {
+        if let Some(slot) = out.iter_mut().find(|d| d.name == decl.name) {
+            slot.value = decl.value;
+            slot.important = decl.important;
+        } else {
+            out.push(decl);
+        }
+    }
+    out
+}
+
+fn serialize_decls(decls: &[Declaration]) -> String {
+    decls
+        .iter()
+        .map(|d| format!("{};", d.to_css()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `getPropertyValue` semantics over the declaration list,
+/// including shorthand/longhand synthesis for the modeled
+/// box shorthands and overflow.
+fn decl_get(decls: &[Declaration], name: &str) -> String {
+    if let Some(decl) = decls.iter().find(|d| d.name == name) {
+        return decl.value.clone();
+    }
+    if let Some((short, index)) = box_longhand_parent(name) {
+        if let Some(decl) = decls.iter().find(|d| d.name == short) {
+            if let Some(values) = expand_box(&decl.value) {
+                return values[index].clone();
+            }
+        }
+    }
+    if let Some(longs) = box_shorthand(name) {
+        let mut values: [String; 4] = Default::default();
+        for (i, long) in longs.iter().enumerate() {
+            match decls.iter().find(|d| d.name == *long) {
+                Some(decl) => values[i] = decl.value.clone(),
+                None => return String::new(),
+            }
+        }
+        return collapse_box(&values);
+    }
+    match name {
+        "overflow-x" | "overflow-y" => {
+            if let Some(decl) = decls.iter().find(|d| d.name == "overflow") {
+                let tokens = split_css_tokens(&decl.value);
+                let index = if name == "overflow-x" { 0 } else { 1 };
+                return tokens
+                    .get(index)
+                    .or_else(|| tokens.first())
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+        "overflow" => {
+            let x = decl_get(decls, "overflow-x");
+            let y = decl_get(decls, "overflow-y");
+            if !x.is_empty() && !y.is_empty() {
+                return if x == y { x } else { format!("{x} {y}") };
+            }
+        }
+        // A lone-color `background` is a background-color;
+        // anything richer (images, gradients, position) is
+        // not synthesized.
+        "background-color" => {
+            if let Some(decl) = decls.iter().find(|d| d.name == "background") {
+                if crate::engine::CssColor::parse(&decl.value).is_some() {
+                    return decl.value.clone();
+                }
+            }
+        }
+        "background" => {
+            if let Some(decl) = decls.iter().find(|d| d.name == "background-color") {
+                return decl.value.clone();
+            }
+        }
+        _ => {}
+    }
+    String::new()
+}
+
+fn decl_priority(decls: &[Declaration], name: &str) -> &'static str {
+    let direct = decls.iter().find(|d| d.name == name);
+    let via = direct.or_else(|| {
+        box_longhand_parent(name).and_then(|(short, _)| decls.iter().find(|d| d.name == short))
+    });
+    match via {
+        Some(decl) if decl.important => "important",
+        _ => "",
+    }
+}
+
+/// Expand a stored box shorthand into its longhands in
+/// place (same position, same priority), so a longhand
+/// write/remove does not lose the other three sides.
+fn expand_stored_box(decls: &mut Vec<Declaration>, short: &str) {
+    let Some(position) = decls.iter().position(|d| d.name == short) else {
+        return;
+    };
+    let Some(longs) = box_shorthand(short) else {
+        return;
+    };
+    let decl = decls[position].clone();
+    let Some(values) = expand_box(&decl.value) else {
+        return;
+    };
+    decls.splice(
+        position..=position,
+        longs.iter().enumerate().map(|(i, long)| Declaration {
+            name: long.to_string(),
+            value: values[i].clone(),
+            important: decl.important,
+        }),
+    );
+}
+
+/// `setProperty` semantics. An empty value removes the
+/// property. Returns false for a name that is not a valid
+/// property name (the call is then a no-op, per spec).
+fn decl_set(decls: &mut Vec<Declaration>, name: &str, value: &str, important: bool) -> bool {
+    let valid = if let Some(rest) = name.strip_prefix("--") {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    } else {
+        !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+            && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+    };
+    if !valid {
+        return false;
+    }
+    let value = value.trim();
+    if value.is_empty() {
+        decl_remove(decls, name);
+        return true;
+    }
+    if box_shorthand(name).is_some() {
+        // Setting the shorthand replaces its longhands.
+        let longs = box_shorthand(name).unwrap();
+        decls.retain(|d| !longs.contains(&d.name.as_str()));
+    } else if let Some((short, _)) = box_longhand_parent(name) {
+        expand_stored_box(decls, short);
+    }
+    if name == "overflow" {
+        decls.retain(|d| d.name != "overflow-x" && d.name != "overflow-y");
+    } else if name == "overflow-x" || name == "overflow-y" {
+        if let Some(position) = decls.iter().position(|d| d.name == "overflow") {
+            let decl = decls[position].clone();
+            let x = decl_get(decls, "overflow-x");
+            let y = decl_get(decls, "overflow-y");
+            decls.splice(
+                position..=position,
+                [
+                    Declaration {
+                        name: "overflow-x".into(),
+                        value: x,
+                        important: decl.important,
+                    },
+                    Declaration {
+                        name: "overflow-y".into(),
+                        value: y,
+                        important: decl.important,
+                    },
+                ],
+            );
+        }
+    }
+    if let Some(slot) = decls.iter_mut().find(|d| d.name == name) {
+        slot.value = value.to_string();
+        slot.important = important;
+    } else {
+        decls.push(Declaration {
+            name: name.to_string(),
+            value: value.to_string(),
+            important,
+        });
+    }
+    true
+}
+
+/// `removeProperty` semantics: returns the old value.
+fn decl_remove(decls: &mut Vec<Declaration>, name: &str) -> String {
+    let old = decl_get(decls, name);
+    if let Some(longs) = box_shorthand(name) {
+        decls.retain(|d| d.name != name && !longs.contains(&d.name.as_str()));
+    } else if let Some((short, _)) = box_longhand_parent(name) {
+        expand_stored_box(decls, short);
+        decls.retain(|d| d.name != name);
+    } else if name == "overflow" {
+        decls.retain(|d| d.name != "overflow" && d.name != "overflow-x" && d.name != "overflow-y");
+    } else {
+        decls.retain(|d| d.name != name);
+    }
+    old
 }
 
 impl<'d> Interp<'d> {
@@ -6338,6 +7533,9 @@ impl<'d> Interp<'d> {
                 object.to_js_string()
             ))),
             Value::Object(pairs) => {
+                if let Some(result) = webapi_prop(self, object, name) {
+                    return result;
+                }
                 if let Some((_, value)) = pairs.borrow().iter().find(|(k, _)| k == name) {
                     return Ok(value.clone());
                 }
@@ -6487,24 +7685,12 @@ impl<'d> Interp<'d> {
             }
             Value::RegExp(re) => Ok(regexp_prop(re.clone(), name)),
             Value::Element(_) | Value::Detached(_) => self.element_prop(object, name),
-            Value::Style(path) => {
-                let el = element_at(&self.doc.root, path).cloned();
-                let style = el
-                    .as_ref()
-                    .and_then(|el| el.attr("style"))
-                    .unwrap_or("")
-                    .to_string();
-                let kebab = camel_to_kebab(name);
-                let value = crate::engine::parse_declarations(&style)
-                    .into_iter()
-                    .find(|(k, _)| *k == kebab)
-                    .map(|(_, v)| v)
-                    .unwrap_or_default();
-                Ok(Value::Str(value))
-            }
+            Value::Style(target) => Ok(self.style_prop(target, name)),
             Value::ClassList(path) => Ok(class_list_prop(path.clone(), name)),
             Value::Document => Ok(self.document_prop(name)),
             Value::Window => Ok(match name {
+                "scrollX" | "pageXOffset" => Value::Num(self.scroll_pos.borrow().0),
+                "scrollY" | "pageYOffset" => Value::Num(self.scroll_pos.borrow().1),
                 "self" | "globalThis" => Value::Window,
                 // Worker realm: no window/document (feature
                 // detection must see them absent).
@@ -6580,6 +7766,9 @@ impl<'d> Interp<'d> {
     }
 
     pub fn set_prop(&mut self, object: &Value, name: &str, value: Value) -> JsResult<()> {
+        if webapi_set(object, name, value.clone()) {
+            return Ok(());
+        }
         // Setters run before plain assignment (object-literal
         // { set name(v) {} } and class setters), unless an own
         // data property already shadows them.
@@ -6675,24 +7864,9 @@ impl<'d> Interp<'d> {
                 Ok(())
             }
             Value::Element(_) | Value::Detached(_) => self.set_element_prop(object, name, value),
-            Value::Style(path) => {
-                let path = path.clone();
-                if let Some(el) = element_at_mut(&mut self.doc.root, &path) {
-                    let kebab = camel_to_kebab(name);
-                    let mut decls =
-                        crate::engine::parse_declarations(el.attr("style").unwrap_or(""));
-                    decls.retain(|(k, _)| *k != kebab);
-                    let text = value.to_js_string();
-                    if !text.is_empty() {
-                        decls.push((kebab, text));
-                    }
-                    let style = decls
-                        .iter()
-                        .map(|(k, v)| format!("{k}: {v}"))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    set_attr(el, "style", &style);
-                }
+            Value::Style(target) => {
+                let target = target.clone();
+                self.set_style_prop(&target, name, &value);
                 Ok(())
             }
             Value::Document => {
@@ -6753,7 +7927,35 @@ impl<'d> Interp<'d> {
                 .as_ref()
                 .map(|p| format!("{}://{}", p.scheme, p.host))
                 .unwrap_or_default(),
-            _ => return Value::Undefined,
+            "hash" => url
+                .split_once('#')
+                .map(|(_, fragment)| format!("#{fragment}"))
+                .unwrap_or_default(),
+            "port" => parsed
+                .as_ref()
+                .and_then(|p| p.port)
+                .map(|port| port.to_string())
+                .unwrap_or_default(),
+            "username" | "password" => String::new(),
+            _ => {
+                return match name {
+                    "assign" | "replace" => Value::native(name, |interp, _t, args| {
+                        if let Some(target) = args.first() {
+                            interp.navigation = Some(target.to_js_string());
+                        }
+                        Ok(Value::Undefined)
+                    }),
+                    "reload" => Value::native("reload", |interp, _t, _a| {
+                        interp.navigation = Some(interp.doc.source_url.clone());
+                        Ok(Value::Undefined)
+                    }),
+                    "toString" => {
+                        let href = url.clone();
+                        Value::native("toString", move |_i, _t, _a| Ok(Value::Str(href.clone())))
+                    }
+                    _ => Value::Undefined,
+                }
+            }
         };
         Value::Str(text)
     }
@@ -6777,7 +7979,14 @@ impl<'d> Interp<'d> {
                 .map(Value::Element)
                 .unwrap_or(Value::Null),
             "cookie" => Value::Str(document_cookie(&self.doc.source_url.clone())),
+            "referrer" => Value::Str(self.doc.referrer.clone()),
             "readyState" => Value::Str("complete".into()),
+            "timeline" if matches!(self.realm, Realm::Page) => self.timeline_facade(),
+            "getAnimations" if matches!(self.realm, Realm::Page) => {
+                Value::native("getAnimations", |interp, _t, _a| {
+                    Ok(Value::arr(interp.get_animations(None, true)))
+                })
+            }
             "getElementById" => Value::native("getElementById", |interp, _t, args| {
                 let id = args.first().map(|v| v.to_js_string()).unwrap_or_default();
                 Ok(interp
@@ -6885,6 +8094,183 @@ impl<'d> Interp<'d> {
         }
     }
 
+    /// Current inline declarations of a style proxy target.
+    fn style_decls_for(&self, target: &StyleTarget) -> Vec<Declaration> {
+        let text = match target {
+            StyleTarget::Path(path) => element_at(&self.doc.root, path)
+                .and_then(|el| el.attr("style"))
+                .unwrap_or("")
+                .to_string(),
+            StyleTarget::Detached(index) => self
+                .detached
+                .get(*index)
+                .and_then(|el| el.attr("style"))
+                .unwrap_or("")
+                .to_string(),
+        };
+        style_decls(&text)
+    }
+
+    fn write_style_decls(&mut self, target: &StyleTarget, decls: &[Declaration]) {
+        let text = serialize_decls(decls);
+        match target {
+            StyleTarget::Path(path) => {
+                if let Some(el) = element_at_mut(&mut self.doc.root, path) {
+                    set_attr(el, "style", &text);
+                }
+            }
+            StyleTarget::Detached(index) => {
+                if let Some(el) = self.detached.get_mut(*index) {
+                    set_attr(el, "style", &text);
+                }
+            }
+        }
+    }
+
+    /// `element.style.<name>` reads: the CSSStyleDeclaration
+    /// API (methods, cssText, length, indexed names,
+    /// cssFloat) plus camelCase property reads. A known but
+    /// unset property reads ""; an unknown name reads
+    /// undefined, as in browsers.
+    fn style_prop(&mut self, target: &StyleTarget, name: &str) -> Value {
+        let decls = self.style_decls_for(target);
+        match name {
+            "cssText" => return Value::Str(serialize_decls(&decls)),
+            "length" => return Value::Num(decls.len() as f64),
+            "parentRule" => return Value::Null,
+            "setProperty" => {
+                let target = target.clone();
+                return Value::native("setProperty", move |interp, _t, args| {
+                    let prop = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                    let prop = if prop.starts_with("--") {
+                        prop
+                    } else {
+                        prop.to_ascii_lowercase()
+                    };
+                    let value = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
+                    let important = args
+                        .get(2)
+                        .map(|v| v.to_js_string().eq_ignore_ascii_case("important"))
+                        .unwrap_or(false);
+                    let mut decls = interp.style_decls_for(&target);
+                    if decl_set(&mut decls, &prop, &value, important) {
+                        interp.write_style_decls(&target, &decls);
+                    }
+                    Ok(Value::Undefined)
+                });
+            }
+            "getPropertyValue" => {
+                let target = target.clone();
+                return Value::native("getPropertyValue", move |interp, _t, args| {
+                    let prop = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                    let prop = if prop.starts_with("--") {
+                        prop
+                    } else {
+                        prop.to_ascii_lowercase()
+                    };
+                    Ok(Value::Str(decl_get(
+                        &interp.style_decls_for(&target),
+                        &prop,
+                    )))
+                });
+            }
+            "getPropertyPriority" => {
+                let target = target.clone();
+                return Value::native("getPropertyPriority", move |interp, _t, args| {
+                    let prop = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                    let prop = if prop.starts_with("--") {
+                        prop
+                    } else {
+                        prop.to_ascii_lowercase()
+                    };
+                    Ok(Value::Str(
+                        decl_priority(&interp.style_decls_for(&target), &prop).into(),
+                    ))
+                });
+            }
+            "removeProperty" => {
+                let target = target.clone();
+                return Value::native("removeProperty", move |interp, _t, args| {
+                    let prop = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                    let prop = if prop.starts_with("--") {
+                        prop
+                    } else {
+                        prop.to_ascii_lowercase()
+                    };
+                    let mut decls = interp.style_decls_for(&target);
+                    let old = decl_remove(&mut decls, &prop);
+                    interp.write_style_decls(&target, &decls);
+                    Ok(Value::Str(old))
+                });
+            }
+            "item" => {
+                let target = target.clone();
+                return Value::native("item", move |interp, _t, args| {
+                    let index = args.first().map(|v| v.to_number()).unwrap_or(-1.0);
+                    let decls = interp.style_decls_for(&target);
+                    Ok(Value::Str(if index >= 0.0 {
+                        decls
+                            .get(index as usize)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }))
+                });
+            }
+            _ => {}
+        }
+        if let Ok(index) = name.parse::<usize>() {
+            return match decls.get(index) {
+                Some(decl) => Value::Str(decl.name.clone()),
+                None => Value::Undefined,
+            };
+        }
+        let kebab = if name == "cssFloat" {
+            "float".to_string()
+        } else {
+            camel_to_kebab(name)
+        };
+        if crate::engine::is_known_property(&kebab) {
+            Value::Str(decl_get(&decls, &kebab))
+        } else {
+            Value::Undefined
+        }
+    }
+
+    /// `element.style.<name> = value` writes. `cssText`
+    /// replaces the whole block; a trailing `!important` in
+    /// a camelCase assignment is honored (browsers accept it
+    /// there too); empty removes. Unknown properties are
+    /// ignored, as in browsers.
+    fn set_style_prop(&mut self, target: &StyleTarget, name: &str, value: &Value) {
+        let text = value.to_js_string();
+        if name == "cssText" {
+            let decls = style_decls(&text);
+            self.write_style_decls(target, &decls);
+            return;
+        }
+        let kebab = if name == "cssFloat" {
+            "float".to_string()
+        } else {
+            camel_to_kebab(name)
+        };
+        if !crate::engine::is_known_property(&kebab) {
+            return;
+        }
+        let parsed = crate::engine::parse_declarations_full(&format!("{kebab}: {text}"));
+        let mut decls = self.style_decls_for(target);
+        match parsed.first() {
+            Some(decl) => {
+                decl_set(&mut decls, &kebab, &decl.value, decl.important);
+            }
+            None => {
+                decl_remove(&mut decls, &kebab);
+            }
+        }
+        self.write_style_decls(target, &decls);
+    }
+
     fn element_prop(&mut self, object: &Value, name: &str) -> JsResult<Value> {
         let Some(el) = self.handle_element(object) else {
             return Ok(Value::Undefined);
@@ -6922,9 +8308,10 @@ impl<'d> Interp<'d> {
                 Some(path) if path.len() > 1 => Value::Element(path[..path.len() - 1].to_vec()),
                 _ => Value::Null,
             },
-            "style" => match &path {
-                Some(path) => Value::Style(path.clone()),
-                None => Value::obj(Vec::new()),
+            "style" => match object {
+                Value::Element(path) => Value::Style(StyleTarget::Path(path.clone())),
+                Value::Detached(index) => Value::Style(StyleTarget::Detached(*index)),
+                _ => Value::obj(Vec::new()),
             },
             "classList" => match &path {
                 Some(path) => Value::ClassList(path.clone()),
@@ -7098,14 +8485,107 @@ impl<'d> Interp<'d> {
                     Ok(Value::Undefined)
                 })
             }
+            "scrollIntoView" => {
+                let target = path.clone();
+                Value::native("scrollIntoView", move |interp, _t, args| {
+                    if let Some(path) = target.clone() {
+                        let block = match args.first() {
+                            Some(Value::Bool(false)) => "end".to_string(),
+                            Some(Value::Object(_)) => {
+                                object_get_own(args.first().unwrap(), "block")
+                                    .map(|v| v.to_js_string())
+                                    .filter(|b| {
+                                        matches!(b.as_str(), "start" | "center" | "end" | "nearest")
+                                    })
+                                    .unwrap_or_else(|| "start".to_string())
+                            }
+                            _ => "start".to_string(),
+                        };
+                        interp.scroll_request = Some(ScrollRequest::IntoView { path, block });
+                    }
+                    Ok(Value::Undefined)
+                })
+            }
+            // Viewport scroll offsets on the root/body element;
+            // other elements report 0 (their own scroll boxes
+            // are shell state the interpreter does not own).
+            "scrollTop" => Value::Num(if matches!(el.tag.as_str(), "html" | "body") {
+                self.scroll_pos.borrow().1
+            } else {
+                0.0
+            }),
+            "scrollLeft" => Value::Num(if matches!(el.tag.as_str(), "html" | "body") {
+                self.scroll_pos.borrow().0
+            } else {
+                0.0
+            }),
+            "animate" if matches!(self.realm, Realm::Page) => {
+                let target = path.clone();
+                Value::native("animate", move |interp, _t, args| {
+                    interp.element_animate(target.clone(), args)
+                })
+            }
+            "getAnimations" if matches!(self.realm, Realm::Page) => {
+                let target = path.clone();
+                Value::native("getAnimations", move |interp, _t, args| {
+                    let subtree = args
+                        .first()
+                        .and_then(|options| object_get_own(options, "subtree"))
+                        .map(|v| v.truthy())
+                        .unwrap_or(false);
+                    let animations = interp.get_animations(target.as_deref(), subtree);
+                    Ok(Value::arr(animations))
+                })
+            }
             _ => Value::Undefined,
         })
     }
 
     fn append_child(&mut self, parent: &Value, child: &Value) -> JsResult<Value> {
+        // Hierarchy guard (spec: HierarchyRequestError for
+        // cycles): appending an element into itself or a
+        // descendant, or nesting past MAX_DOM_DEPTH, is
+        // rejected. Without this a page could double its
+        // DOM every `d.appendChild(d)` (clone semantics)
+        // and exhaust memory in ~30 calls, or build a tree
+        // deep enough to overflow layout/serialize walks.
+        let cycle = match (parent, child) {
+            (Value::Element(p), Value::Element(c)) => p.len() >= c.len() && p[..c.len()] == c[..],
+            (Value::Detached(p), Value::Detached(c)) => p == c,
+            _ => false,
+        };
+        if cycle {
+            return Err(throw_error(
+                "HierarchyRequestError",
+                "appendChild would create a cycle".into(),
+            ));
+        }
         let Some(child_el) = self.handle_element(child) else {
             return Err(type_error("appendChild argument is not an element".into()));
         };
+        let (child_depth, child_nodes) = subtree_measure(&child_el);
+        if child_nodes > MAX_APPEND_NODES {
+            return Err(throw_error(
+                "HierarchyRequestError",
+                format!(
+                    "appendChild subtree exceeds the {MAX_APPEND_NODES}-node Crabby subset cap"
+                ),
+            ));
+        }
+        let parent_depth = match parent {
+            Value::Element(path) => path.len(),
+            Value::Detached(_) => self
+                .handle_element(parent)
+                .map(|el| subtree_measure(&el).0)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        if parent_depth.saturating_add(child_depth) > MAX_DOM_DEPTH {
+            return Err(throw_error(
+                "HierarchyRequestError",
+                format!("appendChild would exceed the {MAX_DOM_DEPTH}-level DOM depth cap"),
+            ));
+        }
         let node = if child_el.tag == "#text" {
             child_el
                 .children
@@ -7138,6 +8618,22 @@ impl<'d> Interp<'d> {
 
     fn set_element_prop(&mut self, object: &Value, name: &str, value: Value) -> JsResult<()> {
         match name {
+            "scrollTop" | "scrollLeft" => {
+                let is_root = self
+                    .handle_element(object)
+                    .map(|el| matches!(el.tag.as_str(), "html" | "body"))
+                    .unwrap_or(false);
+                if is_root {
+                    let n = value.to_number();
+                    let n = if n.is_finite() { n } else { 0.0 };
+                    let (x, y) = *self.scroll_pos.borrow();
+                    if name == "scrollTop" {
+                        self.request_scroll_to(x, n);
+                    } else {
+                        self.request_scroll_to(n, y);
+                    }
+                }
+            }
             "textContent" | "innerText" => {
                 let text = value.to_js_string();
                 if let Some(el) = self.handle_element_mut(object) {
@@ -7500,7 +8996,7 @@ fn map_method(name: &str) -> Option<Value> {
             Some(Value::native(name, move |_i, this, args| {
                 require_map(&this, &method)?;
                 let f = object_proto_method(&this, &method).unwrap();
-                match f {
+                match &f {
                     Value::Native(native) => {
                         let call = native.call.clone();
                         call(_i, this, args)
@@ -7805,7 +9301,7 @@ fn set_method(name: &str) -> Option<Value> {
             Some(Value::native(name, move |interp, this, args| {
                 require_set(&this, &method)?;
                 let f = object_proto_method(&this, &method).unwrap();
-                match f {
+                match &f {
                     Value::Native(native) => {
                         let call = native.call.clone();
                         call(interp, this, args)
@@ -7835,7 +9331,7 @@ fn iterator_method(name: &str) -> Option<Value> {
                     )));
                 }
                 let f = object_proto_method(&this, &method).unwrap();
-                match f {
+                match &f {
                     Value::Native(native) => {
                         let call = native.call.clone();
                         call(interp, this, args)
@@ -8206,7 +9702,7 @@ fn string_prop(s: String, name: &str) -> Value {
                 Value::Str(slice(from, from + count))
             }
             "split" => {
-                if let Value::RegExp(re) = arg(0) {
+                if let Value::RegExp(re) = &arg(0) {
                     let limit = match args.get(1) {
                         Some(value) if !matches!(value, Value::Undefined) => {
                             value.to_number().max(0.0) as usize
@@ -8257,8 +9753,8 @@ fn string_prop(s: String, name: &str) -> Value {
                 }
             }
             "match" | "matchAll" | "search" => {
-                let re = match arg(0) {
-                    Value::RegExp(re) => re,
+                let re = match &arg(0) {
+                    Value::RegExp(re) => re.clone(),
                     Value::Undefined => Rc::new(RegExpValue {
                         regex: crate::regex::Regex::compile("", "")
                             .map_err(|e| throw_error("SyntaxError", e))?,
@@ -8345,7 +9841,7 @@ fn string_prop(s: String, name: &str) -> Value {
                             Ok(expand_replacement(&replacement.to_js_string(), &s, found))
                         }
                     };
-                if let Value::RegExp(re) = arg(0) {
+                if let Value::RegExp(re) = &arg(0) {
                     if replace_all && !re.regex.flags.global {
                         return Err(type_error(
                             "String.prototype.replaceAll called with a non-global RegExp".into(),
@@ -8456,58 +9952,118 @@ fn string_prop(s: String, name: &str) -> Value {
 
 // ---------------------------------------------------------- JSON
 
-fn json_stringify(value: &Value, depth: usize) -> Option<String> {
-    if depth > 64 {
-        return None;
-    }
-    Some(match value {
-        Value::Undefined | Value::Func(_) | Value::Native(_) => return None,
-        Value::Null => "null".into(),
-        Value::Bool(b) => b.to_string(),
-        Value::Num(n) => {
-            if n.is_finite() {
-                format_js_number(*n)
-            } else {
-                "null".into()
+/// JSON.stringify core. Spec behaviour: a cyclic structure
+/// throws TypeError (it must not silently truncate to
+/// null/`{}`); acyclic shared references serialize fine
+/// because only the ancestor chain is tracked. The depth
+/// cap remains as the subset's stack guard and also
+/// surfaces as a thrown RangeError, not silent data loss.
+fn json_stringify(value: &Value) -> Result<Option<String>, Flow> {
+    fn inner(
+        value: &Value,
+        depth: usize,
+        ancestors: &mut Vec<usize>,
+    ) -> Result<Option<String>, Flow> {
+        if depth > 128 {
+            return Err(throw_error(
+                "RangeError",
+                "JSON.stringify nesting exceeds the Crabby subset cap".into(),
+            ));
+        }
+        // Identity of container values for cycle detection.
+        let identity = match value {
+            Value::Array(items) => Some(Rc::as_ptr(items) as usize),
+            Value::Object(pairs) => Some(Rc::as_ptr(pairs) as usize),
+            Value::Map(data) => Some(Rc::as_ptr(data) as usize),
+            Value::Set(data) => Some(Rc::as_ptr(data) as usize),
+            Value::Iterator(data) => Some(Rc::as_ptr(data) as usize),
+            _ => None,
+        };
+        if let Some(id) = identity {
+            if ancestors.contains(&id) {
+                return Err(type_error("Converting circular structure to JSON".into()));
             }
+            ancestors.push(id);
         }
-        Value::Str(s) => json_escape(s),
-        Value::Array(items) => {
-            let parts: Vec<String> = items
-                .borrow()
-                .iter()
-                .map(|v| json_stringify(v, depth + 1).unwrap_or_else(|| "null".into()))
-                .collect();
-            format!("[{}]", parts.join(","))
+        let out = (|| -> Result<Option<String>, Flow> {
+            Ok(Some(match value {
+                Value::Undefined | Value::Func(_) | Value::Native(_) => return Ok(None),
+                Value::Null => "null".into(),
+                Value::Bool(b) => b.to_string(),
+                Value::Num(n) => {
+                    if n.is_finite() {
+                        format_js_number(*n)
+                    } else {
+                        "null".into()
+                    }
+                }
+                Value::Str(s) => json_escape(s),
+                Value::Array(items) => {
+                    let mut parts = Vec::new();
+                    for v in items.borrow().iter() {
+                        parts
+                            .push(inner(v, depth + 1, ancestors)?.unwrap_or_else(|| "null".into()));
+                    }
+                    format!("[{}]", parts.join(","))
+                }
+                Value::Object(pairs) => {
+                    // Typed arrays stringify by index, like arrays
+                    // with numeric keys: {"0":7,"1":8}.
+                    if let Some(values) = typed_values(value) {
+                        let parts: Vec<String> = values
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                format!(
+                                    "{}:{}",
+                                    json_escape(&i.to_string()),
+                                    // Float typed arrays can hold
+                                    // NaN/Infinity: JSON encodes
+                                    // non-finite numbers as null.
+                                    if v.is_finite() {
+                                        format_js_number(*v)
+                                    } else {
+                                        "null".into()
+                                    }
+                                )
+                            })
+                            .collect();
+                        return Ok(Some(format!("{{{}}}", parts.join(","))));
+                    }
+                    let mut parts = Vec::new();
+                    for (k, v) in pairs.borrow().iter() {
+                        if k.starts_with("__crabby") {
+                            continue;
+                        }
+                        if let Some(encoded) = inner(v, depth + 1, ancestors)? {
+                            parts.push(format!("{}:{encoded}", json_escape(k)));
+                        }
+                    }
+                    format!("{{{}}}", parts.join(","))
+                }
+                // Map/Set/Iterator stringify as their own properties
+                // (usually {}); entries are not properties.
+                Value::Map(_) | Value::Set(_) | Value::Iterator(_) => {
+                    let mut parts = Vec::new();
+                    for (k, v) in collection_props(value).unwrap_or_default().iter() {
+                        if k.starts_with("__crabby") {
+                            continue;
+                        }
+                        if let Some(encoded) = inner(v, depth + 1, ancestors)? {
+                            parts.push(format!("{}:{encoded}", json_escape(k)));
+                        }
+                    }
+                    format!("{{{}}}", parts.join(","))
+                }
+                _ => return Ok(None),
+            }))
+        })();
+        if identity.is_some() {
+            ancestors.pop();
         }
-        Value::Object(pairs) => {
-            let parts: Vec<String> = pairs
-                .borrow()
-                .iter()
-                .filter(|(k, _)| !k.starts_with("__crabby"))
-                .filter_map(|(k, v)| {
-                    json_stringify(v, depth + 1)
-                        .map(|encoded| format!("{}:{encoded}", json_escape(k)))
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        // Map/Set/Iterator stringify as their own properties
-        // (usually {}); entries are not properties.
-        Value::Map(_) | Value::Set(_) | Value::Iterator(_) => {
-            let parts: Vec<String> = collection_props(value)
-                .unwrap_or_default()
-                .iter()
-                .filter(|(k, _)| !k.starts_with("__crabby"))
-                .filter_map(|(k, v)| {
-                    json_stringify(v, depth + 1)
-                        .map(|encoded| format!("{}:{encoded}", json_escape(k)))
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        _ => return None,
-    })
+        out
+    }
+    inner(value, 0, &mut Vec::new())
 }
 
 fn json_escape(s: &str) -> String {
@@ -8550,8 +10106,8 @@ fn json_parse(text: &str) -> Result<Value, String> {
                     return Ok(Value::obj(pairs));
                 }
                 loop {
-                    let key = match parse_value(chars, pos, depth + 1)? {
-                        Value::Str(s) => s,
+                    let key = match &parse_value(chars, pos, depth + 1)? {
+                        Value::Str(s) => s.clone(),
                         _ => return Err("JSON object key is not a string".into()),
                     };
                     skip_ws(chars, pos);
@@ -8659,9 +10215,10 @@ fn ctor_object(name: &str, props: Vec<(String, Value)>) -> Value {
 // `entries()`/`keys()`/`values()` return real iterator
 // objects over a snapshot of the pair list, and the lists
 // themselves are iterable (entries). Honest limits: no
-// `Blob`/`File`/`Request`/`AbortSignal` yet -- a Blob body
-// stringifies like any other value; fetch is synchronous
-// under the hood, so the promise is already settled.
+// `Request` object yet (fetch takes url + init directly);
+// `Blob`/`File` bodies and `AbortSignal` are real (see the
+// webapi section); fetch is synchronous under the hood, so
+// the promise is already settled.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntryListKind {
@@ -8689,14 +10246,15 @@ impl EntryListKind {
 }
 
 fn entry_list_type(value: &Value) -> Option<String> {
-    match object_get_own(value, "__crabby_type") {
-        Some(Value::Str(name)) => Some(name),
+    match &object_get_own(value, "__crabby_type") {
+        Some(Value::Str(name)) => Some(name.clone()),
         _ => None,
     }
 }
 
 fn entry_list_entries(value: &Value) -> Option<Vec<(String, String)>> {
-    let Some(Value::Array(items)) = object_get_own(value, "__crabby_entries") else {
+    let entries = object_get_own(value, "__crabby_entries");
+    let Some(Value::Array(items)) = &entries else {
         return None;
     };
     let mut out = Vec::new();
@@ -8987,7 +10545,8 @@ fn pairs_from_init(value: &Value) -> Result<Vec<(String, String)>, String> {
 /// `new FormData(formElement)`: the form's successful controls
 /// from current DOM state (script-set `value` attributes are
 /// reflected; file inputs contribute nothing without a chosen
-/// file -- labeled limit, no Blob/File yet).
+/// file -- labeled limit; Blob/File exist as values but
+/// chosen-file entries are not modelled here yet).
 fn form_element_entries(form: &Element) -> Vec<(String, String)> {
     fn walk(el: &Element, out: &mut Vec<(String, String)>) {
         match el.tag.as_str() {
@@ -9099,6 +10658,17 @@ fn response_object(
     let json_used = used.clone();
     let json_body = body.clone();
     let clone_used = used.clone();
+    let buffer_used = used.clone();
+    let buffer_body = body.clone();
+    let blob_used = used.clone();
+    let blob_body = body.clone();
+    let bytes_used = used.clone();
+    let bytes_body = body.clone();
+    let blob_type = visible
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| crate::webapi::normalize_blob_type(value))
+        .unwrap_or_default();
     let clone_parts = (
         status,
         status_text.clone(),
@@ -9163,6 +10733,64 @@ fn response_object(
             }),
         ),
         (
+            "arrayBuffer".into(),
+            Value::native("arrayBuffer", move |_i, _t, _a| {
+                if buffer_used.replace(true) {
+                    return Ok(rejected_promise(Value::obj(vec![
+                        ("name".into(), Value::Str("TypeError".into())),
+                        (
+                            "message".into(),
+                            Value::Str("body stream already read".into()),
+                        ),
+                    ])));
+                }
+                Ok(resolved_promise(make_array_buffer(
+                    buffer_body.clone().into_bytes(),
+                )))
+            }),
+        ),
+        (
+            "blob".into(),
+            Value::native("blob", move |_i, _t, _a| {
+                if blob_used.replace(true) {
+                    return Ok(rejected_promise(Value::obj(vec![
+                        ("name".into(), Value::Str("TypeError".into())),
+                        (
+                            "message".into(),
+                            Value::Str("body stream already read".into()),
+                        ),
+                    ])));
+                }
+                Ok(resolved_promise(make_blob(
+                    blob_body.clone().into_bytes(),
+                    blob_type.clone(),
+                    None,
+                )))
+            }),
+        ),
+        (
+            "bytes".into(),
+            Value::native("bytes", move |_i, _t, _a| {
+                if bytes_used.replace(true) {
+                    return Ok(rejected_promise(Value::obj(vec![
+                        ("name".into(), Value::Str("TypeError".into())),
+                        (
+                            "message".into(),
+                            Value::Str("body stream already read".into()),
+                        ),
+                    ])));
+                }
+                let bytes = bytes_body.clone().into_bytes();
+                let len = bytes.len();
+                Ok(resolved_promise(make_typed(
+                    TypedKind::Uint8,
+                    make_array_buffer(bytes),
+                    0,
+                    len,
+                )))
+            }),
+        ),
+        (
             "clone".into(),
             Value::native("clone", move |_i, _t, _a| {
                 if clone_used.get() {
@@ -9213,7 +10841,7 @@ fn group_by(interp: &mut Interp, args: &[Value], as_map: bool) -> JsResult<Value
                 Value::Undefined,
                 &[item.clone(), Value::Num(index as f64)],
             )?;
-            match map_get(data, &key) {
+            match &map_get(data, &key) {
                 Some(Value::Array(group)) => group.borrow_mut().push(item),
                 _ => map_set(data, key, Value::arr(vec![item]))?,
             }
@@ -9238,6 +10866,2012 @@ fn group_by(interp: &mut Interp, args: &[Value], as_map: bool) -> JsResult<Value
     }
 }
 
+// ---------------------------------------------------------- messaging (Leap-19)
+//
+// MessageChannel/MessagePort, BroadcastChannel,
+// structuredClone and window.postMessage over one
+// structured-clone core, plus the identity-cached
+// service-worker/registration facades whose
+// `statechange`/`updatefound` listeners fire (the SW
+// object constructors live in the service-worker section
+// below). Payloads travel as [`CloneGraph`] -- owned,
+// `Send`, cycle-preserving -- never as live interpreter
+// values, which is the payload half of the `Send` value
+// model a worker thread needs (dispatch itself stays
+// synchronous on the calling thread, labeled).
+//
+// Delivery model (synchronous subset, labeled): posting
+// queues a message task; tasks run realm-correctly at the
+// interpreter drain (load finish, page-event dispatch,
+// `await` pump, worker-event drain) and at the explicit
+// checkpoints (`register`/`postMessage`/`startMessages`
+// return). A task for a worker-owned port/channel spins
+// the retained worker realm; a task for another page
+// document waits for that document's drain. Ordering is
+// FIFO among tasks deliverable by the draining realm.
+
+/// structuredClone payload bound (hostile-page bound,
+/// labeled; message payloads use the tighter
+/// `service_worker::MAX_MESSAGE_BYTES`).
+const MAX_CLONE_BYTES: usize = 1024 * 1024;
+const MAX_CLONE_DEPTH: usize = 128;
+const MAX_CLONE_NODES: usize = 100_000;
+const MAX_MESSAGE_PORTS: usize = 4096;
+const MAX_PORT_QUEUE: usize = 256;
+const MAX_BROADCAST_CHANNELS: usize = 1024;
+const MAX_MESSAGE_TASKS: usize = 4096;
+const MAX_TASK_DELIVERIES_PER_DRAIN: usize = 512;
+const MAX_TASK_DELIVERY_DEPTH: usize = 16;
+const MAX_SW_FACADES: usize = 256;
+
+/// Which realm owns a port/channel/listener: a page
+/// document (by realm id), a service-worker scope, or
+/// in transit between realms (transferred, not yet
+/// materialized by the receiver).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RealmOwner {
+    Page(u64),
+    Worker { scope: String, script_url: String },
+    InTransit,
+}
+
+impl<'d> Interp<'d> {
+    fn owner(&self) -> RealmOwner {
+        match &self.realm {
+            Realm::Page => RealmOwner::Page(self.realm_id),
+            Realm::Worker { scope, script_url } => RealmOwner::Worker {
+                scope: scope.clone(),
+                script_url: script_url.clone(),
+            },
+        }
+    }
+
+    fn origin(&self) -> String {
+        match &self.realm {
+            Realm::Page => crate::storage::origin_for_url(&self.doc.source_url).unwrap_or_default(),
+            Realm::Worker { scope, .. } => {
+                crate::storage::origin_for_url(scope).unwrap_or_default()
+            }
+        }
+    }
+}
+
+/// One `addEventListener` registration on a messaging/SW
+/// facade. `realm_id` is the realm that added it: handlers
+/// only ever run under that realm's interpreter, so a page
+/// handler touching `document` sees its own document even
+/// when the transition happened inside a worker dispatch.
+#[derive(Clone)]
+struct MsgListener {
+    event: String,
+    handler: Value,
+    once: bool,
+    realm_id: u64,
+}
+
+struct PortMessage {
+    data: CloneGraph,
+    ports: Vec<u64>,
+    origin: String,
+}
+
+struct PortEndpoint {
+    peer: Option<std::rc::Weak<RefCell<PortEndpoint>>>,
+    queue: std::collections::VecDeque<PortMessage>,
+    started: bool,
+    closed: bool,
+    owner: RealmOwner,
+    facade_id: Option<u64>,
+}
+
+/// One realm's view of a port endpoint. Transfer neuters
+/// the sender's facade; the receiver materializes a fresh
+/// facade (fresh listeners) for the same endpoint, per
+/// spec -- listeners and `onmessage` do not travel.
+struct PortFacade {
+    neutered: Rc<Cell<bool>>,
+    listeners: Rc<RefCell<Vec<MsgListener>>>,
+    onmessage: Rc<RefCell<(Value, u64)>>,
+    onmessageerror: Rc<RefCell<(Value, u64)>>,
+    value: RefCell<Value>,
+}
+
+struct BroadcastState {
+    id: u64,
+    name: String,
+    origin: String,
+    owner: RealmOwner,
+    closed: bool,
+    listeners: Rc<RefCell<Vec<MsgListener>>>,
+    onmessage: Rc<RefCell<(Value, u64)>>,
+    onmessageerror: Rc<RefCell<(Value, u64)>>,
+    value: RefCell<Value>,
+}
+
+enum MessageTask {
+    /// Deliver one queued message on this port endpoint.
+    Port(u64),
+    Broadcast {
+        channel_id: u64,
+        data: CloneGraph,
+        origin: String,
+    },
+    Window {
+        realm_id: u64,
+        data: CloneGraph,
+        origin: String,
+        ports: Vec<u64>,
+    },
+    /// A worker state transition for one snapshotted
+    /// handler (listener or `onstatechange`), delivered
+    /// when the handler's realm next drains.
+    StateChange {
+        scope: String,
+        worker_id: u64,
+        script_url: String,
+        state: &'static str,
+        realm_id: u64,
+        handler: Value,
+    },
+    UpdateFound {
+        scope: String,
+        realm_id: u64,
+        handler: Value,
+    },
+}
+
+/// Identity-cached `ServiceWorker` facade (Leap-19): the
+/// same object across `reg.installing`/`reg.waiting`/
+/// `reg.active`/`controller` reads, with a live `state`
+/// and real `statechange` listeners.
+struct WorkerFacade {
+    scope: String,
+    worker_id: u64,
+    script_url: String,
+    script_hash: u64,
+    listeners: Rc<RefCell<Vec<MsgListener>>>,
+    onstatechange: Rc<RefCell<(Value, u64)>>,
+    value: Value,
+}
+
+/// Identity-cached `ServiceWorkerRegistration` facade:
+/// same object across register/getRegistration reads, live
+/// installing/waiting/active refreshed on transitions,
+/// real `updatefound` listeners.
+struct RegistrationFacade {
+    scope: String,
+    listeners: Rc<RefCell<Vec<MsgListener>>>,
+    onupdatefound: Rc<RefCell<(Value, u64)>>,
+    /// Latest page/base the facade was read from (update()
+    /// closure inputs; same-origin by construction).
+    page_base: RefCell<(String, String)>,
+    value: Value,
+}
+
+/// A waiting worker promoted by `skipWaiting()` from
+/// inside its own dispatch: `activate` cannot dispatch
+/// re-entrantly into the running realm, so it is queued
+/// for the next checkpoint (page postMessage return, fetch
+/// interception, drain).
+struct PendingActivate {
+    scope: String,
+    old_active: Option<sw::Worker>,
+    new_worker: sw::Worker,
+}
+
+thread_local! {
+    static PORT_ENDPOINTS: RefCell<Vec<(u64, Rc<RefCell<PortEndpoint>>)>> =
+        const { RefCell::new(Vec::new()) };
+    static PORT_FACADES: RefCell<Vec<(u64, Rc<PortFacade>)>> =
+        const { RefCell::new(Vec::new()) };
+    static BROADCAST_CHANNELS: RefCell<Vec<Rc<RefCell<BroadcastState>>>> =
+        const { RefCell::new(Vec::new()) };
+    static MESSAGE_TASKS: RefCell<std::collections::VecDeque<MessageTask>> =
+        const { RefCell::new(std::collections::VecDeque::new()) };
+    static NEXT_MSG_ID: Cell<u64> = const { Cell::new(1) };
+    static TASK_DELIVERY_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static ACTIVE_WORKER_SCOPES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static WORKER_FACADES: RefCell<Vec<Rc<WorkerFacade>>> = const { RefCell::new(Vec::new()) };
+    static REGISTRATION_FACADES: RefCell<Vec<Rc<RegistrationFacade>>> =
+        const { RefCell::new(Vec::new()) };
+    static PENDING_ACTIVATES: RefCell<Vec<PendingActivate>> = const { RefCell::new(Vec::new()) };
+}
+
+fn next_msg_id() -> u64 {
+    NEXT_MSG_ID.with(|next| {
+        let id = next.get();
+        next.set(id + 1);
+        id
+    })
+}
+
+fn enqueue_task(task: MessageTask) {
+    MESSAGE_TASKS.with(|tasks| {
+        let mut tasks = tasks.borrow_mut();
+        // Bounded: oldest tasks drop first (a realm that
+        // never drains cannot grow memory without limit).
+        while tasks.len() >= MAX_MESSAGE_TASKS {
+            tasks.pop_front();
+        }
+        tasks.push_back(task);
+    });
+}
+
+/// (open message ports, open broadcast channels, queued
+/// message tasks) on this thread, for agent health counts.
+pub(crate) fn messaging_counts() -> (usize, usize, usize) {
+    let ports = PORT_ENDPOINTS.with(|endpoints| {
+        endpoints
+            .borrow()
+            .iter()
+            .filter(|(_, endpoint)| !endpoint.borrow().closed)
+            .count()
+    });
+    let channels = BROADCAST_CHANNELS.with(|channels| {
+        channels
+            .borrow()
+            .iter()
+            .filter(|channel| !channel.borrow().closed)
+            .count()
+    });
+    let tasks = MESSAGE_TASKS.with(|tasks| tasks.borrow().len());
+    (ports, channels, tasks)
+}
+
+// ---------------------------------------------------------- structured clone
+
+fn data_clone_error(message: String) -> Flow {
+    throw_error("DataCloneError", message)
+}
+
+struct CloneEncoder {
+    nodes: Vec<CloneNode>,
+    memo: HashMap<(u8, usize), u32>,
+    /// Nodes already encoded (or being encoded, for cycles):
+    /// a second reference returns the same node index.
+    filled: std::collections::HashSet<u32>,
+    transfer: Vec<u64>,
+}
+
+impl CloneEncoder {
+    fn reserve(&mut self, kind: u8, identity: usize) -> Result<u32, Flow> {
+        if let Some(index) = self.memo.get(&(kind, identity)) {
+            return Ok(*index);
+        }
+        if self.nodes.len() >= MAX_CLONE_NODES {
+            return Err(data_clone_error(format!(
+                "structured clone exceeds the {MAX_CLONE_NODES}-node bound (Crabby subset)"
+            )));
+        }
+        let index = self.nodes.len() as u32;
+        // Placeholder first so cycles reference this node.
+        self.nodes.push(CloneNode::Array(Vec::new()));
+        self.memo.insert((kind, identity), index);
+        Ok(index)
+    }
+
+    fn encode(
+        &mut self,
+        interp: &mut Interp,
+        value: &Value,
+        depth: usize,
+    ) -> Result<CloneData, Flow> {
+        if depth > MAX_CLONE_DEPTH {
+            return Err(data_clone_error(format!(
+                "structured clone nesting exceeds the {MAX_CLONE_DEPTH}-level bound (Crabby subset)"
+            )));
+        }
+        Ok(match value {
+            Value::Undefined => CloneData::Undefined,
+            Value::Null => CloneData::Null,
+            Value::Bool(b) => CloneData::Bool(*b),
+            Value::Num(n) => CloneData::Num(*n),
+            Value::Str(text) => CloneData::Str(text.clone()),
+            Value::RegExp(re) => CloneData::RegExp {
+                source: re.regex.source.clone(),
+                flags: re.regex.flags.to_string_canonical(),
+            },
+            Value::Array(items) => {
+                let index = self.reserve(0, Rc::as_ptr(items) as usize)?;
+                if self.filled.contains(&index) {
+                    return Ok(CloneData::Ref(index));
+                }
+                self.filled.insert(index);
+                let snapshot = items.borrow().clone();
+                let mut encoded = Vec::with_capacity(snapshot.len());
+                for item in &snapshot {
+                    encoded.push(self.encode(interp, item, depth + 1)?);
+                }
+                self.nodes[index as usize] = CloneNode::Array(encoded);
+                CloneData::Ref(index)
+            }
+            Value::Map(data) => {
+                let index = self.reserve(1, Rc::as_ptr(data) as usize)?;
+                if self.filled.contains(&index) {
+                    return Ok(CloneData::Ref(index));
+                }
+                self.filled.insert(index);
+                let entries: Vec<(Value, Value)> = data
+                    .borrow()
+                    .slots
+                    .iter()
+                    .filter_map(|slot| slot.clone())
+                    .collect();
+                let mut encoded = Vec::with_capacity(entries.len());
+                for (key, entry_value) in &entries {
+                    let key = self.encode(interp, key, depth + 1)?;
+                    let entry_value = self.encode(interp, entry_value, depth + 1)?;
+                    encoded.push((key, entry_value));
+                }
+                self.nodes[index as usize] = CloneNode::Map(encoded);
+                CloneData::Ref(index)
+            }
+            Value::Set(data) => {
+                let index = self.reserve(2, Rc::as_ptr(data) as usize)?;
+                if self.filled.contains(&index) {
+                    return Ok(CloneData::Ref(index));
+                }
+                self.filled.insert(index);
+                let items: Vec<Value> = data
+                    .borrow()
+                    .slots
+                    .iter()
+                    .filter_map(|s| s.clone())
+                    .collect();
+                let mut encoded = Vec::with_capacity(items.len());
+                for item in &items {
+                    encoded.push(self.encode(interp, item, depth + 1)?);
+                }
+                self.nodes[index as usize] = CloneNode::Set(encoded);
+                CloneData::Ref(index)
+            }
+            Value::Object(pairs) => {
+                if let Some(kind_name) = webapi_type(value) {
+                    return Ok(match kind_name.as_str() {
+                        "ArrayBuffer" => {
+                            CloneData::ArrayBuffer(view_bytes(value).unwrap_or_default())
+                        }
+                        "DataView" => CloneData::DataView(view_bytes(value).unwrap_or_default()),
+                        "Blob" | "File" => CloneData::Blob {
+                            bytes: view_bytes(value).unwrap_or_default(),
+                            mime: object_get_own(value, "__crabby_blob_type")
+                                .map(|v| v.to_js_string())
+                                .unwrap_or_default(),
+                            file: (kind_name == "File").then(|| {
+                                (
+                                    object_get_own(value, "name")
+                                        .map(|v| v.to_js_string())
+                                        .unwrap_or_default(),
+                                    object_get_own(value, "lastModified")
+                                        .map(|v| v.to_number())
+                                        .unwrap_or(0.0),
+                                )
+                            }),
+                        },
+                        "DOMException" => CloneData::DomException {
+                            name: object_get_own(value, "name")
+                                .map(|v| v.to_js_string())
+                                .unwrap_or_default(),
+                            message: object_get_own(value, "message")
+                                .map(|v| v.to_js_string())
+                                .unwrap_or_default(),
+                        },
+                        name if TypedKind::from_name(name).is_some() => CloneData::TypedArray {
+                            kind: name.to_string(),
+                            bytes: view_bytes(value).unwrap_or_default(),
+                        },
+                        _ => {
+                            return Err(data_clone_error(format!(
+                                "{kind_name} object could not be cloned"
+                            )))
+                        }
+                    });
+                }
+                match entry_list_type(value).as_deref() {
+                    Some("FormData") => {
+                        return Ok(CloneData::FormData(
+                            entry_list_entries(value).unwrap_or_default(),
+                        ));
+                    }
+                    Some("Date") => {
+                        let millis = object_get_own(value, "__crabby_millis")
+                            .map(|v| v.to_number())
+                            .unwrap_or(f64::NAN);
+                        return Ok(CloneData::Date(millis));
+                    }
+                    Some("MessagePort") => {
+                        let endpoint_id = object_get_own(value, "__crabby_port_id")
+                            .map(|v| v.to_number() as u64)
+                            .unwrap_or(0);
+                        if self.transfer.contains(&endpoint_id) {
+                            return Ok(CloneData::Port(endpoint_id));
+                        }
+                        return Err(data_clone_error(
+                            "MessagePort in message data must be listed in the transfer list"
+                                .into(),
+                        ));
+                    }
+                    Some(other) => {
+                        return Err(data_clone_error(format!(
+                            "{other} object could not be cloned"
+                        )));
+                    }
+                    None => {}
+                }
+                let index = self.reserve(3, Rc::as_ptr(pairs) as usize)?;
+                if self.filled.contains(&index) {
+                    return Ok(CloneData::Ref(index));
+                }
+                self.filled.insert(index);
+                // Own enumerable keys in order; getter-backed
+                // properties are read (invoking the getter),
+                // per the structured-clone algorithm. Class
+                // instances clone as plain objects (own fields
+                // only, prototype lost), also per spec.
+                let mut keys: Vec<String> = Vec::new();
+                for (key, _) in pairs.borrow().iter() {
+                    if let Some(name) = key.strip_prefix("__crabby_get_") {
+                        if !keys.iter().any(|k| k == name) {
+                            keys.push(name.to_string());
+                        }
+                    } else if !key.starts_with("__crabby") && !keys.contains(key) {
+                        keys.push(key.clone());
+                    }
+                }
+                let mut encoded = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let property = interp.get_prop(value, &key)?;
+                    let encoded_value = self.encode(interp, &property, depth + 1)?;
+                    encoded.push((key, encoded_value));
+                }
+                self.nodes[index as usize] = CloneNode::Object(encoded);
+                CloneData::Ref(index)
+            }
+            other => {
+                return Err(data_clone_error(format!(
+                    "{} could not be cloned",
+                    match other {
+                        Value::Func(_) | Value::Native(_) | Value::Class(_) => "function",
+                        Value::Promise(_) => "Promise",
+                        Value::Element(_) | Value::Detached(_) => "DOM element",
+                        Value::Document => "Document",
+                        Value::Window => "Window",
+                        _ => "host object",
+                    }
+                )));
+            }
+        })
+    }
+}
+
+/// Encode `value` as a clone graph. `transfer` lists the
+/// port endpoint ids allowed to appear in the data (as
+/// [`CloneData::Port`]); any other port/host object is a
+/// `DataCloneError`. Nothing is neutered here -- callers
+/// neuter only after a successful encode, so a failed
+/// clone leaves the sender's ports usable.
+fn encode_clone(
+    interp: &mut Interp,
+    value: &Value,
+    transfer: &[u64],
+    max_bytes: usize,
+) -> Result<CloneGraph, Flow> {
+    let mut encoder = CloneEncoder {
+        nodes: Vec::new(),
+        memo: HashMap::new(),
+        filled: std::collections::HashSet::new(),
+        transfer: transfer.to_vec(),
+    };
+    let root = encoder.encode(interp, value, 0)?;
+    let graph = CloneGraph {
+        root,
+        nodes: encoder.nodes,
+    };
+    if graph.byte_size() > max_bytes {
+        return Err(data_clone_error(format!(
+            "message payload exceeds the {max_bytes}-byte bound (Crabby subset)"
+        )));
+    }
+    Ok(graph)
+}
+
+/// One validated transfer-list entry.
+struct TransferPort {
+    facade_id: u64,
+    endpoint_id: u64,
+}
+
+/// Parse and validate a transfer list argument in either
+/// form: `[port, ...]` or `{ transfer: [port, ...] }`.
+/// `source_endpoint` is the sending port for
+/// `MessagePort.postMessage` (transferring it throws, per
+/// spec). Validation only -- neutering is separate.
+fn extract_transfer(
+    option_arg: Option<&Value>,
+    source_endpoint: Option<u64>,
+) -> Result<Vec<TransferPort>, Flow> {
+    let items: Vec<Value> = match option_arg {
+        None | Some(Value::Undefined) | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.borrow().clone(),
+        Some(value @ Value::Object(_)) => match &object_get_own(value, "transfer") {
+            None | Some(Value::Undefined) => Vec::new(),
+            Some(Value::Array(items)) => items.borrow().clone(),
+            Some(_) => {
+                return Err(type_error(
+                    "transfer option is not an array of MessagePorts".into(),
+                ))
+            }
+        },
+        Some(_) => {
+            return Err(type_error(
+                "postMessage options must be an array or an options object".into(),
+            ))
+        }
+    };
+    let mut transfers = Vec::new();
+    for item in &items {
+        if entry_list_type(item).as_deref() != Some("MessagePort") {
+            return Err(data_clone_error(
+                "transfer list contains a value that is not a MessagePort".into(),
+            ));
+        }
+        let facade_id = object_get_own(item, "__crabby_facade_id")
+            .map(|v| v.to_number() as u64)
+            .unwrap_or(0);
+        let endpoint_id = object_get_own(item, "__crabby_port_id")
+            .map(|v| v.to_number() as u64)
+            .unwrap_or(0);
+        if Some(endpoint_id) == source_endpoint {
+            return Err(data_clone_error(
+                "transfer list contains the source port".into(),
+            ));
+        }
+        if transfers
+            .iter()
+            .any(|t: &TransferPort| t.endpoint_id == endpoint_id)
+        {
+            return Err(data_clone_error(
+                "transfer list contains a duplicate MessagePort".into(),
+            ));
+        }
+        let facade = PORT_FACADES.with(|facades| {
+            facades
+                .borrow()
+                .iter()
+                .find(|(id, _)| *id == facade_id)
+                .map(|(_, facade)| facade.clone())
+        });
+        let Some(facade) = facade else {
+            return Err(data_clone_error(
+                "MessagePort in transfer list is already detached".into(),
+            ));
+        };
+        if facade.neutered.get() {
+            return Err(data_clone_error(
+                "MessagePort in transfer list is already detached".into(),
+            ));
+        }
+        let closed = port_endpoint(endpoint_id)
+            .map(|endpoint| endpoint.borrow().closed)
+            .unwrap_or(true);
+        if closed {
+            return Err(data_clone_error(
+                "MessagePort in transfer list is already detached".into(),
+            ));
+        }
+        transfers.push(TransferPort {
+            facade_id,
+            endpoint_id,
+        });
+    }
+    Ok(transfers)
+}
+
+/// Neuter transferred facades and mark their endpoints
+/// in transit until the receiver materializes them.
+fn neuter_transfers(transfers: &[TransferPort]) {
+    for transfer in transfers {
+        PORT_FACADES.with(|facades| {
+            if let Some((_, facade)) = facades
+                .borrow()
+                .iter()
+                .find(|(id, _)| *id == transfer.facade_id)
+            {
+                facade.neutered.set(true);
+            }
+        });
+        if let Some(endpoint) = port_endpoint(transfer.endpoint_id) {
+            let mut endpoint = endpoint.borrow_mut();
+            endpoint.owner = RealmOwner::InTransit;
+            endpoint.facade_id = None;
+        }
+    }
+}
+
+fn port_endpoint(endpoint_id: u64) -> Option<Rc<RefCell<PortEndpoint>>> {
+    PORT_ENDPOINTS.with(|endpoints| {
+        endpoints
+            .borrow()
+            .iter()
+            .find(|(id, _)| *id == endpoint_id)
+            .map(|(_, endpoint)| endpoint.clone())
+    })
+}
+
+/// Materialize a clone graph into fresh values owned by
+/// `owner`, plus facades for the transferred `ports` list.
+/// A port appearing both nested in the data and in the
+/// ports list materializes as one facade (identity).
+fn materialize_clone(owner: &RealmOwner, graph: &CloneGraph, ports: &[u64]) -> (Value, Vec<Value>) {
+    if !graph.is_well_formed() {
+        return (Value::Undefined, Vec::new());
+    }
+    let placeholders: Vec<Value> = graph
+        .nodes
+        .iter()
+        .map(|node| match node {
+            CloneNode::Array(_) => Value::arr(Vec::new()),
+            CloneNode::Object(_) => Value::obj(Vec::new()),
+            CloneNode::Map(_) => new_map(),
+            CloneNode::Set(_) => new_set(),
+        })
+        .collect();
+    let mut port_cache: HashMap<u64, Value> = HashMap::new();
+    fn scalar(
+        data: &CloneData,
+        placeholders: &[Value],
+        port_cache: &mut HashMap<u64, Value>,
+        owner: &RealmOwner,
+    ) -> Value {
+        match data {
+            CloneData::Undefined => Value::Undefined,
+            CloneData::Null => Value::Null,
+            CloneData::Bool(b) => Value::Bool(*b),
+            CloneData::Num(n) => Value::Num(*n),
+            CloneData::Str(text) => Value::Str(text.clone()),
+            CloneData::Date(millis) => date_object(*millis),
+            CloneData::RegExp { source, flags } => {
+                match crate::regex::Regex::compile(source, flags) {
+                    Ok(regex) => Value::RegExp(Rc::new(RegExpValue {
+                        regex,
+                        last_index: RefCell::new(0.0),
+                    })),
+                    Err(_) => Value::Null,
+                }
+            }
+            CloneData::Ref(index) => placeholders
+                .get(*index as usize)
+                .cloned()
+                .unwrap_or(Value::Undefined),
+            CloneData::ArrayBuffer(bytes) => make_array_buffer(bytes.clone()),
+            CloneData::DataView(bytes) => {
+                let len = bytes.len();
+                make_data_view(make_array_buffer(bytes.clone()), 0, len)
+            }
+            CloneData::TypedArray { kind, bytes } => match TypedKind::from_name(kind) {
+                Some(kind) => {
+                    let len = bytes.len() / kind.bytes_per_element();
+                    make_typed(kind, make_array_buffer(bytes.clone()), 0, len)
+                }
+                None => Value::Undefined,
+            },
+            CloneData::Blob { bytes, mime, file } => {
+                make_blob(bytes.clone(), mime.clone(), file.clone())
+            }
+            CloneData::DomException { name, message } => dom_exception(name, message),
+            CloneData::FormData(entries) => {
+                make_entry_list(EntryListKind::FormData, entries.clone())
+            }
+            CloneData::Port(endpoint_id) => port_cache
+                .entry(*endpoint_id)
+                .or_insert_with(|| make_port_facade(*endpoint_id, owner.clone()))
+                .clone(),
+        }
+    }
+    for (index, node) in graph.nodes.iter().enumerate() {
+        match node {
+            CloneNode::Array(items) => {
+                let values: Vec<Value> = items
+                    .iter()
+                    .map(|item| scalar(item, &placeholders, &mut port_cache, owner))
+                    .collect();
+                if let Value::Array(target) = &placeholders[index] {
+                    *target.borrow_mut() = values;
+                }
+            }
+            CloneNode::Object(pairs) => {
+                let values: Vec<(String, Value)> = pairs
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            key.clone(),
+                            scalar(value, &placeholders, &mut port_cache, owner),
+                        )
+                    })
+                    .collect();
+                if let Value::Object(target) = &placeholders[index] {
+                    *target.borrow_mut() = values;
+                }
+            }
+            CloneNode::Map(entries) => {
+                if let Value::Map(target) = &placeholders[index] {
+                    for (key, value) in entries {
+                        let key = scalar(key, &placeholders, &mut port_cache, owner);
+                        let value = scalar(value, &placeholders, &mut port_cache, owner);
+                        let _ = map_set(target, key, value);
+                    }
+                }
+            }
+            CloneNode::Set(items) => {
+                if let Value::Set(target) = &placeholders[index] {
+                    for item in items {
+                        let item = scalar(item, &placeholders, &mut port_cache, owner);
+                        let _ = set_add(target, item);
+                    }
+                }
+            }
+        }
+    }
+    let data = scalar(&graph.root, &placeholders, &mut port_cache, owner);
+    let port_values: Vec<Value> = ports
+        .iter()
+        .map(|endpoint_id| {
+            port_cache
+                .entry(*endpoint_id)
+                .or_insert_with(|| make_port_facade(*endpoint_id, owner.clone()))
+                .clone()
+        })
+        .collect();
+    (data, port_values)
+}
+
+// ---------------------------------------------------------- event helpers
+
+fn message_event_value(
+    event_type: &str,
+    data: Value,
+    origin: &str,
+    source: Value,
+    ports: Vec<Value>,
+    target: Value,
+) -> Value {
+    Value::obj(vec![
+        ("__crabby_type".into(), Value::Str("MessageEvent".into())),
+        ("type".into(), Value::Str(event_type.to_string())),
+        ("data".into(), data),
+        ("origin".into(), Value::Str(origin.to_string())),
+        ("lastEventId".into(), Value::Str(String::new())),
+        ("source".into(), source),
+        ("ports".into(), Value::arr(ports)),
+        ("target".into(), target.clone()),
+        ("currentTarget".into(), target),
+        ("bubbles".into(), Value::Bool(false)),
+        ("cancelable".into(), Value::Bool(false)),
+        (
+            "preventDefault".into(),
+            Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+        (
+            "stopPropagation".into(),
+            Value::native("stopPropagation", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+        (
+            "stopImmediatePropagation".into(),
+            Value::native("stopImmediatePropagation", |_i, _t, _a| {
+                Ok(Value::Undefined)
+            }),
+        ),
+    ])
+}
+
+fn call_handlers(
+    interp: &mut Interp,
+    handlers: Vec<Value>,
+    this: Value,
+    event: Value,
+    label: &str,
+    errors: &mut Vec<String>,
+) {
+    for handler in handlers {
+        if let Err(Flow::Throw(thrown)) =
+            interp.call_value(&handler, this.clone(), std::slice::from_ref(&event))
+        {
+            errors.push(format!("{label} handler: {}", describe_thrown(&thrown)));
+        }
+    }
+}
+
+/// Snapshot handlers for `event` belonging to `realm_id`
+/// (removing `once` listeners), plus the `on<event>`
+/// handler when it belongs to the same realm.
+fn take_msg_handlers(
+    listeners: &Rc<RefCell<Vec<MsgListener>>>,
+    on_handler: &Rc<RefCell<(Value, u64)>>,
+    event: &str,
+    realm_id: u64,
+) -> Vec<Value> {
+    let mut handlers = Vec::new();
+    {
+        let mut listeners = listeners.borrow_mut();
+        let mut kept = Vec::new();
+        for listener in listeners.drain(..) {
+            if listener.event == event && listener.realm_id == realm_id {
+                handlers.push(listener.handler.clone());
+                if !listener.once {
+                    kept.push(listener);
+                }
+            } else {
+                kept.push(listener);
+            }
+        }
+        *listeners = kept;
+    }
+    let (handler, handler_realm) = on_handler.borrow().clone();
+    if handler_realm == realm_id && is_callable(&handler) {
+        handlers.push(handler);
+    }
+    handlers
+}
+
+/// `addEventListener`/`removeEventListener` pair over a
+/// facade listener list. Duplicate registrations of the
+/// same handler for the same event are ignored (spec);
+/// `capture` is accepted and ignored (no propagation tree
+/// on these targets).
+fn listener_props(listeners: Rc<RefCell<Vec<MsgListener>>>) -> Vec<(String, Value)> {
+    let add_listeners = listeners.clone();
+    vec![
+        (
+            "addEventListener".into(),
+            Value::native("addEventListener", move |interp, _t, args| {
+                if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
+                    if is_callable(handler) {
+                        let event = event.to_js_string();
+                        let (once, _capture) = listener_options(args.get(2));
+                        let mut listeners = add_listeners.borrow_mut();
+                        if !listeners
+                            .iter()
+                            .any(|l| l.event == event && same_handler(&l.handler, handler))
+                        {
+                            listeners.push(MsgListener {
+                                event,
+                                handler: handler.clone(),
+                                once,
+                                realm_id: interp.realm_id,
+                            });
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            }),
+        ),
+        (
+            "removeEventListener".into(),
+            Value::native("removeEventListener", move |_i, _t, args| {
+                if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
+                    let event = event.to_js_string();
+                    listeners
+                        .borrow_mut()
+                        .retain(|l| !(l.event == event && same_handler(&l.handler, handler)));
+                }
+                Ok(Value::Undefined)
+            }),
+        ),
+    ]
+}
+
+/// `on<name>` getter/setter pair over a handler slot
+/// (initially `null`). `after_set` runs on assignment
+/// (port `onmessage` implicitly starts the port).
+fn event_handler_props(
+    name: &str,
+    slot: Rc<RefCell<(Value, u64)>>,
+    after_set: Rc<dyn Fn(&mut Interp, &Value)>,
+) -> Vec<(String, Value)> {
+    let get_slot = slot.clone();
+    vec![
+        (
+            format!("__crabby_get_on{name}"),
+            Value::native(&format!("get on{name}"), move |_i, _t, _a| {
+                Ok(get_slot.borrow().0.clone())
+            }),
+        ),
+        (
+            format!("__crabby_set_on{name}"),
+            Value::native(&format!("set on{name}"), move |interp, _t, args| {
+                let value = args.first().cloned().unwrap_or(Value::Null);
+                let value = if is_callable(&value) {
+                    value
+                } else {
+                    Value::Null
+                };
+                *slot.borrow_mut() = (value.clone(), interp.realm_id);
+                after_set(interp, &value);
+                Ok(Value::Undefined)
+            }),
+        ),
+    ]
+}
+
+fn no_after_set() -> Rc<dyn Fn(&mut Interp, &Value)> {
+    Rc::new(|_interp, _value| {})
+}
+
+// ---------------------------------------------------------- MessagePort / MessageChannel
+
+fn make_port_facade(endpoint_id: u64, owner: RealmOwner) -> Value {
+    let facade_id = next_msg_id();
+    let endpoint = port_endpoint(endpoint_id).unwrap_or_else(|| {
+        // Endpoint already gone (closed and evicted): a
+        // facade over a dead endpoint, postMessage silent.
+        let dead = Rc::new(RefCell::new(PortEndpoint {
+            peer: None,
+            queue: std::collections::VecDeque::new(),
+            started: false,
+            closed: true,
+            owner: owner.clone(),
+            facade_id: Some(facade_id),
+        }));
+        PORT_ENDPOINTS.with(|endpoints| endpoints.borrow_mut().push((endpoint_id, dead.clone())));
+        dead
+    });
+    let facade = Rc::new(PortFacade {
+        neutered: Rc::new(Cell::new(false)),
+        listeners: Rc::new(RefCell::new(Vec::new())),
+        onmessage: Rc::new(RefCell::new((Value::Null, 0))),
+        onmessageerror: Rc::new(RefCell::new((Value::Null, 0))),
+        value: RefCell::new(Value::Undefined),
+    });
+    {
+        let mut endpoint_state = endpoint.borrow_mut();
+        if let Some(old_facade_id) = endpoint_state.facade_id.replace(facade_id) {
+            if old_facade_id != facade_id {
+                PORT_FACADES.with(|facades| {
+                    if let Some((_, old)) =
+                        facades.borrow().iter().find(|(id, _)| *id == old_facade_id)
+                    {
+                        old.neutered.set(true);
+                    }
+                });
+            }
+        }
+        endpoint_state.owner = owner;
+    }
+    PORT_FACADES.with(|facades| {
+        let mut facades = facades.borrow_mut();
+        facades.push((facade_id, facade.clone()));
+        // Bound the registry: evict neutered facades first.
+        while facades.len() > MAX_MESSAGE_PORTS * 2 {
+            match facades.iter().position(|(_, f)| f.neutered.get()) {
+                Some(index) => {
+                    facades.remove(index);
+                }
+                None => break,
+            }
+        }
+    });
+    let post_facade = facade.clone();
+    let post_endpoint = endpoint.clone();
+    let start_facade = facade.clone();
+    let start_endpoint = endpoint.clone();
+    let close_facade = facade.clone();
+    let close_endpoint = endpoint.clone();
+    let onmessage_endpoint = endpoint.clone();
+    let onmessage_facade = facade.clone();
+    let mut pairs: Vec<(String, Value)> = vec![
+        ("__crabby_type".into(), Value::Str("MessagePort".into())),
+        ("__crabby_port_id".into(), Value::Num(endpoint_id as f64)),
+        ("__crabby_facade_id".into(), Value::Num(facade_id as f64)),
+        (
+            "postMessage".into(),
+            Value::native("postMessage", move |interp, _t, args| {
+                if post_facade.neutered.get() || post_endpoint.borrow().closed {
+                    // Neutered/closed port: silent drop, per spec.
+                    return Ok(Value::Undefined);
+                }
+                let data = args.first().cloned().unwrap_or(Value::Undefined);
+                let transfers = extract_transfer(args.get(1), Some(endpoint_id))?;
+                let transfer_ids: Vec<u64> = transfers.iter().map(|t| t.endpoint_id).collect();
+                let graph = encode_clone(interp, &data, &transfer_ids, sw::MAX_MESSAGE_BYTES)?;
+                neuter_transfers(&transfers);
+                let peer = post_endpoint
+                    .borrow()
+                    .peer
+                    .as_ref()
+                    .and_then(|peer| peer.upgrade());
+                if let Some(peer) = peer {
+                    let peer_id = PORT_ENDPOINTS.with(|endpoints| {
+                        endpoints
+                            .borrow()
+                            .iter()
+                            .find(|(_, candidate)| Rc::ptr_eq(candidate, &peer))
+                            .map(|(id, _)| *id)
+                    });
+                    let mut peer_state = peer.borrow_mut();
+                    if !peer_state.closed {
+                        while peer_state.queue.len() >= MAX_PORT_QUEUE {
+                            peer_state.queue.pop_front();
+                        }
+                        peer_state.queue.push_back(PortMessage {
+                            data: graph,
+                            ports: transfer_ids,
+                            origin: interp.origin(),
+                        });
+                        drop(peer_state);
+                        if let Some(peer_id) = peer_id {
+                            enqueue_task(MessageTask::Port(peer_id));
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            }),
+        ),
+        (
+            "start".into(),
+            Value::native("start", move |_i, _t, _a| {
+                if !start_facade.neutered.get() {
+                    let mut endpoint = start_endpoint.borrow_mut();
+                    if !endpoint.closed {
+                        endpoint.started = true;
+                        let queued = !endpoint.queue.is_empty();
+                        drop(endpoint);
+                        if queued {
+                            enqueue_task(MessageTask::Port(endpoint_id));
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            }),
+        ),
+        (
+            "close".into(),
+            Value::native("close", move |_i, _t, _a| {
+                if !close_facade.neutered.get() {
+                    close_port_endpoint(&close_endpoint);
+                }
+                Ok(Value::Undefined)
+            }),
+        ),
+    ];
+    pairs.extend(listener_props(facade.listeners.clone()));
+    pairs.extend(event_handler_props(
+        "message",
+        facade.onmessage.clone(),
+        Rc::new(move |_interp, value| {
+            // Setting onmessage implicitly starts the port.
+            if is_callable(value) && !onmessage_facade.neutered.get() {
+                let mut endpoint = onmessage_endpoint.borrow_mut();
+                if !endpoint.closed {
+                    endpoint.started = true;
+                    let queued = !endpoint.queue.is_empty();
+                    drop(endpoint);
+                    if queued {
+                        enqueue_task(MessageTask::Port(endpoint_id));
+                    }
+                }
+            }
+        }),
+    ));
+    pairs.extend(event_handler_props(
+        "messageerror",
+        facade.onmessageerror.clone(),
+        no_after_set(),
+    ));
+    let value = Value::obj(pairs);
+    *facade.value.borrow_mut() = value.clone();
+    // Messages queued while in transit deliver once the
+    // receiver realm drains (if the queue was started).
+    let (started, queued) = {
+        let endpoint = endpoint.borrow();
+        (endpoint.started, !endpoint.queue.is_empty())
+    };
+    if started && queued {
+        enqueue_task(MessageTask::Port(endpoint_id));
+    }
+    value
+}
+
+fn close_port_endpoint(endpoint: &Rc<RefCell<PortEndpoint>>) {
+    let peer = {
+        let mut state = endpoint.borrow_mut();
+        state.closed = true;
+        state.queue.clear();
+        state.peer.take().and_then(|peer| peer.upgrade())
+    };
+    if let Some(peer) = peer {
+        peer.borrow_mut().peer = None;
+    }
+}
+
+fn message_channel_object(interp: &mut Interp) -> JsResult<Value> {
+    // Bound live endpoints (hostile-page bound, labeled):
+    // evict closed endpoints before refusing.
+    let live = PORT_ENDPOINTS.with(|endpoints| {
+        let mut endpoints = endpoints.borrow_mut();
+        endpoints.retain(|(_, endpoint)| !endpoint.borrow().closed);
+        endpoints.len()
+    });
+    if live + 2 > MAX_MESSAGE_PORTS {
+        return Err(throw_error(
+            "RangeError",
+            format!(
+                "MessageChannel limit reached ({MAX_MESSAGE_PORTS} ports, Crabby subset bound)"
+            ),
+        ));
+    }
+    let owner = interp.owner();
+    let id1 = next_msg_id();
+    let id2 = next_msg_id();
+    let endpoint1 = Rc::new(RefCell::new(PortEndpoint {
+        peer: None,
+        queue: std::collections::VecDeque::new(),
+        started: false,
+        closed: false,
+        owner: owner.clone(),
+        facade_id: None,
+    }));
+    let endpoint2 = Rc::new(RefCell::new(PortEndpoint {
+        peer: None,
+        queue: std::collections::VecDeque::new(),
+        started: false,
+        closed: false,
+        owner: owner.clone(),
+        facade_id: None,
+    }));
+    endpoint1.borrow_mut().peer = Some(Rc::downgrade(&endpoint2));
+    endpoint2.borrow_mut().peer = Some(Rc::downgrade(&endpoint1));
+    PORT_ENDPOINTS.with(|endpoints| {
+        let mut endpoints = endpoints.borrow_mut();
+        endpoints.push((id1, endpoint1));
+        endpoints.push((id2, endpoint2));
+    });
+    Ok(Value::obj(vec![
+        ("__crabby_type".into(), Value::Str("MessageChannel".into())),
+        ("port1".into(), make_port_facade(id1, owner.clone())),
+        ("port2".into(), make_port_facade(id2, owner)),
+    ]))
+}
+
+// ---------------------------------------------------------- BroadcastChannel
+
+fn broadcast_channel_object(interp: &mut Interp, name: &str) -> JsResult<Value> {
+    let live = BROADCAST_CHANNELS.with(|channels| {
+        let mut channels = channels.borrow_mut();
+        channels.retain(|channel| !channel.borrow().closed);
+        channels.len()
+    });
+    if live >= MAX_BROADCAST_CHANNELS {
+        return Err(throw_error(
+            "RangeError",
+            format!(
+                "BroadcastChannel limit reached ({MAX_BROADCAST_CHANNELS}, Crabby subset bound)"
+            ),
+        ));
+    }
+    let state = Rc::new(RefCell::new(BroadcastState {
+        id: next_msg_id(),
+        name: name.to_string(),
+        origin: interp.origin(),
+        owner: interp.owner(),
+        closed: false,
+        listeners: Rc::new(RefCell::new(Vec::new())),
+        onmessage: Rc::new(RefCell::new((Value::Null, 0))),
+        onmessageerror: Rc::new(RefCell::new((Value::Null, 0))),
+        value: RefCell::new(Value::Undefined),
+    }));
+    BROADCAST_CHANNELS.with(|channels| channels.borrow_mut().push(state.clone()));
+    let post_state = state.clone();
+    let close_state = state.clone();
+    let (listeners, onmessage, onmessageerror) = {
+        let state = state.borrow();
+        (
+            state.listeners.clone(),
+            state.onmessage.clone(),
+            state.onmessageerror.clone(),
+        )
+    };
+    let mut pairs: Vec<(String, Value)> = vec![
+        (
+            "__crabby_type".into(),
+            Value::Str("BroadcastChannel".into()),
+        ),
+        ("name".into(), Value::Str(name.to_string())),
+        (
+            "postMessage".into(),
+            Value::native("postMessage", move |interp, _t, args| {
+                let (sender_id, name, origin, owner) = {
+                    let state = post_state.borrow();
+                    if state.closed {
+                        return Err(throw_error(
+                            "InvalidStateError",
+                            "BroadcastChannel is closed".into(),
+                        ));
+                    }
+                    (
+                        state.id,
+                        state.name.clone(),
+                        state.origin.clone(),
+                        state.owner.clone(),
+                    )
+                };
+                let data = args.first().cloned().unwrap_or(Value::Undefined);
+                let graph = encode_clone(interp, &data, &[], sw::MAX_MESSAGE_BYTES)?;
+                // Same name + same origin, every other open
+                // channel (page and worker realms); the
+                // sender never receives its own message.
+                // Opaque origins (empty) only match within
+                // the same realm, labeled in docs.
+                let receivers: Vec<u64> = BROADCAST_CHANNELS.with(|channels| {
+                    channels
+                        .borrow()
+                        .iter()
+                        .filter_map(|channel| {
+                            let channel = channel.borrow();
+                            if channel.closed || channel.id == sender_id || channel.name != name {
+                                return None;
+                            }
+                            let same_origin = if origin.is_empty() {
+                                channel.owner == owner
+                            } else {
+                                channel.origin == origin
+                            };
+                            same_origin.then_some(channel.id)
+                        })
+                        .collect()
+                });
+                for channel_id in receivers {
+                    enqueue_task(MessageTask::Broadcast {
+                        channel_id,
+                        data: graph.clone(),
+                        origin: origin.clone(),
+                    });
+                }
+                Ok(Value::Undefined)
+            }),
+        ),
+        (
+            "close".into(),
+            Value::native("close", move |_i, _t, _a| {
+                close_state.borrow_mut().closed = true;
+                BROADCAST_CHANNELS.with(|channels| {
+                    channels
+                        .borrow_mut()
+                        .retain(|channel| !Rc::ptr_eq(channel, &close_state))
+                });
+                Ok(Value::Undefined)
+            }),
+        ),
+    ];
+    pairs.extend(listener_props(listeners));
+    pairs.extend(event_handler_props("message", onmessage, no_after_set()));
+    pairs.extend(event_handler_props(
+        "messageerror",
+        onmessageerror,
+        no_after_set(),
+    ));
+    let value = Value::obj(pairs);
+    *state.borrow().value.borrow_mut() = value.clone();
+    Ok(value)
+}
+
+// ---------------------------------------------------------- task delivery
+
+enum TaskVerdict {
+    Deliver,
+    Keep,
+    Drop,
+    /// Spin this worker scope's retained realm to deliver.
+    WorkerDispatch {
+        scope: String,
+        script_url: String,
+    },
+}
+
+fn classify_task(interp: &Interp, task: &MessageTask) -> TaskVerdict {
+    fn owner_verdict(interp: &Interp, owner: &RealmOwner) -> TaskVerdict {
+        match owner {
+            RealmOwner::Page(realm_id) => {
+                if *realm_id == interp.realm_id {
+                    TaskVerdict::Deliver
+                } else {
+                    TaskVerdict::Keep
+                }
+            }
+            RealmOwner::Worker { scope, script_url } => {
+                if matches!(&interp.realm, Realm::Worker { scope: current, .. } if current == scope)
+                {
+                    TaskVerdict::Deliver
+                } else if ACTIVE_WORKER_SCOPES
+                    .with(|active| active.borrow().iter().any(|s| s == scope))
+                {
+                    // The realm is mid-dispatch; its own drain
+                    // delivers, never a re-entrant fresh realm.
+                    TaskVerdict::Keep
+                } else {
+                    TaskVerdict::WorkerDispatch {
+                        scope: scope.clone(),
+                        script_url: script_url.clone(),
+                    }
+                }
+            }
+            RealmOwner::InTransit => TaskVerdict::Drop,
+        }
+    }
+    match task {
+        MessageTask::Port(endpoint_id) => {
+            let Some(endpoint) = port_endpoint(*endpoint_id) else {
+                return TaskVerdict::Drop;
+            };
+            let endpoint = endpoint.borrow();
+            if endpoint.closed || endpoint.queue.is_empty() || !endpoint.started {
+                // Not started: start()/onmessage re-enqueues.
+                return TaskVerdict::Drop;
+            }
+            owner_verdict(interp, &endpoint.owner)
+        }
+        MessageTask::Broadcast { channel_id, .. } => {
+            let state = BROADCAST_CHANNELS.with(|channels| {
+                channels
+                    .borrow()
+                    .iter()
+                    .find(|channel| channel.borrow().id == *channel_id)
+                    .cloned()
+            });
+            match state {
+                Some(state) if !state.borrow().closed => {
+                    owner_verdict(interp, &state.borrow().owner)
+                }
+                _ => TaskVerdict::Drop,
+            }
+        }
+        MessageTask::Window { realm_id, .. }
+        | MessageTask::StateChange { realm_id, .. }
+        | MessageTask::UpdateFound { realm_id, .. } => {
+            if *realm_id == interp.realm_id {
+                TaskVerdict::Deliver
+            } else {
+                TaskVerdict::Keep
+            }
+        }
+    }
+}
+
+/// Deliver message tasks deliverable by this realm (plus
+/// worker-owned tasks, by spinning the retained worker
+/// realm), interleaving microtasks after each task.
+/// Returns whether anything ran. Called from the drain
+/// and the synchronous checkpoints.
+fn deliver_message_tasks(interp: &mut Interp, errors: &mut Vec<String>) -> bool {
+    if TASK_DELIVERY_DEPTH.with(|depth| depth.get()) >= MAX_TASK_DELIVERY_DEPTH {
+        return false;
+    }
+    TASK_DELIVERY_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let mut progressed = false;
+    for _ in 0..MAX_TASK_DELIVERIES_PER_DRAIN {
+        // Find the first deliverable task; drop stale ones,
+        // keep tasks owned by other page documents.
+        let next = MESSAGE_TASKS.with(|tasks| {
+            let mut tasks = tasks.borrow_mut();
+            let mut index = 0;
+            while index < tasks.len() {
+                match classify_task(interp, &tasks[index]) {
+                    TaskVerdict::Drop => {
+                        tasks.remove(index);
+                    }
+                    TaskVerdict::Keep => index += 1,
+                    TaskVerdict::Deliver => {
+                        return tasks.remove(index).map(|task| (task, None));
+                    }
+                    TaskVerdict::WorkerDispatch { scope, script_url } => {
+                        return tasks
+                            .remove(index)
+                            .map(|task| (task, Some((scope, script_url))));
+                    }
+                }
+            }
+            None
+        });
+        let Some((task, worker_dispatch)) = next else {
+            break;
+        };
+        progressed = true;
+        match worker_dispatch {
+            Some((scope, script_url)) => {
+                dispatch_worker_message_task(&scope, &script_url, task, errors);
+            }
+            None => deliver_one_task(interp, task, errors),
+        }
+        while !interp.microtasks.is_empty() {
+            let microtask = interp.microtasks.remove(0);
+            if let Some(error) = interp.run_microtask(microtask) {
+                errors.push(error);
+            }
+        }
+    }
+    TASK_DELIVERY_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    progressed
+}
+
+/// Deliver one task under its owning realm's interpreter.
+fn deliver_one_task(interp: &mut Interp, task: MessageTask, errors: &mut Vec<String>) {
+    match task {
+        MessageTask::Port(endpoint_id) => {
+            let Some(endpoint) = port_endpoint(endpoint_id) else {
+                return;
+            };
+            let (message, owner, facade_id) = {
+                let mut state = endpoint.borrow_mut();
+                if state.closed || !state.started {
+                    return;
+                }
+                let Some(message) = state.queue.pop_front() else {
+                    return;
+                };
+                (message, state.owner.clone(), state.facade_id)
+            };
+            let facade = facade_id.and_then(|facade_id| {
+                PORT_FACADES.with(|facades| {
+                    facades
+                        .borrow()
+                        .iter()
+                        .find(|(id, _)| *id == facade_id)
+                        .map(|(_, facade)| facade.clone())
+                })
+            });
+            let Some(facade) = facade else {
+                return;
+            };
+            if facade.neutered.get() {
+                return;
+            }
+            let (data, ports) = materialize_clone(&owner, &message.data, &message.ports);
+            let target = facade.value.borrow().clone();
+            let event = message_event_value(
+                "message",
+                data,
+                &message.origin,
+                Value::Null,
+                ports,
+                target.clone(),
+            );
+            let handlers = take_msg_handlers(
+                &facade.listeners,
+                &facade.onmessage,
+                "message",
+                interp.realm_id,
+            );
+            call_handlers(interp, handlers, target, event, "message", errors);
+            // More queued on this port: another task.
+            let queued = {
+                let state = endpoint.borrow();
+                state.started && !state.closed && !state.queue.is_empty()
+            };
+            if queued {
+                enqueue_task(MessageTask::Port(endpoint_id));
+            }
+        }
+        MessageTask::Broadcast {
+            channel_id,
+            data,
+            origin,
+        } => {
+            let state = BROADCAST_CHANNELS.with(|channels| {
+                channels
+                    .borrow()
+                    .iter()
+                    .find(|channel| channel.borrow().id == channel_id)
+                    .cloned()
+            });
+            let Some(state) = state else { return };
+            let (owner, listeners, onmessage, target) = {
+                let state = state.borrow();
+                if state.closed {
+                    return;
+                }
+                let target = state.value.borrow().clone();
+                (
+                    state.owner.clone(),
+                    state.listeners.clone(),
+                    state.onmessage.clone(),
+                    target,
+                )
+            };
+            let (data, _ports) = materialize_clone(&owner, &data, &[]);
+            let event = message_event_value(
+                "message",
+                data,
+                &origin,
+                Value::Null,
+                Vec::new(),
+                target.clone(),
+            );
+            let handlers = take_msg_handlers(&listeners, &onmessage, "message", interp.realm_id);
+            call_handlers(interp, handlers, target, event, "message", errors);
+        }
+        MessageTask::Window {
+            data,
+            origin,
+            ports,
+            ..
+        } => {
+            let owner = interp.owner();
+            let (data, ports) = materialize_clone(&owner, &data, &ports);
+            let event = message_event_value(
+                "message",
+                data,
+                &origin,
+                Value::Window,
+                ports,
+                Value::Window,
+            );
+            let mut handlers: Vec<Value> = Vec::new();
+            let mut kept = Vec::new();
+            for listener in interp.listeners.drain(..) {
+                if listener.target.is_none() && listener.event == "message" {
+                    handlers.push(listener.handler.clone());
+                    if !listener.once {
+                        kept.push(listener);
+                    }
+                } else {
+                    kept.push(listener);
+                }
+            }
+            interp.listeners = kept;
+            if let Some(handler) = interp.globals.lookup("onmessage") {
+                if is_callable(&handler) {
+                    handlers.push(handler);
+                }
+            }
+            call_handlers(interp, handlers, Value::Window, event, "message", errors);
+        }
+        MessageTask::StateChange {
+            scope,
+            worker_id,
+            script_url,
+            state,
+            handler,
+            ..
+        } => {
+            let target = worker_facade_value(&scope, worker_id, &script_url, state);
+            let event = Value::obj(vec![
+                ("type".into(), Value::Str("statechange".into())),
+                ("target".into(), target.clone()),
+                ("currentTarget".into(), target.clone()),
+                ("bubbles".into(), Value::Bool(false)),
+                ("cancelable".into(), Value::Bool(false)),
+                (
+                    "preventDefault".into(),
+                    Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+                ),
+            ]);
+            call_handlers(interp, vec![handler], target, event, "statechange", errors);
+        }
+        MessageTask::UpdateFound { scope, handler, .. } => {
+            refresh_registration_facade(&scope);
+            let target = registration_facade_value(&scope);
+            let event = Value::obj(vec![
+                ("type".into(), Value::Str("updatefound".into())),
+                ("target".into(), target.clone()),
+                ("currentTarget".into(), target.clone()),
+                ("bubbles".into(), Value::Bool(false)),
+                ("cancelable".into(), Value::Bool(false)),
+                (
+                    "preventDefault".into(),
+                    Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+                ),
+            ]);
+            call_handlers(interp, vec![handler], target, event, "updatefound", errors);
+        }
+    }
+}
+
+/// Spin a worker's retained realm to deliver one
+/// port/broadcast task it owns. A worker that is gone
+/// (unregistered/cleared) drops the task and its ports
+/// are already closed by the realm-drop hook.
+fn dispatch_worker_message_task(
+    scope: &str,
+    script_url: &str,
+    task: MessageTask,
+    errors: &mut Vec<String>,
+) {
+    if SW_DISPATCH_DEPTH.with(|depth| depth.get()) >= MAX_SW_DISPATCH_DEPTH {
+        return;
+    }
+    let Some(reg) = sw::sw_registration_by_scope(scope) else {
+        return;
+    };
+    let worker = [&reg.active, &reg.waiting, &reg.installing]
+        .into_iter()
+        .flatten()
+        .find(|worker| worker.script_url == script_url)
+        .or(reg.active.as_ref())
+        .cloned();
+    let Some(worker) = worker else { return };
+    if worker.script_source.is_empty() {
+        return;
+    }
+    let _guard = sw_bypass_guard();
+    let script_hash = sw::hash_script(worker.script_source.as_bytes());
+    let retained = take_retained_worker(scope, script_hash);
+    let mut doc = parse_html("", &worker.script_url);
+    let (mut interp, fresh) = match retained {
+        Some(runtime) => (
+            Interp::with_worker_runtime(
+                &mut doc,
+                scope.to_string(),
+                worker.script_url.clone(),
+                runtime,
+            ),
+            false,
+        ),
+        None => (
+            Interp::new_worker(&mut doc, scope.to_string(), worker.script_url.clone()),
+            true,
+        ),
+    };
+    ACTIVE_WORKER_SCOPES.with(|active| active.borrow_mut().push(scope.to_string()));
+    if fresh {
+        if let Err(error) = interp.run_source(&worker.script_source) {
+            errors.push(format!("service worker script: {error}"));
+        }
+    }
+    deliver_one_task(&mut interp, task, errors);
+    errors.extend(interp.drain_all());
+    ACTIVE_WORKER_SCOPES.with(|active| {
+        let mut active = active.borrow_mut();
+        if let Some(index) = active.iter().rposition(|s| s == scope) {
+            active.remove(index);
+        }
+    });
+    retain_worker(scope, interp.into_worker_runtime(script_hash));
+}
+
+/// Take a scope's retained realm when its script hash
+/// still matches; a changed script kills the old realm
+/// (and its ports/channels), per spec.
+fn take_retained_worker(scope: &str, script_hash: u64) -> Option<WorkerRuntime> {
+    let (retained, killed) = RETAINED_WORKERS.with(|retained| {
+        let mut retained = retained.borrow_mut();
+        match retained.iter().position(|(s, _)| s == scope) {
+            Some(index) if retained[index].1.script_hash == script_hash => {
+                (Some(retained.remove(index).1), false)
+            }
+            Some(index) => {
+                // Script updated under the same scope: the
+                // old realm is killed, per spec.
+                retained.remove(index);
+                (None, true)
+            }
+            None => (None, false),
+        }
+    });
+    if killed {
+        close_worker_owned_messaging(scope);
+    }
+    retained
+}
+
+/// Retain a worker realm, evicting (killing) the oldest
+/// beyond the bound; an evicted realm's ports/channels
+/// close with it.
+fn retain_worker(scope: &str, runtime: WorkerRuntime) {
+    let evicted: Vec<String> = RETAINED_WORKERS.with(|retained| {
+        let mut retained = retained.borrow_mut();
+        retained.retain(|(s, _)| s != scope);
+        retained.push((scope.to_string(), runtime));
+        let mut evicted = Vec::new();
+        while retained.len() > MAX_RETAINED_WORKER_REALMS {
+            evicted.push(retained.remove(0).0);
+        }
+        evicted
+    });
+    for scope in evicted {
+        close_worker_owned_messaging(&scope);
+    }
+}
+
+/// Disentangle/close everything a killed worker realm
+/// owned: its message ports and broadcast channels.
+fn close_worker_owned_messaging(scope: &str) {
+    let endpoints: Vec<Rc<RefCell<PortEndpoint>>> = PORT_ENDPOINTS.with(|endpoints| {
+        endpoints
+            .borrow()
+            .iter()
+            .filter(|(_, endpoint)| {
+                matches!(&endpoint.borrow().owner, RealmOwner::Worker { scope: owner, .. } if owner == scope)
+            })
+            .map(|(_, endpoint)| endpoint.clone())
+            .collect()
+    });
+    for endpoint in endpoints {
+        close_port_endpoint(&endpoint);
+    }
+    BROADCAST_CHANNELS.with(|channels| {
+        channels.borrow_mut().retain(|channel| {
+            let owned = matches!(&channel.borrow().owner, RealmOwner::Worker { scope: owner, .. } if owner == scope);
+            if owned {
+                channel.borrow_mut().closed = true;
+            }
+            !owned
+        })
+    });
+}
+
+fn close_all_worker_owned_messaging() {
+    let endpoints: Vec<Rc<RefCell<PortEndpoint>>> = PORT_ENDPOINTS.with(|endpoints| {
+        endpoints
+            .borrow()
+            .iter()
+            .filter(|(_, endpoint)| matches!(endpoint.borrow().owner, RealmOwner::Worker { .. }))
+            .map(|(_, endpoint)| endpoint.clone())
+            .collect()
+    });
+    for endpoint in endpoints {
+        close_port_endpoint(&endpoint);
+    }
+    BROADCAST_CHANNELS.with(|channels| {
+        channels.borrow_mut().retain(|channel| {
+            let owned = matches!(channel.borrow().owner, RealmOwner::Worker { .. });
+            if owned {
+                channel.borrow_mut().closed = true;
+            }
+            !owned
+        })
+    });
+}
+
+// ---------------------------------------------------------- SW facades: statechange / updatefound
+
+fn worker_facade(scope: &str, worker_id: u64) -> Option<Rc<WorkerFacade>> {
+    WORKER_FACADES.with(|facades| {
+        facades
+            .borrow()
+            .iter()
+            .find(|facade| facade.scope == scope && facade.worker_id == worker_id)
+            .cloned()
+    })
+}
+
+fn worker_facade_value(
+    scope: &str,
+    worker_id: u64,
+    script_url: &str,
+    state: &'static str,
+) -> Value {
+    match worker_facade(scope, worker_id) {
+        Some(facade) => {
+            object_set_own(&facade.value, "state", Value::Str(state.to_string()));
+            facade.value.clone()
+        }
+        None => Value::obj(vec![
+            ("__crabby_type".into(), Value::Str("ServiceWorker".into())),
+            ("scriptURL".into(), Value::Str(script_url.to_string())),
+            ("state".into(), Value::Str(state.to_string())),
+        ]),
+    }
+}
+
+fn registration_facade(scope: &str) -> Option<Rc<RegistrationFacade>> {
+    REGISTRATION_FACADES.with(|facades| {
+        facades
+            .borrow()
+            .iter()
+            .find(|facade| facade.scope == scope)
+            .cloned()
+    })
+}
+
+fn registration_facade_value(scope: &str) -> Value {
+    match registration_facade(scope) {
+        Some(facade) => facade.value.clone(),
+        None => Value::obj(vec![
+            (
+                "__crabby_type".into(),
+                Value::Str("ServiceWorkerRegistration".into()),
+            ),
+            ("scope".into(), Value::Str(scope.to_string())),
+        ]),
+    }
+}
+
+/// Fire `statechange` for one worker transition: update
+/// the cached facade's live `state`, call handlers whose
+/// realm is the interpreter in hand, and queue the rest
+/// for their realm's next drain. No facade means no page
+/// ever observed this worker object, so there is nobody
+/// to notify (the state still reads correctly on the next
+/// registration read).
+fn fire_statechange(
+    interp: &mut Option<&mut Interp>,
+    scope: &str,
+    worker: &sw::Worker,
+    state: &'static str,
+) {
+    let Some(facade) = worker_facade(scope, worker.id) else {
+        return;
+    };
+    object_set_own(&facade.value, "state", Value::Str(state.to_string()));
+    // Snapshot handlers (removing once listeners now, even
+    // when delivery queues for another realm's drain).
+    let mut handlers: Vec<(Value, u64)> = Vec::new();
+    {
+        let mut listeners = facade.listeners.borrow_mut();
+        let mut kept = Vec::new();
+        for listener in listeners.drain(..) {
+            if listener.event == "statechange" {
+                handlers.push((listener.handler.clone(), listener.realm_id));
+                if !listener.once {
+                    kept.push(listener);
+                }
+            } else {
+                kept.push(listener);
+            }
+        }
+        *listeners = kept;
+    }
+    let (on_handler, on_realm) = facade.onstatechange.borrow().clone();
+    if is_callable(&on_handler) {
+        handlers.push((on_handler, on_realm));
+    }
+    for (handler, realm_id) in handlers {
+        let deliver_now = interp
+            .as_deref()
+            .is_some_and(|interp| interp.realm_id == realm_id);
+        if deliver_now {
+            let interp = interp.as_deref_mut().expect("checked");
+            let mut errors = Vec::new();
+            deliver_one_task(
+                interp,
+                MessageTask::StateChange {
+                    scope: scope.to_string(),
+                    worker_id: worker.id,
+                    script_url: worker.script_url.clone(),
+                    state,
+                    realm_id,
+                    handler,
+                },
+                &mut errors,
+            );
+            interp
+                .console
+                .extend(errors.into_iter().map(|error| format!("error: {error}")));
+        } else {
+            enqueue_task(MessageTask::StateChange {
+                scope: scope.to_string(),
+                worker_id: worker.id,
+                script_url: worker.script_url.clone(),
+                state,
+                realm_id,
+                handler,
+            });
+        }
+    }
+}
+
+/// Fire `updatefound` on a registration facade (refreshing
+/// its installing/waiting/active first, so the canonical
+/// `reg.installing.addEventListener('statechange', ...)`
+/// pattern sees the new worker in `installing` state).
+fn fire_updatefound(interp: &mut Option<&mut Interp>, scope: &str) {
+    refresh_registration_facade(scope);
+    let Some(facade) = registration_facade(scope) else {
+        return;
+    };
+    let mut handlers: Vec<(Value, u64)> = Vec::new();
+    {
+        let mut listeners = facade.listeners.borrow_mut();
+        let mut kept = Vec::new();
+        for listener in listeners.drain(..) {
+            if listener.event == "updatefound" {
+                handlers.push((listener.handler.clone(), listener.realm_id));
+                if !listener.once {
+                    kept.push(listener);
+                }
+            } else {
+                kept.push(listener);
+            }
+        }
+        *listeners = kept;
+    }
+    let (on_handler, on_realm) = facade.onupdatefound.borrow().clone();
+    if is_callable(&on_handler) {
+        handlers.push((on_handler, on_realm));
+    }
+    for (handler, realm_id) in handlers {
+        let deliver_now = interp
+            .as_deref()
+            .is_some_and(|interp| interp.realm_id == realm_id);
+        if deliver_now {
+            let interp = interp.as_deref_mut().expect("checked");
+            let mut errors = Vec::new();
+            deliver_one_task(
+                interp,
+                MessageTask::UpdateFound {
+                    scope: scope.to_string(),
+                    realm_id,
+                    handler,
+                },
+                &mut errors,
+            );
+            interp
+                .console
+                .extend(errors.into_iter().map(|error| format!("error: {error}")));
+        } else {
+            enqueue_task(MessageTask::UpdateFound {
+                scope: scope.to_string(),
+                realm_id,
+                handler,
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------- structuredClone / window.postMessage
+
+/// `structuredClone(value, { transfer })` in either realm.
+fn structured_clone_value(interp: &mut Interp, args: &[Value]) -> JsResult<Value> {
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'structuredClone': 1 argument required".into(),
+        ));
+    }
+    let transfers = extract_transfer(args.get(1), None)?;
+    let transfer_ids: Vec<u64> = transfers.iter().map(|t| t.endpoint_id).collect();
+    let graph = encode_clone(interp, &args[0], &transfer_ids, MAX_CLONE_BYTES)?;
+    neuter_transfers(&transfers);
+    let owner = interp.owner();
+    // Ports in the transfer list but not in the data are
+    // neutered and lost, per spec; nested ports
+    // materialize as fresh facades in this realm.
+    let (data, _ports) = materialize_clone(&owner, &graph, &[]);
+    Ok(data)
+}
+
+/// `window.postMessage(message, targetOrigin, transfer?)`
+/// and the options form
+/// `window.postMessage(message, { targetOrigin, transfer })`.
+/// Page realm only; a service-worker global scope has no
+/// `postMessage` (absent, feature-detected). Delivery is a
+/// message task to this document's `message` listeners and
+/// `onmessage`, with `source` = window and transferred
+/// ports in `event.ports`. A mismatched target origin is a
+/// silent no-delivery (and does not neuter ports), per spec.
+fn window_post_message(interp: &mut Interp, args: &[Value]) -> JsResult<Value> {
+    if args.len() < 2 {
+        return Err(type_error(
+            "Failed to execute 'postMessage' on 'Window': 2 arguments required".into(),
+        ));
+    }
+    let own_origin = interp.origin();
+    let (target_origin, transfer_arg) = match &args[1] {
+        Value::Object(_) => {
+            let target = object_get_own(&args[1], "targetOrigin")
+                .map(|v| v.to_js_string())
+                .unwrap_or_else(|| "/".into());
+            (target, Some(args[1].clone()))
+        }
+        other => (other.to_js_string(), args.get(2).cloned()),
+    };
+    let origin_matches = target_origin == "*"
+        || target_origin == "/"
+        || (!own_origin.is_empty() && target_origin == own_origin);
+    if !origin_matches {
+        return Ok(Value::Undefined);
+    }
+    let transfers = extract_transfer(transfer_arg.as_ref(), None)?;
+    let transfer_ids: Vec<u64> = transfers.iter().map(|t| t.endpoint_id).collect();
+    let graph = encode_clone(interp, &args[0], &transfer_ids, sw::MAX_MESSAGE_BYTES)?;
+    neuter_transfers(&transfers);
+    enqueue_task(MessageTask::Window {
+        realm_id: interp.realm_id,
+        data: graph,
+        origin: own_origin,
+        ports: transfer_ids,
+    });
+    Ok(Value::Undefined)
+}
+
 // ---------------------------------------------------------- service workers
 //
 // Leap-17 wiring over `crate::service_worker`: page realm
@@ -9245,11 +12879,16 @@ fn group_by(interp: &mut Interp, args: &[Value], as_map: bool) -> JsResult<Value
 // worker realm with no DOM, install/activate/fetch dispatch,
 // and the engine fetch interceptor. Leap-18: live clients
 // (`clients.matchAll/get/claim`), `postMessage` both ways
-// over the per-client mailbox, `controllerchange`/
-// `updatefound` delivery at synchronous checkpoints,
-// background-sync tags dispatched on the next online
-// opportunity, navigation preload, and a retained (killable)
-// worker realm so top-level state survives between events.
+// over the per-client mailbox, `controllerchange` delivery
+// at synchronous checkpoints, background-sync tags
+// dispatched on the next online opportunity, navigation
+// preload, and a retained (killable) worker realm so
+// top-level state survives between events. Leap-19:
+// transferred MessageChannel ports in both postMessage
+// directions, identity-cached worker/registration facades
+// firing `statechange`/`updatefound`, container
+// `onmessage`/`oncontrollerchange`, and skipWaiting
+// promotion dispatching `activate` at the next checkpoint.
 // Honest limits are in SERVICE_WORKER.md: synchronous
 // dispatch on the calling thread, no push/periodic-sync
 // (absent APIs), register() settles after install/activate
@@ -9312,6 +12951,8 @@ fn request_object(
         ("mode".into(), Value::Str(mode.to_string())),
         ("destination".into(), Value::Str(destination.to_string())),
         ("credentials".into(), Value::Str("same-origin".into())),
+        ("referrer".into(), Value::Str("about:client".into())),
+        ("referrerPolicy".into(), Value::Str(String::new())),
         (
             "headers".into(),
             make_entry_list(EntryListKind::Headers, header_entries),
@@ -9375,41 +13016,18 @@ fn cached_response_value(resp: &sw::CachedResponse, url: &str) -> Value {
     )
 }
 
-/// Structured-clone subset for postMessage: JSON-shaped data
-/// (null/bool/number/string/array/plain object). Functions,
-/// undefined and host objects are a DataCloneError, honestly,
-/// instead of silently dropping like JSON.stringify would at
-/// the top level.
-fn clone_for_message(value: &Value) -> Result<String, String> {
-    match json_stringify(value, 0) {
-        Some(json) if json.len() <= sw::MAX_MESSAGE_BYTES => Ok(json),
-        Some(_) => Err(format!(
-            "postMessage payload exceeds the {}-byte bound",
-            sw::MAX_MESSAGE_BYTES
-        )),
-        None => Err(
-            "postMessage data is not cloneable in the Crabby subset (JSON-shaped data only)".into(),
-        ),
-    }
-}
-
-fn message_data_value(json: &str) -> Value {
-    if json.is_empty() {
-        return Value::Null;
-    }
-    json_parse(json).unwrap_or(Value::Null)
-}
-
 /// A `Client` / `WindowClient` object as the worker sees it.
-/// `postMessage` queues into the client's mailbox; delivery
-/// to the page realm happens at its next synchronous
-/// checkpoint (register/postMessage/startMessages return),
-/// labeled in SERVICE_WORKER.md.
+/// `postMessage(data, transfer?)` queues into the client's
+/// mailbox as a clone graph plus transferred port ids
+/// (Leap-19); delivery to the page realm happens at its
+/// next synchronous checkpoint, labeled in
+/// SERVICE_WORKER.md.
 fn client_object(client: &sw::ClientRecord, scope: &str) -> Value {
     let (id, scope_owned) = (client.id.clone(), scope.to_string());
     let scope_focus = scope.to_string();
     let focus_id = client.id.clone();
     Value::obj(vec![
+        ("__crabby_type".into(), Value::Str("WindowClient".into())),
         ("id".into(), Value::Str(client.id.clone())),
         ("url".into(), Value::Str(client.url.clone())),
         ("type".into(), Value::Str("window".into())),
@@ -9421,11 +13039,19 @@ fn client_object(client: &sw::ClientRecord, scope: &str) -> Value {
         ),
         (
             "postMessage".into(),
-            Value::native("postMessage", move |_i, _t, args| {
-                let data = args.first().cloned().unwrap_or(Value::Null);
-                let json =
-                    clone_for_message(&data).map_err(|e| throw_error("DataCloneError", e))?;
-                sw::sw_queue_message(&id, &scope_owned, "message", &json)
+            Value::native("postMessage", move |interp, _t, args| {
+                if sw::sw_client_get(&id).is_none() {
+                    return Err(throw_error(
+                        "InvalidStateError",
+                        "postMessage target client is closed".into(),
+                    ));
+                }
+                let data = args.first().cloned().unwrap_or(Value::Undefined);
+                let transfers = extract_transfer(args.get(1), None)?;
+                let transfer_ids: Vec<u64> = transfers.iter().map(|t| t.endpoint_id).collect();
+                let graph = encode_clone(interp, &data, &transfer_ids, sw::MAX_MESSAGE_BYTES)?;
+                neuter_transfers(&transfers);
+                sw::sw_queue_message(&id, &scope_owned, "message", graph, transfer_ids)
                     .map_err(|e| throw_error("InvalidStateError", e))?;
                 Ok(Value::Undefined)
             }),
@@ -9463,79 +13089,172 @@ fn client_object(client: &sw::ClientRecord, scope: &str) -> Value {
     ])
 }
 
-/// Deliver queued worker->page messages to this page realm's
-/// `navigator.serviceWorker` listeners (`message`,
-/// `controllerchange`, `updatefound`). Called at synchronous
-/// checkpoints where a page interpreter is in hand; a page
-/// that never reaches one keeps its mailbox (bounded).
-fn deliver_pending_page_messages(interp: &mut Interp) {
-    let Some(client_id) = current_page_client_id() else {
-        return;
-    };
-    for queued in sw::sw_take_messages(&client_id) {
-        let mut pairs: Vec<(String, Value)> = vec![
-            ("type".into(), Value::Str(queued.kind.clone())),
-            ("target".into(), Value::Window),
-            ("currentTarget".into(), Value::Window),
-            (
-                "preventDefault".into(),
-                Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
-            ),
-        ];
-        if queued.kind == "message" {
-            pairs.push(("data".into(), message_data_value(&queued.data_json)));
-            pairs.push((
-                "origin".into(),
-                Value::Str(crate::storage::origin_for_url(&queued.scope).unwrap_or_default()),
-            ));
-            // Source is the sending worker, so pages can reply
-            // with event.source.postMessage(...).
-            let source = sw::sw_registration_by_scope(&queued.scope)
-                .and_then(|reg| reg.active.clone())
-                .map(|worker| worker_object(&worker, &queued.scope))
-                .unwrap_or(Value::Null);
-            pairs.push(("source".into(), source));
-            pairs.push(("ports".into(), Value::arr(Vec::new())));
-        }
-        let event = Value::obj(pairs);
-        let handlers: Vec<Value> = interp
-            .listeners
+/// `navigator.serviceWorker` container handler slots
+/// (`onmessage`/`oncontrollerchange`/`onmessageerror`),
+/// looked up at delivery time by container id.
+struct ContainerState {
+    onmessage: Rc<RefCell<(Value, u64)>>,
+    oncontrollerchange: Rc<RefCell<(Value, u64)>>,
+    onmessageerror: Rc<RefCell<(Value, u64)>>,
+    value: RefCell<Value>,
+}
+
+thread_local! {
+    static CONTAINER_STATES: RefCell<Vec<(u64, Rc<ContainerState>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn container_state(interp: &Interp) -> Option<Rc<ContainerState>> {
+    let navigator = interp.globals.lookup("navigator")?;
+    let container = object_get_own(&navigator, "serviceWorker")?;
+    let container_id = object_get_own(&container, "__crabby_container_id")?.to_number() as u64;
+    CONTAINER_STATES.with(|states| {
+        states
+            .borrow()
             .iter()
-            .filter(|l| l.target.is_none() && l.event == queued.kind)
-            .map(|l| l.handler.clone())
-            .collect();
-        for handler in handlers {
-            let _ = interp.call_value(&handler, Value::Window, &[event.clone()]);
+            .find(|(id, _)| *id == container_id)
+            .map(|(_, state)| state.clone())
+    })
+}
+
+/// Deliver queued worker->page mailbox messages to this
+/// page realm's `navigator.serviceWorker` listeners
+/// (`message` with data/origin/source/ports,
+/// `controllerchange`), process pending skipWaiting
+/// activations, and deliver message tasks. Called at
+/// synchronous checkpoints where a page interpreter is in
+/// hand; a page that never reaches one keeps its mailbox
+/// (bounded).
+fn deliver_pending_page_messages(interp: &mut Interp) {
+    if !matches!(interp.realm, Realm::Page) {
+        return;
+    }
+    for _ in 0..16 {
+        let Some(client_id) = current_page_client_id() else {
+            let mut errors = Vec::new();
+            deliver_message_tasks(interp, &mut errors);
+            process_pending_activates(&mut Some(interp));
+            interp
+                .console
+                .extend(errors.into_iter().map(|e| format!("error: {e}")));
+            return;
+        };
+        let queued = sw::sw_take_messages(&client_id);
+        let had_mailbox = !queued.is_empty();
+        for message in queued {
+            let container = container_state(interp);
+            let target = container
+                .as_ref()
+                .map(|state| state.value.borrow().clone())
+                .unwrap_or(Value::Window);
+            let event = if message.kind == "message" {
+                let owner = interp.owner();
+                let (data, ports) = materialize_clone(&owner, &message.data, &message.ports);
+                // Source is the sending worker, so pages can
+                // reply with event.source.postMessage(...).
+                let source = sw::sw_registration_by_scope(&message.scope)
+                    .and_then(|reg| reg.active.clone())
+                    .map(|worker| worker_object(&worker, &message.scope))
+                    .unwrap_or(Value::Null);
+                message_event_value(
+                    "message",
+                    data,
+                    &crate::storage::origin_for_url(&message.scope).unwrap_or_default(),
+                    source,
+                    ports,
+                    target.clone(),
+                )
+            } else {
+                Value::obj(vec![
+                    ("type".into(), Value::Str(message.kind.clone())),
+                    ("target".into(), target.clone()),
+                    ("currentTarget".into(), target.clone()),
+                    ("bubbles".into(), Value::Bool(false)),
+                    ("cancelable".into(), Value::Bool(false)),
+                    (
+                        "preventDefault".into(),
+                        Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+                    ),
+                ])
+            };
+            let mut handlers: Vec<Value> = Vec::new();
+            let mut kept = Vec::new();
+            for listener in interp.listeners.drain(..) {
+                if listener.target.is_none() && listener.event == message.kind {
+                    handlers.push(listener.handler.clone());
+                    if !listener.once {
+                        kept.push(listener);
+                    }
+                } else {
+                    kept.push(listener);
+                }
+            }
+            interp.listeners = kept;
+            if let Some(container) = &container {
+                let slot = match message.kind.as_str() {
+                    "message" => Some(&container.onmessage),
+                    "controllerchange" => Some(&container.oncontrollerchange),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    let (handler, realm_id) = slot.borrow().clone();
+                    if realm_id == interp.realm_id && is_callable(&handler) {
+                        handlers.push(handler);
+                    }
+                }
+            }
+            let mut errors = Vec::new();
+            call_handlers(interp, handlers, target, event, &message.kind, &mut errors);
+            interp
+                .console
+                .extend(errors.into_iter().map(|e| format!("error: {e}")));
+            let _ = interp.drain_all();
         }
-        let _ = interp.drain_all();
+        let mut errors = Vec::new();
+        let progressed = deliver_message_tasks(interp, &mut errors);
+        interp
+            .console
+            .extend(errors.into_iter().map(|e| format!("error: {e}")));
+        // Pending skipWaiting activations land after the
+        // queued `activating` statechange tasks above, so
+        // handlers observe activating -> activated in order.
+        let pending_before = PENDING_ACTIVATES.with(|pending| pending.borrow().len());
+        process_pending_activates(&mut Some(interp));
+        let pending_after = PENDING_ACTIVATES.with(|pending| pending.borrow().len());
+        if !had_mailbox && !progressed && pending_before == pending_after {
+            break;
+        }
     }
 }
 
+/// The identity-cached `ServiceWorker` object for one
+/// worker (Leap-19): same object across registration reads,
+/// live `state`, real `statechange` listeners, and
+/// `postMessage(data, transfer?)` dispatching the worker
+/// `message` event with `event.ports` materialized in the
+/// worker realm.
 fn worker_object(worker: &sw::Worker, scope: &str) -> Value {
-    let state = match worker.state {
-        sw::WorkerState::Installing => "installing",
-        sw::WorkerState::Waiting => "installed",
-        sw::WorkerState::Activating => "activating",
-        sw::WorkerState::Activated => "activated",
-        sw::WorkerState::Redundant => "redundant",
-    };
-    let (scope_owned, script_owned) = (scope.to_string(), worker.script_url.clone());
-    Value::obj(vec![
+    if let Some(facade) = worker_facade(scope, worker.id) {
+        object_set_own(
+            &facade.value,
+            "state",
+            Value::Str(worker.state.js_name().to_string()),
+        );
+        return facade.value.clone();
+    }
+    let listeners: Rc<RefCell<Vec<MsgListener>>> = Rc::new(RefCell::new(Vec::new()));
+    let onstatechange: Rc<RefCell<(Value, u64)>> = Rc::new(RefCell::new((Value::Null, 0)));
+    let (scope_owned, worker_id) = (scope.to_string(), worker.id);
+    let mut pairs: Vec<(String, Value)> = vec![
+        ("__crabby_type".into(), Value::Str("ServiceWorker".into())),
         ("scriptURL".into(), Value::Str(worker.script_url.clone())),
-        ("state".into(), Value::Str(state.into())),
         (
-            "addEventListener".into(),
-            // `statechange` listeners are accepted but not
-            // fired in this subset (labeled); state is readable
-            // synchronously on every fresh registration object.
-            Value::native("addEventListener", |_i, _t, _a| Ok(Value::Undefined)),
+            "state".into(),
+            Value::Str(worker.state.js_name().to_string()),
         ),
         (
             "postMessage".into(),
             Value::native("postMessage", move |interp, _t, args| {
-                let data = args.first().cloned().unwrap_or(Value::Null);
-                let json =
-                    clone_for_message(&data).map_err(|e| throw_error("DataCloneError", e))?;
                 let Some(reg) = sw::sw_registration_by_scope(&scope_owned) else {
                     return Err(throw_error(
                         "InvalidStateError",
@@ -9545,7 +13264,7 @@ fn worker_object(worker: &sw::Worker, scope: &str) -> Value {
                 let Some(target) = [&reg.active, &reg.waiting, &reg.installing]
                     .into_iter()
                     .flatten()
-                    .find(|w| w.script_url == script_owned)
+                    .find(|w| w.id == worker_id)
                     .cloned()
                 else {
                     return Err(throw_error(
@@ -9553,18 +13272,28 @@ fn worker_object(worker: &sw::Worker, scope: &str) -> Value {
                         "service worker is redundant".into(),
                     ));
                 };
+                let data = args.first().cloned().unwrap_or(Value::Undefined);
+                let transfers = extract_transfer(args.get(1), None)?;
+                let transfer_ids: Vec<u64> = transfers.iter().map(|t| t.endpoint_id).collect();
+                let graph = encode_clone(interp, &data, &transfer_ids, sw::MAX_MESSAGE_BYTES)?;
+                neuter_transfers(&transfers);
                 let page_url = interp.doc.source_url.clone();
                 let client_id = ensure_page_client(&page_url).unwrap_or_default();
                 let source = sw::sw_client_get(&client_id)
                     .map(|client| client_object(&client, &scope_owned))
                     .unwrap_or(Value::Null);
+                let owner = RealmOwner::Worker {
+                    scope: scope_owned.clone(),
+                    script_url: target.script_url.clone(),
+                };
+                let (data, ports) = materialize_clone(&owner, &graph, &transfer_ids);
                 let outcome = dispatch_worker_event(
                     &scope_owned,
                     &target.script_url,
                     &target.script_source,
                     "message",
                     vec![
-                        ("data".into(), message_data_value(&json)),
+                        ("data".into(), data),
                         (
                             "origin".into(),
                             Value::Str(
@@ -9572,23 +13301,67 @@ fn worker_object(worker: &sw::Worker, scope: &str) -> Value {
                             ),
                         ),
                         ("source".into(), source),
-                        ("ports".into(), Value::arr(Vec::new())),
+                        ("ports".into(), Value::arr(ports)),
                     ],
                 );
                 if let Err(message) = outcome.wait_until {
                     return Err(throw_error("Error", message));
                 }
-                // Worker replies queued during the handler are
-                // delivered to this page before postMessage
-                // returns (synchronous checkpoint, labeled).
+                // Worker replies (mailbox, port tasks,
+                // pending skipWaiting activation) deliver to
+                // this page before postMessage returns
+                // (synchronous checkpoint, labeled).
                 deliver_pending_page_messages(interp);
                 Ok(Value::Undefined)
             }),
         ),
-    ])
+    ];
+    pairs.extend(listener_props(listeners.clone()));
+    pairs.extend(event_handler_props(
+        "statechange",
+        onstatechange.clone(),
+        no_after_set(),
+    ));
+    let value = Value::obj(pairs);
+    WORKER_FACADES.with(|facades| {
+        let mut facades = facades.borrow_mut();
+        facades.push(Rc::new(WorkerFacade {
+            scope: scope.to_string(),
+            worker_id: worker.id,
+            script_url: worker.script_url.clone(),
+            script_hash: worker.script_hash,
+            listeners,
+            onstatechange,
+            value: value.clone(),
+        }));
+        while facades.len() > MAX_SW_FACADES {
+            facades.remove(0);
+        }
+    });
+    value
 }
 
-fn registration_object(scope: &str, page_url: &str, base_url: &str) -> Value {
+/// Refresh a cached registration facade's live properties
+/// (installing/waiting/active/scope and the method set)
+/// from the registry, preserving object identity and
+/// listeners. No-op when no facade exists yet.
+fn refresh_registration_facade(scope: &str) {
+    let Some(facade) = registration_facade(scope) else {
+        return;
+    };
+    let (page_url, base_url) = facade.page_base.borrow().clone();
+    let pairs = registration_facade_pairs(scope, &page_url, &base_url, &facade);
+    if let Value::Object(target) = &facade.value {
+        *target.borrow_mut() = pairs;
+    }
+}
+
+fn registration_facade_pairs(
+    scope: &str,
+    page_url: &str,
+    base_url: &str,
+    facade: &Rc<RegistrationFacade>,
+) -> Vec<(String, Value)> {
     let reg = sw::sw_registrations()
         .into_iter()
         .find(|r| r.scope == scope);
@@ -9622,7 +13395,11 @@ fn registration_object(scope: &str, page_url: &str, base_url: &str) -> Value {
     // No `pushManager` / `periodicSync` properties: there is
     // no push service or periodic-sync permission surface, so
     // feature detection sees them absent (honest stub rule).
-    Value::obj(vec![
+    let mut pairs: Vec<(String, Value)> = vec![
+        (
+            "__crabby_type".into(),
+            Value::Str("ServiceWorkerRegistration".into()),
+        ),
         ("scope".into(), Value::Str(scope.to_string())),
         ("installing".into(), installing),
         ("waiting".into(), waiting),
@@ -9631,6 +13408,7 @@ fn registration_object(scope: &str, page_url: &str, base_url: &str) -> Value {
         (
             "sync".into(),
             Value::obj(vec![
+                ("__crabby_type".into(), Value::Str("SyncManager".into())),
                 (
                     "register".into(),
                     Value::native("register", move |_i, _t, args| {
@@ -9665,6 +13443,10 @@ fn registration_object(scope: &str, page_url: &str, base_url: &str) -> Value {
         (
             "navigationPreload".into(),
             Value::obj(vec![
+                (
+                    "__crabby_type".into(),
+                    Value::Str("NavigationPreloadManager".into()),
+                ),
                 (
                     "enable".into(),
                     Value::native("enable", move |_i, _t, _a| {
@@ -9712,8 +13494,13 @@ fn registration_object(scope: &str, page_url: &str, base_url: &str) -> Value {
         ),
         (
             "update".into(),
-            Value::native("update", move |_i, _t, _a| {
+            Value::native("update", move |interp, _t, _a| {
+                if matches!(interp.realm, Realm::Page) {
+                    deliver_pending_page_messages(interp);
+                }
+                let page_interp = matches!(interp.realm, Realm::Page);
                 Ok(register_service_worker(
+                    if page_interp { Some(interp) } else { None },
                     &page_owned,
                     &base_owned,
                     &script_url,
@@ -9723,19 +13510,113 @@ fn registration_object(scope: &str, page_url: &str, base_url: &str) -> Value {
         ),
         (
             "unregister".into(),
-            Value::native("unregister", move |_i, _t, _a| {
+            Value::native("unregister", move |interp, _t, _a| {
+                let workers: Vec<sw::Worker> = sw::sw_registration_by_scope(&scope_unregister)
+                    .map(|reg| {
+                        [reg.installing, reg.waiting, reg.active]
+                            .into_iter()
+                            .flatten()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let removed = sw::sw_unregister(&scope_unregister);
                 if removed {
+                    let page_interp = matches!(interp.realm, Realm::Page);
+                    let mut interp_opt = if page_interp { Some(interp) } else { None };
+                    for worker in &workers {
+                        fire_statechange(&mut interp_opt, &scope_unregister, worker, "redundant");
+                    }
                     sw_drop_worker_realm(&scope_unregister);
+                    refresh_registration_facade(&scope_unregister);
                 }
                 Ok(resolved_promise(Value::Bool(removed)))
             }),
         ),
-        (
-            "addEventListener".into(),
-            Value::native("addEventListener", |_i, _t, _a| Ok(Value::Undefined)),
-        ),
-    ])
+    ];
+    pairs.extend(listener_props(facade.listeners.clone()));
+    pairs.extend(event_handler_props(
+        "updatefound",
+        facade.onupdatefound.clone(),
+        no_after_set(),
+    ));
+    pairs
+}
+
+/// The identity-cached `ServiceWorkerRegistration` object
+/// for one scope (Leap-19).
+fn registration_object(scope: &str, page_url: &str, base_url: &str) -> Value {
+    if let Some(facade) = registration_facade(scope) {
+        *facade.page_base.borrow_mut() = (page_url.to_string(), base_url.to_string());
+        refresh_registration_facade(scope);
+        return facade.value.clone();
+    }
+    let facade = Rc::new(RegistrationFacade {
+        scope: scope.to_string(),
+        listeners: Rc::new(RefCell::new(Vec::new())),
+        onupdatefound: Rc::new(RefCell::new((Value::Null, 0))),
+        page_base: RefCell::new((page_url.to_string(), base_url.to_string())),
+        value: Value::obj(Vec::new()),
+    });
+    REGISTRATION_FACADES.with(|facades| {
+        let mut facades = facades.borrow_mut();
+        facades.push(facade.clone());
+        while facades.len() > MAX_SW_FACADES {
+            facades.remove(0);
+        }
+    });
+    refresh_registration_facade(scope);
+    facade.value.clone()
+}
+
+/// A registration was removed outside the page realm
+/// (agent facade): queue `redundant` statechange for its
+/// workers' page listeners and refresh the facade. The
+/// caller drops the retained realm.
+pub(crate) fn sw_worker_unregistered(scope: &str, workers: &[sw::Worker]) {
+    for worker in workers {
+        fire_statechange(&mut None, scope, worker, "redundant");
+    }
+    refresh_registration_facade(scope);
+}
+
+/// Dispatch queued skipWaiting activations (see
+/// [`PendingActivate`]): fire `activating` already queued
+/// at promotion time, run the `activate` event in the
+/// retained realm, then `activated` + the replaced
+/// worker's `redundant`.
+fn process_pending_activates(interp: &mut Option<&mut Interp>) {
+    if SW_DISPATCH_DEPTH.with(|depth| depth.get()) > 0 {
+        return;
+    }
+    loop {
+        let pending = PENDING_ACTIVATES.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            if pending.is_empty() {
+                None
+            } else {
+                Some(pending.remove(0))
+            }
+        });
+        let Some(pending) = pending else { break };
+        let outcome = dispatch_worker_event(
+            &pending.scope,
+            &pending.new_worker.script_url,
+            &pending.new_worker.script_source,
+            "activate",
+            Vec::new(),
+        );
+        if outcome.wait_until.is_ok() {
+            sw::sw_activate_succeeded(&pending.scope);
+            fire_statechange(interp, &pending.scope, &pending.new_worker, "activated");
+            if let Some(old_active) = &pending.old_active {
+                if old_active.id != pending.new_worker.id {
+                    fire_statechange(interp, &pending.scope, old_active, "redundant");
+                }
+            }
+            refresh_registration_facade(&pending.scope);
+            dispatch_pending_sync(&pending.scope);
+        }
+    }
 }
 
 /// Outcome of one worker event dispatch.
@@ -9773,21 +13654,8 @@ fn dispatch_worker_event(
     }
     let _guard = sw_bypass_guard();
     let script_hash = sw::hash_script(source.as_bytes());
-    let retained = RETAINED_WORKERS.with(|retained| {
-        let mut retained = retained.borrow_mut();
-        match retained.iter().position(|(s, _)| s == scope) {
-            Some(index) if retained[index].1.script_hash == script_hash => {
-                Some(retained.remove(index).1)
-            }
-            Some(index) => {
-                // Script updated under the same scope: the old
-                // realm is killed, per spec.
-                retained.remove(index);
-                None
-            }
-            None => None,
-        }
-    });
+    let retained = take_retained_worker(scope, script_hash);
+    ACTIVE_WORKER_SCOPES.with(|active| active.borrow_mut().push(scope.to_string()));
     let mut doc = parse_html("", script_url);
     let (mut interp, fresh) = match retained {
         Some(runtime) => (
@@ -9808,6 +13676,12 @@ fn dispatch_worker_event(
     if fresh {
         if let Err(error) = interp.run_source(source) {
             errors.push(format!("service worker script: {error}"));
+            ACTIVE_WORKER_SCOPES.with(|active| {
+                let mut active = active.borrow_mut();
+                if let Some(index) = active.iter().rposition(|s| s == scope) {
+                    active.remove(index);
+                }
+            });
             return WorkerEventOutcome {
                 wait_until: Err(errors.join("; ")),
                 response: None,
@@ -9820,6 +13694,18 @@ fn dispatch_worker_event(
     let wait_capture = wait_promises.clone();
     let respond_capture = respond_value.clone();
     let mut pairs: Vec<(String, Value)> = vec![
+        (
+            "__crabby_type".into(),
+            Value::Str(
+                match event_type {
+                    "fetch" => "FetchEvent",
+                    "message" => "ExtendableMessageEvent",
+                    "sync" => "SyncEvent",
+                    _ => "ExtendableEvent",
+                }
+                .into(),
+            ),
+        ),
         ("type".into(), Value::Str(event_type.to_string())),
         ("target".into(), Value::Window),
         ("currentTarget".into(), Value::Window),
@@ -9853,12 +13739,19 @@ fn dispatch_worker_event(
     ];
     pairs.extend(extra_pairs);
     let event = Value::obj(pairs);
-    let mut handlers: Vec<Value> = interp
-        .listeners
-        .iter()
-        .filter(|l| l.target.is_none() && l.event == event_type)
-        .map(|l| l.handler.clone())
-        .collect();
+    let mut handlers: Vec<Value> = Vec::new();
+    let mut kept_listeners = Vec::new();
+    for listener in interp.listeners.drain(..) {
+        if listener.target.is_none() && listener.event == event_type {
+            handlers.push(listener.handler.clone());
+            if !listener.once {
+                kept_listeners.push(listener);
+            }
+        } else {
+            kept_listeners.push(listener);
+        }
+    }
+    interp.listeners = kept_listeners;
     if let Some(handler) = interp.globals.lookup(&format!("on{event_type}")) {
         if is_callable(&handler) {
             handlers.push(handler);
@@ -9903,17 +13796,15 @@ fn dispatch_worker_event(
     }
     let response = respond_value.borrow().clone();
     let skip_waiting = interp.sw_skip_waiting;
-    // Retain the realm for the next event (bounded, oldest
-    // evicted -- the killable-worker contract).
-    let runtime = interp.into_worker_runtime(script_hash);
-    RETAINED_WORKERS.with(|retained| {
-        let mut retained = retained.borrow_mut();
-        retained.retain(|(s, _)| s != scope);
-        retained.push((scope.to_string(), runtime));
-        while retained.len() > MAX_RETAINED_WORKER_REALMS {
-            retained.remove(0);
+    ACTIVE_WORKER_SCOPES.with(|active| {
+        let mut active = active.borrow_mut();
+        if let Some(index) = active.iter().rposition(|s| s == scope) {
+            active.remove(index);
         }
     });
+    // Retain the realm for the next event (bounded, oldest
+    // evicted -- the killable-worker contract).
+    retain_worker(scope, interp.into_worker_runtime(script_hash));
     WorkerEventOutcome {
         wait_until,
         response,
@@ -9959,11 +13850,13 @@ fn dispatch_pending_sync(scope: &str) {
 /// with the registration (synchronous subset: the promise
 /// settles after the lifecycle completes, labeled).
 fn register_service_worker(
+    interp: Option<&mut Interp>,
     page_url: &str,
     base_url: &str,
     script_arg: &str,
     scope_arg: Option<&str>,
 ) -> Value {
+    let mut interp = interp;
     let reject = |message: String| rejected_named("TypeError", message);
     let Some(script_url) = resolve_url(base_url, script_arg) else {
         return reject(format!(
@@ -9986,6 +13879,18 @@ fn register_service_worker(
     if let Err(error) = sw::validate_registration(page_url, &script_url, None, None) {
         return reject(error.to_string());
     }
+    let script_url = hsts_upgraded_url(&script_url);
+    // CSP worker-src gates registration before any fetch.
+    if let Some(interp) = interp.as_ref() {
+        if let Err(error) =
+            interp
+                .doc
+                .csp
+                .check_load(ResourceKind::Worker, page_url, &script_url, None)
+        {
+            return reject(error);
+        }
+    }
     let fetched = match fetch_worker_script(&script_url, page_url) {
         Ok(fetched) => fetched,
         Err(error) => return reject(format!("service worker script fetch failed: {error}")),
@@ -9995,6 +13900,9 @@ fn register_service_worker(
             "service worker script fetch returned HTTP {}",
             fetched.status
         ));
+    }
+    if let Some(reason) = nosniff_block(&fetched.headers, NosniffKind::Script) {
+        return reject(format!("service worker script: {reason}"));
     }
     if !sw::is_js_content_type(&fetched.content_type) {
         return reject(format!(
@@ -10019,9 +13927,10 @@ fn register_service_worker(
         Ok(request) => request,
         Err(error) => return reject(error.to_string()),
     };
-    let had_active = sw::sw_registrations()
-        .iter()
-        .any(|r| r.scope == request.scope && r.active.is_some());
+    // Snapshot before the update so superseded/replaced
+    // workers can fire `redundant` in spec order (Leap-19).
+    let before = sw::sw_registration_by_scope(&request.scope);
+    let had_active = before.as_ref().is_some_and(|reg| reg.active.is_some());
     let outcome = match sw::sw_register(&request, fetched.body.clone()) {
         Ok(outcome) => outcome,
         Err(message) => return reject(message),
@@ -10029,11 +13938,24 @@ fn register_service_worker(
     if outcome == sw::RegisterOutcome::Unchanged {
         return resolved_promise(registration_object(&request.scope, page_url, base_url));
     }
+    let installing_worker =
+        sw::sw_registration_by_scope(&request.scope).and_then(|reg| reg.installing.clone());
     if outcome == sw::RegisterOutcome::Updated {
-        // New worker installing over an active one.
-        sw::sw_queue_updatefound(&request.scope);
+        // Superseded installing/waiting workers go redundant;
+        // the retained realm is killed with the old script.
+        if let Some(before) = &before {
+            for superseded in [&before.installing, &before.waiting].into_iter().flatten() {
+                fire_statechange(&mut interp, &request.scope, superseded, "redundant");
+            }
+        }
         sw_drop_worker_realm(&request.scope);
     }
+    // `updatefound` fires while the new worker is still
+    // `installing`, so the canonical pattern can attach a
+    // `statechange` listener before install completes --
+    // even though register() itself settles after the
+    // lifecycle in this synchronous subset (labeled).
+    fire_updatefound(&mut interp, &request.scope);
     let install = dispatch_worker_event(
         &request.scope,
         &request.script_url,
@@ -10043,32 +13965,65 @@ fn register_service_worker(
     );
     if let Err(message) = install.wait_until {
         sw::sw_install_failed(&request.scope);
+        if let Some(worker) = &installing_worker {
+            fire_statechange(&mut interp, &request.scope, worker, "redundant");
+        }
+        refresh_registration_facade(&request.scope);
         return reject(format!("service worker install failed: {message}"));
     }
     // Live clients under the scope decide waiting vs immediate
     // activation (Leap-18 registry, not the had-active proxy).
     let has_clients = sw::sw_has_clients(&request.scope);
     let state = sw::sw_install_succeeded(&request.scope, install.skip_waiting, has_clients);
-    if state == Some(sw::WorkerState::Activating) {
-        let activate = dispatch_worker_event(
-            &request.scope,
-            &request.script_url,
-            &fetched.body,
-            "activate",
-            Vec::new(),
-        );
-        if let Err(message) = activate.wait_until {
-            // Activation failure: a first registration is
-            // removed; an update leaves the scope without the
-            // new worker (the model already replaced active).
-            if !had_active {
-                sw::sw_unregister(&request.scope);
+    match state {
+        Some(sw::WorkerState::Waiting) => {
+            if let Some(worker) = &installing_worker {
+                fire_statechange(&mut interp, &request.scope, worker, "installed");
             }
-            return reject(format!("service worker activate failed: {message}"));
+            refresh_registration_facade(&request.scope);
         }
-        sw::sw_activate_succeeded(&request.scope);
-        // Online opportunity: flush persisted sync tags.
-        dispatch_pending_sync(&request.scope);
+        Some(sw::WorkerState::Activating) => {
+            if let Some(worker) = &installing_worker {
+                fire_statechange(&mut interp, &request.scope, worker, "activating");
+            }
+            refresh_registration_facade(&request.scope);
+            let activate = dispatch_worker_event(
+                &request.scope,
+                &request.script_url,
+                &fetched.body,
+                "activate",
+                Vec::new(),
+            );
+            if let Err(message) = activate.wait_until {
+                // Activation failure: a first registration is
+                // removed; an update leaves the scope without
+                // the new worker (the model already replaced
+                // active).
+                if !had_active {
+                    sw::sw_unregister(&request.scope);
+                }
+                if let Some(worker) = &installing_worker {
+                    fire_statechange(&mut interp, &request.scope, worker, "redundant");
+                }
+                refresh_registration_facade(&request.scope);
+                return reject(format!("service worker activate failed: {message}"));
+            }
+            sw::sw_activate_succeeded(&request.scope);
+            if let Some(worker) = &installing_worker {
+                fire_statechange(&mut interp, &request.scope, worker, "activated");
+            }
+            // The replaced active worker goes redundant only
+            // after the new one activates, per spec.
+            if let Some(old_active) = before.as_ref().and_then(|reg| reg.active.as_ref()) {
+                if Some(old_active.id) != installing_worker.as_ref().map(|w| w.id) {
+                    fire_statechange(&mut interp, &request.scope, old_active, "redundant");
+                }
+            }
+            refresh_registration_facade(&request.scope);
+            // Online opportunity: flush persisted sync tags.
+            dispatch_pending_sync(&request.scope);
+        }
+        _ => {}
     }
     resolved_promise(registration_object(&request.scope, page_url, base_url))
 }
@@ -10086,6 +14041,9 @@ fn sw_fetch_interceptor(
     if SW_DISPATCH_DEPTH.with(|depth| depth.get()) > 0 {
         return None;
     }
+    // A queued skipWaiting activation lands before the next
+    // controlled fetch is offered to a worker.
+    process_pending_activates(&mut None);
     if !sw::is_secure_context(url) {
         return None;
     }
@@ -10222,29 +14180,64 @@ fn service_worker_container(page_url: &str, base_url: &str) -> Value {
     let (page_reg, base_reg) = (page_url.to_string(), base_url.to_string());
     let (page_get, base_get) = (page_url.to_string(), base_url.to_string());
     let (page_all, base_all) = (page_url.to_string(), base_url.to_string());
-    let controller = sw::sw_controller(page_url, Some(page_url))
-        .map(|(scope, worker)| worker_object(&worker, &scope))
-        .unwrap_or(Value::Null);
+    let page_controller = page_url.to_string();
     let ready = match sw::sw_registration_for_url(page_url) {
         Some(reg) => resolved_promise(registration_object(&reg.scope, page_url, base_url)),
         // No registration yet: spec `ready` stays pending.
         None => Value::Promise(new_promise_state()),
     };
-    Value::obj(vec![
-        ("controller".into(), controller),
+    let container_id = next_msg_id();
+    let state = Rc::new(ContainerState {
+        onmessage: Rc::new(RefCell::new((Value::Null, 0))),
+        oncontrollerchange: Rc::new(RefCell::new((Value::Null, 0))),
+        onmessageerror: Rc::new(RefCell::new((Value::Null, 0))),
+        value: RefCell::new(Value::Undefined),
+    });
+    CONTAINER_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        states.push((container_id, state.clone()));
+        while states.len() > MAX_SW_FACADES {
+            states.remove(0);
+        }
+    });
+    let mut pairs: Vec<(String, Value)> = vec![
+        (
+            "__crabby_type".into(),
+            Value::Str("ServiceWorkerContainer".into()),
+        ),
+        (
+            "__crabby_container_id".into(),
+            Value::Num(container_id as f64),
+        ),
+        // Live controller (Leap-19): claim()/activation after
+        // load updates what pages read, per spec.
+        (
+            "__crabby_get_controller".into(),
+            Value::native("get controller", move |_i, _t, _a| {
+                Ok(sw::sw_controller(&page_controller, Some(&page_controller))
+                    .map(|(scope, worker)| worker_object(&worker, &scope))
+                    .unwrap_or(Value::Null))
+            }),
+        ),
         ("ready".into(), ready),
         (
             "register".into(),
             Value::native("register", move |interp, _t, args| {
+                deliver_pending_page_messages(interp);
                 let script = args.first().map(|v| v.to_js_string()).unwrap_or_default();
                 let scope = args
                     .get(1)
                     .and_then(|options| object_get_own(options, "scope"))
                     .map(|v| v.to_js_string());
-                let promise =
-                    register_service_worker(&page_reg, &base_reg, &script, scope.as_deref());
+                let promise = register_service_worker(
+                    Some(interp),
+                    &page_reg,
+                    &base_reg,
+                    &script,
+                    scope.as_deref(),
+                );
                 // Synchronous checkpoint: controllerchange /
-                // updatefound / worker messages queued during
+                // worker messages / port tasks queued during
                 // install/activate reach page listeners now.
                 deliver_pending_page_messages(interp);
                 Ok(promise)
@@ -10285,13 +14278,30 @@ fn service_worker_container(page_url: &str, base_url: &str) -> Value {
             "addEventListener".into(),
             Value::native("addEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    interp.listeners.push(Listener {
-                        target: None,
-                        event: event.to_js_string(),
-                        handler: handler.clone(),
-                        property: false,
-                        once: false,
-                        capture: false,
+                    if is_callable(handler) {
+                        let (once, capture) = listener_options(args.get(2));
+                        interp.listeners.push(Listener {
+                            target: None,
+                            event: event.to_js_string(),
+                            handler: handler.clone(),
+                            property: false,
+                            once,
+                            capture,
+                        });
+                    }
+                }
+                Ok(Value::Undefined)
+            }),
+        ),
+        (
+            "removeEventListener".into(),
+            Value::native("removeEventListener", |interp, _t, args| {
+                if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
+                    let event = event.to_js_string();
+                    interp.listeners.retain(|l| {
+                        !(l.target.is_none()
+                            && l.event == event
+                            && same_handler(&l.handler, handler))
                     });
                 }
                 Ok(Value::Undefined)
@@ -10304,7 +14314,25 @@ fn service_worker_container(page_url: &str, base_url: &str) -> Value {
                 Ok(Value::Undefined)
             }),
         ),
-    ])
+    ];
+    pairs.extend(event_handler_props(
+        "message",
+        state.onmessage.clone(),
+        no_after_set(),
+    ));
+    pairs.extend(event_handler_props(
+        "controllerchange",
+        state.oncontrollerchange.clone(),
+        no_after_set(),
+    ));
+    pairs.extend(event_handler_props(
+        "messageerror",
+        state.onmessageerror.clone(),
+        no_after_set(),
+    ));
+    let value = Value::obj(pairs);
+    *state.value.borrow_mut() = value.clone();
+    value
 }
 
 /// Resolve a Cache API request argument (string | Request)
@@ -10379,6 +14407,7 @@ fn cache_object(origin: &str, name: &str, base_url: &str) -> Value {
     let (o6, n6, b6) = bind(origin, name, base_url);
     let (o7, n7, _b7) = bind(origin, name, base_url);
     Value::obj(vec![
+        ("__crabby_type".into(), Value::Str("Cache".into())),
         (
             "match".into(),
             Value::native("match", move |_i, _t, args| {
@@ -10552,6 +14581,7 @@ fn cache_storage_object(origin: &str, base_url: &str) -> Value {
     let (o4, _b4) = bind(origin, base_url);
     let (o5, b5) = bind(origin, base_url);
     Value::obj(vec![
+        ("__crabby_type".into(), Value::Str("CacheStorage".into())),
         (
             "open".into(),
             Value::native("open", move |_i, _t, args| {
@@ -10752,8 +14782,24 @@ impl<'d> Interp<'d> {
                     ),
                 ),
                 ("language".into(), Value::Str("en".into())),
+                (
+                    "languages".into(),
+                    Value::arr(vec![Value::Str("en".into())]),
+                ),
                 ("platform".into(), Value::Str("Crabby".into())),
                 ("onLine".into(), Value::Bool(true)),
+                ("cookieEnabled".into(), Value::Bool(true)),
+                (
+                    "hardwareConcurrency".into(),
+                    Value::Num(
+                        std::thread::available_parallelism()
+                            .map(|n| n.get() as f64)
+                            .unwrap_or(1.0),
+                    ),
+                ),
+                ("maxTouchPoints".into(), Value::Num(0.0)),
+                ("vendor".into(), Value::Str("Crabby".into())),
+                ("product".into(), Value::Str("Gecko".into())),
             ];
             if matches!(self.realm, Realm::Page)
                 && sw::is_secure_context(&self.doc.source_url.clone())
@@ -10771,24 +14817,183 @@ impl<'d> Interp<'d> {
         set(
             "screen",
             Value::obj(vec![
-                ("width".into(), Value::Num(1280.0)),
-                ("height".into(), Value::Num(800.0)),
+                ("width".into(), Value::Num(media_env.width as f64)),
+                ("height".into(), Value::Num(media_env.height as f64)),
+                ("availWidth".into(), Value::Num(media_env.width as f64)),
+                ("availHeight".into(), Value::Num(media_env.height as f64)),
+                ("colorDepth".into(), Value::Num(24.0)),
+                ("pixelDepth".into(), Value::Num(24.0)),
             ]),
         );
-        set(
-            "history",
-            Value::obj(vec![
-                (
-                    "back".into(),
-                    Value::native("back", |_i, _t, _a| Ok(Value::Undefined)),
+        set("scrollX", Value::Num(0.0));
+        set("scrollY", Value::Num(0.0));
+        set("pageXOffset", Value::Num(0.0));
+        set("pageYOffset", Value::Num(0.0));
+        // scrollTo/scrollBy/scroll: numeric (x, y) or options
+        // ({left, top, behavior}) forms. Behavior is accepted;
+        // smooth scrolling applies instantly (no scroll
+        // animation in this engine slice, labeled in docs).
+        fn scroll_args(args: &[Value], current: (f64, f64), relative: bool) -> (f64, f64) {
+            let num = |v: Option<&Value>, fallback: f64| -> f64 {
+                match v {
+                    Some(value) => {
+                        let n = value.to_number();
+                        if n.is_finite() {
+                            n
+                        } else {
+                            0.0
+                        }
+                    }
+                    None => fallback,
+                }
+            };
+            let (x, y) = match args.first() {
+                Some(Value::Object(_)) => {
+                    let opts = args.first().unwrap();
+                    (
+                        num(
+                            object_get_own(opts, "left").as_ref(),
+                            if relative { 0.0 } else { current.0 },
+                        ),
+                        num(
+                            object_get_own(opts, "top").as_ref(),
+                            if relative { 0.0 } else { current.1 },
+                        ),
+                    )
+                }
+                _ => (
+                    num(args.first(), if relative { 0.0 } else { current.0 }),
+                    num(args.get(1), if relative { 0.0 } else { current.1 }),
                 ),
-                (
-                    "forward".into(),
-                    Value::native("forward", |_i, _t, _a| Ok(Value::Undefined)),
-                ),
-                ("length".into(), Value::Num(1.0)),
-            ]),
-        );
+            };
+            if relative {
+                (current.0 + x, current.1 + y)
+            } else {
+                (x, y)
+            }
+        }
+        for (name, relative) in [("scrollTo", false), ("scroll", false), ("scrollBy", true)] {
+            set(
+                name,
+                Value::native(name, move |interp, _t, args| {
+                    let current = *interp.scroll_pos.borrow();
+                    let (x, y) = scroll_args(args, current, relative);
+                    interp.request_scroll_to(x, y);
+                    Ok(Value::Undefined)
+                }),
+            );
+        }
+        {
+            let time_origin = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as f64)
+                .unwrap_or(0.0);
+            let started = self.timeline_epoch;
+            set(
+                "performance",
+                Value::obj(vec![
+                    ("timeOrigin".into(), Value::Num(time_origin)),
+                    (
+                        "now".into(),
+                        Value::native("now", move |_i, _t, _a| {
+                            Ok(Value::Num(started.elapsed().as_secs_f64() * 1000.0))
+                        }),
+                    ),
+                ]),
+            );
+        }
+        {
+            // Session-history state for pushState/replaceState.
+            // The shell owns real back/forward navigation, so
+            // back/forward/go stay no-ops here (labeled), but
+            // push/replace really update location + state and
+            // are same-origin checked.
+            let history_state: Rc<RefCell<(Value, usize)>> =
+                Rc::new(RefCell::new((Value::Null, 1)));
+            let state_getter = history_state.clone();
+            let length_getter = history_state.clone();
+            let push_state = history_state.clone();
+            let replace_state = history_state.clone();
+            let apply_history = |interp: &mut Interp,
+                                 shared: &Rc<RefCell<(Value, usize)>>,
+                                 args: &[Value],
+                                 push: bool|
+             -> JsResult<Value> {
+                let state = args.first().cloned().unwrap_or(Value::Null);
+                // State must be structured-cloneable.
+                let mut memo = HashMap::new();
+                let state = structured_clone(&state, &mut memo, 0)?;
+                if let Some(url_value) = args.get(2) {
+                    if !matches!(url_value, Value::Undefined | Value::Null) {
+                        let raw = url_value.to_js_string();
+                        let current = interp.doc.source_url.clone();
+                        let resolved = resolve_url(&current, &raw).unwrap_or(raw);
+                        let origin_of = |u: &str| {
+                            crate::url::parse_absolute(u)
+                                .map(|p| format!("{}://{}", p.scheme, p.host))
+                        };
+                        if origin_of(&resolved) != origin_of(&current)
+                            && origin_of(&current).is_some()
+                        {
+                            return Err(throw_dom(
+                                "SecurityError",
+                                "pushState/replaceState URL must be same-origin",
+                            ));
+                        }
+                        interp.doc.source_url = resolved.clone();
+                        interp.doc.base_url = resolved;
+                    }
+                }
+                let mut shared = shared.borrow_mut();
+                shared.0 = state;
+                if push {
+                    shared.1 += 1;
+                }
+                Ok(Value::Undefined)
+            };
+            set(
+                "history",
+                Value::obj(vec![
+                    (
+                        "back".into(),
+                        Value::native("back", |_i, _t, _a| Ok(Value::Undefined)),
+                    ),
+                    (
+                        "forward".into(),
+                        Value::native("forward", |_i, _t, _a| Ok(Value::Undefined)),
+                    ),
+                    (
+                        "go".into(),
+                        Value::native("go", |_i, _t, _a| Ok(Value::Undefined)),
+                    ),
+                    (
+                        "__crabby_get_state".into(),
+                        Value::native("state", move |_i, _t, _a| {
+                            Ok(state_getter.borrow().0.clone())
+                        }),
+                    ),
+                    (
+                        "__crabby_get_length".into(),
+                        Value::native("length", move |_i, _t, _a| {
+                            Ok(Value::Num(length_getter.borrow().1 as f64))
+                        }),
+                    ),
+                    ("scrollRestoration".into(), Value::Str("auto".into())),
+                    (
+                        "pushState".into(),
+                        Value::native("pushState", move |interp, _t, args| {
+                            apply_history(interp, &push_state, args, true)
+                        }),
+                    ),
+                    (
+                        "replaceState".into(),
+                        Value::native("replaceState", move |interp, _t, args| {
+                            apply_history(interp, &replace_state, args, false)
+                        }),
+                    ),
+                ]),
+            );
+        }
 
         let console_method = |level: &'static str| {
             Value::native(level, move |interp, _t, args| {
@@ -10890,12 +15095,11 @@ impl<'d> Interp<'d> {
             Value::obj(vec![
                 (
                     "stringify".into(),
-                    Value::native("stringify", |_i, _t, args| {
-                        Ok(args
-                            .first()
-                            .and_then(|v| json_stringify(v, 0))
+                    Value::native("stringify", |_i, _t, args| match args.first() {
+                        Some(v) => Ok(json_stringify(v)?
                             .map(Value::Str)
-                            .unwrap_or(Value::Undefined))
+                            .unwrap_or(Value::Undefined)),
+                        None => Ok(Value::Undefined),
                     }),
                 ),
                 (
@@ -11263,6 +15467,35 @@ impl<'d> Interp<'d> {
         }
         set("Date", ctor_object("Date", Vec::new()));
         set("RegExp", ctor_object("RegExp", Vec::new()));
+        // Messaging (Leap-19), both realms: MessageChannel
+        // ports, BroadcastChannel, structuredClone over the
+        // shared clone graph. `MessagePort` itself is an
+        // illegal constructor, per spec.
+        set("MessageChannel", ctor_object("MessageChannel", Vec::new()));
+        set("MessagePort", ctor_object("MessagePort", Vec::new()));
+        set(
+            "BroadcastChannel",
+            ctor_object("BroadcastChannel", Vec::new()),
+        );
+        set("MessageEvent", ctor_object("MessageEvent", Vec::new()));
+        set(
+            "structuredClone",
+            Value::native("structuredClone", |interp, _t, args| {
+                structured_clone_value(interp, args)
+            }),
+        );
+        set("onmessage", Value::Null);
+        set("onmessageerror", Value::Null);
+        if matches!(self.realm, Realm::Page) {
+            // window.postMessage to this document. A service
+            // worker global scope has no postMessage global.
+            set(
+                "postMessage",
+                Value::native("postMessage", |interp, _t, args| {
+                    window_post_message(interp, args)
+                }),
+            );
+        }
         set("Headers", ctor_object("Headers", Vec::new()));
         set("Response", ctor_object("Response", Vec::new()));
         set("Request", ctor_object("Request", Vec::new()));
@@ -11417,27 +15650,139 @@ impl<'d> Interp<'d> {
                 Ok(Value::Null)
             }),
         );
-        for event_ctor in ["Event", "CustomEvent", "MouseEvent", "KeyboardEvent"] {
+        for event_ctor in [
+            "Event",
+            "CustomEvent",
+            "MouseEvent",
+            "KeyboardEvent",
+            "PointerEvent",
+            "InputEvent",
+            "FocusEvent",
+        ] {
             set(
                 event_ctor,
-                Value::native(event_ctor, |_i, _t, args| {
+                Value::native(event_ctor, move |_i, _t, args| {
                     let event_type = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                    if event_type.is_empty() && args.is_empty() {
+                        return Err(type_error(format!(
+                            "Failed to construct '{event_ctor}': type is required"
+                        )));
+                    }
                     let init = args.get(1).cloned().unwrap_or(Value::Undefined);
-                    let detail = object_get_own(&init, "detail").unwrap_or(Value::Null);
-                    Ok(Value::obj(vec![
+                    let init_bool = |name: &str| {
+                        object_get_own(&init, name)
+                            .map(|v| v.truthy())
+                            .unwrap_or(false)
+                    };
+                    let init_num = |name: &str| {
+                        object_get_own(&init, name)
+                            .map(|v| v.to_number())
+                            .unwrap_or(0.0)
+                    };
+                    let init_str = |name: &str| {
+                        object_get_own(&init, name)
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default()
+                    };
+                    let cancelable = init_bool("cancelable");
+                    let prevented = Rc::new(Cell::new(false));
+                    let prevented_getter = prevented.clone();
+                    let prevented_setter = prevented.clone();
+                    let mut pairs: Vec<(String, Value)> = vec![
                         ("type".into(), Value::Str(event_type)),
-                        ("bubbles".into(), Value::Bool(true)),
-                        ("cancelable".into(), Value::Bool(true)),
-                        ("detail".into(), detail),
+                        ("bubbles".into(), Value::Bool(init_bool("bubbles"))),
+                        ("cancelable".into(), Value::Bool(cancelable)),
+                        ("composed".into(), Value::Bool(init_bool("composed"))),
+                        ("isTrusted".into(), Value::Bool(false)),
+                        ("target".into(), Value::Null),
+                        ("currentTarget".into(), Value::Null),
+                        (
+                            "timeStamp".into(),
+                            Value::Num(
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as f64)
+                                    .unwrap_or(0.0),
+                            ),
+                        ),
+                        (
+                            "__crabby_get_defaultPrevented".into(),
+                            Value::native("defaultPrevented", move |_i, _t, _a| {
+                                Ok(Value::Bool(prevented_getter.get()))
+                            }),
+                        ),
                         (
                             "preventDefault".into(),
-                            Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+                            Value::native("preventDefault", move |_i, _t, _a| {
+                                if cancelable {
+                                    prevented_setter.set(true);
+                                }
+                                Ok(Value::Undefined)
+                            }),
                         ),
                         (
                             "stopPropagation".into(),
                             Value::native("stopPropagation", |_i, _t, _a| Ok(Value::Undefined)),
                         ),
-                    ]))
+                        (
+                            "stopImmediatePropagation".into(),
+                            Value::native("stopImmediatePropagation", |_i, _t, _a| {
+                                Ok(Value::Undefined)
+                            }),
+                        ),
+                        (
+                            "composedPath".into(),
+                            Value::native("composedPath", |_i, _t, _a| Ok(Value::arr(Vec::new()))),
+                        ),
+                    ];
+                    if event_ctor == "CustomEvent" {
+                        pairs.push((
+                            "detail".into(),
+                            object_get_own(&init, "detail").unwrap_or(Value::Null),
+                        ));
+                    }
+                    if matches!(event_ctor, "MouseEvent" | "PointerEvent") {
+                        for name in [
+                            "clientX", "clientY", "pageX", "pageY", "screenX", "screenY",
+                            "offsetX", "offsetY", "button", "buttons",
+                        ] {
+                            pairs.push((name.into(), Value::Num(init_num(name))));
+                        }
+                        for name in ["altKey", "ctrlKey", "metaKey", "shiftKey"] {
+                            pairs.push((name.into(), Value::Bool(init_bool(name))));
+                        }
+                    }
+                    if event_ctor == "PointerEvent" {
+                        pairs.push(("pointerId".into(), Value::Num(init_num("pointerId"))));
+                        pairs.push((
+                            "pointerType".into(),
+                            Value::Str({
+                                let t = init_str("pointerType");
+                                if t.is_empty() {
+                                    "mouse".into()
+                                } else {
+                                    t
+                                }
+                            }),
+                        ));
+                        pairs.push(("isPrimary".into(), Value::Bool(init_bool("isPrimary"))));
+                    }
+                    if event_ctor == "KeyboardEvent" {
+                        for name in ["key", "code"] {
+                            pairs.push((name.into(), Value::Str(init_str(name))));
+                        }
+                        for name in ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat"] {
+                            pairs.push((name.into(), Value::Bool(init_bool(name))));
+                        }
+                    }
+                    if event_ctor == "InputEvent" {
+                        pairs.push((
+                            "data".into(),
+                            object_get_own(&init, "data").unwrap_or(Value::Null),
+                        ));
+                        pairs.push(("inputType".into(), Value::Str(init_str("inputType"))));
+                    }
+                    Ok(Value::obj(pairs))
                 }),
             );
         }
@@ -11446,10 +15791,14 @@ impl<'d> Interp<'d> {
             Value::native("fetch", |interp, _t, args| {
                 // Synchronous fetch (labeled): the engine fetch is
                 // blocking, so the promise is already settled.
-                // Init is real: method/headers/body/redirect.
-                // `credentials`/`mode`/`signal` are accepted and
-                // ignored (cookies follow the jar's SameSite and
-                // third-party rules; no AbortSignal yet).
+                // Init is real: method/headers/body/redirect/
+                // credentials/mode, with CSP connect-src, mixed
+                // content, and CORS (preflight, actual-response
+                // check, exposed-header filtering) enforced.
+                // `signal` is real: an
+                // already-aborted signal rejects with its
+                // reason before any request; the synchronous
+                // fetch cannot be aborted mid-flight (labeled).
                 let reject = |message: String| {
                     Ok(rejected_promise(Value::obj(vec![
                         ("name".into(), Value::Str("TypeError".into())),
@@ -11474,6 +15823,16 @@ impl<'d> Interp<'d> {
                     resolve_url(&interp.doc.base_url.clone(), &raw).unwrap_or_else(|| raw.clone());
                 let init = args.get(1).cloned().unwrap_or(Value::Undefined);
                 let init_prop = |name: &str| object_get_own(&init, name);
+                if let Some(signal) = init_prop("signal") {
+                    if !matches!(signal, Value::Undefined | Value::Null) {
+                        if abort_state(&signal).is_none() {
+                            return reject("fetch: signal is not an AbortSignal".into());
+                        }
+                        if signal_aborted(&signal) {
+                            return Ok(rejected_promise(signal_reason(&signal)));
+                        }
+                    }
+                }
                 let method = init_prop("method")
                     .map(|v| v.to_js_string())
                     .or_else(|| {
@@ -11550,9 +15909,21 @@ impl<'d> Interp<'d> {
                         _ => match &body_value {
                             Value::Undefined | Value::Null => {}
                             other => {
-                                body = other.to_js_string().into_bytes();
-                                content_type = Some("text/plain;charset=UTF-8".into());
-                                has_body = true;
+                                if let Some(bytes) = view_bytes(other) {
+                                    // Blob/File/typed-array/
+                                    // ArrayBuffer/DataView body:
+                                    // real bytes; a Blob's type
+                                    // becomes the Content-Type.
+                                    body = bytes;
+                                    content_type = object_get_own(other, "__crabby_blob_type")
+                                        .map(|v| v.to_js_string())
+                                        .filter(|t| !t.is_empty());
+                                    has_body = true;
+                                } else {
+                                    body = other.to_js_string().into_bytes();
+                                    content_type = Some("text/plain;charset=UTF-8".into());
+                                    has_body = true;
+                                }
                             }
                         },
                     }
@@ -11588,24 +15959,636 @@ impl<'d> Interp<'d> {
                     Some("error") => RedirectMode::Error,
                     _ => RedirectMode::Follow,
                 };
+                let credentials = match init_prop("credentials")
+                    .map(|v| v.to_js_string())
+                    .as_deref()
+                {
+                    None | Some("same-origin") => CredentialsMode::SameOrigin,
+                    Some("include") => CredentialsMode::Include,
+                    Some("omit") => CredentialsMode::Omit,
+                    Some(other) => {
+                        return reject(format!("fetch: invalid credentials mode {other}"))
+                    }
+                };
+                // referrer / referrerPolicy: init wins over a
+                // Request argument; defaults are the document
+                // URL under the document's policy. "" (or
+                // "about:client" resolving to the document)
+                // per fetch spec: empty suppresses, about:client
+                // means the client document. A referrer that is
+                // not same-origin with the document (and not
+                // about:client) is a TypeError, as in browsers.
+                let document_url_early = interp.doc.source_url.clone();
+                let referrer_init = init_prop("referrer")
+                    .map(|v| v.to_js_string())
+                    .or_else(|| {
+                        request_arg
+                            .and_then(|req| object_get_own(req, "referrer"))
+                            .map(|v| v.to_js_string())
+                    });
+                let referrer_url = match referrer_init.as_deref() {
+                    None | Some("about:client") => Some(document_url_early.clone()),
+                    Some("") => Some(String::new()),
+                    Some(raw) => {
+                        let resolved = resolve_url(&document_url_early, raw)
+                            .unwrap_or_else(|| raw.to_string());
+                        if crate::web_security::is_cross_origin(
+                            &document_url_early,
+                            &resolved,
+                        ) {
+                            return reject(format!(
+                                "fetch: referrer {resolved} is not same-origin with the document"
+                            ));
+                        }
+                        Some(resolved)
+                    }
+                };
+                let referrer_policy = match init_prop("referrerPolicy")
+                    .map(|v| v.to_js_string())
+                    .or_else(|| {
+                        request_arg
+                            .and_then(|req| object_get_own(req, "referrerPolicy"))
+                            .map(|v| v.to_js_string())
+                    })
+                    .as_deref()
+                {
+                    None | Some("") => interp.doc.referrer_policy,
+                    Some(raw) => match ReferrerPolicy::parse_token(raw) {
+                        Some(policy) => policy,
+                        None => {
+                            return reject(format!(
+                                "fetch: invalid referrerPolicy {raw}"
+                            ))
+                        }
+                    },
+                };
+                let mode = init_prop("mode")
+                    .map(|v| v.to_js_string())
+                    .unwrap_or_else(|| "cors".into());
+                if !matches!(mode.as_str(), "cors" | "same-origin" | "no-cors" | "navigate") {
+                    return reject(format!("fetch: invalid mode {mode}"));
+                }
+                let document_url = interp.doc.source_url.clone();
+                // CSP connect-src + mixed content first: a
+                // blocked load never reaches the network.
+                let url = hsts_upgraded_url(&url);
+                let url = match interp.doc.csp.check_load(
+                    ResourceKind::Connect,
+                    &document_url,
+                    &url,
+                    None,
+                ) {
+                    Ok(url) => url,
+                    Err(e) => return reject(e),
+                };
+                let cross_origin =
+                    crate::web_security::is_cross_origin(&document_url, &url);
+                if cross_origin && mode == "same-origin" {
+                    return reject(format!(
+                        "fetch: mode same-origin forbids cross-origin request to {url}"
+                    ));
+                }
+                let origin = crate::web_security::origin_of(&document_url)
+                    .unwrap_or_else(|| "null".into());
+                let credentialed = credentials == CredentialsMode::Include;
+                if cross_origin && mode == "cors" {
+                    // CORS preflight for non-simple requests.
+                    // No preflight cache (correct, just slower;
+                    // labeled in web_security).
+                    let request_headers =
+                        crate::web_security::non_safelisted_headers(
+                            &headers,
+                            content_type.as_deref(),
+                        );
+                    if crate::web_security::needs_preflight(
+                        &method,
+                        &headers,
+                        content_type.as_deref(),
+                    ) {
+                        let mut preflight_headers = vec![(
+                            "access-control-request-method".into(),
+                            method.clone(),
+                        )];
+                        if !request_headers.is_empty() {
+                            preflight_headers.push((
+                                "access-control-request-headers".into(),
+                                request_headers.join(", "),
+                            ));
+                        }
+                        let preflight = HttpRequest {
+                            method: "OPTIONS".into(),
+                            content_type: None,
+                            body: Vec::new(),
+                            headers: preflight_headers,
+                            redirect: RedirectMode::Error,
+                            origin: Some(origin.clone()),
+                            credentials: CredentialsMode::Omit,
+                            referrer_url: referrer_url.clone(),
+                            referrer_policy: Some(referrer_policy),
+                        };
+                        match fetch_api(&url, &document_url, &preflight) {
+                            Ok(fetched) if (200..300).contains(&fetched.status) => {
+                                if let Err(e) =
+                                    crate::web_security::check_preflight_response(
+                                        &fetched.headers,
+                                        &origin,
+                                        credentialed,
+                                        &method,
+                                        &request_headers,
+                                    )
+                                {
+                                    return reject(e);
+                                }
+                            }
+                            Ok(fetched) => {
+                                return reject(format!(
+                                    "CORS preflight blocked: OPTIONS returned HTTP {}",
+                                    fetched.status
+                                ))
+                            }
+                            Err(e) => {
+                                return reject(format!("CORS preflight failed: {e}"))
+                            }
+                        }
+                    }
+                }
                 let request = HttpRequest {
-                    method,
+                    method: method.clone(),
                     content_type,
                     body,
                     headers,
                     redirect,
+                    // Origin goes on cross-origin requests and
+                    // same-origin non-GET/HEAD, as in browsers.
+                    origin: if cross_origin
+                        || !matches!(method.as_str(), "GET" | "HEAD")
+                    {
+                        Some(origin.clone())
+                    } else {
+                        None
+                    },
+                    credentials,
+                    referrer_url,
+                    referrer_policy: Some(referrer_policy),
                 };
-                match fetch_api(&url, &interp.doc.source_url.clone(), &request) {
-                    Ok(fetched) => Ok(resolved_promise(response_object(
-                        fetched.status,
-                        fetched.status_text.clone(),
-                        fetched.final_url.clone(),
-                        fetched.final_url != url,
-                        fetched.headers.clone(),
-                        fetched.body.clone(),
-                    ))),
+                match fetch_api(&url, &document_url, &request) {
+                    Ok(fetched) => {
+                        if cross_origin && mode == "no-cors" {
+                            // Opaque response: script may not
+                            // read status, headers, or body.
+                            return Ok(resolved_promise(response_object(
+                                0,
+                                String::new(),
+                                fetched.final_url.clone(),
+                                false,
+                                Vec::new(),
+                                String::new(),
+                            )));
+                        }
+                        if cross_origin && mode == "cors" {
+                            if let Err(e) =
+                                crate::web_security::check_actual_response(
+                                    &fetched.headers,
+                                    &origin,
+                                    credentialed,
+                                )
+                            {
+                                return reject(e);
+                            }
+                            let visible = crate::web_security::filter_exposed_headers(
+                                fetched.headers.clone(),
+                                credentialed,
+                            );
+                            return Ok(resolved_promise(response_object(
+                                fetched.status,
+                                fetched.status_text.clone(),
+                                fetched.final_url.clone(),
+                                fetched.final_url != url,
+                                visible,
+                                fetched.body.clone(),
+                            )));
+                        }
+                        Ok(resolved_promise(response_object(
+                            fetched.status,
+                            fetched.status_text.clone(),
+                            fetched.final_url.clone(),
+                            fetched.final_url != url,
+                            fetched.headers.clone(),
+                            fetched.body.clone(),
+                        )))
+                    }
                     Err(e) => reject(e.to_string()),
                 }
+            }),
+        );
+
+        // Byte/text web platform APIs (see webapi_prop and
+        // crate::webapi): atob/btoa, TextEncoder/TextDecoder,
+        // ArrayBuffer + typed arrays + DataView, Blob/File,
+        // AbortController/AbortSignal, DOMException,
+        // structuredClone, crypto.
+        set(
+            "atob",
+            Value::native("atob", |_i, _t, args| {
+                let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                crate::webapi::atob(&text)
+                    .map(Value::Str)
+                    .map_err(|e| throw_dom("InvalidCharacterError", &e))
+            }),
+        );
+        set(
+            "btoa",
+            Value::native("btoa", |_i, _t, args| {
+                let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                crate::webapi::btoa(&text)
+                    .map(Value::Str)
+                    .map_err(|e| throw_dom("InvalidCharacterError", &e))
+            }),
+        );
+        // Same transfer-aware implementation as the global
+        // registration (structured_clone_value); this install
+        // runs later and would otherwise shadow it with a
+        // transfer-ignoring clone.
+        set(
+            "structuredClone",
+            Value::native("structuredClone", |interp, _t, args| {
+                structured_clone_value(interp, args)
+            }),
+        );
+        set("crypto", crypto_object());
+        // CSS namespace: escape/supports share the engine's
+        // cascade knowledge, so script agrees with @supports.
+        set(
+            "CSS",
+            Value::obj(vec![
+                (
+                    "escape".into(),
+                    Value::native("escape", |_i, _t, args| {
+                        let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        Ok(Value::Str(crate::engine::css_escape(&text)))
+                    }),
+                ),
+                (
+                    "supports".into(),
+                    Value::native("supports", |_i, _t, args| {
+                        let first = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        let value = args.get(1).map(|v| v.to_js_string());
+                        Ok(Value::Bool(crate::engine::css_supports(
+                            &first,
+                            value.as_deref(),
+                        )))
+                    }),
+                ),
+            ]),
+        );
+        set(
+            "reportError",
+            Value::native("reportError", |interp, _t, args| {
+                // Surfaced on the console channel the shell
+                // shows; no window error-event dispatch yet.
+                let value = args.first().cloned().unwrap_or(Value::Undefined);
+                interp
+                    .console
+                    .push(format!("error: {}", value.to_js_string()));
+                Ok(Value::Undefined)
+            }),
+        );
+        set(
+            "ArrayBuffer",
+            ctor_object(
+                "ArrayBuffer",
+                vec![(
+                    "isView".into(),
+                    Value::native("isView", |_i, _t, args| {
+                        let value = args.first().cloned().unwrap_or(Value::Undefined);
+                        Ok(Value::Bool(
+                            typed_parts(&value).is_some()
+                                || webapi_type(&value).as_deref() == Some("DataView"),
+                        ))
+                    }),
+                )],
+            ),
+        );
+        for kind in TypedKind::ALL {
+            let from_kind = kind;
+            let of_kind = kind;
+            set(
+                kind.name(),
+                ctor_object(
+                    kind.name(),
+                    vec![
+                        (
+                            "BYTES_PER_ELEMENT".into(),
+                            Value::Num(kind.bytes_per_element() as f64),
+                        ),
+                        (
+                            "from".into(),
+                            Value::native("from", move |interp, _t, args| {
+                                let source = args.first().cloned().unwrap_or(Value::Undefined);
+                                let map_fn = args.get(1).cloned();
+                                let mut values: Vec<f64> = if let Some(vals) = typed_values(&source)
+                                {
+                                    vals
+                                } else {
+                                    match iterable_items(&source) {
+                                        Ok(items) => items.iter().map(|v| v.to_number()).collect(),
+                                        Err(_) => {
+                                            let len = object_get_own(&source, "length")
+                                                .map(|v| v.to_number())
+                                                .unwrap_or(0.0);
+                                            let len = if len.is_finite() && len > 0.0 {
+                                                len as usize
+                                            } else {
+                                                0
+                                            };
+                                            (0..len)
+                                                .map(|i| {
+                                                    object_get_own(&source, &i.to_string())
+                                                        .map(|v| v.to_number())
+                                                        .unwrap_or(0.0)
+                                                })
+                                                .collect()
+                                        }
+                                    }
+                                };
+                                if let Some(map_fn) = &map_fn {
+                                    if is_callable(map_fn) {
+                                        let this_arg =
+                                            args.get(2).cloned().unwrap_or(Value::Undefined);
+                                        let mut mapped = Vec::with_capacity(values.len());
+                                        for (i, value) in values.into_iter().enumerate() {
+                                            mapped.push(
+                                                interp
+                                                    .call_value(
+                                                        map_fn,
+                                                        this_arg.clone(),
+                                                        &[Value::Num(value), Value::Num(i as f64)],
+                                                    )?
+                                                    .to_number(),
+                                            );
+                                        }
+                                        values = mapped;
+                                    }
+                                }
+                                check_webapi_len(values.len() * from_kind.bytes_per_element())?;
+                                let mut bytes = Vec::new();
+                                for value in &values {
+                                    bytes.extend_from_slice(&from_kind.write_le(*value));
+                                }
+                                Ok(make_typed(
+                                    from_kind,
+                                    make_array_buffer(bytes),
+                                    0,
+                                    values.len(),
+                                ))
+                            }),
+                        ),
+                        (
+                            "of".into(),
+                            Value::native("of", move |_i, _t, args| {
+                                let values: Vec<f64> = args.iter().map(|v| v.to_number()).collect();
+                                let mut bytes = Vec::new();
+                                for value in &values {
+                                    bytes.extend_from_slice(&of_kind.write_le(*value));
+                                }
+                                Ok(make_typed(
+                                    of_kind,
+                                    make_array_buffer(bytes),
+                                    0,
+                                    values.len(),
+                                ))
+                            }),
+                        ),
+                    ],
+                ),
+            );
+        }
+        for ctor_name in [
+            "DataView",
+            "Blob",
+            "File",
+            "TextEncoder",
+            "TextDecoder",
+            "AbortController",
+            "DOMException",
+            "URLPattern",
+            "FileReader",
+        ] {
+            set(ctor_name, ctor_object(ctor_name, Vec::new()));
+        }
+        set(
+            "AbortSignal",
+            ctor_object(
+                "AbortSignal",
+                vec![
+                    (
+                        "abort".into(),
+                        Value::native("abort", |_i, _t, args| {
+                            let signal = make_abort_signal();
+                            if let Some(state) = abort_state(&signal) {
+                                object_set_own(&state, "aborted", Value::Bool(true));
+                                object_set_own(
+                                    &state,
+                                    "reason",
+                                    match args.first() {
+                                        None | Some(Value::Undefined) => default_abort_reason(),
+                                        Some(v) => v.clone(),
+                                    },
+                                );
+                            }
+                            Ok(signal)
+                        }),
+                    ),
+                    (
+                        "timeout".into(),
+                        Value::native("timeout", |interp, _t, args| {
+                            // Timers drain after load in this
+                            // subset, so the timeout fires then
+                            // regardless of the requested delay
+                            // (labeled); the reason is a real
+                            // TimeoutError.
+                            let _ms = args.first().map(|v| v.to_number()).unwrap_or(0.0);
+                            let signal = make_abort_signal();
+                            let timer_signal = signal.clone();
+                            interp.timers.push(Value::native(
+                                "abortTimeout",
+                                move |interp, _t, _a| {
+                                    fire_abort(
+                                        interp,
+                                        &timer_signal,
+                                        dom_exception("TimeoutError", "signal timed out"),
+                                    );
+                                    Ok(Value::Undefined)
+                                },
+                            ));
+                            Ok(signal)
+                        }),
+                    ),
+                    (
+                        "any".into(),
+                        Value::native("any", |interp, _t, args| {
+                            let signal = make_abort_signal();
+                            let inputs = args.first().cloned().unwrap_or(Value::Undefined);
+                            for input in iterable_items(&inputs)? {
+                                if abort_state(&input).is_none() {
+                                    return Err(type_error(
+                                        "AbortSignal.any: input is not an AbortSignal".into(),
+                                    ));
+                                }
+                                if signal_aborted(&input) {
+                                    fire_abort(interp, &signal, signal_reason(&input));
+                                    return Ok(signal);
+                                }
+                                // Follow the input: an internal
+                                // abort listener forwards its
+                                // reason when it fires.
+                                let target = signal.clone();
+                                let source = input.clone();
+                                if let Some(state) = abort_state(&input) {
+                                    if let Some(Value::Array(listeners)) =
+                                        &object_get_own(&state, "listeners")
+                                    {
+                                        listeners.borrow_mut().push(Value::arr(vec![
+                                            Value::Str("abort".into()),
+                                            Value::native("abortAny", move |interp, _t, _a| {
+                                                fire_abort(interp, &target, signal_reason(&source));
+                                                Ok(Value::Undefined)
+                                            }),
+                                        ]));
+                                    }
+                                }
+                            }
+                            Ok(signal)
+                        }),
+                    ),
+                ],
+            ),
+        );
+        if matches!(self.realm, Realm::Page) {
+            // Web Animations API constructors (Leap-22).
+            // AnimationEffect/AnimationTimeline are abstract:
+            // feature detection sees them, construction throws
+            // like browsers.
+            for name in [
+                "Animation",
+                "KeyframeEffect",
+                "AnimationEffect",
+                "AnimationTimeline",
+                "DocumentTimeline",
+            ] {
+                set(name, ctor_object(name, Vec::new()));
+            }
+        }
+        set(
+            "getComputedStyle",
+            Value::native("getComputedStyle", |interp, _t, args| {
+                // The real cascade: author sheets (specificity,
+                // order, !important tiers), inline style,
+                // inheritance and custom properties, computed
+                // by the same engine code layout uses. Only
+                // modeled properties serialize; an unmodeled
+                // property reads "" via getPropertyValue and
+                // undefined via camelCase, never a fabricated
+                // initial value. The returned object is a
+                // snapshot (browsers return a live object;
+                // re-call after mutating styles).
+                let target = args.first().cloned().unwrap_or(Value::Undefined);
+                let pseudo = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
+                let pseudo = pseudo.trim().trim_start_matches(':').to_ascii_lowercase();
+                let computed = match &target {
+                    Value::Element(path) => {
+                        if pseudo.is_empty() {
+                            crate::engine::computed_style_at(&interp.doc, path)
+                        } else if pseudo == "before" || pseudo == "after" {
+                            crate::engine::pseudo_computed_style_at(&interp.doc, path, &pseudo)
+                        } else {
+                            // Unknown pseudo-element: browsers
+                            // throw; a labeled error beats
+                            // silently returning element style.
+                            return Err(type_error(format!(
+                                "getComputedStyle: unsupported pseudo-element '::{pseudo}'"
+                            )));
+                        }
+                    }
+                    Value::Detached(index) => interp
+                        .detached
+                        .get(*index)
+                        .map(crate::engine::computed_style_detached),
+                    _ => None,
+                };
+                let Some((style, parent)) = computed else {
+                    return Err(type_error(
+                        "getComputedStyle: argument is not an element".into(),
+                    ));
+                };
+                let decls = crate::engine::serialize_computed_style(&style, &parent);
+                let mut pairs: Vec<(String, Value)> = Vec::new();
+                for (name, value) in &decls {
+                    if !name.starts_with("--") {
+                        pairs.push((kebab_to_camel(name), Value::Str(value.clone())));
+                    }
+                }
+                // cssFloat aliases float.
+                if let Some((_, value)) = decls.iter().find(|(k, _)| k == "float") {
+                    pairs.push(("cssFloat".into(), Value::Str(value.clone())));
+                }
+                for (index, (name, _)) in decls.iter().enumerate() {
+                    pairs.push((index.to_string(), Value::Str(name.clone())));
+                }
+                pairs.push(("length".into(), Value::Num(decls.len() as f64)));
+                pairs.push(("parentRule".into(), Value::Null));
+                let lookup = decls.clone();
+                pairs.push((
+                    "getPropertyValue".into(),
+                    Value::native("getPropertyValue", move |_i, _t, args| {
+                        let name = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        let name = if name.starts_with("--") {
+                            name
+                        } else {
+                            name.to_ascii_lowercase()
+                        };
+                        Ok(Value::Str(
+                            lookup
+                                .iter()
+                                .find(|(k, _)| *k == name)
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default(),
+                        ))
+                    }),
+                ));
+                pairs.push((
+                    "getPropertyPriority".into(),
+                    Value::native("getPropertyPriority", |_i, _t, _a| {
+                        // Computed style has no priorities.
+                        Ok(Value::Str(String::new()))
+                    }),
+                ));
+                let items = decls.clone();
+                pairs.push((
+                    "item".into(),
+                    Value::native("item", move |_i, _t, args| {
+                        let index = args.first().map(|v| v.to_number()).unwrap_or(-1.0);
+                        Ok(Value::Str(if index >= 0.0 {
+                            items
+                                .get(index as usize)
+                                .map(|(k, _)| k.clone())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        }))
+                    }),
+                ));
+                pairs.push((
+                    "cssText".into(),
+                    Value::Str(
+                        decls
+                            .iter()
+                            .map(|(k, v)| format!("{k}: {v};"))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                ));
+                Ok(Value::obj(pairs))
             }),
         );
         // Web Storage: localStorage persists per origin via
@@ -11644,6 +16627,7 @@ impl<'d> Interp<'d> {
             set(
                 "clients",
                 Value::obj(vec![
+                    ("__crabby_type".into(), Value::Str("Clients".into())),
                     (
                         "matchAll".into(),
                         Value::native("matchAll", move |_i, _t, args| {
@@ -11705,10 +16689,29 @@ impl<'d> Interp<'d> {
                 "skipWaiting",
                 Value::native("skipWaiting", |interp, _t, _a| {
                     interp.sw_skip_waiting = true;
-                    // A waiting worker promoting itself.
+                    // A waiting worker promoting itself
+                    // (Leap-19): `activating` fires queued,
+                    // and the `activate` event dispatches at
+                    // the next checkpoint -- it cannot run
+                    // re-entrantly inside this dispatch, and
+                    // the retained realm (with its ports)
+                    // carries over to it.
                     if let Realm::Worker { scope, .. } = interp.realm.clone() {
-                        if sw::sw_promote_waiting(&scope) {
-                            sw::sw_activate_succeeded(&scope);
+                        let before = sw::sw_registration_by_scope(&scope);
+                        if let Some(waiting) = before.as_ref().and_then(|reg| reg.waiting.clone()) {
+                            if sw::sw_promote_waiting(&scope) {
+                                fire_statechange(&mut None, &scope, &waiting, "activating");
+                                refresh_registration_facade(&scope);
+                                PENDING_ACTIVATES.with(|pending| {
+                                    pending.borrow_mut().push(PendingActivate {
+                                        scope: scope.clone(),
+                                        old_active: before
+                                            .as_ref()
+                                            .and_then(|reg| reg.active.clone()),
+                                        new_worker: waiting,
+                                    })
+                                });
+                            }
                         }
                     }
                     Ok(resolved_promise(Value::Undefined))
@@ -11725,6 +16728,13 @@ impl<'d> Interp<'d> {
                                 "importScripts: {raw} is not a loadable URL"
                             )));
                         };
+                        // Service-worker imports must be
+                        // same-origin with the worker script.
+                        if crate::web_security::is_cross_origin(&import_base, &url) {
+                            return Err(type_error(format!(
+                                "importScripts: {url} is cross-origin; service worker imports must be same-origin"
+                            )));
+                        }
                         let fetched = fetch_worker_script(&url, &import_base).map_err(|e| {
                             throw_error("NetworkError", format!("importScripts {url} failed: {e}"))
                         })?;
@@ -11732,6 +16742,14 @@ impl<'d> Interp<'d> {
                             return Err(throw_error(
                                 "NetworkError",
                                 format!("importScripts {url} returned HTTP {}", fetched.status),
+                            ));
+                        }
+                        if let Some(reason) =
+                            nosniff_block(&fetched.headers, NosniffKind::Script)
+                        {
+                            return Err(throw_error(
+                                "NetworkError",
+                                format!("importScripts {url}: {reason}"),
                             ));
                         }
                         interp
@@ -11755,6 +16773,7 @@ impl<'d> Interp<'d> {
                 "prompt",
                 "localStorage",
                 "sessionStorage",
+                "postMessage",
             ] {
                 self.globals.remove(name);
             }
@@ -11806,6 +16825,7 @@ fn storage_object(
         keys,
     );
     Value::obj(vec![
+        ("__crabby_type".into(), Value::Str("Storage".into())),
         (
             "getItem".into(),
             Value::native("getItem", move |_i, _t, args| {
@@ -11914,6 +16934,19 @@ fn make_session_storage(
 }
 
 fn object_keys(value: Option<&Value>) -> Vec<String> {
+    if let Some(values) = value.and_then(typed_values) {
+        let mut keys: Vec<String> = (0..values.len()).map(|i| i.to_string()).collect();
+        if let Some(Value::Object(pairs)) = value {
+            keys.extend(
+                pairs
+                    .borrow()
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .filter(|k| !k.starts_with("__crabby")),
+            );
+        }
+        return keys;
+    }
     match value {
         Some(Value::Object(pairs)) => pairs
             .borrow()
@@ -11936,6 +16969,9 @@ fn object_keys(value: Option<&Value>) -> Vec<String> {
 }
 
 fn object_values(value: Option<&Value>) -> Vec<Value> {
+    if let Some(values) = value.and_then(typed_values) {
+        return values.into_iter().map(Value::Num).collect();
+    }
     match value {
         Some(Value::Object(pairs)) => pairs
             .borrow()
@@ -12023,6 +17059,8 @@ pub struct ScriptReport {
     /// `location.href = ...` target, if a script asked to navigate.
     /// The shell decides whether to follow it.
     pub navigation: Option<String>,
+    /// Programmatic scroll asked for during load, if any.
+    pub scroll_request: Option<ScrollRequest>,
 }
 
 impl ScriptReport {
@@ -12051,6 +17089,9 @@ struct ScriptTag {
     src: Option<String>,
     code: String,
     type_attr: String,
+    nonce: Option<String>,
+    integrity: Option<String>,
+    referrer_policy: Option<ReferrerPolicy>,
 }
 
 fn collect_scripts(el: &Element, out: &mut Vec<ScriptTag>) {
@@ -12059,6 +17100,9 @@ fn collect_scripts(el: &Element, out: &mut Vec<ScriptTag>) {
             src: el.attr("src").map(|s| s.to_string()),
             code: el.text_content(),
             type_attr: el.attr("type").unwrap_or("").trim().to_ascii_lowercase(),
+            nonce: el.attr("nonce").map(|s| s.to_string()),
+            integrity: el.attr("integrity").map(|s| s.to_string()),
+            referrer_policy: element_referrer_policy(el),
         });
     }
     for child in &el.children {
@@ -12113,6 +17157,16 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                     continue;
                 }
             }
+            // CSP sandbox without allow-scripts: no script in
+            // the document runs at all.
+            if !interp.doc.csp.scripts_allowed() {
+                report.skipped += 1;
+                report.errors.push(
+                    "Content Security Policy sandbox blocked script execution (no allow-scripts)"
+                        .into(),
+                );
+                continue;
+            }
             if is_module {
                 module_index += 1;
                 let result = match &script.src {
@@ -12123,11 +17177,24 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                         // ./ or a URL).
                         let base = interp.doc.base_url.clone();
                         match resolve_url(&base, src) {
-                            Some(url) => interp.load_module(&url, &base).map(|_| ()),
+                            Some(url) => interp
+                                .load_module_with_nonce(&url, &base, script.nonce.as_deref())
+                                .map(|_| ()),
                             None => Err(format!("module src {src} is not a loadable URL")),
                         }
                     }
                     None => {
+                        if !interp.doc.csp.allows_inline(
+                            ResourceKind::ScriptElem,
+                            script.nonce.as_deref(),
+                            &script.code,
+                        ) {
+                            report.skipped += 1;
+                            report.errors.push(
+                                "Content Security Policy blocked inline module script".into(),
+                            );
+                            continue;
+                        }
                         if script.code.len() > MAX_SCRIPT_BYTES {
                             report.skipped += 1;
                             continue;
@@ -12160,8 +17227,49 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                             .push(format!("script src {src} is not a loadable URL"));
                         continue;
                     };
-                    match fetch_subresource_from(&url, &interp.doc.source_url.clone()) {
-                        Ok(fetched) if fetched.body.len() <= MAX_SCRIPT_BYTES => fetched.body,
+                    // CSP script-src + mixed content gate the
+                    // fetch itself; SRI gates execution.
+                    let url = hsts_upgraded_url(&url);
+                    let url = match interp.doc.csp.check_load(
+                        ResourceKind::ScriptElem,
+                        &interp.doc.source_url.clone(),
+                        &url,
+                        script.nonce.as_deref(),
+                    ) {
+                        Ok(url) => url,
+                        Err(e) => {
+                            report.skipped += 1;
+                            report.errors.push(e);
+                            continue;
+                        }
+                    };
+                    let policy =
+                        script.referrer_policy.unwrap_or(interp.doc.referrer_policy);
+                    match fetch_subresource_with_referrer(
+                        &url,
+                        &interp.doc.source_url.clone(),
+                        policy,
+                    ) {
+                        Ok(fetched) if fetched.body.len() <= MAX_SCRIPT_BYTES => {
+                            if let Some(reason) =
+                                nosniff_block(&fetched.headers, NosniffKind::Script)
+                            {
+                                report.skipped += 1;
+                                report.errors.push(format!("script {url}: {reason}"));
+                                continue;
+                            }
+                            if let Some(integrity) = &script.integrity {
+                                if let Err(e) = crate::web_security::verify_integrity(
+                                    integrity,
+                                    &fetched.bytes,
+                                ) {
+                                    report.skipped += 1;
+                                    report.errors.push(format!("script {url}: {e}"));
+                                    continue;
+                                }
+                            }
+                            fetched.body
+                        }
                         Ok(_) => {
                             report.skipped += 1;
                             continue;
@@ -12173,7 +17281,20 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                         }
                     }
                 }
-                None => script.code.clone(),
+                None => {
+                    if !interp.doc.csp.allows_inline(
+                        ResourceKind::ScriptElem,
+                        script.nonce.as_deref(),
+                        &script.code,
+                    ) {
+                        report.skipped += 1;
+                        report
+                            .errors
+                            .push("Content Security Policy blocked inline script".into());
+                        continue;
+                    }
+                    script.code.clone()
+                }
             };
             if code.len() > MAX_SCRIPT_BYTES {
                 report.skipped += 1;
@@ -12198,6 +17319,7 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
     report.alert_messages = interp.alerts.clone();
     report.listeners = interp.listener_count();
     report.navigation = interp.navigation.clone();
+    report.scroll_request = interp.scroll_request.clone();
     let runtime = interp.into_runtime();
 
     // Reflect script effects: title element, new <style> blocks,
@@ -12235,8 +17357,23 @@ pub fn dispatch_page_event(
     key: Option<&str>,
     value: Option<&str>,
 ) -> (DispatchOutcome, PageRuntime) {
+    dispatch_page_event_detailed(doc, runtime, target, event_type, key, value, &[])
+}
+
+/// [`dispatch_page_event`] with extra event-object fields
+/// (Leap-21: `animationName`/`propertyName`/`elapsedTime`/
+/// `pseudoElement` for animation/transition events).
+pub fn dispatch_page_event_detailed(
+    doc: &mut Document,
+    runtime: PageRuntime,
+    target: Option<&[usize]>,
+    event_type: &str,
+    key: Option<&str>,
+    value: Option<&str>,
+    detail: &[(String, EventDetailValue)],
+) -> (DispatchOutcome, PageRuntime) {
     let mut interp = Interp::with_runtime(doc, runtime);
-    let outcome = interp.dispatch_event(target, event_type, key, value);
+    let outcome = interp.dispatch_event_detailed(target, event_type, key, value, detail);
     // Reflect script effects on title/styles like load does.
     if let Some(title_el) = interp.doc.root.find_first("title") {
         let title = collapse_ws(&title_el.text_content());
@@ -12248,7 +17385,3379 @@ pub fn dispatch_page_event(
     (outcome, runtime)
 }
 
+// ---------------------------------------------------------- web platform byte/text APIs
+//
+// `atob`/`btoa`, `TextEncoder`/`TextDecoder`, `ArrayBuffer`,
+// the numeric typed arrays, `DataView`, `Blob`/`File`,
+// `AbortController`/`AbortSignal`, `DOMException`,
+// `structuredClone` and `crypto` (getRandomValues,
+// randomUUID, subtle.digest SHA-256). Pure rules live in
+// `crate::webapi`; here values are plain objects carrying a
+// `__crabby_webapi` type marker plus hidden storage, the
+// same marker pattern as the entry lists. Dynamic properties
+// (length, indices, size, aborted, ...) and methods are
+// served from `webapi_prop` so they never appear as own
+// enumerable properties; script-assigned custom properties
+// still work through the ordinary object path.
+//
+// Honest limits: no BigInt typed arrays (no BigInt in the
+// subset), no resizable/detachable ArrayBuffers, no
+// Blob.stream(), subtle is digest-only, TextDecoder labels
+// outside utf-8/utf-16le/utf-16be/windows-1252 throw
+// RangeError like unknown labels, and fetch abort is checked
+// before the synchronous request (there is no in-flight
+// request to cancel).
+
+use crate::webapi::{DataViewKind, Encoding, TypedKind};
+
+fn webapi_type(value: &Value) -> Option<String> {
+    match &object_get_own(value, "__crabby_webapi") {
+        Some(Value::Str(name)) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+fn dom_exception(name: &str, message: &str) -> Value {
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("DOMException".into())),
+        ("name".into(), Value::Str(name.into())),
+        ("message".into(), Value::Str(message.into())),
+    ])
+}
+
+fn throw_dom(name: &str, message: &str) -> Flow {
+    Flow::Throw(dom_exception(name, message))
+}
+
+fn check_webapi_len(len: usize) -> JsResult<()> {
+    if len > crate::webapi::MAX_WEBAPI_BYTES {
+        return Err(throw_error(
+            "RangeError",
+            "byte length exceeds the Crabby JS subset cap".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn bytes_value(bytes: &[u8]) -> Value {
+    Value::arr(bytes.iter().map(|b| Value::Num(*b as f64)).collect())
+}
+
+fn value_bytes(value: &Value) -> Vec<u8> {
+    match value {
+        Value::Array(items) => items
+            .borrow()
+            .iter()
+            .map(|v| crate::webapi::clamp_u8(v.to_number()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The shared hidden byte storage (`__crabby_bytes` array of
+/// numbers) behind an ArrayBuffer or Blob.
+fn shared_bytes(value: &Value) -> Option<Rc<RefCell<Vec<Value>>>> {
+    match &object_get_own(value, "__crabby_bytes") {
+        Some(Value::Array(items)) => Some(items.clone()),
+        _ => None,
+    }
+}
+
+fn make_array_buffer(bytes: Vec<u8>) -> Value {
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("ArrayBuffer".into())),
+        ("__crabby_bytes".into(), bytes_value(&bytes)),
+    ])
+}
+
+fn make_typed(kind: TypedKind, buffer: Value, offset: usize, length: usize) -> Value {
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str(kind.name().into())),
+        ("__crabby_buffer".into(), buffer),
+        ("__crabby_offset".into(), Value::Num(offset as f64)),
+        ("__crabby_length".into(), Value::Num(length as f64)),
+    ])
+}
+
+fn typed_parts(value: &Value) -> Option<(TypedKind, Value, usize, usize)> {
+    let kind = TypedKind::from_name(&webapi_type(value)?)?;
+    let buffer = object_get_own(value, "__crabby_buffer")?;
+    let offset = object_get_own(value, "__crabby_offset")?.to_number() as usize;
+    let length = object_get_own(value, "__crabby_length")?.to_number() as usize;
+    Some((kind, buffer, offset, length))
+}
+
+fn typed_values(value: &Value) -> Option<Vec<f64>> {
+    let (kind, buffer, offset, length) = typed_parts(value)?;
+    let bytes = value_bytes(&object_get_own(&buffer, "__crabby_bytes")?);
+    let step = kind.bytes_per_element();
+    let mut out = Vec::with_capacity(length);
+    for i in 0..length {
+        let start = offset + i * step;
+        if start + step <= bytes.len() {
+            out.push(kind.read_le(&bytes[start..start + step]));
+        } else {
+            out.push(0.0);
+        }
+    }
+    Some(out)
+}
+
+fn typed_write(value: &Value, index: usize, number: f64) {
+    let Some((kind, buffer, offset, length)) = typed_parts(value) else {
+        return;
+    };
+    if index >= length {
+        return;
+    }
+    if let Some(storage) = shared_bytes(&buffer) {
+        let encoded = kind.write_le(number);
+        let mut storage = storage.borrow_mut();
+        for (i, byte) in encoded.into_iter().enumerate() {
+            let at = offset + index * kind.bytes_per_element() + i;
+            if at < storage.len() {
+                storage[at] = Value::Num(byte as f64);
+            }
+        }
+    }
+}
+
+/// Bytes visible through a buffer/view/blob value, if it is
+/// one of those.
+fn view_bytes(value: &Value) -> Option<Vec<u8>> {
+    match webapi_type(value).as_deref() {
+        Some("ArrayBuffer" | "Blob" | "File") => {
+            Some(value_bytes(&object_get_own(value, "__crabby_bytes")?))
+        }
+        Some("DataView") => {
+            let buffer = object_get_own(value, "__crabby_buffer")?;
+            let offset = object_get_own(value, "__crabby_offset")?.to_number() as usize;
+            let length = object_get_own(value, "__crabby_length")?.to_number() as usize;
+            let bytes = value_bytes(&object_get_own(&buffer, "__crabby_bytes")?);
+            Some(
+                bytes
+                    .get(offset..offset.saturating_add(length))
+                    .unwrap_or(&[])
+                    .to_vec(),
+            )
+        }
+        Some(name) if TypedKind::from_name(name).is_some() => {
+            let (kind, buffer, offset, length) = typed_parts(value)?;
+            let bytes = value_bytes(&object_get_own(&buffer, "__crabby_bytes")?);
+            let end = offset + length * kind.bytes_per_element();
+            Some(bytes.get(offset..end).unwrap_or(&[]).to_vec())
+        }
+        _ => None,
+    }
+}
+
+fn make_blob(bytes: Vec<u8>, blob_type: String, file: Option<(String, f64)>) -> Value {
+    let mut pairs = vec![
+        (
+            "__crabby_webapi".into(),
+            Value::Str(if file.is_some() { "File" } else { "Blob" }.into()),
+        ),
+        ("__crabby_bytes".into(), bytes_value(&bytes)),
+        ("__crabby_blob_type".into(), Value::Str(blob_type)),
+    ];
+    if let Some((name, last_modified)) = file {
+        pairs.push(("name".into(), Value::Str(name)));
+        pairs.push(("lastModified".into(), Value::Num(last_modified)));
+    }
+    Value::obj(pairs)
+}
+
+fn blob_parts_bytes(parts: &Value) -> JsResult<Vec<u8>> {
+    if matches!(parts, Value::Undefined | Value::Null) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in iterable_items(parts)? {
+        match view_bytes(&part) {
+            Some(bytes) => out.extend_from_slice(&bytes),
+            None => out.extend_from_slice(part.to_js_string().as_bytes()),
+        }
+        check_webapi_len(out.len())?;
+    }
+    Ok(out)
+}
+
+fn make_data_view(buffer: Value, offset: usize, byte_length: usize) -> Value {
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("DataView".into())),
+        ("__crabby_buffer".into(), buffer),
+        ("__crabby_offset".into(), Value::Num(offset as f64)),
+        ("__crabby_length".into(), Value::Num(byte_length as f64)),
+    ])
+}
+
+/// ToIndex-ish: truncate, NaN/negative handling per caller.
+fn to_length_arg(value: Option<&Value>) -> f64 {
+    match value {
+        None | Some(Value::Undefined) => 0.0,
+        Some(v) => {
+            let n = v.to_number();
+            if n.is_nan() {
+                0.0
+            } else {
+                n.trunc()
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ URLPattern / FileReader
+
+/// Build a compiled pattern from constructor/test arguments:
+/// a pattern string (+ optional base) or an init dictionary.
+fn urlpattern_from_args(args: &[Value]) -> JsResult<crate::urlpattern::UrlPattern> {
+    use crate::urlpattern::{UrlPattern, UrlPatternInit};
+    let first = args.first().cloned().unwrap_or(Value::Undefined);
+    let base = match args.get(1) {
+        None | Some(Value::Undefined) => None,
+        Some(v) => Some(v.to_js_string()),
+    };
+    let result = match &first {
+        Value::Str(text) => UrlPattern::from_string(text, base.as_deref()),
+        Value::Undefined => UrlPattern::from_init(&UrlPatternInit::default()),
+        other => {
+            let get = |name: &str| {
+                object_get_own(other, name)
+                    .filter(|v| !matches!(v, Value::Undefined))
+                    .map(|v| v.to_js_string())
+            };
+            let init = UrlPatternInit {
+                protocol: get("protocol"),
+                username: get("username"),
+                password: get("password"),
+                hostname: get("hostname"),
+                port: get("port"),
+                pathname: get("pathname"),
+                search: get("search"),
+                hash: get("hash"),
+                base_url: get("baseURL").or(base),
+            };
+            UrlPattern::from_init(&init)
+        }
+    };
+    result.map_err(type_error)
+}
+
+fn make_urlpattern(pattern: &crate::urlpattern::UrlPattern) -> Value {
+    let components: Vec<Value> = crate::urlpattern::COMPONENTS
+        .iter()
+        .map(|name| Value::Str(pattern.component_pattern(name).to_string()))
+        .collect();
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("URLPattern".into())),
+        ("__crabby_pattern_components".into(), Value::arr(components)),
+        (
+            "__crabby_has_regexp".into(),
+            Value::Bool(pattern.has_regexp_groups),
+        ),
+    ])
+}
+
+fn urlpattern_of(value: &Value) -> Option<crate::urlpattern::UrlPattern> {
+    use crate::urlpattern::{UrlPattern, UrlPatternInit};
+    let components = object_get_own(value, "__crabby_pattern_components");
+    let Some(Value::Array(items)) = &components else {
+        return None;
+    };
+    let items = items.borrow();
+    let get = |index: usize| items.get(index).map(|v| v.to_js_string());
+    UrlPattern::from_init(&UrlPatternInit {
+        protocol: get(0),
+        username: get(1),
+        password: get(2),
+        hostname: get(3),
+        port: get(4),
+        pathname: get(5),
+        search: get(6),
+        hash: get(7),
+        base_url: None,
+    })
+    .ok()
+}
+
+/// Resolve test/exec input (URL string or init dictionary)
+/// to component strings + the inputs echo for the result.
+fn urlpattern_input(args: &[Value]) -> Option<(Vec<String>, Vec<String>)> {
+    let first = args.first().cloned().unwrap_or(Value::Undefined);
+    let base = match args.get(1) {
+        None | Some(Value::Undefined) => None,
+        Some(v) => Some(v.to_js_string()),
+    };
+    match &first {
+        Value::Str(text) => {
+            let parts = crate::urlpattern::split_url(text, base.as_deref())?;
+            Some((parts, vec![text.clone()]))
+        }
+        other => {
+            // Init dictionary: fill from baseURL/base, missing
+            // components are empty strings.
+            let get = |name: &str| {
+                object_get_own(other, name)
+                    .filter(|v| !matches!(v, Value::Undefined))
+                    .map(|v| v.to_js_string())
+            };
+            let base_url = get("baseURL").or(base);
+            let base_parts = base_url
+                .as_deref()
+                .and_then(|b| crate::urlpattern::split_url(b, None));
+            let mut parts = Vec::new();
+            for (index, name) in crate::urlpattern::COMPONENTS.iter().enumerate() {
+                let value = get(name).unwrap_or_else(|| {
+                    base_parts
+                        .as_ref()
+                        .map(|p| p[index].clone())
+                        .unwrap_or_default()
+                });
+                parts.push(value);
+            }
+            if parts[5].is_empty() {
+                parts[5] = "/".to_string();
+            }
+            Some((parts, vec![String::new()]))
+        }
+    }
+}
+
+fn urlpattern_result_value(m: &crate::urlpattern::UrlPatternMatch) -> Value {
+    let mut pairs: Vec<(String, Value)> = Vec::new();
+    for (index, name) in crate::urlpattern::COMPONENTS.iter().enumerate() {
+        let component = &m.components[index];
+        let groups: Vec<(String, Value)> = component
+            .groups
+            .iter()
+            .map(|(group, value)| {
+                (
+                    group.clone(),
+                    value.clone().map(Value::Str).unwrap_or(Value::Undefined),
+                )
+            })
+            .collect();
+        pairs.push((
+            name.to_string(),
+            Value::obj(vec![
+                ("input".into(), Value::Str(component.input.clone())),
+                ("groups".into(), Value::obj(groups)),
+            ]),
+        ));
+    }
+    pairs.push((
+        "inputs".into(),
+        Value::arr(m.inputs.iter().cloned().map(Value::Str).collect()),
+    ));
+    Value::obj(pairs)
+}
+
+fn make_file_reader() -> Value {
+    let state = Value::obj(vec![
+        ("readyState".into(), Value::Num(0.0)),
+        ("result".into(), Value::Null),
+        ("error".into(), Value::Null),
+        ("listeners".into(), Value::arr(Vec::new())),
+        ("onloadstart".into(), Value::Null),
+        ("onprogress".into(), Value::Null),
+        ("onload".into(), Value::Null),
+        ("onabort".into(), Value::Null),
+        ("onerror".into(), Value::Null),
+        ("onloadend".into(), Value::Null),
+        ("aborted".into(), Value::Bool(false)),
+    ]);
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("FileReader".into())),
+        ("__crabby_reader_state".into(), state),
+    ])
+}
+
+fn reader_state(reader: &Value) -> Option<Value> {
+    if webapi_type(reader).as_deref() != Some("FileReader") {
+        return None;
+    }
+    object_get_own(reader, "__crabby_reader_state")
+}
+
+fn fire_reader_event(interp: &mut Interp, reader: &Value, kind: &str) {
+    let Some(state) = reader_state(reader) else {
+        return;
+    };
+    let event = Value::obj(vec![
+        ("type".into(), Value::Str(kind.into())),
+        ("target".into(), reader.clone()),
+        ("currentTarget".into(), reader.clone()),
+        ("bubbles".into(), Value::Bool(false)),
+        ("cancelable".into(), Value::Bool(false)),
+        ("defaultPrevented".into(), Value::Bool(false)),
+        (
+            "preventDefault".into(),
+            Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+        (
+            "stopPropagation".into(),
+            Value::native("stopPropagation", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+    ]);
+    let mut handlers: Vec<Value> = Vec::new();
+    if let Some(Value::Array(listeners)) = &object_get_own(&state, "listeners") {
+        for entry in listeners.borrow().iter() {
+            if let Value::Array(pair) = entry {
+                let pair = pair.borrow();
+                if pair.first().map(|v| v.to_js_string()).as_deref() == Some(kind) {
+                    if let Some(handler) = pair.get(1) {
+                        handlers.push(handler.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(handler) = object_get_own(&state, &format!("on{kind}")) {
+        if is_callable(&handler) {
+            handlers.push(handler);
+        }
+    }
+    for handler in handlers {
+        let _ = interp.call_value(&handler, reader.clone(), &[event.clone()]);
+    }
+}
+
+fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value> {
+    let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
+    if !is_new {
+        return Err(type_error(format!("Constructor {name} requires 'new'")));
+    }
+    Ok(match name {
+        "ArrayBuffer" => {
+            let len = to_length_arg(args.first());
+            if len < 0.0 {
+                return Err(throw_error(
+                    "RangeError",
+                    "invalid array buffer length".into(),
+                ));
+            }
+            check_webapi_len(len as usize)?;
+            make_array_buffer(vec![0u8; len as usize])
+        }
+        "DataView" => {
+            if webapi_type(&arg0).as_deref() != Some("ArrayBuffer") {
+                return Err(type_error(
+                    "DataView constructor: first argument is not an ArrayBuffer".into(),
+                ));
+            }
+            let total = view_bytes(&arg0).map(|b| b.len()).unwrap_or(0);
+            let offset = to_length_arg(args.get(1));
+            if offset < 0.0 || offset as usize > total {
+                return Err(throw_error(
+                    "RangeError",
+                    "start offset is outside the bounds of the buffer".into(),
+                ));
+            }
+            let offset = offset as usize;
+            let byte_length = match args.get(2) {
+                None | Some(Value::Undefined) => total - offset,
+                Some(v) => {
+                    let len = to_length_arg(Some(v));
+                    if len < 0.0 || offset + len as usize > total {
+                        return Err(throw_error(
+                            "RangeError",
+                            "byte length is outside the bounds of the buffer".into(),
+                        ));
+                    }
+                    len as usize
+                }
+            };
+            make_data_view(arg0, offset, byte_length)
+        }
+        "Blob" | "File" => {
+            let bytes = if name == "File" {
+                blob_parts_bytes(&arg0)?
+            } else {
+                blob_parts_bytes(&arg0)?
+            };
+            let options = if name == "File" {
+                args.get(2).cloned().unwrap_or(Value::Undefined)
+            } else {
+                args.get(1).cloned().unwrap_or(Value::Undefined)
+            };
+            let raw_type = object_get_own(&options, "type")
+                .map(|v| v.to_js_string())
+                .unwrap_or_default();
+            let blob_type = crate::webapi::normalize_blob_type(&raw_type);
+            if name == "File" {
+                let file_name = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
+                let last_modified = object_get_own(&options, "lastModified")
+                    .map(|v| v.to_number())
+                    .unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as f64)
+                            .unwrap_or(0.0)
+                    });
+                make_blob(bytes, blob_type, Some((file_name, last_modified)))
+            } else {
+                make_blob(bytes, blob_type, None)
+            }
+        }
+        "TextEncoder" => Value::obj(vec![(
+            "__crabby_webapi".into(),
+            Value::Str("TextEncoder".into()),
+        )]),
+        "TextDecoder" => {
+            let label = match &arg0 {
+                Value::Undefined => "utf-8".to_string(),
+                other => other.to_js_string(),
+            };
+            let Some(encoding) = Encoding::from_label(&label) else {
+                return Err(throw_error(
+                    "RangeError",
+                    format!("the given encoding '{label}' is not supported"),
+                ));
+            };
+            let options = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let fatal = object_get_own(&options, "fatal")
+                .map(|v| v.truthy())
+                .unwrap_or(false);
+            let ignore_bom = object_get_own(&options, "ignoreBOM")
+                .map(|v| v.truthy())
+                .unwrap_or(false);
+            Value::obj(vec![
+                ("__crabby_webapi".into(), Value::Str("TextDecoder".into())),
+                (
+                    "__crabby_encoding".into(),
+                    Value::Str(encoding.name().into()),
+                ),
+                ("__crabby_fatal".into(), Value::Bool(fatal)),
+                ("__crabby_ignore_bom".into(), Value::Bool(ignore_bom)),
+                ("__crabby_pending".into(), Value::arr(Vec::new())),
+            ])
+        }
+        "AbortController" => {
+            let signal = make_abort_signal();
+            Value::obj(vec![
+                (
+                    "__crabby_webapi".into(),
+                    Value::Str("AbortController".into()),
+                ),
+                ("__crabby_signal".into(), signal),
+            ])
+        }
+        "URLPattern" => make_urlpattern(&urlpattern_from_args(args)?),
+        "FileReader" => make_file_reader(),
+        "AbortSignal" => {
+            return Err(type_error("Illegal constructor".into()));
+        }
+        "DOMException" => {
+            let message = match &arg0 {
+                Value::Undefined => String::new(),
+                other => other.to_js_string(),
+            };
+            let exc_name = args
+                .get(1)
+                .map(|v| v.to_js_string())
+                .unwrap_or_else(|| "Error".into());
+            dom_exception(&exc_name, &message)
+        }
+        _ => {
+            // Typed arrays.
+            let Some(kind) = TypedKind::from_name(name) else {
+                return Err(type_error(format!("{name} is not a constructor")));
+            };
+            let step = kind.bytes_per_element();
+            match &arg0 {
+                Value::Undefined => make_typed(kind, make_array_buffer(Vec::new()), 0, 0),
+                Value::Num(_) => {
+                    let len = to_length_arg(Some(&arg0));
+                    if len < 0.0 {
+                        return Err(throw_error("RangeError", format!("invalid {name} length")));
+                    }
+                    check_webapi_len(len as usize * step)?;
+                    make_typed(
+                        kind,
+                        make_array_buffer(vec![0u8; len as usize * step]),
+                        0,
+                        len as usize,
+                    )
+                }
+                _ if webapi_type(&arg0).as_deref() == Some("ArrayBuffer") => {
+                    let total = view_bytes(&arg0).map(|b| b.len()).unwrap_or(0);
+                    let offset = to_length_arg(args.get(1));
+                    if offset < 0.0 || offset as usize > total {
+                        return Err(throw_error(
+                            "RangeError",
+                            "start offset is outside the bounds of the buffer".into(),
+                        ));
+                    }
+                    let offset = offset as usize;
+                    if offset % step != 0 {
+                        return Err(throw_error(
+                            "RangeError",
+                            format!("start offset of {name} should be a multiple of {step}"),
+                        ));
+                    }
+                    let length = match args.get(2) {
+                        None | Some(Value::Undefined) => {
+                            if (total - offset) % step != 0 {
+                                return Err(throw_error(
+                                    "RangeError",
+                                    format!("byte length of {name} should be a multiple of {step}"),
+                                ));
+                            }
+                            (total - offset) / step
+                        }
+                        Some(v) => {
+                            let len = to_length_arg(Some(v));
+                            if len < 0.0 || offset + len as usize * step > total {
+                                return Err(throw_error(
+                                    "RangeError",
+                                    "length is outside the bounds of the buffer".into(),
+                                ));
+                            }
+                            len as usize
+                        }
+                    };
+                    make_typed(kind, arg0, offset, length)
+                }
+                _ if typed_parts(&arg0).is_some() => {
+                    // Copy-convert from another typed array.
+                    let values = typed_values(&arg0).unwrap_or_default();
+                    check_webapi_len(values.len() * step)?;
+                    let mut bytes = Vec::with_capacity(values.len() * step);
+                    for value in &values {
+                        bytes.extend_from_slice(&kind.write_le(*value));
+                    }
+                    make_typed(kind, make_array_buffer(bytes), 0, values.len())
+                }
+                other => {
+                    // Iterable or array-like.
+                    let values: Vec<f64> = match iterable_items(other) {
+                        Ok(items) => items.iter().map(|v| v.to_number()).collect(),
+                        Err(_) => {
+                            let len = object_get_own(other, "length")
+                                .map(|v| v.to_number())
+                                .unwrap_or(f64::NAN);
+                            if !len.is_finite() || len < 0.0 {
+                                return Err(type_error(format!(
+                                    "{name} constructor: argument is not iterable or array-like"
+                                )));
+                            }
+                            let len = (len as usize).min(crate::webapi::MAX_WEBAPI_BYTES);
+                            (0..len)
+                                .map(|i| {
+                                    object_get_own(other, &i.to_string())
+                                        .map(|v| v.to_number())
+                                        .unwrap_or(0.0)
+                                })
+                                .collect()
+                        }
+                    };
+                    check_webapi_len(values.len() * step)?;
+                    let mut bytes = Vec::with_capacity(values.len() * step);
+                    for value in &values {
+                        bytes.extend_from_slice(&kind.write_le(*value));
+                    }
+                    make_typed(kind, make_array_buffer(bytes), 0, values.len())
+                }
+            }
+        }
+    })
+}
+
+fn is_webapi_ctor(name: &str) -> bool {
+    matches!(
+        name,
+        "ArrayBuffer"
+            | "DataView"
+            | "Blob"
+            | "File"
+            | "TextEncoder"
+            | "TextDecoder"
+            | "AbortController"
+            | "AbortSignal"
+            | "DOMException"
+            | "URLPattern"
+            | "FileReader"
+    ) || TypedKind::from_name(name).is_some()
+}
+
+// ------------------------------------------------------------ abort
+
+fn make_abort_signal() -> Value {
+    let state = Value::obj(vec![
+        ("aborted".into(), Value::Bool(false)),
+        ("reason".into(), Value::Undefined),
+        ("listeners".into(), Value::arr(Vec::new())),
+        ("onabort".into(), Value::Null),
+    ]);
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("AbortSignal".into())),
+        ("__crabby_abort_state".into(), state),
+    ])
+}
+
+fn abort_state(signal: &Value) -> Option<Value> {
+    if webapi_type(signal).as_deref() != Some("AbortSignal") {
+        return None;
+    }
+    object_get_own(signal, "__crabby_abort_state")
+}
+
+fn signal_aborted(signal: &Value) -> bool {
+    abort_state(signal)
+        .and_then(|state| object_get_own(&state, "aborted"))
+        .map(|v| v.truthy())
+        .unwrap_or(false)
+}
+
+fn signal_reason(signal: &Value) -> Value {
+    abort_state(signal)
+        .and_then(|state| object_get_own(&state, "reason"))
+        .unwrap_or(Value::Undefined)
+}
+
+/// Flip a signal to aborted (first reason wins) and fire its
+/// `abort` listeners synchronously, in registration order.
+fn fire_abort(interp: &mut Interp, signal: &Value, reason: Value) {
+    let Some(state) = abort_state(signal) else {
+        return;
+    };
+    if object_get_own(&state, "aborted")
+        .map(|v| v.truthy())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    object_set_own(&state, "aborted", Value::Bool(true));
+    object_set_own(&state, "reason", reason);
+    let listeners = match &object_get_own(&state, "listeners") {
+        Some(Value::Array(items)) => items.borrow().clone(),
+        _ => Vec::new(),
+    };
+    object_set_own(&state, "listeners", Value::arr(Vec::new()));
+    let event = Value::obj(vec![
+        ("type".into(), Value::Str("abort".into())),
+        ("target".into(), signal.clone()),
+        ("currentTarget".into(), signal.clone()),
+        ("bubbles".into(), Value::Bool(false)),
+        ("cancelable".into(), Value::Bool(false)),
+        ("defaultPrevented".into(), Value::Bool(false)),
+        (
+            "preventDefault".into(),
+            Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+        (
+            "stopPropagation".into(),
+            Value::native("stopPropagation", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+        (
+            "stopImmediatePropagation".into(),
+            Value::native("stopImmediatePropagation", |_i, _t, _a| {
+                Ok(Value::Undefined)
+            }),
+        ),
+    ]);
+    let mut handlers: Vec<Value> = listeners
+        .iter()
+        .filter_map(|entry| match entry {
+            Value::Array(pair) => pair.borrow().get(1).cloned(),
+            _ => None,
+        })
+        .collect();
+    if let Some(onabort) = object_get_own(&state, "onabort") {
+        if is_callable(&onabort) {
+            handlers.push(onabort);
+        }
+    }
+    for handler in handlers {
+        // A throwing abort listener does not stop the rest.
+        let _ = interp.call_value(&handler, signal.clone(), &[event.clone()]);
+    }
+}
+
+fn default_abort_reason() -> Value {
+    dom_exception("AbortError", "signal is aborted without reason")
+}
+
+// ------------------------------------------------------------ webapi properties
+
+/// Dynamic property/method access for webapi objects.
+/// `None` falls through to ordinary own-property handling
+/// (custom script properties).
+fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsResult<Value>> {
+    let kind_name = webapi_type(object)?;
+    let this = object.clone();
+    let num = |n: f64| Some(Ok(Value::Num(n)));
+    // Typed-array indices and shared view properties.
+    if let Some(kind) = TypedKind::from_name(&kind_name) {
+        let (_, buffer, offset, length) = typed_parts(object)?;
+        if let Ok(index) = name.parse::<usize>() {
+            if name == index.to_string() {
+                return Some(Ok(
+                    match typed_values(object).and_then(|v| v.get(index).copied()) {
+                        Some(value) => Value::Num(value),
+                        None => Value::Undefined,
+                    },
+                ));
+            }
+        }
+        return Some(Ok(match name {
+            "length" => Value::Num(length as f64),
+            "byteLength" => Value::Num((length * kind.bytes_per_element()) as f64),
+            "byteOffset" => Value::Num(offset as f64),
+            "buffer" => buffer,
+            "BYTES_PER_ELEMENT" => Value::Num(kind.bytes_per_element() as f64),
+            "constructor" => return None,
+            _ => return typed_method(kind, this, name),
+        }));
+    }
+    Some(Ok(match (kind_name.as_str(), name) {
+        ("ArrayBuffer", "byteLength") => {
+            return num(view_bytes(object).map(|b| b.len()).unwrap_or(0) as f64)
+        }
+        ("ArrayBuffer", "detached") => Value::Bool(false),
+        ("ArrayBuffer", "resizable") => Value::Bool(false),
+        ("ArrayBuffer", "maxByteLength") => {
+            return num(view_bytes(object).map(|b| b.len()).unwrap_or(0) as f64)
+        }
+        ("ArrayBuffer", "slice") => Value::native("slice", move |_i, _t, args| {
+            let bytes = view_bytes(&this).unwrap_or_default();
+            let (from, to) = crate::webapi::slice_range(
+                bytes.len(),
+                args.first().map(|v| v.to_number()),
+                args.get(1).map(|v| v.to_number()),
+            );
+            Ok(make_array_buffer(bytes[from..to].to_vec()))
+        }),
+        ("ArrayBuffer", "transfer") => Value::native("transfer", move |_i, _t, args| {
+            // No detach in this slice: transfer copies (and
+            // resizes to the requested length); the source
+            // stays usable, labeled in docs.
+            let bytes = view_bytes(&this).unwrap_or_default();
+            let len = match args.first() {
+                None | Some(Value::Undefined) => bytes.len(),
+                Some(v) => {
+                    let n = to_length_arg(Some(v));
+                    if n < 0.0 {
+                        return Err(throw_error(
+                            "RangeError",
+                            "invalid array buffer length".into(),
+                        ));
+                    }
+                    check_webapi_len(n as usize)?;
+                    n as usize
+                }
+            };
+            let mut out = vec![0u8; len];
+            let copy = len.min(bytes.len());
+            out[..copy].copy_from_slice(&bytes[..copy]);
+            Ok(make_array_buffer(out))
+        }),
+        ("DataView", "buffer") => object_get_own(object, "__crabby_buffer")?,
+        ("DataView", "byteOffset") => {
+            return num(object_get_own(object, "__crabby_offset")?.to_number())
+        }
+        ("DataView", "byteLength") => {
+            return num(object_get_own(object, "__crabby_length")?.to_number())
+        }
+        ("DataView", _) => return data_view_method(this, name),
+        ("Blob" | "File", "size") => {
+            return num(view_bytes(object).map(|b| b.len()).unwrap_or(0) as f64)
+        }
+        ("Blob" | "File", "type") => object_get_own(object, "__crabby_blob_type")?,
+        ("Blob" | "File", "slice") => Value::native("slice", move |_i, _t, args| {
+            let bytes = view_bytes(&this).unwrap_or_default();
+            let (from, to) = crate::webapi::slice_range(
+                bytes.len(),
+                args.first().map(|v| v.to_number()),
+                args.get(1).map(|v| v.to_number()),
+            );
+            let raw_type = args.get(2).map(|v| v.to_js_string()).unwrap_or_default();
+            Ok(make_blob(
+                bytes[from..to].to_vec(),
+                crate::webapi::normalize_blob_type(&raw_type),
+                None,
+            ))
+        }),
+        ("Blob" | "File", "text") => Value::native("text", move |_i, _t, _a| {
+            let bytes = view_bytes(&this).unwrap_or_default();
+            Ok(resolved_promise(Value::Str(
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )))
+        }),
+        ("Blob" | "File", "arrayBuffer") => Value::native("arrayBuffer", move |_i, _t, _a| {
+            Ok(resolved_promise(make_array_buffer(
+                view_bytes(&this).unwrap_or_default(),
+            )))
+        }),
+        ("Blob" | "File", "bytes") => Value::native("bytes", move |_i, _t, _a| {
+            let bytes = view_bytes(&this).unwrap_or_default();
+            let len = bytes.len();
+            Ok(resolved_promise(make_typed(
+                TypedKind::Uint8,
+                make_array_buffer(bytes),
+                0,
+                len,
+            )))
+        }),
+        ("TextEncoder", "encoding") => Value::Str("utf-8".into()),
+        ("TextEncoder", "encode") => Value::native("encode", |_i, _t, args| {
+            let text = match args.first() {
+                None | Some(Value::Undefined) => String::new(),
+                Some(v) => v.to_js_string(),
+            };
+            let bytes = text.into_bytes();
+            check_webapi_len(bytes.len())?;
+            let len = bytes.len();
+            Ok(make_typed(
+                TypedKind::Uint8,
+                make_array_buffer(bytes),
+                0,
+                len,
+            ))
+        }),
+        ("TextEncoder", "encodeInto") => Value::native("encodeInto", |_i, _t, args| {
+            let text = match args.first() {
+                None | Some(Value::Undefined) => String::new(),
+                Some(v) => v.to_js_string(),
+            };
+            let dest = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let Some((TypedKind::Uint8, buffer, offset, length)) = typed_parts(&dest) else {
+                return Err(type_error(
+                    "encodeInto: destination is not a Uint8Array".into(),
+                ));
+            };
+            let Some(storage) = shared_bytes(&buffer) else {
+                return Err(type_error("encodeInto: destination has no buffer".into()));
+            };
+            let mut window = vec![0u8; length];
+            let (read, written) = crate::webapi::encode_into(&text, &mut window);
+            {
+                let mut storage = storage.borrow_mut();
+                for (i, byte) in window.into_iter().take(written).enumerate() {
+                    if offset + i < storage.len() {
+                        storage[offset + i] = Value::Num(byte as f64);
+                    }
+                }
+            }
+            Ok(Value::obj(vec![
+                ("read".into(), Value::Num(read as f64)),
+                ("written".into(), Value::Num(written as f64)),
+            ]))
+        }),
+        ("TextDecoder", "encoding") => object_get_own(object, "__crabby_encoding")?,
+        ("TextDecoder", "fatal") => object_get_own(object, "__crabby_fatal")?,
+        ("TextDecoder", "ignoreBOM") => object_get_own(object, "__crabby_ignore_bom")?,
+        ("TextDecoder", "decode") => Value::native("decode", move |_i, _t, args| {
+            let encoding_name = object_get_own(&this, "__crabby_encoding")
+                .map(|v| v.to_js_string())
+                .unwrap_or_else(|| "utf-8".into());
+            let encoding = Encoding::from_label(&encoding_name).unwrap_or(Encoding::Utf8);
+            let fatal = object_get_own(&this, "__crabby_fatal")
+                .map(|v| v.truthy())
+                .unwrap_or(false);
+            let ignore_bom = object_get_own(&this, "__crabby_ignore_bom")
+                .map(|v| v.truthy())
+                .unwrap_or(false);
+            let input = args.first().cloned().unwrap_or(Value::Undefined);
+            let fresh = if matches!(input, Value::Undefined | Value::Null) {
+                Vec::new()
+            } else {
+                view_bytes(&input)
+                    .ok_or_else(|| type_error("decode: argument is not a BufferSource".into()))?
+            };
+            let pending = object_get_own(&this, "__crabby_pending")
+                .map(|v| value_bytes(&v))
+                .unwrap_or_default();
+            let mut bytes = pending;
+            bytes.extend_from_slice(&fresh);
+            let options = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let stream = object_get_own(&options, "stream")
+                .map(|v| v.truthy())
+                .unwrap_or(false);
+            let (decode_now, keep) = if stream {
+                let complete = crate::webapi::complete_prefix_len(encoding, &bytes);
+                (bytes[..complete].to_vec(), bytes[complete..].to_vec())
+            } else {
+                (bytes, Vec::new())
+            };
+            object_set_own(&this, "__crabby_pending", bytes_value(&keep));
+            match crate::webapi::decode_bytes(encoding, &decode_now, fatal, ignore_bom) {
+                Ok(text) => Ok(Value::Str(text)),
+                Err(message) => Err(throw_dom("EncodingError", &message)),
+            }
+        }),
+        ("AbortController", "signal") => object_get_own(object, "__crabby_signal")?,
+        ("AbortController", "abort") => Value::native("abort", move |interp, _t, args| {
+            let signal = object_get_own(&this, "__crabby_signal").unwrap_or(Value::Undefined);
+            let reason = match args.first() {
+                None | Some(Value::Undefined) => default_abort_reason(),
+                Some(v) => v.clone(),
+            };
+            fire_abort(interp, &signal, reason);
+            Ok(Value::Undefined)
+        }),
+        ("AbortSignal", "aborted") => Value::Bool(signal_aborted(object)),
+        ("AbortSignal", "reason") => signal_reason(object),
+        ("AbortSignal", "onabort") => abort_state(object)
+            .and_then(|state| object_get_own(&state, "onabort"))
+            .unwrap_or(Value::Null),
+        ("AbortSignal", "throwIfAborted") => Value::native("throwIfAborted", move |_i, _t, _a| {
+            if signal_aborted(&this) {
+                Err(Flow::Throw(signal_reason(&this)))
+            } else {
+                Ok(Value::Undefined)
+            }
+        }),
+        ("AbortSignal", "addEventListener") => {
+            Value::native("addEventListener", move |_i, _t, args| {
+                let event = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                if event == "abort" {
+                    if let (Some(state), Some(handler)) = (abort_state(&this), args.get(1)) {
+                        if is_callable(handler) && !signal_aborted(&this) {
+                            if let Some(Value::Array(listeners)) =
+                                &object_get_own(&state, "listeners")
+                            {
+                                listeners
+                                    .borrow_mut()
+                                    .push(Value::arr(vec![Value::Str(event), handler.clone()]));
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            })
+        }
+        ("AbortSignal", "removeEventListener") => {
+            Value::native("removeEventListener", move |_i, _t, args| {
+                if let (Some(state), Some(handler)) = (abort_state(&this), args.get(1)) {
+                    if let Some(Value::Array(listeners)) = &object_get_own(&state, "listeners") {
+                        listeners.borrow_mut().retain(|entry| match entry {
+                            Value::Array(pair) => !pair
+                                .borrow()
+                                .get(1)
+                                .map(|h| same_handler(h, handler))
+                                .unwrap_or(false),
+                            _ => true,
+                        });
+                    }
+                }
+                Ok(Value::Undefined)
+            })
+        }
+        ("DOMException", "code") => {
+            let exc_name = object_get_own(object, "name")
+                .map(|v| v.to_js_string())
+                .unwrap_or_default();
+            return num(crate::webapi::dom_exception_code(&exc_name) as f64);
+        }
+        ("DOMException", "toString") => Value::native("toString", move |_i, _t, _a| {
+            let exc_name = object_get_own(&this, "name")
+                .map(|v| v.to_js_string())
+                .unwrap_or_default();
+            let message = object_get_own(&this, "message")
+                .map(|v| v.to_js_string())
+                .unwrap_or_default();
+            Ok(Value::Str(if message.is_empty() {
+                exc_name
+            } else {
+                format!("{exc_name}: {message}")
+            }))
+        }),
+        (
+            "URLPattern",
+            "protocol" | "username" | "password" | "hostname" | "port" | "pathname" | "search"
+            | "hash",
+        ) => match urlpattern_of(object) {
+            Some(pattern) => Value::Str(pattern.component_pattern(name).to_string()),
+            None => return Some(Err(type_error("URLPattern: illegal invocation".into()))),
+        },
+        ("URLPattern", "hasRegExpGroups") => {
+            object_get_own(object, "__crabby_has_regexp").unwrap_or(Value::Bool(false))
+        }
+        ("URLPattern", "test") => Value::native("test", move |_i, _t, args| {
+            let pattern = urlpattern_of(&this)
+                .ok_or_else(|| type_error("URLPattern.test: illegal invocation".into()))?;
+            Ok(Value::Bool(match urlpattern_input(args) {
+                Some((parts, inputs)) => pattern.exec_parts(parts, inputs).is_some(),
+                None => false,
+            }))
+        }),
+        ("URLPattern", "exec") => Value::native("exec", move |_i, _t, args| {
+            let pattern = urlpattern_of(&this)
+                .ok_or_else(|| type_error("URLPattern.exec: illegal invocation".into()))?;
+            Ok(match urlpattern_input(args) {
+                Some((parts, inputs)) => match pattern.exec_parts(parts, inputs) {
+                    Some(m) => urlpattern_result_value(&m),
+                    None => Value::Null,
+                },
+                None => Value::Null,
+            })
+        }),
+        ("FileReader", "EMPTY") => Value::Num(0.0),
+        ("FileReader", "LOADING") => Value::Num(1.0),
+        ("FileReader", "DONE") => Value::Num(2.0),
+        ("FileReader", "readyState" | "result" | "error") => reader_state(object)
+            .and_then(|state| object_get_own(&state, name))
+            .unwrap_or(Value::Null),
+        (
+            "FileReader",
+            "onloadstart" | "onprogress" | "onload" | "onabort" | "onerror" | "onloadend",
+        ) => reader_state(object)
+            .and_then(|state| object_get_own(&state, name))
+            .unwrap_or(Value::Null),
+        ("FileReader", "addEventListener" | "removeEventListener") => {
+            let adding = name == "addEventListener";
+            Value::native(name, move |_i, _t, args| {
+                let event = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                if let (Some(state), Some(handler)) = (reader_state(&this), args.get(1)) {
+                    if let Some(Value::Array(listeners)) = &object_get_own(&state, "listeners") {
+                        if adding {
+                            if is_callable(handler) {
+                                listeners
+                                    .borrow_mut()
+                                    .push(Value::arr(vec![Value::Str(event), handler.clone()]));
+                            }
+                        } else {
+                            listeners.borrow_mut().retain(|entry| match entry {
+                                Value::Array(pair) => {
+                                    let pair = pair.borrow();
+                                    !(pair.first().map(|v| v.to_js_string()).as_deref()
+                                        == Some(event.as_str())
+                                        && pair
+                                            .get(1)
+                                            .map(|h| same_handler(h, handler))
+                                            .unwrap_or(false))
+                                }
+                                _ => true,
+                            });
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            })
+        }
+        ("FileReader", "abort") => Value::native("abort", move |interp, _t, _a| {
+            if let Some(state) = reader_state(&this) {
+                let loading = object_get_own(&state, "readyState")
+                    .map(|v| v.to_number() == 1.0)
+                    .unwrap_or(false);
+                if loading {
+                    object_set_own(&state, "aborted", Value::Bool(true));
+                    object_set_own(&state, "readyState", Value::Num(2.0));
+                    object_set_own(&state, "result", Value::Null);
+                    object_set_own(
+                        &state,
+                        "error",
+                        dom_exception("AbortError", "the read was aborted"),
+                    );
+                    fire_reader_event(interp, &this, "abort");
+                    fire_reader_event(interp, &this, "loadend");
+                }
+            }
+            Ok(Value::Undefined)
+        }),
+        (
+            "FileReader",
+            "readAsText" | "readAsDataURL" | "readAsArrayBuffer" | "readAsBinaryString",
+        ) => {
+            let mode = name.to_string();
+            Value::native(name, move |interp, _t, args| {
+                let blob = args.first().cloned().unwrap_or(Value::Undefined);
+                let Some(bytes) = view_bytes(&blob) else {
+                    return Err(type_error(format!(
+                        "FileReader.{mode}: argument is not a Blob"
+                    )));
+                };
+                let Some(state) = reader_state(&this) else {
+                    return Err(type_error("FileReader: illegal invocation".into()));
+                };
+                if object_get_own(&state, "readyState")
+                    .map(|v| v.to_number() == 1.0)
+                    .unwrap_or(false)
+                {
+                    return Err(throw_dom(
+                        "InvalidStateError",
+                        "the reader is already loading",
+                    ));
+                }
+                let encoding_label = args
+                    .get(1)
+                    .map(|v| v.to_js_string())
+                    .unwrap_or_else(|| "utf-8".into());
+                let blob_type = object_get_own(&blob, "__crabby_blob_type")
+                    .map(|v| v.to_js_string())
+                    .unwrap_or_default();
+                object_set_own(&state, "readyState", Value::Num(1.0));
+                object_set_own(&state, "result", Value::Null);
+                object_set_own(&state, "error", Value::Null);
+                object_set_own(&state, "aborted", Value::Bool(false));
+                let reader = this.clone();
+                let mode = mode.clone();
+                // Reads complete as a task (timer drain), like
+                // browsers: handlers assigned after the call
+                // still see loadstart/load/loadend.
+                interp
+                    .timers
+                    .push(Value::native("fileReaderRead", move |interp, _t, _a| {
+                        let Some(state) = reader_state(&reader) else {
+                            return Ok(Value::Undefined);
+                        };
+                        if object_get_own(&state, "aborted")
+                            .map(|v| v.truthy())
+                            .unwrap_or(false)
+                        {
+                            return Ok(Value::Undefined);
+                        }
+                        fire_reader_event(interp, &reader, "loadstart");
+                        let result = match mode.as_str() {
+                            "readAsArrayBuffer" => make_array_buffer(bytes.clone()),
+                            "readAsDataURL" => Value::Str(format!(
+                                "data:{};base64,{}",
+                                if blob_type.is_empty() {
+                                    "application/octet-stream"
+                                } else {
+                                    &blob_type
+                                },
+                                crate::webapi::base64_encode(&bytes)
+                            )),
+                            "readAsBinaryString" => {
+                                Value::Str(bytes.iter().map(|b| *b as char).collect())
+                            }
+                            _ => {
+                                let encoding =
+                                    Encoding::from_label(&encoding_label).unwrap_or(Encoding::Utf8);
+                                Value::Str(
+                                    crate::webapi::decode_bytes(encoding, &bytes, false, false)
+                                        .unwrap_or_else(|_| {
+                                            String::from_utf8_lossy(&bytes).into_owned()
+                                        }),
+                                )
+                            }
+                        };
+                        object_set_own(&state, "result", result);
+                        object_set_own(&state, "readyState", Value::Num(2.0));
+                        fire_reader_event(interp, &reader, "load");
+                        fire_reader_event(interp, &reader, "loadend");
+                        Ok(Value::Undefined)
+                    }));
+                Ok(Value::Undefined)
+            })
+        }
+        _ => return None,
+    }))
+}
+
+/// Assignment into webapi objects: typed indices write
+/// through to the buffer; read-only dynamic properties are
+/// ignored (sloppy mode); `onabort` registers. Returns true
+/// when handled.
+fn webapi_set(object: &Value, name: &str, value: Value) -> bool {
+    let Some(kind_name) = webapi_type(object) else {
+        return false;
+    };
+    if TypedKind::from_name(&kind_name).is_some() {
+        if let Ok(index) = name.parse::<usize>() {
+            if name == index.to_string() {
+                typed_write(object, index, value.to_number());
+                return true;
+            }
+        }
+        if matches!(
+            name,
+            "length" | "byteLength" | "byteOffset" | "buffer" | "BYTES_PER_ELEMENT"
+        ) {
+            return true;
+        }
+        return false;
+    }
+    match (kind_name.as_str(), name) {
+        (
+            "FileReader",
+            "onloadstart" | "onprogress" | "onload" | "onabort" | "onerror" | "onloadend",
+        ) => {
+            if let Some(state) = reader_state(object) {
+                object_set_own(
+                    &state,
+                    name,
+                    if is_callable(&value) {
+                        value
+                    } else {
+                        Value::Null
+                    },
+                );
+            }
+            true
+        }
+        ("AbortSignal", "onabort") => {
+            if let Some(state) = abort_state(object) {
+                object_set_own(
+                    &state,
+                    "onabort",
+                    if is_callable(&value) {
+                        value
+                    } else {
+                        Value::Null
+                    },
+                );
+            }
+            true
+        }
+        ("ArrayBuffer", "byteLength" | "detached" | "resizable" | "maxByteLength")
+        | ("DataView", "buffer" | "byteOffset" | "byteLength")
+        | ("Blob" | "File", "size" | "type")
+        | ("TextEncoder", "encoding")
+        | ("TextDecoder", "encoding" | "fatal" | "ignoreBOM")
+        | ("AbortController", "signal")
+        | ("AbortSignal", "aborted" | "reason")
+        | ("DOMException", "name" | "message" | "code")
+        | (
+            "URLPattern",
+            "protocol" | "username" | "password" | "hostname" | "port" | "pathname" | "search"
+            | "hash" | "hasRegExpGroups",
+        )
+        | ("FileReader", "readyState" | "result" | "error" | "EMPTY" | "LOADING" | "DONE") => true,
+        _ => false,
+    }
+}
+
+fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Value>> {
+    let values = |v: &Value| typed_values(v).unwrap_or_default();
+    let rebuild = move |vals: &[f64]| {
+        let step = kind.bytes_per_element();
+        let mut bytes = Vec::with_capacity(vals.len() * step);
+        for value in vals {
+            bytes.extend_from_slice(&kind.write_le(*value));
+        }
+        make_typed(kind, make_array_buffer(bytes), 0, vals.len())
+    };
+    Some(Ok(match name {
+        "set" => Value::native("set", move |_i, _t, args| {
+            let source = args.first().cloned().unwrap_or(Value::Undefined);
+            let offset = to_length_arg(args.get(1));
+            if offset < 0.0 {
+                return Err(throw_error("RangeError", "offset is out of bounds".into()));
+            }
+            let offset = offset as usize;
+            let incoming: Vec<f64> = if let Some(vals) = typed_values(&source) {
+                vals
+            } else {
+                iterable_items(&source)?
+                    .iter()
+                    .map(|v| v.to_number())
+                    .collect()
+            };
+            let length = typed_parts(&this).map(|p| p.3).unwrap_or(0);
+            if offset + incoming.len() > length {
+                return Err(throw_error("RangeError", "source array is too long".into()));
+            }
+            for (i, value) in incoming.into_iter().enumerate() {
+                typed_write(&this, offset + i, value);
+            }
+            Ok(Value::Undefined)
+        }),
+        "subarray" => Value::native("subarray", move |_i, _t, args| {
+            let Some((k, buffer, offset, length)) = typed_parts(&this) else {
+                return Err(type_error("illegal invocation".into()));
+            };
+            let (from, to) = crate::webapi::slice_range(
+                length,
+                args.first().map(|v| v.to_number()),
+                args.get(1).map(|v| v.to_number()),
+            );
+            Ok(make_typed(
+                k,
+                buffer,
+                offset + from * k.bytes_per_element(),
+                to - from,
+            ))
+        }),
+        "slice" => Value::native("slice", move |_i, _t, args| {
+            let vals = values(&this);
+            let (from, to) = crate::webapi::slice_range(
+                vals.len(),
+                args.first().map(|v| v.to_number()),
+                args.get(1).map(|v| v.to_number()),
+            );
+            Ok(rebuild(&vals[from..to]))
+        }),
+        "fill" => Value::native("fill", move |_i, _t, args| {
+            let value = args.first().map(|v| v.to_number()).unwrap_or(0.0);
+            let length = typed_parts(&this).map(|p| p.3).unwrap_or(0);
+            let (from, to) = crate::webapi::slice_range(
+                length,
+                args.get(1).map(|v| v.to_number()),
+                args.get(2).map(|v| v.to_number()),
+            );
+            for i in from..to {
+                typed_write(&this, i, value);
+            }
+            Ok(this.clone())
+        }),
+        "indexOf" | "includes" => {
+            let want_includes = name == "includes";
+            Value::native(name, move |_i, _t, args| {
+                let vals = values(&this);
+                let target = args.first().map(|v| v.to_number()).unwrap_or(f64::NAN);
+                let from = match args.get(1) {
+                    None => 0,
+                    Some(v) => {
+                        let n = to_length_arg(Some(v));
+                        if n < 0.0 {
+                            vals.len().saturating_sub((-n) as usize)
+                        } else {
+                            (n as usize).min(vals.len())
+                        }
+                    }
+                };
+                // indexOf uses strict equality (NaN never
+                // found); includes uses SameValueZero.
+                let found = (from..vals.len()).find(|&i| {
+                    vals[i] == target || (want_includes && vals[i].is_nan() && target.is_nan())
+                });
+                Ok(if want_includes {
+                    Value::Bool(found.is_some())
+                } else {
+                    Value::Num(found.map(|i| i as f64).unwrap_or(-1.0))
+                })
+            })
+        }
+        "lastIndexOf" => Value::native("lastIndexOf", move |_i, _t, args| {
+            let vals = values(&this);
+            let target = args.first().map(|v| v.to_number()).unwrap_or(f64::NAN);
+            let found = (0..vals.len()).rev().find(|&i| vals[i] == target);
+            Ok(Value::Num(found.map(|i| i as f64).unwrap_or(-1.0)))
+        }),
+        "join" => Value::native("join", move |_i, _t, args| {
+            let sep = match args.first() {
+                None | Some(Value::Undefined) => ",".to_string(),
+                Some(v) => v.to_js_string(),
+            };
+            Ok(Value::Str(
+                values(&this)
+                    .iter()
+                    .map(|v| format_js_number(*v))
+                    .collect::<Vec<_>>()
+                    .join(&sep),
+            ))
+        }),
+        "toString" | "toLocaleString" => Value::native(name, move |_i, _t, _a| {
+            Ok(Value::Str(
+                values(&this)
+                    .iter()
+                    .map(|v| format_js_number(*v))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ))
+        }),
+        "at" => Value::native("at", move |_i, _t, args| {
+            let vals = values(&this);
+            let n = to_length_arg(args.first());
+            let index = if n < 0.0 { vals.len() as f64 + n } else { n };
+            Ok(if index >= 0.0 && (index as usize) < vals.len() {
+                Value::Num(vals[index as usize])
+            } else {
+                Value::Undefined
+            })
+        }),
+        "reverse" => Value::native("reverse", move |_i, _t, _a| {
+            let mut vals = values(&this);
+            vals.reverse();
+            for (i, value) in vals.into_iter().enumerate() {
+                typed_write(&this, i, value);
+            }
+            Ok(this.clone())
+        }),
+        "toReversed" => Value::native("toReversed", move |_i, _t, _a| {
+            let mut vals = values(&this);
+            vals.reverse();
+            Ok(rebuild(&vals))
+        }),
+        "sort" | "toSorted" => {
+            let in_place = name == "sort";
+            Value::native(name, move |interp, _t, args| {
+                let mut vals = values(&this);
+                match args.first() {
+                    Some(callback) if is_callable(callback) => {
+                        // Insertion sort with the page comparator
+                        // (bounded sizes in practice).
+                        for i in 1..vals.len() {
+                            let mut j = i;
+                            while j > 0 {
+                                let order = interp
+                                    .call_value(
+                                        callback,
+                                        Value::Undefined,
+                                        &[Value::Num(vals[j - 1]), Value::Num(vals[j])],
+                                    )?
+                                    .to_number();
+                                if order > 0.0 {
+                                    vals.swap(j - 1, j);
+                                    j -= 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => vals.sort_by(|a, b| {
+                        // Typed sort: numeric, NaN last, -0 before +0.
+                        match (a.is_nan(), b.is_nan()) {
+                            (true, true) => std::cmp::Ordering::Equal,
+                            (true, false) => std::cmp::Ordering::Greater,
+                            (false, true) => std::cmp::Ordering::Less,
+                            (false, false) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+                        }
+                    }),
+                }
+                if in_place {
+                    for (i, value) in vals.into_iter().enumerate() {
+                        typed_write(&this, i, value);
+                    }
+                    Ok(this.clone())
+                } else {
+                    Ok(rebuild(&vals))
+                }
+            })
+        }
+        "copyWithin" => Value::native("copyWithin", move |_i, _t, args| {
+            let vals = values(&this);
+            let len = vals.len();
+            let rel = |v: Option<&Value>, default: usize| match v {
+                None | Some(Value::Undefined) => default,
+                Some(v) => {
+                    let n = to_length_arg(Some(v));
+                    if n < 0.0 {
+                        len.saturating_sub((-n) as usize)
+                    } else {
+                        (n as usize).min(len)
+                    }
+                }
+            };
+            let target = rel(args.first(), 0);
+            let start = rel(args.get(1), 0);
+            let end = rel(args.get(2), len);
+            let count = end.saturating_sub(start).min(len.saturating_sub(target));
+            for i in 0..count {
+                typed_write(&this, target + i, vals[start + i]);
+            }
+            Ok(this.clone())
+        }),
+        "with" => Value::native("with", move |_i, _t, args| {
+            let mut vals = values(&this);
+            let n = to_length_arg(args.first());
+            let index = if n < 0.0 { vals.len() as f64 + n } else { n };
+            if index < 0.0 || index as usize >= vals.len() {
+                return Err(throw_error("RangeError", "index is out of bounds".into()));
+            }
+            vals[index as usize] = args.get(1).map(|v| v.to_number()).unwrap_or(f64::NAN);
+            Ok(rebuild(&vals))
+        }),
+        "keys" | "values" | "entries" => {
+            let iter_kind = match name {
+                "keys" => IterKind::Keys,
+                "entries" => IterKind::Entries,
+                _ => IterKind::Values,
+            };
+            Value::native(name, move |_i, _t, _a| {
+                let vals: Vec<Value> = values(&this).into_iter().map(Value::Num).collect();
+                Ok(make_iterator(
+                    IterSource::Snapshot(vals, iter_kind),
+                    "Array Iterator",
+                ))
+            })
+        }
+        "forEach" | "map" | "filter" | "every" | "some" | "find" | "findIndex" => {
+            let op = name.to_string();
+            Value::native(name, move |interp, _t, args| {
+                let callback = args.first().cloned().unwrap_or(Value::Undefined);
+                if !is_callable(&callback) {
+                    return Err(type_error(format!("{op}: callback is not a function")));
+                }
+                let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+                let vals = values(&this);
+                let mut mapped = Vec::new();
+                for (i, value) in vals.iter().enumerate() {
+                    let result = interp.call_value(
+                        &callback,
+                        this_arg.clone(),
+                        &[Value::Num(*value), Value::Num(i as f64), this.clone()],
+                    )?;
+                    match op.as_str() {
+                        "map" => mapped.push(result.to_number()),
+                        "filter" => {
+                            if result.truthy() {
+                                mapped.push(*value);
+                            }
+                        }
+                        "every" => {
+                            if !result.truthy() {
+                                return Ok(Value::Bool(false));
+                            }
+                        }
+                        "some" => {
+                            if result.truthy() {
+                                return Ok(Value::Bool(true));
+                            }
+                        }
+                        "find" => {
+                            if result.truthy() {
+                                return Ok(Value::Num(*value));
+                            }
+                        }
+                        "findIndex" => {
+                            if result.truthy() {
+                                return Ok(Value::Num(i as f64));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(match op.as_str() {
+                    "map" | "filter" => rebuild(&mapped),
+                    "every" => Value::Bool(true),
+                    "some" => Value::Bool(false),
+                    "find" => Value::Undefined,
+                    "findIndex" => Value::Num(-1.0),
+                    _ => Value::Undefined,
+                })
+            })
+        }
+        "reduce" | "reduceRight" => {
+            let right = name == "reduceRight";
+            Value::native(name, move |interp, _t, args| {
+                let callback = args.first().cloned().unwrap_or(Value::Undefined);
+                if !is_callable(&callback) {
+                    return Err(type_error("reduce: callback is not a function".into()));
+                }
+                let vals = values(&this);
+                let mut indices: Vec<usize> = (0..vals.len()).collect();
+                if right {
+                    indices.reverse();
+                }
+                let mut acc = match args.get(1) {
+                    Some(v) => v.clone(),
+                    None => match indices.first() {
+                        Some(&first) => {
+                            indices.remove(0);
+                            Value::Num(vals[first])
+                        }
+                        None => {
+                            return Err(type_error(
+                                "reduce of empty array with no initial value".into(),
+                            ))
+                        }
+                    },
+                };
+                for i in indices {
+                    acc = interp.call_value(
+                        &callback,
+                        Value::Undefined,
+                        &[acc, Value::Num(vals[i]), Value::Num(i as f64), this.clone()],
+                    )?;
+                }
+                Ok(acc)
+            })
+        }
+        _ => return None,
+    }))
+}
+
+fn data_view_method(this: Value, name: &str) -> Option<JsResult<Value>> {
+    let (kind, is_set) = match name {
+        "getInt8" => (DataViewKind::Int8, false),
+        "getUint8" => (DataViewKind::Uint8, false),
+        "getInt16" => (DataViewKind::Int16, false),
+        "getUint16" => (DataViewKind::Uint16, false),
+        "getInt32" => (DataViewKind::Int32, false),
+        "getUint32" => (DataViewKind::Uint32, false),
+        "getFloat32" => (DataViewKind::Float32, false),
+        "getFloat64" => (DataViewKind::Float64, false),
+        "setInt8" => (DataViewKind::Int8, true),
+        "setUint8" => (DataViewKind::Uint8, true),
+        "setInt16" => (DataViewKind::Int16, true),
+        "setUint16" => (DataViewKind::Uint16, true),
+        "setInt32" => (DataViewKind::Int32, true),
+        "setUint32" => (DataViewKind::Uint32, true),
+        "setFloat32" => (DataViewKind::Float32, true),
+        "setFloat64" => (DataViewKind::Float64, true),
+        _ => return None,
+    };
+    Some(Ok(Value::native(name, move |_i, _t, args| {
+        let buffer = object_get_own(&this, "__crabby_buffer").unwrap_or(Value::Undefined);
+        let view_offset = object_get_own(&this, "__crabby_offset")
+            .map(|v| v.to_number() as usize)
+            .unwrap_or(0);
+        let view_length = object_get_own(&this, "__crabby_length")
+            .map(|v| v.to_number() as usize)
+            .unwrap_or(0);
+        let at = to_length_arg(args.first());
+        if at < 0.0 || at as usize + kind.bytes() > view_length {
+            return Err(throw_error(
+                "RangeError",
+                "offset is outside the bounds of the DataView".into(),
+            ));
+        }
+        let at = view_offset + at as usize;
+        let little_endian = if is_set {
+            args.get(2).map(|v| v.truthy()).unwrap_or(false)
+        } else {
+            args.get(1).map(|v| v.truthy()).unwrap_or(false)
+        };
+        if is_set {
+            let value = args.get(1).map(|v| v.to_number()).unwrap_or(0.0);
+            let encoded = kind.write(value, little_endian);
+            if let Some(storage) = shared_bytes(&buffer) {
+                let mut storage = storage.borrow_mut();
+                for (i, byte) in encoded.into_iter().enumerate() {
+                    if at + i < storage.len() {
+                        storage[at + i] = Value::Num(byte as f64);
+                    }
+                }
+            }
+            Ok(Value::Undefined)
+        } else {
+            let bytes =
+                value_bytes(&object_get_own(&buffer, "__crabby_bytes").unwrap_or(Value::Undefined));
+            Ok(Value::Num(
+                kind.read(&bytes[at..at + kind.bytes()], little_endian),
+            ))
+        }
+    })))
+}
+
+// ------------------------------------------------------------ structuredClone / crypto
+
+/// Deep clone for `structuredClone`: plain objects, arrays,
+/// Map/Set, RegExp, ArrayBuffer/views/DataView, Blob/File and
+/// DOMException, with cycle support through an identity memo.
+/// Functions, elements and class instances with methods are a
+/// `DataCloneError`, per spec (class instances clone as plain
+/// objects of their own properties in browsers; here the
+/// class marker is dropped and own props are cloned).
+fn structured_clone(
+    value: &Value,
+    memo: &mut HashMap<usize, Value>,
+    depth: usize,
+) -> JsResult<Value> {
+    if depth > 512 {
+        return Err(throw_dom(
+            "DataCloneError",
+            "value is nested too deeply to clone",
+        ));
+    }
+    Ok(match value {
+        Value::Undefined | Value::Null | Value::Bool(_) | Value::Num(_) | Value::Str(_) => {
+            value.clone()
+        }
+        Value::Array(items) => {
+            let id = Rc::as_ptr(items) as usize;
+            if let Some(existing) = memo.get(&id) {
+                return Ok(existing.clone());
+            }
+            let out = Value::arr(Vec::new());
+            memo.insert(id, out.clone());
+            let cloned: Vec<Value> = items
+                .borrow()
+                .clone()
+                .iter()
+                .map(|item| structured_clone(item, memo, depth + 1))
+                .collect::<JsResult<Vec<_>>>()?;
+            if let Value::Array(out_items) = &out {
+                *out_items.borrow_mut() = cloned;
+            }
+            out
+        }
+        Value::Map(data) => {
+            let id = Rc::as_ptr(data) as usize;
+            if let Some(existing) = memo.get(&id) {
+                return Ok(existing.clone());
+            }
+            let out = new_map();
+            memo.insert(id, out.clone());
+            let slots = data.borrow().slots.clone();
+            for slot in slots.into_iter().flatten() {
+                let key = structured_clone(&slot.0, memo, depth + 1)?;
+                let entry = structured_clone(&slot.1, memo, depth + 1)?;
+                if let Value::Map(out_data) = &out {
+                    map_set(out_data, key, entry)?;
+                }
+            }
+            out
+        }
+        Value::Set(data) => {
+            let id = Rc::as_ptr(data) as usize;
+            if let Some(existing) = memo.get(&id) {
+                return Ok(existing.clone());
+            }
+            let out = new_set();
+            memo.insert(id, out.clone());
+            let slots = data.borrow().slots.clone();
+            for slot in slots.into_iter().flatten() {
+                let entry = structured_clone(&slot, memo, depth + 1)?;
+                if let Value::Set(out_data) = &out {
+                    set_add(out_data, entry)?;
+                }
+            }
+            out
+        }
+        Value::RegExp(re) => {
+            let regex = crate::regex::Regex::compile(
+                &re.regex.source,
+                &re.regex.flags.to_string_canonical(),
+            )
+            .map_err(|e| throw_dom("DataCloneError", &e))?;
+            Value::RegExp(Rc::new(RegExpValue {
+                regex,
+                last_index: RefCell::new(*re.last_index.borrow()),
+            }))
+        }
+        Value::Object(pairs) => {
+            if let Some(kind_name) = webapi_type(value) {
+                return Ok(match kind_name.as_str() {
+                    "ArrayBuffer" => make_array_buffer(view_bytes(value).unwrap_or_default()),
+                    "DataView" => {
+                        let bytes = view_bytes(value).unwrap_or_default();
+                        let len = bytes.len();
+                        make_data_view(make_array_buffer(bytes), 0, len)
+                    }
+                    "Blob" | "File" => {
+                        let blob_type = object_get_own(value, "__crabby_blob_type")
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default();
+                        let file = if kind_name == "File" {
+                            Some((
+                                object_get_own(value, "name")
+                                    .map(|v| v.to_js_string())
+                                    .unwrap_or_default(),
+                                object_get_own(value, "lastModified")
+                                    .map(|v| v.to_number())
+                                    .unwrap_or(0.0),
+                            ))
+                        } else {
+                            None
+                        };
+                        make_blob(view_bytes(value).unwrap_or_default(), blob_type, file)
+                    }
+                    "DOMException" => dom_exception(
+                        &object_get_own(value, "name")
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default(),
+                        &object_get_own(value, "message")
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default(),
+                    ),
+                    name if TypedKind::from_name(name).is_some() => {
+                        let kind = TypedKind::from_name(name).unwrap();
+                        let bytes = view_bytes(value).unwrap_or_default();
+                        let len = bytes.len() / kind.bytes_per_element();
+                        make_typed(kind, make_array_buffer(bytes), 0, len)
+                    }
+                    _ => {
+                        return Err(throw_dom(
+                            "DataCloneError",
+                            &format!("{kind_name} object could not be cloned"),
+                        ))
+                    }
+                });
+            }
+            if let Some(kind_name) = entry_list_type(value) {
+                // `__crabby_type` also marks Date and the
+                // entry-list host objects. Date and FormData
+                // are structured-clone serializable; the rest
+                // (Headers, URLSearchParams, Request/Response,
+                // ports, caches, ...) are not.
+                return Ok(match kind_name.as_str() {
+                    "Date" => date_object(
+                        object_get_own(value, "__crabby_millis")
+                            .map(|v| v.to_number())
+                            .unwrap_or(f64::NAN),
+                    ),
+                    "FormData" => make_entry_list(
+                        EntryListKind::FormData,
+                        entry_list_entries(value).unwrap_or_default(),
+                    ),
+                    _ => {
+                        return Err(throw_dom(
+                            "DataCloneError",
+                            &format!("{kind_name} object could not be cloned"),
+                        ))
+                    }
+                });
+            }
+            let id = Rc::as_ptr(pairs) as usize;
+            if let Some(existing) = memo.get(&id) {
+                return Ok(existing.clone());
+            }
+            let out = Value::obj(Vec::new());
+            memo.insert(id, out.clone());
+            let mut cloned_pairs = Vec::new();
+            for (key, item) in pairs.borrow().clone() {
+                if key.starts_with("__crabby") {
+                    continue;
+                }
+                cloned_pairs.push((key, structured_clone(&item, memo, depth + 1)?));
+            }
+            if let Value::Object(out_pairs) = &out {
+                *out_pairs.borrow_mut() = cloned_pairs;
+            }
+            out
+        }
+        _ => return Err(throw_dom("DataCloneError", "value could not be cloned")),
+    })
+}
+
+fn crypto_object() -> Value {
+    Value::obj(vec![
+        (
+            "getRandomValues".into(),
+            Value::native("getRandomValues", |_i, _t, args| {
+                let target = args.first().cloned().unwrap_or(Value::Undefined);
+                let Some((kind, buffer, offset, length)) = typed_parts(&target) else {
+                    return Err(type_error(
+                        "getRandomValues: argument is not an integer typed array".into(),
+                    ));
+                };
+                if kind.is_float() {
+                    return Err(type_error(
+                        "getRandomValues: argument is not an integer typed array".into(),
+                    ));
+                }
+                let byte_len = length * kind.bytes_per_element();
+                if byte_len > crate::webapi::MAX_RANDOM_VALUES_BYTES {
+                    return Err(throw_dom(
+                        "QuotaExceededError",
+                        "the requested length exceeds 65,536 bytes",
+                    ));
+                }
+                let (bytes, _from_os) = crate::webapi::random_bytes(byte_len);
+                if let Some(storage) = shared_bytes(&buffer) {
+                    let mut storage = storage.borrow_mut();
+                    for (i, byte) in bytes.into_iter().enumerate() {
+                        if offset + i < storage.len() {
+                            storage[offset + i] = Value::Num(byte as f64);
+                        }
+                    }
+                }
+                Ok(target)
+            }),
+        ),
+        (
+            "randomUUID".into(),
+            Value::native("randomUUID", |_i, _t, _a| {
+                let (bytes, _from_os) = crate::webapi::random_bytes(16);
+                let mut fixed = [0u8; 16];
+                fixed.copy_from_slice(&bytes);
+                Ok(Value::Str(crate::webapi::format_uuid_v4(fixed)))
+            }),
+        ),
+        (
+            "subtle".into(),
+            Value::obj(vec![(
+                "digest".into(),
+                Value::native("digest", |_i, _t, args| {
+                    let algorithm = match args.first() {
+                        Some(Value::Str(name)) => name.clone(),
+                        Some(other) => object_get_own(other, "name")
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    if !algorithm.eq_ignore_ascii_case("SHA-256") {
+                        return Ok(rejected_promise(dom_exception(
+                            "NotSupportedError",
+                            "only SHA-256 digest is implemented",
+                        )));
+                    }
+                    let data = args.get(1).cloned().unwrap_or(Value::Undefined);
+                    let Some(bytes) = view_bytes(&data) else {
+                        return Ok(rejected_promise(Value::obj(vec![
+                            ("name".into(), Value::Str("TypeError".into())),
+                            (
+                                "message".into(),
+                                Value::Str("digest: data is not a BufferSource".into()),
+                            ),
+                        ])));
+                    };
+                    Ok(resolved_promise(make_array_buffer(
+                        foundation::crypto::sha256(&bytes).to_vec(),
+                    )))
+                }),
+            )]),
+        ),
+    ])
+}
+
 // ------------------------------------------------------------------ tests
+
+// ---------------------------------------------------------- Web Animations API
+//
+// Leap-22: `element.animate()`, `Animation`/`KeyframeEffect`,
+// `document.timeline`, `getAnimations()`, finish/cancel
+// events and the `finished`/`ready` promises. The pure model
+// (timing, keyframe normalization, composite sampling, the
+// play/pause/cancel/finish/reverse state machine) lives in
+// `crate::web_anim`; here JS values decode into it and
+// facades expose it. Animations are shared state: the shell
+// clock adopts the same objects (`PageRuntime::
+// web_animation_handles`) and samples them into layout/paint
+// between CSS animations and CSS transitions.
+//
+// Honest limits (labeled, feature-detectable): play/pause
+// apply immediately, so `pending` is always false and `ready`
+// is already resolved; CSS animations/transitions are not yet
+// reflected as CSSAnimation/CSSTransition in getAnimations()
+// (script animations only); no scroll/view timelines (every
+// animation runs on the document timeline), no
+// pseudo-element targets (`pseudoElement` throws
+// NotSupportedError), and a detached-element target runs its
+// clock/events but paints nothing until it has a DOM path.
+
+/// JS-side bookkeeping for one animation facade: identity,
+/// event handlers and the finished/ready promise cells.
+#[derive(Clone)]
+struct AnimFacade {
+    facade: Value,
+    effect_facade: Rc<RefCell<Value>>,
+    listeners: Rc<RefCell<Vec<(String, Value)>>>,
+    onfinish: Rc<RefCell<Value>>,
+    oncancel: Rc<RefCell<Value>>,
+    finished: Rc<RefCell<Rc<RefCell<PromiseState>>>>,
+    ready: Rc<RefCell<PromiseState>>,
+}
+
+fn easing_to_string(timing: TimingFunction) -> String {
+    match timing {
+        TimingFunction::Linear => "linear".into(),
+        t if t == TimingFunction::EASE => "ease".into(),
+        t if t == TimingFunction::EASE_IN => "ease-in".into(),
+        t if t == TimingFunction::EASE_OUT => "ease-out".into(),
+        t if t == TimingFunction::EASE_IN_OUT => "ease-in-out".into(),
+        TimingFunction::CubicBezier { x1, y1, x2, y2 } => {
+            format!("cubic-bezier({x1}, {y1}, {x2}, {y2})")
+        }
+        TimingFunction::Steps { count, jump } => {
+            let term = match jump {
+                crate::css_anim::JumpTerm::JumpStart => "jump-start",
+                crate::css_anim::JumpTerm::JumpEnd => "jump-end",
+                crate::css_anim::JumpTerm::JumpNone => "jump-none",
+                crate::css_anim::JumpTerm::JumpBoth => "jump-both",
+            };
+            format!("steps({count}, {term})")
+        }
+    }
+}
+
+fn direction_to_string(direction: AnimationDirection) -> &'static str {
+    match direction {
+        AnimationDirection::Normal => "normal",
+        AnimationDirection::Reverse => "reverse",
+        AnimationDirection::Alternate => "alternate",
+        AnimationDirection::AlternateReverse => "alternate-reverse",
+    }
+}
+
+fn fill_to_string(fill: FillMode) -> &'static str {
+    match fill {
+        FillMode::None => "none",
+        FillMode::Forwards => "forwards",
+        FillMode::Backwards => "backwards",
+        FillMode::Both => "both",
+    }
+}
+
+/// Parsed `KeyframeAnimationOptions`: timing plus the
+/// effect-level composite modes and the animation id.
+struct AnimOptions {
+    timing: EffectTiming,
+    composite: Composite,
+    iteration_composite: IterationComposite,
+    id: String,
+}
+
+impl Interp<'_> {
+    fn opt_prop(&mut self, object: &Value, name: &str) -> JsResult<Option<Value>> {
+        match self.get_prop(object, name)? {
+            Value::Undefined => Ok(None),
+            value => Ok(Some(value)),
+        }
+    }
+
+    /// Decode an options argument (number = duration, object =
+    /// dictionary, undefined = defaults) over `base` timing.
+    fn parse_anim_options(
+        &mut self,
+        arg: Option<&Value>,
+        base: EffectTiming,
+    ) -> JsResult<AnimOptions> {
+        let mut out = AnimOptions {
+            timing: base,
+            composite: Composite::Replace,
+            iteration_composite: IterationComposite::Replace,
+            id: String::new(),
+        };
+        let Some(arg) = arg else {
+            return Ok(out);
+        };
+        match arg {
+            Value::Undefined | Value::Null => return Ok(out),
+            Value::Num(duration) => {
+                out.timing.duration_ms = Some(*duration);
+            }
+            Value::Object(_) => {
+                if let Some(value) = self.opt_prop(arg, "pseudoElement")? {
+                    if !matches!(value, Value::Null) {
+                        return Err(throw_dom(
+                            "NotSupportedError",
+                            "pseudo-element animation targets are not supported yet",
+                        ));
+                    }
+                }
+                if let Some(value) = self.opt_prop(arg, "delay")? {
+                    out.timing.delay_ms = value.to_number();
+                }
+                if let Some(value) = self.opt_prop(arg, "endDelay")? {
+                    out.timing.end_delay_ms = value.to_number();
+                }
+                if let Some(value) = self.opt_prop(arg, "duration")? {
+                    out.timing.duration_ms = match &value {
+                        Value::Str(text) if text == "auto" => None,
+                        Value::Str(text) => {
+                            return Err(type_error(format!(
+                                "duration \"{text}\" is not a number or \"auto\""
+                            )))
+                        }
+                        other => Some(other.to_number()),
+                    };
+                }
+                if let Some(value) = self.opt_prop(arg, "iterations")? {
+                    out.timing.iterations = value.to_number();
+                }
+                if let Some(value) = self.opt_prop(arg, "iterationStart")? {
+                    out.timing.iteration_start = value.to_number();
+                }
+                if let Some(value) = self.opt_prop(arg, "direction")? {
+                    out.timing.direction = match value.to_js_string().as_str() {
+                        "normal" => AnimationDirection::Normal,
+                        "reverse" => AnimationDirection::Reverse,
+                        "alternate" => AnimationDirection::Alternate,
+                        "alternate-reverse" => AnimationDirection::AlternateReverse,
+                        other => {
+                            return Err(type_error(format!(
+                                "direction \"{other}\" is not a valid playback direction"
+                            )))
+                        }
+                    };
+                }
+                if let Some(value) = self.opt_prop(arg, "fill")? {
+                    out.timing.fill = match value.to_js_string().as_str() {
+                        "none" => FillMode::None,
+                        "forwards" => FillMode::Forwards,
+                        "backwards" => FillMode::Backwards,
+                        "both" => FillMode::Both,
+                        // "auto" computes to none for a
+                        // keyframe effect.
+                        "auto" => FillMode::None,
+                        other => {
+                            return Err(type_error(format!(
+                                "fill \"{other}\" is not a valid fill mode"
+                            )))
+                        }
+                    };
+                }
+                if let Some(value) = self.opt_prop(arg, "easing")? {
+                    let text = value.to_js_string();
+                    out.timing.easing = TimingFunction::parse(&text).ok_or_else(|| {
+                        type_error(format!("easing \"{text}\" is not a valid easing function"))
+                    })?;
+                }
+                if let Some(value) = self.opt_prop(arg, "composite")? {
+                    let text = value.to_js_string();
+                    out.composite = Composite::parse(&text).ok_or_else(|| {
+                        type_error(format!(
+                            "composite \"{text}\" is not a valid composite mode"
+                        ))
+                    })?;
+                }
+                if let Some(value) = self.opt_prop(arg, "iterationComposite")? {
+                    let text = value.to_js_string();
+                    out.iteration_composite =
+                        IterationComposite::parse(&text).ok_or_else(|| {
+                            type_error(format!(
+                                "iterationComposite \"{text}\" is not a valid iteration composite mode"
+                            ))
+                        })?;
+                }
+                if let Some(value) = self.opt_prop(arg, "id")? {
+                    out.id = value
+                        .to_js_string()
+                        .chars()
+                        .take(MAX_ANIM_ID_CHARS)
+                        .collect();
+                }
+            }
+            other => {
+                return Err(type_error(format!(
+                    "animation options must be a number or an object, not {}",
+                    other.type_name()
+                )))
+            }
+        }
+        out.timing
+            .validate()
+            .map_err(|message| type_error(message))?;
+        Ok(out)
+    }
+
+    /// Decode a keyframes argument: an array of keyframe
+    /// objects, a property-indexed object, or null/undefined
+    /// (empty). See `crate::web_anim::normalize_keyframes`
+    /// for offset distribution and refusals.
+    fn parse_keyframes_arg(&mut self, arg: &Value) -> JsResult<Vec<RawKeyframe>> {
+        match arg {
+            Value::Null | Value::Undefined => Ok(Vec::new()),
+            Value::Array(items) => {
+                let items = items.borrow().clone();
+                let mut out = Vec::with_capacity(items.len());
+                for item in &items {
+                    let Value::Object(pairs) = item else {
+                        return Err(type_error("each keyframe must be an object".into()));
+                    };
+                    let pairs = pairs.borrow().clone();
+                    let mut frame = RawKeyframe {
+                        offset: None,
+                        easing: None,
+                        composite: None,
+                        declarations: Vec::new(),
+                    };
+                    for (name, value) in &pairs {
+                        if name.starts_with("__crabby_") {
+                            continue;
+                        }
+                        match name.as_str() {
+                            "offset" => {
+                                frame.offset = match value {
+                                    Value::Null | Value::Undefined => None,
+                                    other => Some(other.to_number()),
+                                };
+                            }
+                            "easing" => {
+                                let text = value.to_js_string();
+                                frame.easing = Some(TimingFunction::parse(&text).ok_or_else(
+                                    || {
+                                        type_error(format!(
+                                            "keyframe easing \"{text}\" is not a valid easing function"
+                                        ))
+                                    },
+                                )?);
+                            }
+                            "composite" => {
+                                let text = value.to_js_string();
+                                frame.composite = Some(Composite::parse(&text).ok_or_else(
+                                    || {
+                                        type_error(format!(
+                                            "keyframe composite \"{text}\" is not a valid composite mode"
+                                        ))
+                                    },
+                                )?);
+                            }
+                            property => {
+                                frame.declarations.push((
+                                    css_property_name(property),
+                                    keyframe_value_string(value),
+                                ));
+                            }
+                        }
+                    }
+                    out.push(frame);
+                }
+                Ok(out)
+            }
+            Value::Object(pairs) => {
+                // Property-indexed keyframes:
+                // { opacity: [0, 1], width: ["0px", "100px"] }
+                let pairs = pairs.borrow().clone();
+                let mut offsets: Vec<Option<f64>> = Vec::new();
+                let mut easings: Vec<Option<TimingFunction>> = Vec::new();
+                let mut composites: Vec<Option<Composite>> = Vec::new();
+                let mut properties: Vec<(String, Vec<String>)> = Vec::new();
+                let mut count = 0usize;
+                for (name, value) in &pairs {
+                    if name.starts_with("__crabby_") {
+                        continue;
+                    }
+                    let values: Vec<Value> = match value {
+                        Value::Array(items) => items.borrow().clone(),
+                        other => vec![other.clone()],
+                    };
+                    match name.as_str() {
+                        "offset" => {
+                            count = count.max(values.len());
+                            offsets = values
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Null | Value::Undefined => None,
+                                    other => Some(other.to_number()),
+                                })
+                                .collect();
+                        }
+                        "easing" => {
+                            easings = values
+                                .iter()
+                                .map(|v| {
+                                    let text = v.to_js_string();
+                                    TimingFunction::parse(&text).map(Some).ok_or_else(|| {
+                                        type_error(format!(
+                                            "keyframe easing \"{text}\" is not a valid easing function"
+                                        ))
+                                    })
+                                })
+                                .collect::<JsResult<Vec<_>>>()?;
+                        }
+                        "composite" => {
+                            composites = values
+                                .iter()
+                                .map(|v| {
+                                    let text = v.to_js_string();
+                                    Composite::parse(&text).map(Some).ok_or_else(|| {
+                                        type_error(format!(
+                                            "keyframe composite \"{text}\" is not a valid composite mode"
+                                        ))
+                                    })
+                                })
+                                .collect::<JsResult<Vec<_>>>()?;
+                        }
+                        property => {
+                            count = count.max(values.len());
+                            properties.push((
+                                css_property_name(property),
+                                values.iter().map(keyframe_value_string).collect(),
+                            ));
+                        }
+                    }
+                }
+                if count == 0 {
+                    return Ok(Vec::new());
+                }
+                // A shorter value list spreads evenly across
+                // the frame span (spec property-indexed
+                // distribution).
+                let pick = |len: usize, index: usize| -> usize {
+                    if len <= 1 || count <= 1 {
+                        0
+                    } else {
+                        ((index as f64) * ((len - 1) as f64) / ((count - 1) as f64)).round()
+                            as usize
+                    }
+                };
+                let mut out = Vec::with_capacity(count);
+                for index in 0..count {
+                    let mut frame = RawKeyframe {
+                        offset: offsets.get(pick(offsets.len(), index)).copied().flatten(),
+                        easing: easings.get(pick(easings.len(), index)).copied().flatten(),
+                        composite: composites
+                            .get(pick(composites.len(), index))
+                            .copied()
+                            .flatten(),
+                        declarations: Vec::new(),
+                    };
+                    if offsets.len() == count {
+                        frame.offset = offsets[index];
+                    }
+                    for (property, values) in &properties {
+                        if let Some(value) = values.get(pick(values.len(), index)) {
+                            frame.declarations.push((property.clone(), value.clone()));
+                        }
+                    }
+                    out.push(frame);
+                }
+                Ok(out)
+            }
+            other => Err(type_error(format!(
+                "keyframes must be an array, an object, or null, not {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    fn next_animation_id(&mut self) -> u64 {
+        let id = self.next_anim_id;
+        self.next_anim_id += 1;
+        id
+    }
+
+    /// The document timeline facade (identity-stable per
+    /// realm, so `document.timeline === anim.timeline`).
+    fn timeline_facade(&mut self) -> Value {
+        if let Some(facade) = &self.timeline_facade {
+            return facade.clone();
+        }
+        let epoch = self.timeline_epoch;
+        let facade = Value::obj(vec![
+            (
+                "__crabby_type".into(),
+                Value::Str("DocumentTimeline".into()),
+            ),
+            (
+                "__crabby_get_currentTime".into(),
+                Value::native("get currentTime", move |interp, _t, _a| {
+                    let _ = epoch;
+                    Ok(Value::Num(interp.timeline_now_ms()))
+                }),
+            ),
+        ]);
+        self.timeline_facade = Some(facade.clone());
+        facade
+    }
+
+    /// Facade for a shared keyframe effect (identity-stable:
+    /// `anim.effect === effect` after attachment).
+    fn effect_facade(&mut self, effect: &SharedEffect) -> Value {
+        for (held, facade, _owner) in self.effect_facades.values() {
+            if Rc::ptr_eq(held, effect) {
+                return facade.clone();
+            }
+        }
+        let id = self.next_animation_id();
+        let owner: Rc<RefCell<Option<Rc<RefCell<WebAnimation>>>>> = Rc::new(RefCell::new(None));
+        let facade = make_effect_facade(id, effect.clone(), owner.clone());
+        self.effect_facades
+            .insert(id, (effect.clone(), facade.clone(), owner));
+        facade
+    }
+
+    /// Register an animation in this realm and return its
+    /// facade (identity-stable for getAnimations()).
+    fn register_animation(&mut self, anim: Rc<RefCell<WebAnimation>>) -> Value {
+        let id = anim.borrow().id;
+        if let Some(held) = self.anim_facades.get(&id) {
+            return held.facade.clone();
+        }
+        if !self
+            .web_animations
+            .iter()
+            .any(|held| Rc::ptr_eq(held, &anim))
+        {
+            self.web_animations.push(anim.clone());
+        }
+        let effect_facade = match &anim.borrow().effect {
+            Some(effect) => {
+                let facade = self.effect_facade(&effect.clone());
+                // Bind the effect facade to its owning
+                // animation so getComputedTiming reports the
+                // real local time/progress.
+                for (held, _facade, owner) in self.effect_facades.values() {
+                    if Rc::ptr_eq(held, effect) {
+                        *owner.borrow_mut() = Some(anim.clone());
+                    }
+                }
+                facade
+            }
+            None => Value::Null,
+        };
+        let facade = make_animation_facade(
+            anim.clone(),
+            Rc::new(RefCell::new(effect_facade)),
+            self.timeline_epoch,
+        );
+        self.anim_facades.insert(id, facade.clone());
+        facade.facade
+    }
+
+    /// `element.animate(keyframes, options)`.
+    fn element_animate(&mut self, target: Option<Vec<usize>>, args: &[Value]) -> JsResult<Value> {
+        if self.web_animations.len() >= MAX_WEB_ANIMATIONS {
+            return Err(throw_error(
+                "RangeError",
+                format!("animation limit reached ({MAX_WEB_ANIMATIONS}, Crabby subset bound)"),
+            ));
+        }
+        let keyframes = self.parse_keyframes_arg(args.first().unwrap_or(&Value::Null))?;
+        let options = self.parse_anim_options(args.get(1), EffectTiming::default())?;
+        let effect = KeyframeEffectModel::new(
+            target,
+            keyframes,
+            options.timing,
+            options.composite,
+            options.iteration_composite,
+        )
+        .map_err(type_error)?;
+        let id = self.next_animation_id();
+        let mut anim = WebAnimation::new(id, effect, self.timeline_now_ms());
+        anim.id_string = options.id;
+        Ok(self.register_animation(Rc::new(RefCell::new(anim))))
+    }
+
+    /// Relevant script animations for a target path (`None` =
+    /// whole document), optionally including descendants.
+    /// Idle and auto-removed animations are excluded, per
+    /// spec; finished bookkeeping ticks first so a just-ended
+    /// animation is already gone.
+    fn get_animations(&mut self, target: Option<&[usize]>, subtree: bool) -> Vec<Value> {
+        let now = self.timeline_now_ms();
+        let animations = self.web_animations.clone();
+        let mut out = Vec::new();
+        for anim in &animations {
+            let (relevant, id) = {
+                let mut state = anim.borrow_mut();
+                state.tick(now);
+                let relevant = state.play_state(now) != PlayState::Idle
+                    && state.replace_state != crate::web_anim::ReplaceState::Removed
+                    && match (target, state.effect.as_ref()) {
+                        (None, Some(_)) => true,
+                        (Some(path), Some(effect)) => match effect.borrow().target.as_deref() {
+                            Some(effect_path) => {
+                                effect_path == path
+                                    || (subtree
+                                        && effect_path.len() > path.len()
+                                        && effect_path[..path.len()] == *path)
+                            }
+                            None => false,
+                        },
+                        _ => false,
+                    };
+                (relevant, state.id)
+            };
+            if relevant {
+                if let Some(held) = self.anim_facades.get(&id) {
+                    out.push(held.facade.clone());
+                } else {
+                    out.push(self.register_animation(anim.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Dispatch queued finish/cancel events into this realm
+    /// and settle the finished promises. Called at every
+    /// drain checkpoint and by the shell clock each frame.
+    fn drain_web_animation_events(&mut self, errors: &mut Vec<String>) -> bool {
+        let now = self.timeline_now_ms();
+        let animations = self.web_animations.clone();
+        let mut progressed = false;
+        for anim in &animations {
+            let (id, events, current) = {
+                let mut state = anim.borrow_mut();
+                state.tick(now);
+                (
+                    state.id,
+                    std::mem::take(&mut state.events),
+                    state.current_time_ms(now),
+                )
+            };
+            if events.is_empty() {
+                continue;
+            }
+            progressed = true;
+            let Some(held) = self.anim_facades.get(&id).cloned() else {
+                continue;
+            };
+            for event in events {
+                // Settle the finished promise for this run.
+                {
+                    let state = held.finished.borrow().clone();
+                    match event {
+                        WebAnimEvent::Finish => {
+                            settle_promise(self, &state, Ok(held.facade.clone()));
+                        }
+                        WebAnimEvent::Cancel => {
+                            settle_promise(
+                                self,
+                                &state,
+                                Err(dom_exception("AbortError", "The animation was cancelled")),
+                            );
+                            // The next run gets a fresh
+                            // finished promise (spec).
+                            *held.finished.borrow_mut() = new_promise_state();
+                        }
+                    }
+                }
+                let handler = match event {
+                    WebAnimEvent::Finish => held.onfinish.borrow().clone(),
+                    WebAnimEvent::Cancel => held.oncancel.borrow().clone(),
+                };
+                let listeners: Vec<Value> = held
+                    .listeners
+                    .borrow()
+                    .iter()
+                    .filter(|(name, _)| name == event.event_type())
+                    .map(|(_, handler)| handler.clone())
+                    .collect();
+                let event_value = Value::obj(vec![
+                    ("type".into(), Value::Str(event.event_type().into())),
+                    ("target".into(), held.facade.clone()),
+                    ("currentTarget".into(), held.facade.clone()),
+                    (
+                        "currentTime".into(),
+                        current.map(Value::Num).unwrap_or(Value::Null),
+                    ),
+                    ("timelineTime".into(), Value::Num(now)),
+                    ("bubbles".into(), Value::Bool(false)),
+                    ("cancelable".into(), Value::Bool(false)),
+                    (
+                        "preventDefault".into(),
+                        Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+                    ),
+                ]);
+                for handler in std::iter::once(handler).chain(listeners) {
+                    if is_callable(&handler) {
+                        if let Err(Flow::Throw(value)) =
+                            self.call_value(&handler, held.facade.clone(), &[event_value.clone()])
+                        {
+                            errors.push(format!(
+                                "{} handler: {}",
+                                event.event_type(),
+                                describe_thrown(&value)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        progressed
+    }
+}
+
+/// camelCase JS property -> kebab-case CSS property, with
+/// the `cssFloat` special case; custom properties pass
+/// through.
+fn css_property_name(name: &str) -> String {
+    if name == "cssFloat" {
+        return "float".into();
+    }
+    if name.starts_with("--") {
+        return name.to_string();
+    }
+    camel_to_kebab(name)
+}
+
+fn keyframe_value_string(value: &Value) -> String {
+    match value {
+        Value::Array(items) => items
+            .borrow()
+            .iter()
+            .map(|item| item.to_js_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.to_js_string(),
+    }
+}
+
+fn timing_object(timing: &EffectTiming) -> Value {
+    Value::obj(vec![
+        ("delay".into(), Value::Num(timing.delay_ms)),
+        ("endDelay".into(), Value::Num(timing.end_delay_ms)),
+        (
+            "fill".into(),
+            Value::Str(fill_to_string(timing.fill).into()),
+        ),
+        ("iterationStart".into(), Value::Num(timing.iteration_start)),
+        ("iterations".into(), Value::Num(timing.iterations)),
+        (
+            "duration".into(),
+            timing
+                .duration_ms
+                .map(Value::Num)
+                .unwrap_or_else(|| Value::Str("auto".into())),
+        ),
+        (
+            "direction".into(),
+            Value::Str(direction_to_string(timing.direction).into()),
+        ),
+        ("easing".into(), Value::Str(easing_to_string(timing.easing))),
+    ])
+}
+
+fn make_effect_facade(
+    id: u64,
+    effect: SharedEffect,
+    owner: Rc<RefCell<Option<Rc<RefCell<WebAnimation>>>>>,
+) -> Value {
+    let mut pairs: Vec<(String, Value)> = vec![
+        ("__crabby_type".into(), Value::Str("KeyframeEffect".into())),
+        ("__crabby_effect_id".into(), Value::Num(id as f64)),
+    ];
+    let mut getter = |name: &str, f: Box<dyn Fn(&KeyframeEffectModel) -> Value>| {
+        let effect = effect.clone();
+        pairs.push((
+            format!("__crabby_get_{name}"),
+            Value::native(name, move |_i, _t, _a| Ok(f(&effect.borrow()))),
+        ));
+    };
+    getter(
+        "target",
+        Box::new(|model| {
+            model
+                .target
+                .clone()
+                .map(Value::Element)
+                .unwrap_or(Value::Null)
+        }),
+    );
+    getter("pseudoElement", Box::new(|_| Value::Null));
+    getter(
+        "composite",
+        Box::new(|model| Value::Str(model.composite.as_str().into())),
+    );
+    getter(
+        "iterationComposite",
+        Box::new(|model| Value::Str(model.iteration_composite.as_str().into())),
+    );
+    getter("parent", Box::new(|_| Value::Null));
+    getter("nextSibling", Box::new(|_| Value::Null));
+    getter("previousSibling", Box::new(|_| Value::Null));
+    drop(getter);
+
+    let target_effect = effect.clone();
+    pairs.push((
+        "__crabby_set_target".into(),
+        Value::native("set target", move |_i, _t, args| {
+            let mut model = target_effect.borrow_mut();
+            model.target = match args.first() {
+                Some(Value::Element(path)) => Some(path.clone()),
+                _ => None,
+            };
+            Ok(Value::Undefined)
+        }),
+    ));
+    let composite_effect = effect.clone();
+    pairs.push((
+        "__crabby_set_composite".into(),
+        Value::native("set composite", move |_i, _t, args| {
+            let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+            composite_effect.borrow_mut().composite = Composite::parse(&text).ok_or_else(|| {
+                type_error(format!(
+                    "composite \"{text}\" is not a valid composite mode"
+                ))
+            })?;
+            Ok(Value::Undefined)
+        }),
+    ));
+    let iteration_effect = effect.clone();
+    pairs.push((
+        "__crabby_set_iterationComposite".into(),
+        Value::native("set iterationComposite", move |_i, _t, args| {
+            let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+            iteration_effect.borrow_mut().iteration_composite = IterationComposite::parse(&text)
+                .ok_or_else(|| {
+                    type_error(format!(
+                        "iterationComposite \"{text}\" is not a valid iteration composite mode"
+                    ))
+                })?;
+            Ok(Value::Undefined)
+        }),
+    ));
+
+    let timing_effect = effect.clone();
+    pairs.push((
+        "getTiming".into(),
+        Value::native("getTiming", move |_i, _t, _a| {
+            Ok(timing_object(&timing_effect.borrow().timing))
+        }),
+    ));
+    let update_effect = effect.clone();
+    pairs.push((
+        "updateTiming".into(),
+        Value::native("updateTiming", move |interp, _t, args| {
+            let base = update_effect.borrow().timing;
+            let options = interp.parse_anim_options(args.first(), base)?;
+            update_effect
+                .borrow_mut()
+                .update_timing(options.timing)
+                .map_err(type_error)?;
+            Ok(Value::Undefined)
+        }),
+    ));
+    let computed_effect = effect.clone();
+    let computed_owner = owner.clone();
+    pairs.push((
+        "getComputedTiming".into(),
+        Value::native("getComputedTiming", move |interp, _t, _a| {
+            // Local time from the owning animation when the
+            // effect is attached; a standalone effect reports
+            // null local time/progress, per spec.
+            let local = computed_owner
+                .borrow()
+                .as_ref()
+                .and_then(|anim| anim.borrow().current_time_ms(interp.timeline_now_ms()));
+            let model = computed_effect.borrow();
+            let computed = crate::web_anim::computed_timing(&model.timing, local);
+            Ok(Value::obj(vec![
+                ("endTime".into(), Value::Num(computed.end_time_ms)),
+                (
+                    "activeDuration".into(),
+                    Value::Num(computed.active_duration_ms),
+                ),
+                (
+                    "localTime".into(),
+                    computed
+                        .local_time_ms
+                        .map(Value::Num)
+                        .unwrap_or(Value::Null),
+                ),
+                (
+                    "progress".into(),
+                    computed.progress.map(Value::Num).unwrap_or(Value::Null),
+                ),
+                (
+                    "currentIteration".into(),
+                    computed
+                        .current_iteration
+                        .map(Value::Num)
+                        .unwrap_or(Value::Null),
+                ),
+                ("delay".into(), Value::Num(model.timing.delay_ms)),
+                ("endDelay".into(), Value::Num(model.timing.end_delay_ms)),
+                (
+                    "fill".into(),
+                    Value::Str(fill_to_string(model.timing.fill).into()),
+                ),
+                (
+                    "iterationStart".into(),
+                    Value::Num(model.timing.iteration_start),
+                ),
+                ("iterations".into(), Value::Num(model.timing.iterations)),
+                (
+                    "duration".into(),
+                    model
+                        .timing
+                        .duration_ms
+                        .map(Value::Num)
+                        .unwrap_or_else(|| Value::Str("auto".into())),
+                ),
+                (
+                    "direction".into(),
+                    Value::Str(direction_to_string(model.timing.direction).into()),
+                ),
+                (
+                    "easing".into(),
+                    Value::Str(easing_to_string(model.timing.easing)),
+                ),
+            ]))
+        }),
+    ));
+    let frames_effect = effect.clone();
+    pairs.push((
+        "getKeyframes".into(),
+        Value::native("getKeyframes", move |_i, _t, _a| {
+            let model = frames_effect.borrow();
+            let out: Vec<Value> = model
+                .frames
+                .iter()
+                .zip(model.frame_composites.iter())
+                .map(|(frame, composite)| {
+                    let mut pairs: Vec<(String, Value)> = vec![
+                        ("offset".into(), Value::Num(frame.offset)),
+                        ("computedOffset".into(), Value::Num(frame.offset)),
+                        (
+                            "easing".into(),
+                            Value::Str(
+                                frame
+                                    .timing
+                                    .map(easing_to_string)
+                                    .unwrap_or_else(|| "linear".into()),
+                            ),
+                        ),
+                        (
+                            "composite".into(),
+                            Value::Str(composite.map(|c| c.as_str()).unwrap_or("auto").into()),
+                        ),
+                    ];
+                    for (name, value) in &frame.declarations {
+                        pairs.push((kebab_to_camel(name), Value::Str(value.clone())));
+                    }
+                    Value::obj(pairs)
+                })
+                .collect();
+            Ok(Value::arr(out))
+        }),
+    ));
+    let set_frames_effect = effect.clone();
+    pairs.push((
+        "setKeyframes".into(),
+        Value::native("setKeyframes", move |interp, _t, args| {
+            let keyframes = interp.parse_keyframes_arg(args.first().unwrap_or(&Value::Null))?;
+            set_frames_effect
+                .borrow_mut()
+                .set_keyframes(keyframes)
+                .map_err(type_error)?;
+            Ok(Value::Undefined)
+        }),
+    ));
+    Value::obj(pairs)
+}
+
+fn make_animation_facade(
+    anim: Rc<RefCell<WebAnimation>>,
+    effect_facade: Rc<RefCell<Value>>,
+    _epoch: std::time::Instant,
+) -> AnimFacade {
+    let listeners: Rc<RefCell<Vec<(String, Value)>>> = Rc::new(RefCell::new(Vec::new()));
+    let onfinish: Rc<RefCell<Value>> = Rc::new(RefCell::new(Value::Null));
+    let oncancel: Rc<RefCell<Value>> = Rc::new(RefCell::new(Value::Null));
+    let finished: Rc<RefCell<Rc<RefCell<PromiseState>>>> =
+        Rc::new(RefCell::new(new_promise_state()));
+    let ready: Rc<RefCell<PromiseState>> = new_promise_state();
+
+    let mut pairs: Vec<(String, Value)> =
+        vec![("__crabby_type".into(), Value::Str("Animation".into()))];
+    // Getters/setters over the shared state.
+    macro_rules! anim_getter {
+        ($name:literal, $body:expr) => {{
+            let anim = anim.clone();
+            pairs.push((
+                format!("__crabby_get_{}", $name),
+                Value::native(concat!("get ", $name), move |interp, _t, _a| {
+                    let now = interp.timeline_now_ms();
+                    let state = anim.borrow();
+                    #[allow(clippy::redundant_closure_call)]
+                    Ok(($body)(&state, now))
+                }),
+            ));
+        }};
+    }
+    anim_getter!("id", |state: &WebAnimation, _now| Value::Str(
+        state.id_string.clone()
+    ));
+    anim_getter!("startTime", |state: &WebAnimation, _now| state
+        .start_time_ms
+        .map(Value::Num)
+        .unwrap_or(Value::Null));
+    anim_getter!("currentTime", |state: &WebAnimation, now| state
+        .current_time_ms(now)
+        .map(Value::Num)
+        .unwrap_or(Value::Null));
+    anim_getter!("playbackRate", |state: &WebAnimation, _now| Value::Num(
+        state.playback_rate
+    ));
+    anim_getter!("playState", |state: &WebAnimation, now| Value::Str(
+        state.play_state(now).as_str().into()
+    ));
+    anim_getter!("pending", |_state: &WebAnimation, _now| Value::Bool(false));
+    anim_getter!("replaceState", |state: &WebAnimation, _now| Value::Str(
+        state.replace_state.as_str().into()
+    ));
+
+    let effect_getter = effect_facade.clone();
+    pairs.push((
+        "__crabby_get_effect".into(),
+        Value::native("get effect", move |_i, _t, _a| {
+            Ok(effect_getter.borrow().clone())
+        }),
+    ));
+    let effect_anim = anim.clone();
+    let effect_setter = effect_facade.clone();
+    pairs.push((
+        "__crabby_set_effect".into(),
+        Value::native("set effect", move |interp, _t, args| {
+            let value = args.first().cloned().unwrap_or(Value::Null);
+            match value {
+                Value::Null | Value::Undefined => {
+                    effect_anim.borrow_mut().effect = None;
+                    *effect_setter.borrow_mut() = Value::Null;
+                }
+                other => {
+                    let effect = interp.effect_from_facade(&other).ok_or_else(|| {
+                        type_error("effect must be a KeyframeEffect or null".into())
+                    })?;
+                    let facade = interp.effect_facade(&effect);
+                    effect_anim.borrow_mut().effect = Some(effect);
+                    *effect_setter.borrow_mut() = facade;
+                }
+            }
+            Ok(Value::Undefined)
+        }),
+    ));
+    pairs.push((
+        "__crabby_get_timeline".into(),
+        Value::native(
+            "get timeline",
+            |interp, _t, _a| Ok(interp.timeline_facade()),
+        ),
+    ));
+    pairs.push((
+        "__crabby_set_timeline".into(),
+        Value::native("set timeline", |_i, _t, args| {
+            // Only the document timeline exists; accepting it
+            // (or null, approximated as staying on it) keeps
+            // feature-detecting code running, labeled in the
+            // module docs.
+            match args.first() {
+                Some(Value::Null) | Some(Value::Undefined) | None => Ok(Value::Undefined),
+                Some(value)
+                    if matches!(object_get_own(value, "__crabby_type"), Some(Value::Str(ref t)) if t == "DocumentTimeline") =>
+                {
+                    Ok(Value::Undefined)
+                }
+                _ => Err(type_error(
+                    "timeline must be the document timeline".into(),
+                )),
+            }
+        }),
+    ));
+
+    let finished_getter = finished.clone();
+    pairs.push((
+        "__crabby_get_finished".into(),
+        Value::native("get finished", move |_i, _t, _a| {
+            Ok(Value::Promise(finished_getter.borrow().clone()))
+        }),
+    ));
+    let ready_getter = ready.clone();
+    pairs.push((
+        "__crabby_get_ready".into(),
+        Value::native("get ready", move |_i, _t, _a| {
+            Ok(Value::Promise(ready_getter.clone()))
+        }),
+    ));
+    for (name, slot) in [("onfinish", &onfinish), ("oncancel", &oncancel)] {
+        let get_slot = slot.clone();
+        pairs.push((
+            format!("__crabby_get_{name}"),
+            Value::native(name, move |_i, _t, _a| Ok(get_slot.borrow().clone())),
+        ));
+        let set_slot = slot.clone();
+        pairs.push((
+            format!("__crabby_set_{name}"),
+            Value::native(name, move |_i, _t, args| {
+                let value = args.first().cloned().unwrap_or(Value::Null);
+                *set_slot.borrow_mut() = if is_callable(&value) {
+                    value
+                } else {
+                    Value::Null
+                };
+                Ok(Value::Undefined)
+            }),
+        ));
+    }
+
+    // Setters.
+    macro_rules! anim_setter {
+        ($name:literal, $body:expr) => {{
+            let anim = anim.clone();
+            pairs.push((
+                format!("__crabby_set_{}", $name),
+                Value::native(concat!("set ", $name), move |interp, _t, args| {
+                    let now = interp.timeline_now_ms();
+                    let value = args.first().cloned().unwrap_or(Value::Undefined);
+                    let mut state = anim.borrow_mut();
+                    #[allow(clippy::redundant_closure_call)]
+                    ($body)(&mut state, now, &value);
+                    Ok(Value::Undefined)
+                }),
+            ));
+        }};
+    }
+    anim_setter!("id", |state: &mut WebAnimation, _now, value: &Value| {
+        state.id_string = value
+            .to_js_string()
+            .chars()
+            .take(MAX_ANIM_ID_CHARS)
+            .collect();
+    });
+    anim_setter!("startTime", |state: &mut WebAnimation,
+                               now,
+                               value: &Value| {
+        match value {
+            Value::Null | Value::Undefined => state.set_start_time(now, None),
+            other => state.set_start_time(now, Some(other.to_number())),
+        }
+    });
+    anim_setter!(
+        "currentTime",
+        |state: &mut WebAnimation, now, value: &Value| {
+            if !matches!(value, Value::Null | Value::Undefined) {
+                state.set_current_time(now, value.to_number());
+            }
+        }
+    );
+    anim_setter!(
+        "playbackRate",
+        |state: &mut WebAnimation, now, value: &Value| {
+            state.update_playback_rate(now, value.to_number());
+        }
+    );
+
+    // Methods. A fresh finished promise is minted when a
+    // settled one is left behind by play/reverse.
+    macro_rules! anim_method {
+        ($name:literal, $body:expr) => {{
+            let anim = anim.clone();
+            let finished = finished.clone();
+            pairs.push((
+                $name.into(),
+                Value::native($name, move |interp, _t, args| {
+                    let now = interp.timeline_now_ms();
+                    #[allow(clippy::redundant_closure_call)]
+                    let result = ($body)(interp, &anim, now, args);
+                    if finished.borrow().borrow().settled.is_some()
+                        && anim.borrow().play_state(now) == PlayState::Running
+                    {
+                        *finished.borrow_mut() = new_promise_state();
+                    }
+                    result
+                }),
+            ));
+        }};
+    }
+    anim_method!("play", |_interp: &mut Interp,
+                          anim: &Rc<RefCell<WebAnimation>>,
+                          now,
+                          _args: &[Value]| {
+        anim.borrow_mut().play(now);
+        Ok(Value::Undefined)
+    });
+    anim_method!("pause", |_interp: &mut Interp,
+                           anim: &Rc<RefCell<WebAnimation>>,
+                           now,
+                           _args: &[Value]| {
+        anim.borrow_mut().pause(now);
+        Ok(Value::Undefined)
+    });
+    anim_method!("cancel", |_interp: &mut Interp,
+                            anim: &Rc<RefCell<WebAnimation>>,
+                            now,
+                            _args: &[Value]| {
+        anim.borrow_mut().cancel(now);
+        Ok(Value::Undefined)
+    });
+    anim_method!("finish", |_interp: &mut Interp,
+                            anim: &Rc<RefCell<WebAnimation>>,
+                            now,
+                            _args: &[Value]| {
+        anim.borrow_mut()
+            .finish(now)
+            .map_err(|message| throw_dom("InvalidStateError", &message))?;
+        Ok(Value::Undefined)
+    });
+    anim_method!("reverse", |_interp: &mut Interp,
+                             anim: &Rc<RefCell<WebAnimation>>,
+                             now,
+                             _args: &[Value]| {
+        anim.borrow_mut()
+            .reverse(now)
+            .map_err(|message| throw_dom("InvalidStateError", &message))?;
+        Ok(Value::Undefined)
+    });
+    anim_method!(
+        "updatePlaybackRate",
+        |_interp: &mut Interp, anim: &Rc<RefCell<WebAnimation>>, now, args: &[Value]| {
+            let rate = args.first().map(|v| v.to_number()).unwrap_or(1.0);
+            anim.borrow_mut().update_playback_rate(now, rate);
+            Ok(Value::Undefined)
+        }
+    );
+    anim_method!("persist", |_interp: &mut Interp,
+                             anim: &Rc<RefCell<WebAnimation>>,
+                             _now,
+                             _args: &[Value]| {
+        anim.borrow_mut().persist();
+        Ok(Value::Undefined)
+    });
+    anim_method!(
+        "commitStyles",
+        |interp: &mut Interp, anim: &Rc<RefCell<WebAnimation>>, now, _args: &[Value]| {
+            interp.commit_animation_styles(anim, now)
+        }
+    );
+
+    let add_listeners = listeners.clone();
+    pairs.push((
+        "addEventListener".into(),
+        Value::native("addEventListener", move |_i, _t, args| {
+            if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
+                if is_callable(handler) {
+                    add_listeners
+                        .borrow_mut()
+                        .push((event.to_js_string(), handler.clone()));
+                }
+            }
+            Ok(Value::Undefined)
+        }),
+    ));
+    let remove_listeners = listeners.clone();
+    pairs.push((
+        "removeEventListener".into(),
+        Value::native("removeEventListener", move |_i, _t, args| {
+            if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
+                let event = event.to_js_string();
+                remove_listeners
+                    .borrow_mut()
+                    .retain(|(name, held)| !(name == &event && same_handler(held, handler)));
+            }
+            Ok(Value::Undefined)
+        }),
+    ));
+
+    let facade = Value::obj(pairs);
+    // `ready` resolves with the animation (immediately: no
+    // pending state in the synchronous subset).
+    ready.borrow_mut().settled = Some(Ok(facade.clone()));
+    AnimFacade {
+        facade,
+        effect_facade,
+        listeners,
+        onfinish,
+        oncancel,
+        finished,
+        ready,
+    }
+}
+
+impl Interp<'_> {
+    /// The shared effect behind a KeyframeEffect facade.
+    fn effect_from_facade(&self, value: &Value) -> Option<SharedEffect> {
+        let id = match object_get_own(value, "__crabby_effect_id") {
+            Some(Value::Num(n)) => n as u64,
+            _ => return None,
+        };
+        self.effect_facades
+            .get(&id)
+            .map(|(effect, _, _)| effect.clone())
+    }
+
+    /// `animation.commitStyles()`: write the current sampled
+    /// values into the target's inline style so they survive
+    /// auto-removal.
+    fn commit_animation_styles(
+        &mut self,
+        anim: &Rc<RefCell<WebAnimation>>,
+        now: f64,
+    ) -> JsResult<Value> {
+        let (effect, current) = {
+            let state = anim.borrow();
+            (state.effect.clone(), state.current_time_ms(now))
+        };
+        let Some(effect) = effect else {
+            return Err(throw_dom(
+                "InvalidStateError",
+                "commitStyles() with no effect",
+            ));
+        };
+        let target = effect.borrow().target.clone();
+        let Some(target) = target else {
+            return Err(throw_dom(
+                "InvalidStateError",
+                "commitStyles() with no target element",
+            ));
+        };
+        // Base values from the real cascade, like the clock
+        // samples against.
+        let mut base: Vec<(String, String)> = Vec::new();
+        crate::engine::walk_computed_styles(&self.doc, &mut |path, _el, style, parent| {
+            if path == target.as_slice() {
+                base = crate::engine::animatable_values(style, parent)
+                    .into_iter()
+                    .map(|(name, value)| (name, value.to_css()))
+                    .collect();
+            }
+        });
+        let sampled = effect.borrow().sample(current, &base);
+        let Some(el) = element_at_mut(&mut self.doc.root, &target) else {
+            return Err(throw_dom(
+                "InvalidStateError",
+                "commitStyles() target is no longer in the document",
+            ));
+        };
+        let mut decls = style_decls(el.attr("style").unwrap_or(""));
+        for (property, value) in sampled {
+            // commitStyles writes at normal priority (spec);
+            // untouched declarations keep their priority.
+            decl_set(&mut decls, &property, &value.to_css(), false);
+        }
+        set_attr(el, "style", &serialize_decls(&decls));
+        Ok(Value::Undefined)
+    }
+
+    /// `new KeyframeEffect(target, keyframes, options)`.
+    fn construct_keyframe_effect(&mut self, args: &[Value]) -> JsResult<Value> {
+        let target = match args.first() {
+            Some(Value::Element(path)) => Some(path.clone()),
+            Some(Value::Null) | Some(Value::Undefined) | None => None,
+            // Detached targets run their clock but paint
+            // nothing until appended (labeled limit).
+            Some(Value::Detached(_)) => None,
+            _ => {
+                return Err(type_error(
+                    "KeyframeEffect target must be an element or null".into(),
+                ))
+            }
+        };
+        let keyframes = self.parse_keyframes_arg(args.get(1).unwrap_or(&Value::Null))?;
+        let options = self.parse_anim_options(args.get(2), EffectTiming::default())?;
+        let effect = KeyframeEffectModel::new(
+            target,
+            keyframes,
+            options.timing,
+            options.composite,
+            options.iteration_composite,
+        )
+        .map_err(type_error)?;
+        let shared: SharedEffect = Rc::new(RefCell::new(effect));
+        Ok(self.effect_facade(&shared))
+    }
+
+    /// `new Animation(effect, timeline)`: idle until play().
+    fn construct_animation(&mut self, args: &[Value]) -> JsResult<Value> {
+        if self.web_animations.len() >= MAX_WEB_ANIMATIONS {
+            return Err(throw_error(
+                "RangeError",
+                format!("animation limit reached ({MAX_WEB_ANIMATIONS}, Crabby subset bound)"),
+            ));
+        }
+        let effect = match args.first() {
+            Some(Value::Null) | Some(Value::Undefined) | None => None,
+            Some(value) => Some(self.effect_from_facade(value).ok_or_else(|| {
+                type_error("Animation effect must be a KeyframeEffect or null".into())
+            })?),
+        };
+        if let Some(timeline) = args.get(1) {
+            if !matches!(timeline, Value::Null | Value::Undefined)
+                && !matches!(
+                    object_get_own(timeline, "__crabby_type"),
+                    Some(Value::Str(ref t)) if t == "DocumentTimeline"
+                )
+            {
+                return Err(type_error(
+                    "Animation timeline must be the document timeline".into(),
+                ));
+            }
+        }
+        let id = self.next_animation_id();
+        let anim = WebAnimation::idle(id, effect);
+        Ok(self.register_animation(Rc::new(RefCell::new(anim))))
+    }
+}
+
+/// Shell entry: drain this page's animation finish/cancel
+/// events at timeline time `now_ms` (the shell clock's frame
+/// time, so the pinned screenshot clock and the realm agree),
+/// returning the updated runtime.
+pub fn drain_page_animations(
+    doc: &mut Document,
+    runtime: PageRuntime,
+    now_ms: f64,
+) -> (DispatchOutcome, PageRuntime) {
+    let mut interp = Interp::with_runtime(doc, runtime);
+    interp.anim_now_override = Some(now_ms);
+    let mut outcome = DispatchOutcome::default();
+    for _ in 0..100 {
+        if !interp.drain_round(&mut outcome.errors) {
+            break;
+        }
+    }
+    if let Some(title_el) = interp.doc.root.find_first("title") {
+        let title = collapse_ws(&title_el.text_content());
+        if !title.is_empty() {
+            interp.doc.title = title;
+        }
+    }
+    outcome.navigation = interp.navigation.take();
+    outcome.alerts = std::mem::take(&mut interp.alerts);
+    outcome.scroll_request = interp.scroll_request.take();
+    let runtime = interp.into_runtime();
+    (outcome, runtime)
+}
 
 #[cfg(test)]
 mod tests {
@@ -13070,6 +21579,121 @@ mod tests {
     }
 
     #[test]
+    fn fetch_referrer_policy_init_and_document_referrer() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                      Cache-Control: no-store\r\nContent-Length: 2\r\n\r\nok",
+                );
+            }
+            requests
+        });
+        let html = format!(
+            r#"<body><h1 id="h">before</h1><script>
+            async function main() {{
+              await fetch("http://127.0.0.1:{port}/a");
+              await fetch("http://127.0.0.1:{port}/b", {{referrerPolicy: "no-referrer"}});
+              await fetch("http://127.0.0.1:{port}/c", {{referrer: ""}});
+              let badPolicy = "", badReferrer = "";
+              try {{ await fetch("http://127.0.0.1:{port}/d", {{referrerPolicy: "bogus"}}); }}
+              catch (e) {{ badPolicy = e.name; }}
+              try {{ await fetch("http://127.0.0.1:{port}/e", {{referrer: "https://other.example/x"}}); }}
+              catch (e) {{ badReferrer = e.name; }}
+              const req = new Request("http://127.0.0.1:{port}/f", {{referrerPolicy: "origin"}});
+              document.getElementById("h").textContent = [
+                document.referrer, badPolicy, badReferrer, req.referrerPolicy
+              ].join("|");
+            }}
+            main();
+            </script></body>"#
+        );
+        let mut doc = parse_html(&html, &format!("http://127.0.0.1:{port}/page.html?x=1"));
+        doc.referrer = format!("http://127.0.0.1:{port}/from");
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(&format!(
+                "http://127.0.0.1:{port}/from|TypeError|TypeError|origin"
+            )),
+            "{text}"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        // Default: document URL (same-origin, full, query kept).
+        assert!(
+            requests[0].contains(&format!(
+                "Referer: http://127.0.0.1:{port}/page.html?x=1\r\n"
+            )),
+            "{}",
+            requests[0]
+        );
+        assert!(!requests[1].contains("Referer:"), "{}", requests[1]);
+        assert!(!requests[2].contains("Referer:"), "{}", requests[2]);
+    }
+
+    #[test]
+    fn nosniff_external_script_blocked_js_mime_runs() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (mime, body) = if request.contains("/bad.js") {
+                    (
+                        "text/html",
+                        "document.getElementById('h').textContent = 'pwned';",
+                    )
+                } else {
+                    (
+                        "text/javascript",
+                        "document.getElementById('h').textContent = 'ran';",
+                    )
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n\
+                         X-Content-Type-Options: nosniff\r\n\
+                         Cache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let html = format!(
+            r#"<body><h1 id="h">before</h1>
+            <script src="http://127.0.0.1:{port}/bad.js"></script>
+            <script src="http://127.0.0.1:{port}/good.js"></script>
+            </body>"#
+        );
+        let mut doc = parse_html(&html, &format!("http://127.0.0.1:{port}/page.html"));
+        let report = run_document_scripts(&mut doc);
+        let text = doc.plain_text();
+        assert!(text.contains("ran"), "{text}");
+        assert!(!text.contains("pwned"), "{text}");
+        assert!(
+            report.errors.iter().any(|e| e.contains("nosniff")),
+            "{:?}",
+            report.errors
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn fetch_init_post_404_redirect_and_body_rules() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -13221,6 +21845,159 @@ mod tests {
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         let text = doc.plain_text();
         assert!(text.contains("200|7|application/json|TypeError"), "{text}");
+    }
+
+    #[test]
+    fn csp_meta_nonce_sandbox_and_header_gate_scripts() {
+        // Meta CSP: inline without nonce blocked, nonce runs,
+        // inline handler + style attr stripped at parse.
+        let html = r#"<head><meta http-equiv="Content-Security-Policy"
+            content="script-src 'nonce-good'; style-src 'self'"></head>
+          <body><h1 id="h" onclick="document.getElementById('h').textContent='handler'"
+            style="color:red">before</h1>
+          <script>document.getElementById("h").textContent = "blocked";</script>
+          <script nonce="good">document.getElementById("h").textContent = "nonce-ran";</script>
+          </body>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert_eq!(report.skipped, 1, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("nonce-ran"), "{}", doc.plain_text());
+        let h1 = doc.root.find_first("h1").unwrap();
+        assert!(h1.attr("onclick").is_none(), "handler stripped by CSP");
+        assert!(h1.attr("style").is_none(), "style attr stripped by CSP");
+        // Header CSP applied after parse gates the same way.
+        let mut doc = parse_html(&page("document.getElementById('h').textContent='ran';"),
+            "https://example.com/page.html");
+        assert_eq!(
+            doc.apply_csp_headers(&[(
+                "content-security-policy".into(),
+                "script-src 'none'".into()
+            )]),
+            1
+        );
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.ran, 0, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("before"));
+        // Sandbox without allow-scripts: nothing runs.
+        let mut doc = parse_html(&page("document.getElementById('h').textContent='ran';"),
+            "https://example.com/page.html");
+        doc.apply_csp_headers(&[(
+            "content-security-policy".into(),
+            "sandbox allow-forms".into(),
+        )]);
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.ran, 0, "{:?}", report.errors);
+        assert!(report.errors[0].contains("sandbox"), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn csp_connect_src_blocks_fetch_before_network() {
+        let html = r#"<head><meta http-equiv="Content-Security-Policy"
+            content="connect-src 'none'; script-src 'unsafe-inline'"></head>
+          <body><h1 id="h">before</h1><script>
+          async function main() {
+            let outcome = "";
+            try { await fetch("https://api.example/data"); outcome = "fetched"; }
+            catch (e) { outcome = e.message; }
+            document.getElementById("h").textContent = outcome;
+          }
+          main();
+          </script></body>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("Content Security Policy blocked connection"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn cors_preflight_actual_and_exposed_headers() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Cross-origin: page is on a different port origin.
+        // Requests: OPTIONS preflight, PUT actual (ACAO ok),
+        // GET simple (no ACAO -> blocked), GET no-cors opaque.
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let len = text[..split]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= split + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&raw).into_owned();
+                let response = if request.starts_with("OPTIONS") {
+                    "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: http://127.0.0.1:9\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: x-api-key\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else if request.starts_with("PUT") {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: http://127.0.0.1:9\r\nAccess-Control-Expose-Headers: x-total\r\nX-Total: 42\r\nX-Secret: no\r\nContent-Length: 2\r\n\r\nok".to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nsecret".to_string()
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+                requests.push(request);
+            }
+            requests
+        });
+        let html = format!(
+            r#"<body><h1 id="h">before</h1><script>
+            async function main() {{
+              const put = await fetch("http://127.0.0.1:{port}/thing", {{
+                method: "PUT", headers: {{"X-Api-Key": "k"}}, body: "x"
+              }});
+              const putText = await put.text();
+              let blocked = "";
+              try {{ await fetch("http://127.0.0.1:{port}/plain"); blocked = "read"; }}
+              catch (e) {{ blocked = e.message.includes("CORS") ? "cors-blocked" : e.message; }}
+              const opaque = await fetch("http://127.0.0.1:{port}/plain", {{mode: "no-cors"}});
+              document.getElementById("h").textContent = [
+                put.status, putText, put.headers.get("x-total"),
+                put.headers.get("x-secret"), blocked, opaque.status
+              ].join("|");
+            }}
+            main();
+            </script></body>"#
+        );
+        let mut doc = parse_html(&html, "http://127.0.0.1:9/page.html");
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("200|ok|42||cors-blocked|0"), "{text}");
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("OPTIONS /thing"), "{}", requests[0]);
+        assert!(
+            requests[0].to_ascii_lowercase().contains("origin: http://127.0.0.1:9"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("access-control-request-method: put"),
+            "{}",
+            requests[0]
+        );
     }
     #[test]
     fn map_set_core_semantics() {
@@ -13511,6 +22288,75 @@ mod tests {
             dispatch_page_event(&mut doc, runtime, Some(&btn), "click", None, None);
         assert_eq!(outcome.navigation.as_deref(), Some("/there"));
         assert_eq!(outcome.alerts, vec!["hi".to_string()]);
+    }
+
+    #[test]
+    fn programmatic_scrolling_reaches_shell() {
+        // Load-time scrollTo (options form) + live reads.
+        let html = r#"<html><body><p id="out">x</p><div id="target">T</div><script>
+            window.scrollTo({top: 300, left: 40, behavior: "smooth"});
+            document.getElementById("out").textContent =
+              scrollX + "/" + scrollY + "/" + window.pageYOffset + "/" +
+              document.documentElement.scrollTop;
+            </script></body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let (report, mut runtime) = run_document_scripts_with_runtime(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!(
+            report.scroll_request,
+            Some(ScrollRequest::To { x: 40.0, y: 300.0 })
+        );
+        assert!(
+            doc.plain_text().contains("40/300/300/300"),
+            "{}",
+            doc.plain_text()
+        );
+        assert_eq!(runtime.scroll_pos(), (40.0, 300.0));
+
+        // Shell wheel scroll syncs back into the realm, then
+        // scrollBy and scrollTop= build on it.
+        runtime.set_scroll(0.0, 500.0);
+        let html2 = r#"<html><body><button id="b" onclick="
+            scrollBy(0, 50);
+            document.body.scrollTop = scrollY + 25;
+            document.getElementById('out').textContent = String(scrollY);
+            ">Go</button><p id="out">x</p></body></html>"#;
+        let mut doc2 = parse_html(html2, "https://example.com/page.html");
+        // Reuse the runtime realm over the new document is not
+        // the shell flow; instead verify via a fresh page whose
+        // handler runs after a shell sync on its own runtime.
+        let (_report2, mut runtime2) = run_document_scripts_with_runtime(&mut doc2);
+        runtime2.set_scroll(0.0, 500.0);
+        let btn = path_of_id(&doc2.root, "b", &mut Vec::new()).unwrap();
+        let (outcome, runtime2) =
+            dispatch_page_event(&mut doc2, runtime2, Some(&btn), "click", None, None);
+        assert_eq!(
+            outcome.scroll_request,
+            Some(ScrollRequest::To { x: 0.0, y: 575.0 })
+        );
+        assert!(doc2.plain_text().contains("575"), "{}", doc2.plain_text());
+        assert_eq!(runtime2.scroll_pos(), (0.0, 575.0));
+
+        // scrollIntoView carries the element path + block.
+        let html3 = r#"<html><body><div id="t">T</div><script>
+            document.getElementById("t").scrollIntoView({block: "center"});
+            </script></body></html>"#;
+        let mut doc3 = parse_html(html3, "https://example.com/page.html");
+        let (report3, _runtime3) = run_document_scripts_with_runtime(&mut doc3);
+        match report3.scroll_request {
+            Some(ScrollRequest::IntoView { path, block }) => {
+                assert_eq!(block, "center");
+                assert_eq!(path, path_of_id(&doc3.root, "t", &mut Vec::new()).unwrap());
+            }
+            other => panic!("expected IntoView, got {other:?}"),
+        }
+        // Negative/NaN scroll clamps to 0, never negative.
+        let (doc4, report4) = run("<html><body><script>scrollTo(-50, NaN);</script></body></html>");
+        let _ = doc4;
+        assert_eq!(
+            report4.scroll_request,
+            Some(ScrollRequest::To { x: 0.0, y: 0.0 })
+        );
     }
 
     #[test]
@@ -14003,6 +22849,48 @@ mod tests {
     }
 
     #[test]
+    fn webapi_base64_and_text_codec() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            out.push(btoa("hello"), atob("aGVsbG8="), atob("Zg"));
+            try { btoa("\u0100"); out.push("no-throw"); }
+            catch (e) { out.push(e.name + ":" + e.code + ":" + (e instanceof DOMException)); }
+            try { atob("!!!"); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            const enc = new TextEncoder();
+            const bytes = enc.encode("caf\u00e9");
+            out.push(enc.encoding, bytes instanceof Uint8Array, bytes.length,
+                     Array.from(bytes).join("."));
+            const dec = new TextDecoder();
+            out.push(dec.encoding, dec.decode(bytes));
+            out.push(new TextDecoder("utf-16le").decode(new Uint8Array([97,0,98,0])));
+            out.push(new TextDecoder("iso-8859-1").decode(new Uint8Array([147,104,148])));
+            try { new TextDecoder("shift_jis"); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            try { new TextDecoder("utf-8", {fatal: true}).decode(new Uint8Array([255])); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            const stream = new TextDecoder();
+            const part1 = stream.decode(new Uint8Array([99,97,102,195]), {stream: true});
+            const part2 = stream.decode(new Uint8Array([169]));
+            out.push(part1 + "|" + part2);
+            const dest = new Uint8Array(4);
+            const into = enc.encodeInto("a\u{1f600}b", dest);
+            out.push(into.read + "/" + into.written);
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "aGVsbG8= | hello | f | InvalidCharacterError:5:true | InvalidCharacterError | utf-8 | true | 5 | 99.97.102.195.169 | utf-8 | caf\u{e9} | ab | \u{201c}h\u{201d} | RangeError | EncodingError | caf|\u{e9} | 1/1"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn service_worker_sync_preload_and_push_absent() {
         let _guard = crate::service_worker::SW_TEST_LOCK
             .lock()
@@ -14070,5 +22958,1113 @@ mod tests {
         let fetched = crate::engine::fetch(&format!("{base}/plain.html")).unwrap();
         assert_eq!(fetched.body, "plain-network");
         assert_eq!(hits.lock().unwrap().len(), before + 1);
+    }
+
+    #[test]
+    fn webapi_typed_arrays_and_data_view() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const buf = new ArrayBuffer(8);
+            const u8 = new Uint8Array(buf);
+            const u32 = new Uint32Array(buf);
+            u32[0] = 0x12345678;
+            out.push(u8[0].toString(16), u8.length, u8.byteLength, u8.buffer === buf,
+                     ArrayBuffer.isView(u8), ArrayBuffer.isView(buf));
+            const clamped = new Uint8ClampedArray([0.5, 1.5, 2.5, 300, -1]);
+            out.push(Array.from(clamped).join(","));
+            const i16 = Int16Array.of(1, -2, 3);
+            out.push(i16.join("/"), i16.map(x => x * 10).join("/"),
+                     i16.filter(x => x > 0).join("/"), i16.reduce((a, b) => a + b, 0));
+            const sub = new Uint8Array([10, 20, 30, 40]).subarray(1, 3);
+            sub[0] = 99;
+            out.push(sub.join(","), sub.byteOffset);
+            const f = new Float32Array([0.1]);
+            out.push(f[0] !== 0.1, Float64Array.BYTES_PER_ELEMENT);
+            out.push([...new Uint8Array([1,2])].join("+"),
+                     Object.keys(new Uint8Array([7,8])).join(","),
+                     JSON.stringify(new Uint8Array([7,8])),
+                     String(new Uint8Array([7,8])),
+                     1 in new Uint8Array([7,8]), 5 in new Uint8Array([7,8]));
+            const dv = new DataView(new ArrayBuffer(4));
+            dv.setUint16(0, 0x1234, false);
+            dv.setInt8(2, -5);
+            out.push(dv.getUint16(0, false).toString(16), dv.getUint16(0, true).toString(16),
+                     dv.getInt8(2), dv.byteLength);
+            try { dv.getUint32(1); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            try { new Uint16Array(new ArrayBuffer(3)); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            const sorted = new Int32Array([3, 1, 2]).sort();
+            out.push(sorted.join(","), new Uint8Array([5,6]).at(-1),
+                     new Uint8Array([5,6]).includes(6), new Uint8Array([5,6]).indexOf(9));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "78 | 8 | 8 | true | true | false | 0,2,2,255,0 | 1/-2/3 | 10/-20/30 | 1/3 | 2 | 99,30 | 1 | true | 8 | 1+2 | 0,1 | {\"0\":7,\"1\":8} | 7,8 | true | false | 1234 | 3412 | -5 | 4 | RangeError | RangeError | 1,2,3 | 6 | true | -1"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn message_channel_ports_start_close_and_transfer_rules() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = document.getElementById('h');
+            const log = [];
+            const channel = new MessageChannel();
+            log.push('instance=' + (channel instanceof MessageChannel) +
+              '/' + (channel.port1 instanceof MessagePort));
+            channel.port1.onmessage = (e) => {
+              log.push('p1:' + e.data.n + ':' + ('u' in e.data) + ':' + e.data.nan +
+                ':' + e.ports.length + ':' + (e.target === channel.port1));
+              out.textContent = log.join(' ');
+            };
+            channel.port2.postMessage({ n: 1, u: undefined, nan: NaN });
+            log.push('sync-after-post');
+            // addEventListener does not implicitly start.
+            const second = new MessageChannel();
+            second.port1.addEventListener('message', (e) => {
+              log.push('second:' + e.data);
+              out.textContent = log.join(' ');
+            }, { once: true });
+            second.port2.postMessage('queued');
+            second.port1.start();
+            second.port2.postMessage('dropped-once');
+            // Closed port drops later messages.
+            const third = new MessageChannel();
+            third.port1.onmessage = () => { log.push('third-got'); };
+            third.port1.close();
+            third.port2.postMessage('lost');
+            // Transfer validation + neutering.
+            const errs = [];
+            const fourth = new MessageChannel();
+            try { fourth.port1.postMessage('x', [fourth.port1]); }
+            catch (e) { errs.push('self:' + e.name); }
+            try { fourth.port1.postMessage('x', [fourth.port2, fourth.port2]); }
+            catch (e) { errs.push('dup:' + e.name); }
+            try { fourth.port1.postMessage('x', [{}]); }
+            catch (e) { errs.push('bad:' + e.name); }
+            const closed = new MessageChannel();
+            closed.port1.close();
+            try { fourth.port1.postMessage('x', [closed.port1]); }
+            catch (e) { errs.push('closed:' + e.name); }
+            try { new MessagePort(); } catch (e) { errs.push('ctor:' + e.name); }
+            try { MessageChannel(); } catch (e) { errs.push('new:' + e.name); }
+            log.push(errs.join(','));
+            out.textContent = log.join(' ');
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("instance=true/true"), "{text}");
+        assert!(text.contains("sync-after-post"), "{text}");
+        assert!(text.contains("p1:1:true:NaN:0:true"), "{text}");
+        assert!(text.contains("second:queued"), "{text}");
+        assert!(!text.contains("dropped-once"), "{text}");
+        assert!(!text.contains("third-got"), "{text}");
+        assert!(
+            text.contains(
+                "self:DataCloneError,dup:DataCloneError,bad:DataCloneError,\
+                 closed:DataCloneError,ctor:TypeError,new:TypeError"
+            ),
+            "{text}"
+        );
+        // Delivery is a task, not synchronous: the sync log
+        // line precedes the port delivery in the final text.
+        assert!(
+            text.find("sync-after-post").unwrap() < text.find("p1:1").unwrap(),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn webapi_blob_file_abort_clone_crypto() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const blob = new Blob(["hello ", new Uint8Array([119,111,114,108,100])],
+                                  {type: "Text/Plain"});
+            out.push(blob.size, blob.type, blob instanceof Blob);
+            const file = new File(["data"], "a.txt", {type: "text/plain", lastModified: 42});
+            out.push(file.name, file.size, file.lastModified, file instanceof Blob,
+                     file instanceof File);
+            blob.text().then(t => out.push("text:" + t));
+            blob.slice(0, 5).arrayBuffer().then(b =>
+              out.push("slice:" + new TextDecoder().decode(b)));
+            const controller = new AbortController();
+            let fired = 0;
+            controller.signal.addEventListener("abort", e => { fired++; out.push("abort:" + e.type); });
+            controller.signal.onabort = () => { fired++; };
+            out.push(controller.signal.aborted);
+            controller.abort();
+            controller.abort(new Error("second"));
+            out.push(controller.signal.aborted, controller.signal.reason.name, fired);
+            try { controller.signal.throwIfAborted(); out.push("no-throw"); }
+            catch (e) { out.push("threw:" + e.name); }
+            const pre = AbortSignal.abort("custom reason");
+            out.push(pre.aborted, pre.reason);
+            const anySignal = AbortSignal.any([new AbortController().signal, pre]);
+            out.push(anySignal.aborted, anySignal.reason);
+            fetch("data:text/plain,hi", {signal: pre})
+              .then(() => out.push("fetch-ok"))
+              .catch(e => out.push("fetch-rejected:" + e));
+            const original = {a: [1, {b: 2}], m: new Map([["k", new Uint8Array([9])]])};
+            original.self = original;
+            const copy = structuredClone(original);
+            out.push(copy !== original, copy.a[1].b, copy.self === copy,
+                     copy.m.get("k")[0], copy.m instanceof Map);
+            try { structuredClone(() => 1); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            const rand = new Uint8Array(16);
+            crypto.getRandomValues(rand);
+            out.push(rand.length, crypto.randomUUID().length,
+                     crypto.randomUUID()[14]);
+            try { crypto.getRandomValues(new Float64Array(2)); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            try { crypto.getRandomValues(new Uint8Array(65537)); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc"))
+              .then(d => out.push("sha:" + Array.from(new Uint8Array(d))
+                .map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 16)));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "11 | text/plain | true | a.txt | 4 | 42 | true | true | false | abort:abort | true | AbortError | 2 | threw:AbortError | true | custom reason | true | custom reason | true | 2 | true | 9 | true | DataCloneError | 16 | 36 | 4 | TypeError | QuotaExceededError"
+            ),
+            "{text}"
+        );
+        // Promise continuations drain after the script; the
+        // synchronous textContent write above captured only
+        // synchronous entries, so check the console-free
+        // report instead for async completion via a second run.
+        let (doc2, report2) = run(&page(
+            r#"
+            const blob = new Blob(["hello world"], {type: "text/plain"});
+            Promise.all([blob.text(), blob.slice(6).text(),
+                         crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc"))])
+              .then(([t, s, d]) => {
+                document.getElementById("h").textContent = t + "|" + s + "|" +
+                  Array.from(new Uint8Array(d)).map(b => b.toString(16).padStart(2, "0"))
+                    .join("").slice(0, 16);
+              });
+            fetch("data:text/plain,hi", {signal: AbortSignal.abort("nope")})
+              .catch(e => console.log("rejected", e));
+            "#,
+        ));
+        assert_eq!(report2.failed, 0, "{:?}", report2.errors);
+        assert!(
+            doc2.plain_text()
+                .contains("hello world|world|ba7816bf8f01cfea"),
+            "{}",
+            doc2.plain_text()
+        );
+        assert!(
+            report2
+                .console
+                .iter()
+                .any(|line| line.contains("rejected nope")),
+            "{:?}",
+            report2.console
+        );
+    }
+
+    #[test]
+    fn structured_clone_graph_semantics() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = document.getElementById('h');
+            const shared = { v: 7 };
+            const source = {
+              a: shared, b: shared, u: undefined, nan: NaN,
+              negZero: -0, inf: Infinity,
+              map: new Map([[shared, new Set([1, 2])]]),
+              date: new Date(1234),
+              re: /a+/gi,
+              get computed() { return 41; },
+            };
+            source.self = source;
+            source.re.lastIndex = 3;
+            const clone = structuredClone(source);
+            const log = [];
+            log.push('shared=' + (clone.a === clone.b && clone.a !== shared));
+            log.push('cycle=' + (clone.self === clone));
+            log.push('undef=' + ('u' in clone) + ' nan=' + clone.nan +
+              ' negZero=' + (1 / clone.negZero) + ' inf=' + clone.inf);
+            const mapKey = [...clone.map.keys()][0];
+            log.push('map=' + (clone.map instanceof Map) + ':' +
+              (mapKey === clone.a) + ':' +
+              (clone.map.get(mapKey) instanceof Set) + ':' +
+              [...clone.map.get(mapKey)].join(','));
+            log.push('date=' + (clone.date instanceof Date) + ':' + clone.date.getTime());
+            log.push('re=' + clone.re.source + '/' + clone.re.flags + '/' + clone.re.lastIndex);
+            log.push('getter=' + clone.computed);
+            // Transferred port nested in data keeps identity.
+            const channel = new MessageChannel();
+            const withPort = structuredClone(
+              { p: channel.port1, q: channel.port1 },
+              { transfer: [channel.port1] });
+            log.push('port=' + (withPort.p instanceof MessagePort) + ':' +
+              (withPort.p === withPort.q));
+            channel.port1.postMessage('neutered-silent');
+            withPort.p.onmessage = (e) => {
+              log.push('via-cloned-port:' + e.data);
+              out.textContent = log.join(' ');
+            };
+            channel.port2.postMessage('hello');
+            // Uncloneable values are DataCloneError, and a
+            // failed clone does not neuter transfer ports.
+            const errs = [];
+            try { structuredClone(() => 1); } catch (e) { errs.push(e.name); }
+            try { structuredClone(document); } catch (e) { errs.push(e.name); }
+            try { structuredClone(new MessageChannel().port1); }
+            catch (e) { errs.push(e.name); }
+            const keep = new MessageChannel();
+            try { structuredClone({ f: () => 1 }, { transfer: [keep.port1] }); }
+            catch (e) { errs.push(e.name); }
+            keep.port1.onmessage = (e) => {
+              log.push('kept-port:' + e.data);
+              out.textContent = log.join(' ');
+            };
+            keep.port2.postMessage('still-mine');
+            log.push('errs=' + errs.join(','));
+            out.textContent = log.join(' ');
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        for expected in [
+            "shared=true",
+            "cycle=true",
+            "undef=true nan=NaN negZero=-Infinity inf=Infinity",
+            "map=true:true:true:1,2",
+            "date=true:1234",
+            "re=a+/gi/0",
+            "getter=41",
+            "port=true:true",
+            "via-cloned-port:hello",
+            "kept-port:still-mine",
+            "errs=DataCloneError,DataCloneError,DataCloneError,DataCloneError",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+    }
+
+    #[test]
+    fn broadcast_channel_and_window_post_message() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = document.getElementById('h');
+            const log = [];
+            const sender = new BroadcastChannel('crabby-leap19-test');
+            const receiver = new BroadcastChannel('crabby-leap19-test');
+            const otherName = new BroadcastChannel('crabby-leap19-other');
+            sender.onmessage = () => log.push('sender-got-own');
+            otherName.onmessage = () => log.push('other-name-got');
+            receiver.onmessage = (e) => {
+              log.push('bc:' + e.data.msg + ':' + (e.data.map instanceof Map) +
+                ':' + e.origin);
+              out.textContent = log.join(' ');
+            };
+            sender.postMessage({ msg: 'hi', map: new Map([['k', 1]]) });
+            log.push('bc-name=' + sender.name +
+              ' instance=' + (sender instanceof BroadcastChannel));
+            // Window postMessage: origin rules + transferred port.
+            window.addEventListener('message', (e) => {
+              if (e.data && e.data.kind === 'win') {
+                log.push('win:' + e.data.n + ':' + e.origin + ':' +
+                  (e.source === window) + ':' + e.ports.length);
+                if (e.ports.length) e.ports[0].postMessage('pong');
+                out.textContent = log.join(' ');
+              }
+            });
+            const channel = new MessageChannel();
+            channel.port1.onmessage = (e) => {
+              log.push('win-port:' + e.data);
+              out.textContent = log.join(' ');
+            };
+            window.postMessage({ kind: 'win', n: 5 }, '*', [channel.port2]);
+            window.postMessage({ kind: 'win', n: 6 }, 'https://other.example');
+            window.postMessage({ kind: 'win', n: 7 }, '/');
+            // Closed broadcast channel refuses to post.
+            sender.close();
+            try { sender.postMessage('x'); }
+            catch (e) { log.push('bc-closed:' + e.name); }
+            // Receivers stay open until the delivery task
+            // runs (closing first would drop it, per spec).
+            setTimeout(() => { receiver.close(); otherName.close(); }, 0);
+            out.textContent = log.join(' ');
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("bc:hi:true:https://example.com"), "{text}");
+        assert!(!text.contains("sender-got-own"), "{text}");
+        assert!(!text.contains("other-name-got"), "{text}");
+        assert!(
+            text.contains("bc-name=crabby-leap19-test instance=true"),
+            "{text}"
+        );
+        assert!(text.contains("win:5:https://example.com:true:1"), "{text}");
+        assert!(!text.contains("win:6"), "{text}");
+        assert!(text.contains("win:7:https://example.com:true:0"), "{text}");
+        assert!(text.contains("win-port:pong"), "{text}");
+        assert!(text.contains("bc-closed:InvalidStateError"), "{text}");
+    }
+
+    #[test]
+    fn service_worker_ports_statechange_and_updatefound() {
+        let _guard = crate::service_worker::SW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // v1/v2 both answer port pings and SKIP_WAITING; the
+        // page drives the canonical update pattern:
+        // updatefound -> installing.statechange -> installed,
+        // then skipWaiting -> activating/activated/redundant.
+        let worker = |version: &str| {
+            format!(
+                r#"
+                self.addEventListener('install', (e) => {{}});
+                self.addEventListener('activate', (e) => {{
+                  e.waitUntil(clients.claim());
+                }});
+                self.addEventListener('message', (e) => {{
+                  if (e.data && e.data.type === 'SKIP_WAITING') {{
+                    self.skipWaiting();
+                    return;
+                  }}
+                  if (e.ports && e.ports[0]) {{
+                    e.ports[0].onmessage = (ping) => {{
+                      e.ports[0].postMessage({{ version: '{version}', got: ping.data }});
+                    }};
+                    e.ports[0].postMessage({{ version: '{version}', ready: true }});
+                  }}
+                  if (e.source) {{
+                    e.source.postMessage({{
+                      echoMap: e.data && e.data.m instanceof Map,
+                      echoUndef: !!e.data && ('u' in e.data),
+                    }});
+                  }}
+                }});
+                self.addEventListener('fetch', (e) => {{
+                  e.respondWith(new Response('{version}',
+                    {{ headers: {{ 'Content-Type': 'text/plain' }} }}));
+                }});
+                "#
+            )
+        };
+        let (port, _hits) = sw_fixture_server(vec![
+            ("/sw1.js", "text/javascript", worker("v1")),
+            ("/sw2.js", "text/javascript", worker("v2")),
+        ]);
+        let base = format!("http://127.0.0.1:{port}");
+        let (doc, report) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            const out = document.getElementById('out');
+            const log = [];
+            function render() { out.textContent = log.join(' '); }
+            navigator.serviceWorker.onmessage = (e) => {
+              if (e.data && e.data.echoMap !== undefined) {
+                log.push('echo:' + e.data.echoMap + ':' + e.data.echoUndef);
+                render();
+              }
+            };
+            navigator.serviceWorker.register('/sw1.js', { scope: '/' })
+              .then(async (reg) => {
+                const again = await navigator.serviceWorker.getRegistration();
+                log.push('identity=' + (again === reg) + ':' +
+                  (reg.active === navigator.serviceWorker.controller));
+                reg.addEventListener('updatefound', () => {
+                  const installing = reg.installing;
+                  log.push('updatefound:' + (installing && installing.state));
+                  installing.addEventListener('statechange', () => {
+                    log.push('new-state:' + installing.state);
+                    render();
+                  });
+                });
+                const channel = new MessageChannel();
+                channel.port1.onmessage = (e) => {
+                  log.push('port:' + e.data.version + ':' +
+                    (e.data.ready ? 'ready' : e.data.got));
+                  if (e.data.ready) channel.port1.postMessage('ping');
+                  render();
+                };
+                reg.active.postMessage(
+                  { m: new Map([['k', 1]]), u: undefined },
+                  [channel.port2]);
+                const reg2 = await navigator.serviceWorker.register(
+                  '/sw2.js', { scope: '/' });
+                log.push('waiting=' + (reg2.waiting && reg2.waiting.state) +
+                  ' active=' + reg2.active.scriptURL.split('/').pop());
+                const oldActive = reg.active;
+                oldActive.onstatechange = () => {
+                  log.push('old-state:' + oldActive.state);
+                  render();
+                };
+                const waitingWorker = reg2.waiting;
+                waitingWorker.addEventListener('statechange', () => {
+                  log.push('waiting-state:' + waitingWorker.state);
+                  render();
+                });
+                reg2.waiting.postMessage({ type: 'SKIP_WAITING' });
+                log.push('after-skip:waiting=' + reg2.waiting +
+                  ' active=' + (reg2.active && reg2.active.state) + ':' +
+                  reg2.active.scriptURL.split('/').pop());
+                render();
+              })
+              .catch((e) => { out.textContent = 'err:' + e.message; });
+            "#,
+        );
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        for expected in [
+            "identity=true:true",
+            "echo:true:true",
+            "port:v1:ready",
+            "port:v1:ping",
+            "updatefound:installing",
+            "new-state:installed",
+            "waiting=installed active=sw1.js",
+            "waiting-state:activating",
+            "waiting-state:activated",
+            "old-state:redundant",
+            "after-skip:waiting=null active=activated:sw2.js",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        // v2 now serves fetches.
+        let fetched = crate::engine::fetch(&format!("{base}/page")).unwrap();
+        assert_eq!(fetched.body, "v2");
+        // Unregister fires redundant and clears the facade.
+        let (doc, _) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            const out = document.getElementById('out');
+            navigator.serviceWorker.getRegistration().then(async (reg) => {
+              const active = reg.active;
+              let seen = '';
+              active.addEventListener('statechange', () => {
+                seen = active.state;
+              });
+              const removed = await reg.unregister();
+              out.textContent = 'unreg=' + removed + ' seen=' + seen +
+                ' state=' + active.state + ' active=' + reg.active;
+            });
+            "#,
+        );
+        let text = doc.plain_text();
+        assert!(
+            text.contains("unreg=true seen=redundant state=redundant active=null"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn webapi_history_event_computed_style() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            out.push(history.length, history.state, location.pathname);
+            history.pushState({page: 2}, "", "/next?x=1#frag");
+            out.push(history.length, history.state.page, location.pathname,
+                     location.search, location.hash, location.href);
+            history.replaceState({page: 3}, "");
+            out.push(history.length, history.state.page);
+            try { history.pushState({}, "", "https://other.example/"); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            const ev = new CustomEvent("ping", {detail: 7, bubbles: true});
+            out.push(ev.type, ev.detail, ev.bubbles, ev.cancelable, ev.defaultPrevented);
+            ev.preventDefault();
+            out.push(ev.defaultPrevented);
+            const ev2 = new Event("x", {cancelable: true});
+            ev2.preventDefault();
+            out.push(ev2.defaultPrevented, ev2.bubbles);
+            const key = new KeyboardEvent("keydown", {key: "Enter", code: "Enter", ctrlKey: true});
+            out.push(key.key, key.ctrlKey);
+            const el = document.getElementById("h");
+            el.style.color = "red";
+            const style = getComputedStyle(el);
+            out.push(style.color, style.getPropertyValue("color"), style.display,
+                     style.fontSize);
+            out.push(navigator.onLine, navigator.languages[0],
+                     typeof performance.now(), performance.now() >= 0,
+                     screen.colorDepth, typeof AbortSignal.timeout);
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "1 | | /page.html | 2 | 2 | /next | ?x=1 | #frag | https://example.com/next?x=1#frag | 2 | 3 | SecurityError | ping | 7 | true | false | false | false | true | false | Enter | true | rgb(255, 0, 0) | rgb(255, 0, 0) | block | 32px | true | en | number | true | 24 | function"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn cssom_computed_style_and_declaration_api() {
+        let html = r#"<html><head><style>
+            body { color: rgb(10, 20, 30); }
+            #h { font-size: 22px; margin: 1px 2px; --brand: rgb(1, 2, 3); }
+            #h::before { content: "x"; color: rgb(4, 5, 6); }
+            .note { color: rgb(7, 8, 9) !important; }
+            </style></head><body>
+            <h1 id="h">before</h1><p class="note" id="n" style="color: rgb(9, 9, 9)">n</p>
+            <script>
+            const out = [];
+            const h = document.getElementById("h");
+            const cs = getComputedStyle(h);
+            // Real cascade: inherited color, sheet font-size,
+            // box longhands, custom property.
+            out.push(cs.color, cs.fontSize, cs.marginTop, cs.marginRight,
+                     cs.getPropertyValue("--brand"), cs.display,
+                     cs.getPropertyValue("transform"), typeof cs.transform);
+            const before = getComputedStyle(h, "::before");
+            out.push(before.content, before.color);
+            // Author !important beats inline normal.
+            out.push(getComputedStyle(document.getElementById("n")).color);
+            // Declaration API on the inline style.
+            const st = h.style;
+            st.setProperty("--accent", "rgb(3, 3, 3)");
+            st.setProperty("color", "rgb(5, 5, 5)", "important");
+            out.push(st.getPropertyValue("--accent"),
+                     st.getPropertyPriority("color"), st.color);
+            out.push(getComputedStyle(h).color);
+            out.push(st.removeProperty("color"), st.color,
+                     st.getPropertyPriority("color"));
+            // Box shorthand synthesis both ways.
+            st.margin = "1px 2px 3px 4px";
+            out.push(st.marginTop, st.marginLeft, st.margin);
+            st.marginTop = "9px";
+            out.push(st.margin, st.getPropertyValue("margin-top"));
+            st.removeProperty("margin-left");
+            out.push(st.margin);
+            // cssText round-trip and indexed access.
+            st.cssText = "color: red; --x: 1px !important;";
+            out.push(st.cssText, st.length, st[0], st[1], st.item(1),
+                     st.getPropertyPriority("--x"));
+            // Known-unset reads "", unknown reads undefined.
+            out.push(JSON.stringify(st.fontSize), typeof st.bogusProp);
+            // Detached element style is real before insertion.
+            const d = document.createElement("div");
+            d.style.setProperty("color", "rgb(6, 6, 6)");
+            out.push(d.style.color, getComputedStyle(d).color,
+                     getComputedStyle(d).display);
+            document.getElementById("h").textContent = out.join(" | ");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "rgb(10, 20, 30) | 22px | 1px | 2px | rgb(1, 2, 3) | block | | undefined | \"x\" | rgb(4, 5, 6) | rgb(7, 8, 9) | rgb(3, 3, 3) | important | rgb(5, 5, 5) | rgb(5, 5, 5) | rgb(5, 5, 5) | | | 1px | 4px | 1px 2px 3px 4px | 9px 2px 3px 4px | 9px | | color: red; --x: 1px !important; | 2 | color | --x | --x | important | \"\" | undefined | rgb(6, 6, 6) | rgb(6, 6, 6) | block"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn service_worker_client_port_and_broadcast_channel() {
+        let _guard = crate::service_worker::SW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // The worker creates a channel, transfers one end to
+        // its client, and answers pings on the other; it
+        // also answers BroadcastChannel messages from the page.
+        let worker = r#"
+            const bc = new BroadcastChannel('crabby-sw-bc');
+            bc.onmessage = (e) => {
+              bc.postMessage({ from: 'worker', got: e.data });
+            };
+            self.addEventListener('activate', (e) => {
+              e.waitUntil(clients.claim());
+            });
+            self.addEventListener('message', (e) => {
+              if (e.data && e.data.type === 'GIVE_PORT') {
+                const channel = new MessageChannel();
+                channel.port1.onmessage = (ping) => {
+                  channel.port1.postMessage('worker-pong:' + ping.data);
+                };
+                e.source.postMessage({ type: 'PORT' }, [channel.port2]);
+              }
+            });
+            self.addEventListener('fetch', (e) => {
+              e.respondWith(new Response('ok',
+                { headers: { 'Content-Type': 'text/plain' } }));
+            });
+        "#;
+        let (port, _hits) =
+            sw_fixture_server(vec![("/sw.js", "text/javascript", worker.to_string())]);
+        let base = format!("http://127.0.0.1:{port}");
+        let (doc, report) = run_at(
+            &format!("{base}/index.html"),
+            r#"
+            const out = document.getElementById('out');
+            const log = [];
+            function render() { out.textContent = log.join(' '); }
+            const bc = new BroadcastChannel('crabby-sw-bc');
+            bc.onmessage = (e) => {
+              log.push('bc:' + e.data.from + ':' + e.data.got);
+              render();
+            };
+            navigator.serviceWorker.addEventListener('message', (e) => {
+              if (e.data && e.data.type === 'PORT') {
+                log.push('got-port:' + e.ports.length);
+                e.ports[0].onmessage = (pong) => {
+                  log.push('pong:' + pong.data);
+                  render();
+                };
+                e.ports[0].postMessage('ping');
+                render();
+              }
+            });
+            navigator.serviceWorker.register('/sw.js').then((reg) => {
+              bc.postMessage('hello-worker');
+              reg.active.postMessage({ type: 'GIVE_PORT' });
+              render();
+            }).catch((e) => { out.textContent = 'err:' + e.message; });
+            "#,
+        );
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        for expected in [
+            "bc:worker:hello-worker",
+            "got-port:1",
+            "pong:worker-pong:ping",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+    }
+
+    #[test]
+    fn web_animations_api_surface() {
+        let (doc, report) = run(&page(
+            r##"
+            const out = [];
+            const h = document.getElementById("h");
+            const anim = h.animate(
+              [{ opacity: 0 }, { opacity: 1 }],
+              { duration: 1000, id: "fade", fill: "forwards" });
+            out.push(anim instanceof Animation);
+            out.push(anim.id);
+            out.push(anim.playState);
+            out.push(anim.pending);
+            out.push(anim.timeline === document.timeline);
+            out.push(document.timeline instanceof DocumentTimeline);
+            out.push(anim.effect instanceof KeyframeEffect);
+            out.push(anim.effect instanceof AnimationEffect);
+            out.push(anim.effect.target === h);
+            out.push(anim.effect.getTiming().duration);
+            out.push(anim.effect.getTiming().fill);
+            out.push(anim.effect.getKeyframes().length);
+            out.push(anim.effect.getKeyframes()[1].computedOffset);
+            out.push(document.getAnimations().length);
+            out.push(h.getAnimations().length);
+            out.push(h.getAnimations()[0] === anim);
+            out.push(document.querySelector("p").getAnimations().length);
+            // Property-indexed keyframes + number options.
+            const slide = h.animate({ opacity: [0, 0.5, 1] }, 500);
+            out.push(slide.effect.getKeyframes().length);
+            out.push(slide.effect.getTiming().duration);
+            slide.cancel();
+            out.push(slide.playState);
+            out.push(slide.currentTime);
+            out.push(document.getAnimations().length);
+            // Pause / seek / rate.
+            anim.pause();
+            out.push(anim.playState);
+            anim.currentTime = 250;
+            out.push(anim.currentTime);
+            anim.playbackRate = 2;
+            out.push(anim.playbackRate);
+            anim.updatePlaybackRate(1);
+            // finish() fires onfinish at the drain checkpoint
+            // and auto-removes the replaceable animation.
+            let finished = "";
+            anim.onfinish = (e) => { finished = e.type + ":" + e.currentTime; };
+            anim.finish();
+            out.push(anim.playState);
+            out.push(anim.replaceState);
+            setTimeout(() => {
+              document.getElementById("h").textContent =
+                out.join("|") + "|" + finished + "|" +
+                document.getAnimations().length;
+            }, 0);
+            "##,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "true|fade|running|false|true|true|true|true|true|1000|forwards|2|1|1|1|true|0|3|500|idle||1|paused|250|2|finished|removed|finish:1000|0"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn web_animations_promises_commit_and_constructors() {
+        let (doc, report) = run(&page(
+            r##"
+            const out = [];
+            const h = document.getElementById("h");
+            h.style.width = "10px";
+            // commitStyles writes the sampled value inline so
+            // it survives auto-removal.
+            const grow = h.animate([{ width: "110px" }],
+              { duration: 1000, fill: "forwards" });
+            grow.pause();
+            grow.currentTime = 500;
+            grow.commitStyles();
+            out.push(h.style.width);
+            grow.cancel();
+            // finished promise resolves with the animation;
+            // ready is already resolved.
+            const fade = h.animate([{ opacity: 0 }, { opacity: 1 }], 100);
+            fade.ready.then((a) => out.push("ready:" + (a === fade)));
+            fade.finished.then((a) => out.push("finished:" + (a === fade)));
+            fade.finish();
+            // Cancel rejects finished with AbortError.
+            const spin = h.animate([{ opacity: 1 }, { opacity: 0 }], 100);
+            spin.finished.catch((e) => out.push("cancelled:" + e.name));
+            let cancelEvent = "";
+            spin.addEventListener("cancel", (e) => { cancelEvent = e.type; });
+            spin.cancel();
+            // Constructors: idle Animation, standalone effect
+            // identity, illegal abstract constructors.
+            const effect = new KeyframeEffect(h, [{ opacity: 0 }], { duration: 300 });
+            const manual = new Animation(effect, document.timeline);
+            out.push(manual.playState);
+            out.push(manual.effect === effect);
+            out.push(document.getAnimations().length);
+            manual.play();
+            out.push(manual.playState);
+            out.push(document.getAnimations().length);
+            try { new AnimationEffect(); out.push("no-throw"); }
+            catch (e) { out.push("illegal:" + e.name); }
+            try { h.animate([{ opacity: 0 }], { duration: -5 }); out.push("no-throw"); }
+            catch (e) { out.push("duration:" + e.name); }
+            try {
+              h.animate([{ opacity: 0, offset: 2 }], 100);
+              out.push("no-throw");
+            } catch (e) { out.push("offset:" + e.name); }
+            try {
+              h.animate([{ opacity: 0 }], { duration: 100, pseudoElement: "::before" });
+              out.push("no-throw");
+            } catch (e) { out.push("pseudo:" + e.name); }
+            try {
+              h.animate([{ opacity: 0 }],
+                { duration: 100, iterations: Infinity }).finish();
+              out.push("no-throw");
+            } catch (e) { out.push("infinite:" + e.name); }
+            setTimeout(() => {
+              h.textContent = out.join("|") + "|" + cancelEvent;
+            }, 0);
+            "##,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        for expected in [
+            "60px",
+            "ready:true",
+            "finished:true",
+            "cancelled:AbortError",
+            "idle|true|0|running|1",
+            "illegal:TypeError",
+            "duration:TypeError",
+            "offset:TypeError",
+            "pseudo:NotSupportedError",
+            "infinite:InvalidStateError",
+            "|cancel",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+    }
+
+    #[test]
+    fn web_animation_clock_drain_via_runtime() {
+        // The shell path: scripts create an animation, the
+        // clock adopts it, ticks past the end, and the drain
+        // dispatches finish into the retained realm.
+        let html = "<body><div id=\"x\">hi</div><script>\
+            const el = document.getElementById('x');\
+            const anim = el.animate([{ opacity: 0 }, { opacity: 1 }],\
+              { duration: 1000, fill: 'forwards' });\
+            anim.onfinish = () => { el.textContent = 'finished'; };\
+            </script></body>";
+        let mut doc = parse_html(html, "https://example.com/");
+        let (_report, runtime) = run_document_scripts_with_runtime(&mut doc);
+        assert!(runtime.has_web_animations());
+        let mut clock = crate::anim_clock::AnimationRuntime::new();
+        assert_eq!(
+            clock.adopt_web_animations(&runtime.web_animation_handles()),
+            1
+        );
+        clock.tick(&doc, 500.0);
+        assert!(clock.has_active(500.0));
+        // The animation's start time is the realm's real
+        // elapsed time at creation, so tick/drain past the
+        // nominal end.
+        clock.tick(&doc, 2000.0);
+        let (outcome, _runtime) = drain_page_animations(&mut doc, runtime, 2000.0);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(
+            doc.plain_text().contains("finished"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+    #[test]
+    fn urlpattern_css_and_filereader() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const pattern = new URLPattern("https://*.example.com/users/:id(\\d+)");
+            out.push(pattern instanceof URLPattern, pattern.protocol,
+                     pattern.hostname, pattern.hasRegExpGroups);
+            out.push(pattern.test("https://api.example.com/users/42"));
+            out.push(pattern.test("https://api.example.com/users/abc"));
+            const m = pattern.exec("https://api.example.com/users/42");
+            out.push(m.hostname.groups["0"], m.pathname.groups.id,
+                     m.pathname.input, String(pattern.exec("https://x.test/")));
+            const init = new URLPattern({pathname: "/docs/:page",
+                                         baseURL: "https://example.com/"});
+            out.push(init.hostname, init.test("/docs/intro", "https://example.com/"));
+            try { new URLPattern("not a url"); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            out.push(CSS.escape("a.b:c"), CSS.escape("1st"), CSS.escape("-"),
+                     CSS.escape("--x"));
+            out.push(CSS.supports("display", "flex"),
+                     CSS.supports("display", ""),
+                     CSS.supports("made-up-prop", "x"),
+                     CSS.supports("(display: flex) and (color: red)"),
+                     CSS.supports("selector(div > .x)"),
+                     CSS.supports("--brand", "red"));
+            const reader = new FileReader();
+            const events = [];
+            reader.addEventListener("loadstart", () => events.push("start"));
+            reader.onload = () => {
+              events.push("load:" + reader.result + ":" + reader.readyState);
+            };
+            reader.onloadend = () => events.push("end");
+            reader.readAsText(new Blob(["hello reader"], {type: "text/plain"}));
+            out.push(reader.readyState, reader instanceof FileReader);
+            const dataReader = new FileReader();
+            dataReader.onload = () => events.push("data:" + dataReader.result);
+            dataReader.onloadend = () => {
+              document.getElementById("h").textContent =
+                out.join(" | ") + " || " + events.join(",");
+            };
+            dataReader.readAsDataURL(new Blob(["hi"], {type: "text/plain"}));
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "true | https | *.example.com | true | true | false | api | 42 | /users/42 | null | example.com | true | TypeError | a\\.b\\:c | \\31 st | \\- | --x | true | false | false | true | true | true | 1 | true || start,load:hello reader:2,end,data:data:text/plain;base64,aGk="
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn hostile_nesting_is_a_parse_error_not_a_crash() {
+        // Each of these overflowed the recursive-descent
+        // parser (process abort) before MAX_PARSE_DEPTH.
+        // Split per construct so a stack overflow in one
+        // names itself instead of aborting the whole suite
+        // anonymously (the first weight tuning passed parens
+        // but still overflowed on assign/`**` chains).
+        fn rejected(label: &str, src: &str) {
+            eprintln!("hostile case: {label}");
+            let err = parse_script(src).expect_err("hostile nesting must be rejected");
+            assert!(err.contains("cap"), "{err}");
+        }
+        rejected(
+            "parens",
+            &format!("var x = {}1{};", "(".repeat(5000), ")".repeat(5000)),
+        );
+        rejected("unary", &format!("var x = {}true;", "!".repeat(5000)));
+        rejected("pow", &format!("var x = {};", vec!["2"; 5000].join("**")));
+        rejected(
+            "blocks",
+            &format!("{}var x = 1;{}", "{".repeat(5000), "}".repeat(5000)),
+        );
+        rejected(
+            "arrays",
+            &format!("var x = {}1{};", "[".repeat(5000), "]".repeat(5000)),
+        );
+        rejected(
+            "patterns",
+            &format!("const {}a{} = [];", "[".repeat(5000), "]".repeat(5000)),
+        );
+        rejected("assign", &format!("var a; a{}1;", " = a".repeat(5000)));
+        rejected(
+            "ternary",
+            &format!("var x = {}1;", "true ? 1 : ".repeat(5000)),
+        );
+        // Iterative chains build left-deep ASTs: also capped.
+        rejected(
+            "comma",
+            &format!("var x = ({});", vec!["1"; 5000].join(",")),
+        );
+        rejected("member", &format!("var x = a{};", ".b".repeat(5000)));
+        rejected("sum", &format!("var x = {};", vec!["1"; 5000].join("+")));
+        // Legit deep-but-sane code still parses and runs.
+        let ok = format!(
+            "document.getElementById(\"h\").textContent = {}40 + 2{};",
+            "(".repeat(30),
+            ")".repeat(30)
+        );
+        let (doc, report) = run(&page(&ok));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("42"));
+    }
+
+    #[test]
+    fn deep_ast_eval_and_exec_are_range_errors_not_crashes() {
+        // Parses within the weighted budget but exceeds the
+        // per-activation eval cap: catchable RangeError.
+        let unary = format!(
+            "try {{ {}true; document.getElementById(\"h\").textContent = \"ok\"; }} \
+             catch (e) {{ document.getElementById(\"h\").textContent = e.name; }}",
+            "!".repeat(150)
+        );
+        let (doc, report) = run(&page(&unary));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("RangeError"),
+            "{}",
+            doc.plain_text()
+        );
+        // Same for statement nesting past the exec cap.
+        let blocks = format!(
+            "try {{ {}var x = 1;{} }} \
+             catch (e) {{ document.getElementById(\"h\").textContent = e.name; }}",
+            "{".repeat(70),
+            "}".repeat(70)
+        );
+        let (doc, report) = run(&page(&blocks));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("RangeError"),
+            "{}",
+            doc.plain_text()
+        );
+        // Legit recursion and nesting still work: budgets
+        // reset per activation, call depth governs recursion.
+        let (doc, report) = run(&page(
+            "function f(n) { return n ? f(n - 1) + 1 : 0; } \
+             document.getElementById(\"h\").textContent = f(30);",
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("30"), "{}", doc.plain_text());
+    }
+
+    #[test]
+    fn append_child_cycle_and_depth_guards() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const d = document.createElement("div");
+            try { d.appendChild(d); out.push("self-ok"); }
+            catch (e) { out.push(e.name); }
+            const list = document.getElementById("list");
+            try { list.appendChild(list); out.push("doc-self-ok"); }
+            catch (e) { out.push(e.name); }
+            // Exponential self-append clone bomb stays bounded.
+            let bomb = document.createElement("div");
+            let bombErr = "none";
+            for (let i = 0; i < 40; i++) {
+              try { bomb.appendChild(bomb); } catch (e) { bombErr = e.name; break; }
+            }
+            out.push(bombErr);
+            // Deep detached chain hits the depth cap, page lives.
+            let root = document.createElement("div");
+            let deepErr = "none";
+            for (let i = 0; i < 600; i++) {
+              const next = document.createElement("div");
+              try { next.appendChild(root); } catch (e) { deepErr = e.name; break; }
+              root = next;
+            }
+            out.push(deepErr, root.innerHTML.length > 0);
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains("HierarchyRequestError | HierarchyRequestError | HierarchyRequestError | HierarchyRequestError | true"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn cyclic_values_stringify_safely() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const a = [1, 2];
+            a.push(a);
+            out.push(String(a).length > 0);
+            try { JSON.stringify(a); out.push("json-ok"); }
+            catch (e) { out.push(e.name); }
+            const shared = { n: 7 };
+            out.push(JSON.stringify({ x: shared, y: shared }));
+            const o = {};
+            o.self = o;
+            try { JSON.stringify(o); out.push("obj-ok"); }
+            catch (e) { out.push(e.name); }
+            let deep = [1];
+            for (let i = 0; i < 200; i++) { deep = [deep]; }
+            out.push(String(deep).length >= 0);
+            out.push(JSON.stringify(new Float64Array([NaN, Infinity, 1.5])));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "true | TypeError | {\"x\":{\"n\":7},\"y\":{\"n\":7}} | TypeError | true | {\"0\":null,\"1\":null,\"2\":1.5}"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn deep_values_drop_iteratively_not_recursively() {
+        // Built in a loop, so no parse/eval cap applies; the
+        // derived recursive drop overflowed when these died.
+        let mut array = Value::arr(vec![Value::Num(1.0)]);
+        for _ in 0..200_000 {
+            array = Value::arr(vec![array]);
+        }
+        drop(array);
+        let mut object = Value::obj(vec![("n".into(), Value::Num(1.0))]);
+        for _ in 0..200_000 {
+            object = Value::obj(vec![("next".into(), object)]);
+        }
+        drop(object);
+        // Same through a page: deep value dies with the realm.
+        let (doc, report) = run(&page(
+            "let a = [1]; for (let i = 0; i < 100000; i++) { a = [a]; } \
+             let o = { n: 1 }; for (let i = 0; i < 100000; i++) { o = { next: o }; } \
+             document.getElementById(\"h\").textContent = \"alive\";",
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("alive"));
     }
 }

@@ -17,7 +17,7 @@
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
 //!     restore-empty|verified|restored|restore-conflict|
 //!     jobs-error|editor-new|editor-edit|editor-error|
-//!     backup-progress picks the rendered state,
+//!     backup-progress|bundle|rotate picks the rendered state,
 //!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
@@ -332,6 +332,13 @@ struct EditorState {
     enabled: bool,
     error: Option<String>,
     confirm_delete: bool,
+    /// Orchestration as editable text (Leap-22 settings,
+    /// editor::orchestration_text grammar; empty = default).
+    orchestration: String,
+    /// Auto-sign seed path as editable text (Leap-25 custody;
+    /// empty = no auto-sign). Saving never drops either field
+    /// silently: both round-trip through the draft.
+    signing_key_file: String,
 }
 
 impl EditorState {
@@ -348,6 +355,8 @@ impl EditorState {
             enabled: true,
             error: None,
             confirm_delete: false,
+            orchestration: String::new(),
+            signing_key_file: String::new(),
         }
     }
     fn from_job(job: &BackupJob) -> Self {
@@ -368,6 +377,12 @@ impl EditorState {
             enabled: draft.enabled,
             error: None,
             confirm_delete: false,
+            orchestration: orchestration_text(&draft.orchestration),
+            signing_key_file: draft
+                .signing_key_file
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
         }
     }
     fn field_mut(&mut self, id: &str) -> Option<&mut String> {
@@ -378,6 +393,8 @@ impl EditorState {
             "editor-field:excludes" => Some(&mut self.excludes),
             "editor-field:schedule" => Some(&mut self.schedule),
             "editor-field:retention" => Some(&mut self.retention),
+            "editor-field:orchestration" => Some(&mut self.orchestration),
+            "editor-field:signing-key" => Some(&mut self.signing_key_file),
             _ => None,
         }
     }
@@ -391,6 +408,16 @@ impl EditorState {
             retention: parse_retention_text(&self.retention).map_err(|e| e.to_string())?,
             enabled: self.enabled,
             excludes: parse_excludes_field(&self.excludes),
+            orchestration: parse_orchestration_text(&self.orchestration)
+                .map_err(|e| e.to_string())?,
+            signing_key_file: {
+                let path = self.signing_key_file.trim();
+                if path.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(path))
+                }
+            },
         })
     }
 }
@@ -410,6 +437,15 @@ struct BackupTask {
     demo: bool,
 }
 
+/// Status suffix naming the auto-sign key (Leap-25), empty
+/// when the job does not auto-sign.
+fn signed_suffix(report: &RunReport) -> String {
+    match &report.signed_key_id {
+        Some(id) => format!("; manifest signed (key {id})"),
+        None => String::new(),
+    }
+}
+
 struct App {
     pal: Palette,
     jobs: Vec<JobView>,
@@ -427,6 +463,28 @@ struct App {
     /// Real demo snapshot (temp folder), once the user runs one.
     demo_snapshot: Option<PathBuf>,
     demo_summary: Option<String>,
+    /// Repair plan awaiting the confirming second press
+    /// (Leap-17 GUI wiring): (job id, plan). Cleared on job
+    /// selection change; execution re-plans fresh under the
+    /// job lock and runs only the intersection.
+    pending_repair: Option<(String, integrity::RepairPlan)>,
+    /// Snapshot-bundle dialog (Leap-25): export the latest
+    /// snapshot / inspect / two-step import, all through the
+    /// same engine calls as the CLI bundle flags.
+    bundle_dialog: bool,
+    bundle_path: String,
+    bundle_note: String,
+    /// Import plan awaiting the confirming second press:
+    /// (bundle path, plan). Cleared when the path text or the
+    /// selected job changes; execution re-inspects fresh.
+    bundle_pending_import: Option<(String, BundleImportPlan)>,
+    /// Signing-key rotation dialog (Swoop-D): generate or
+    /// point at a new seed file, plan, then confirm exactly
+    /// that plan's fingerprint (CLI parity).
+    rotate_dialog: bool,
+    rotate_path: String,
+    rotate_note: String,
+    rotate_pending: Option<(String, String)>,
     /// Semantic hit registry rebuilt each frame (Tab order).
     hits: suite::Hits,
     a11y: SuiteA11y,
@@ -504,6 +562,15 @@ impl App {
             policy: ConflictPolicy::KeepBoth,
             demo_snapshot: None,
             demo_summary: None,
+            pending_repair: None,
+            bundle_dialog: false,
+            bundle_path: String::new(),
+            bundle_note: String::new(),
+            bundle_pending_import: None,
+            rotate_dialog: false,
+            rotate_path: String::new(),
+            rotate_note: String::new(),
+            rotate_pending: None,
             hits: suite::Hits::default(),
             a11y,
             a11y_shared: ui::A11yShared::new(),
@@ -549,6 +616,10 @@ impl App {
             return;
         }
         self.selected = index.min(self.jobs.len() - 1);
+        // A repair plan is bound to its job; changing the
+        // selection discards it rather than confirming blind.
+        self.pending_repair = None;
+        self.bundle_pending_import = None;
         self.ensure_selected_visible();
     }
 
@@ -867,7 +938,7 @@ impl App {
                             ("links", &report.symlinks.to_string()),
                             ("diff", &report.diff.summary()),
                         ],
-                    );
+                    ) + &signed_suffix(&report);
                     self.refresh_real();
                 }
             }
@@ -959,6 +1030,8 @@ impl App {
                 ("editor-field:excludes", &editor.excludes),
                 ("editor-field:schedule", &editor.schedule),
                 ("editor-field:retention", &editor.retention),
+                ("editor-field:orchestration", &editor.orchestration),
+                ("editor-field:signing-key", &editor.signing_key_file),
             ];
             for (id, label_key, _hint, rect) in editor_fields(w, h) {
                 let value = values
@@ -1014,6 +1087,137 @@ impl App {
                 "editor-save",
                 HitMeta::button(tr(&self.locale, "action.save", &[])),
             );
+            return;
+        }
+        if self.bundle_dialog {
+            let d = bundle_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "bundle-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.bundle_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 64.0),
+                "bundle-summary",
+                HitMeta::button(format!(
+                    "{} {}",
+                    self.bundle_snapshot_line(),
+                    tr(&self.locale, "bundle.trust_note", &[])
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            self.hits.push_semantic(
+                bundle_field_rect(d),
+                "bundle-path",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    tr(&self.locale, "bundle.path_label", &[]),
+                    self.bundle_path
+                ))
+                .role(ui::Role::TextField),
+            );
+            if !self.bundle_note.is_empty() {
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.y() + 220.0, d.width() - 48.0, 96.0),
+                    "bundle-note",
+                    HitMeta::button(self.bundle_note.clone())
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+            }
+            let rects = bundle_button_rects(d);
+            let import_key = if self.bundle_pending_import.is_some() {
+                "bundle.confirm_import"
+            } else {
+                "bundle.import_plan"
+            };
+            for (rect, id, key) in [
+                (rects[0], "bundle-export", "bundle.export"),
+                (rects[1], "bundle-inspect", "bundle.inspect"),
+                (rects[2], "bundle-import", import_key),
+                (rects[3], "bundle-close", "action.close"),
+            ] {
+                let meta = HitMeta::button(tr(&self.locale, key, &[]));
+                let meta = if id == "bundle-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
+        if self.rotate_dialog {
+            let d = bundle_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "rotate-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.rotate_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 64.0),
+                "rotate-summary",
+                HitMeta::button(format!(
+                    "{} {}",
+                    self.rotate_job_line(),
+                    tr(&self.locale, "rotate.note", &[])
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            self.hits.push_semantic(
+                bundle_field_rect(d),
+                "rotate-path",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    tr(&self.locale, "rotate.seed_label", &[]),
+                    self.rotate_path
+                ))
+                .role(ui::Role::TextField),
+            );
+            if !self.rotate_note.is_empty() {
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.y() + 220.0, d.width() - 48.0, 96.0),
+                    "rotate-note",
+                    HitMeta::button(self.rotate_note.clone())
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+            }
+            let rects = bundle_button_rects(d);
+            for (rect, id, label) in [
+                (rects[0], "rotate-generate", "Generate new seed".to_string()),
+                (
+                    rects[1],
+                    "rotate-plan",
+                    tr(&self.locale, "rotate.plan", &[]),
+                ),
+                (
+                    rects[2],
+                    "rotate-confirm",
+                    tr(&self.locale, "rotate.confirm", &[]),
+                ),
+                (
+                    rects[3],
+                    "rotate-close",
+                    tr(&self.locale, "action.close", &[]),
+                ),
+            ] {
+                let meta = HitMeta::button(label);
+                let meta = if id == "rotate-close" {
+                    meta.shortcut("Esc")
+                } else if id == "rotate-confirm" && self.rotate_pending.is_none() {
+                    meta.disabled(true)
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
             return;
         }
         if self.health_dialog {
@@ -1241,6 +1445,16 @@ impl App {
                 .shortcut("H"),
         );
         self.hits.push_semantic(
+            l.bundle_btn,
+            "bundle-open",
+            HitMeta::button(tr(&self.locale, "action.bundle", &[])).access_key('u'),
+        );
+        self.hits.push_semantic(
+            l.rotate_btn,
+            "rotate-open",
+            HitMeta::button(tr(&self.locale, "action.rotate_key", &[])).access_key('k'),
+        );
+        self.hits.push_semantic(
             l.new_job_btn,
             "new-job",
             HitMeta::button(tr(&self.locale, "action.new_job", &[])).access_key('j'),
@@ -1266,6 +1480,20 @@ impl App {
             l.toggle_job_btn,
             "toggle-job",
             HitMeta::button(tr(&self.locale, toggle_key, &[])).disabled(!self.real),
+        );
+        self.hits.push_semantic(
+            l.repair_btn,
+            "repair",
+            HitMeta::button(tr(
+                &self.locale,
+                if self.pending_repair.is_some() {
+                    "action.repair_confirm"
+                } else {
+                    "action.repair"
+                },
+                &[],
+            ))
+            .access_key('x'),
         );
         if self.backup_task.is_some() {
             let progress = &self.backup_task.as_ref().unwrap().progress;
@@ -1362,6 +1590,7 @@ impl App {
             }
             "run-backup" | "backup-now" => self.run_backup_action(),
             "verify" => self.verify_action(),
+            "repair" => self.repair_action(),
             "restore-open" => {
                 self.dialog = true;
                 let i = POLICIES.iter().position(|p| *p == self.policy).unwrap_or(0);
@@ -1388,6 +1617,24 @@ impl App {
                 self.health_dialog = false;
                 self.pending_focus = Some("health-open".into());
             }
+            "bundle-open" => self.open_bundle(),
+            "bundle-close" => {
+                self.bundle_dialog = false;
+                self.bundle_pending_import = None;
+                self.pending_focus = Some("bundle-open".into());
+            }
+            "bundle-export" => self.bundle_export(),
+            "bundle-inspect" => self.bundle_inspect(),
+            "bundle-import" => self.bundle_import(),
+            "rotate-open" => self.open_rotate(),
+            "rotate-close" => {
+                self.rotate_dialog = false;
+                self.rotate_pending = None;
+                self.pending_focus = Some("rotate-open".into());
+            }
+            "rotate-generate" => self.rotate_generate(),
+            "rotate-plan" => self.rotate_plan_action(),
+            "rotate-confirm" => self.rotate_confirm_action(),
             _ => {
                 if let Some(name) = id.strip_prefix("theme:") {
                     let kind = match name {
@@ -1497,6 +1744,90 @@ impl App {
                 _ => {}
             }
         }
+        if self.bundle_dialog {
+            // Path-field editing wins over mnemonics, like the
+            // editor: typing "h" in a path must not open Health.
+            let in_field = self.a11y.focused_id() == Some("bundle-path");
+            match key {
+                Key::Escape => {
+                    self.activate("bundle-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                Key::Char(c)
+                    if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
+                {
+                    self.bundle_path.push(c);
+                    self.bundle_pending_import = None;
+                    return true;
+                }
+                Key::Space if in_field => {
+                    self.bundle_path.push(' ');
+                    self.bundle_pending_import = None;
+                    return true;
+                }
+                Key::Backspace if in_field => {
+                    self.bundle_path.pop();
+                    self.bundle_pending_import = None;
+                    return true;
+                }
+                Key::Enter if in_field => {
+                    // Safe default in the path field: inspect
+                    // (writes nothing), never import.
+                    self.bundle_inspect();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.rotate_dialog {
+            let in_field = self.a11y.focused_id() == Some("rotate-path");
+            match key {
+                Key::Escape => {
+                    self.activate("rotate-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                Key::Char(c)
+                    if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
+                {
+                    self.rotate_path.push(c);
+                    self.rotate_pending = None;
+                    return true;
+                }
+                Key::Space if in_field => {
+                    self.rotate_path.push(' ');
+                    self.rotate_pending = None;
+                    return true;
+                }
+                Key::Backspace if in_field => {
+                    self.rotate_path.pop();
+                    self.rotate_pending = None;
+                    return true;
+                }
+                Key::Enter if in_field => {
+                    // Safe default in the seed field: plan
+                    // (writes nothing), never confirm.
+                    self.rotate_plan_action();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key {
             Key::Escape => {
                 if self.health_dialog {
@@ -1533,7 +1864,9 @@ impl App {
                 if c.eq_ignore_ascii_case(&'h')
                     && !modifiers.ctrl
                     && !modifiers.meta
-                    && !self.dialog =>
+                    && !self.dialog
+                    && !self.bundle_dialog
+                    && !self.rotate_dialog =>
             {
                 if self.health_dialog {
                     self.activate("health-close");
@@ -1542,7 +1875,13 @@ impl App {
                 }
                 true
             }
-            Key::Down | Key::Up if !self.dialog && !self.health_dialog && self.editor.is_none() => {
+            Key::Down | Key::Up
+                if !self.dialog
+                    && !self.health_dialog
+                    && !self.bundle_dialog
+                    && !self.rotate_dialog
+                    && self.editor.is_none() =>
+            {
                 let delta: isize = if key == Key::Down { 1 } else { -1 };
                 match self.focused_job() {
                     Some(i) => {
@@ -1600,7 +1939,11 @@ impl App {
                 true
             }
             Key::Home | Key::End
-                if !self.dialog && !self.health_dialog && self.editor.is_none() =>
+                if !self.dialog
+                    && !self.health_dialog
+                    && !self.bundle_dialog
+                    && !self.rotate_dialog
+                    && self.editor.is_none() =>
             {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
                     self.select_job(if key == Key::Home {
@@ -1622,7 +1965,11 @@ impl App {
                 true
             }
             Key::PageDown | Key::PageUp
-                if !self.dialog && !self.health_dialog && self.editor.is_none() =>
+                if !self.dialog
+                    && !self.health_dialog
+                    && !self.bundle_dialog
+                    && !self.rotate_dialog
+                    && self.editor.is_none() =>
             {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
                     self.page_selection(if key == Key::PageDown { 1 } else { -1 });
@@ -1715,7 +2062,13 @@ impl App {
                     }
                 }
                 ui::A11yCommand::SetText { action_id, text } => {
-                    if let Some(editor) = &mut self.editor {
+                    if action_id == "bundle-path" && self.bundle_dialog {
+                        self.bundle_path = text;
+                        self.bundle_pending_import = None;
+                    } else if action_id == "rotate-path" && self.rotate_dialog {
+                        self.rotate_path = text;
+                        self.rotate_pending = None;
+                    } else if let Some(editor) = &mut self.editor {
                         if let Some(field) = editor.field_mut(&action_id) {
                             *field = text;
                             editor.error = None;
@@ -1756,7 +2109,7 @@ impl App {
                         ("links", &report.symlinks.to_string()),
                         ("diff", &report.diff.summary()),
                     ],
-                );
+                ) + &signed_suffix(&report);
                 self.refresh_real();
             }
             Err(e) => {
@@ -1912,6 +2265,398 @@ impl App {
                     )
                 }
             },
+        }
+    }
+
+    /// Two-step snapshot repair (Leap-17): first press plans
+    /// against the latest snapshot (writes nothing, status
+    /// shows the plan); the confirming second press executes
+    /// exactly that stored plan through the lock-held,
+    /// fresh-plan-intersection engine and reports the
+    /// post-repair verify. A healthy snapshot and a snapshot
+    /// with only unrecoverable damage store no plan.
+    fn repair_action(&mut self) {
+        let job = if self.real {
+            self.selected_job()
+        } else {
+            Self::demo_job()
+        };
+        if let Some((job_id, plan)) = self.pending_repair.take() {
+            if job_id == job.id {
+                match integrity::execute_repair(&job, &plan) {
+                    Ok(report) => {
+                        self.status = tr(
+                            &self.locale,
+                            "status.repair_done",
+                            &[("summary", &report.summary())],
+                        );
+                        if self.real {
+                            self.refresh_real();
+                        }
+                    }
+                    Err(e) => {
+                        self.status = tr(
+                            &self.locale,
+                            "status.repair_failed",
+                            &[("error", &e.to_string())],
+                        );
+                    }
+                }
+                return;
+            }
+            // Stale plan for another job: dropped, re-plan below.
+        }
+        let Some(latest) = list_snapshots(&job).last().cloned() else {
+            self.status = tr(&self.locale, "status.repair_no_snapshot", &[]);
+            return;
+        };
+        match integrity::plan_repair(&job, &latest.id) {
+            Ok(plan) => {
+                let executable = !plan.actions.is_empty()
+                    || !plan.empty_dirs_to_recreate.is_empty()
+                    || !plan.symlinks_to_recreate.is_empty();
+                if !executable && plan.unrecoverable.is_empty() {
+                    self.status = tr(&self.locale, "status.repair_healthy", &[("id", &latest.id)]);
+                } else {
+                    self.status = tr(
+                        &self.locale,
+                        "status.repair_plan",
+                        &[("summary", &plan.summary())],
+                    );
+                    if executable {
+                        self.pending_repair = Some((job.id.clone(), plan));
+                    }
+                }
+            }
+            Err(e) => {
+                self.status = tr(
+                    &self.locale,
+                    "status.repair_failed",
+                    &[("error", &e.to_string())],
+                );
+            }
+        }
+    }
+
+    /// Job the bundle dialog acts on (selected real job, or
+    /// the temp demo job in demo mode).
+    fn bundle_job(&self) -> BackupJob {
+        if self.real {
+            self.selected_job()
+        } else {
+            Self::demo_job()
+        }
+    }
+
+    fn bundle_snapshot_line(&self) -> String {
+        let job = self.bundle_job();
+        match self.active_snapshot() {
+            Some(dir) => {
+                let id = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                tr(
+                    &self.locale,
+                    "bundle.snapshot_line",
+                    &[("snapshot", &id), ("job", &job.name)],
+                )
+            }
+            None => tr(&self.locale, "bundle.no_snapshot", &[]),
+        }
+    }
+
+    /// Trust policy for GUI bundle inspect/import: the
+    /// selected job's own auto-sign key is trusted (its seed
+    /// is already in this operator's custody); anything else
+    /// reports its honest untrusted verdict. A seed that
+    /// fails to load is named, never silently trusted.
+    fn bundle_policy(&self) -> (BundleTrustPolicy, Option<String>) {
+        let job = self.bundle_job();
+        let mut policy = BundleTrustPolicy::default();
+        let mut warning = None;
+        if let Some(seed_path) = &job.signing_key_file {
+            match load_signing_seed(seed_path) {
+                Ok(seed) => policy.trusted_keys.push(public_key_for_seed(&seed)),
+                Err(e) => {
+                    warning = Some(format!(
+                        "auto-sign key {} could not be loaded ({e}); no key is trusted here",
+                        seed_path.display()
+                    ));
+                }
+            }
+        }
+        (policy, warning)
+    }
+
+    fn bundle_set_note(&mut self, note: String) {
+        self.status = note.clone();
+        self.bundle_note = note;
+    }
+
+    fn rotate_job_line(&self) -> String {
+        let job = self.bundle_job();
+        format!(
+            "Job {} ({}): {} snapshot(s); auto-sign {}.",
+            job.name,
+            job.id,
+            list_snapshots(&job).len(),
+            match &job.signing_key_file {
+                Some(path) => format!("on ({})", path.display()),
+                None => "off".to_string(),
+            }
+        )
+    }
+    fn rotate_set_note(&mut self, note: String) {
+        self.status = note.clone();
+        self.rotate_note = note;
+    }
+    fn open_rotate(&mut self) {
+        let job = self.bundle_job();
+        // Default seed path beside the jobs file (or the
+        // destination's parent), never inside the destination:
+        // a seed in the backup tree is backed up with it.
+        let base = self
+            .jobs_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .or_else(|| job.destination.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.rotate_path = base
+            .join(format!("{}-signing-seed.txt", job.id))
+            .display()
+            .to_string();
+        self.rotate_pending = None;
+        self.rotate_note = String::new();
+        self.rotate_dialog = true;
+        self.status = self.rotate_job_line();
+        self.pending_focus = Some("rotate-path".into());
+    }
+    fn rotate_generate(&mut self) {
+        let path = self.rotate_path.trim().to_string();
+        if path.is_empty() {
+            self.rotate_set_note("rotation refused: the new seed file path is empty".into());
+            return;
+        }
+        let job = self.bundle_job();
+        if std::path::Path::new(&path).starts_with(&job.destination) {
+            self.rotate_set_note(
+                "rotation refused: the seed must live outside the backup destination".into(),
+            );
+            return;
+        }
+        match generate_signing_key(std::path::Path::new(&path)) {
+            Ok(public_key) => {
+                self.rotate_pending = None;
+                self.rotate_set_note(format!(
+                    "new seed written to {path} (keep it owner-only); public key {}, key id {}. Now plan the rotation.",
+                    hex(&public_key),
+                    signing_key_id(&public_key)
+                ));
+            }
+            Err(e) => self.rotate_set_note(format!("generate seed failed: {e}")),
+        }
+    }
+    fn rotate_plan_action(&mut self) {
+        let path = self.rotate_path.trim().to_string();
+        if path.is_empty() {
+            self.rotate_set_note("rotation refused: the new seed file path is empty".into());
+            return;
+        }
+        let seed = match load_signing_seed(std::path::Path::new(&path)) {
+            Ok(seed) => seed,
+            Err(e) => {
+                self.rotate_set_note(format!("rotation plan failed: {e}"));
+                return;
+            }
+        };
+        let job = self.bundle_job();
+        let plan = plan_key_rotation(&job, public_key_for_seed(&seed));
+        if plan.is_ready() {
+            self.rotate_pending = Some((path, plan.fingerprint.clone()));
+            self.rotate_set_note(format!(
+                "{} — press Confirm rotation to execute exactly this plan (fingerprint {})",
+                plan.summary(),
+                plan.fingerprint
+            ));
+        } else {
+            self.rotate_pending = None;
+            self.rotate_set_note(plan.summary());
+        }
+    }
+    fn rotate_confirm_action(&mut self) {
+        let Some((path, fingerprint)) = self.rotate_pending.take() else {
+            self.rotate_set_note(
+                "plan the rotation first; confirm executes only a reviewed plan".into(),
+            );
+            return;
+        };
+        if path != self.rotate_path.trim() {
+            self.rotate_set_note("seed path changed since planning; plan again".into());
+            return;
+        }
+        let seed = match load_signing_seed(std::path::Path::new(&path)) {
+            Ok(seed) => seed,
+            Err(e) => {
+                self.rotate_set_note(format!("rotation failed: {e}"));
+                return;
+            }
+        };
+        let job = self.bundle_job();
+        match execute_key_rotation(&job, &seed, &fingerprint, now_unix()) {
+            Ok(report) => {
+                let mut note = report.summary();
+                if self.real {
+                    // Auto-sign custody follows, like the CLI:
+                    // persist the new seed path in the jobs file.
+                    if let Some(jobs_path) = self.jobs_path.clone() {
+                        match load_jobs_file(&jobs_path) {
+                            Ok(mut jobs) => {
+                                if let Some(stored) = jobs.iter_mut().find(|j| j.id == job.id) {
+                                    stored.signing_key_file = Some(PathBuf::from(&path));
+                                }
+                                match save_jobs_file(&jobs_path, &jobs) {
+                                    Ok(()) => note.push_str(
+                                        "; jobs file updated, auto-sign uses the new key",
+                                    ),
+                                    Err(e) => note.push_str(&format!(
+                                        "; WARNING: jobs file update failed ({e}); set signing-key-file {path} manually"
+                                    )),
+                                }
+                            }
+                            Err(e) => note.push_str(&format!(
+                                "; WARNING: jobs file reload failed ({e}); set signing-key-file {path} manually"
+                            )),
+                        }
+                    }
+                    self.refresh_real();
+                }
+                self.rotate_set_note(note);
+            }
+            Err(e) => self.rotate_set_note(format!("rotation failed: {e}")),
+        }
+    }
+
+    fn open_bundle(&mut self) {
+        let job = self.bundle_job();
+        let snap_id = self
+            .active_snapshot()
+            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "snapshot".to_string());
+        self.bundle_path = job
+            .destination
+            .join(format!("{}-{snap_id}.crabbundle", job.id))
+            .display()
+            .to_string();
+        self.bundle_pending_import = None;
+        self.bundle_note = String::new();
+        self.bundle_dialog = true;
+        self.status = self.bundle_snapshot_line();
+        self.pending_focus = Some("bundle-path".into());
+    }
+
+    fn bundle_export(&mut self) {
+        let path = self.bundle_path.trim().to_string();
+        if path.is_empty() {
+            self.bundle_set_note("bundle export refused: the bundle file path is empty".into());
+            return;
+        }
+        let Some(snapshot) = self.active_snapshot() else {
+            self.bundle_set_note(tr(&self.locale, "bundle.no_snapshot", &[]));
+            return;
+        };
+        match export_bundle(&snapshot, std::path::Path::new(&path)) {
+            Ok(info) => self.bundle_set_note(format!(
+                "{}: {} -> {path}",
+                tr(&self.locale, "bundle.export", &[]),
+                info.summary()
+            )),
+            Err(e) => self.bundle_set_note(format!("bundle export failed: {e}")),
+        }
+    }
+
+    fn bundle_inspect(&mut self) {
+        let path = self.bundle_path.trim().to_string();
+        if path.is_empty() {
+            self.bundle_set_note("bundle inspect refused: the bundle file path is empty".into());
+            return;
+        }
+        let (policy, warning) = self.bundle_policy();
+        match inspect_bundle_with_trust(std::path::Path::new(&path), &policy) {
+            Ok((_manifest, info)) => {
+                let mut note = format!(
+                    "{}: {}",
+                    tr(&self.locale, "bundle.inspect", &[]),
+                    info.summary()
+                );
+                if let Some(w) = warning {
+                    note.push_str(&format!("; {w}"));
+                }
+                self.bundle_set_note(note);
+            }
+            Err(e) => self.bundle_set_note(format!("bundle inspect failed: {e}")),
+        }
+    }
+
+    /// Two-step import, like repair: first press plans and
+    /// writes nothing, second press executes exactly that
+    /// path/destination (execution re-inspects fresh under
+    /// the same trust policy).
+    fn bundle_import(&mut self) {
+        let path = self.bundle_path.trim().to_string();
+        if path.is_empty() {
+            self.bundle_set_note("bundle import refused: the bundle file path is empty".into());
+            return;
+        }
+        let job = self.bundle_job();
+        let (policy, warning) = self.bundle_policy();
+        if let Some((pending_path, _plan)) = self.bundle_pending_import.take() {
+            if pending_path == path {
+                match execute_bundle_import_with_trust(
+                    std::path::Path::new(&path),
+                    &job.destination,
+                    &policy,
+                ) {
+                    Ok(report) => {
+                        let mut note = format!(
+                            "imported snapshot {} ({} new chunk(s), {} reused, {} legacy file(s), {})",
+                            report.snapshot_id,
+                            report.new_chunks,
+                            report.reused_chunks,
+                            report.legacy_files,
+                            report.signature.label()
+                        );
+                        if let Some(w) = warning {
+                            note.push_str(&format!("; {w}"));
+                        }
+                        self.bundle_set_note(note);
+                        if self.real {
+                            self.refresh_real();
+                        }
+                    }
+                    Err(e) => self.bundle_set_note(format!("bundle import failed: {e}")),
+                }
+                return;
+            }
+            // Path changed since planning: dropped, re-plan.
+        }
+        match plan_bundle_import_with_trust(std::path::Path::new(&path), &job.destination, &policy)
+        {
+            Ok(plan) => {
+                let mut note = format!(
+                    "{}: {} - press Confirm import to land it",
+                    tr(&self.locale, "bundle.import", &[]),
+                    plan.summary()
+                );
+                if let Some(w) = warning {
+                    note.push_str(&format!("; {w}"));
+                }
+                if !plan.snapshot_exists {
+                    self.bundle_pending_import = Some((path, plan));
+                }
+                self.bundle_set_note(note);
+            }
+            Err(e) => self.bundle_set_note(format!("bundle import plan failed: {e}")),
         }
     }
 
@@ -2130,9 +2875,12 @@ struct Layout {
     restore_btn: Rect,
     backup_btn: Rect,
     health_btn: Rect,
+    bundle_btn: Rect,
+    rotate_btn: Rect,
     new_job_btn: Rect,
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
+    repair_btn: Rect,
 }
 fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
     let margin = 24.0;
@@ -2156,13 +2904,16 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         next_jobs_btn: Rect::new(margin + 200.0, 476.0, 88.0, 30.0),
         detail,
         history: Rect::new(340.0, 496.0, w - 340.0 - margin, 200.0),
-        backup_btn: Rect::new(340.0, 404.0, 200.0, 36.0),
-        verify_btn: Rect::new(552.0, 404.0, 190.0, 36.0),
-        restore_btn: Rect::new(754.0, 404.0, 196.0, 36.0),
-        health_btn: Rect::new(962.0, 404.0, 194.0, 36.0),
-        new_job_btn: Rect::new(340.0, 448.0, 200.0, 36.0),
-        edit_job_btn: Rect::new(552.0, 448.0, 190.0, 36.0),
-        toggle_job_btn: Rect::new(754.0, 448.0, 196.0, 36.0),
+        backup_btn: Rect::new(340.0, 404.0, 176.0, 36.0),
+        verify_btn: Rect::new(528.0, 404.0, 148.0, 36.0),
+        restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
+        health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
+        bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
+        new_job_btn: Rect::new(340.0, 448.0, 170.0, 36.0),
+        edit_job_btn: Rect::new(522.0, 448.0, 160.0, 36.0),
+        toggle_job_btn: Rect::new(694.0, 448.0, 170.0, 36.0),
+        repair_btn: Rect::new(876.0, 448.0, 160.0, 36.0),
+        rotate_btn: Rect::new(1048.0, 448.0, 108.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -2194,6 +2945,23 @@ fn health_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
 fn health_close_rect(d: Rect) -> Rect {
     Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
 }
+fn bundle_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(700.0);
+    Rect::new((w - dw) / 2.0, (h - 400.0) / 2.0, dw, 400.0)
+}
+fn bundle_field_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.y() + 168.0, d.width() - 48.0, 38.0)
+}
+/// Export / Inspect / Import(plan or confirm) / Close.
+fn bundle_button_rects(d: Rect) -> [Rect; 4] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 176.0, 36.0),
+        Rect::new(d.x() + 212.0, y, 130.0, 36.0),
+        Rect::new(d.x() + 354.0, y, 160.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
 fn policy_rows(w: f32, h: f32) -> [Rect; 5] {
     let d = dialog_rect(w, h);
     // Five policies (Leap-9 added keep-newer) in the same
@@ -2210,7 +2978,7 @@ fn policy_rows(w: f32, h: f32) -> [Rect; 5] {
 
 fn editor_dialog_rect(w: f32, h: f32) -> Rect {
     let dw = (w - 160.0).min(720.0);
-    let dh = (h - 80.0).min(580.0);
+    let dh = (h - 40.0).min(680.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -2219,7 +2987,7 @@ fn editor_fields(w: f32, h: f32) -> Vec<(&'static str, &'static str, Option<&'st
     let d = editor_dialog_rect(w, h);
     let x = d.x() + 24.0;
     let fw = d.width() - 48.0;
-    let row = |i: usize| Rect::new(x, d.y() + 92.0 + i as f32 * 64.0, fw, 36.0);
+    let row = |i: usize| Rect::new(x, d.y() + 92.0 + i as f32 * 58.0, fw, 34.0);
     vec![
         ("editor-field:name", "editor.name", None, row(0)),
         (
@@ -2244,13 +3012,25 @@ fn editor_fields(w: f32, h: f32) -> Vec<(&'static str, &'static str, Option<&'st
             "editor-field:schedule",
             "editor.schedule",
             Some("editor.schedule_hint"),
-            Rect::new(x, d.y() + 92.0 + 4.0 * 64.0, fw - 150.0, 36.0),
+            Rect::new(x, d.y() + 92.0 + 4.0 * 58.0, fw - 150.0, 34.0),
         ),
         (
             "editor-field:retention",
             "editor.retention",
             Some("editor.retention_hint"),
-            Rect::new(x, d.y() + 92.0 + 5.0 * 64.0, 220.0, 36.0),
+            Rect::new(x, d.y() + 92.0 + 5.0 * 58.0, 220.0, 34.0),
+        ),
+        (
+            "editor-field:orchestration",
+            "editor.orchestration",
+            Some("editor.orchestration_hint"),
+            row(6),
+        ),
+        (
+            "editor-field:signing-key",
+            "editor.signing_key",
+            Some("editor.signing_key_hint"),
+            row(7),
         ),
     ]
 }
@@ -2259,14 +3039,14 @@ fn editor_cycle_rect(w: f32, h: f32) -> Rect {
     let d = editor_dialog_rect(w, h);
     Rect::new(
         d.right() - 24.0 - 138.0,
-        d.y() + 92.0 + 4.0 * 64.0,
+        d.y() + 92.0 + 4.0 * 58.0,
         138.0,
         36.0,
     )
 }
 fn editor_enabled_rect(w: f32, h: f32) -> Rect {
     let d = editor_dialog_rect(w, h);
-    Rect::new(d.x() + 24.0 + 244.0, d.y() + 92.0 + 5.0 * 64.0, 180.0, 36.0)
+    Rect::new(d.x() + 24.0 + 244.0, d.y() + 92.0 + 5.0 * 58.0, 180.0, 36.0)
 }
 fn editor_button_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
     let d = editor_dialog_rect(w, h);
@@ -2456,7 +3236,23 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         text,
         &mut p,
         l.health_btn,
-        &tr(&app.locale, "action.health", &[]),
+        &tr(&app.locale, "action.health_short", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
+        l.bundle_btn,
+        &tr(&app.locale, "action.bundle", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
+        l.rotate_btn,
+        &tr(&app.locale, "action.rotate_key", &[]),
         false,
     );
     button(
@@ -2492,6 +3288,23 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         l.toggle_job_btn,
         &tr(&app.locale, toggle_key, &[]),
         app.real,
+    );
+
+    button(
+        app,
+        text,
+        &mut p,
+        l.repair_btn,
+        &tr(
+            &app.locale,
+            if app.pending_repair.is_some() {
+                "action.repair_confirm"
+            } else {
+                "action.repair"
+            },
+            &[],
+        ),
+        app.pending_repair.is_some(),
     );
 
     draw_history(app, text, &mut p, &l);
@@ -2567,6 +3380,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.health_dialog {
         draw_health_dialog(app, text, &mut p, w, h);
+    }
+    if app.bundle_dialog {
+        draw_bundle_dialog(app, text, &mut p, w, h);
+    }
+    if app.rotate_dialog {
+        draw_rotate_dialog(app, text, &mut p, w, h);
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
@@ -2826,10 +3645,21 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         (
             tr(&app.locale, "detail.integrity", &[]),
-            tr(
-                &app.locale,
-                "detail.integrity_value",
-                &[("links", &demo.links.to_string())],
+            format!(
+                "{}; {}",
+                tr(
+                    &app.locale,
+                    "detail.integrity_value",
+                    &[("links", &demo.links.to_string())],
+                ),
+                match &demo.job.signing_key_file {
+                    Some(path) => tr(
+                        &app.locale,
+                        "detail.signing_on",
+                        &[("path", &path.display().to_string())],
+                    ),
+                    None => tr(&app.locale, "detail.signing_off", &[]),
+                }
             ),
         ),
         (
@@ -3126,6 +3956,304 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
 }
 
+/// Longest prefix of `rest` no longer than `fitted`, cut at
+/// a word boundary when one exists (dialog note wrapping).
+fn wrap_prefix<'a>(rest: &'a str, fitted: &str) -> &'a str {
+    if fitted.len() >= rest.len() {
+        return rest;
+    }
+    let mut end = fitted.len().min(rest.len());
+    while end > 0 && !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    match rest[..end].rfind(' ') {
+        Some(space) if space > end / 2 => &rest[..space],
+        _ => &rest[..end],
+    }
+}
+
+fn draw_bundle_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = bundle_dialog_rect(w, h);
+    let dw = d.width();
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.bundle_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    text.draw(
+        p,
+        &text.fit(&app.bundle_snapshot_line(), 13.0, dw - 48.0),
+        d.x() + 24.0,
+        d.y() + 74.0,
+        13.0,
+        pal.text,
+    );
+    // Trust note wraps to two fitted lines.
+    let trust = tr(&app.locale, "bundle.trust_note", &[]);
+    let mut rest = trust.as_str();
+    for i in 0..2 {
+        if rest.is_empty() {
+            break;
+        }
+        let line = text.fit(rest, 12.0, dw - 48.0);
+        let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+        text.draw(
+            p,
+            shown,
+            d.x() + 24.0,
+            d.y() + 100.0 + i as f32 * 20.0,
+            12.0,
+            pal.muted,
+        );
+        if shown.len() >= rest.len() {
+            break;
+        }
+        rest = rest[shown.len()..].trim_start();
+    }
+    let field = bundle_field_rect(d);
+    text.draw(
+        p,
+        &tr(&app.locale, "bundle.path_label", &[]),
+        field.x(),
+        field.y() - 10.0,
+        12.0,
+        pal.muted,
+    );
+    let focused = app.a11y.focused_id() == Some("bundle-path");
+    p.rounded_rect(field, 8.0, pal.panel_alt);
+    p.border(
+        field,
+        8.0,
+        if focused { 2.0 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    // Show the tail of long paths so the caret end is visible.
+    let value = &app.bundle_path;
+    let shown = text.fit(value, 13.5, field.width() - 24.0);
+    let shown = if shown.ends_with("...") && value.len() > shown.len() {
+        let tail: String = value
+            .chars()
+            .skip(value.chars().count().saturating_sub(shown.chars().count()))
+            .collect();
+        format!("...{tail}")
+    } else {
+        shown
+    };
+    text.draw(
+        p,
+        &shown,
+        field.x() + 12.0,
+        field.center().y + 5.0,
+        13.5,
+        pal.text,
+    );
+    if focused {
+        let caret_x = field.x() + 12.0 + text.width(&shown, 13.5) + 2.0;
+        p.fill_rect(
+            Rect::new(caret_x.min(field.right() - 6.0), field.y() + 9.0, 2.0, 20.0),
+            CRAB,
+        );
+    }
+    if !app.bundle_note.is_empty() {
+        // Result note: up to four fitted lines above buttons.
+        let mut rest = app.bundle_note.as_str();
+        for i in 0..4 {
+            if rest.is_empty() {
+                break;
+            }
+            let line = text.fit(rest, 12.5, dw - 48.0);
+            let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+            text.draw(
+                p,
+                shown,
+                d.x() + 24.0,
+                d.y() + 238.0 + i as f32 * 20.0,
+                12.5,
+                pal.text,
+            );
+            if shown.len() >= rest.len() {
+                break;
+            }
+            rest = rest[shown.len()..].trim_start();
+        }
+    }
+    let rects = bundle_button_rects(d);
+    let import_key = if app.bundle_pending_import.is_some() {
+        "bundle.confirm_import"
+    } else {
+        "bundle.import_plan"
+    };
+    for (rect, key, primary) in [
+        (rects[0], "bundle.export", false),
+        (rects[1], "bundle.inspect", false),
+        (rects[2], import_key, app.bundle_pending_import.is_some()),
+        (rects[3], "action.close", false),
+    ] {
+        button(app, text, p, rect, &tr(&app.locale, key, &[]), primary);
+    }
+}
+
+fn draw_rotate_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = bundle_dialog_rect(w, h);
+    let dw = d.width();
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.rotate_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    text.draw(
+        p,
+        &text.fit(&app.rotate_job_line(), 13.0, dw - 48.0),
+        d.x() + 24.0,
+        d.y() + 74.0,
+        13.0,
+        pal.text,
+    );
+    let note = tr(&app.locale, "rotate.note", &[]);
+    let mut rest = note.as_str();
+    for i in 0..2 {
+        if rest.is_empty() {
+            break;
+        }
+        let line = text.fit(rest, 12.0, dw - 48.0);
+        let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+        text.draw(
+            p,
+            shown,
+            d.x() + 24.0,
+            d.y() + 100.0 + i as f32 * 20.0,
+            12.0,
+            pal.muted,
+        );
+        if shown.len() >= rest.len() {
+            break;
+        }
+        rest = rest[shown.len()..].trim_start();
+    }
+    let field = bundle_field_rect(d);
+    text.draw(
+        p,
+        &tr(&app.locale, "rotate.seed_label", &[]),
+        field.x(),
+        field.y() - 10.0,
+        12.0,
+        pal.muted,
+    );
+    let focused = app.a11y.focused_id() == Some("rotate-path");
+    p.rounded_rect(field, 8.0, pal.panel_alt);
+    p.border(
+        field,
+        8.0,
+        if focused { 2.0 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    let value = &app.rotate_path;
+    let shown = text.fit(value, 13.5, field.width() - 24.0);
+    let shown = if shown.ends_with("...") && value.len() > shown.len() {
+        let tail: String = value
+            .chars()
+            .skip(value.chars().count().saturating_sub(shown.chars().count()))
+            .collect();
+        format!("...{tail}")
+    } else {
+        shown
+    };
+    text.draw(
+        p,
+        &shown,
+        field.x() + 12.0,
+        field.center().y + 5.0,
+        13.5,
+        pal.text,
+    );
+    if focused {
+        let caret_x = field.x() + 12.0 + text.width(&shown, 13.5) + 2.0;
+        p.fill_rect(
+            Rect::new(caret_x.min(field.right() - 6.0), field.y() + 9.0, 2.0, 20.0),
+            CRAB,
+        );
+    }
+    if !app.rotate_note.is_empty() {
+        let mut rest = app.rotate_note.as_str();
+        for i in 0..4 {
+            if rest.is_empty() {
+                break;
+            }
+            let line = text.fit(rest, 12.5, dw - 48.0);
+            let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+            text.draw(
+                p,
+                shown,
+                d.x() + 24.0,
+                d.y() + 238.0 + i as f32 * 20.0,
+                12.5,
+                pal.text,
+            );
+            if shown.len() >= rest.len() {
+                break;
+            }
+            rest = rest[shown.len()..].trim_start();
+        }
+    }
+    let rects = bundle_button_rects(d);
+    for (rect, label, primary) in [
+        (rects[0], "Generate new seed".to_string(), false),
+        (rects[1], tr(&app.locale, "rotate.plan", &[]), false),
+        (
+            rects[2],
+            tr(&app.locale, "rotate.confirm", &[]),
+            app.rotate_pending.is_some(),
+        ),
+        (rects[3], tr(&app.locale, "action.close", &[]), false),
+    ] {
+        button(app, text, p, rect, &label, primary);
+    }
+}
+
 fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let pal = &app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
@@ -3234,6 +4362,8 @@ fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         ("editor-field:excludes", &editor.excludes),
         ("editor-field:schedule", &editor.schedule),
         ("editor-field:retention", &editor.retention),
+        ("editor-field:orchestration", &editor.orchestration),
+        ("editor-field:signing-key", &editor.signing_key_file),
     ];
     for (id, label_key, hint_key, rect) in editor_fields(w, h) {
         let label = match hint_key {
@@ -3376,6 +4506,8 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             // Click outside a modal dialog dismisses it (legacy),
             // except the editor: unsaved edits need Cancel/Esc.
             if app.editor.is_some() {
+            } else if app.bundle_dialog {
+                app.activate("bundle-close");
             } else if app.health_dialog {
                 app.activate("health-close");
             } else if app.dialog {
@@ -3432,6 +4564,8 @@ enum RenderState {
     EditorEdit,
     EditorError,
     BackupProgress,
+    Bundle,
+    Rotate,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -3448,6 +4582,8 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "editor-edit" => Some(RenderState::EditorEdit),
         "editor-error" => Some(RenderState::EditorError),
         "backup-progress" => Some(RenderState::BackupProgress),
+        "bundle" => Some(RenderState::Bundle),
+        "rotate" => Some(RenderState::Rotate),
         _ => None,
     }
 }
@@ -3584,6 +4720,18 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 &[("name", &app.selected_job().name)],
             );
         }
+        RenderState::Bundle => {
+            if !app.real {
+                app.run_demo_backup();
+            }
+            app.open_bundle();
+        }
+        RenderState::Rotate => {
+            if !app.real {
+                app.run_demo_backup();
+            }
+            app.open_rotate();
+        }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
             // file is reported in the status line and demo jobs
@@ -3609,6 +4757,24 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 }
             }
         }
+    }
+}
+
+/// Orchestration policy from the `--orch-*` flags (Leap-22).
+fn orch_policy(args: &Args, now: u64) -> OrchestrationPolicy {
+    OrchestrationPolicy {
+        now_unix: now,
+        max_parallel: args.orch_parallel.unwrap_or(2),
+        cpu_budget: args.orch_cpu.unwrap_or(4),
+        io_budget: args.orch_io.unwrap_or(2),
+        byte_budget: args.orch_byte_budget,
+        window_secs: args.orch_window_secs,
+        aging_secs_per_point: 3600,
+        failure_policy: if args.orch_run_dependents {
+            FailurePolicy::RunDependents
+        } else {
+            FailurePolicy::SkipDependents
+        },
     }
 }
 
@@ -3640,6 +4806,63 @@ fn main() {
         .as_ref()
         .map(PathBuf::from)
         .or_else(default_jobs_path);
+    if let Some(path) = &args.generate_signing_key {
+        match generate_signing_key(std::path::Path::new(path)) {
+            Ok(public_key) => {
+                println!("wrote signing seed to {path} (keep it owner-only and outside the backup destination)");
+                println!("public key: {}", hex(&public_key));
+                println!("key id: {}", signing_key_id(&public_key));
+                println!("trust it with --trusted-key <public key>; auto-sign by adding a signing-key-file line for the seed to a job in the jobs file");
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(path) = &args.signing_public_key {
+        // Leap-26: derive what --trusted-key consumers need
+        // from an existing seed; the seed never prints.
+        match load_signing_seed(std::path::Path::new(path)) {
+            Ok(seed) => {
+                let public_key = public_key_for_seed(&seed);
+                println!("public key: {}", hex(&public_key));
+                println!("key id: {}", signing_key_id(&public_key));
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.exclude_check {
+        // Pattern check only: no jobs file, no disk access.
+        // Exit 1 when a checked path is excluded or a pattern
+        // warning fires, so scripts can gate on it.
+        if args.excludes.is_empty() {
+            eprintln!("crabby-backup: --exclude-check needs at least one --exclude <pattern>");
+            std::process::exit(2);
+        }
+        let report = ExcludeSet::parse_all(&args.excludes)
+            .and_then(|set| set.check_paths(&args.exclude_paths));
+        match report {
+            Ok(report) => {
+                for line in report.lines() {
+                    println!("{line}");
+                }
+                if !report.is_clean() {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if let Some(name) = &args.add_job {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
@@ -3717,12 +4940,13 @@ fn main() {
         };
         match run_backup(job, now_unix()) {
             Ok(report) => println!(
-                "{}: snapshot {} ({} copied, {} deduplicated; {})",
+                "{}: snapshot {} ({} copied, {} deduplicated; {}){}",
                 job.id,
                 report.snapshot_id,
                 report.copied_files,
                 report.fully_deduped_files,
-                report.diff.summary()
+                report.diff.summary(),
+                signed_suffix(&report)
             ),
             Err(e) => {
                 eprintln!("crabby-backup: backup of {} failed: {e}", job.id);
@@ -3879,6 +5103,9 @@ fn main() {
         || args.drill_record.is_some()
         || args.repair_plan.is_some()
         || args.repair_execute.is_some()
+        || args.sign_manifest.is_some()
+        || args.sign_all_manifests.is_some()
+        || args.verify_signatures.is_some()
     {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
@@ -4090,6 +5317,159 @@ fn main() {
             }
             return;
         }
+        if args.sign_manifest.is_some()
+            || args.sign_all_manifests.is_some()
+            || args.verify_signatures.is_some()
+            || args.rotate_signing_key_plan.is_some()
+            || args.rotate_signing_key.is_some()
+        {
+            // Leap-23 signed manifests: explicit CLI signing
+            // with a seed file (never through the agent), and
+            // verification against trusted public keys.
+            let mut jobs = match load_jobs_file(path) {
+                Ok(jobs) => jobs,
+                Err(e) => fail(e),
+            };
+            let find_job = |id: &str| -> &BackupJob {
+                match jobs.iter().find(|j| j.id == id) {
+                    Some(job) => job,
+                    None => {
+                        eprintln!("crabby-backup: no job with id {id:?} in {}", path.display());
+                        std::process::exit(2);
+                    }
+                }
+            };
+            if let Some(id) = &args.verify_signatures {
+                let job = find_job(id);
+                let mut trusted: Vec<[u8; 32]> = Vec::new();
+                for hexkey in &args.trusted_keys {
+                    match parse_hex_32(hexkey, "trusted key") {
+                        Ok(k) => trusted.push(k),
+                        Err(e) => fail(e),
+                    }
+                }
+                for key_path in &args.trusted_key_files {
+                    match load_public_key(std::path::Path::new(key_path)) {
+                        Ok(k) => trusted.push(k),
+                        Err(e) => fail(e),
+                    }
+                }
+                if trusted.is_empty() {
+                    println!("no trusted key configured: valid signatures report as untrusted");
+                }
+                let report = verify_job_signatures(job, &trusted);
+                print!("{}", report.report_text());
+                if !report.ok(args.require_signed) {
+                    std::process::exit(1);
+                }
+                return;
+            }
+            let Some(seed_path) = &args.signing_key_file else {
+                eprintln!("crabby-backup: signing needs --signing-key-file <seed-file>");
+                std::process::exit(2);
+            };
+            let seed = match load_signing_seed(std::path::Path::new(seed_path)) {
+                Ok(seed) => seed,
+                Err(e) => fail(e),
+            };
+            if args.rotate_signing_key_plan.is_some() || args.rotate_signing_key.is_some() {
+                // Swoop-D key rotation: plan prints the
+                // fingerprint; execute confirms it, re-signs,
+                // verifies, and repoints auto-sign custody.
+                let (job_id, fingerprint) = match &args.rotate_signing_key {
+                    Some(spec) => match spec.rsplit_once(':') {
+                        Some((id, fp)) if !id.is_empty() && !fp.is_empty() => {
+                            (id.to_string(), Some(fp.to_string()))
+                        }
+                        _ => {
+                            eprintln!("crabby-backup: --rotate-signing-key needs <job-id>:<fingerprint> from --rotate-signing-key-plan");
+                            std::process::exit(2);
+                        }
+                    },
+                    None => (args.rotate_signing_key_plan.clone().unwrap(), None),
+                };
+                let job = find_job(&job_id).clone();
+                let plan = plan_key_rotation(&job, public_key_for_seed(&seed));
+                print!("{}", plan.plan_text());
+                let Some(fingerprint) = fingerprint else {
+                    if plan.is_ready() {
+                        println!(
+                            "plan only: nothing re-signed; execute with --rotate-signing-key {}:{} --signing-key-file {seed_path}",
+                            job.id, plan.fingerprint
+                        );
+                    } else {
+                        std::process::exit(1);
+                    }
+                    return;
+                };
+                match execute_key_rotation(&job, &seed, &fingerprint, now_unix()) {
+                    Ok(report) => {
+                        println!("{}", report.summary());
+                        // Auto-sign custody follows the rotation:
+                        // point the job at the new seed file.
+                        if let Some(stored) = jobs.iter_mut().find(|j| j.id == job.id) {
+                            stored.signing_key_file = Some(std::path::PathBuf::from(seed_path));
+                        }
+                        match save_jobs_file(path, &jobs) {
+                            Ok(()) => println!(
+                                "jobs file updated: {} auto-signs with the new key from now on",
+                                job.id
+                            ),
+                            Err(e) => {
+                                eprintln!(
+                                    "crabby-backup: rotation done, but updating the jobs file failed: {e}; set signing-key-file {seed_path} for {} manually",
+                                    job.id
+                                );
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    Err(e) => fail(e),
+                }
+                return;
+            }
+            if let Some(spec) = &args.sign_manifest {
+                let Some((job_id, snapshot_id)) = spec.split_once(':') else {
+                    eprintln!("crabby-backup: --sign-manifest needs <job-id>:<snapshot-id>");
+                    std::process::exit(2);
+                };
+                let job = find_job(job_id);
+                let Some(snap) = list_snapshots(job)
+                    .into_iter()
+                    .find(|s| s.id == snapshot_id)
+                else {
+                    eprintln!("crabby-backup: job {job_id:?} has no snapshot {snapshot_id:?}");
+                    std::process::exit(2);
+                };
+                match crabby_backup::signing::sign_manifest(&snap.dir, job_id, &seed, now_unix()) {
+                    Ok(sig) => println!(
+                        "signed {}:{} with key {} (manifest.sig written)",
+                        sig.job_id,
+                        sig.snapshot_id,
+                        sig.key_id()
+                    ),
+                    Err(e) => fail(e),
+                }
+                return;
+            }
+            let id = args.sign_all_manifests.as_ref().unwrap();
+            let job = find_job(id);
+            match sign_all_manifests(job, &seed, now_unix()) {
+                Ok(sigs) => {
+                    for sig in &sigs {
+                        println!(
+                            "signed {}:{} with key {}",
+                            sig.job_id,
+                            sig.snapshot_id,
+                            sig.key_id()
+                        );
+                    }
+                    println!("{} snapshot(s) signed", sigs.len());
+                }
+                Err(e) => fail(e),
+            }
+            return;
+        }
         if args.drill_plan.is_some() || args.drill_record.is_some() {
             // Leap-15: Leap-14 drill planner over real snapshots
             // + recorded drill history. --drill-plan writes
@@ -4098,7 +5478,21 @@ fn main() {
             // inconclusive, never a pass).
             let policy = match &args.drill_policy {
                 Some(path) => {
-                    let text = match std::fs::read_to_string(path) {
+                    // Bounded read: size refusal must not come
+                    // after reading a huge file whole.
+                    let read_policy = std::fs::File::open(path).and_then(|f| {
+                        use std::io::Read as _;
+                        let mut bytes = Vec::new();
+                        f.take(MAX_DRILL_POLICY_TEXT_BYTES as u64 + 1)
+                            .read_to_end(&mut bytes)?;
+                        String::from_utf8(bytes).map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "drill policy is not valid UTF-8",
+                            )
+                        })
+                    });
+                    let text = match read_policy {
                         Ok(t) if t.len() <= MAX_DRILL_POLICY_TEXT_BYTES => t,
                         Ok(_) => {
                             eprintln!(
@@ -4323,8 +5717,30 @@ fn main() {
             }
             return;
         }
+        // Leap-24 bundle trust policy from the same trusted-key
+        // flags as --verify-signatures.
+        let bundle_policy = {
+            let mut trusted: Vec<[u8; 32]> = Vec::new();
+            for hexkey in &args.trusted_keys {
+                match parse_hex_32(hexkey, "trusted key") {
+                    Ok(k) => trusted.push(k),
+                    Err(e) => fail(e),
+                }
+            }
+            for key_path in &args.trusted_key_files {
+                match load_public_key(std::path::Path::new(key_path)) {
+                    Ok(k) => trusted.push(k),
+                    Err(e) => fail(e),
+                }
+            }
+            BundleTrustPolicy {
+                trusted_keys: trusted,
+                require_signed: args.require_signed,
+                require_trusted: args.require_trusted,
+            }
+        };
         if let Some(bundle) = &args.inspect_bundle {
-            match inspect_bundle(std::path::Path::new(bundle)) {
+            match inspect_bundle_with_trust(std::path::Path::new(bundle), &bundle_policy) {
                 Ok((_manifest, info)) => {
                     println!("{}: {}", tr(&locale, "bundle.inspect", &[]), info.summary())
                 }
@@ -4339,16 +5755,17 @@ fn main() {
             };
             let bundle = std::path::Path::new(bundle);
             let destination = std::path::Path::new(destination);
-            match plan_bundle_import(bundle, destination) {
+            match plan_bundle_import_with_trust(bundle, destination, &bundle_policy) {
                 Ok(plan) => {
                     println!("{}: {}", tr(&locale, "bundle.import", &[]), plan.summary());
-                    match execute_bundle_import(bundle, destination) {
+                    match execute_bundle_import_with_trust(bundle, destination, &bundle_policy) {
                         Ok(report) => println!(
-                            "imported snapshot {} ({} new chunk(s), {} reused, {} legacy file(s))",
+                            "imported snapshot {} ({} new chunk(s), {} reused, {} legacy file(s), {})",
                             report.snapshot_id,
                             report.new_chunks,
                             report.reused_chunks,
-                            report.legacy_files
+                            report.legacy_files,
+                            report.signature.label()
                         ),
                         Err(e) => fail(e),
                     }
@@ -4360,6 +5777,236 @@ fn main() {
     }
     if args.once {
         print_once(jobs_path);
+        return;
+    }
+    if args.shared_store_plan.is_some()
+        || args.shared_store_execute.is_some()
+        || args.shared_gc_plan.is_some()
+        || args.shared_gc_execute.is_some()
+    {
+        // Leap-20 shared chunk-store migration: plan prints
+        // the fingerprint and writes nothing; execute needs
+        // that exact fingerprint for the same shared dir.
+        let fail = |e: BackupError| -> ! {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(1);
+        };
+        let gc_mode = args.shared_gc_plan.is_some() || args.shared_gc_execute.is_some();
+        let (shared_dir, confirm) = match (
+            &args.shared_store_plan,
+            &args.shared_store_execute,
+            &args.shared_gc_plan,
+            &args.shared_gc_execute,
+        ) {
+            (Some(dir), None, None, None) => (dir.clone(), None),
+            (None, None, Some(dir), None) => (dir.clone(), None),
+            (None, Some(spec), None, None) | (None, None, None, Some(spec)) => {
+                match spec.rsplit_once(':') {
+                    Some((dir, token)) if !dir.is_empty() && !token.is_empty() => {
+                        (dir.to_string(), Some(token.to_string()))
+                    }
+                    _ => {
+                        eprintln!(
+                        "crabby-backup: execute needs <shared-dir>:<fingerprint> from the matching plan command"
+                    );
+                        std::process::exit(2);
+                    }
+                }
+            }
+            _ => unreachable!("parse_args refuses both/neither here"),
+        };
+        let Some(path) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
+            std::process::exit(2);
+        };
+        let all_jobs = match load_jobs_file(path) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!(
+                    "crabby-backup: cannot load jobs file {}: {e}",
+                    path.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let mut jobs: Vec<BackupJob> = Vec::new();
+        for id in &args.shared_jobs {
+            match all_jobs.iter().find(|j| &j.id == id) {
+                Some(job) => jobs.push(job.clone()),
+                None => {
+                    eprintln!("crabby-backup: no job with id {id:?} in {}", path.display());
+                    std::process::exit(2);
+                }
+            }
+        }
+        let shared = std::path::Path::new(&shared_dir);
+        let policy = SharedStorePolicy::default();
+        if gc_mode {
+            match confirm {
+                None => match plan_shared_store_gc(&jobs, shared) {
+                    Ok(plan) => {
+                        for line in plan.report_lines() {
+                            println!("{line}");
+                        }
+                        println!(
+                            "nothing deleted; execute with --shared-gc-execute {}:{} {}",
+                            shared_dir,
+                            plan.fingerprint,
+                            args.shared_jobs
+                                .iter()
+                                .map(|id| format!("--shared-job {id}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        );
+                        if !plan.missing_referenced.is_empty()
+                            || !plan.corrupt_referenced.is_empty()
+                        {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(e) => fail(e),
+                },
+                Some(token) => match execute_shared_store_gc(&jobs, shared, &token) {
+                    Ok(report) => {
+                        println!("{}", report.summary());
+                        if report.missing_referenced > 0 || report.corrupt_referenced > 0 {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(e) => fail(e),
+                },
+            }
+            return;
+        }
+        match confirm {
+            None => match plan_shared_store_for_jobs(&jobs, shared, &policy) {
+                Ok(plan) => {
+                    println!("{}", plan.summary());
+                    for job in &plan.jobs {
+                        println!(
+                            "job {}: {} snapshot(s), {} stored byte(s), {} shared, {} reclaimable",
+                            job.job_id,
+                            job.snapshots,
+                            job.stored_bytes,
+                            job.shared_bytes,
+                            job.reclaimable_bytes
+                        );
+                    }
+                    for step in &plan.steps {
+                        println!("step: {}", step.label());
+                    }
+                    for blocker in &plan.blockers {
+                        println!("blocked: {blocker}");
+                    }
+                    if plan.verdict == SharedStoreVerdict::Recommend {
+                        println!(
+                            "nothing copied or repointed; execute with --shared-store-execute {}:{} {}",
+                            shared_dir,
+                            plan.fingerprint,
+                            args.shared_jobs
+                                .iter()
+                                .map(|id| format!("--shared-job {id}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        );
+                    } else {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => fail(e),
+            },
+            Some(token) => match execute_shared_store_migration(
+                &jobs,
+                shared,
+                &policy,
+                &token,
+                args.shared_retire,
+            ) {
+                Ok(report) => {
+                    for line in report.report_lines() {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => fail(e),
+            },
+        }
+        return;
+    }
+
+    if let Some(kind) = &args.service_plan {
+        // Leap-19: print the OS service plan; write/install nothing.
+        let fail = |e: BackupError| -> ! {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(1);
+        };
+        let kind = match ServiceKind::parse(kind) {
+            Ok(k) => k,
+            Err(e) => fail(e),
+        };
+        match plan_service(
+            kind,
+            std::path::Path::new(args.service_exe.as_deref().unwrap_or_default()),
+            std::path::Path::new(args.service_jobs.as_deref().unwrap_or_default()),
+            args.service_interval_secs.unwrap_or(60),
+        ) {
+            Ok(plan) => print!("{}", plan.render()),
+            Err(e) => fail(e),
+        }
+        return;
+    }
+    if let (Some(schedule_text), Some(zone_text)) = (&args.tz_next, &args.tz) {
+        // Leap-19: local-time schedule evaluation with DST rules.
+        let fail = |e: BackupError| -> ! {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(1);
+        };
+        let schedule = match parse_schedule_text(schedule_text) {
+            Ok(s) => s,
+            Err(e) => fail(e),
+        };
+        let zone = match TimeZone::parse(zone_text) {
+            Ok(z) => z,
+            Err(e) => fail(e),
+        };
+        let now = now_unix();
+        match next_after_local(schedule, zone, now) {
+            Some(next) => println!(
+                "{}: next {} ({})",
+                local_schedule_label(schedule, zone),
+                zone.format_unix(next),
+                format_unix(next)
+            ),
+            None => println!(
+                "{}: no next run (manual schedule)",
+                local_schedule_label(schedule, zone)
+            ),
+        }
+        return;
+    }
+    if let Some(jobs_path) = &args.orchestration_plan {
+        // Leap-22: print the wave plan for jobs due now;
+        // runs nothing, writes nothing.
+        let jobs = match load_jobs_file(std::path::Path::new(jobs_path)) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: cannot load jobs file {jobs_path}: {e}");
+                std::process::exit(2);
+            }
+        };
+        let now = now_unix();
+        let policy = if args.skip_missed {
+            CatchUpPolicy::SkipMissed
+        } else {
+            CatchUpPolicy::RunOnceNow
+        };
+        let (plan, fixed, _) = plan_due_orchestration(&jobs, now, policy, &orch_policy(&args, now));
+        print!("{}", plan.report_text());
+        for report in &fixed {
+            println!("{}", report.label());
+        }
+        if !plan.blockers.is_empty() {
+            std::process::exit(1);
+        }
         return;
     }
     if let Some(jobs_path) = &args.daemon_once {
@@ -4379,13 +6026,77 @@ fn main() {
         } else {
             CatchUpPolicy::RunOnceNow
         };
-        let reports = run_due_jobs(&jobs, now, policy);
+        let reports = if args.daemon_orchestrated {
+            let tick = run_due_jobs_orchestrated(&jobs, now, policy, &orch_policy(&args, now));
+            print!("{}", tick.plan.report_text());
+            tick.reports
+        } else {
+            run_due_jobs(&jobs, now, policy)
+        };
         let mut failed = false;
         for report in &reports {
             println!("{}", report.label());
             failed |= matches!(report.outcome, JobOutcome::Failed { .. });
         }
         if failed {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(jobs_path) = &args.daemon_loop {
+        // In-process daemon loop (Leap-18): reloads the jobs
+        // file each tick, honours the stop file during
+        // sleeps, per-job failure backoff persisted. Exit 1
+        // when any job failed or any tick could not load.
+        let policy = if args.skip_missed {
+            CatchUpPolicy::SkipMissed
+        } else {
+            CatchUpPolicy::RunOnceNow
+        };
+        // Leap-19: SIGINT/SIGTERM stop the loop gracefully
+        // between ticks on Unix; elsewhere the stop file is
+        // the mechanism and that is said, not hidden.
+        let stop_flag = new_stop_flag();
+        if let Err(e) = install_stop_signals(&stop_flag) {
+            eprintln!("crabby-backup: {e}");
+        }
+        let config = DaemonLoopConfig {
+            interval_secs: args.daemon_interval_secs.unwrap_or(60),
+            stop_flag: Some(stop_flag),
+            max_ticks: args.daemon_ticks,
+            stop_file: args.daemon_stop_file.clone().map(std::path::PathBuf::from),
+            orchestration: args
+                .daemon_orchestrated
+                .then(|| orch_policy(&args, now_unix())),
+        };
+        let mut clock = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        };
+        let mut sleep = |d: std::time::Duration| std::thread::sleep(d);
+        let mut on_tick =
+            |tick: u64, result: &std::result::Result<Vec<JobTickReport>, String>| match result {
+                Ok(reports) => {
+                    for report in reports {
+                        println!("tick {tick}: {}", report.label());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("tick {tick}: cannot load jobs file {jobs_path}: {e}");
+                }
+            };
+        let report = run_daemon_loop(
+            std::path::Path::new(jobs_path),
+            policy,
+            &config,
+            &mut clock,
+            &mut sleep,
+            &mut on_tick,
+        );
+        println!("{}", report.label());
+        if report.jobs_failed > 0 || report.load_errors > 0 {
             std::process::exit(1);
         }
         return;
@@ -4534,7 +6245,12 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
-                if key == Key::Escape && !app.dialog && !app.health_dialog && app.editor.is_none() {
+                if key == Key::Escape
+                    && !app.dialog
+                    && !app.health_dialog
+                    && !app.bundle_dialog
+                    && app.editor.is_none()
+                {
                     break;
                 }
                 if !app.handle_key(key, modifiers) {
@@ -4595,6 +6311,7 @@ mod gui_wiring_tests {
             parse_render_state("jobs-error"),
             Some(RenderState::JobsError)
         );
+        assert_eq!(parse_render_state("bundle"), Some(RenderState::Bundle));
         assert_eq!(parse_render_state("bogus"), None);
         assert_eq!(parse_render_state(""), None);
     }
@@ -5113,6 +6830,148 @@ mod gui_wiring_tests {
         assert!(app.backup_task.is_none());
         assert!(app.status.contains("Snapshot"), "{}", app.status);
         assert_eq!(app.jobs[0].files, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_button_is_two_step_plan_then_confirm() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup-gui-repair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("docs");
+        std::fs::create_dir_all(src.join("empty")).unwrap();
+        std::fs::write(src.join("a.txt"), "alpha").unwrap();
+        let job = BackupJob::new("Docs", vec![src], dir.join("backups"));
+        let jobs_path = dir.join("jobs.txt");
+        save_jobs_file(&jobs_path, std::slice::from_ref(&job)).unwrap();
+        let mut app = App::with_jobs_path(ThemeKind::Light, Some(jobs_path));
+        // No snapshot yet: honest refusal, no pending plan.
+        app.activate("repair");
+        assert!(app.status.contains("no snapshot yet"), "{}", app.status);
+        assert!(app.pending_repair.is_none());
+        app.run_backup_action();
+        // Healthy: first press says so and stores nothing.
+        app.activate("repair");
+        assert!(app.status.contains("healthy"), "{}", app.status);
+        assert!(app.pending_repair.is_none());
+        // Damage the recorded empty directory, then plan.
+        let snap = list_snapshots(&job).last().unwrap().clone();
+        let empty = snap.dir.join("files/0-docs/empty");
+        std::fs::remove_dir(&empty).unwrap();
+        app.activate("repair");
+        assert!(app.status.contains("Repair plan"), "{}", app.status);
+        assert!(app.pending_repair.is_some());
+        assert!(!empty.exists(), "planning wrote nothing");
+        // The button now reads Confirm repair in semantics.
+        drawn(&mut app);
+        let label = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "repair")
+            .map(|(_, _, meta)| meta.label.clone())
+            .expect("repair semantic");
+        assert_eq!(label, "Confirm repair");
+        // Confirming press executes and reports post-verify.
+        app.activate("repair");
+        assert!(app.status.contains("recreated 1 empty"), "{}", app.status);
+        assert!(empty.is_dir());
+        assert!(app.pending_repair.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_dialog_export_inspect_import_two_step_all_themes() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup-gui-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "alpha").unwrap();
+        // Auto-sign custody on the job: bundle verdict trusted.
+        let seed_path = dir.join("seed.txt");
+        generate_signing_key(&seed_path).unwrap();
+        let mut job = BackupJob::new("Docs", vec![src], dir.join("backups"));
+        job.signing_key_file = Some(seed_path);
+        let jobs_path = dir.join("jobs.txt");
+        save_jobs_file(&jobs_path, std::slice::from_ref(&job)).unwrap();
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let mut app = App::with_jobs_path(kind, Some(jobs_path.clone()));
+            drawn(&mut app);
+            assert!(
+                app.hits.entries().any(|(_, id, _)| id == "bundle-open"),
+                "bundle button registered"
+            );
+            if list_snapshots(&job).is_empty() {
+                app.run_backup_action();
+                assert!(
+                    app.status.contains("manifest signed (key"),
+                    "{}",
+                    app.status
+                );
+            }
+            app.activate("bundle-open");
+            assert!(app.bundle_dialog);
+            drawn(&mut app);
+            // Modal containment: background controls unregistered.
+            assert!(!app.hits.entries().any(|(_, id, _)| id == "backup-now"));
+            assert!(app.hits.entries().any(|(_, id, _)| id == "bundle-path"));
+            let bundle = dir.join(format!("gui-{kind:?}.crabbundle"));
+            app.bundle_path = bundle.display().to_string();
+            app.activate("bundle-export");
+            assert!(bundle.is_file(), "{}", app.status);
+            assert!(
+                app.status.contains("Export snapshot bundle"),
+                "{}",
+                app.status
+            );
+            // Re-export refuses overwrite honestly.
+            app.activate("bundle-export");
+            assert!(app.status.contains("failed"), "{}", app.status);
+            app.activate("bundle-inspect");
+            assert!(app.status.contains("Inspect bundle"), "{}", app.status);
+            assert!(app.status.contains("trusted"), "{}", app.status);
+            // Import into the same destination: snapshot exists,
+            // plan says so and stores no pending confirm.
+            app.activate("bundle-import");
+            assert!(app.status.contains("ALREADY EXISTS"), "{}", app.status);
+            assert!(app.bundle_pending_import.is_none());
+            // Typing in the path field (focused) edits, not mnemonics.
+            drawn(&mut app);
+            app.a11y.focus("bundle-path");
+            assert!(app.handle_key(Key::Char('h'), Modifiers::NONE));
+            assert!(app.bundle_path.ends_with('h'));
+            assert!(!app.health_dialog);
+            assert!(app.handle_key(Key::Backspace, Modifiers::NONE));
+            assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+            assert!(!app.bundle_dialog);
+        }
+        // Two-step import into a fresh destination job.
+        let mut app = App::with_jobs_path(ThemeKind::Light, Some(jobs_path));
+        let bundle = dir.join("gui-Light.crabbundle");
+        // Point the selected job at a fresh destination by
+        // editing its view (import lands under job.destination).
+        app.jobs[0].job.destination = dir.join("fresh-backups");
+        app.activate("bundle-open");
+        app.bundle_path = bundle.display().to_string();
+        app.activate("bundle-import");
+        assert!(app.bundle_pending_import.is_some(), "{}", app.status);
+        assert!(
+            !dir.join("fresh-backups").exists(),
+            "planning wrote nothing"
+        );
+        drawn(&mut app);
+        let label = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "bundle-import")
+            .map(|(_, _, meta)| meta.label.clone())
+            .expect("bundle-import semantic");
+        assert_eq!(label, "Confirm import");
+        app.activate("bundle-import");
+        assert!(app.status.contains("imported snapshot"), "{}", app.status);
+        assert!(app.bundle_pending_import.is_none());
+        let imported = BackupJob::new("Docs", vec![dir.join("docs")], dir.join("fresh-backups"));
+        assert_eq!(list_snapshots(&imported).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

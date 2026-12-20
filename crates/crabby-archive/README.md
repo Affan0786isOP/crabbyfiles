@@ -9,8 +9,17 @@ new dependencies). Container/codec work is reused read-only from
 
 ## What works (P1)
 
-- Open/list: ZIP, TAR, TAR.GZ, ar (.a/.deb; GNU/BSD names, thin
-  archives refused by name), cpio (newc/070702-checksum/odc;
+- Open/list: ZIP, TAR, TAR.GZ, ar (.a; GNU/BSD names, thin
+  archives refused by name), DEB (payload tree listed;
+  control metadata and maintainer scripts shown in Inspect,
+  scripts never executed, `_gpg*` signatures reported
+  unverified), RPM (cpio payload listed; header SHA-1/SHA-256/
+  size digests verified when present, OpenPGP/RSA/etc.
+  signatures reported unverified), CAB (stored/MSZIP folders
+  read, backslash names normalized; Quantum/LZX and
+  continued-across-cabinets entries list only with the named
+  refusal), LZ4 (single-file or tar-wrapping, like
+  gzip/xz/bzip2/zstd), cpio (newc/070702-checksum/odc;
   hardlink/special entries named, links listed with target and
   refused on read/extract), ISO 9660 (Joliet preferred, Rock
   Ridge NM/PX, multi-extent merged; UDF-only refused),
@@ -30,10 +39,21 @@ new dependencies). Container/codec work is reused read-only from
   model can sort newest-first (`SortKey::ModifiedDesc`).
 - Extract all / extract selected, with preflight path-slip
   protection: `..`, absolute paths, drive letters, and link entries
-  abort the whole extraction before anything is written.
+  abort the whole extraction before anything is written. Every
+  link entry refuses — absolute, `..`-escaping, and internal
+  targets alike (an internal link can chain out through another
+  link or a planted symlink) — and the refusal names the kind
+  (symlink/hardlink where the format stores it), the stored
+  target, and its escape class; ZIP/7z symlink targets are entry
+  contents and are honestly reported as not stored in the
+  listing. A pre-existing symlink anywhere in a destination
+  chain (chains and internal targets included), a hardlinked or
+  non-regular (fifo/device/socket) destination file, and a
+  non-directory existing parent likewise abort in preflight,
+  before any earlier entry is written.
 - Integrity test: fully decodes every entry (CRC checks inside
   core) and reports OK / FAILED / password-protected per archive.
-- Create ZIP / TAR / TAR.GZ / TAR.XZ / 7Z from a drag-and-drop
+- Create ZIP / TAR / TAR.GZ / TAR.XZ / TAR.BZ2 / 7Z from a drag-and-drop
   queue (TAR.XZ via core's own LZMA2/xz writer; Store emits
   uncompressed LZMA2 chunks inside a valid xz stream) (folders
   walk recursively, symlinks skipped with a warning), with format
@@ -83,12 +103,17 @@ new dependencies). Container/codec work is reused read-only from
   compressed, split volumes included) and encrypted headers
   decrypt through the `*_with_password` APIs, and the GUI
   prompts (masked, retry/cancel, never persisted) when an
-  operation needs one. No encrypted-archive writer is offered
+  operation needs one. Password paths are mutation/truncation
+  swept in tests (`password_sweep`: every offset for the
+  cheap-KDF formats, KDF-cost-strided for RAR; hostile KDF
+  counts above the 7z/RAR5 caps refuse before hashing).
+  No encrypted-archive writer is offered
   by policy: the legacy password schemes are
   decrypt-for-compatibility only.
 - Convert / repack (Leap 3): the Convert button (key `C`,
   Alt+C) opens a modal dialog that repacks all entries or the
-  current selection into ZIP / TAR / TAR.GZ / TAR.XZ / 7Z at
+  current selection into ZIP / TAR / TAR.GZ / TAR.XZ /
+  TAR.BZ2 / 7Z at
   the chosen level, written beside the source as
   `<stem>-converted.<ext>` (collision-suffixed, never
   overwriting anything, least of all the source). A
@@ -129,8 +154,15 @@ new dependencies). Container/codec work is reused read-only from
 - Containment: open is size-capped (512 MiB) with a listed-entry
   cap; preview refuses entries declaring over 64 MiB (named
   limit, extract instead) rather than decoding them into RAM;
-  read/preview/test enforce the decompression-bomb budget
-  before inflating; extraction decode-verifies every entry
+  listing health, read, preview, integrity test, extraction,
+  and convert all enforce the same decompression-bomb budget
+  before inflating (100,000 entries, 10 GiB unpacked, 100:1
+  ratio with entries at/below 16 MiB exempt — so an entry the
+  listing flags extreme-ratio is exactly one extraction
+  refuses, and a previewable 64 MiB entry can still be
+  ratio-refused and says so; agent content reads cap at
+  1 MiB, create/convert in-memory totals at 512 MiB, each
+  named where it applies); extraction decode-verifies every entry
   (CRC + decoded size vs listing) before writing anything, so a
   corrupt or size-lying entry leaves no partial tree (I/O errors
   mid-write are reported, not hidden); create-queue expansion is
@@ -144,29 +176,44 @@ cargo run --manifest-path crates/crabby-archive/Cargo.toml -- [--theme light|dar
 ```
 
 Keys: `E` extract all, `T` test, `I` inspect, `P` preview,
-`C` convert,
+`C` convert, `D` edit (rename/delete/add),
 Ctrl+F filter (text / `*.txt` / `ext:` / `type:` / `size:`),
 arrows move selection, Esc closes dialogs/filter.
 Create format/level, sort, overwrite mode and recent archives
 persist in `~/.config/crabby/archive.conf`
 (`CRABBY_ARCHIVE_PREFS` overrides, empty disables).
 With no archive argument a clearly labeled sample archive is
-shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect|convert`,
+shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect|convert|edit`,
 `CRABBY_ARCHIVE_FILTER=text`, `CRABBY_ARCHIVE_SORT=name|size|modified`.
 
 ## Honest caveats
 
 - Workspace member (`crates/crabby-archive`); no dependencies
   beyond the Crabby engine crates.
-- Convert carries names, directory entries and mtimes only:
-  permissions/ownership/comments/encryption do not survive a
-  repack, duplicate-named or link entries refuse the whole
-  conversion (named, never dropped/renamed), and there is no
-  in-place edit (rename/delete/add inside an existing archive)
-  yet — convert-to-new-file is the editing surface.
+- Convert/edit carry names, directory entries and mtimes
+  only: permissions/ownership/comments/encryption do not
+  survive a repack, and duplicate-named or link entries
+  refuse the whole operation (named, never dropped/renamed).
+  Editing (Swoop-D) is rename/delete/add/replace into a new
+  verified `<stem>-edited.<ext>` archive (directory
+  rename/delete take their subtree; listing-only plan names
+  every refusal first; kept entries decode-verified; output
+  reopened and integrity-tested) — never an in-place
+  rewrite, so the original stays intact as the undo. GUI:
+  Edit button / key `D` dialog (rename field, delete
+  selected, add queued files, password prompt with the
+  not-encrypted warning). Agent: confirmation-gated `edit`
+  verb inside `allowed_root` with path-confined add/replace
+  sources; encrypted kept entries refuse there.
 - RAR writing and encrypted-archive writing are not offered
-  (proprietary format / legacy-cipher policy). ar/cpio/ISO are
-  read-only; the xz writer is a greedy LZMA2 encoder (correct,
+  (proprietary format / legacy-cipher policy). ar/cpio/ISO,
+  DEB/RPM/CAB packages and LZ4 streams are read-only (no
+  TAR.ZST/TAR.LZ4 writer either — core has no zstd/LZ4
+  encoder, and a stored-blocks-only stream under a
+  compression level would mislabel the effort); CAB
+  Quantum/LZX folders list only. Package signatures are
+  never verified (no keyring) and maintainer scripts are
+  never executed; the xz writer is a greedy LZMA2 encoder (correct,
   ratios trail liblzma/7-Zip). Pre-AES RAR4
   unpack versions 15/20/26 and RAR 7.0 algorithm-version-1
   entries list only. Streaming create/extract for very large
@@ -185,7 +232,8 @@ shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect|convert`,
 `src/agent.rs` is a semantic agent facade (suite pattern):
 default read-only list/integrity; entry contents need a
 separate `can_read_content` grant (size-capped, audited);
-extract/create/convert only inside a host-granted `allowed_root`,
+extract/create/convert only inside a host-granted `allowed_root`
+(package metadata via the read-only `package_info` verb),
 with confirmation, and `Overwrite::Replace` needs a separate
 `can_overwrite` grant. Extraction preflights path-slip,
 link entries, duplicates, planted symlinks/junctions, and

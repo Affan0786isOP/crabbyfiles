@@ -17,19 +17,24 @@
 //!   sign-counter regression = possible cloned authenticator).
 //! - A ceremony state machine with challenge expiry.
 //!
+//! - COSE_Key parsing (strict CBOR subset: EC2/P-256, OKP/
+//!   Ed25519, RSA) and assertion signature verification
+//!   ([`verify_assertion_signature`]: ES256, EdDSA and RS256
+//!   over `authenticatorData || SHA-256(clientDataJSON)`, via
+//!   `foundation`'s ECDSA/Ed25519/RSA verifiers). Attested
+//!   credential data is split from authenticator extensions by
+//!   the CBOR parser, so extension bytes can never be mistaken
+//!   for key material.
+//!
 //! What is deliberately NOT here (honest stubs, fail closed):
 //! - No CTAP2 transport, no platform authenticator integration
-//!   (Windows Hello / Touch ID / Android), no attestation
-//!   statement verification, and no assertion signature
-//!   verification. `foundation` has Ed25519 verification and
-//!   P-256 ECDH, but no ECDSA verification path yet, and COSE key
-//!   parsing is not implemented. [`UnavailablePasskeyBackend`]
-//!   therefore returns `BackendUnavailable` for every ceremony,
-//!   and [`verify_assertion_signature`] returns
-//!   `Err(NotImplemented)` — never `Ok`. Nothing in this module
-//!   can make a caller believe a passkey sign-in succeeded.
-//!
-//! Pure Rust, zero dependencies, like the rest of `crabby-auth`.
+//!   (Windows Hello / Touch ID / Android), and no attestation
+//!   statement verification (fmt/attStmt trust chains).
+//!   [`UnavailablePasskeyBackend`] therefore returns
+//!   `BackendUnavailable` for every ceremony. Verification of
+//!   an assertion presented by a real backend is real; obtaining
+//!   one still needs that backend, so nothing here can make a
+//!   caller believe a passkey sign-in succeeded on its own.
 //! All timestamps are caller-supplied Unix seconds so ceremony
 //! expiry is deterministic in tests.
 
@@ -151,9 +156,11 @@ pub enum PasskeyError {
     /// this is never a successful ceremony and never a wrong
     /// credential.
     BackendUnavailable,
-    /// The step is modeled but not implemented (signature
-    /// verification, attestation). Never treat as success.
+    /// The step is modeled but not implemented (attestation
+    /// statement verification). Never treat as success.
     NotImplemented(&'static str),
+    /// Signature did not verify against the COSE public key.
+    SignatureInvalid,
     Expired,
     WrongCeremonyState(String),
 }
@@ -167,6 +174,7 @@ impl std::fmt::Display for PasskeyError {
                 write!(f, "no passkey authenticator backend in this build")
             }
             PasskeyError::NotImplemented(what) => write!(f, "not implemented: {what}"),
+            PasskeyError::SignatureInvalid => write!(f, "passkey signature did not verify"),
             PasskeyError::Expired => write!(f, "passkey ceremony challenge expired"),
             PasskeyError::WrongCeremonyState(m) => write!(f, "ceremony state error: {m}"),
         }
@@ -212,12 +220,12 @@ impl CoseAlgorithm {
             CoseAlgorithm::Rs256 => "RS256",
         }
     }
-    /// Whether this build could verify signatures for the
-    /// algorithm once COSE parsing lands. Today: none end-to-end
-    /// (Ed25519 verify exists in foundation; ECDSA verify does
-    /// not). Kept explicit so UI copy cannot over-claim.
+    /// Whether this build can verify assertion signatures for
+    /// the algorithm end to end (COSE_Key parse + verify).
+    /// All three modeled algorithms can; obtaining an assertion
+    /// still needs a platform authenticator backend.
     pub fn verification_available(self) -> bool {
-        false
+        true
     }
 }
 
@@ -366,6 +374,12 @@ impl RelyingParty {
     /// of it, over HTTPS (or http on localhost for development,
     /// matching WebAuthn secure-context rules).
     pub fn origin_in_scope(&self, origin: &str) -> bool {
+        // An invalid RP id (bare TLD, IP, uppercase, empty name)
+        // puts nothing in scope: without this, rp "com" would
+        // scope-match every .com origin.
+        if self.validate().is_err() {
+            return false;
+        }
         // A serialized origin is exactly scheme "://" host [":" port]:
         // no userinfo, path, query, fragment, backslash or percent
         // tricks. Anything else is not an origin a browser produced
@@ -484,6 +498,11 @@ fn validate_descriptors(list: &[CredentialDescriptor], what: &str) -> PasskeyRes
             return Err(PasskeyError::Validation(format!(
                 "{what} contains a duplicate credential id"
             )));
+        }
+        if d.transports.len() > 5 {
+            return Err(PasskeyError::Validation(
+                "too many authenticator transports".into(),
+            ));
         }
         for (j, t) in d.transports.iter().enumerate() {
             if d.transports[..j].contains(t) {
@@ -616,12 +635,303 @@ impl RequestOptions {
     }
 }
 
+// ------------------------------------------------------------ COSE keys
+
+/// A parsed COSE_Key (RFC 9052) for the modeled algorithms.
+/// Coordinates/keys are exact-length; RSA modulus is bounded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CosePublicKey {
+    /// EC2, curve P-256 (kty 2, crv 1).
+    Ec2 { x: [u8; 32], y: [u8; 32] },
+    /// OKP, curve Ed25519 (kty 1, crv 6).
+    Okp { x: [u8; 32] },
+    /// RSA (kty 3): modulus and exponent, big-endian.
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+}
+
+impl CosePublicKey {
+    pub fn algorithm(&self) -> CoseAlgorithm {
+        match self {
+            CosePublicKey::Ec2 { .. } => CoseAlgorithm::Es256,
+            CosePublicKey::Okp { .. } => CoseAlgorithm::EdDsa,
+            CosePublicKey::Rsa { .. } => CoseAlgorithm::Rs256,
+        }
+    }
+}
+
+/// Strict CBOR reader for the COSE_Key subset: definite-length
+/// maps with integer keys and integer/byte-string values only.
+/// Indefinite lengths, floats, tags, text keys, duplicate keys
+/// and non-canonical (overlong) integer/length encodings are
+/// refused — a login surface does not accept creative encodings
+/// of key material.
+struct CborReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CborReader<'a> {
+    fn byte(&mut self) -> PasskeyResult<u8> {
+        let b = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| PasskeyError::Malformed("CBOR truncated".into()))?;
+        self.pos += 1;
+        Ok(b)
+    }
+    /// Head: (major type, argument). Rejects indefinite (31),
+    /// reserved (28..=30) and overlong encodings.
+    fn head(&mut self) -> PasskeyResult<(u8, u64)> {
+        let first = self.byte()?;
+        let (major, info) = (first >> 5, first & 0x1f);
+        let arg = match info {
+            0..=23 => info as u64,
+            24 => {
+                let v = self.byte()? as u64;
+                if v < 24 {
+                    return Err(PasskeyError::Malformed("CBOR overlong encoding".into()));
+                }
+                v
+            }
+            25 | 26 | 27 => {
+                let n = 1usize << (info - 24);
+                let mut v: u64 = 0;
+                for _ in 0..n {
+                    v = (v << 8) | self.byte()? as u64;
+                }
+                let min = match info {
+                    25 => 256,
+                    26 => 65_536,
+                    _ => 4_294_967_296,
+                };
+                if v < min {
+                    return Err(PasskeyError::Malformed("CBOR overlong encoding".into()));
+                }
+                v
+            }
+            _ => {
+                return Err(PasskeyError::Malformed(
+                    "CBOR indefinite/reserved length".into(),
+                ))
+            }
+        };
+        Ok((major, arg))
+    }
+    fn int(&mut self) -> PasskeyResult<i64> {
+        let (major, arg) = self.head()?;
+        match major {
+            0 => i64::try_from(arg)
+                .map_err(|_| PasskeyError::Malformed("CBOR integer out of range".into())),
+            1 => {
+                let v = i64::try_from(arg)
+                    .map_err(|_| PasskeyError::Malformed("CBOR integer out of range".into()))?;
+                Ok(-1 - v)
+            }
+            _ => Err(PasskeyError::Malformed("CBOR expected integer".into())),
+        }
+    }
+    fn bytes(&mut self) -> PasskeyResult<&'a [u8]> {
+        let (major, len) = self.head()?;
+        if major != 2 {
+            return Err(PasskeyError::Malformed("CBOR expected byte string".into()));
+        }
+        let len = usize::try_from(len)
+            .map_err(|_| PasskeyError::Malformed("CBOR byte string too long".into()))?;
+        if len > 4096
+            || self
+                .pos
+                .checked_add(len)
+                .is_none_or(|end| end > self.bytes.len())
+        {
+            return Err(PasskeyError::Malformed(
+                "CBOR byte string overruns input".into(),
+            ));
+        }
+        let out = &self.bytes[self.pos..self.pos + len];
+        self.pos += len;
+        Ok(out)
+    }
+    /// Skip one value of the subset authenticators actually emit
+    /// in COSE maps / extension maps (ints, byte/text strings,
+    /// arrays, maps, booleans/null), bounded in depth and size.
+    fn skip(&mut self, depth: usize) -> PasskeyResult<()> {
+        if depth > 8 {
+            return Err(PasskeyError::Malformed("CBOR nesting too deep".into()));
+        }
+        let (major, arg) = self.head()?;
+        match major {
+            0 | 1 => Ok(()),
+            2 | 3 => {
+                let len = usize::try_from(arg)
+                    .map_err(|_| PasskeyError::Malformed("CBOR string too long".into()))?;
+                if len > 16_384
+                    || self
+                        .pos
+                        .checked_add(len)
+                        .is_none_or(|end| end > self.bytes.len())
+                {
+                    return Err(PasskeyError::Malformed("CBOR string overruns input".into()));
+                }
+                self.pos += len;
+                Ok(())
+            }
+            4 => {
+                if arg > 256 {
+                    return Err(PasskeyError::Malformed("CBOR array too large".into()));
+                }
+                for _ in 0..arg {
+                    self.skip(depth + 1)?;
+                }
+                Ok(())
+            }
+            5 => {
+                if arg > 256 {
+                    return Err(PasskeyError::Malformed("CBOR map too large".into()));
+                }
+                for _ in 0..arg {
+                    self.skip(depth + 1)?;
+                    self.skip(depth + 1)?;
+                }
+                Ok(())
+            }
+            7 if arg <= 22 => Ok(()), // false/true/null/undefined/simple
+            _ => Err(PasskeyError::Malformed("CBOR type not allowed here".into())),
+        }
+    }
+}
+
+/// Parse a COSE_Key, returning the key and bytes consumed (so
+/// attested credential data can split key from extensions).
+/// Unknown map entries are skipped strictly; required entries
+/// must appear exactly once with exact shapes.
+pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usize)> {
+    if bytes.is_empty() || bytes.len() > 4096 {
+        return Err(PasskeyError::Malformed(
+            "COSE key size out of bounds".into(),
+        ));
+    }
+    let mut r = CborReader { bytes, pos: 0 };
+    let (major, count) = r.head()?;
+    if major != 5 || count == 0 || count > 16 {
+        return Err(PasskeyError::Malformed(
+            "COSE key is not a small CBOR map".into(),
+        ));
+    }
+    let (mut kty, mut alg, mut crv) = (None, None, None);
+    let (mut neg1, mut neg2, mut neg3): (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) =
+        (None, None, None);
+    let mut seen: Vec<i64> = Vec::new();
+    for _ in 0..count {
+        let key = r.int()?;
+        if seen.contains(&key) {
+            return Err(PasskeyError::Malformed(
+                "COSE key has duplicate entry".into(),
+            ));
+        }
+        seen.push(key);
+        match key {
+            1 => kty = Some(r.int()?),
+            3 => alg = Some(r.int()?),
+            // -1 is crv (int) for EC2/OKP but n (bytes) for RSA;
+            // peek the major type to decide.
+            -1 => {
+                let peek = *r
+                    .bytes
+                    .get(r.pos)
+                    .ok_or_else(|| PasskeyError::Malformed("CBOR truncated".into()))?;
+                if peek >> 5 == 2 {
+                    neg1 = Some(r.bytes()?.to_vec());
+                } else {
+                    crv = Some(r.int()?);
+                }
+            }
+            -2 => neg2 = Some(r.bytes()?.to_vec()),
+            -3 => neg3 = Some(r.bytes()?.to_vec()),
+            _ => r.skip(0)?,
+        }
+    }
+    let consumed = r.pos;
+    let fixed32 = |v: Option<Vec<u8>>, what: &str| -> PasskeyResult<[u8; 32]> {
+        v.and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+            .ok_or_else(|| PasskeyError::Malformed(format!("COSE {what} missing or not 32 bytes")))
+    };
+    let key = match kty {
+        Some(2) => {
+            if crv != Some(1) {
+                return Err(PasskeyError::Malformed(
+                    "COSE EC2 curve is not P-256".into(),
+                ));
+            }
+            CosePublicKey::Ec2 {
+                x: fixed32(neg2, "EC2 x")?,
+                y: fixed32(neg3, "EC2 y")?,
+            }
+        }
+        Some(1) => {
+            if neg3.is_some() {
+                return Err(PasskeyError::Malformed(
+                    "COSE OKP key carries a -3 parameter".into(),
+                ));
+            }
+            if crv != Some(6) {
+                return Err(PasskeyError::Malformed(
+                    "COSE OKP curve is not Ed25519".into(),
+                ));
+            }
+            CosePublicKey::Okp {
+                x: fixed32(neg2, "OKP x")?,
+            }
+        }
+        Some(3) => {
+            if neg3.is_some() {
+                return Err(PasskeyError::Malformed(
+                    "COSE RSA key carries a -3 parameter".into(),
+                ));
+            }
+            let n = neg1.ok_or_else(|| PasskeyError::Malformed("COSE RSA n missing".into()))?;
+            let e = neg2.ok_or_else(|| PasskeyError::Malformed("COSE RSA e missing".into()))?;
+            // 2048..=4096-bit modulus, odd, small odd exponent >= 3.
+            if !(256..=512).contains(&n.len()) || n[0] == 0 || n[n.len() - 1] & 1 == 0 {
+                return Err(PasskeyError::Malformed(
+                    "COSE RSA modulus implausible".into(),
+                ));
+            }
+            let e_value = e.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+            if e.is_empty()
+                || e.len() > 4
+                || e[0] == 0
+                || e[e.len() - 1] & 1 == 0
+                || !(3..=16_777_216).contains(&e_value)
+            {
+                return Err(PasskeyError::Malformed(
+                    "COSE RSA exponent implausible".into(),
+                ));
+            }
+            CosePublicKey::Rsa { n, e }
+        }
+        _ => {
+            return Err(PasskeyError::Malformed(
+                "COSE key type not supported".into(),
+            ))
+        }
+    };
+    if let Some(alg) = alg {
+        if CoseAlgorithm::from_cose_id(alg) != Some(key.algorithm()) {
+            return Err(PasskeyError::Malformed(
+                "COSE alg does not match key type/curve".into(),
+            ));
+        }
+    }
+    Ok((key, consumed))
+}
+
 // ------------------------------------------------------------ authenticator data
 
 /// Parsed authenticator data (WebAuthn §6.1). The COSE public key
-/// bytes (when attested credential data is present) are carried
-/// opaque: parsing/verifying them is not implemented yet and this
-/// type must not be read as "key verified".
+/// (when attested credential data is present) is parsed strictly
+/// during this parse and split from any extension bytes; parsing
+/// is not attestation verification and must not be read as
+/// "authenticator trusted".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatorData {
     pub rp_id_hash: [u8; 32],
@@ -633,13 +943,17 @@ pub struct AuthenticatorData {
     pub sign_count: u32,
     pub attested: Option<AttestedCredentialData>,
     pub has_extensions: bool,
+    /// Raw extension CBOR (ED flag), split from the COSE key.
+    /// Empty when ED is clear. Not interpreted here.
+    pub extensions: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttestedCredentialData {
     pub aaguid: [u8; 16],
     pub credential_id: Vec<u8>,
-    /// Opaque COSE_Key bytes (CBOR). Not parsed in this build.
+    /// COSE_Key bytes (CBOR), exactly the key map; parse with
+    /// [`parse_cose_public_key`].
     pub cose_public_key: Vec<u8>,
 }
 
@@ -681,6 +995,7 @@ pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData
         ));
     }
     let mut attested = None;
+    let mut extensions = Vec::new();
     if has_attested {
         // AAGUID(16) + credentialIdLength(2) + credentialId + COSE key.
         if bytes.len() < 37 + 18 {
@@ -702,13 +1017,47 @@ pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData
             ));
         }
         let credential_id = bytes[55..55 + id_len].to_vec();
-        // Everything after the id is COSE key (+ extensions when
-        // ED is set; splitting those needs a CBOR decoder, which
-        // is part of the not-yet-implemented verification path).
-        let cose_public_key = bytes[55 + id_len..].to_vec();
-        if cose_public_key.is_empty() {
+        // COSE key, then extension CBOR iff ED is set. The CBOR
+        // parser reports consumed bytes, so the split is exact:
+        // extension bytes never inflate the key, and a malformed
+        // key is refused here instead of at verification time.
+        let rest = &bytes[55 + id_len..];
+        if rest.is_empty() {
             return Err(PasskeyError::Malformed(
                 "attested data carries no COSE public key".into(),
+            ));
+        }
+        let (_key, consumed) = parse_cose_public_key(rest)?;
+        let cose_public_key = rest[..consumed].to_vec();
+        let tail = &rest[consumed..];
+        if has_extensions {
+            if tail.is_empty() {
+                return Err(PasskeyError::Malformed(
+                    "extension flag set but no extension bytes present".into(),
+                ));
+            }
+            // Extensions must be one well-formed CBOR map.
+            let mut r = CborReader {
+                bytes: tail,
+                pos: 0,
+            };
+            let (major, _) = r.head()?;
+            if major != 5 {
+                return Err(PasskeyError::Malformed(
+                    "authenticator extensions are not a CBOR map".into(),
+                ));
+            }
+            r.pos = 0;
+            r.skip(0)?;
+            if r.pos != tail.len() {
+                return Err(PasskeyError::Malformed(
+                    "trailing bytes after authenticator extensions".into(),
+                ));
+            }
+            extensions = tail.to_vec();
+        } else if !tail.is_empty() {
+            return Err(PasskeyError::Malformed(
+                "trailing bytes after COSE key without ED flag".into(),
             ));
         }
         attested = Some(AttestedCredentialData {
@@ -716,10 +1065,31 @@ pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData
             credential_id,
             cose_public_key,
         });
-    } else if bytes.len() > 37 && !has_extensions {
-        return Err(PasskeyError::Malformed(
-            "trailing bytes without AT/ED flags".into(),
-        ));
+    } else if bytes.len() > 37 {
+        if !has_extensions {
+            return Err(PasskeyError::Malformed(
+                "trailing bytes without AT/ED flags".into(),
+            ));
+        }
+        let tail = &bytes[37..];
+        let mut r = CborReader {
+            bytes: tail,
+            pos: 0,
+        };
+        let (major, _) = r.head()?;
+        if major != 5 {
+            return Err(PasskeyError::Malformed(
+                "authenticator extensions are not a CBOR map".into(),
+            ));
+        }
+        r.pos = 0;
+        r.skip(0)?;
+        if r.pos != tail.len() {
+            return Err(PasskeyError::Malformed(
+                "trailing bytes after authenticator extensions".into(),
+            ));
+        }
+        extensions = tail.to_vec();
     }
     Ok(AuthenticatorData {
         rp_id_hash,
@@ -730,14 +1100,14 @@ pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData
         sign_count,
         attested,
         has_extensions,
+        extensions,
     })
 }
 
 /// Policy checks on parsed authenticator data that need no crypto:
 /// user presence always, user verification when required. The
-/// rpIdHash comparison needs SHA-256 and belongs to the verifier
-/// (foundation has it; crabby-auth stays dependency-free), so the
-/// caller passes the expected hash in.
+/// rpIdHash comparison: the caller passes the expected
+/// SHA-256(rpId) hash in (see [`rp_id_hash`]).
 pub fn check_authenticator_data_policy(
     data: &AuthenticatorData,
     expected_rp_id_hash: &[u8; 32],
@@ -1074,15 +1444,28 @@ pub fn parse_client_data_json(json: &str) -> PasskeyResult<ClientData> {
             ("type" | "challenge" | "origin", JsonValue::Str(_)) => {}
             ("crossOrigin", JsonValue::Bool(_)) => {}
             ("tokenBinding", JsonValue::Object(inner)) => {
-                for (k, v) in inner {
-                    match (k.as_str(), v) {
-                        ("status" | "id", JsonValue::Str(_)) => {}
-                        _ => {
-                            return Err(PasskeyError::Malformed(
-                                "clientDataJSON tokenBinding shape invalid".into(),
-                            ))
+                let status = inner.iter().find(|(k, _)| k == "status");
+                let id = inner.iter().find(|(k, _)| k == "id");
+                let shape_ok = inner
+                    .iter()
+                    .all(|(k, v)| matches!((k.as_str(), v), ("status" | "id", JsonValue::Str(_))))
+                    && match (status, id) {
+                        (Some((_, JsonValue::Str(s))), Some((_, JsonValue::Str(id))))
+                            if s == "present" && !id.is_empty() && id.len() <= 1024 =>
+                        {
+                            true
                         }
-                    }
+                        (Some((_, JsonValue::Str(s))), None)
+                            if s == "supported" || s == "not-supported" =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    };
+                if !shape_ok {
+                    return Err(PasskeyError::Malformed(
+                        "clientDataJSON tokenBinding shape invalid".into(),
+                    ));
                 }
             }
             _ => {
@@ -1104,10 +1487,16 @@ pub fn parse_client_data_json(json: &str) -> PasskeyResult<ClientData> {
     let challenge = base64url_decode(get_str("challenge")?)?;
     validate_challenge(&challenge)?;
     let origin = get_str("origin")?.to_string();
-    let cross_origin = matches!(
-        fields.iter().find(|(k, _)| k == "crossOrigin"),
-        Some((_, JsonValue::Bool(true)))
-    );
+    // crossOrigin is required in CollectedClientData; a missing
+    // field is not a conforming client, not an implicit false.
+    let cross_origin = match fields.iter().find(|(k, _)| k == "crossOrigin") {
+        Some((_, JsonValue::Bool(v))) => *v,
+        _ => {
+            return Err(PasskeyError::Malformed(
+                "clientDataJSON missing crossOrigin".into(),
+            ))
+        }
+    };
     Ok(ClientData {
         ceremony,
         challenge,
@@ -1124,6 +1513,19 @@ pub fn check_client_data(
     expected_challenge: &[u8],
     rp: &RelyingParty,
 ) -> PasskeyResult<()> {
+    if data.cross_origin {
+        // Login-surface policy: a cross-origin (iframe)
+        // ceremony is refused here rather than left for each
+        // caller to notice in the parsed struct.
+        return Err(PasskeyError::Validation(
+            "cross-origin passkey ceremony refused".into(),
+        ));
+    }
+    // Hand-built ClientData must meet the same challenge rules
+    // as parsed data: an empty/constant challenge matching an
+    // empty/constant expectation is not a ceremony.
+    validate_challenge(&data.challenge)?;
+    validate_challenge(expected_challenge)?;
     if data.ceremony != expected_ceremony {
         return Err(PasskeyError::Validation(
             "clientDataJSON ceremony type mismatch".into(),
@@ -1238,6 +1640,11 @@ impl PasskeyRegistry {
                 "credential timestamps are inconsistent".into(),
             ));
         }
+        if credential.transports.len() > 5 {
+            return Err(PasskeyError::Validation(
+                "too many authenticator transports".into(),
+            ));
+        }
         for (i, tr) in credential.transports.iter().enumerate() {
             if credential.transports[..i].contains(tr) {
                 return Err(PasskeyError::Validation(
@@ -1325,7 +1732,9 @@ pub enum CeremonyState {
 /// One ceremony's lifecycle. The challenge is single-use: once the
 /// ceremony completes, fails or expires, the same challenge can
 /// never be presented again.
-#[derive(Clone)]
+// No Clone: cloning would copy the challenge and defeat
+// single-use (both copies could complete) and the wipe on
+// completion/failure/expiry.
 pub struct Ceremony {
     pub kind: CeremonyType,
     pub rp_id: String,
@@ -1475,33 +1884,80 @@ impl PasskeyBackend for UnavailablePasskeyBackend {
     }
 }
 
-/// Assertion signature verification seam. Returns
-/// `Err(NotImplemented)` unconditionally in this build: COSE key
-/// parsing and ECDSA/EdDSA verification over
-/// `authenticatorData || SHA-256(clientDataJSON)` are not wired
-/// up, so no caller can mistake this for a verified sign-in.
+/// SHA-256(rpId), the value authenticator data carries.
+pub fn rp_id_hash(rp_id: &str) -> [u8; 32] {
+    foundation::crypto::sha256(rp_id.as_bytes())
+}
+
+/// SHA-256(clientDataJSON), the hash appended to authenticator
+/// data in the signed message.
+pub fn client_data_hash(client_data_json: &str) -> [u8; 32] {
+    foundation::crypto::sha256(client_data_json.as_bytes())
+}
+
+/// Verify an assertion signature (WebAuthn §7.2 step 20):
+/// ES256/RS256 are ECDSA/RSA over SHA-256 of
+/// `authenticatorData || clientDataHash`; EdDSA is pure
+/// Ed25519 over the same concatenation. The COSE key is parsed
+/// strictly and must match `algorithm`; a key whose embedded
+/// alg disagrees was already refused by the parser. Returns
+/// `Ok` only when the signature actually verifies.
 pub fn verify_assertion_signature(
-    _algorithm: CoseAlgorithm,
-    _cose_public_key: &[u8],
-    _authenticator_data: &[u8],
-    _client_data_hash: &[u8; 32],
+    algorithm: CoseAlgorithm,
+    cose_public_key: &[u8],
+    authenticator_data: &[u8],
+    client_data_hash: &[u8; 32],
     signature: &[u8],
 ) -> PasskeyResult<()> {
-    if _cose_public_key.is_empty()
-        || _cose_public_key.len() > 4096
-        || _authenticator_data.len() < 37
-        || _authenticator_data.len() > MAX_AUTHENTICATOR_DATA_LEN
+    if cose_public_key.is_empty()
+        || cose_public_key.len() > 4096
+        || authenticator_data.len() < 37
+        || authenticator_data.len() > MAX_AUTHENTICATOR_DATA_LEN
         || signature.is_empty()
         || signature.len() > 1024
-        || _client_data_hash.iter().all(|b| *b == 0)
+        || client_data_hash.iter().all(|b| *b == 0)
     {
         return Err(PasskeyError::Malformed(
             "assertion inputs out of bounds".into(),
         ));
     }
-    Err(PasskeyError::NotImplemented(
-        "passkey assertion signature verification (COSE key parsing + ECDSA/EdDSA verify)",
-    ))
+    // Authenticator data must itself parse (flags, attested
+    // split, extensions) before its bytes are trusted as the
+    // signed prefix.
+    parse_authenticator_data(authenticator_data)?;
+    let (key, consumed) = parse_cose_public_key(cose_public_key)?;
+    if consumed != cose_public_key.len() {
+        return Err(PasskeyError::Malformed(
+            "trailing bytes after COSE key".into(),
+        ));
+    }
+    if key.algorithm() != algorithm {
+        return Err(PasskeyError::Validation(
+            "COSE key does not match the claimed algorithm".into(),
+        ));
+    }
+    let mut message = Vec::with_capacity(authenticator_data.len() + 32);
+    message.extend_from_slice(authenticator_data);
+    message.extend_from_slice(client_data_hash);
+    let verified = match &key {
+        CosePublicKey::Ec2 { x, y } => {
+            let mut uncompressed = [0u8; 65];
+            uncompressed[0] = 0x04;
+            uncompressed[1..33].copy_from_slice(x);
+            uncompressed[33..65].copy_from_slice(y);
+            // from_uncompressed checks the point is on-curve.
+            foundation::verify::P256PublicKey::from_uncompressed(&uncompressed)
+                .is_some_and(|k| k.verify(foundation::verify::HashAlg::Sha256, &message, signature))
+        }
+        CosePublicKey::Okp { x } => foundation::verify::verify_ed25519(x, &message, signature),
+        CosePublicKey::Rsa { n, e } => foundation::verify::RsaPublicKey::new(n, e)
+            .verify_pkcs1_v15(foundation::verify::HashAlg::Sha256, &message, signature),
+    };
+    if verified {
+        Ok(())
+    } else {
+        Err(PasskeyError::SignatureInvalid)
+    }
 }
 
 #[cfg(test)]
@@ -1583,9 +2039,30 @@ mod tests {
         assert!(RequestOptions::new("https://example.com", (0..16u8).collect()).is_err());
         assert_eq!(CoseAlgorithm::from_cose_id(-7), Some(CoseAlgorithm::Es256));
         assert_eq!(CoseAlgorithm::from_cose_id(-999), None);
-        // Honesty: no algorithm claims verification today.
-        assert!(!CoseAlgorithm::Es256.verification_available());
-        assert!(!CoseAlgorithm::EdDsa.verification_available());
+        // Verification is real for every modeled algorithm.
+        assert!(CoseAlgorithm::Es256.verification_available());
+        assert!(CoseAlgorithm::EdDsa.verification_available());
+        assert!(CoseAlgorithm::Rs256.verification_available());
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// COSE EC2 key for the OpenSSL-generated P-256 test vector.
+    fn cose_ec2() -> Vec<u8> {
+        let xy = hex(
+            "ff0d59715a7efbb4e54dd4088dd030c34c8fb2e2773cc0ab2ded3b604f7ae39a\
+                      d4b5e02ef3442d701f3ca82c184462ac6f2a7466a220de11364a539fd74c8968",
+        );
+        let mut out = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+        out.extend_from_slice(&xy[..32]);
+        out.extend_from_slice(&[0x22, 0x58, 0x20]);
+        out.extend_from_slice(&xy[32..]);
+        out
     }
 
     fn auth_data(flags: u8, sign_count: u32, attested_id: Option<&[u8]>) -> Vec<u8> {
@@ -1596,7 +2073,7 @@ mod tests {
             bytes.extend_from_slice(&[0u8; 16]); // AAGUID
             bytes.extend_from_slice(&(id.len() as u16).to_be_bytes());
             bytes.extend_from_slice(id);
-            bytes.extend_from_slice(&[0xa5, 0x01, 0x02]); // opaque COSE bytes
+            bytes.extend_from_slice(&cose_ec2());
         }
         bytes
     }
@@ -1632,7 +2109,8 @@ mod tests {
         assert!(attested.backup_eligible && attested.backed_up);
         let att = attested.attested.unwrap();
         assert_eq!(att.credential_id, b"cred-123");
-        assert_eq!(att.cose_public_key, vec![0xa5, 0x01, 0x02]);
+        assert_eq!(att.cose_public_key, cose_ec2());
+        assert!(attested.extensions.is_empty());
         // Truncation and trailing garbage are errors.
         assert!(parse_authenticator_data(&[0u8; 20]).is_err());
         let mut trailing = auth_data(0x01, 1, None);
@@ -1846,6 +2324,30 @@ mod tests {
     }
 
     #[test]
+    fn invalid_rp_and_cross_origin_fail_closed() {
+        // An RP id that is itself invalid (bare TLD) must not
+        // put every host under it in scope.
+        let tld = RelyingParty {
+            id: "com".into(),
+            name: "X".into(),
+        };
+        assert!(!tld.origin_in_scope("https://anything.com"));
+        assert!(!tld.origin_in_scope("https://com"));
+        // Cross-origin ceremonies are refused by the policy
+        // check, not left for callers to notice.
+        let challenge: Vec<u8> = (0..32u8).collect();
+        let json = build_client_data_json(
+            CeremonyType::Get,
+            &challenge,
+            "https://login.example.com",
+            true,
+        );
+        let parsed = parse_client_data_json(&json).unwrap();
+        assert!(parsed.cross_origin);
+        assert!(check_client_data(&parsed, CeremonyType::Get, &challenge, &rp()).is_err());
+    }
+
+    #[test]
     fn ceremony_lifecycle_expiry_and_backend_fail_closed() {
         let mut ceremony = Ceremony::issue(
             CeremonyType::Get,
@@ -1888,16 +2390,205 @@ mod tests {
             backend.get_assertion(&request).unwrap_err(),
             PasskeyError::BackendUnavailable
         );
-        // Signature verification never reports success today.
-        assert!(matches!(
-            verify_assertion_signature(
-                CoseAlgorithm::Es256,
-                &[1u8; 65],
-                &[2u8; 37],
-                &[3u8; 32],
-                &[4u8; 64]
-            ),
-            Err(PasskeyError::NotImplemented(_))
-        ));
+        // Garbage key material is malformed, never success.
+        assert!(verify_assertion_signature(
+            CoseAlgorithm::Es256,
+            &[1u8; 65],
+            &[2u8; 37],
+            &[3u8; 32],
+            &[4u8; 64]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cose_parse_and_assertion_verification_vectors() {
+        // OpenSSL-generated vectors: authData = 0xab*32 || 0x05 ||
+        // signCount 41; clientDataHash = SHA-256 of the JSON below.
+        let auth = auth_data(0x05, 41, None);
+        let cd_hash = client_data_hash("{\"type\":\"webauthn.get\"}");
+        assert_eq!(
+            cd_hash.to_vec(),
+            hex("0fbcf5f3474f8296a87cc6804a0dc77a055e4a1f051f6abf2a3e3cd41f7cf597")
+        );
+        // ES256 (DER signature from `openssl dgst -sha256 -sign`).
+        let ec_sig = hex(
+            "30440220173e9714eceb73fdbe6d72ea93fa2ecf392eb5150f059c75682cc9f734f1801c\
+                          02203c96a8cb3655518ca19e3888d6db17b091d05ace8d3f623cd0d4f1164ad9ab2b",
+        );
+        let (key, consumed) = parse_cose_public_key(&cose_ec2()).unwrap();
+        assert_eq!(consumed, cose_ec2().len());
+        assert_eq!(key.algorithm(), CoseAlgorithm::Es256);
+        assert!(verify_assertion_signature(
+            CoseAlgorithm::Es256,
+            &cose_ec2(),
+            &auth,
+            &cd_hash,
+            &ec_sig
+        )
+        .is_ok());
+        // Tampered signature / wrong hash / wrong algorithm claim.
+        let mut bad = ec_sig.clone();
+        bad[10] ^= 1;
+        assert_eq!(
+            verify_assertion_signature(CoseAlgorithm::Es256, &cose_ec2(), &auth, &cd_hash, &bad),
+            Err(PasskeyError::SignatureInvalid)
+        );
+        assert!(verify_assertion_signature(
+            CoseAlgorithm::Es256,
+            &cose_ec2(),
+            &auth,
+            &[9u8; 32],
+            &ec_sig
+        )
+        .is_err());
+        assert!(verify_assertion_signature(
+            CoseAlgorithm::EdDsa,
+            &cose_ec2(),
+            &auth,
+            &cd_hash,
+            &ec_sig
+        )
+        .is_err());
+        // RS256 (2048-bit OpenSSL vector, e = 65537).
+        let n = hex("dc4942a03a2436fa6fa8531a54abbcc7213dcd88e1aab45f0cbc1f0b878f1cc0a9c74fb2fe49b43246aafd37563a0367664fdcad945c69c43d8c5f6852ccfab54fed1bf65f137c674f77e4153bddfc1b3e5417b9f47db182c5360ae3f9d366074545c8c951e5fb8d2e1bac6d35cf7fd414f5876fffa90ea3bc5f287c43414d294b83279bcbc92380612b7b75e2caf99d016323e45b80704b9f902f84c275f8c7de3746332faf281777e4443a08756b1cff8cded9ea01f6425d27050d9e2a117c0a439b76ba1dc92655b706e519d5429bd664209ac108eebf3ffe0facd2b62e95ff7a03a4902f91bfa2f3865788e269df882eeecedc8f1a41f3eb26c7330ecbcf");
+        let mut cose_rsa = vec![
+            0xa4, 0x01, 0x03, 0x03, 0x39, 0x01, 0x00, 0x20, 0x59, 0x01, 0x00,
+        ];
+        cose_rsa.extend_from_slice(&n);
+        cose_rsa.extend_from_slice(&[0x21, 0x43, 0x01, 0x00, 0x01]);
+        let rsa_sig = hex("1eb8711d66f1f199ffe33f7ed3e7f0d040f4b85a568c162c31ec7a833328f8ea05009b298abf69089cd615cfb257928ebd56c777d026a5e9103c7bdb6790ffb6ba431154656cff91b8de011e9854f1f36e5d5cf004ae7641727c840c260d0cc81a578738fc8ce3f9ef169a132a15432ba58079b8f5cca085b8d61da3292a22af9f44532a86e7cbd1a4e94963a03c1eedd8cf4f5118187eea6227a3c92c1bdd0ae9865e8cba6609a4e73e89f54471752f17d5847430a4212b5c17b0a750aacc150e70b4420dc3a7be8b134a201add87518c83c274066b706ad464829665e551118a9a70787cd7acf3285f451534d1a8778527948b0925fca0fa61c109bf49a0c1");
+        assert!(verify_assertion_signature(
+            CoseAlgorithm::Rs256,
+            &cose_rsa,
+            &auth,
+            &cd_hash,
+            &rsa_sig
+        )
+        .is_ok());
+        let mut bad_rsa = rsa_sig.clone();
+        bad_rsa[0] ^= 1;
+        assert!(verify_assertion_signature(
+            CoseAlgorithm::Rs256,
+            &cose_rsa,
+            &auth,
+            &cd_hash,
+            &bad_rsa
+        )
+        .is_err());
+        // EdDSA: sign with foundation's Ed25519 (RFC 8032).
+        let seed = [7u8; 32];
+        let public = foundation::verify::ed25519_public_key(&seed);
+        let mut cose_okp = vec![0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20];
+        cose_okp.extend_from_slice(&public);
+        let mut message = auth.clone();
+        message.extend_from_slice(&cd_hash);
+        let ed_sig = foundation::verify::sign_ed25519(&seed, &message);
+        assert!(verify_assertion_signature(
+            CoseAlgorithm::EdDsa,
+            &cose_okp,
+            &auth,
+            &cd_hash,
+            &ed_sig
+        )
+        .is_ok());
+        assert!(verify_assertion_signature(
+            CoseAlgorithm::EdDsa,
+            &cose_okp,
+            &auth,
+            &[9u8; 32],
+            &ed_sig
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cose_parser_refuses_hostile_encodings() {
+        // Indefinite-length map, duplicate keys, overlong int,
+        // alg/kty mismatch, truncated byte string, wrong curve.
+        assert!(parse_cose_public_key(&[0xbf, 0x01, 0x02, 0xff]).is_err());
+        assert!(parse_cose_public_key(&[0xa2, 0x01, 0x02, 0x01, 0x02]).is_err());
+        assert!(parse_cose_public_key(&[0xa1, 0x18, 0x01, 0x02]).is_err());
+        let mut mismatch = cose_ec2();
+        mismatch[4] = 0x27; // alg -8 on an EC2 key
+        assert!(parse_cose_public_key(&mismatch).is_err());
+        let mut truncated = cose_ec2();
+        truncated.truncate(20);
+        assert!(parse_cose_public_key(&truncated).is_err());
+        let mut wrong_crv = cose_ec2();
+        wrong_crv[6] = 0x02; // P-384 crv on a 32-byte key
+        assert!(parse_cose_public_key(&wrong_crv).is_err());
+        // Attested data with ED: extensions split from the key.
+        let mut bytes = auth_data(0x01 | 0x40 | 0x80, 0, Some(b"cred-123"));
+        bytes.extend_from_slice(&[0xa1, 0x63, b'a', b'p', b'p', 0x01]); // {"app":1}
+        let parsed = parse_authenticator_data(&bytes).unwrap();
+        assert_eq!(parsed.attested.unwrap().cose_public_key, cose_ec2());
+        assert_eq!(parsed.extensions, vec![0xa1, 0x63, b'a', b'p', b'p', 0x01]);
+        // Same tail without ED is trailing garbage: refused.
+        let mut no_ed = auth_data(0x01 | 0x40, 0, Some(b"cred-123"));
+        no_ed.extend_from_slice(&[0xa1, 0x63, b'a', b'p', b'p', 0x01]);
+        assert!(parse_authenticator_data(&no_ed).is_err());
+        // rp_id_hash is plain SHA-256.
+        assert_eq!(
+            rp_id_hash("example.com"),
+            foundation::crypto::sha256(b"example.com")
+        );
+    }
+
+    #[test]
+    fn proof5_client_data_check_rejects_handbuilt_empty_challenge() {
+        let data = ClientData {
+            ceremony: CeremonyType::Get,
+            challenge: Vec::new(),
+            origin: "https://example.com".into(),
+            cross_origin: false,
+        };
+        assert!(check_client_data(&data, CeremonyType::Get, &[], &rp()).is_err());
+        let constant = ClientData {
+            challenge: vec![7; 32],
+            ..data.clone()
+        };
+        assert!(check_client_data(&constant, CeremonyType::Get, &[7; 32], &rp()).is_err());
+        // crossOrigin is a required CollectedClientData field.
+        let challenge: Vec<u8> = (0..32u8).collect();
+        let json = format!(
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"https://example.com\"}}",
+            base64url_encode(&challenge)
+        );
+        assert!(
+            parse_client_data_json(&json).is_err(),
+            "missing crossOrigin"
+        );
+        let bad_binding = format!(
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"https://example.com\",\"crossOrigin\":false,\"tokenBinding\":{{\"status\":\"bogus\"}}}}",
+            base64url_encode(&challenge)
+        );
+        assert!(
+            parse_client_data_json(&bad_binding).is_err(),
+            "bogus tokenBinding status"
+        );
+    }
+
+    #[test]
+    fn proof5_cose_rejects_wrong_kty_params_and_huge_rsa_exponent() {
+        // OKP key carrying an EC2/RSA -3 parameter.
+        let mut okp = vec![0xa4, 0x01, 0x01, 0x20, 0x06, 0x21, 0x58, 0x20];
+        okp.extend_from_slice(&[7u8; 32]);
+        okp.extend_from_slice(&[0x22, 0x58, 0x20]);
+        okp.extend_from_slice(&[8u8; 32]);
+        assert!(parse_cose_public_key(&okp).is_err(), "OKP with -3 param");
+        // RSA exponent 2^64-1: verification DoS, not a real key.
+        let mut rsa = vec![0xa3, 0x01, 0x03, 0x20, 0x59, 0x01, 0x00];
+        rsa.extend_from_slice(&[0xffu8; 256]);
+        rsa.extend_from_slice(&[0x21, 0x48]);
+        rsa.extend_from_slice(&[0xffu8; 8]);
+        assert!(parse_cose_public_key(&rsa).is_err(), "huge RSA exponent");
+        // Transports are a 5-value enum; a huge list is quadratic work.
+        let mut request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
+        request.allow_credentials.push(CredentialDescriptor {
+            id: vec![1],
+            transports: vec![AuthenticatorTransport::Usb; 10_000],
+        });
+        assert!(request.validate().is_err(), "unbounded transports");
     }
 }

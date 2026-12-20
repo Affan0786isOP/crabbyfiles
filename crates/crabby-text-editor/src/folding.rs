@@ -1316,3 +1316,279 @@ mod tests {
         assert_eq!(scroll_to_centre(0, 10, 50), 0);
     }
 }
+
+// ------------------------------------------------------------------
+// Fold reporting + navigation (Leap-8)
+// ------------------------------------------------------------------
+//
+// `compute_folds`/`FoldState` above own range computation
+// and collapsed state. This layer adds what a status bar,
+// an agent verb and keyboard navigation need on top: a
+// summary report, the visible-line projection as an
+// invertible mapping, fold breadcrumb paths, next/previous
+// fold jumps, and exact-level fold/unfold (VS Code's
+// Ctrl+K Ctrl+1 folds *that* level, where `fold_level`
+// above folds that level and deeper).
+
+impl FoldKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            FoldKind::Brace => "brace",
+            FoldKind::Bracket => "bracket",
+            FoldKind::Indent => "indent",
+            FoldKind::Heading => "heading",
+            FoldKind::Region => "region",
+            FoldKind::Comment => "comment",
+            FoldKind::Tag => "tag",
+            FoldKind::Marker => "marker",
+        }
+    }
+}
+
+/// Summary of a document's folds and collapsed state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FoldReport {
+    pub total_folds: usize,
+    pub collapsed: usize,
+    pub max_level: usize,
+    pub hidden_lines: usize,
+    pub visible_lines: usize,
+    pub total_lines: usize,
+    /// `(kind label, count)` for kinds present, in a fixed
+    /// order so reports are deterministic.
+    pub by_kind: Vec<(&'static str, usize)>,
+}
+
+pub fn fold_report(folds: &[FoldRange], state: &FoldState, total_lines: usize) -> FoldReport {
+    const KINDS: [FoldKind; 8] = [
+        FoldKind::Brace,
+        FoldKind::Bracket,
+        FoldKind::Indent,
+        FoldKind::Heading,
+        FoldKind::Region,
+        FoldKind::Comment,
+        FoldKind::Tag,
+        FoldKind::Marker,
+    ];
+    let visible = state.visible_lines(folds, total_lines).len();
+    FoldReport {
+        total_folds: folds.len(),
+        collapsed: folds
+            .iter()
+            .filter(|f| state.is_collapsed(f.start_line))
+            .count(),
+        max_level: folds.iter().map(|f| f.level).max().unwrap_or(0),
+        hidden_lines: total_lines.saturating_sub(visible),
+        visible_lines: visible,
+        total_lines,
+        by_kind: KINDS
+            .iter()
+            .filter_map(|kind| {
+                let n = folds.iter().filter(|f| f.kind == *kind).count();
+                (n > 0).then_some((kind.label(), n))
+            })
+            .collect(),
+    }
+}
+
+impl FoldState {
+    /// Index of `line` in the visible projection, or `None`
+    /// when the line is hidden inside a collapsed fold.
+    /// Inverse of [`FoldState::line_at_visible_index`].
+    pub fn visible_index_of_line(
+        &self,
+        folds: &[FoldRange],
+        total_lines: usize,
+        line: usize,
+    ) -> Option<usize> {
+        if line >= total_lines || self.is_hidden(folds, line) {
+            return None;
+        }
+        Some(
+            self.visible_lines(folds, total_lines)
+                .binary_search(&line)
+                .ok()?,
+        )
+    }
+
+    /// Document line at visible-projection `index`
+    /// (clamped to the last visible line).
+    pub fn line_at_visible_index(
+        &self,
+        folds: &[FoldRange],
+        total_lines: usize,
+        index: usize,
+    ) -> Option<usize> {
+        let visible = self.visible_lines(folds, total_lines);
+        visible
+            .get(index)
+            .copied()
+            .or_else(|| visible.last().copied())
+    }
+
+    /// Collapse exactly the folds at `level`, leaving other
+    /// levels as they are. Returns folds newly collapsed.
+    pub fn fold_exactly_level(&mut self, folds: &[FoldRange], level: usize) -> usize {
+        let mut n = 0;
+        for f in folds.iter().filter(|f| f.level == level) {
+            if self.collapsed.insert(f.start_line, f.fingerprint).is_none() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Unfold exactly the folds at `level`. Returns folds
+    /// newly opened.
+    pub fn unfold_exactly_level(&mut self, folds: &[FoldRange], level: usize) -> usize {
+        let mut n = 0;
+        for f in folds.iter().filter(|f| f.level == level) {
+            if self.collapsed.remove(&f.start_line).is_some() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Show structure down to `level`: unfold everything
+    /// shallower than `level`, collapse everything at
+    /// `level` (deeper state is preserved but hidden).
+    /// This is the "fold to level N" outline view.
+    pub fn fold_to_level(&mut self, folds: &[FoldRange], level: usize) {
+        for f in folds {
+            if f.level < level {
+                self.collapsed.remove(&f.start_line);
+            } else if f.level == level {
+                self.collapsed.insert(f.start_line, f.fingerprint);
+            }
+        }
+    }
+}
+
+/// Fold breadcrumb path for `line`: every fold containing
+/// it (or starting at it), outermost first.
+pub fn fold_path_at(folds: &[FoldRange], line: usize) -> Vec<FoldRange> {
+    let mut path: Vec<FoldRange> = folds
+        .iter()
+        .filter(|f| f.start_line == line || f.contains(line))
+        .copied()
+        .collect();
+    path.sort_by_key(|f| f.level);
+    path
+}
+
+/// Start line of the next fold strictly after `line`
+/// (wrapping to the first when `wrap`).
+pub fn next_fold_start(folds: &[FoldRange], line: usize, wrap: bool) -> Option<usize> {
+    let mut starts: Vec<usize> = folds.iter().map(|f| f.start_line).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    starts.iter().find(|&&s| s > line).copied().or_else(|| {
+        if wrap {
+            starts.first().copied()
+        } else {
+            None
+        }
+    })
+}
+
+/// Start line of the previous fold strictly before `line`
+/// (wrapping to the last when `wrap`).
+pub fn prev_fold_start(folds: &[FoldRange], line: usize, wrap: bool) -> Option<usize> {
+    let mut starts: Vec<usize> = folds.iter().map(|f| f.start_line).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+        .iter()
+        .rev()
+        .find(|&&s| s < line)
+        .copied()
+        .or_else(|| if wrap { starts.last().copied() } else { None })
+}
+
+#[cfg(test)]
+mod leap8_tests {
+    use super::*;
+    use crate::Document;
+    use std::path::PathBuf;
+
+    fn nested_doc() -> Document {
+        Document::from_path(
+            PathBuf::from("/tmp/x.rs"),
+            "fn outer() {\n    if true {\n        work();\n    }\n}\nfn second() {\n    go();\n}\n"
+                .to_string(),
+        )
+    }
+
+    #[test]
+    fn fold_report_and_projection_inverse() {
+        let doc = nested_doc();
+        let folds = compute_folds(&doc);
+        assert!(folds.len() >= 3, "{folds:?}");
+        let mut state = FoldState::new();
+        let report = fold_report(&folds, &state, doc.line_count());
+        assert_eq!(report.total_folds, folds.len());
+        assert_eq!(report.collapsed, 0);
+        assert_eq!(report.hidden_lines, 0);
+        assert!(!report.by_kind.is_empty());
+
+        state.fold_exactly_level(&folds, 0);
+        let report = fold_report(&folds, &state, doc.line_count());
+        assert!(report.collapsed >= 2);
+        assert!(report.hidden_lines > 0);
+        assert_eq!(
+            report.visible_lines + report.hidden_lines,
+            report.total_lines
+        );
+        // Projection inverse on every visible line.
+        for line in state.visible_lines(&folds, doc.line_count()) {
+            let idx = state
+                .visible_index_of_line(&folds, doc.line_count(), line)
+                .unwrap();
+            assert_eq!(
+                state.line_at_visible_index(&folds, doc.line_count(), idx),
+                Some(line)
+            );
+        }
+        // A hidden line has no visible index.
+        assert_eq!(
+            state.visible_index_of_line(&folds, doc.line_count(), 2),
+            None
+        );
+    }
+
+    #[test]
+    fn fold_to_level_and_exact_level() {
+        let doc = nested_doc();
+        let folds = compute_folds(&doc);
+        let mut state = FoldState::new();
+        state.fold_all(&folds);
+        state.fold_to_level(&folds, 1);
+        for f in &folds {
+            if f.level == 0 {
+                assert!(!state.is_collapsed(f.start_line));
+            }
+            if f.level == 1 {
+                assert!(state.is_collapsed(f.start_line));
+            }
+        }
+        let opened = state.unfold_exactly_level(&folds, 1);
+        assert!(opened >= 1);
+        assert_eq!(state.unfold_exactly_level(&folds, 1), 0);
+    }
+
+    #[test]
+    fn fold_path_and_navigation() {
+        let doc = nested_doc();
+        let folds = compute_folds(&doc);
+        let path = fold_path_at(&folds, 2);
+        assert!(path.len() >= 2);
+        assert!(path[0].level < path[path.len() - 1].level);
+        assert_eq!(next_fold_start(&folds, 0, false), Some(1));
+        assert_eq!(prev_fold_start(&folds, 5, false), Some(1));
+        assert_eq!(next_fold_start(&folds, 99, true), Some(0));
+        assert_eq!(next_fold_start(&folds, 99, false), None);
+        assert_eq!(prev_fold_start(&[], 0, true), None);
+        assert_eq!(FoldKind::Brace.label(), "brace");
+    }
+}

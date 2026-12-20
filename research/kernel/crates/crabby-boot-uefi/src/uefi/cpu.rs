@@ -55,9 +55,10 @@ static mut GDT: [u64; 7] = [0; 7];
 static mut IDT: [IdtGate; 256] = [IdtGate::missing(); 256];
 static mut TSS: Tss = Tss::new();
 
-/// Build and load our GDT + TSS, reloading CS/DS/ES/SS. FS/GS are
-/// deliberately untouched: firmware may have GS state (and a future
-/// ring-3 design needs swapgs discipline we do not have yet).
+/// Build and load our GDT + TSS, reloading CS/DS/ES/SS and
+/// clearing FS/GS (null selectors, zero bases): firmware
+/// selectors index past our GDT limit and firmware GS state is
+/// not ours to inherit into ring 3.
 ///
 /// # Safety
 /// Stack tops must be mapped, writable stack memory. Interrupts
@@ -95,12 +96,18 @@ pub unsafe fn load_gdt_tss(kernel_stack_top: u64, df_stack_top: u64, nmi_stack_t
         "mov ss, ax",
         "mov ax, {tss}",
         "ltr ax",
+        "xor eax, eax",
+        "mov fs, ax",
+        "mov gs, ax",
         ptr = in(reg) &ptr,
         code = const SEL_KERNEL_CODE as u64,
         data = const SEL_KERNEL_DATA,
         tss = const SEL_TSS,
         out("rax") _,
     );
+    wrmsr(0xC000_0100, 0); // IA32_FS_BASE
+    wrmsr(0xC000_0101, 0); // IA32_GS_BASE
+    wrmsr(0xC000_0102, 0); // IA32_KERNEL_GS_BASE
 }
 
 /// Fill and load the IDT: exception stubs 0..=31 (double fault and
@@ -237,14 +244,33 @@ pub unsafe fn wrmsr(msr: u32, value: u64) {
     );
 }
 
-/// Set EFER.NXE so the NX bit in our stack mappings is enforced
-/// rather than reserved-bit faulting or being ignored.
-pub unsafe fn enable_nxe() {
+/// Set EFER.NXE (CPUID-gated) and clear EFER.SCE, and sanitize
+/// every inherited syscall-entry MSR: firmware STAR/LSTAR or
+/// SYSENTER state would let ring 3 enter firmware code in
+/// ring 0, bypassing the int 0x80 boundary entirely. Also
+/// program the default PAT that MMIO_UC assumes. Returns
+/// whether NX is available/enabled.
+pub unsafe fn enable_nxe() -> bool {
     const EFER: u32 = 0xC000_0080;
-    let efer = rdmsr(EFER);
-    if efer & (1 << 11) == 0 {
-        wrmsr(EFER, efer | (1 << 11));
+    let (max_ext, _, _, _) = cpuid(0x8000_0000, 0);
+    let nx = max_ext >= 0x8000_0001 && cpuid(0x8000_0001, 0).3 & (1 << 29) != 0;
+    let mut efer = rdmsr(EFER);
+    efer &= !(1 << 0); // SCE off: no syscall/sysret entry
+    if nx {
+        efer |= 1 << 11; // NXE
+    } else {
+        efer &= !(1 << 11);
     }
+    wrmsr(EFER, efer);
+    wrmsr(0xC000_0081, 0); // STAR
+    wrmsr(0xC000_0082, 0); // LSTAR
+    wrmsr(0xC000_0083, 0); // CSTAR
+    wrmsr(0xC000_0084, 0); // SFMASK
+    wrmsr(0x174, 0); // IA32_SYSENTER_CS (0 disables sysenter)
+    wrmsr(0x175, 0); // IA32_SYSENTER_ESP
+    wrmsr(0x176, 0); // IA32_SYSENTER_EIP
+    wrmsr(0x277, 0x0007_0406_0007_0406); // IA32_PAT default
+    nx
 }
 
 /// Enable CR4.SMEP/SMAP when CPUID advertises them (leaf 7 EBX
@@ -356,9 +382,13 @@ impl TableStore for HwTableStore<'_, '_> {
 /// assume, because a region boundary would silently break the
 /// stack mapping math).
 pub fn alloc_contiguous(frames: &mut FrameAllocator, pages: u64) -> Option<u64> {
+    if pages == 0 {
+        return None;
+    }
     let base = frames.allocate_frame()?;
     for i in 1..pages {
-        if frames.allocate_frame()? != base + i * 4096 {
+        let want = base.checked_add(i.checked_mul(4096)?)?;
+        if frames.allocate_frame()? != want {
             return None;
         }
     }
@@ -449,6 +479,7 @@ pub extern "C" fn crabby_interrupt_dispatch(frame: *mut InterruptFrame) {
         }
         VEC_APIC_ERROR => {
             APIC_ERROR_IRQS.fetch_add(1, Ordering::Relaxed);
+            super::apic_hw::clear_esr();
             super::apic_hw::eoi();
         }
         3 => {

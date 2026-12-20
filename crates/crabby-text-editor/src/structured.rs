@@ -1,0 +1,1673 @@
+//! Structured-data checking (Leap-8): JSON validation with
+//! error positions, pretty/minify/key-sort rendering, XML
+//! well-formedness checking, and a YAML-subset structure
+//! audit. Pure logic, no dependencies — the editor has no
+//! serde/parsers and this module does not add any.
+//!
+//! Honesty notes: the JSON parser is a full RFC 8259 grammar
+//! check (numbers, string escapes incl. surrogate pairs,
+//! duplicate-key warnings). The XML checker is
+//! well-formedness only (no DTD/schema validation, no
+//! namespace resolution beyond name shape). The YAML audit
+//! is deliberately a subset: indentation structure,
+//! duplicate mapping keys, anchors/aliases, flow balance
+//! and common `key:value` mistakes — it is not a YAML
+//! parser and never claims a document is valid YAML, only
+//! that no audited problem was found.
+//!
+//! Hostile-input rules: input size, nesting depth, node
+//! count and diagnostic count are all capped; every scan
+//! is linear-ish and char-boundary safe; nothing panics on
+//! truncated or adversarial input.
+
+/// Most input one structured check will examine.
+pub const MAX_STRUCTURED_BYTES: usize = 1024 * 1024;
+/// Deepest JSON/XML nesting accepted before an error.
+pub const MAX_STRUCTURED_DEPTH: usize = 128;
+/// Most JSON values / XML elements one parse will build.
+pub const MAX_STRUCTURED_NODES: usize = 100_000;
+/// Most diagnostics one report returns.
+pub const MAX_DIAGNOSTICS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructuredKind {
+    Json,
+    Xml,
+    Yaml,
+}
+
+impl StructuredKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            StructuredKind::Json => "json",
+            StructuredKind::Xml => "xml",
+            StructuredKind::Yaml => "yaml",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<StructuredKind> {
+        match name.to_ascii_lowercase().as_str() {
+            "json" | "jsonc" => Some(StructuredKind::Json),
+            "xml" | "svg" | "html" | "xhtml" => Some(StructuredKind::Xml),
+            "yaml" | "yml" => Some(StructuredKind::Yaml),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagKind {
+    Syntax,
+    DuplicateKey,
+    DuplicateAttribute,
+    MismatchedTag,
+    UnclosedTag,
+    UndefinedAlias,
+    BadIndentation,
+    TabIndentation,
+    FlowImbalance,
+    TrailingContent,
+    TooDeep,
+    TooLarge,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub kind: DiagKind,
+    pub severity: Severity,
+    pub message: String,
+    /// Byte offset into the checked text.
+    pub offset: usize,
+    /// 0-based line and column-in-chars.
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StructuredStats {
+    /// JSON values or XML elements or YAML content lines.
+    pub nodes: usize,
+    pub max_depth: usize,
+    /// JSON object keys / XML attributes / YAML mapping keys.
+    pub keys: usize,
+    pub duplicate_keys: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuredReport {
+    pub kind: StructuredKind,
+    /// No error-severity diagnostics. For YAML this means
+    /// "no audited problem found", not "valid YAML".
+    pub valid: bool,
+    pub diagnostics: Vec<Diagnostic>,
+    /// A cap (input size / diagnostics) stopped the check;
+    /// never present a truncated report as all-clear.
+    pub truncated: bool,
+    pub stats: StructuredStats,
+}
+
+impl StructuredReport {
+    pub fn error_count(&self) -> usize {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count()
+    }
+    pub fn warning_count(&self) -> usize {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .count()
+    }
+    /// First error, if any (the one a status bar shows).
+    pub fn first_error(&self) -> Option<&Diagnostic> {
+        self.diagnostics
+            .iter()
+            .find(|d| d.severity == Severity::Error)
+    }
+}
+
+fn line_col(text: &str, offset: usize) -> (usize, usize) {
+    let mut line = 0usize;
+    let mut col = 0usize;
+    for (i, c) in text.char_indices() {
+        if i >= offset {
+            break;
+        }
+        if c == '\n' {
+            line += 1;
+            col = 0;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+fn diag(
+    text: &str,
+    kind: DiagKind,
+    severity: Severity,
+    offset: usize,
+    message: impl Into<String>,
+) -> Diagnostic {
+    let offset = offset.min(text.len());
+    let (line, col) = line_col(text, offset);
+    Diagnostic {
+        kind,
+        severity,
+        message: message.into(),
+        offset,
+        line,
+        col,
+    }
+}
+
+struct DiagSink<'a> {
+    text: &'a str,
+    out: Vec<Diagnostic>,
+    truncated: bool,
+}
+
+impl<'a> DiagSink<'a> {
+    fn new(text: &'a str) -> Self {
+        DiagSink {
+            text,
+            out: Vec::new(),
+            truncated: false,
+        }
+    }
+    fn push(&mut self, kind: DiagKind, severity: Severity, offset: usize, msg: impl Into<String>) {
+        if self.out.len() >= MAX_DIAGNOSTICS {
+            self.truncated = true;
+            return;
+        }
+        self.out.push(diag(self.text, kind, severity, offset, msg));
+    }
+    fn error(&mut self, kind: DiagKind, offset: usize, msg: impl Into<String>) {
+        self.push(kind, Severity::Error, offset, msg);
+    }
+    fn warn(&mut self, kind: DiagKind, offset: usize, msg: impl Into<String>) {
+        self.push(kind, Severity::Warning, offset, msg);
+    }
+}
+
+// ------------------------------------------------------------------
+// JSON
+// ------------------------------------------------------------------
+
+/// A parsed JSON value. Numbers keep their source lexeme so
+/// rendering never loses precision or reformats `1e2`/`1.0`
+/// behind the user's back.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+impl JsonValue {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            JsonValue::Null => "null",
+            JsonValue::Bool(_) => "boolean",
+            JsonValue::Number(_) => "number",
+            JsonValue::String(_) => "string",
+            JsonValue::Array(_) => "array",
+            JsonValue::Object(_) => "object",
+        }
+    }
+
+    /// Object member lookup (last duplicate wins, matching
+    /// most JSON consumers).
+    pub fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            JsonValue::Object(entries) => {
+                entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Numeric value if the lexeme parses as a finite f64.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonValue::Number(n) => n.parse::<f64>().ok().filter(|v| v.is_finite()),
+            _ => None,
+        }
+    }
+
+    /// Total values in the tree, counting `self`.
+    pub fn node_count(&self) -> usize {
+        let mut count = 0usize;
+        let mut stack: Vec<&JsonValue> = vec![self];
+        while let Some(v) = stack.pop() {
+            count += 1;
+            match v {
+                JsonValue::Array(items) => stack.extend(items.iter()),
+                JsonValue::Object(entries) => stack.extend(entries.iter().map(|(_, v)| v)),
+                _ => {}
+            }
+        }
+        count
+    }
+
+    /// Nesting depth: scalars are 0, `[]` is 1, `[[]]` is 2.
+    pub fn depth(&self) -> usize {
+        match self {
+            JsonValue::Array(items) => 1 + items.iter().map(|v| v.depth()).max().unwrap_or(0),
+            JsonValue::Object(entries) => {
+                1 + entries.iter().map(|(_, v)| v.depth()).max().unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Paths of duplicate object keys, e.g. `$.a.b` (key
+    /// repeated) — capped, deterministic order.
+    pub fn duplicate_key_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        collect_dupes(self, "$".to_string(), &mut out);
+        out
+    }
+
+    /// Recursively sort object keys (stable for duplicates).
+    pub fn sort_keys(&mut self) {
+        match self {
+            JsonValue::Array(items) => {
+                for v in items {
+                    v.sort_keys();
+                }
+            }
+            JsonValue::Object(entries) => {
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                for (_, v) in entries {
+                    v.sort_keys();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Render minified (no insignificant whitespace).
+    pub fn to_minified(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out, None, 0);
+        out
+    }
+
+    /// Render pretty-printed with `indent` spaces per level
+    /// (clamped 1..=8). Empty containers stay `[]`/`{}`.
+    pub fn to_pretty(&self, indent: usize) -> String {
+        let mut out = String::new();
+        self.write(&mut out, Some(indent.clamp(1, 8)), 0);
+        out
+    }
+
+    fn write(&self, out: &mut String, indent: Option<usize>, level: usize) {
+        match self {
+            JsonValue::Null => out.push_str("null"),
+            JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            JsonValue::Number(n) => out.push_str(n),
+            JsonValue::String(s) => write_json_string(out, s),
+            JsonValue::Array(items) => {
+                if items.is_empty() {
+                    out.push_str("[]");
+                    return;
+                }
+                out.push('[');
+                for (i, v) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if let Some(ind) = indent {
+                        out.push('\n');
+                        out.push_str(&" ".repeat(ind * (level + 1)));
+                    }
+                    v.write(out, indent, level + 1);
+                }
+                if let Some(ind) = indent {
+                    out.push('\n');
+                    out.push_str(&" ".repeat(ind * level));
+                }
+                out.push(']');
+            }
+            JsonValue::Object(entries) => {
+                if entries.is_empty() {
+                    out.push_str("{}");
+                    return;
+                }
+                out.push('{');
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if let Some(ind) = indent {
+                        out.push('\n');
+                        out.push_str(&" ".repeat(ind * (level + 1)));
+                    }
+                    write_json_string(out, k);
+                    out.push(':');
+                    if indent.is_some() {
+                        out.push(' ');
+                    }
+                    v.write(out, indent, level + 1);
+                }
+                if let Some(ind) = indent {
+                    out.push('\n');
+                    out.push_str(&" ".repeat(ind * level));
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn collect_dupes(v: &JsonValue, path: String, out: &mut Vec<String>) {
+    if out.len() >= MAX_DIAGNOSTICS {
+        return;
+    }
+    match v {
+        JsonValue::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                collect_dupes(item, format!("{path}[{i}]"), out);
+            }
+        }
+        JsonValue::Object(entries) => {
+            let mut seen: Vec<&str> = Vec::new();
+            for (k, val) in entries {
+                if seen.contains(&k.as_str()) {
+                    out.push(format!("{path}.{k}"));
+                } else {
+                    seen.push(k.as_str());
+                }
+                collect_dupes(val, format!("{path}.{k}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn write_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct JsonParser<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    nodes: usize,
+    keys: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn err(&self, kind: DiagKind, offset: usize, msg: &str) -> Diagnostic {
+        diag(self.text, kind, Severity::Error, offset, msg.to_string())
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn value(&mut self, depth: usize) -> Result<JsonValue, Diagnostic> {
+        if depth > MAX_STRUCTURED_DEPTH {
+            return Err(self.err(DiagKind::TooDeep, self.pos, "JSON nesting too deep"));
+        }
+        self.nodes += 1;
+        if self.nodes > MAX_STRUCTURED_NODES {
+            return Err(self.err(DiagKind::TooLarge, self.pos, "too many JSON values"));
+        }
+        self.skip_ws();
+        match self.peek() {
+            None => Err(self.err(DiagKind::Syntax, self.pos, "unexpected end of input")),
+            Some(b'{') => self.object(depth),
+            Some(b'[') => self.array(depth),
+            Some(b'"') => Ok(JsonValue::String(self.string()?)),
+            Some(b't') => self.literal("true", JsonValue::Bool(true)),
+            Some(b'f') => self.literal("false", JsonValue::Bool(false)),
+            Some(b'n') => self.literal("null", JsonValue::Null),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(_) => Err(self.err(DiagKind::Syntax, self.pos, "unexpected character")),
+        }
+    }
+
+    fn literal(&mut self, word: &str, value: JsonValue) -> Result<JsonValue, Diagnostic> {
+        if self.text[self.pos..].starts_with(word) {
+            self.pos += word.len();
+            Ok(value)
+        } else {
+            Err(self.err(DiagKind::Syntax, self.pos, "invalid literal"))
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<JsonValue, Diagnostic> {
+        self.pos += 1; // {
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(self.err(DiagKind::Syntax, self.pos, "object key must be a string"));
+            }
+            let key = self.string()?;
+            self.keys += 1;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(self.err(DiagKind::Syntax, self.pos, "expected ':' after object key"));
+            }
+            self.pos += 1;
+            let val = self.value(depth + 1)?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(entries));
+                }
+                _ => {
+                    return Err(self.err(
+                        DiagKind::Syntax,
+                        self.pos,
+                        "expected ',' or '}' in object",
+                    ))
+                }
+            }
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Result<JsonValue, Diagnostic> {
+        self.pos += 1; // [
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            let val = self.value(depth + 1)?;
+            items.push(val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => {
+                    return Err(self.err(
+                        DiagKind::Syntax,
+                        self.pos,
+                        "expected ',' or ']' in array",
+                    ))
+                }
+            }
+        }
+    }
+
+    fn string(&mut self) -> Result<String, Diagnostic> {
+        let start = self.pos;
+        self.pos += 1; // opening quote
+        let mut out = String::new();
+        loop {
+            let Some(&b) = self.bytes.get(self.pos) else {
+                return Err(self.err(DiagKind::Syntax, start, "unterminated string"));
+            };
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let Some(&e) = self.bytes.get(self.pos) else {
+                        return Err(self.err(DiagKind::Syntax, start, "unterminated escape"));
+                    };
+                    self.pos += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{08}'),
+                        b'f' => out.push('\u{0c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let cp = self.hex4(start)?;
+                            if (0xD800..0xDC00).contains(&cp) {
+                                // High surrogate: a low one must follow.
+                                if self.bytes.get(self.pos) == Some(&b'\\')
+                                    && self.bytes.get(self.pos + 1) == Some(&b'u')
+                                {
+                                    self.pos += 2;
+                                    let lo = self.hex4(start)?;
+                                    if (0xDC00..0xE000).contains(&lo) {
+                                        let c = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                        match char::from_u32(c) {
+                                            Some(ch) => out.push(ch),
+                                            None => {
+                                                return Err(self.err(
+                                                    DiagKind::Syntax,
+                                                    start,
+                                                    "invalid surrogate pair",
+                                                ))
+                                            }
+                                        }
+                                    } else {
+                                        return Err(self.err(
+                                            DiagKind::Syntax,
+                                            start,
+                                            "high surrogate not followed by low surrogate",
+                                        ));
+                                    }
+                                } else {
+                                    return Err(self.err(
+                                        DiagKind::Syntax,
+                                        start,
+                                        "unpaired high surrogate in string escape",
+                                    ));
+                                }
+                            } else if (0xDC00..0xE000).contains(&cp) {
+                                return Err(self.err(
+                                    DiagKind::Syntax,
+                                    start,
+                                    "unpaired low surrogate in string escape",
+                                ));
+                            } else {
+                                match char::from_u32(cp) {
+                                    Some(ch) => out.push(ch),
+                                    None => {
+                                        return Err(self.err(
+                                            DiagKind::Syntax,
+                                            start,
+                                            "invalid unicode escape",
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(self.err(
+                                DiagKind::Syntax,
+                                self.pos - 1,
+                                "invalid string escape",
+                            ))
+                        }
+                    }
+                }
+                0x00..=0x1F => {
+                    return Err(self.err(
+                        DiagKind::Syntax,
+                        self.pos,
+                        "control character in string",
+                    ));
+                }
+                _ => {
+                    // Copy one whole char (boundary-safe).
+                    let rest = &self.text[self.pos..];
+                    let ch_len = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    out.push_str(&rest[..ch_len]);
+                    self.pos += ch_len;
+                }
+            }
+        }
+    }
+
+    fn hex4(&mut self, str_start: usize) -> Result<u32, Diagnostic> {
+        let mut value: u32 = 0;
+        for _ in 0..4 {
+            let Some(&b) = self.bytes.get(self.pos) else {
+                return Err(self.err(DiagKind::Syntax, str_start, "truncated \\u escape"));
+            };
+            let digit = match b {
+                b'0'..=b'9' => u32::from(b - b'0'),
+                b'a'..=b'f' => u32::from(b - b'a') + 10,
+                b'A'..=b'F' => u32::from(b - b'A') + 10,
+                _ => {
+                    return Err(self.err(DiagKind::Syntax, self.pos, "bad hex digit in \\u escape"))
+                }
+            };
+            value = value * 16 + digit;
+            self.pos += 1;
+        }
+        Ok(value)
+    }
+
+    fn number(&mut self) -> Result<JsonValue, Diagnostic> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        // Integer part: 0 | [1-9][0-9]*
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(self.err(DiagKind::Syntax, self.pos, "leading zero in number"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.err(DiagKind::Syntax, start, "invalid number")),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err(DiagKind::Syntax, self.pos, "digit required after '.'"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err(DiagKind::Syntax, self.pos, "digit required in exponent"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Ok(JsonValue::Number(self.text[start..self.pos].to_string()))
+    }
+}
+
+/// Parse JSON strictly. Errors carry byte offset + line/col.
+pub fn parse_json(text: &str) -> Result<JsonValue, Diagnostic> {
+    if text.len() > MAX_STRUCTURED_BYTES {
+        return Err(diag(
+            text,
+            DiagKind::TooLarge,
+            Severity::Error,
+            MAX_STRUCTURED_BYTES,
+            "input exceeds structured-check size cap",
+        ));
+    }
+    let mut parser = JsonParser {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+        nodes: 0,
+        keys: 0,
+    };
+    let value = parser.value(0)?;
+    parser.skip_ws();
+    if parser.pos != text.len() {
+        return Err(diag(
+            text,
+            DiagKind::TrailingContent,
+            Severity::Error,
+            parser.pos,
+            "trailing content after JSON value",
+        ));
+    }
+    Ok(value)
+}
+
+/// Validate JSON: syntax errors, plus duplicate-key warnings
+/// (legal JSON, almost always a bug) with key paths.
+pub fn validate_json(text: &str) -> StructuredReport {
+    let mut sink = DiagSink::new(text);
+    let mut stats = StructuredStats::default();
+    if text.len() > MAX_STRUCTURED_BYTES {
+        sink.error(
+            DiagKind::TooLarge,
+            MAX_STRUCTURED_BYTES,
+            "input exceeds structured-check size cap",
+        );
+        return StructuredReport {
+            kind: StructuredKind::Json,
+            valid: false,
+            diagnostics: sink.out,
+            truncated: true,
+            stats,
+        };
+    }
+    match parse_json(text) {
+        Ok(value) => {
+            stats.nodes = value.node_count();
+            stats.max_depth = value.depth();
+            stats.keys = count_keys(&value);
+            let dupes = value.duplicate_key_paths();
+            stats.duplicate_keys = dupes.len();
+            for path in dupes {
+                sink.warn(
+                    DiagKind::DuplicateKey,
+                    0,
+                    format!("duplicate object key at {path}"),
+                );
+            }
+        }
+        Err(d) => sink.out.push(d),
+    }
+    StructuredReport {
+        kind: StructuredKind::Json,
+        valid: sink.out.iter().all(|d| d.severity != Severity::Error),
+        diagnostics: sink.out,
+        truncated: sink.truncated,
+        stats,
+    }
+}
+
+fn count_keys(v: &JsonValue) -> usize {
+    let mut count = 0usize;
+    let mut stack: Vec<&JsonValue> = vec![v];
+    while let Some(value) = stack.pop() {
+        match value {
+            JsonValue::Array(items) => stack.extend(items.iter()),
+            JsonValue::Object(entries) => {
+                count += entries.len();
+                stack.extend(entries.iter().map(|(_, v)| v));
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Pretty-print JSON (optionally sorting keys). The error
+/// is the parse diagnostic; nothing is rendered on error.
+pub fn format_json(text: &str, indent: usize, sort_keys: bool) -> Result<String, Diagnostic> {
+    let mut value = parse_json(text)?;
+    if sort_keys {
+        value.sort_keys();
+    }
+    Ok(value.to_pretty(indent))
+}
+
+/// Minify JSON (optionally sorting keys).
+pub fn minify_json(text: &str, sort_keys: bool) -> Result<String, Diagnostic> {
+    let mut value = parse_json(text)?;
+    if sort_keys {
+        value.sort_keys();
+    }
+    Ok(value.to_minified())
+}
+
+// ------------------------------------------------------------------
+// XML well-formedness
+// ------------------------------------------------------------------
+
+fn xml_name_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_' || c == ':'
+}
+
+fn xml_name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | ':' | '-' | '.')
+}
+
+/// Check XML well-formedness: matched tags, quoted unique
+/// attributes, valid entity references, one root element,
+/// comments/CDATA/PI/DOCTYPE handled, depth/size capped.
+pub fn check_xml(text: &str) -> StructuredReport {
+    let mut sink = DiagSink::new(text);
+    let mut stats = StructuredStats::default();
+    if text.len() > MAX_STRUCTURED_BYTES {
+        sink.error(
+            DiagKind::TooLarge,
+            MAX_STRUCTURED_BYTES,
+            "input exceeds structured-check size cap",
+        );
+        return StructuredReport {
+            kind: StructuredKind::Xml,
+            valid: false,
+            diagnostics: sink.out,
+            truncated: true,
+            stats,
+        };
+    }
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut roots = 0usize;
+    let mut saw_doctype = false;
+
+    while pos < bytes.len() {
+        if bytes[pos] == b'<' {
+            if text[pos..].starts_with("<!--") {
+                match text[pos + 4..].find("-->") {
+                    Some(end) => {
+                        let body = &text[pos + 4..pos + 4 + end];
+                        if body.contains("--") {
+                            sink.error(DiagKind::Syntax, pos, "'--' inside XML comment");
+                        }
+                        pos += 4 + end + 3;
+                    }
+                    None => {
+                        sink.error(DiagKind::Syntax, pos, "unterminated XML comment");
+                        break;
+                    }
+                }
+            } else if text[pos..].starts_with("<![CDATA[") {
+                if stack.is_empty() {
+                    sink.error(DiagKind::Syntax, pos, "CDATA section outside root element");
+                }
+                match text[pos + 9..].find("]]>") {
+                    Some(end) => pos += 9 + end + 3,
+                    None => {
+                        sink.error(DiagKind::Syntax, pos, "unterminated CDATA section");
+                        break;
+                    }
+                }
+            } else if text[pos..].starts_with("<?") {
+                match text[pos + 2..].find("?>") {
+                    Some(end) => pos += 2 + end + 2,
+                    None => {
+                        sink.error(DiagKind::Syntax, pos, "unterminated processing instruction");
+                        break;
+                    }
+                }
+            } else if text[pos..].starts_with("<!DOCTYPE") {
+                if saw_doctype {
+                    sink.error(DiagKind::Syntax, pos, "multiple DOCTYPE declarations");
+                }
+                if roots > 0 {
+                    sink.error(DiagKind::Syntax, pos, "DOCTYPE after root element");
+                }
+                saw_doctype = true;
+                // Skip to '>', tolerating an internal subset [ … ].
+                let mut i = pos + 9;
+                let mut bracket = 0i32;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'[' => bracket += 1,
+                        b']' => bracket -= 1,
+                        b'>' if bracket <= 0 => break,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    sink.error(DiagKind::Syntax, pos, "unterminated DOCTYPE");
+                    break;
+                }
+                pos = i + 1;
+            } else if text[pos..].starts_with("<!") {
+                sink.error(DiagKind::Syntax, pos, "unsupported markup declaration");
+                match text[pos..].find('>') {
+                    Some(end) => pos += end + 1,
+                    None => break,
+                }
+            } else if text[pos..].starts_with("</") {
+                let start = pos;
+                pos += 2;
+                let (name, next) = read_xml_name(text, pos);
+                pos = next;
+                if name.is_empty() {
+                    sink.error(DiagKind::Syntax, start, "closing tag without a name");
+                }
+                while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+                    pos += 1;
+                }
+                if pos >= bytes.len() || bytes[pos] != b'>' {
+                    sink.error(DiagKind::Syntax, start, "malformed closing tag");
+                    match text[pos.min(text.len())..].find('>') {
+                        Some(end) => pos += end + 1,
+                        None => break,
+                    }
+                    continue;
+                }
+                pos += 1;
+                match stack.pop() {
+                    None => sink.error(
+                        DiagKind::MismatchedTag,
+                        start,
+                        format!("closing tag </{name}> with no open element"),
+                    ),
+                    Some((open, _)) if open != name => sink.error(
+                        DiagKind::MismatchedTag,
+                        start,
+                        format!("closing tag </{name}> does not match <{open}>"),
+                    ),
+                    _ => {}
+                }
+            } else {
+                // Opening or empty-element tag.
+                let start = pos;
+                pos += 1;
+                let (name, next) = read_xml_name(text, pos);
+                pos = next;
+                if name.is_empty() {
+                    sink.error(DiagKind::Syntax, start, "tag without a valid name");
+                    match text[pos.min(text.len())..].find('>') {
+                        Some(end) => pos += end + 1,
+                        None => break,
+                    }
+                    continue;
+                }
+                stats.nodes += 1;
+                if stats.nodes > MAX_STRUCTURED_NODES {
+                    sink.error(DiagKind::TooLarge, start, "too many XML elements");
+                    break;
+                }
+                if stack.is_empty() {
+                    roots += 1;
+                    if roots > 1 {
+                        sink.error(DiagKind::Syntax, start, "multiple root elements");
+                    }
+                }
+                // Attributes until '>' or '/>'.
+                let mut attrs: Vec<String> = Vec::new();
+                let mut self_closing = false;
+                let mut tag_closed = false;
+                loop {
+                    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+                        pos += 1;
+                    }
+                    if pos >= bytes.len() {
+                        sink.error(DiagKind::Syntax, start, "unterminated tag");
+                        break;
+                    }
+                    if bytes[pos] == b'>' {
+                        pos += 1;
+                        tag_closed = true;
+                        break;
+                    }
+                    if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'>') {
+                        pos += 2;
+                        self_closing = true;
+                        tag_closed = true;
+                        break;
+                    }
+                    let attr_start = pos;
+                    let (attr, next) = read_xml_name(text, pos);
+                    pos = next;
+                    if attr.is_empty() {
+                        sink.error(DiagKind::Syntax, pos, "malformed attribute");
+                        pos += 1;
+                        continue;
+                    }
+                    if attrs.contains(&attr) {
+                        stats.duplicate_keys += 1;
+                        sink.error(
+                            DiagKind::DuplicateAttribute,
+                            attr_start,
+                            format!("duplicate attribute '{attr}'"),
+                        );
+                    } else {
+                        attrs.push(attr);
+                    }
+                    stats.keys += 1;
+                    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+                        pos += 1;
+                    }
+                    if pos >= bytes.len() || bytes[pos] != b'=' {
+                        sink.error(DiagKind::Syntax, attr_start, "attribute without '=' value");
+                        continue;
+                    }
+                    pos += 1;
+                    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+                        pos += 1;
+                    }
+                    if pos >= bytes.len() || !matches!(bytes[pos], b'"' | b'\'') {
+                        sink.error(
+                            DiagKind::Syntax,
+                            attr_start,
+                            "attribute value must be quoted",
+                        );
+                        continue;
+                    }
+                    let quote = bytes[pos];
+                    pos += 1;
+                    let value_start = pos;
+                    while pos < bytes.len() && bytes[pos] != quote {
+                        if bytes[pos] == b'<' {
+                            sink.error(DiagKind::Syntax, pos, "'<' in attribute value");
+                        }
+                        if bytes[pos] == b'&' {
+                            check_entity(text, pos, &mut sink);
+                        }
+                        pos += 1;
+                    }
+                    if pos >= bytes.len() {
+                        sink.error(
+                            DiagKind::Syntax,
+                            value_start,
+                            "unterminated attribute value",
+                        );
+                        break;
+                    }
+                    pos += 1; // closing quote
+                }
+                if !tag_closed {
+                    break;
+                }
+                if !self_closing {
+                    stack.push((name, start));
+                    stats.max_depth = stats.max_depth.max(stack.len());
+                    if stack.len() > MAX_STRUCTURED_DEPTH {
+                        sink.error(DiagKind::TooDeep, start, "XML nesting too deep");
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Character data up to the next '<'.
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'<' {
+                if bytes[pos] == b'&' {
+                    check_entity(text, pos, &mut sink);
+                }
+                if text[pos..].starts_with("]]>") {
+                    sink.error(DiagKind::Syntax, pos, "']]>' in character data");
+                }
+                pos += 1;
+            }
+            let chunk = &text[start..pos];
+            if stack.is_empty() && !chunk.trim().is_empty() {
+                sink.error(
+                    DiagKind::Syntax,
+                    start,
+                    "character data outside root element",
+                );
+            }
+        }
+    }
+    for (name, start) in stack.iter().rev() {
+        sink.error(
+            DiagKind::UnclosedTag,
+            *start,
+            format!("element <{name}> is never closed"),
+        );
+    }
+    if roots == 0 && sink.out.iter().all(|d| d.severity != Severity::Error) {
+        sink.error(DiagKind::Syntax, 0, "no root element");
+    }
+    StructuredReport {
+        kind: StructuredKind::Xml,
+        valid: sink.out.iter().all(|d| d.severity != Severity::Error),
+        diagnostics: sink.out,
+        truncated: sink.truncated,
+        stats,
+    }
+}
+
+fn read_xml_name(text: &str, pos: usize) -> (String, usize) {
+    let mut end = pos;
+    for (i, c) in text[pos..].char_indices() {
+        let ok = if i == 0 {
+            xml_name_start(c)
+        } else {
+            xml_name_char(c)
+        };
+        if !ok {
+            break;
+        }
+        end = pos + i + c.len_utf8();
+    }
+    (text[pos..end].to_string(), end)
+}
+
+fn check_entity(text: &str, amp: usize, sink: &mut DiagSink) {
+    let rest = &text[amp + 1..];
+    let Some(semi) = rest.find(';') else {
+        sink.error(DiagKind::Syntax, amp, "unterminated entity reference");
+        return;
+    };
+    if semi > 12 {
+        sink.error(DiagKind::Syntax, amp, "entity reference too long");
+        return;
+    }
+    let body = &rest[..semi];
+    let ok = matches!(body, "amp" | "lt" | "gt" | "quot" | "apos")
+        || body
+            .strip_prefix("#x")
+            .map(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+            .unwrap_or(false)
+        || body
+            .strip_prefix('#')
+            .map(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false);
+    if !ok {
+        sink.error(
+            DiagKind::Syntax,
+            amp,
+            format!("unknown entity reference '&{body};'"),
+        );
+    }
+}
+
+// ------------------------------------------------------------------
+// YAML subset audit
+// ------------------------------------------------------------------
+
+/// Audit YAML structure (subset — see module docs): tab
+/// indentation, dedents to unseen levels, duplicate keys at
+/// one mapping level, `key:value` without a space,
+/// undefined aliases, unbalanced flow collections, and
+/// mapping/sequence mixing at one level.
+pub fn audit_yaml(text: &str) -> StructuredReport {
+    let mut sink = DiagSink::new(text);
+    let mut stats = StructuredStats::default();
+    if text.len() > MAX_STRUCTURED_BYTES {
+        sink.error(
+            DiagKind::TooLarge,
+            MAX_STRUCTURED_BYTES,
+            "input exceeds structured-check size cap",
+        );
+        return StructuredReport {
+            kind: StructuredKind::Yaml,
+            valid: false,
+            diagnostics: sink.out,
+            truncated: true,
+            stats,
+        };
+    }
+    // Stack of (indent, is_sequence, keys seen at this level).
+    let mut levels: Vec<(usize, bool, Vec<String>)> = Vec::new();
+    let mut anchors: Vec<String> = Vec::new();
+    // Every indentation level opened so far in this
+    // document, and the previous content line's indent:
+    // dedenting to a level that was never opened is the
+    // classic YAML structure error.
+    let mut seen_indents: Vec<usize> = Vec::new();
+    let mut prev_indent: Option<usize> = None;
+    let mut offset = 0usize;
+    let mut documents = 0usize;
+
+    for line in text.split('\n') {
+        let line_start = offset;
+        offset += line.len() + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "---" || trimmed.starts_with("--- ") {
+            documents += 1;
+            levels.clear();
+            seen_indents.clear();
+            prev_indent = None;
+            continue;
+        }
+        if trimmed == "..." {
+            levels.clear();
+            seen_indents.clear();
+            prev_indent = None;
+            continue;
+        }
+        stats.nodes += 1;
+        // Indentation: spaces only.
+        let indent_bytes = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let indent_str = &line[..indent_bytes];
+        if indent_str.contains('\t') {
+            sink.error(
+                DiagKind::TabIndentation,
+                line_start,
+                "tab character in YAML indentation",
+            );
+        }
+        let indent = indent_str.chars().filter(|&c| c == ' ').count();
+        if let Some(prev) = prev_indent {
+            if indent < prev && !seen_indents.contains(&indent) {
+                sink.error(
+                    DiagKind::BadIndentation,
+                    line_start,
+                    "dedent to an indentation level that was never opened",
+                );
+            }
+        }
+        if !seen_indents.contains(&indent) {
+            seen_indents.push(indent);
+        }
+        prev_indent = Some(indent);
+        let content = &line[indent_bytes..];
+        let is_seq = content == "-" || content.starts_with("- ");
+
+        // Resolve level stack.
+        while let Some(&(lvl, _, _)) = levels.last() {
+            if lvl > indent {
+                levels.pop();
+            } else {
+                break;
+            }
+        }
+        match levels.last() {
+            Some(&(lvl, _, _)) if lvl == indent => {}
+            Some(&(lvl, _, _)) if indent > lvl => {
+                levels.push((indent, is_seq, Vec::new()));
+            }
+            None => {
+                if indent > 0 && documents == 0 && stats.nodes == 1 {
+                    sink.warn(
+                        DiagKind::BadIndentation,
+                        line_start,
+                        "first content line is indented",
+                    );
+                }
+                levels.push((indent, is_seq, Vec::new()));
+            }
+            _ => {
+                // Dedent to a level never seen (already
+                // reported above); open it so later lines
+                // have a level to attach to.
+                levels.push((indent, is_seq, Vec::new()));
+            }
+        }
+        stats.max_depth = stats.max_depth.max(levels.len());
+        if levels.len() > MAX_STRUCTURED_DEPTH {
+            sink.error(DiagKind::TooDeep, line_start, "YAML nesting too deep");
+            break;
+        }
+        if let Some((_, level_is_seq, _)) = levels.last() {
+            if *level_is_seq != is_seq && is_mapping_line(content) {
+                sink.warn(
+                    DiagKind::BadIndentation,
+                    line_start,
+                    "mapping entry at a sequence level (or vice versa)",
+                );
+            }
+        }
+
+        // Mapping key checks.
+        let body = if is_seq {
+            content[1..].trim_start()
+        } else {
+            content
+        };
+        if let Some((key, rest)) = split_yaml_key(body) {
+            stats.keys += 1;
+            if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('#') {
+                sink.warn(
+                    DiagKind::Syntax,
+                    line_start + indent_bytes,
+                    format!("missing space after ':' for key '{key}'"),
+                );
+            }
+            if let Some((_, _, keys)) = levels.last_mut() {
+                if keys.contains(&key) {
+                    stats.duplicate_keys += 1;
+                    sink.warn(
+                        DiagKind::DuplicateKey,
+                        line_start + indent_bytes,
+                        format!("duplicate mapping key '{key}'"),
+                    );
+                } else {
+                    keys.push(key);
+                }
+            }
+        }
+
+        // Anchors & aliases (outside quotes, roughly).
+        scan_yaml_anchors(content, line_start + indent_bytes, &mut anchors, &mut sink);
+        // Flow balance on this line (multi-line flow is
+        // legal YAML; only flag a net negative or a large
+        // unclosed count at end via the running total).
+        check_yaml_flow(content, line_start + indent_bytes, &mut sink);
+    }
+    StructuredReport {
+        kind: StructuredKind::Yaml,
+        valid: sink.out.iter().all(|d| d.severity != Severity::Error),
+        diagnostics: sink.out,
+        truncated: sink.truncated,
+        stats,
+    }
+}
+
+fn is_mapping_line(content: &str) -> bool {
+    split_yaml_key(content).is_some()
+}
+
+/// Split `key: rest` / `key:` — quoted keys supported.
+/// Returns `None` for plain scalars / sequence entries.
+fn split_yaml_key(body: &str) -> Option<(String, &str)> {
+    let body = body.trim_start();
+    if body.is_empty() || body.starts_with(['{', '[', '|', '>', '&', '*', '!', '%']) {
+        return None;
+    }
+    if let Some(stripped) = body.strip_prefix('"') {
+        let end = stripped.find('"')?;
+        let after = &stripped[end + 1..];
+        let rest = after.strip_prefix(':')?;
+        return Some((stripped[..end].to_string(), rest));
+    }
+    if let Some(stripped) = body.strip_prefix('\'') {
+        let end = stripped.find('\'')?;
+        let after = &stripped[end + 1..];
+        let rest = after.strip_prefix(':')?;
+        return Some((stripped[..end].to_string(), rest));
+    }
+    // Plain key: up to ': ' or trailing ':'; a ':' glued to
+    // a value (`key:value`) is still reported as a key so
+    // the missing-space warning can fire — but URLs and
+    // times (`12:30`) must not become keys.
+    let colon = body.find(':')?;
+    let key = &body[..colon];
+    if key.is_empty()
+        || key.contains([' ', '\t', '#', '[', ']', '{', '}', ','])
+        || key.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((key.to_string(), &body[colon + 1..]))
+}
+
+fn scan_yaml_anchors(content: &str, base: usize, anchors: &mut Vec<String>, sink: &mut DiagSink) {
+    let mut chars = content.char_indices().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => break,
+            '&' | '*' if !in_single && !in_double => {
+                // Anchor/alias must follow whitespace or ':'/'-'.
+                let prev_ok =
+                    i == 0 || content[..i].ends_with([' ', '\t', ':', '-', '[', '{', ',']);
+                if !prev_ok {
+                    continue;
+                }
+                let mut name = String::new();
+                while let Some(&(_, nc)) = chars.peek() {
+                    if nc.is_alphanumeric() || matches!(nc, '_' | '-') {
+                        name.push(nc);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if name.is_empty() {
+                    continue;
+                }
+                if c == '&' {
+                    if !anchors.contains(&name) && anchors.len() < MAX_STRUCTURED_NODES {
+                        anchors.push(name);
+                    }
+                } else if !anchors.contains(&name) {
+                    sink.error(
+                        DiagKind::UndefinedAlias,
+                        base + i,
+                        format!("alias '*{name}' has no matching anchor"),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_yaml_flow(content: &str, base: usize, sink: &mut DiagSink) {
+    let mut depth = 0i64;
+    let mut in_single = false;
+    let mut in_double = false;
+    for (i, c) in content.char_indices() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => break,
+            '[' | '{' if !in_single && !in_double => depth += 1,
+            ']' | '}' if !in_single && !in_double => {
+                depth -= 1;
+                if depth < 0 {
+                    sink.error(
+                        DiagKind::FlowImbalance,
+                        base + i,
+                        "flow collection closes more than it opens on this line",
+                    );
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Dispatch to the checker for `kind`.
+pub fn check_structured(text: &str, kind: StructuredKind) -> StructuredReport {
+    match kind {
+        StructuredKind::Json => validate_json(text),
+        StructuredKind::Xml => check_xml(text),
+        StructuredKind::Yaml => audit_yaml(text),
+    }
+}
+
+/// Guess the structured kind from content (first
+/// non-whitespace char / document markers). `None` when it
+/// does not look like any of the three.
+pub fn sniff_structured(text: &str) -> Option<StructuredKind> {
+    let t = text.trim_start_matches([' ', '\t', '\r', '\n', '\u{feff}']);
+    if t.starts_with('{') || t.starts_with('[') {
+        Some(StructuredKind::Json)
+    } else if t.starts_with('<') {
+        Some(StructuredKind::Xml)
+    } else if t.starts_with("---")
+        || t.lines()
+            .next()
+            .map(|l| split_yaml_key(l).is_some())
+            .unwrap_or(false)
+    {
+        Some(StructuredKind::Yaml)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_parses_and_renders() {
+        let v = parse_json(r#"{"b":[1,2.5e2,true,null,"x\n"],"a":{}}"#).unwrap();
+        assert_eq!(v.get("a"), Some(&JsonValue::Object(vec![])));
+        assert_eq!(v.node_count(), 8);
+        assert_eq!(v.depth(), 2);
+        assert_eq!(
+            format_json(r#"{"b":1,"a":2}"#, 2, true).unwrap(),
+            "{\n  \"a\": 2,\n  \"b\": 1\n}"
+        );
+        assert_eq!(
+            minify_json("{ \"a\" : [ 1 , 2 ] }", false).unwrap(),
+            "{\"a\":[1,2]}"
+        );
+        // Number lexemes survive.
+        assert_eq!(minify_json("[1.0,1e2,-0]", false).unwrap(), "[1.0,1e2,-0]");
+    }
+
+    #[test]
+    fn json_string_escapes_and_surrogates() {
+        let v = parse_json(r#""Aé😀""#).unwrap();
+        assert_eq!(v.as_str(), Some("Aé\u{1f600}"));
+        assert!(parse_json(r#""\ud800x""#).is_err());
+        assert!(parse_json(r#""\udc00""#).is_err());
+        assert!(parse_json(r#""\q""#).is_err());
+        assert!(parse_json("\"\u{01}\"").is_err());
+        assert!(parse_json(r#""unterminated"#).is_err());
+    }
+
+    #[test]
+    fn json_errors_have_positions() {
+        let report = validate_json("{\n  \"a\": 01\n}");
+        assert!(!report.valid);
+        let e = report.first_error().unwrap();
+        assert_eq!(e.line, 1);
+        assert!(e.message.contains("leading zero"));
+        assert!(!validate_json("[1,]").valid);
+        assert!(!validate_json("{'a':1}").valid);
+        assert!(!validate_json("tru").valid);
+        assert!(!validate_json("1 2").valid);
+        assert!(!validate_json("").valid);
+        assert!(!validate_json("[1.").valid);
+        assert!(!validate_json("[1e+]").valid);
+        assert!(validate_json("  [ true , null ] ").valid);
+    }
+
+    #[test]
+    fn json_duplicate_keys_warn_not_error() {
+        let report = validate_json(r#"{"a":{"b":1,"b":2},"a":3}"#);
+        assert!(report.valid);
+        assert_eq!(report.warning_count(), 2);
+        assert_eq!(report.stats.duplicate_keys, 2);
+        let v = parse_json(r#"{"a":1,"a":2}"#).unwrap();
+        assert_eq!(v.get("a").unwrap().as_f64(), Some(2.0));
+        assert_eq!(v.duplicate_key_paths(), vec!["$.a".to_string()]);
+    }
+
+    #[test]
+    fn json_hostile_inputs_capped() {
+        let deep = "[".repeat(500);
+        let report = validate_json(&deep);
+        assert!(!report.valid);
+        assert_eq!(report.first_error().unwrap().kind, DiagKind::TooDeep);
+        let big = format!("[{}]", "1,".repeat(MAX_STRUCTURED_BYTES));
+        assert!(!validate_json(&big).valid);
+        // Multibyte garbage never panics.
+        for s in ["é", "{\"é\":}", "[\"é\"", "\u{feff}{}"] {
+            let _ = validate_json(s);
+        }
+    }
+
+    #[test]
+    fn xml_well_formed_and_broken() {
+        assert!(
+            check_xml(r#"<?xml version="1.0"?><root a="1"><child/>text &amp; &#65;</root>"#).valid
+        );
+        assert!(check_xml("<a><!-- c --><![CDATA[<not>]]><?pi data?></a>").valid);
+        assert!(check_xml("<!DOCTYPE a [ <!ENTITY x 'y'> ]><a/>").valid);
+        let bad = check_xml("<a><b></a></b>");
+        assert!(!bad.valid);
+        assert!(bad
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == DiagKind::MismatchedTag));
+        assert!(!check_xml("<a>").valid);
+        assert!(!check_xml("<a/><b/>").valid);
+        assert!(!check_xml("text<a/>").valid);
+        assert!(!check_xml("<a x=1/>").valid);
+        assert!(!check_xml("<a x='1' x='2'/>").valid);
+        assert!(!check_xml("<a>&bogus;</a>").valid);
+        assert!(!check_xml("<a>&amp</a>").valid);
+        assert!(!check_xml("").valid);
+        assert!(!check_xml("<a><!-- -- --></a>").valid);
+        let report = check_xml("<root><a/><b x='1'/></root>");
+        assert_eq!(report.stats.nodes, 3);
+        assert_eq!(report.stats.keys, 1);
+        assert_eq!(report.stats.max_depth, 1);
+    }
+
+    #[test]
+    fn xml_hostile_inputs_capped() {
+        let deep = "<a>".repeat(500);
+        assert!(!check_xml(&deep).valid);
+        for s in [
+            "<",
+            "</",
+            "<a",
+            "<a x='",
+            "<!--",
+            "<![CDATA[",
+            "<?",
+            "<!DOCTYPE",
+            "&",
+            "<é/>",
+        ] {
+            let _ = check_xml(s);
+        }
+        assert!(check_xml("<é/>").valid);
+    }
+
+    #[test]
+    fn yaml_audit_clean_and_dirty() {
+        let clean = "name: crab\nitems:\n  - one\n  - two\nnested:\n  deep: true\n";
+        let report = audit_yaml(clean);
+        assert!(report.valid, "{:?}", report.diagnostics);
+        assert_eq!(report.warning_count(), 0);
+
+        let dup = audit_yaml("a: 1\na: 2\n");
+        assert!(dup.valid);
+        assert_eq!(dup.stats.duplicate_keys, 1);
+
+        assert!(!audit_yaml("a:\n\tb: 1\n").valid);
+        assert!(!audit_yaml("a: *missing\n").valid);
+        assert!(audit_yaml("a: &x 1\nb: *x\n").valid);
+        let nospace = audit_yaml("key:value\n");
+        assert_eq!(nospace.warning_count(), 1);
+        // URL values and times are not keys.
+        assert_eq!(audit_yaml("url: http://example.com\n").warning_count(), 0);
+        assert!(!audit_yaml("a: [1, 2}}\n").valid);
+        assert!(audit_yaml("---\na: 1\n---\nb: 2\n").valid);
+        // Dedent to unseen level.
+        assert!(!audit_yaml("a:\n    b: 1\n  c: 2\n").valid);
+    }
+
+    #[test]
+    fn yaml_hostile_inputs() {
+        for s in ["", ":", "- ", "a: 'unterminated", "\t\t", "é: ✓\n", "a: &"] {
+            let _ = audit_yaml(s);
+        }
+        let deep = (0..300)
+            .map(|i| format!("{}k{i}:\n", " ".repeat(i * 2)))
+            .collect::<String>();
+        assert!(!audit_yaml(&deep).valid);
+    }
+
+    #[test]
+    fn sniff_and_dispatch() {
+        assert_eq!(sniff_structured(" {\"a\":1}"), Some(StructuredKind::Json));
+        assert_eq!(sniff_structured("<a/>"), Some(StructuredKind::Xml));
+        assert_eq!(sniff_structured("a: 1\n"), Some(StructuredKind::Yaml));
+        assert_eq!(sniff_structured("just prose here"), None);
+        assert_eq!(
+            StructuredKind::from_name("YAML"),
+            Some(StructuredKind::Yaml)
+        );
+        assert_eq!(StructuredKind::from_name("toml"), None);
+        assert!(check_structured("[1]", StructuredKind::Json).valid);
+    }
+}

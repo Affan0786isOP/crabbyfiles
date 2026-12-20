@@ -11,14 +11,59 @@ listener + system-browser launch + exchange together;
 `SessionVault` holds the access token in memory, refreshes it
 proactively before each sync cycle, and persists the refresh
 token only in the OS keychain (`src/keychain.rs`).
-`protocol::ImapClient::authenticate_xoauth2` and
-`protocol::SmtpClient::authenticate_xoauth2` are wired into
-sync, send, APPEND, draft upload, and the IDLE watcher, and are
-mock-tested (including the error-challenge round trip and token
-scrubbing from errors).
+Token authentication negotiates per connection
+(`authenticate_token` in `protocol.rs`, mechanism planning in
+`src/sasl.rs`): OAUTHBEARER (RFC 7628) when the server
+advertises it, XOAUTH2 otherwise; SASL initial responses ride
+the AUTHENTICATE line only with SASL-IR (RFC 4959). Password
+sign-in prefers SCRAM-SHA-256 (RFC 7677; SCRAM-SHA-1 RFC 5802
+below PLAIN-over-TLS) whenever offered — password never sent,
+server signature always verified, no channel binding (`-PLUS`
+only servers refused honestly, never silently downgraded), no
+SASLprep normalization — and falls back to AUTHENTICATE PLAIN /
+CRAM-MD5 (RFC 2195) on LOGINDISABLED IMAP servers and
+CRAM-MD5-only SMTP servers. All of it is wired into sync, send,
+APPEND, draft upload, and the IDLE watcher, and mock-tested
+(including RFC 7677/5802 vectors, forged server signatures,
+error-challenge round trips and token scrubbing from errors).
 
-The account dialog shows the provider sign-in button with an
-honest label: it completes only when a client id is configured
+Shared vault (Leap-20): scope sets (`oauth::ScopeSet` mail /
+calendar / mail+calendar) let one grant serve both apps.
+`SessionVault::mint_calendar_token` mints Crabby Calendar
+CalDAV Bearer tokens from the same refresh token (cached
+separately in memory, rotation written back to the keychain);
+a mail-only grant surfaces `invalid_scope` as a re-sign-in
+request granting calendar access and keeps mail working.
+Crabby Calendar's own `oauth_vault` mirrors the mint/refresh
+for the standalone binary with the same keychain addressing
+(service `crabby-mail`, `<email>:oauth-refresh:<provider>`)
+and client-id env names (`CRABBY_OAUTH_CLIENT_ID_<PROVIDER>`
+shared, then `CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>`).
+Leap-21 shares the keychain backend itself: Calendar carries
+the identical backend (`crates/crabby-calendar/src/keychain.rs`,
+same Secret Service attributes / Credential Manager target /
+macOS generic-password service, duplicated because standalone
+apps stay standalone), reads Mail's entry directly, writes
+rotation back to it, and deletes it on `invalid_grant`;
+`CRABBY_CALENDAR_OAUTH_REFRESH_TOKEN` remains only as a
+session-only fallback when the keychain holds nothing.
+Google CalDAV scope is
+`https://www.googleapis.com/auth/calendar`; Microsoft
+calendar scope is the Graph scope
+`https://graph.microsoft.com/Calendars.ReadWrite` (Microsoft
+365 has no CalDAV endpoint) spent by Calendar's Graph client
+(`crates/crabby-calendar/src/graph.rs`: calendar listing,
+calendarView window read with paging, merge by Graph id,
+create/update/delete requests, 401/403/429 honesty; window
+re-read each sync, no delta token persisted yet, no live
+Microsoft account proof yet); Yahoo calendar minting refuses
+(no documented scope shipped).
+
+The account dialog shows two provider sign-in buttons
+(Leap-21): mail-only and combined mail + calendar, labelled
+from `oauth::sign_in_plan` so Microsoft says Graph, Yahoo's
+combined grant says unsupported, and neither promises what
+the provider cannot grant. They complete only when a client id is configured
 via `CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>` (e.g. a client the
 user registered themselves); without one, clicking explains
 exactly what is missing instead of faking a flow. Crabby ships
@@ -43,11 +88,11 @@ no embedded client id or secret.
    foundation TLS client (`oauth::token_exchange_body`; PKCE
    verifier instead of a client secret) and parses the response
    (`oauth::parse_token_response`).
-5. The account identity is verified by an IMAP XOAUTH2 login
+5. The account identity is verified by an IMAP token login (OAUTHBEARER/XOAUTH2)
    before anything is saved; a mismatch between the authorized
    account and the entered email is surfaced, not silently
    accepted.
-6. Sync/send then authenticate with XOAUTH2. Access tokens live
+6. Sync/send then authenticate with the negotiated token mechanism. Access tokens live
    in memory only and are refreshed proactively
    (`TokenSet::needs_refresh`, 2-minute margin). An
    `invalid_grant` refresh failure marks the account
@@ -78,8 +123,9 @@ no embedded client id or secret.
 
 - PKCE S256 always; `state` validated exactly; redirect is
   loopback-only (no custom URL scheme to hijack).
-- Scopes are mail-only (IMAP + SMTP submission); no profile,
-  contacts, or drive scopes.
+- Default scopes are mail-only (IMAP + SMTP submission); the
+  combined grant adds calendar scope only. No profile,
+  contacts, or drive scopes either way.
 - Tokens are redacted in `Debug`, scrubbed from protocol errors,
   and never written to the local JSON store (tested).
-- XOAUTH2 is refused on plaintext transports, same as passwords.
+- Token mechanisms are refused on plaintext transports, same as passwords.

@@ -20,13 +20,16 @@
 //! pure-model Settings page whose UI wiring is still pending, so
 //! the catalogue can never claim coverage it does not have.
 //!
-//! Wiring (integrator, not done here): declare
-//! `pub mod settings_control_applets;` in `lib.rs`, add a
-//! "Control Panel" entry that renders [`category_view`] /
-//! [`icon_view`] with [`layout_for`], route activation through
-//! [`plan_launch`] + confirmation, and persist [`UserState`]
-//! via its line-format `serialize`/`deserialize`. See
-//! `docs/CONTROL_PANEL_APPLETS.md`.
+//! Wiring (done in the shell): the catalogue renders as
+//! registry rows under Default Apps > Control Panel, activation
+//! routes through [`plan_launch`] carrying
+//! `requires_confirmation` + page + anchor into the shell's
+//! pending-confirm dialog (admin applets and Credential
+//! Manager) and anchor scroll/focus, and [`UserState`] persists
+//! in the settings file. The Category / Large icons / Small
+//! icons views ([`category_view`] / [`icon_view`] /
+//! [`layout_for`]) remain the layout model for a dedicated
+//! Control Panel surface. See `docs/CONTROL_PANEL_APPLETS.md`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -2802,5 +2805,26 @@ mod tests {
                 .count()
                 == 1
         );
+    }
+    #[test]
+    fn chunk3_catalogue_counts_and_confirmation_flags() {
+        let coverage = coverage();
+        assert_eq!(coverage.total, 61);
+        assert_eq!(coverage.available, 8);
+        assert_eq!(coverage.partial, 9);
+        assert_eq!(coverage.model_only, 44);
+        assert_eq!(coverage.not_implemented, 0);
+        assert_eq!(admin_applets().len(), 24);
+        // Every admin applet and Credential Manager requires
+        // confirmation; no other applet does.
+        for a in APPLETS {
+            let plan = plan_launch(a.id, &[]).unwrap();
+            assert_eq!(
+                plan.requires_confirmation,
+                a.admin || a.id == "credential-manager",
+                "{}",
+                a.id
+            );
+        }
     }
 }

@@ -13,9 +13,30 @@ use std::path::{Path, PathBuf};
 /// Read a whole text file with a hard size cap (hostile/oversized
 /// files are refused by name instead of being loaded unbounded).
 pub fn read_text_bounded(path: &Path, cap: u64) -> Result<String, String> {
-    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    // Refuse symlinks/non-regular files (a FIFO would block the
+    // open; a symlink could redirect a prefs/audit read), open
+    // nonblocking on unix, and saturate cap+1 so cap=u64::MAX
+    // cannot wrap to 0.
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "{} is not a regular file (symlinks refused)",
+            path.display()
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    let f = opts.open(path).map_err(|e| e.to_string())?;
+    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     let mut buf = Vec::new();
-    f.take(cap + 1)
+    f.take(cap.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
     if buf.len() as u64 > cap {
@@ -79,7 +100,24 @@ pub enum Locale {
 }
 impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
-        match s.to_ascii_lowercase().split(['-', '_']).next()? {
+        // "en", "en-US", "en_US.UTF-8" are locales; "en-", "en-!!"
+        // and other garbage are not.
+        let lower = s.to_ascii_lowercase();
+        let mut parts = lower.split(['-', '_']);
+        let lang = parts.next()?;
+        if lang.len() != 2 || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        for part in parts {
+            if part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'@'))
+            {
+                return None;
+            }
+        }
+        match lang {
             "en" => Some(Locale::En),
             "fr" => Some(Locale::Fr),
             "de" => Some(Locale::De),
@@ -207,9 +245,16 @@ impl Default for Prefs {
 }
 impl Prefs {
     pub fn to_text(&self) -> String {
+        // Only known theme tokens are ever written: a hostile theme
+        // string must not inject extra prefs lines (e.g. a second
+        // profile=/locale=) into the file.
+        let theme = match self.theme.as_str() {
+            "light" | "dark" | "glass" => self.theme.as_str(),
+            _ => "glass",
+        };
         format!(
             "theme={}\nprofile={}\nlocale={}\n",
-            self.theme,
+            theme,
             match self.profile {
                 Profile::All => "all",
                 Profile::Home => "home",
@@ -220,8 +265,15 @@ impl Prefs {
     }
     pub fn from_text(s: &str) -> Prefs {
         let mut p = Prefs::default();
+        // First occurrence wins: a duplicated key later in the file
+        // must not silently override the earlier value.
+        let mut seen: Vec<String> = Vec::new();
         for line in s.lines() {
             if let Some((k, v)) = line.split_once('=') {
+                if seen.iter().any(|x| x == k.trim()) {
+                    continue;
+                }
+                seen.push(k.trim().to_string());
                 match (k.trim(), v.trim()) {
                     ("theme", v @ ("light" | "dark" | "glass")) => p.theme = v.into(),
                     ("profile", "home") => p.profile = Profile::Home,
@@ -239,18 +291,7 @@ impl Prefs {
         p
     }
     pub fn path() -> Option<PathBuf> {
-        if let Ok(p) = std::env::var("CRABBY_FW_PREFS") {
-            return Some(PathBuf::from(p));
-        }
-        let base = std::env::var("XDG_CONFIG_HOME")
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| PathBuf::from(h).join(".config"))
-            })?;
-        Some(base.join("crabby-firewall").join("prefs.txt"))
+        config_file("CRABBY_FW_PREFS", "prefs.txt")
     }
     pub fn load() -> Prefs {
         Self::path()
@@ -265,6 +306,33 @@ impl Prefs {
         write_atomic(&path, &self.to_text())?;
         Ok(path)
     }
+}
+
+/// Config file path: explicit env override must be absolute, and
+/// a relative XDG_CONFIG_HOME / HOME is refused (per XDG spec a
+/// relative value is invalid and would write relative to cwd).
+fn config_file(env_key: &str, name: &str) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var(env_key) {
+        let p = PathBuf::from(p);
+        return p.is_absolute().then_some(p);
+    }
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".config"))
+        })?;
+    Some(base.join("crabby-firewall").join(name))
+}
+
+/// Where the GUI persists its hash-chained audit log.
+pub fn audit_path() -> Option<PathBuf> {
+    config_file("CRABBY_FW_AUDIT", "audit.txt")
 }
 
 // ------------------------------------------------------- audit persistence
@@ -296,6 +364,18 @@ fn unesc(s: &str) -> String {
     }
     out
 }
+/// Strict u64: digits only, no sign, no leading zeros.
+fn parse_u64_strict(s: &str) -> Option<u64> {
+    if s.is_empty()
+        || s.len() > 20
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 pub fn audit_to_text(entries: &[AuditEntry]) -> String {
     entries
         .iter()
@@ -308,8 +388,10 @@ pub fn audit_to_text(entries: &[AuditEntry]) -> String {
                 esc(&e.target),
                 esc(&e.outcome),
                 esc(&e.detail),
-                e.prev_hash.clone(),
-                e.hash.clone(),
+                // Hash fields are escaped too: a crafted hash with a
+                // tab/newline must not inject extra audit lines.
+                esc(&e.prev_hash),
+                esc(&e.hash),
             ]
             .join("\t")
         })
@@ -317,39 +399,136 @@ pub fn audit_to_text(entries: &[AuditEntry]) -> String {
         .join("\n")
 }
 pub fn audit_from_text(s: &str) -> Result<Vec<AuditEntry>, String> {
+    Ok(audit_from_text_checkpoint(s)?.0)
+}
+
+/// Checkpoint header line: `#checkpoint\t<dropped>\t<anchor_seq>\t<anchor_hash>`
+/// recording entries dropped by the retention cap, so a capped log
+/// still verifies from its anchor instead of "genesis".
+pub fn audit_to_text_checkpoint(
+    entries: &[AuditEntry],
+    dropped: u64,
+    anchor_seq: u64,
+    anchor_hash: &str,
+) -> String {
+    let body = audit_to_text(entries);
+    if dropped == 0 && anchor_seq == 0 {
+        body
+    } else if body.is_empty() {
+        format!("#checkpoint\t{dropped}\t{anchor_seq}\t{}", esc(anchor_hash))
+    } else {
+        format!(
+            "#checkpoint\t{dropped}\t{anchor_seq}\t{}\n{body}",
+            esc(anchor_hash)
+        )
+    }
+}
+
+pub fn audit_from_text_checkpoint(
+    s: &str,
+) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
+    let mut dropped = 0u64;
+    let mut anchor_seq = 0u64;
+    let mut anchor_hash = "genesis".to_string();
     let mut out = Vec::new();
     for (i, line) in s.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        if let Some(rest) = line.strip_prefix("#checkpoint\t") {
+            if i != 0 {
+                return Err("audit checkpoint must be the first line".into());
+            }
+            let f: Vec<&str> = rest.split('\t').collect();
+            if f.len() != 3 {
+                return Err("bad audit checkpoint line".into());
+            }
+            dropped = parse_u64_strict(f[0]).ok_or("bad checkpoint dropped")?;
+            anchor_seq = parse_u64_strict(f[1]).ok_or("bad checkpoint anchor seq")?;
+            // dropped counts exactly the entries before the anchor;
+            // disagreement means the checkpoint was tampered with.
+            if dropped != anchor_seq {
+                return Err("audit checkpoint dropped/anchor mismatch".into());
+            }
+            anchor_hash = unesc(f[2]);
+            if anchor_hash.is_empty() || anchor_hash.chars().count() > 128 {
+                return Err("bad checkpoint anchor hash".into());
+            }
+            continue;
+        }
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() != 9 {
             return Err(format!("audit line {}: {} fields, want 9", i + 1, f.len()));
         }
+        if out.len() >= crate::AUDIT_CAP {
+            return Err("audit log exceeds entry cap".into());
+        }
+        // Oversized fields are refused, not silently truncated
+        // (truncation would also break the hash chain confusingly).
+        let field = |raw: &str| -> Result<String, String> {
+            let v = unesc(raw);
+            if v.chars().count() > crate::AUDIT_FIELD_CAP {
+                return Err("audit field exceeds cap".into());
+            }
+            Ok(v)
+        };
+        let hash_field = |raw: &str| -> Result<String, String> {
+            let v = unesc(raw);
+            if v.is_empty() || v.chars().count() > 128 {
+                return Err("bad audit hash field".into());
+            }
+            Ok(v)
+        };
         out.push(AuditEntry {
-            seq: f[0].parse().map_err(|_| "bad seq")?,
-            unix: f[1].parse().map_err(|_| "bad unix")?,
-            actor: unesc(f[2]),
-            action: unesc(f[3]),
-            target: unesc(f[4]),
-            outcome: unesc(f[5]),
-            detail: unesc(f[6]),
-            prev_hash: f[7].into(),
-            hash: f[8].into(),
+            seq: parse_u64_strict(f[0]).ok_or("bad seq")?,
+            unix: parse_u64_strict(f[1]).ok_or("bad unix")?,
+            actor: field(f[2])?,
+            action: field(f[3])?,
+            target: field(f[4])?,
+            outcome: field(f[5])?,
+            detail: field(f[6])?,
+            prev_hash: hash_field(f[7])?,
+            hash: hash_field(f[8])?,
         });
     }
-    Ok(out)
+    Ok((out, dropped, anchor_seq, anchor_hash))
 }
 pub fn save_audit(path: &Path, entries: &[AuditEntry]) -> Result<(), String> {
     write_atomic(path, &audit_to_text(entries))
+}
+pub fn save_audit_checkpoint(
+    path: &Path,
+    entries: &[AuditEntry],
+    dropped: u64,
+    anchor_seq: u64,
+    anchor_hash: &str,
+) -> Result<(), String> {
+    write_atomic(
+        path,
+        &audit_to_text_checkpoint(entries, dropped, anchor_seq, anchor_hash),
+    )
 }
 /// Load and verify the hash chain (seq from 1, prev-hash linkage,
 /// recomputed entry hashes): a tampered, reordered, or mid-log-
 /// truncated file is refused instead of silently trusted. Tail
 /// truncation still needs an externally anchored head hash.
 pub fn load_audit(path: &Path) -> Result<Vec<AuditEntry>, String> {
-    let entries = audit_from_text(&read_text_bounded(path, 16 * 1024 * 1024)?)?;
-    let mut prev = "genesis".to_string();
+    Ok(load_audit_checkpoint(path)?.0)
+}
+
+/// Load + verify, returning (entries, dropped, anchor_seq, anchor_hash).
+/// Verification starts from the checkpoint anchor, so a capped log
+/// verifies without its dropped prefix.
+pub fn load_audit_checkpoint(
+    path: &Path,
+) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
+    let (entries, dropped, anchor_seq, anchor_hash) =
+        audit_from_text_checkpoint(&read_text_bounded(path, 16 * 1024 * 1024)?)?;
+    let mut prev = anchor_hash.clone();
     for (i, e) in entries.iter().enumerate() {
-        if e.seq != i as u64 + 1 {
-            return Err(format!("audit seq gap at entry {}", i + 1));
+        if Some(e.seq)
+            != anchor_seq
+                .checked_add(i as u64)
+                .and_then(|v| v.checked_add(1))
+        {
+            return Err(format!("audit seq gap at entry {}", e.seq));
         }
         if e.prev_hash != prev {
             return Err(format!("audit chain broken at seq {}", e.seq));
@@ -359,7 +538,7 @@ pub fn load_audit(path: &Path) -> Result<Vec<AuditEntry>, String> {
         }
         prev = e.hash.clone();
     }
-    Ok(entries)
+    Ok((entries, dropped, anchor_seq, anchor_hash))
 }
 
 // ---------------------------------------------------------------- log view
@@ -396,7 +575,9 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         let field = |k: &str| {
             line.split_whitespace()
                 .find_map(|w| w.strip_prefix(k))
-                .map(|v| v.to_string())
+                // Cap copied field length: one hostile token must not
+                // become a multi-megabyte "address".
+                .map(|v| v.chars().take(128).collect::<String>())
         };
         // ufw lines carry both IN= and OUT= (one empty): direction is
         // whichever interface field is non-empty, not mere presence.
@@ -418,13 +599,24 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
             src: field("SRC="),
             dst: field("DST="),
             proto: field("PROTO="),
-            spt: field("SPT=").and_then(|v| v.parse().ok()),
-            dpt: field("DPT=").and_then(|v| v.parse().ok()),
+            spt: field("SPT=").and_then(|v| parse_log_port(&v)),
+            dpt: field("DPT=").and_then(|v| parse_log_port(&v)),
             raw: line[..raw_end].to_string(),
         });
     }
     out
 }
+fn parse_log_port(v: &str) -> Option<u16> {
+    if v.is_empty()
+        || v.len() > 5
+        || !v.bytes().all(|b| b.is_ascii_digit())
+        || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 pub fn log_summary(events: &[LogEvent]) -> String {
     let blocked = events
         .iter()
@@ -535,6 +727,18 @@ pub fn analyze(snap: &Snapshot) -> Vec<String> {
         for w in r.warnings() {
             out.push(format!("{}: {w}", r.name));
         }
+    }
+    // Duplicate/shadowed/conflicting rules are exposure-relevant:
+    // analysis must not report a clean set while they exist.
+    for f in crate::analysis::analyze_rules(&snap.rules) {
+        out.push(format!("{}: {}", f.kind.label(), f.message));
+    }
+    if snap.rules.len() > crate::analysis::MAX_ANALYZE_RULES {
+        out.push(format!(
+            "only the first {} of {} rules were analysed for duplicates/conflicts",
+            crate::analysis::MAX_ANALYZE_RULES,
+            snap.rules.len()
+        ));
     }
     out
 }
@@ -658,5 +862,82 @@ mod tests {
             Backend::Ufw,
         );
         assert!(rule_a11y_label(&r, Locale::En).contains("Allow Inbound port 22"));
+    }
+
+    #[test]
+    fn read_text_bounded_refuses_symlink_fifo_and_cap_overflow() {
+        let dir = std::env::temp_dir().join(format!("crabby-fw-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("real.txt"), "hello").unwrap();
+        assert_eq!(read_text_bounded(&dir.join("real.txt"), u64::MAX).unwrap(), "hello");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("real.txt"), dir.join("link.txt")).unwrap();
+            assert!(read_text_bounded(&dir.join("link.txt"), 1024).is_err());
+            let fifo = dir.join("fifo");
+            if std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false) {
+                assert!(read_text_bounded(&fifo, 1024).is_err());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn prefs_to_text_cannot_inject_lines() {
+        let p = Prefs { theme: "glass\nprofile=public\nlocale=fr".into(), ..Prefs::default() };
+        let text = p.to_text();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert_eq!(Prefs::from_text(&text).profile, Profile::All);
+    }
+    #[test]
+    fn audit_checkpoint_roundtrip_verifies_from_anchor() {
+        let dir = std::env::temp_dir().join(format!("crabby-fw-ckpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.txt");
+        let mut e = AuditEntry {
+            seq: 10, unix: 42, actor: "a".into(), action: "firewall.status".into(),
+            target: "-".into(), outcome: "read".into(), detail: "x".into(),
+            prev_hash: "anchorhash".into(), hash: String::new(),
+        };
+        e.hash = crate::audit_hash(&e);
+        save_audit_checkpoint(&path, &[e.clone()], 9, 9, "anchorhash").unwrap();
+        let (entries, dropped, anchor_seq, anchor_hash) = load_audit_checkpoint(&path).unwrap();
+        assert_eq!(entries, vec![e]);
+        assert_eq!((dropped, anchor_seq, anchor_hash.as_str()), (9, 9, "anchorhash"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostile_audit_hash_injection_and_checkpoint() {
+        let e = AuditEntry {
+            seq: 1, unix: 42, actor: "a".into(), action: "x".into(), target: "-".into(),
+            outcome: "read".into(), detail: "d".into(),
+            prev_hash: "genesis\tx".into(), hash: "abc\n1\tforged".into(),
+        };
+        let text = audit_to_text(&[e.clone()]);
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert_eq!(audit_from_text(&text).unwrap(), vec![e]);
+        let ck = audit_to_text_checkpoint(&[], 9, 9, "anchor\nforged");
+        assert_eq!(ck.lines().count(), 1, "{ck:?}");
+        assert_eq!(audit_from_text_checkpoint(&ck).unwrap().3, "anchor\nforged");
+        // dropped/anchor disagreement is tampering, not a valid checkpoint.
+        assert!(audit_from_text_checkpoint("#checkpoint\t0\t9\tanchorhash").is_err());
+        assert!(audit_from_text_checkpoint("#checkpoint\t9\t0\tanchorhash").is_err());
+    }
+    #[test]
+    fn hostile_prefs_duplicates_locale_and_analyze_findings() {
+        let p = Prefs::from_text("profile=public\nprofile=home\ntheme=dark\ntheme=light\n");
+        assert_eq!(p.profile, Profile::Public, "duplicate prefs key silently overwrote");
+        assert_eq!(p.theme, "dark");
+        assert_eq!(Locale::parse("en-"), None);
+        assert_eq!(Locale::parse("en-!!"), None);
+        assert_eq!(Locale::parse("en_US.UTF-8"), Some(Locale::En));
+        let mut snap = demo_snapshot();
+        let mut dup = snap.rules[1].clone();
+        dup.id = "demo:dup".into();
+        dup.name = "Web server copy".into();
+        snap.rules.push(dup);
+        assert!(analyze(&snap).iter().any(|w| w.to_ascii_lowercase().contains("duplicate") || w.to_ascii_lowercase().contains("covered")), "{:?}", analyze(&snap));
     }
 }

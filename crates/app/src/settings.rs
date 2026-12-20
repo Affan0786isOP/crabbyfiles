@@ -261,6 +261,24 @@ pub(crate) fn session_path() -> PathBuf {
 
 /// Per-folder view state sidecar (sort spec + group-by + collapsed
 /// groups per folder), next to the session file.
+/// Address-bar history sidecar (core `AddressHistory` text
+/// form), next to the session/folder-views files.
+pub(crate) fn address_history_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CRABBY_ADDRESS_HISTORY_FILE") {
+        return PathBuf::from(path);
+    }
+    data_dir().join("address-history.txt")
+}
+
+/// Open-with association store sidecar (core
+/// `AssociationStore` text form), next to the session file.
+pub(crate) fn associations_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CRABBY_ASSOCIATIONS_FILE") {
+        return PathBuf::from(path);
+    }
+    data_dir().join("associations.txt")
+}
+
 pub(crate) fn folder_views_path() -> PathBuf {
     if let Some(path) = std::env::var_os("CRABBY_FOLDER_VIEWS_FILE") {
         return PathBuf::from(path);
@@ -3015,6 +3033,10 @@ impl App {
                 let mut lines: Vec<(String, bool)> = vec![(dlg.shell_status.clone(), true)];
                 lines.extend(explanation.into_iter().map(|l| (l, false)));
                 lines.push((i18n::t("settings.shell_headless"), false));
+                lines.push((
+                    crabby_core::shell_extension_summary(crabby_core::ShellOs::current()),
+                    false,
+                ));
                 self.draw_card_lines(p, text, info, &lines, 24.0, 20.0);
                 for (act, rect) in &acts {
                     match act {

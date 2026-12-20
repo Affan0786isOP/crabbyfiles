@@ -35,19 +35,30 @@ pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, RedactedNotification, Summary,
 };
 pub use banner::{Banner, BannerOutcome, BannerPolicy, BannerQueue};
-pub use dbus_server::{NotificationServer, OutgoingSignal, Reply as DBusReply};
+pub use dbus_server::{
+    classify_sender_identity, exe_slug, is_unique_sender_name, IdentityVerdict, NotificationServer,
+    OutgoingSignal, Reply as DBusReply, SenderCredentials,
+};
 pub use i18n::Locale;
 pub use model::{
     future_label, relative_label, seed_demo, AppPermission, Center, CloseReason, Delivery,
     FocusMode, Group, HistoryEntry, NewNotification, Notification, NotificationAction, PostOutcome,
     QuietHours, Source, Urgency,
 };
-pub use persist::{deserialize, load, save, serialize};
+pub use persist::{
+    acquire_store_lock, acquire_store_lock_with_timeout, deserialize, load, merge_centers, save,
+    serialize, store_entry_exists, store_fingerprint, store_lock_path, StoreFingerprint, StoreLock,
+    StoreSync, STORE_LOCK_TIMEOUT,
+};
 pub use platform_bridge::{all_bridges, BridgeInfo, BridgeStatus};
 pub use png::{encode_png_argb, encode_png_rgba};
-pub use post::{default_store_path, post_coalescing, post_to_store, store_summary_line, Poster};
+pub use post::{
+    default_store_path, default_store_path_from, post_coalescing, post_to_store,
+    post_to_store_with_offset, store_summary_line, store_summary_line_with_offset, Poster,
+};
 pub use schedule::{
-    days_label, days_tag, parse_days, weekday_minute_from_unix, FocusSchedule, ScheduleSet,
+    days_label, days_tag, discover_offset_min, parse_days, parse_offset_hhmm,
+    weekday_minute_from_unix, FocusSchedule, ScheduleSet,
 };
 
 /// Wall-clock Unix seconds.

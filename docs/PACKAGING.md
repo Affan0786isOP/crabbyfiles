@@ -8,13 +8,16 @@ zero-dependency; don't revive that claim in package descriptions.
 
 | Platform | Recipe | Status |
 |---|---|---|
-| Arch Linux (AUR) | `packaging/aur/PKGBUILD` + `.SRCINFO` | Ready to submit; not yet on the AUR (see below) |
+| Arch Linux (AUR) | `packaging/aur/PKGBUILD` + `.SRCINFO` | Recipe buildable locally; submission blocked (no v0.2.0 tag, no AUR account/SSH key, registration closed at last check 2026-12-14); not yet on the AUR (see below) |
 | Nix / NixOS | `flake.nix` + `packaging/nix/package.nix` | Working via flake; not yet in nixpkgs (see below) |
 | Linux (per-user) | `packaging/linux/install.sh` | Working; `--suite`/`--apps` selection |
-| Linux (portable zip) | `packaging/linux/package-zip.sh` | Core binary + LICENSE + README; prints the SHA256SUMS line |
-| Windows | `packaging/windows/crabbyfiles.iss` (Inno Setup) | Suite components (Full/Compact/Custom), unsigned |
+| Linux (portable zip) | `packaging/linux/package-zip.sh` | Planned v0.2.0 asset `crabbyfiles-linux-x86_64.zip` (x86_64, unpublished): core binary + LICENSE + README; prints the SHA256SUMS line |
+| Windows | `packaging/windows/crabbyfiles.iss` (Inno Setup) | Suite components (Full/Compact/Custom), unsigned; planned v0.2.0 `crabbyfiles-0.2.0-setup.exe` (x64) only if the full-installer run succeeds, unpublished |
+| Windows (portable zip) | `packaging/windows/package-zip.ps1` / `.sh` | Planned v0.2.0 asset `crabbyfiles-0.2.0-windows-x64.zip` (x64, unpublished): exe + `crabby_shell.dll` + LICENSE/README/docs, unsigned |
+| Windows (MSIX / Store) | `packaging/windows/msix/` | Prep only, not submitted: unsigned pack proof; needs Partner Center identity + real-Windows sideload smoke before any submission (see `packaging/windows/msix/README.md`) |
 | Windows (winget) | `packaging/windows/winget/` | Draft for 0.2.0 in `draft-0.2.0/` (placeholders, do not submit); needs a published setup.exe asset + hash (see there) |
 | macOS | `packaging/macos/make-app.sh` | Working, unsigned/unnotarized; `--suite` builds one `.app` per app |
+| macOS (portable zip) | `packaging/macos/package-zip.sh` | Planned v0.2.0 asset `crabbyfiles-macos-arm64.zip` (arm64 only, unpublished): `CrabbyFiles.app` + `INSTALL-MACOS.md` + LICENSE, unsigned/unnotarized |
 
 Signing status/blockers for every platform: `docs/SIGNING.md`
 (`tools/signing/check-signing-readiness.sh` for the live report).
@@ -208,8 +211,10 @@ installers and the distro ISO.
 Windows: Inno Setup suite installer in `packaging/windows/` (see
 `installer-notes.md` there) — Full (core + suite apps + tools),
 Compact (core only) or Custom per-app selection, Crabby Shell
-opt-in only, one Start Menu entry per selected app; builds are
-unsigned, SmartScreen will warn. Silent install/uninstall
+opt-in only, one Start Menu entry per selected visible app
+(`nodisplay` shell surfaces and headless agent tools get no Start
+Menu entry); builds are unsigned,
+SmartScreen will warn. Silent install/uninstall
 switches (`/TYPE`, `/COMPONENTS`, `/TASKS`) and the (not yet
 submitted) winget manifest plan, including what a suite-aware
 draft must decide, are documented in `installer-notes.md` and
@@ -222,5 +227,15 @@ unsigned `.app` per selected suite app (`package-zip.sh --suite`
 zips them as `crabby-suite-macos-<arch>.zip`); there is no signed
 `.pkg` with a component-choice page yet, so users drag the
 bundles they want to `/Applications` — see
-`packaging/macos/INSTALL-MACOS.md`. Release zips for all three
-OSes are on GitHub Releases.
+`packaging/macos/INSTALL-MACOS.md`. The v0.2.0 release zips for
+all three OSes (`crabbyfiles-0.2.0-windows-x64.zip`,
+`crabbyfiles-linux-x86_64.zip`, `crabbyfiles-macos-arm64.zip`,
+plus `crabbyfiles-0.2.0-setup.exe` only if the full-installer run
+succeeds) are planned, not yet published — latest published
+release is v0.1.3. When they publish on GitHub Releases, verify
+each download against its line in the release `SHA256SUMS.txt`
+before running it: `Get-FileHash .\<asset> -Algorithm SHA256` in
+PowerShell on Windows, `sha256sum <asset>` on Linux,
+`shasum -a 256 <asset>` on macOS. A mismatch means re-download,
+never run it; checksums are not code signing, and the builds stay
+unsigned (SmartScreen/Gatekeeper will warn).

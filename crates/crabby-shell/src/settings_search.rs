@@ -18,6 +18,28 @@
 
 use std::collections::BTreeSet;
 
+/// Hostile-input bounds for imported/hand-edited search settings.
+/// A settings file is not trusted just because it is local: it can
+/// arrive through a settings bundle, a synced profile, or an agent
+/// write, and every root/exclusion is consulted per indexed path.
+pub const MAX_INDEX_ROOTS: usize = 64;
+pub const MAX_INDEX_EXCLUSIONS: usize = 256;
+pub const MAX_INDEX_PATH_CHARS: usize = 1_024;
+pub const MAX_INDEX_LABEL_CHARS: usize = 128;
+pub const MAX_EXCLUSION_PATTERN_CHARS: usize = 512;
+pub const MAX_GLOB_PATTERN_CHARS: usize = 512;
+pub const MAX_GLOB_TEXT_CHARS: usize = 4_096;
+const MAX_SETTINGS_TEXT_LINES: usize = 4_096;
+const MAX_SETTINGS_LINE_CHARS: usize = 8_192;
+const MAX_FREE_TEXT_CHARS: usize = 512;
+
+fn bounded_text(v: &str, max_chars: usize) -> String {
+    v.trim().chars().take(max_chars).collect()
+}
+fn has_control(v: &str) -> bool {
+    v.chars().any(|c| c.is_control())
+}
+
 // ---------- shared helpers ----------
 
 /// Lexically normalize a path for comparison: trim, `\` -> `/`,
@@ -96,32 +118,99 @@ fn is_hidden_path(path: &str) -> bool {
 /// except `/`) and `**` (any run including `/`). Case-insensitive,
 /// because search exclusions are user-typed conveniences.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
+    // Bounded, iterative dynamic programming. The previous
+    // recursive matcher was exponential on patterns such as
+    // `*a*a*a*a*b` against a long run of `a`s (and recursed once
+    // per character), so one imported exclusion could hang every
+    // index classification. Oversized inputs never match: an
+    // exclusion that cannot be evaluated must not silently widen,
+    // and callers that need a privacy exclusion use a bounded
+    // pattern (sanitized settings enforce the same caps).
+    if pattern.chars().count() > MAX_GLOB_PATTERN_CHARS
+        || text.chars().count() > MAX_GLOB_TEXT_CHARS
+    {
+        return false;
+    }
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let t: Vec<char> = text.to_lowercase().chars().collect();
-    fn go(p: &[char], t: &[char]) -> bool {
-        if p.is_empty() {
-            return t.is_empty();
-        }
-        if p.starts_with(&['*', '*']) {
-            // `**/` may also match zero directories.
-            let rest = if p.get(2) == Some(&'/') {
-                &p[3..]
-            } else {
-                &p[2..]
-            };
-            return (0..=t.len()).any(|i| go(rest, &t[i..]));
-        }
-        if p[0] == '*' {
-            return (0..=t.len())
-                .take_while(|&i| i == 0 || t[i - 1] != '/')
-                .any(|i| go(&p[1..], &t[i..]));
-        }
-        if t.is_empty() || (p[0] == '?' && t[0] == '/') {
-            return false;
-        }
-        (p[0] == '?' || p[0] == t[0]) && go(&p[1..], &t[1..])
+    // Tokenize the pattern so `**` / `**/` are single units.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tok {
+        Lit(char),
+        AnyOne,      // `?`, never `/`
+        Star,        // `*`, never crosses `/`
+        GlobStar,    // `**`, crosses `/`
+        GlobStarDir, // `**/`, zero or more whole directories
     }
-    go(&p, &t)
+    let mut toks: Vec<Tok> = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        if p[i] == '*' && p.get(i + 1) == Some(&'*') {
+            if p.get(i + 2) == Some(&'/') {
+                toks.push(Tok::GlobStarDir);
+                i += 3;
+            } else {
+                toks.push(Tok::GlobStar);
+                i += 2;
+            }
+        } else if p[i] == '*' {
+            toks.push(Tok::Star);
+            i += 1;
+        } else if p[i] == '?' {
+            toks.push(Tok::AnyOne);
+            i += 1;
+        } else {
+            toks.push(Tok::Lit(p[i]));
+            i += 1;
+        }
+    }
+    // dp[j] = pattern prefix consumed so far matches t[..j].
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    for tok in toks {
+        let mut next = vec![false; t.len() + 1];
+        match tok {
+            Tok::Lit(c) => {
+                for j in 0..t.len() {
+                    next[j + 1] = dp[j] && t[j] == c;
+                }
+            }
+            Tok::AnyOne => {
+                for j in 0..t.len() {
+                    next[j + 1] = dp[j] && t[j] != '/';
+                }
+            }
+            Tok::Star => {
+                // Consume any run without `/`: reachable until
+                // the first separator after a reachable position.
+                let mut reachable = false;
+                for j in 0..=t.len() {
+                    reachable = dp[j] || (reachable && t[j - 1] != '/');
+                    next[j] = reachable;
+                    if j < t.len() && t[j] == '/' {
+                        reachable = false;
+                    }
+                }
+            }
+            Tok::GlobStar => {
+                let mut reachable = false;
+                for j in 0..=t.len() {
+                    reachable = reachable || dp[j];
+                    next[j] = reachable;
+                }
+            }
+            Tok::GlobStarDir => {
+                // Zero directories, or any run ending in `/`.
+                let mut reachable = false;
+                for j in 0..=t.len() {
+                    reachable = reachable || dp[j];
+                    next[j] = dp[j] || (reachable && j > 0 && t[j - 1] == '/');
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[t.len()]
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
@@ -143,22 +232,32 @@ fn esc(s: &str) -> String {
 }
 
 fn unesc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    // Decode percent-escapes as BYTES, then interpret the whole
+    // result as UTF-8. Decoding each byte as a `char` turned an
+    // imported `%C3%A9` into the two-character mojibake "Ã©"
+    // instead of "é", silently renaming roots/exclusions.
+    // Invalid escapes stay literal; invalid UTF-8 is replaced,
+    // never a panic, and control characters produced by escapes
+    // are dropped by the sanitizer's field checks.
     let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
             if let Ok(n) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(n as char);
+                out.push(n);
                 i += 3;
                 continue;
             }
         }
-        let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&s[i..i + ch_len]);
-        i += ch_len;
+        out.push(bytes[i]);
+        i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ---------- validation ----------
@@ -350,6 +449,9 @@ impl IndexSettings {
     pub fn add_root(&mut self, path: &str) -> bool {
         let root = IndexRoot::new(path);
         if root.path.is_empty()
+            || root.path.chars().count() > MAX_INDEX_PATH_CHARS
+            || has_control(&root.path)
+            || self.roots.len() >= MAX_INDEX_ROOTS
             || !(root.path.starts_with('/') || root.path == "~" || root.path.starts_with("~/"))
             || self.roots.iter().any(|r| r.path == root.path)
         {
@@ -368,7 +470,12 @@ impl IndexSettings {
 
     pub fn add_exclusion(&mut self, kind: ExclusionKind, pattern: &str) -> bool {
         let ex = Exclusion::new(kind, pattern);
-        if ex.pattern.is_empty() || self.exclusions.contains(&ex) {
+        if ex.pattern.is_empty()
+            || ex.pattern.chars().count() > MAX_EXCLUSION_PATTERN_CHARS
+            || has_control(&ex.pattern)
+            || self.exclusions.len() >= MAX_INDEX_EXCLUSIONS
+            || self.exclusions.contains(&ex)
+        {
             return false;
         }
         self.exclusions.push(ex);
@@ -389,12 +496,18 @@ impl IndexSettings {
             return IndexDecision::IndexDisabled;
         }
         let path = normalize_path(path);
-        if let Some(ex) = self.exclusions.iter().find(|e| e.matches(&path)) {
+        if let Some(ex) = self
+            .exclusions
+            .iter()
+            .take(MAX_INDEX_EXCLUSIONS)
+            .find(|e| e.matches(&path))
+        {
             return IndexDecision::Excluded(ex.pattern.clone());
         }
         let root = self
             .roots
             .iter()
+            .take(MAX_INDEX_ROOTS)
             .filter(|r| path_is_within(&path, &r.path))
             .max_by_key(|r| r.path.len());
         let Some(root) = root else {
@@ -1205,7 +1318,12 @@ impl SearchSettings {
         }
         if let Some(path) = path {
             if self.file_search.respect_exclusions
-                && self.index.exclusions.iter().any(|e| e.matches(path))
+                && self
+                    .index
+                    .exclusions
+                    .iter()
+                    .take(MAX_INDEX_EXCLUSIONS)
+                    .any(|e| e.matches(path))
             {
                 return deny("Path is in an excluded location");
             }
@@ -1214,6 +1332,7 @@ impl SearchSettings {
                     .index
                     .roots
                     .iter()
+                    .take(MAX_INDEX_ROOTS)
                     .any(|r| r.enabled && path_is_within(path, &r.path))
             {
                 return deny("Path is outside the indexed folders");
@@ -1264,8 +1383,20 @@ impl SearchSettings {
         }
 
         // Index roots / exclusions.
+        if self.index.roots.len() > MAX_INDEX_ROOTS {
+            err!(
+                "index.roots",
+                format!("At most {MAX_INDEX_ROOTS} index roots are supported"),
+            );
+        }
+        if self.index.exclusions.len() > MAX_INDEX_EXCLUSIONS {
+            err!(
+                "index.exclusions",
+                format!("At most {MAX_INDEX_EXCLUSIONS} exclusions are supported"),
+            );
+        }
         let mut seen = BTreeSet::new();
-        for root in &self.index.roots {
+        for root in self.index.roots.iter().take(MAX_INDEX_ROOTS) {
             if root.path.is_empty()
                 || !(root.path.starts_with('/') || root.path == "~" || root.path.starts_with("~/"))
             {
@@ -1287,9 +1418,14 @@ impl SearchSettings {
                 );
             }
             if root.enabled
-                && self.index.exclusions.iter().any(|e| {
-                    e.kind == ExclusionKind::Path && path_is_within(&root.path, &e.pattern)
-                })
+                && self
+                    .index
+                    .exclusions
+                    .iter()
+                    .take(MAX_INDEX_EXCLUSIONS)
+                    .any(|e| {
+                        e.kind == ExclusionKind::Path && path_is_within(&root.path, &e.pattern)
+                    })
             {
                 err!(
                     "index.roots",
@@ -1300,8 +1436,8 @@ impl SearchSettings {
                 );
             }
         }
-        for a in &self.index.roots {
-            for b in &self.index.roots {
+        for a in self.index.roots.iter().take(MAX_INDEX_ROOTS) {
+            for b in self.index.roots.iter().take(MAX_INDEX_ROOTS) {
                 if a.path != b.path && a.enabled && b.enabled && path_is_within(&a.path, &b.path) {
                     warn!(
                         "index.roots",
@@ -1630,11 +1766,19 @@ impl SearchSettings {
         self.version = self.version.max(1);
         let mut roots: Vec<IndexRoot> = Vec::new();
         for mut r in self.index.roots.drain(..) {
+            if roots.len() >= MAX_INDEX_ROOTS {
+                break;
+            }
             r.path = normalize_path(&r.path);
-            if r.path.is_empty() || roots.iter().any(|x: &IndexRoot| x.path == r.path) {
+            if r.path.is_empty()
+                || r.path.chars().count() > MAX_INDEX_PATH_CHARS
+                || has_control(&r.path)
+                || roots.iter().any(|x: &IndexRoot| x.path == r.path)
+            {
                 continue;
             }
-            if r.label.trim().is_empty() {
+            r.label = bounded_text(&r.label, MAX_INDEX_LABEL_CHARS);
+            if r.label.is_empty() || has_control(&r.label) {
                 r.label = IndexRoot::new(&r.path).label;
             }
             roots.push(r);
@@ -1642,8 +1786,15 @@ impl SearchSettings {
         self.index.roots = roots;
         let mut exclusions: Vec<Exclusion> = Vec::new();
         for e in self.index.exclusions.drain(..) {
+            if exclusions.len() >= MAX_INDEX_EXCLUSIONS {
+                break;
+            }
             let e = Exclusion::new(e.kind, &e.pattern);
-            if !e.pattern.is_empty() && !exclusions.contains(&e) {
+            if !e.pattern.is_empty()
+                && e.pattern.chars().count() <= MAX_EXCLUSION_PATTERN_CHARS
+                && !has_control(&e.pattern)
+                && !exclusions.contains(&e)
+            {
                 exclusions.push(e);
             }
         }
@@ -1652,6 +1803,15 @@ impl SearchSettings {
         self.index.cpu_limit_pct = self.index.cpu_limit_pct.clamp(5, 100);
         self.index.rebuild_interval_days = self.index.rebuild_interval_days.min(365);
 
+        self.semantic.embedding_model =
+            bounded_text(&self.semantic.embedding_model, MAX_FREE_TEXT_CHARS);
+        if has_control(&self.semantic.embedding_model) {
+            self.semantic.embedding_model.clear();
+        }
+        self.web.custom_endpoint = bounded_text(&self.web.custom_endpoint, MAX_FREE_TEXT_CHARS);
+        if has_control(&self.web.custom_endpoint) {
+            self.web.custom_endpoint.clear();
+        }
         self.semantic.min_similarity_permille = self.semantic.min_similarity_permille.min(1000);
         self.semantic.max_results = self.semantic.max_results.clamp(1, 500);
         if self.semantic.embedding_model.trim().is_empty() {
@@ -1911,7 +2071,7 @@ impl SearchSettings {
         };
         kv("version", self.version.to_string());
         kv("index.enabled", self.index.enabled.to_string());
-        for r in &self.index.roots {
+        for r in self.index.roots.iter().take(MAX_INDEX_ROOTS) {
             kv(
                 "index.root",
                 format!(
@@ -1924,7 +2084,7 @@ impl SearchSettings {
                 ),
             );
         }
-        for e in &self.index.exclusions {
+        for e in self.index.exclusions.iter().take(MAX_INDEX_EXCLUSIONS) {
             kv(
                 "index.exclusion",
                 format!("{}:{}", e.kind.as_str(), esc(&e.pattern)),
@@ -2146,7 +2306,10 @@ impl SearchSettings {
         let mut exclusions: Vec<Exclusion> = Vec::new();
         let mut saw_roots = false;
         let mut saw_exclusions = false;
-        for line in text.lines() {
+        for line in text.lines().take(MAX_SETTINGS_TEXT_LINES) {
+            if line.chars().count() > MAX_SETTINGS_LINE_CHARS {
+                continue;
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -2177,14 +2340,18 @@ impl SearchSettings {
                         root.enabled = f.get(2).and_then(|x| parse_bool(x)).unwrap_or(true);
                         root.recursive = f.get(3).and_then(|x| parse_bool(x)).unwrap_or(true);
                         root.index_content = f.get(4).and_then(|x| parse_bool(x)).unwrap_or(true);
-                        roots.push(root);
+                        if roots.len() < MAX_INDEX_ROOTS {
+                            roots.push(root);
+                        }
                     }
                 }
                 "index.exclusion" => {
                     saw_exclusions = true;
                     if let Some((kind, pattern)) = v.split_once(':') {
                         if let Some(kind) = ExclusionKind::from_str(kind) {
-                            exclusions.push(Exclusion::new(kind, &unesc(pattern)));
+                            if exclusions.len() < MAX_INDEX_EXCLUSIONS {
+                                exclusions.push(Exclusion::new(kind, &unesc(pattern)));
+                            }
                         }
                     }
                 }
@@ -2870,5 +3037,380 @@ mod tests {
         );
         assert!(bad.audit.enabled); // forced on while agent is on
         assert!(bad.is_valid(), "issues: {:?}", bad.validate());
+    }
+}
+
+// ---------------------------------------------------------------------
+// Backend executor: apply search/index settings to the host indexer
+// ---------------------------------------------------------------------
+//
+// Linux: GNOME Tracker (tracker-miner-fs user service via
+// `systemctl --user`, org.freedesktop.Tracker3.Miner.Files
+// gsettings with read-back). Windows: the HKCU Search web-results
+// switch; the Windows Search service itself is admin and refused.
+// macOS: Spotlight indexing is admin (`mdutil`) and refused, with
+// a real status read (`mdutil -s /`) available separately.
+// Crabby's own index/semantic/history settings are applied by
+// Crabby Search itself; those legs say so instead of pretending
+// the host indexer honours them.
+
+use crate::settings_backends::{valid_host_path, CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+/// GVariant string-array text for Tracker directory keys, or `None`
+/// if any entry is unsafe (quote/control) or not absolute. `~/...`
+/// roots are expanded against `home` first.
+pub fn tracker_dirs_value(paths: &[String], home: &str) -> Option<String> {
+    let mut out = Vec::new();
+    for p in paths {
+        let expanded = if let Some(rest) = p.strip_prefix("~/") {
+            format!("{home}/{rest}")
+        } else if p == "~" {
+            home.to_string()
+        } else {
+            p.clone()
+        };
+        if !valid_host_path(&expanded) {
+            return None;
+        }
+        out.push(format!("'{expanded}'"));
+    }
+    Some(format!("[{}]", out.join(", ")))
+}
+
+pub fn apply_search_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &SearchSettings,
+    home: &str,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            let verb = if s.index.enabled { "enable" } else { "disable" };
+            a.command_any(
+                runner,
+                "host indexer service",
+                &[
+                    &[
+                        "systemctl",
+                        "--user",
+                        verb,
+                        "--now",
+                        "tracker-miner-fs-3.service",
+                    ],
+                    &[
+                        "systemctl",
+                        "--user",
+                        verb,
+                        "--now",
+                        "tracker-miner-fs.service",
+                    ],
+                ],
+            );
+            let schema = "org.freedesktop.Tracker3.Miner.Files";
+            let recursive: Vec<String> = s
+                .index
+                .roots
+                .iter()
+                .filter(|r| r.enabled && r.recursive)
+                .map(|r| r.path.clone())
+                .collect();
+            match tracker_dirs_value(&recursive, home) {
+                Some(v) => a.gsettings(
+                    runner,
+                    "indexed directories",
+                    schema,
+                    "index-recursive-directories",
+                    &v,
+                ),
+                None => a.leg_refused(
+                    "indexed directories",
+                    "a root path is not absolute/safe for Tracker",
+                ),
+            }
+            let single: Vec<String> = s
+                .index
+                .roots
+                .iter()
+                .filter(|r| r.enabled && !r.recursive)
+                .map(|r| r.path.clone())
+                .collect();
+            if !single.is_empty() {
+                match tracker_dirs_value(&single, home) {
+                    Some(v) => a.gsettings(
+                        runner,
+                        "single indexed directories",
+                        schema,
+                        "index-single-directories",
+                        &v,
+                    ),
+                    None => a.leg_refused(
+                        "single indexed directories",
+                        "a root path is not absolute/safe for Tracker",
+                    ),
+                }
+            }
+            let ignored_dirs: Vec<String> = s
+                .index
+                .exclusions
+                .iter()
+                .filter(|e| e.kind == ExclusionKind::Path)
+                .map(|e| e.pattern.clone())
+                .collect();
+            if !ignored_dirs.is_empty() {
+                match tracker_dirs_value(&ignored_dirs, home) {
+                    Some(v) => a.gsettings(
+                        runner,
+                        "ignored directories",
+                        schema,
+                        "ignored-directories",
+                        &v,
+                    ),
+                    None => a.leg_refused(
+                        "ignored directories",
+                        "an exclusion path is not absolute/safe for Tracker",
+                    ),
+                }
+            }
+            let ignored_names: Vec<String> = s
+                .index
+                .exclusions
+                .iter()
+                .filter(|e| matches!(e.kind, ExclusionKind::Name | ExclusionKind::Glob))
+                .map(|e| e.pattern.clone())
+                .filter(|p| {
+                    !p.is_empty()
+                        && p.len() <= 128
+                        && !p.chars().any(|c| c.is_control() || c == '\'')
+                })
+                .collect();
+            if !ignored_names.is_empty() {
+                let v = format!(
+                    "[{}]",
+                    ignored_names
+                        .iter()
+                        .map(|p| format!("'{p}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                a.gsettings(runner, "ignored file patterns", schema, "ignored-files", &v);
+            }
+            a.gsettings_bool(
+                runner,
+                "index hidden files",
+                schema,
+                "index-hidden-files",
+                s.index.include_hidden,
+            );
+            a.leg_refused(
+                "indexer CPU/idle/AC limits",
+                "Tracker has no stock CPU-budget setting; Crabby indexer honours them",
+            );
+            a.leg_refused(
+                "semantic / web / history search",
+                "applied by Crabby Search itself; no host indexer equivalent",
+            );
+        }
+        OsKind::Windows => {
+            a.reg_dword(
+                runner,
+                "web results in Windows Search",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search",
+                "BingSearchEnabled",
+                u32::from(s.web.enabled),
+            );
+            a.reg_dword(
+                runner,
+                "search highlights",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\SearchSettings",
+                "IsDynamicSearchBoxEnabled",
+                u32::from(s.web.search_suggestions),
+            );
+            a.leg_refused(
+                "index enabled / roots / exclusions",
+                "Windows Search service + crawl scope are administrator settings",
+            );
+            a.leg_refused(
+                "semantic / history search",
+                "applied by Crabby Search itself; no host equivalent",
+            );
+        }
+        OsKind::MacOs => {
+            a.leg_refused(
+                "Spotlight indexing",
+                "mdutil indexing changes need administrator",
+            );
+            a.leg_refused(
+                "semantic / web / history search",
+                "applied by Crabby Search itself; no host equivalent",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "search settings",
+                "no host indexer backend known for this OS",
+            );
+        }
+    }
+    a.finish("Search")
+}
+
+/// Real host-indexer status read. `None` = the tool did not answer;
+/// never a fabricated state.
+pub fn read_host_indexer_status(runner: &dyn CommandRunner, os: OsKind) -> Option<String> {
+    let argv: &[&str] = match os {
+        OsKind::Linux => &["tracker3", "status"],
+        OsKind::MacOs => &["mdutil", "-s", "/"],
+        OsKind::Windows | OsKind::Other => return None,
+    };
+    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    match runner.run(&owned) {
+        Ok(out) if out.success && !out.stdout.trim().is_empty() => Some(
+            out.stdout
+                .trim()
+                .lines()
+                .take(4)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn tracker_dirs_expand_and_validate() {
+        assert_eq!(
+            tracker_dirs_value(&["~/Documents".into(), "/srv/media".into()], "/home/ros")
+                .as_deref(),
+            Some("['/home/ros/Documents', '/srv/media']")
+        );
+        assert_eq!(tracker_dirs_value(&["relative".into()], "/home/ros"), None);
+        assert_eq!(tracker_dirs_value(&["/tmp/it's".into()], "/home/ros"), None);
+        assert_eq!(tracker_dirs_value(&[], "/home/ros").as_deref(), Some("[]"));
+    }
+
+    #[test]
+    fn linux_search_legs() {
+        let s = SearchSettings::default();
+        let probe = apply_search_with(&MockRunner::new(), OsKind::Linux, &s, "/home/ros");
+        assert!(probe
+            .attempted
+            .iter()
+            .any(|a| a[0] == "systemctl" && a.contains(&"--user".to_string())));
+        let mut mock = MockRunner::new().on(
+            &[
+                "systemctl",
+                "--user",
+                "enable",
+                "--now",
+                "tracker-miner-fs-3.service",
+            ],
+            CommandOutput::ok(""),
+        );
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[0] == "gsettings" && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_search_with(&mock, OsKind::Linux, &s, "/home/ros");
+        assert_eq!(out.status, HostStatus::Partial, "{}", out.message);
+        assert!(out.applied_legs >= 4, "{}", out.message);
+    }
+
+    #[test]
+    fn windows_mac_search_and_status_read() {
+        let s = SearchSettings::default();
+        let out = apply_search_with(&MockRunner::new(), OsKind::Windows, &s, "C:\\Users\\ros");
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out.message.contains("administrator"), "{}", out.message);
+        let out = apply_search_with(&MockRunner::new(), OsKind::MacOs, &s, "/Users/ros");
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+
+        let mock = MockRunner::new().on(
+            &["mdutil", "-s", "/"],
+            CommandOutput::ok("/:\n\tIndexing enabled.\n"),
+        );
+        assert!(read_host_indexer_status(&mock, OsKind::MacOs)
+            .unwrap()
+            .contains("Indexing enabled"));
+        assert_eq!(
+            read_host_indexer_status(&MockRunner::new(), OsKind::Linux),
+            None
+        );
+        assert_eq!(read_host_indexer_status(&mock, OsKind::Windows), None);
+    }
+
+    #[test]
+    fn glob_is_polynomial_and_bounded_not_exponential() {
+        // The classic catastrophic pattern: recursive matching
+        // took exponential time here; DP returns immediately.
+        assert!(!glob_match("*a*a*a*a*a*a*a*a*b", &"a".repeat(2_000)));
+        assert!(glob_match("*a*a*a*b", &format!("{}b", "a".repeat(500))));
+        assert!(!glob_match(&"*".repeat(MAX_GLOB_PATTERN_CHARS + 1), "x"));
+        assert!(!glob_match("*", &"x".repeat(MAX_GLOB_TEXT_CHARS + 1)));
+        // Semantics preserved: `*` stays in one segment, `**/`
+        // may match zero directories, `?` never matches `/`.
+        assert!(glob_match("**/build/**", "build/x.o"));
+        assert!(glob_match("a/**/b", "a/b"));
+        assert!(glob_match("a/**/b", "a/x/y/b"));
+        assert!(!glob_match("a/*/b", "a/x/y/b"));
+        assert!(!glob_match("a?b", "a/b"));
+        assert!(glob_match("**", "a/b/c"));
+    }
+
+    #[test]
+    fn parse_and_sanitize_cap_hostile_settings() {
+        let mut text = String::new();
+        for i in 0..500 {
+            text.push_str(&format!(
+                "index.root=/data/root{i}|Root {i}|true|true|true\n"
+            ));
+            text.push_str(&format!("index.exclusion=glob:*secret{i}*\n"));
+        }
+        text.push_str("semantic.embedding_model=%C3%A9mbed\n");
+        let parsed = SearchSettings::parse(&text);
+        assert_eq!(parsed.index.roots.len(), MAX_INDEX_ROOTS);
+        assert_eq!(parsed.index.exclusions.len(), MAX_INDEX_EXCLUSIONS);
+        // Percent-escaped UTF-8 decodes as UTF-8, not mojibake.
+        assert_eq!(parsed.semantic.embedding_model, "\u{e9}mbed");
+        // Hand-built oversized state is capped by sanitized(),
+        // and over-long / control-bearing fields are dropped.
+        let mut s = SearchSettings::default();
+        s.index.roots = (0..500)
+            .map(|i| IndexRoot::new(&format!("/r{i}")))
+            .collect();
+        s.index
+            .roots
+            .push(IndexRoot::new(&format!("/{}", "x".repeat(2_000))));
+        s.index.exclusions = (0..500)
+            .map(|i| Exclusion::new(ExclusionKind::Name, &format!("n{i}")))
+            .collect();
+        let s = s.sanitized();
+        assert_eq!(s.index.roots.len(), MAX_INDEX_ROOTS);
+        assert_eq!(s.index.exclusions.len(), MAX_INDEX_EXCLUSIONS);
+        assert!(!s
+            .validate()
+            .iter()
+            .any(|i| i.field == "index.roots" && i.message.contains("At most")));
+        let mut idx = IndexSettings::default();
+        assert!(!idx.add_exclusion(
+            ExclusionKind::Glob,
+            &"*".repeat(MAX_EXCLUSION_PATTERN_CHARS + 1)
+        ));
     }
 }

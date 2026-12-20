@@ -324,9 +324,7 @@ impl IndexedFilesProvider {
             }
         }
         body.push(
-            "Opening from the overlay needs Crabby Shell / CrabbyFiles integration; \
-             Enter explains instead of opening for now."
-                .to_string(),
+            "Enter opens this (folders in CrabbyFiles; files in their default app).".to_string(),
         );
         SearchItem {
             id: format!("files:{}", path.display()),

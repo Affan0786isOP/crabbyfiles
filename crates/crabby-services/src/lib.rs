@@ -249,7 +249,10 @@ fn systemd_state(active: &str, sub: &str) -> ServiceState {
         ("deactivating", _) => ServiceState::Stopping,
         ("active", "running") => ServiceState::Running,
         ("active", "exited") => ServiceState::Exited,
-        ("active", _) => ServiceState::Running,
+        // Any other sub-state under `active` is not a shape
+        // systemctl emits for a service; claiming Running
+        // would be a false-ready verdict on hostile output.
+        ("active", _) => ServiceState::Unknown,
         ("inactive", _) => ServiceState::Stopped,
         _ => ServiceState::Unknown,
     }
@@ -259,8 +262,12 @@ fn systemd_state(active: &str, sub: &str) -> ServiceState {
 /// Columns: UNIT LOAD ACTIVE SUB DESCRIPTION... Failed units are
 /// prefixed with a bullet glyph, which is stripped.
 pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
-    let mut out = Vec::new();
-    for line in text.lines() {
+    // Bounded, validated, sanitised, de-duplicated: hostile output
+    // must not inject path-shaped ids, terminal escapes/bidi in
+    // descriptions, or a second row spoofing an earlier unit.
+    let mut out: Vec<Service> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for line in text.lines().take(8192) {
         let line = line.trim().trim_start_matches('●').trim();
         if line.is_empty() {
             continue;
@@ -283,15 +290,29 @@ pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
             }
         }
         let _ = parts.next();
-        if fields.len() < 4 || !fields[0].contains('.') {
+        if fields.len() < 4
+            || !fields[0].contains('.')
+            || validate_service_id(fields[0]).is_err()
+            || !seen.insert(fields[0].to_string())
+        {
             continue;
         }
         let mut svc = Service::new(fields[0], Backend::Systemd);
-        svc.load_state = fields[1].to_string();
-        svc.active_state = fields[2].to_string();
-        svc.sub_state = fields[3].to_string();
+        svc.load_state = bundle::sanitize_text(fields[1], 64);
+        svc.active_state = bundle::sanitize_text(fields[2], 64);
+        svc.sub_state = bundle::sanitize_text(fields[3], 64);
         svc.state = systemd_state(fields[2], fields[3]);
-        svc.description = rest.trim().to_string();
+        // An unloaded/masked/error unit cannot be running:
+        // contradictory columns are Unknown, never Running.
+        if fields[1] != "loaded"
+            && matches!(
+                svc.state,
+                ServiceState::Running | ServiceState::Exited | ServiceState::Starting
+            )
+        {
+            svc.state = ServiceState::Unknown;
+        }
+        svc.description = bundle::sanitize_text(rest.trim(), 300);
         out.push(svc);
     }
     out
@@ -311,11 +332,13 @@ fn parse_startup(word: &str) -> Startup {
 /// Columns: UNIT FILE STATE [PRESET]. Returns unit -> startup.
 pub fn parse_unit_files(text: &str) -> HashMap<String, Startup> {
     let mut map = HashMap::new();
-    for line in text.lines() {
+    for line in text.lines().take(8192) {
         let mut it = line.split_whitespace();
         if let (Some(unit), Some(state)) = (it.next(), it.next()) {
-            if unit.contains('.') {
-                map.insert(unit.to_string(), parse_startup(state));
+            if unit.contains('.') && validate_service_id(unit).is_ok() && map.len() < 8192 {
+                // First wins: a duplicate line must not flip startup.
+                map.entry(unit.to_string())
+                    .or_insert_with(|| parse_startup(state));
             }
         }
     }
@@ -331,9 +354,10 @@ pub fn merge_unit_files(services: &mut Vec<Service>, files: &HashMap<String, Sta
             svc.startup = *startup;
         }
     }
-    let known: std::collections::HashSet<String> = services.iter().map(|s| s.id.clone()).collect();
+    let mut known: std::collections::HashSet<String> =
+        services.iter().map(|s| s.id.clone()).collect();
     for (unit, startup) in files {
-        if !known.contains(unit) && unit.ends_with(".service") && !unit.contains('@') {
+        if known.insert(unit.clone()) && unit.ends_with(".service") && !unit.contains('@') {
             let mut svc = Service::new(unit, Backend::Systemd);
             svc.state = ServiceState::Stopped;
             svc.startup = *startup;
@@ -348,67 +372,54 @@ pub fn merge_unit_files(services: &mut Vec<Service>, files: &HashMap<String, Sta
 /// Parse `systemctl show <unit>` key=value output.
 pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
     let mut d = ServiceDetail::default();
-    for line in text.lines() {
+    // First occurrence wins for scalars (systemctl show emits each
+    // key once; a duplicate is spoofing), values sanitised/capped,
+    // dependency ids validated and de-duplicated.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for line in text.lines().take(8192) {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
+        if !seen.insert(key) {
+            continue;
+        }
         let value = value.trim();
+        let clean = |cap: usize| bundle::sanitize_text(value, cap);
+        let deps = |value: &str| -> Vec<String> {
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            value
+                .split_whitespace()
+                .filter(|v| v.contains('.') && validate_service_id(v).is_ok() && seen.insert(v))
+                .take(256)
+                .map(str::to_string)
+                .collect()
+        };
         match key {
-            "Id" => d.id = value.into(),
-            "Description" => d.description = value.into(),
-            "LoadState" => d.load_state = value.into(),
-            "ActiveState" => d.active_state = value.into(),
-            "SubState" => d.sub_state = value.into(),
-            "UnitFileState" => d.unit_file_state = value.into(),
-            "MainPID" => d.main_pid = value.parse().ok().filter(|p| *p != 0),
-            "FragmentPath" => d.fragment_path = value.into(),
-            "User" => d.user = value.into(),
-            "Result" => d.result = value.into(),
+            "Id" => d.id = clean(255),
+            "Description" => d.description = clean(300),
+            "LoadState" => d.load_state = clean(64),
+            "ActiveState" => d.active_state = clean(64),
+            "SubState" => d.sub_state = clean(64),
+            "UnitFileState" => d.unit_file_state = clean(64),
+            "MainPID" => {
+                d.main_pid = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|p| *p != 0 && *p <= i32::MAX as u32)
+            }
+            "FragmentPath" => d.fragment_path = clean(1024),
+            "User" => d.user = clean(64),
+            "Result" => d.result = clean(64),
             "NRestarts" => d.n_restarts = value.parse().ok(),
             "MemoryCurrent" => d.memory_current = value.parse().ok(),
             "TasksCurrent" => d.tasks_current = value.parse().ok(),
-            "ActiveEnterTimestamp" => d.active_since = value.into(),
+            "ActiveEnterTimestamp" => d.active_since = clean(128),
             "ExecStart" => d.exec_start = parse_exec_start(value),
-            "Requires" => {
-                d.requires = value
-                    .split_whitespace()
-                    .filter(|s| s.len() <= 255)
-                    .take(256)
-                    .map(str::to_string)
-                    .collect()
-            }
-            "Wants" => {
-                d.wants = value
-                    .split_whitespace()
-                    .filter(|s| s.len() <= 255)
-                    .take(256)
-                    .map(str::to_string)
-                    .collect()
-            }
-            "After" => {
-                d.after = value
-                    .split_whitespace()
-                    .filter(|s| s.len() <= 255)
-                    .take(256)
-                    .map(str::to_string)
-                    .collect()
-            }
-            "Before" => {
-                d.before = value
-                    .split_whitespace()
-                    .filter(|s| s.len() <= 255)
-                    .take(256)
-                    .map(str::to_string)
-                    .collect()
-            }
-            "Conflicts" => {
-                d.conflicts = value
-                    .split_whitespace()
-                    .filter(|s| s.len() <= 255)
-                    .take(256)
-                    .map(str::to_string)
-                    .collect()
-            }
+            "Requires" => d.requires = deps(value),
+            "Wants" => d.wants = deps(value),
+            "After" => d.after = deps(value),
+            "Before" => d.before = deps(value),
+            "Conflicts" => d.conflicts = deps(value),
             _ => {}
         }
     }
@@ -436,10 +447,14 @@ fn parse_exec_start(value: &str) -> String {
 /// Unknown: probing every script with `status` is slow and several
 /// scripts do not implement it.
 pub fn services_from_initd(names: &[String]) -> Vec<Service> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     names
         .iter()
+        .take(4096)
         .filter(|n| {
             !n.starts_with('.')
+                && validate_service_id(n).is_ok()
+                && seen.insert(n.as_str())
                 && !matches!(
                     n.as_str(),
                     "README" | "skeleton" | "rc" | "rcS" | "functions" | "halt" | "reboot"
@@ -458,34 +473,54 @@ pub fn services_from_initd(names: &[String]) -> Vec<Service> {
 /// Parse `sc.exe query type= service state= all` blocks:
 /// SERVICE_NAME / DISPLAY_NAME / STATE : 4  RUNNING ...
 pub fn parse_sc_query(text: &str) -> Vec<Service> {
+    // Bounded/sanitised/de-duplicated; state from the numeric code
+    // (or an exact state word), never a substring search that a
+    // trailing "(not RUNNING)" could spoof.
     let mut out: Vec<Service> = Vec::new();
-    for line in text.lines() {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut current_live = false;
+    // First DISPLAY_NAME/STATE per block wins (sc.exe emits
+    // each once); a duplicate must not flip the verdict.
+    let mut seen_display = false;
+    let mut seen_state = false;
+    for line in text.lines().take(32768) {
         let line = line.trim();
         if let Some(name) = line.strip_prefix("SERVICE_NAME:") {
-            out.push(Service::new(name.trim(), Backend::WindowsScm));
+            seen_display = false;
+            seen_state = false;
+            let name = bundle::sanitize_text(name.trim(), 255);
+            current_live = !name.is_empty()
+                && validate_service_id(&name).is_ok()
+                && seen.insert(name.clone())
+                && out.len() < 8192;
+            if current_live {
+                out.push(Service::new(&name, Backend::WindowsScm));
+            }
+        } else if !current_live {
+            continue;
         } else if let Some(display) = line.strip_prefix("DISPLAY_NAME:") {
+            if seen_display {
+                continue;
+            }
+            seen_display = true;
             if let Some(svc) = out.last_mut() {
-                svc.name = display.trim().to_string();
-                svc.description = display.trim().to_string();
+                let display = bundle::sanitize_text(display.trim(), 300);
+                svc.name = display.clone();
+                svc.description = display;
             }
         } else if line.starts_with("STATE") {
+            if seen_state {
+                continue;
+            }
+            seen_state = true;
             if let Some(svc) = out.last_mut() {
-                svc.state = if line.contains("RUNNING") {
-                    ServiceState::Running
-                } else if line.contains("START_PENDING") {
-                    ServiceState::Starting
-                } else if line.contains("STOP_PENDING") {
-                    ServiceState::Stopping
-                } else if line.contains("STOPPED") {
-                    ServiceState::Stopped
-                } else {
-                    ServiceState::Unknown
+                let mut words = line.split(|c: char| c.is_whitespace() || c == ':');
+                let code = words.find_map(|w| w.parse::<u32>().ok());
+                svc.state = match code {
+                    Some(c) => winmac::sc_state_from_code(c),
+                    None => ServiceState::Unknown,
                 };
-                svc.active_state = line
-                    .rsplit(char::is_whitespace)
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                svc.active_state = code.map(winmac::sc_state_name).unwrap_or("unknown").into();
             }
         }
     }
@@ -495,19 +530,29 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
 /// Parse `launchctl list` output: `PID  Status  Label` (PID is `-`
 /// when the job is not running). The header row is skipped.
 pub fn parse_launchctl_list(text: &str) -> Vec<Service> {
-    let mut out = Vec::new();
-    for line in text.lines() {
+    let mut out: Vec<Service> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for line in text.lines().take(8192) {
         let mut it = line.split_whitespace();
-        let (Some(pid), Some(_status), Some(label)) = (it.next(), it.next(), it.next()) else {
+        let (Some(pid), Some(status), Some(label)) = (it.next(), it.next(), it.next()) else {
             continue;
         };
-        if pid == "PID" {
+        if pid == "PID" || validate_service_id(label).is_err() || !seen.insert(label.into()) {
             continue;
         }
         let mut svc = Service::new(label, Backend::Launchd);
-        svc.main_pid = pid.parse().ok();
+        // PID 0 is not a process; it must not read as Running.
+        svc.main_pid = pid
+            .parse::<u32>()
+            .ok()
+            .filter(|p| *p != 0 && *p <= i32::MAX as u32);
         svc.state = if svc.main_pid.is_some() {
             ServiceState::Running
+        } else if status.parse::<i64>().is_ok_and(|s| s != 0) {
+            // launchctl Status is the last exit status: a crashed
+            // or signalled job is Failed, not merely Stopped, or
+            // health reports no failures for it.
+            ServiceState::Failed
         } else {
             ServiceState::Stopped
         };
@@ -568,15 +613,22 @@ pub fn filter_services<'a>(
     query: &str,
     filter: StateFilter,
 ) -> Vec<&'a Service> {
-    let q = query.trim().to_ascii_lowercase();
+    // Allocation-free ASCII case-insensitive search: lowercasing
+    // every field of every service per keystroke/frame is
+    // quadratic-feeling work on a large list.
+    fn contains_ci(haystack: &str, needle: &str) -> bool {
+        let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+        !n.is_empty() && h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    }
+    let q: String = query.trim().chars().take(256).collect();
     services
         .iter()
         .filter(|s| filter.matches(s))
         .filter(|s| {
             q.is_empty()
-                || s.id.to_ascii_lowercase().contains(&q)
-                || s.name.to_ascii_lowercase().contains(&q)
-                || s.description.to_ascii_lowercase().contains(&q)
+                || contains_ci(&s.id, &q)
+                || contains_ci(&s.name, &q)
+                || contains_ci(&s.description, &q)
         })
         .collect()
 }
@@ -674,15 +726,56 @@ impl Action {
     /// Whether the action makes sense for this service right now,
     /// with the reason when it does not.
     pub fn availability(self, svc: &Service) -> Result<(), String> {
+        // Runtime actions mirror lifecycle::transition: unknown or
+        // transitional state, and masked units, are never "ready".
+        // (Previously Start/Stop/Restart on Unknown, Restart on a
+        // masked unit, and Disable on a masked unit all read Ok.)
+        let masked = svc.startup == Startup::Masked;
         match self {
+            Action::Start if masked => {
+                Err(format!("{} is masked; unmask it before starting", svc.id))
+            }
             Action::Start if svc.state.is_running() => {
                 Err(format!("{} is already running", svc.id))
             }
-            Action::Start if svc.startup == Startup::Masked => {
-                Err(format!("{} is masked; unmask it before starting", svc.id))
+            Action::Start if svc.state == ServiceState::Paused => Err(format!(
+                "{} is paused; resume it instead of starting",
+                svc.id
+            )),
+            Action::Start
+                if !matches!(
+                    svc.state,
+                    ServiceState::Stopped | ServiceState::Failed | ServiceState::Exited
+                ) =>
+            {
+                Err(format!(
+                    "{} is {}; refresh before starting",
+                    svc.id,
+                    svc.state.label().to_ascii_lowercase()
+                ))
             }
-            Action::Stop if matches!(svc.state, ServiceState::Stopped | ServiceState::Exited) => {
+            Action::Stop
+                if !matches!(
+                    svc.state,
+                    ServiceState::Running | ServiceState::Paused | ServiceState::Failed
+                ) =>
+            {
                 Err(format!("{} is not running", svc.id))
+            }
+            Action::Restart if masked => {
+                Err(format!("{} is masked; unmask it before restarting", svc.id))
+            }
+            Action::Restart
+                if matches!(
+                    svc.state,
+                    ServiceState::Unknown | ServiceState::Starting | ServiceState::Stopping
+                ) =>
+            {
+                Err(format!(
+                    "{} is {}; refresh before restarting",
+                    svc.id,
+                    svc.state.label().to_ascii_lowercase()
+                ))
             }
             Action::Pause if svc.state != ServiceState::Running => {
                 Err(format!("{} is not running, so it cannot be paused", svc.id))
@@ -697,15 +790,26 @@ impl Action {
                 "{} is static (no install section); it starts only as a dependency",
                 svc.id
             )),
-            Action::Enable if svc.startup == Startup::Masked => {
+            Action::Enable if masked => {
                 Err(format!("{} is masked; unmask it before enabling", svc.id))
             }
+            Action::Enable if svc.startup == Startup::Unknown => Err(format!(
+                "{} startup state is unknown; refresh before enabling",
+                svc.id
+            )),
             Action::Disable if svc.startup == Startup::Disabled => {
                 Err(format!("{} is already disabled", svc.id))
             }
             Action::Disable if svc.startup == Startup::Static => {
                 Err(format!("{} is static; there is nothing to disable", svc.id))
             }
+            Action::Disable if masked => {
+                Err(format!("{} is masked; there is nothing to disable", svc.id))
+            }
+            Action::Disable if svc.startup == Startup::Unknown => Err(format!(
+                "{} startup state is unknown; refresh before disabling",
+                svc.id
+            )),
             _ if svc.backend == Backend::SysVInit
                 && matches!(
                     self,
@@ -723,6 +827,10 @@ impl Action {
     /// The exact command that would run, for confirmation dialogs and
     /// audit logs. Display only; execution uses an argument vector.
     pub fn command_preview(self, backend: Backend, id: &str) -> String {
+        // Display/audit text: a hostile id must not inject
+        // newlines/escapes into dialogs or logs.
+        let id = &bundle::sanitize_text(id, 255);
+        let id = id.as_str();
         match backend {
             Backend::Systemd => match self {
                 // No systemctl pause verb: freeze/thaw the unit's
@@ -761,6 +869,20 @@ pub fn validate_service_id(id: &str) -> Result<(), String> {
     if id.starts_with('-') || id.contains("..") || id.contains('/') {
         return Err(format!("refusing suspicious service id {id:?}"));
     }
+    // `.service`, `:`, `a@b@c.service`, trailing punctuation: not
+    // plausible unit/service names, and splicing them into paths
+    // or unit text is how traversal/injection starts.
+    let first_ok = id
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let last_ok = id
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !first_ok || !last_ok || id.matches('@').count() > 1 || id.contains(".@") {
+        return Err(format!("refusing suspicious service id {id:?}"));
+    }
     if !id
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | ':' | '\\' | '-'))
@@ -773,7 +895,10 @@ pub fn validate_service_id(id: &str) -> Result<(), String> {
 /// Map a failed control command to an honest, actionable message.
 /// Privilege failures are named as such; nothing is retried with sudo.
 pub fn describe_action_error(action: Action, id: &str, stderr: &str) -> String {
-    let s = stderr.trim();
+    // Backend stderr is untrusted: strip escapes/controls and cap
+    // before it reaches a terminal, dialog, or audit log.
+    let cleaned = bundle::sanitize_text(stderr.trim(), 512);
+    let s = cleaned.as_str();
     let lower = s.to_ascii_lowercase();
     if lower.contains("interactive authentication required")
         || lower.contains("access denied")
@@ -813,7 +938,6 @@ pub fn run_action(backend: Backend, action: Action, id: &str) -> Result<String, 
     validate_service_id(id)?;
     #[cfg(target_os = "linux")]
     {
-        use std::process::Command;
         let (program, args): (&str, Vec<&str>) = match backend {
             Backend::Systemd => match action {
                 Action::Pause => ("systemctl", vec!["kill", "--signal=SIGSTOP", id]),
@@ -828,10 +952,16 @@ pub fn run_action(backend: Backend, action: Action, id: &str) -> Result<String, 
                 ))
             }
         };
-        let output = Command::new(program)
-            .args(&args)
-            .output()
-            .map_err(|e| format!("could not run {program}: {e}"))?;
+        let output = run_bounded_cmd(
+            program,
+            &args,
+            std::time::Duration::from_secs(60),
+            1024 * 1024,
+        )
+        .map_err(|e| format!("could not run {program}: {e}"))?;
+        if output.timed_out {
+            return Err(format!("{program} timed out after 60s"));
+        }
         if output.status.success() {
             Ok(format!("{}: {} done", id, action.verb()))
         } else {
@@ -999,6 +1129,7 @@ pub struct AuditEntry {
 pub struct ConfirmationGate {
     pub pending: Option<PendingAction>,
     pub audit: Vec<AuditEntry>,
+    audit_dropped: u64,
     next_seq: u64,
 }
 
@@ -1026,13 +1157,32 @@ impl ConfirmationGate {
         self.pending.take()
     }
 
+    /// Older audit entries dropped by the retention cap.
+    pub fn audit_dropped(&self) -> u64 {
+        self.audit_dropped
+    }
+
+    fn push_audit(&mut self, mut entry: AuditEntry) {
+        entry.service_id = cap_audit_field(&entry.service_id);
+        entry.command = cap_audit_field(&entry.command);
+        entry.outcome = cap_audit_field(&entry.outcome);
+        entry.undo_note = cap_audit_field(&entry.undo_note);
+        self.audit.push(entry);
+        if self.audit.len() > AUDIT_CAP {
+            let excess = self.audit.len() - AUDIT_CAP;
+            self.audit.drain(..excess);
+            self.audit_dropped += excess as u64;
+        }
+    }
+
     /// Audit a control attempt that never executed (permission
     /// denied, or confirmation not given), so the trail covers
     /// refusals as well as executions.
     pub fn record_refusal(&mut self, action: Action, service_id: &str, outcome: &str) {
-        self.next_seq += 1;
-        self.audit.push(AuditEntry {
-            seq: self.next_seq,
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.push_audit(AuditEntry {
+            seq,
             action,
             service_id: service_id.to_string(),
             command: String::new(),
@@ -1053,9 +1203,10 @@ impl ConfirmationGate {
             .take()
             .ok_or_else(|| "no pending action to confirm".to_string())?;
         let result = runner(pending.action, &pending.service_id);
-        self.next_seq += 1;
-        self.audit.push(AuditEntry {
-            seq: self.next_seq,
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.push_audit(AuditEntry {
+            seq,
             action: pending.action,
             service_id: pending.service_id.clone(),
             command: pending.command.clone(),
@@ -1078,6 +1229,8 @@ impl ConfirmationGate {
 
 #[derive(Clone, Debug)]
 pub struct Discovery {
+    /// Unix seconds when this list was captured (0 = unknown).
+    pub captured_at: i64,
     pub services: Vec<Service>,
     pub backend: Backend,
     /// Human note about where the list came from (or why it is empty).
@@ -1091,36 +1244,40 @@ pub struct Discovery {
 pub fn discover() -> Discovery {
     #[cfg(target_os = "linux")]
     {
-        use std::process::Command;
-        if let Ok(out) = Command::new("systemctl")
-            .args([
+        if let Ok(out) = run_bounded_cmd(
+            "systemctl",
+            &[
                 "list-units",
                 "--type=service",
                 "--all",
                 "--no-pager",
                 "--no-legend",
-            ])
-            .output()
-        {
-            if out.status.success() {
+            ],
+            std::time::Duration::from_secs(15),
+            8 * 1024 * 1024,
+        ) {
+            if out.success() {
                 let mut services =
                     parse_systemctl_list_units(&String::from_utf8_lossy(&out.stdout));
-                if let Ok(files) = Command::new("systemctl")
-                    .args([
+                if let Ok(files) = run_bounded_cmd(
+                    "systemctl",
+                    &[
                         "list-unit-files",
                         "--type=service",
                         "--no-pager",
                         "--no-legend",
-                    ])
-                    .output()
-                {
-                    if files.status.success() {
+                    ],
+                    std::time::Duration::from_secs(15),
+                    8 * 1024 * 1024,
+                ) {
+                    if files.success() {
                         let map = parse_unit_files(&String::from_utf8_lossy(&files.stdout));
                         merge_unit_files(&mut services, &map);
                     }
                 }
                 sort_services(&mut services);
                 return Discovery {
+                    captured_at: now_unix_secs(),
                     services,
                     backend: Backend::Systemd,
                     source_note: "systemd via systemctl".into(),
@@ -1131,6 +1288,7 @@ pub fn discover() -> Discovery {
         let (offline, note) = unitfiles::discover_offline();
         if !offline.is_empty() {
             return Discovery {
+                captured_at: now_unix_secs(),
                 services: offline,
                 backend: Backend::Systemd,
                 source_note: note,
@@ -1153,6 +1311,7 @@ pub fn discover() -> Discovery {
             "systemctl unavailable; listing /etc/init.d scripts (state unknown)".to_string()
         };
         Discovery {
+            captured_at: now_unix_secs(),
             services,
             backend: Backend::SysVInit,
             source_note: note,
@@ -1162,6 +1321,7 @@ pub fn discover() -> Discovery {
     {
         match winmac::discover_scm() {
             Ok(services) => Discovery {
+                captured_at: now_unix_secs(),
                 services,
                 backend: Backend::WindowsScm,
                 source_note:
@@ -1169,6 +1329,7 @@ pub fn discover() -> Discovery {
                         .into(),
             },
             Err(e) => Discovery {
+                captured_at: now_unix_secs(),
                 services: Vec::new(),
                 backend: Backend::WindowsScm,
                 source_note: format!("SCM enumeration failed: {e}"),
@@ -1179,11 +1340,13 @@ pub fn discover() -> Discovery {
     {
         match winmac::discover_launchd() {
             Ok(services) => Discovery {
+                captured_at: now_unix_secs(),
                 services,
                 backend: Backend::Launchd,
                 source_note: "macOS launchd via launchctl list (unverified on hardware)".into(),
             },
             Err(e) => Discovery {
+                captured_at: now_unix_secs(),
                 services: Vec::new(),
                 backend: Backend::Launchd,
                 source_note: format!("launchctl enumeration failed: {e}"),
@@ -1194,6 +1357,7 @@ pub fn discover() -> Discovery {
     {
         let backend = Backend::native();
         Discovery {
+            captured_at: now_unix_secs(),
             services: Vec::new(),
             backend,
             source_note: format!(
@@ -1217,10 +1381,21 @@ pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, Strin
                 backend.label()
             ));
         }
-        let out = std::process::Command::new("systemctl")
-            .args(["show", id, "--no-pager"])
-            .output()
-            .map_err(|e| format!("could not run systemctl: {e}"))?;
+        let out = run_bounded_cmd(
+            "systemctl",
+            &["show", id, "--no-pager"],
+            std::time::Duration::from_secs(10),
+            1024 * 1024,
+        )
+        .map_err(|e| format!("could not run systemctl: {e}"))?;
+        if out.timed_out {
+            return Err("systemctl timed out after 10s".into());
+        }
+        if out.truncated {
+            return Err(
+                "systemctl show output exceeded the capture cap; refusing partial detail".into(),
+            );
+        }
         if !out.status.success() {
             if let Some(d) = unitfiles::unit_file_detail(id) {
                 return Ok(d);
@@ -1276,8 +1451,7 @@ pub fn parse_effective_uid(status: &str) -> Option<u32> {
 pub fn is_elevated() -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_to_string("/proc/self/status")
-            .ok()
+        read_bounded_text(std::path::Path::new("/proc/self/status"), 64 * 1024)
             .and_then(|s| parse_effective_uid(&s))
             .map(|uid| uid == 0)
             .unwrap_or(false)
@@ -1349,6 +1523,8 @@ pub struct ActionDescriptor {
 /// request, with permissions, confirmation and an audit trail.
 /// Construct from a [`Discovery`] (or any service list in tests).
 pub struct AgentApi {
+    /// Unix seconds when `services` was captured (0 = unknown).
+    pub captured_at: i64,
     pub services: Vec<Service>,
     pub backend: Backend,
     pub permissions: AgentPermissions,
@@ -1358,6 +1534,7 @@ pub struct AgentApi {
 impl AgentApi {
     pub fn new(services: Vec<Service>, backend: Backend, permissions: AgentPermissions) -> Self {
         Self {
+            captured_at: now_unix_secs(),
             services,
             backend,
             permissions,
@@ -1366,7 +1543,16 @@ impl AgentApi {
     }
 
     pub fn from_discovery(d: Discovery, permissions: AgentPermissions) -> Self {
-        Self::new(d.services, d.backend, permissions)
+        let mut api = Self::new(d.services, d.backend, permissions);
+        api.captured_at = d.captured_at;
+        api
+    }
+    /// Freshness label for the captured service list.
+    pub fn freshness_label(&self, now: i64, max_age_secs: i64) -> String {
+        freshness_label(self.captured_at, now, max_age_secs)
+    }
+    pub fn audit_dropped(&self) -> u64 {
+        self.gate.audit_dropped()
     }
 
     pub fn list(&self, query: &str, filter: StateFilter) -> Result<Vec<Service>, String> {
@@ -1383,11 +1569,20 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read services".into());
         }
-        self.services
-            .iter()
-            .find(|s| s.id == id || s.name == id)
-            .cloned()
-            .ok_or_else(|| format!("no such service: {id}"))
+        // Exact id wins; a name matching several services is an
+        // error, never a silent pick of the first (wrong-target
+        // control actions are the failure mode).
+        if let Some(svc) = self.services.iter().find(|s| s.id == id) {
+            return Ok(svc.clone());
+        }
+        let mut by_name = self.services.iter().filter(|s| s.name == id);
+        match (by_name.next(), by_name.next()) {
+            (Some(svc), None) => Ok(svc.clone()),
+            (Some(_), Some(_)) => Err(format!(
+                "ambiguous service name {id:?}; use the full service id"
+            )),
+            _ => Err(format!("no such service: {id}")),
+        }
     }
 
     /// Every action for a service with allowed/reason/privilege/undo,
@@ -1446,6 +1641,9 @@ impl AgentApi {
         let svc = self.get(id)?;
         let pending = self.gate.request(&svc, action)?;
         if self.permissions.require_confirmation && !confirmed {
+            // Disarm: a refused request must not leave a live
+            // pending action a later confirm could execute.
+            self.gate.cancel();
             self.gate
                 .record_refusal(action, id, "confirmation required: not executed");
             return Err(format!(
@@ -1470,7 +1668,9 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read services".into());
         }
-        Ok(health(&self.services))
+        let mut h = health(&self.services);
+        h.captured_at = self.captured_at;
+        Ok(h)
     }
     pub fn export_csv(&self) -> Result<String, String> {
         if !self.permissions.can_read {
@@ -1529,6 +1729,406 @@ pub enum ThemeChoice {
     Glass,
 }
 
+// ---------- chunk3 hardening helpers (argv/render/audit/subprocess) ----------
+
+/// Collect argv as UTF-8 strings. `std::env::args()` panics on a
+/// non-UTF8 argument; a usage error is the honest refusal.
+pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
+}
+
+/// Refuse a render destination written through a symlink: the file
+/// itself and every existing parent component must be plain
+/// (macOS canonical /tmp, /var, /etc links exempt).
+pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+/// Write a render PNG through the destination guard; errors, never panics.
+pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
+/// In-memory audit retention cap (oldest dropped, counted).
+pub const AUDIT_CAP: usize = 512;
+/// Per-field audit string cap (chars).
+pub const AUDIT_FIELD_CAP: usize = 512;
+
+/// Strip control/bidi-override chars and cap length for untrusted
+/// strings (device names, audit fields, partition names, ...).
+#[allow(dead_code)]
+pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(max_chars)
+        .collect()
+}
+
+#[allow(dead_code)]
+pub(crate) fn cap_audit_field(text: &str) -> String {
+    sanitize_untrusted(text, AUDIT_FIELD_CAP)
+}
+
+/// Current Unix time in seconds (0 before epoch / on clock failure).
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Age of a snapshot in seconds; `None` when unstamped (0) or future.
+pub fn snapshot_age_secs(captured_at: i64, now: i64) -> Option<i64> {
+    if captured_at <= 0 || now < captured_at {
+        None
+    } else {
+        Some(now - captured_at)
+    }
+}
+
+pub fn snapshot_is_stale(captured_at: i64, now: i64, max_age_secs: i64) -> bool {
+    match snapshot_age_secs(captured_at, now) {
+        Some(age) => age > max_age_secs.max(0),
+        None => true,
+    }
+}
+
+/// Human freshness label, e.g. `captured 5s ago` / `stale (2m old)` /
+/// `capture time unknown`.
+pub fn freshness_label(captured_at: i64, now: i64, max_age_secs: i64) -> String {
+    match snapshot_age_secs(captured_at, now) {
+        None => "capture time unknown".to_string(),
+        Some(age) => {
+            let human = if age < 60 {
+                format!("{age}s")
+            } else if age < 3600 {
+                format!("{}m", age / 60)
+            } else {
+                format!("{}h", age / 3600)
+            };
+            if age > max_age_secs.max(0) {
+                format!("stale ({human} old)")
+            } else {
+                format!("captured {human} ago")
+            }
+        }
+    }
+}
+
+/// Bounded read of a regular file (sysfs/proc/config): opens
+/// nonblocking on unix so a FIFO swap cannot hang us, refuses
+/// non-regular files, retains at most `cap` bytes.
+pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    let mut f = opts.open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.by_ref().take(cap as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+pub fn read_bounded_text(path: &std::path::Path, cap: usize) -> Option<String> {
+    read_bounded_bytes(path, cap).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Output of a bounded subprocess run.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct BoundedOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub status: std::process::ExitStatus,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+#[allow(dead_code)]
+impl BoundedOutput {
+    pub fn success(&self) -> bool {
+        // Truncated output is a partial listing/detail, never a
+        // complete one (a failed unit may be past the cut).
+        !self.timed_out && !self.truncated && self.status.success()
+    }
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+#[allow(dead_code)]
+fn drain_capped<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(kept.len());
+                    if room > 0 {
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    if n > room {
+                        truncated = true;
+                    }
+                    // Keep draining past the cap: a spewing child
+                    // must never block on a full pipe (deadlock /
+                    // false timeout).
+                }
+                Err(_) => break,
+            }
+        }
+        (kept, truncated)
+    })
+}
+
+/// Run a tool with pinned PATH, cleared environment (small allowlist
+/// passthrough for session buses / display / Windows system vars),
+/// stdin closed, stdout+stderr drained on threads with byte caps,
+/// and a deadline kill. Never a shell.
+#[allow(dead_code)]
+pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
+    prog: &str,
+    args: &[S],
+    timeout: std::time::Duration,
+    cap: usize,
+) -> std::io::Result<BoundedOutput> {
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.env("PATH", r"C:\Windows\System32;C:\Windows");
+    #[cfg(not(windows))]
+    cmd.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+    cmd.env("LANG", "C");
+    for key in [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "HOME",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "SystemRoot",
+        "SystemDrive",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    let mut child = cmd.spawn()?;
+    let out_thread = child.stdout.take().map(|p| drain_capped(p, cap));
+    let err_thread = child.stderr.take().map(|p| drain_capped(p, cap));
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout.min(std::time::Duration::from_secs(3600)))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    };
+    let (stdout, t1) = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let (stderr, t2) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    Ok(BoundedOutput {
+        stdout,
+        stderr,
+        status,
+        timed_out,
+        truncated: t1 || t2,
+    })
+}
+
+#[cfg(test)]
+mod chunk3_guard_tests {
+    use super::*;
+    #[test]
+    fn non_utf8_arg_refused_not_panicked() {
+        assert!(utf8_args([std::ffi::OsString::from("--help")].into_iter()).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let bad = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            assert!(utf8_args([bad].into_iter()).is_err());
+        }
+    }
+    #[test]
+    fn symlinked_render_destination_and_parent_refused_victim_intact() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-chunk3-render-{}-{}",
+            std::process::id(),
+            module_path!().replace("::", "-")
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::write(base.join("real/victim.png"), b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
+                .unwrap();
+            std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
+            assert!(
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil").is_err()
+            );
+            assert_eq!(
+                std::fs::read(base.join("real/victim.png")).unwrap(),
+                b"keep"
+            );
+        }
+        assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), b"png").is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn freshness_labels() {
+        assert_eq!(freshness_label(0, 100, 30), "capture time unknown");
+        assert_eq!(freshness_label(95, 100, 30), "captured 5s ago");
+        assert!(freshness_label(0 + 10, 1000, 30).starts_with("stale"));
+        assert!(snapshot_is_stale(0, 100, 30));
+        assert!(!snapshot_is_stale(95, 100, 30));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_drains_stderr_spew_and_caps() {
+        // ~200KB to stderr: must not deadlock/false-timeout.
+        let out = run_bounded_cmd(
+            "sh",
+            &[
+                "-c",
+                "i=0; while [ $i -lt 3000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; i=$((i+1)); done; echo done",
+            ],
+            std::time::Duration::from_secs(20),
+            4096,
+        )
+        .unwrap();
+        assert!(!out.timed_out, "stderr spew false-timed-out");
+        // Process succeeded but output was truncated: not a
+        // complete result, so success() must say so.
+        assert!(out.status.success() && !out.success());
+        assert!(out.stderr.len() <= 4096 && out.truncated);
+        assert!(out.stdout_text().contains("done"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_deadline_kills() {
+        let out = run_bounded_cmd(
+            "sleep",
+            &["30"],
+            std::time::Duration::from_millis(200),
+            1024,
+        )
+        .unwrap();
+        assert!(out.timed_out && !out.success());
+    }
+}
+
+#[cfg(test)]
+mod chunk3_args_tests {
+    #[test]
+    fn duplicate_and_boolean_value_flags_refused() {
+        for bad in [
+            vec!["--once", "--once"],
+            vec!["--demo=x"],
+            vec!["--render", "a.png", "--render=b.png"],
+            vec!["--render", "--once"],
+            vec!["--render="],
+        ] {
+            let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(super::parse_args(v.into_iter()).is_err(), "{bad:?}");
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
@@ -1556,36 +2156,98 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
     }
 }
 
-pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
+pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
+    fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
+        match inline {
+            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            None => Ok(()),
+        }
+    }
+    fn take_value<I: Iterator<Item = String>>(
+        inline: Option<String>,
+        it: &mut std::iter::Peekable<I>,
+        name: &str,
+    ) -> Result<String, String> {
+        let v = match inline {
+            Some(v) => v,
+            None => match it.peek() {
+                Some(n) if !n.starts_with("--") => it.next().unwrap(),
+                _ => return Err(format!("{name} needs a value")),
+            },
+        };
+        if v.is_empty() {
+            return Err(format!("{name} needs a non-empty value"));
+        }
+        Ok(v)
+    }
     let mut a = Args::default();
+    let mut seen: Vec<&'static str> = Vec::new();
+    let mut it = it.peekable();
     while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--once" => a.once = true,
-            "--json" => a.json = true,
-            "--confirm-dialog" => a.confirm_dialog = true,
-            "--demo" => a.demo = true,
-            "--export-csv" => a.export_csv = true,
+        if arg.len() > 8192 {
+            return Err("argument is oversized".into());
+        }
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        // Duplicate flags (any spelling) are refused.
+        let canon: &'static str = match key.as_str() {
+            "--help" | "-h" => "--help",
+            "--once" => "--once",
+            "--json" => "--json",
+            "--confirm-dialog" => "--confirm-dialog",
+            "--demo" => "--demo",
+            "--export-csv" => "--export-csv",
+            "--locale" => "--locale",
+            "--detail" => "--detail",
+            "--state" => "--state",
+            "--theme" => "--theme",
+            "--render" => "--render",
+            _ => "",
+        };
+        if !canon.is_empty() {
+            if seen.contains(&canon) {
+                return Err(format!("{canon} given more than once"));
+            }
+            seen.push(canon);
+        }
+        match key.as_str() {
+            "--help" | "-h" => {
+                no_value(&inline, "--help")?;
+                a.help = true;
+            }
+            "--once" => {
+                no_value(&inline, "--once")?;
+                a.once = true;
+            }
+            "--json" => {
+                no_value(&inline, "--json")?;
+                a.json = true;
+            }
+            "--confirm-dialog" => {
+                no_value(&inline, "--confirm-dialog")?;
+                a.confirm_dialog = true;
+            }
+            "--demo" => {
+                no_value(&inline, "--demo")?;
+                a.demo = true;
+            }
+            "--export-csv" => {
+                no_value(&inline, "--export-csv")?;
+                a.export_csv = true;
+            }
             "--locale" => {
-                let v = it.next().ok_or("--locale needs en|fr|de|es")?;
+                let v = take_value(inline, &mut it, "--locale")?;
                 a.locale = Some(parse_locale(&v).ok_or(format!("unknown locale {v:?}"))?);
             }
-            "--detail" => a.detail = Some(it.next().ok_or("--detail needs a service id")?),
-            "--state" => a.state = Some(it.next().ok_or("--state needs a name")?),
+            "--detail" => a.detail = Some(take_value(inline, &mut it, "--detail")?),
+            "--state" => a.state = Some(take_value(inline, &mut it, "--state")?),
             "--theme" => {
-                let v = it.next().ok_or("--theme needs light|dark|glass")?;
+                let v = take_value(inline, &mut it, "--theme")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
             }
-            "--render" => {
-                a.render = Some(it.next().ok_or("--render needs a .png path")?);
-            }
-            other if other.starts_with("--theme=") => {
-                let v = &other["--theme=".len()..];
-                a.theme = Some(parse_theme(v).ok_or(format!("unknown theme {v:?}"))?);
-            }
-            other if other.starts_with("--render=") => {
-                a.render = Some(other["--render=".len()..].to_string());
-            }
+            "--render" => a.render = Some(take_value(inline, &mut it, "--render")?),
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -1661,8 +2323,21 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 /// stored (uncompressed) DEFLATE blocks: larger than the explorer's
 /// compressor, but dependency-free and readable everywhere.
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    // Checked, capped geometry: hostile dimensions must not
+    // overflow the size math or force a huge allocation. Empty
+    // output is the refusal (callers render fixed-size frames).
     let (w, h) = (width as usize, height as usize);
-    let mut raw = Vec::with_capacity(h * (1 + w * 3));
+    let Some(raw_len) = h.checked_mul(
+        1usize
+            .checked_add(w.checked_mul(3).unwrap_or(usize::MAX))
+            .unwrap_or(usize::MAX),
+    ) else {
+        return Vec::new();
+    };
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || raw_len > 64 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let mut raw = Vec::with_capacity(raw_len);
     for y in 0..h {
         raw.push(0); // filter: none
         for x in 0..w {
@@ -1988,5 +2663,128 @@ autovt@.service alias -
             Some(1000)
         );
         assert_eq!(parse_effective_uid("nothing"), None);
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    #[test]
+    fn parsers_reject_spoof_duplicates_and_controls() {
+        let svcs = parse_systemctl_list_units("../../etc.service loaded active running Evil\u{202e}\ncron.service loaded active running Cron \u{1b}[31m\ncron.service loaded inactive dead Dupe\n");
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].state, ServiceState::Running);
+        assert!(!svcs[0].description.contains('\u{1b}'));
+        let d = parse_systemctl_show("Id=real.service\nId=evil.service\nDescription=Real\u{202e}\nDescription=Evil\nMainPID=9999999999\nRequires=ok.service ../../etc ok.service\n");
+        assert_eq!(d.id, "real.service");
+        assert!(!d.description.contains('\u{202e}'));
+        assert_eq!(d.main_pid, None);
+        assert_eq!(d.requires, vec!["ok.service"]);
+        let mac = parse_launchctl_list("0\t0\tcom.example.zero\n501\t0\tcom.example.zero\n");
+        assert_eq!(mac.len(), 1);
+        assert_eq!(mac[0].state, ServiceState::Stopped);
+        assert_eq!(mac[0].main_pid, None);
+        let win = parse_sc_query("SERVICE_NAME: A\nSTATE : 1 STOPPED (not RUNNING)\nSERVICE_NAME: A\nSTATE : 4 RUNNING\n");
+        assert_eq!(win.len(), 1);
+        assert_eq!(win[0].state, ServiceState::Stopped);
+        // Unknown sub-state / unloaded unit must not read Running,
+        // and a duplicate STATE line inside one sc block must not
+        // flip the first verdict.
+        let svcs = parse_systemctl_list_units(
+            "a.service loaded active banana A\nb.service not-found active running B\nc.service loaded active running C\n",
+        );
+        assert_eq!(svcs[0].state, ServiceState::Unknown);
+        assert_eq!(svcs[1].state, ServiceState::Unknown);
+        assert_eq!(svcs[2].state, ServiceState::Running);
+        let win = parse_sc_query(
+            "SERVICE_NAME: A\nDISPLAY_NAME: Real\nSTATE : 1 STOPPED\nDISPLAY_NAME: Evil\nSTATE : 4 RUNNING\n",
+        );
+        assert_eq!(win[0].state, ServiceState::Stopped);
+        assert_eq!(win[0].name, "Real");
+        assert!(validate_service_id(".service").is_err());
+        assert!(validate_service_id("a@b@c.service").is_err());
+        assert!(validate_service_id(":").is_err());
+    }
+    #[test]
+    fn availability_and_pending_not_false_ready() {
+        let mut svc = Service::new("x.service", Backend::Systemd);
+        svc.state = ServiceState::Unknown;
+        svc.startup = Startup::Masked;
+        for a in Action::ALL {
+            assert!(a.availability(&svc).is_err(), "{a:?} on unknown/masked");
+        }
+        svc.state = ServiceState::Stopped;
+        assert!(
+            Action::Restart.availability(&svc).is_err(),
+            "restart masked"
+        );
+        assert!(
+            Action::Disable.availability(&svc).is_err(),
+            "disable masked"
+        );
+        // Unconfirmed agent request must not leave a live pending action.
+        let mut running = Service::new("cron.service", Backend::Systemd);
+        running.state = ServiceState::Running;
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(vec![running], Backend::Systemd, perms);
+        assert!(api
+            .request_action_with("cron.service", Action::Stop, false, |_, _| Ok("x".into()))
+            .is_err());
+        assert!(
+            api.gate.pending.is_none(),
+            "refused request left pending armed"
+        );
+        assert!(api
+            .gate
+            .confirm_with(|_, _| panic!("must not run"))
+            .is_err());
+    }
+    #[test]
+    fn get_ambiguous_name_and_png_oversize() {
+        let mut a = Service::new("a.service", Backend::Systemd);
+        a.name = "shared".into();
+        let mut b = Service::new("b.service", Backend::Systemd);
+        b.name = "shared".into();
+        let api = AgentApi::new(vec![a, b], Backend::Systemd, AgentPermissions::default());
+        assert!(
+            api.get("shared").is_err(),
+            "ambiguous name must not pick first"
+        );
+        assert_eq!(api.get("b.service").unwrap().id, "b.service");
+        assert!(encode_png_argb(&[0], u32::MAX, u32::MAX).is_empty());
+        assert!(encode_png_argb(&[0], 100_000, 100_000).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chunk3_audit_tests {
+    use super::*;
+    #[test]
+    fn audit_cap_dropped_and_monotonic_seq() {
+        let mut gate = ConfirmationGate::new();
+        let long = "s".repeat(5000);
+        for _ in 0..(AUDIT_CAP + 6) {
+            gate.record_refusal(Action::Stop, &long, &long);
+        }
+        assert_eq!(gate.audit.len(), AUDIT_CAP);
+        assert_eq!(gate.audit_dropped(), 6);
+        assert_eq!(gate.audit[0].seq, 7);
+        assert!(gate.audit[0].outcome.chars().count() <= AUDIT_FIELD_CAP);
+    }
+
+    #[test]
+    fn proof5_launchctl_crashed_is_failed() {
+        let svcs = parse_launchctl_list(
+            "PID\tStatus\tLabel\n-\t1\tcom.example.crashed\n-\t0\tcom.example.clean\n123\t0\tcom.example.running\n-\t-9\tcom.example.signalled\n",
+        );
+        let state = |id: &str| svcs.iter().find(|s| s.id == id).unwrap().state;
+        assert_eq!(state("com.example.crashed"), ServiceState::Failed);
+        assert_eq!(state("com.example.signalled"), ServiceState::Failed);
+        assert_eq!(state("com.example.clean"), ServiceState::Stopped);
+        assert_eq!(state("com.example.running"), ServiceState::Running);
     }
 }

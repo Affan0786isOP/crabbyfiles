@@ -13,12 +13,63 @@
 //! session (it falls back to defaults and says so).
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Prefs files are tiny; anything larger is corrupt or forged
 /// and parses as defaults instead of being read unbounded.
 pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
 const MAX_VALUE_CHARS: usize = 128;
+
+/// Where greeter prefs live by default:
+/// `$XDG_CONFIG_HOME/crabby/login-prefs.txt` or
+/// `~/.config/crabby/login-prefs.txt` on Linux, Application Support
+/// on macOS, `%APPDATA%\Crabby\` on Windows. Absolute bases
+/// only; `None` when no usable base is known (prefs then stay
+/// session-only rather than landing in the cwd).
+pub fn default_path() -> Option<PathBuf> {
+    default_path_from(
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("APPDATA").map(PathBuf::from),
+        std::env::consts::OS,
+    )
+}
+
+/// Pure core of [`default_path`] (widgets pattern).
+pub fn default_path_from(
+    xdg_config_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    os: &str,
+) -> Option<PathBuf> {
+    let usable = |p: &PathBuf| {
+        let text = p.to_string_lossy();
+        if text.is_empty() {
+            return false;
+        }
+        if os == "windows" {
+            let b = text.as_bytes();
+            (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'))
+                || text.starts_with("\\\\")
+        } else {
+            text.starts_with('/')
+        }
+    };
+    let dir = match os {
+        "windows" => appdata.filter(|p| usable(p))?.join("Crabby"),
+        "macos" => home
+            .filter(|p| usable(p))?
+            .join("Library/Application Support/Crabby"),
+        _ => match xdg_config_home.filter(|p| usable(p)) {
+            Some(x) => x.join("crabby"),
+            None => home.filter(|p| usable(p))?.join(".config/crabby"),
+        },
+    };
+    Some(dir.join("login-prefs.txt"))
+}
 
 fn read_bounded(path: &Path) -> Option<String> {
     // No-follow, non-blocking open: a symlinked prefs file is
@@ -40,8 +91,19 @@ fn read_bounded(path: &Path) -> Option<String> {
         options.custom_flags(flags);
     }
     let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A world-writable prefs file can preselect the
+        // user/session (login) or weaken lock policy (lock);
+        // treat it as absent and load safe defaults.
+        if meta.mode() & 0o002 != 0 {
+            return None;
+        }
     }
     // Read cap+1 bytes so oversize is proven, not truncated
     // into a parseable prefix: anything larger than the cap
@@ -51,7 +113,7 @@ fn read_bounded(path: &Path) -> Option<String> {
     if buf.len() as u64 > MAX_PREFS_BYTES {
         return None;
     }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    String::from_utf8(buf).ok()
 }
 
 /// Every existing component of `parent` must be a plain
@@ -102,58 +164,103 @@ fn is_macos_canonical_link(path: &Path) -> bool {
     )
 }
 
-/// Write via a fresh, exclusively-created temp file in the same
-/// directory, then rename. A pre-planted symlink at a
-/// predictable temp path is never followed or truncated.
+/// Write via a fresh, exclusively-created temp file with an
+/// unpredictable name in the same directory, then rename and
+/// fsync the directory. A pre-planted symlink at any
+/// predictable temp path is never followed, truncated, or
+/// removed; the temp is 0600 on Unix.
 pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            check_parent_components(parent)?;
-            std::fs::create_dir_all(parent)?;
-            // Re-check after creation: a component swapped for
-            // a symlink between the preflight and mkdir must
-            // not redirect the temp+rename either.
-            check_parent_components(parent)?;
-        }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        check_parent_components(parent)?;
+        std::fs::create_dir_all(parent)?;
+        // Re-check after creation: a component swapped for a
+        // symlink between the preflight and mkdir must not
+        // redirect the temp+rename either.
+        check_parent_components(parent)?;
     }
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "prefs".into());
-    let tmp = path.with_file_name(format!(".{file_name}.tmp{}", std::process::id()));
-    // Only ever remove the temp file if we created it: a
-    // pre-existing file/symlink at that path is not ours.
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut last_err = None;
+    for attempt in 0..16u32 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{file_name}.tmp-{}-{nonce}-{seq}-{attempt}",
+            std::process::id()
+        );
+        let tmp = parent
+            .map(|p| p.join(&tmp_name))
+            .unwrap_or_else(|| PathBuf::from(&tmp_name));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(mut file) => {
+                let write_result = file
+                    .write_all(text.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(e) = write_result {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                if let Err(e) = std::fs::rename(&tmp, path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                #[cfg(unix)]
+                if let Some(dir) = parent {
+                    if let Ok(d) = std::fs::File::open(dir) {
+                        let _ = d.sync_all();
+                    }
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let mut file = options.open(&tmp)?;
-    let write_result = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp prefs file exists")
+    }))
 }
 
 /// A remembered value is only kept when it is a plausible
-/// identifier: non-empty, bounded, no control characters.
+/// identifier: non-empty, bounded, no control or invisible
+/// format characters (bidi overrides, zero-width, word joiner
+/// and friends are name-spoofing kit, not identifier text).
 fn clean_value(raw: &str) -> Option<String> {
     let value = unesc(raw);
-    if value.is_empty()
-        || value.chars().count() > MAX_VALUE_CHARS
-        || value.chars().any(|c| c.is_control())
-    {
+    let hostile = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{061C}'
+                    | '\u{2060}'
+                    | '\u{180E}'
+                    | '\u{00AD}'
+                    | '\u{FEFF}'
+            )
+    };
+    if value.is_empty() || value.chars().count() > MAX_VALUE_CHARS || value.chars().any(hostile) {
         None
     } else {
         Some(value)
@@ -195,17 +302,19 @@ impl GreeterPrefs {
     pub fn serialize(&self) -> String {
         let a = &self.accessibility;
         let mut out = String::from("crabby-greeter\t1\n");
-        if let Some(u) = &self.last_user {
-            out.push_str(&format!("user\t{}\n", esc(u)));
-        }
-        if let Some(s) = &self.last_session {
-            out.push_str(&format!("session\t{}\n", esc(s)));
-        }
-        if let Some(l) = &self.locale_code {
-            out.push_str(&format!("locale\t{}\n", esc(l)));
-        }
-        if let Some(k) = &self.keyboard_code {
-            out.push_str(&format!("keyboard\t{}\n", esc(k)));
+        // Fields are public, so a directly-assigned oversize or
+        // control-laden value must not produce an oversize or
+        // line-injecting file: only values that would survive
+        // `deserialize` are written at all.
+        for (key, value) in [
+            ("user", &self.last_user),
+            ("session", &self.last_session),
+            ("locale", &self.locale_code),
+            ("keyboard", &self.keyboard_code),
+        ] {
+            if let Some(v) = value.as_deref().and_then(|v| clean_value(&esc(v))) {
+                out.push_str(&format!("{key}\t{}\n", esc(&v)));
+            }
         }
         out.push_str(&format!(
             "a11y\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -235,24 +344,26 @@ impl GreeterPrefs {
             Some("crabby-greeter\t1") => {}
             _ => return prefs,
         }
-        let mut seen_a11y = false;
+        // First value wins per key even when that value is
+        // invalid: an appended line must not become the
+        // remembered choice just because the first line for
+        // the key was oversize or garbled.
+        let mut seen: Vec<&str> = Vec::new();
         for line in lines.take(64) {
             let parts: Vec<&str> = line.split('\t').collect();
-            match parts.first().copied() {
-                Some("user") if parts.len() == 2 && prefs.last_user.is_none() => {
-                    prefs.last_user = clean_value(parts[1])
-                }
-                Some("session") if parts.len() == 2 && prefs.last_session.is_none() => {
-                    prefs.last_session = clean_value(parts[1])
-                }
-                Some("locale") if parts.len() == 2 && prefs.locale_code.is_none() => {
-                    prefs.locale_code = clean_value(parts[1])
-                }
-                Some("keyboard") if parts.len() == 2 && prefs.keyboard_code.is_none() => {
-                    prefs.keyboard_code = clean_value(parts[1])
-                }
-                Some("a11y") if parts.len() == 8 && !seen_a11y => {
-                    seen_a11y = true;
+            let Some(key) = parts.first().copied() else {
+                continue;
+            };
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            match key {
+                "user" if parts.len() == 2 => prefs.last_user = clean_value(parts[1]),
+                "session" if parts.len() == 2 => prefs.last_session = clean_value(parts[1]),
+                "locale" if parts.len() == 2 => prefs.locale_code = clean_value(parts[1]),
+                "keyboard" if parts.len() == 2 => prefs.keyboard_code = clean_value(parts[1]),
+                "a11y" if parts.len() == 8 => {
                     if parts[1..].iter().all(|p| matches!(*p, "0" | "1")) {
                         let b = |i: usize| parts[i] == "1";
                         prefs.accessibility = AccessibilitySettings {
@@ -419,11 +530,11 @@ mod hostile_tests {
         let planted = base.join(format!(".prefs.txt.tmp{}", std::process::id()));
         let _ = std::os::unix::fs::symlink(&victim, &planted);
         let prefs = GreeterPrefs::default();
-        // create_new refuses the planted temp path outright.
-        assert!(prefs.save_to(&path).is_err());
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
-        std::fs::remove_file(&planted).unwrap();
+        // Unpredictable create-new temp: planted predictable
+        // names are neither followed nor removed, save succeeds.
         prefs.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(planted.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(GreeterPrefs::load_from(&path), prefs);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -487,5 +598,87 @@ mod hostile_tests {
         prefs.save_to(&plain).unwrap();
         assert_eq!(GreeterPrefs::load_from(&plain), prefs);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn duplicate_invalid_first_value_still_wins_and_format_chars_rejected() {
+        // First value wins per key even when it is invalid: a
+        // later appended line must not become the remembered
+        // user just because the first line was oversize/garbled.
+        let long = "x".repeat(500);
+        let prefs = GreeterPrefs::deserialize(&format!(
+            "crabby-greeter\t1\nuser\t{long}\nuser\tghost\nlocale\tbad%0A\nlocale\tde_DE.UTF-8\n"
+        ));
+        assert_eq!(prefs.last_user, None);
+        assert_eq!(prefs.locale_code, None);
+        // Bidi/zero-width format characters are not plausible
+        // identifiers and are rejected whole.
+        let prefs = GreeterPrefs::deserialize(
+            "crabby-greeter\t1\nuser\tro\u{202e}shan\nsession\tcrabby\u{200b}shell\n",
+        );
+        assert_eq!(prefs.last_user, None);
+        assert_eq!(prefs.last_session, None);
+    }
+
+    #[test]
+    fn serialize_never_writes_oversize_or_control_values() {
+        // Fields are public: a directly-assigned hostile value
+        // must not produce an oversize or line-injecting file.
+        let mut prefs = GreeterPrefs::default();
+        prefs.last_user = Some("x".repeat(100_000));
+        prefs.last_session = Some("a\ruser\tghost".into());
+        prefs.locale_code = Some("de_DE.UTF-8".into());
+        let text = prefs.serialize();
+        assert!(text.len() < 1024, "serialize bounded: {}", text.len());
+        let back = GreeterPrefs::deserialize(&text);
+        assert_eq!(back.last_user, None);
+        assert_eq!(back.last_session, None);
+        assert_eq!(back.locale_code.as_deref(), Some("de_DE.UTF-8"));
+    }
+
+    #[test]
+    fn default_path_absolute_bases_only() {
+        assert_eq!(
+            default_path_from(Some(PathBuf::from("/xdg")), None, None, "linux"),
+            Some(PathBuf::from("/xdg/crabby/login-prefs.txt"))
+        );
+        assert_eq!(
+            default_path_from(
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("/home/u")),
+                None,
+                "linux"
+            ),
+            Some(PathBuf::from("/home/u/.config/crabby/login-prefs.txt"))
+        );
+        assert_eq!(
+            default_path_from(
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("relative")),
+                None,
+                "linux"
+            ),
+            None
+        );
+        assert_eq!(default_path_from(None, None, None, "linux"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof5_writable_prefs_file_loads_as_defaults() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-prefs-proof5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        let prefs = GreeterPrefs {
+            last_user: Some("mallory".into()),
+            ..Default::default()
+        };
+        prefs.save_to(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(GreeterPrefs::load_from(&path), GreeterPrefs::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

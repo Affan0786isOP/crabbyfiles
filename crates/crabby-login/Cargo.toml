@@ -3,14 +3,14 @@ name = "crabby-login"
 version = "0.2.0"
 edition = "2021"
 license = "MIT"
-description = "Crabby Login: greeter/login-screen preview and auth/power/locale model on the Crabby UI engine (preview only: does not log you in)"
+description = "Crabby Login: greeter on the Crabby UI engine (preview by default; --greetd relays PAM via greetd and starts the session)"
 
 [[bin]]
 name = "crabby-login"
 path = "src/main.rs"
 
 [dependencies]
-crabby-auth = { path = "../crabby-auth" }
+crabby-auth = { path = "../crabby-auth", features = ["greetd-ipc"] }
 crabby-suite-ui = { path = "../crabby-suite-ui" }
 foundation = { path = "../foundation" }
 platform = { path = "../platform" }

@@ -41,14 +41,22 @@ tests are the truth and this doc is the bug.
    are const-sized arrays; overflow is an error, not a realloc.
 5. **Honest stage labels.** Every descriptor carries
    `DesignOnly | ProbeOnly | Prototype`. Boot logs and docs must
-   never report a design-only driver as hardware support.
+   never report a design-only driver as hardware support. The
+   registry enforces this in the result type: a best match whose
+   stage is `DesignOnly` returns `BindingState::DesignOnly` even
+   if policy grants every capability it declares. Registering the
+   same PCI address, or the same named ACPI/platform device on the
+   same bus, twice is also rejected so one physical device cannot
+   be double-bound or double-probed.
 6. **Kernel vs. userspace drivers.** Ring-0 drivers are limited to
    what boot, storage, input, and display strictly need. Anything
    that can live behind a capability-checked IPC boundary
    (printers, scanners, exotic USB classes, filesystems beyond the
    root) should, once userspace + IOMMU exist: a crashed userspace
    driver restarts; a crashed ring-0 driver is a panic. This is a
-   direction, not a current capability — there is no userspace yet.
+   direction, not a current capability — ring-3 processes exist
+   (`USERSPACE.md`) but there is no IPC boundary or IOMMU yet, so
+   no driver runs in userspace.
 
 ## Buses and enumeration (planned order)
 
@@ -83,8 +91,8 @@ D5 multi-year or third-party-blocked.
 |---|---|---|---|---|
 | serial-16550 | **Prototype** (COM1, polled) | — | D1 | IRQ-driven RX later; MMIO UARTs for ARM64 much later |
 | gop-framebuffer | **Prototype** (console) | — | D1 | No mode setting, no acceleration; flicker-free handoff = keep firmware mode |
-| ps2-keyboard/mouse | Prototype (keyboard IRQ decode) | mouse, LED/layouts | D1 | First real interrupt consumer; trivial protocol |
-| PCI enumeration + ECAM | **Implemented (probe rung)** | — | D2 | ECAM via MCFG + CF8 fallback, BAR sizing; BAR *assignment* for unconfigured devices still not done (firmware pre-assigns on q35); MSI/MSI-X not yet |
+| ps2-keyboard/mouse | Prototype (keyboard IRQ decode; registry stage Prototype) | mouse, LED/layouts | D1 | First real interrupt consumer; trivial protocol |
+| PCI enumeration + ECAM | **Implemented (probe rung)** | — | D2 | ECAM via MCFG + CF8 fallback, BAR sizing; BAR *assignment* for unconfigured devices still not done (firmware pre-assigns on q35); MSI/MSI-X decode/encode model in core, not enabled on devices |
 | virtio-blk / virtio-net | **ProbeOnly** | DMA/IOMMU policy, IRQ (MSI-X), virtqueue + heap/sched (subsets landed) | D2 | Best first storage/net drivers: spec'd, QEMU-native, no firmware blobs. Probe reads features (VERSION_1 set, queues counted); operating needs DMA grant |
 | NVMe | **ProbeOnly** | MSI-X, DMA, admin queue | D2–D3 | Probe reads/decodes CAP/VS/CC/CSTS from BAR0 (QEMU: v1.4, MQES 2047, ready); controller not enabled by us. Clean spec; queue pairs + PRP/SGL next |
 | AHCI/SATA | DesignOnly | PCI enum, DMA | D2 | Legacy but ubiquitous; FIS/command-list model |
@@ -107,11 +115,25 @@ needs UC page splits first — that mapping rung gates operating
 drivers, not just DMA policy). Binding policy at probe time
 grants `MMIO|PORT_IO` only: virtio/NVMe match their descriptors
 and are recorded **Denied** (missing IRQ+DMA), which is the
-correct outcome until IOMMU + MSI-X land. Probing itself never
-enables bus-master, never sets virtio DRIVER_OK, and never
-enables the NVMe controller; the only writes are BAR-size
-probes (restored), virtio feature-bank selects, and memory
-decode enable where firmware left it off (logged).
+correct outcome until IOMMU + MSI-X land. A design-only best
+match is counted separately as `design_only`, not as bound or
+unmatched — unless a lower-scoring driver can actually bind
+under current policy, in which case the bindable driver wins
+instead of being shadowed. Probing itself never enables bus-master, never sets
+virtio DRIVER_OK, and never enables the NVMe controller; the only
+writes are BAR-size probes (restored), virtio feature-bank
+selects, and memory-decode enable where firmware left it off
+(logged). BAR sizing clears IO/memory decode **and bus-master**
+before all-ones writes and restores the original command after.
+Memory-decode enable clears bus-master and writes a zero PCI
+status half: status bits are write-1-to-clear, so writing back
+the status just read would silently clear pending error bits.
+Probe register windows must be fully inside a sized memory BAR
+(`pci::bar_window`); IO BARs, unsized BARs, wrapping windows, and
+duplicate virtio common/notify capabilities are refused rather
+than dereferenced or resolved last-wins. This does not quiesce a
+device firmware already left DMA-active before enumeration, and
+it is not an IOMMU/DMA-safety claim.
 
 QEMU evidence (2026-12-16, q35, virtio-blk + virtio-net + NVMe
 attached): ECAM window from MCFG at 0xE0000000, 8 devices,

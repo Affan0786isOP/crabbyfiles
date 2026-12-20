@@ -19,34 +19,83 @@
 //!   comments, numbers, types, call sites). It is deliberately not a
 //!   parser: fast, predictable, and honest about being lexical.
 
+pub mod a11y;
 pub mod agent;
 pub mod analysis;
+pub mod annotations;
+pub mod autopair;
+pub mod bidi;
+pub mod brackets;
 pub mod breadcrumbs;
+pub mod colors;
 pub mod column;
+pub mod completion;
+pub mod concordance;
 pub mod conflicts;
+pub mod crdt;
 pub mod diff;
 pub mod editorconfig;
+pub mod emmet;
 pub mod encoding;
+pub mod encoding_audit;
 pub mod folding;
 pub mod fuzzy;
+pub mod grammar;
 pub mod grapheme;
 pub mod guides;
+pub mod heading_ops;
+pub mod histogram;
+pub mod keymap;
 pub mod largefile;
+pub mod leap15;
+pub mod leap16;
+pub mod leap17;
+pub mod leap18;
+pub mod leap19;
+pub mod leap20;
+pub mod leap21;
+pub mod leap22;
+pub mod leap22_models;
+pub mod leap22_strings;
+pub mod leap23;
+pub mod leap23_grammar;
+pub mod leap23_schema;
+pub mod links;
 pub mod lsp;
+pub mod macros;
 pub mod marks;
+pub mod merge3;
+pub mod multi_plan;
 pub mod multicursor;
+pub mod ot;
 pub mod outline;
 pub mod patch;
+pub mod patience;
+pub mod phonetic;
 pub mod piecetable;
+pub mod prose;
+pub mod quickfix;
+pub mod references;
+pub mod regex_nfa;
+pub mod rope;
 pub mod save;
+pub mod semantic_tokens;
 pub mod session;
 pub mod snippet_regex;
 pub mod snippets;
 pub mod sorting;
 pub mod spell;
 pub mod strings;
+pub mod structured;
+pub mod syntax_tree;
+pub mod table;
+pub mod table_ops;
+pub mod textobjects;
 pub mod transforms;
+pub mod tsquery;
+pub mod undo_tree;
 pub mod unicode_audit;
+pub mod workspace;
 pub mod wrap;
 
 pub use agent::{
@@ -73,17 +122,48 @@ pub use editorconfig::{
     resolve_editorconfig, EcIndentStyle, EditorConfig, EditorConfigSection, ResolvedSettings,
 };
 pub use encoding::{Decoded, Encoding, LineEnding};
-pub use folding::{compute_folds, FoldKind, FoldRange, FoldState};
+pub use encoding_audit::{
+    audit_bytes, audit_single_byte, audit_text, audit_utf8, census_line_endings,
+    check_representable, cp1252_byte_to_char, cp1252_char_to_byte, detect_bom, latin1_byte_to_char,
+    plan_utf16, BomKind, EncodingAudit, Endian, LikelyEncoding, LineEndingCensus, LineEndingPlan,
+    Representability, SingleByte, SingleByteAudit, TextEncodingAudit, Utf16Plan, Utf8Audit,
+};
+pub use folding::{
+    compute_folds, fold_path_at, fold_report, next_fold_start, prev_fold_start, FoldKind,
+    FoldRange, FoldReport, FoldState,
+};
 pub use fuzzy::{fuzzy_match, fuzzy_rank, FuzzyMatch};
 pub use guides::{
     bracket_pairs, indent_guides, whitespace_marks, BracketKind, BracketMark, LineGuides, MarkKind,
     WhitespaceMark, WhitespaceMode,
 };
 pub use largefile::{index_stats, IndexStats, LargeFilePolicy, LineIndex, LineIndexBuilder};
+pub use leap15::{
+    align_columns_width, base64_decode, base64_encode, canonically_equivalent, combining_class,
+    compatibly_equivalent, count_words_uax29, deletion_variants, display_char_width, expand_tabs,
+    hex_decode, hex_encode, idna_decode_domain, idna_decode_label, idna_encode_domain,
+    idna_encode_label, is_normalized, multi_search, next_word_boundary, normalization_report,
+    normalize, pad_to_width, percent_decode, percent_decode_form, percent_decode_utf8,
+    percent_encode, prev_word_boundary, punycode_decode, punycode_encode, segment_words,
+    string_width, to_nfc, to_nfd, to_nfkc, to_nfkd, truncate_to_width, width_report,
+    width_with_tabs, word_at, word_boundaries, word_class, word_segment_report, AcMatch, AcOptions,
+    AcReplace, AcReport, AhoCorasick, Align, AmbiguousWidth, BkTree, DeleteIndex, IndexBuildStats,
+    IndexHit, IndexReport, NormForm, NormalizationReport, PercentSet, SegmentKind, WidthReport,
+    WordClass, WordSegReport, WordSegment,
+};
+pub use leap16::{
+    code_metrics, compare_selectors, cron_time, cron_timestamp, find_clones, max_satisfying,
+    parse_cron, parse_gitignore, parse_range, parse_version, selector_report, sort_selectors,
+    sort_versions, specificity, specificity_list, BumpKind, CloneGroup, CloneOccurrence,
+    CloneOptions, CloneReport, CmpOp, CodeMetrics, Comparator, CronExpr, CronTime, FunctionMetric,
+    Halstead, IgnoreAudit, IgnoreDecision, IgnoreRule, IgnoreSet, PreId, SelectorPart,
+    SelectorPartKind, SelectorReport, Specificity, Version, VersionRange,
+};
 pub use lsp::{
+    CodeAction as LspCodeAction, CodeActions as LspCodeActions,
     CompletionItem as LspCompletionItem, Diagnostic as LspDiagnostic,
     FormattingOptions as LspFormattingOptions, Hover as LspHover, Location as LspLocation,
-    LspClient, LspEvent, Position as LspPosition, PrepareRename as LspPrepareRename,
+    LspClient, LspCommand, LspEvent, Position as LspPosition, PrepareRename as LspPrepareRename,
     Range as LspRange, Severity as LspSeverity, TextEdit as LspTextEdit,
     WorkspaceEdit as LspWorkspaceEdit,
 };
@@ -95,14 +175,171 @@ pub use patch::{
     PatchHunk, PatchLine, PatchLineKind, PatchStats,
 };
 pub use piecetable::{PieceTable, TableStats, UndoNodeInfo, UndoTree};
+pub use prose::{
+    apply_style_fixes, lint_style, raggedness, reflow_text, split_sentences, wrap_balanced,
+    wrap_greedy, wrap_words, StyleFinding, StyleOptions, StyleReport, StyleRule, WrapMode,
+    WrapOutcome,
+};
 pub use snippets::{Snippet, TabStop, TabStopSession};
 pub use sorting::{compare_lines, natural_cmp, SortMode};
 pub use spell::{
     check_text, find_repeated_words, Dictionary, Misspelling, RepeatedWord, SpellReport,
+    UserDictionary, WordlistReport,
+};
+pub use structured::{
+    audit_yaml, check_structured, check_xml, format_json, minify_json, parse_json,
+    sniff_structured, validate_json, DiagKind, Diagnostic, JsonValue,
+    Severity as StructuredSeverity, StructuredKind, StructuredReport, StructuredStats,
+};
+pub use table::{
+    detect_delimiter, parse_cell_number, parse_table, Alignment, ColumnStats, Table, TableDiagKind,
+    TableDiagnostic, TableReport,
 };
 pub use unicode_audit::{
     are_confusable, audit_unicode, skeleton as confusable_skeleton, strip_dangerous, Finding,
     FindingKind, Severity, UnicodeAudit,
+};
+
+pub use grammar::{
+    check_grammar, GrammarFinding, GrammarOptions, GrammarReport, GrammarRule, GrammarSeverity,
+};
+pub use heading_ops::{
+    extract_section, generate_toc, heading_diagnostics, heading_report, heading_tree, move_section,
+    parse_headings, renumber_headings, section_range, shift_section_level, slugify,
+    strip_heading_numbering, update_toc, Heading, HeadingDiagKind, HeadingDiagnostic, HeadingNode,
+    HeadingReport, MoveDirection, TocOptions,
+};
+pub use keymap::{
+    analyze_bindings, default_bindings, parse_bindings, parse_sequence, parse_stroke, plan_emacs,
+    plan_keymap, plan_vim, Binding, BindingReport, InsertAt, Key, KeySequence, KeyStroke,
+    KeymapPlan, KeymapProfile, Motion, Operator, PlannedAction, Target, VimMode,
+};
+pub use macros::{
+    apply_events, expand_macro, valid_macro_name, ApplyOutcome as MacroApplyOutcome, KillDirection,
+    KillRing, LastChange, Macro, MacroEvent, MacroLibrary, MacroMove, MacroRecorder, PlaybackPlan,
+    Registers,
+};
+pub use merge3::{
+    merge3, Favor, MergeConflict, MergeOptions, MergeOutcome, MergeReport, MergeStats,
+};
+pub use multi_plan::{
+    alpha_label, apply_plan, map_offset, plan_align_carets, plan_case, plan_increment,
+    plan_surround, plan_template, roman_label, transform_case, validate_plan,
+    CaseTransform as PlanCaseTransform, EditPlan, PlanEdit, PlanError, TemplateOptions,
+};
+pub use table_ops::{
+    cell_ref_name, computed_column, delete_column, delete_row, eval_formula, fill_series,
+    filter_rows, format_number, group_by, infer_cell_type, infer_schema, insert_column, insert_row,
+    interpolate_missing, join as join_tables, move_column, move_row, parse_cell_ref, pivot,
+    rectangular, set_cell, validate_table, Agg, CellType, ColumnSchema, Filter, FilterOp, JoinKind,
+    TableIssue,
+};
+
+pub use autopair::{
+    apply_plan as apply_typing_plan, closing_for, is_bracket_open, is_quote, opening_for,
+    plan_backspace, plan_enter, plan_remove_surround, plan_typing, PlanKind, TypingPlan,
+};
+pub use emmet::{expand as expand_emmet, is_void as is_void_element, EmmetError, Expansion};
+pub use quickfix::{
+    parse_output as parse_quickfix_output, ParseReport as QuickfixParseReport, QuickfixCounts,
+    QuickfixItem, QuickfixList, Severity as QuickfixSeverity,
+};
+pub use references::{
+    find_references, identifier_at, is_valid_identifier, next_reference, prev_reference,
+    rename_preview, Reference, ReferenceKind, ReferenceReport, RenameError, RenamePreview,
+};
+pub use textobjects::{
+    expand_selection, text_object, Scope as TextObjectScope, SelectionHistory, TextObjectKind,
+};
+
+pub use a11y::{
+    announce_caret, announce_diagnostics, announce_selection, audit_accessibility, reading_order,
+    spell_number, verbalize, A11yIssue, A11yIssueKind, A11yReport, AnnounceOptions,
+    AnnounceSeverity, BlockKind, DiagnosticToAnnounce, ReadingBlock, Verbosity,
+};
+pub use annotations::{
+    annotation_summary, render_triage, scan_annotations, Annotation, AnnotationOptions,
+    AnnotationReport, AnnotationStats, Date as AnnotationDate, MarkerKind,
+};
+pub use colors::{
+    color_summary, contrast_verdict, convert_literals, exact_name, named_color, nearest_named,
+    palette, parse_color, scan_colors, ColorLiteral, ColorScan, ColorScanOptions, ContrastVerdict,
+    Notation as ColorNotation, Rgba,
+};
+pub use concordance::{
+    collocates, concordance_summary, dispersion, is_stopword, keyness, kwic, ngrams, tokenize,
+    word_frequencies, ConcordanceOptions, FrequencyReport, Keyness, Kwic, Ngram, Token,
+    TokenStream, WordFreq,
+};
+pub use links::{
+    audit_links, classify_target, host_counts, host_of, link_summary, looks_like_email,
+    normalize_label, valid_percent_escapes, Link, LinkDefinition, LinkDiagKind, LinkDiagnostic,
+    LinkKind, LinkReport, LinkStats, TargetKind,
+};
+
+pub use bidi::{
+    bidi_class, bidi_report, mirrored as bidi_mirrored, paragraph_direction,
+    resolve_levels as bidi_resolve_levels, visual_order as bidi_visual_order,
+    visual_string as bidi_visual_string, BaseDirection, BidiClass, BidiReport, VisualChar,
+};
+pub use brackets::{
+    apply_repair, depth_histogram, depth_profile, diagnose as diagnose_brackets, enclosing_chain,
+    pair_at, repair as repair_brackets, repair_plan, BracketChar, BracketDiagnosis, BracketIssue,
+    DiagnoseOptions, EnclosingPair, IssueKind, RepairEdit, RepairPlan, RepairStrategy,
+};
+pub use completion::{
+    apply_completion, complete as complete_at, completion_report, harvest as harvest_identifiers,
+    score_match as completion_score, signature_help_at, word_prefix_at, Candidate, CandidateKind,
+    CompletionItem, CompletionReport, Param as SignatureParam, Signature, SignatureHelp,
+};
+pub use crdt::{
+    from_text as crdt_from_text, Crdt, CrdtStats, Id as CrdtId, Integrated as CrdtIntegrated,
+    Op as CrdtOp,
+};
+pub use histogram::{
+    detect_moves, histogram_diff as histogram_line_diff, histogram_report, refine_pair,
+    similarity as diff_similarity, HOp, HistogramDiff, HistogramStats, MovedBlock, RefinedSpan,
+    TokenKind as RefineTokenKind,
+};
+pub use ot::{
+    map_position as ot_map_position, rebase as ot_rebase, transform as ot_transform,
+    Component as OtComponent, OpBuilder, OpStats, Operation as OtOperation,
+};
+pub use patience::{
+    apply_ops as apply_diff_ops, char_diff, choose_algorithm, compare_algorithms, histogram_diff,
+    lcs_diff, patience_diff, similarity_percent, COp, CharDiff, DiffAlgorithm, PDiff, PDiffStats,
+    POp,
+};
+pub use phonetic::{
+    affix_variants, edit_distance, keyboard_distance, metaphone_lite, nysiis_lite,
+    phonetic_profile, rank_suggestions, soundex, stem_lite, strip_affixes, Suggestion,
+};
+pub use regex_nfa::{
+    search_report as regex_search_report, Match as RegexMatch, Regex, RegexReport,
+};
+pub use rope::{chunk_plan, recommend_core, CoreChoice, Rope, RopeStats};
+pub use semantic_tokens::{
+    classify as classify_semantic_tokens, decode as decode_semantic_tokens,
+    diff_tokens as diff_semantic_tokens, encode as encode_semantic_tokens,
+    legend_json as semantic_token_legend_json, report as semantic_token_report, SemanticToken,
+    TokenDiff as SemanticTokenDiff, TokenReport as SemanticTokenReport,
+};
+pub use syntax_tree::{
+    node_text as syntax_node_text, parse as parse_syntax_tree, Edit as SyntaxEdit,
+    Node as SyntaxNode, NodeKind as SyntaxNodeKind, ReuseStats as SyntaxReuseStats,
+    Tree as SyntaxTree, TreeStats as SyntaxTreeStats,
+};
+pub use tsquery::{
+    parse_query, query_report as ts_query_report, run_query, Capture as QueryCapture,
+    Predicate as QueryPredicate, Query as TsQuery, QueryError, QueryMatch, QueryReport,
+};
+pub use undo_tree::{
+    diff_delta as undo_diff_delta, HistoryNode, HistoryStats, NodeId as HistoryNodeId,
+    UndoTree as BranchingUndoTree,
+};
+pub use workspace::{
+    estimate_restore_cost, eviction_plan, group_tabs, normalize_path, plan_restore, DesiredTab,
+    DiskFact, RememberedEntry, RestoreAction, RestoreCost, RestoreOptions, RestorePlan,
 };
 
 use std::path::{Path, PathBuf};
@@ -266,7 +503,7 @@ impl Language {
         }
     }
 
-    fn keywords(self) -> &'static [&'static str] {
+    pub(crate) fn keywords(self) -> &'static [&'static str] {
         match self {
             Language::Rust => &[
                 "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else",
@@ -840,6 +1077,11 @@ pub struct Document {
     last_edit: EditKind,
     /// Preferred column (chars) for vertical movement.
     goal_col: Option<usize>,
+    /// Expand-selection ladder for shrink-selection:
+    /// `(previous, expanded, text_hash)` per step, capped.
+    /// The hash makes a stale ladder (text edited since the
+    /// expansion) refuse instead of selecting wrong offsets.
+    selection_history: Vec<((usize, usize), (usize, usize), u64)>,
 }
 
 impl Document {
@@ -864,6 +1106,7 @@ impl Document {
             redo: Vec::new(),
             last_edit: EditKind::Other,
             goal_col: None,
+            selection_history: Vec::new(),
         }
     }
 
@@ -893,6 +1136,7 @@ impl Document {
             redo: Vec::new(),
             last_edit: EditKind::Other,
             goal_col: None,
+            selection_history: Vec::new(),
         }
     }
 

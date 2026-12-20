@@ -4,35 +4,80 @@
 //! vector shapes).
 //!
 //!   crabby-login [--theme light|dark|glass] [--demo] [--real]
+//!                [--greetd]
 //!                [--state greeter|password|pin|error|lockout|power|signed-in]
 //!                [--offset-min N] [--now UNIX]
 //!   crabby-login --render out.png   (headless screenshot, demo)
 //! Env equivalents: CRABBY_LOGIN_THEME / CRABBY_LOGIN_RENDER.
 //!
-//! SECURITY: **Preview only: does not log you in.** This is a
-//! normal window. Without `--demo` the authenticator is the
-//! unavailable-backend stub and sign-in always fails closed; with
-//! `--demo` a labelled demo stub accepts any entry so the flow
-//! (including lockout, via "Simulate reject") can be previewed.
-//! Typed characters are discarded at the input boundary; only
-//! entry length is tracked. Power actions are planned and
-//! confirmed, never executed. Users/sessions come from a real
-//! read-only `/etc/passwd` + XDG session-directory readout unless
-//! `--demo` (or an empty readout) selects the labelled sample
-//! data. See docs/LOGIN_SCREEN.md.
+//! SECURITY: by default this is a preview that does not log you
+//! in: the authenticator is the unavailable-backend stub and
+//! sign-in fails closed, typed characters are discarded (length
+//! only), and power actions are planned/confirmed, never
+//! executed. `--demo` uses a labelled stub and sample data.
+//! `--greetd` is the real greeter mode (requires `GREETD_SOCK`,
+//! refused honestly when absent): typed answers live in a wiped
+//! secure buffer, PAM prompts are relayed from greetd, and on
+//! success the selected session's `Exec` argv is handed to
+//! greetd `start_session`; confirmed power actions go to logind.
+//! Users/sessions come from a real `/etc/passwd` + XDG session
+//! readout unless `--demo` (or an empty readout) selects the
+//! labelled sample data, which greetd mode refuses to use.
+//! Live accessibility toggles launch allowlisted tools and
+//! keyboard changes apply via `setxkbmap`; demo is model-only.
+//! See docs/LOGIN_SCREEN.md.
 
 use crabby_suite_ui::chrome;
 
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
+use crabby_auth::greetd::AuthMessageKind;
 use crabby_login::discover::{discover_sessions, discover_users};
 use crabby_login::encode_png_argb;
-use crabby_login::model::{
-    caps_lock_hint, sample_sessions, sample_users, shake_offset_ms, AccessibilitySettings,
-    CredentialKind, DemoAuthenticator, EntryFeedback, GreeterController, GreeterPhase,
-    LocalePicker, PowerAction, PowerMenu, PowerPhase, SubmitResult, UnavailableAuthenticator,
+use crabby_login::live::{
+    apply_keyboard, build_session_env, logind_power, parse_exec_argv, resolve_program,
+    A11yLauncher, A11yTool, GreetdSession, GreetdStep,
 };
+use crabby_login::model::{
+    caps_lock_hint, load_family_gate, sample_sessions, sample_users, shake_offset_ms,
+    AccessibilitySettings, CredentialKind, DemoAuthenticator, EntryFeedback, FamilyGate,
+    GreeterController, GreeterPhase, LocalePicker, PowerAction, PowerMenu, PowerPhase,
+    SubmitResult, UnavailableAuthenticator,
+};
+use crabby_login::persist::{default_path, GreeterPrefs};
+
+/// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
+/// `(gate, load_error)`. An explicitly configured file that
+/// fails to load is a printed warning plus a recorded error
+/// the controller fails closed on (corrupt-state block) —
+/// never silently "no gate", and never a crash.
+fn family_gate_from_env() -> (Option<FamilyGate>, Option<String>) {
+    family_gate_from_path(std::env::var_os("CRABBY_FAMILY_GATE_FILE"))
+}
+
+/// Pure core: an explicitly configured gate path is honoured
+/// even when it is not valid UTF-8 (`env::var` would error
+/// and silently disable the gate -- fail-open). Only an unset
+/// or empty value means "no gate".
+fn family_gate_from_path(
+    configured: Option<std::ffi::OsString>,
+) -> (Option<FamilyGate>, Option<String>) {
+    let Some(path) = configured.filter(|p| !p.is_empty()) else {
+        return (None, None);
+    };
+    let path = std::path::PathBuf::from(path);
+    match load_family_gate(&path) {
+        Ok(gate) => (Some(gate), None),
+        Err(e) => {
+            eprintln!(
+                "crabby-login: warning: family gate file {path:?} failed to load: {e}; \
+                 failing closed"
+            );
+            (None, Some(e.to_string()))
+        }
+    }
+}
 use crabby_login::time::{
     civil_from_unix, discover_offset_min, format_countdown, format_date_long, format_time,
     OffsetSource,
@@ -69,7 +114,8 @@ impl TimeSource {
         if self.frozen {
             self.base_unix
         } else {
-            self.base_unix + self.start.elapsed().as_secs() as i64
+            self.base_unix
+                .saturating_add(self.start.elapsed().as_secs() as i64)
         }
     }
 }
@@ -91,6 +137,14 @@ struct App {
     hits: Hits,
     status: String,
     demo: bool,
+    /// Real greeter mode (`--greetd`): PAM via greetd, session
+    /// start, logind power. Never combined with demo/render.
+    greetd: bool,
+    greetd_session: Option<GreetdSession<std::os::unix::net::UnixStream>>,
+    /// Outstanding PAM prompt kind awaiting an answer.
+    prompt: Option<AuthMessageKind>,
+    a11y_launcher: A11yLauncher,
+    should_exit: bool,
     time: TimeSource,
     offset_min: i32,
     offset_source: OffsetSource,
@@ -105,17 +159,24 @@ struct App {
     caps_lock: bool,
     /// When the last entry was rejected, for the shake.
     shake_started: Option<Instant>,
+    /// Remembered-choices prefs file (live mode only; demo and
+    /// render never load or save it). Non-credential choices
+    /// only — see persist module security note.
+    prefs_path: Option<std::path::PathBuf>,
+    prefs_dirty: bool,
 }
 
 impl App {
     fn new(
         kind: ThemeKind,
         demo: bool,
+        greetd: bool,
         real: bool,
         offset_min: i32,
         offset_source: OffsetSource,
         frozen_now: Option<i64>,
         seed: SeedState,
+        prefs_path: Option<std::path::PathBuf>,
     ) -> Self {
         let time = match frozen_now {
             Some(t) => TimeSource::frozen(t),
@@ -158,11 +219,18 @@ impl App {
             hits: Hits::default(),
             status: if demo {
                 "Preview only: does not log you in. Demo stub accepts any entry.".into()
+            } else if greetd {
+                "greetd mode: sign-in relays PAM prompts from greetd and starts the selected session.".into()
             } else {
                 "Preview only: does not log you in. No auth backend wired; sign-in fails closed."
                     .into()
             },
             demo,
+            greetd: greetd && !demo,
+            greetd_session: None,
+            prompt: None,
+            a11y_launcher: A11yLauncher::new(),
+            should_exit: false,
             time,
             offset_min,
             offset_source,
@@ -178,9 +246,103 @@ impl App {
             reject_demo: false,
             caps_lock: false,
             shake_started: None,
+            prefs_path: if demo { None } else { prefs_path },
+            prefs_dirty: false,
         };
+        app.apply_prefs();
+        let (family_gate, family_gate_error) = family_gate_from_env();
+        match family_gate_error {
+            Some(error) => app
+                .controller
+                .set_family_gate_load_error(Some(error), offset_min),
+            None => app.controller.set_family_gate(family_gate, offset_min),
+        }
+        if let Some(reason) = app.controller.family_blocked_reason(now) {
+            app.status = format!("Family limits: {reason}");
+            app.controller.announcement = format!("{reason}");
+        }
+        if app.greetd {
+            app.controller.enable_secure_entry();
+            let sample_user = app
+                .controller
+                .current_user()
+                .map(|u| u.sample)
+                .unwrap_or(true);
+            let sample_session = app
+                .controller
+                .current_session()
+                .map(|s| s.is_sample())
+                .unwrap_or(true);
+            if sample_user || sample_session {
+                app.status =
+                    "greetd mode: sample users/sessions cannot log in; real /etc/passwd and session files are required."
+                        .into();
+            }
+        }
         app.seed(seed, now);
         app
+    }
+
+    /// Load remembered choices and apply them, validated
+    /// against the discovered user/session lists and the
+    /// known locale/keyboard codes. A remembered user/session
+    /// that no longer exists falls back to the first entry
+    /// and says so; auth behaviour is unchanged (preview
+    /// authenticator still fails closed / demo stub labelled).
+    fn apply_prefs(&mut self) {
+        let Some(path) = &self.prefs_path else {
+            return;
+        };
+        let prefs = GreeterPrefs::load_from(path);
+        let mut notes = Vec::new();
+        if prefs.remembered_user_missing(&self.controller.users) {
+            notes.push("remembered user no longer exists");
+        }
+        if prefs.remembered_session_missing(&self.controller.sessions) {
+            notes.push("remembered session no longer exists");
+        }
+        self.controller.selected_user = prefs.user_index(&self.controller.users);
+        self.controller.selected_session = prefs.session_index(&self.controller.sessions);
+        let remembered = prefs.locale_picker();
+        if prefs.locale_code.is_some() {
+            self.locale.locale = remembered.locale;
+        }
+        if prefs.keyboard_code.is_some() {
+            self.locale.keyboard = remembered.keyboard;
+        }
+        self.a11y = prefs.accessibility;
+        if !notes.is_empty() {
+            self.status = format!(
+                "Preview only: does not log you in. {} - defaults selected.",
+                notes.join("; ")
+            );
+        }
+    }
+
+    /// Save remembered choices after an explicit change
+    /// (user/session/locale/keyboard/accessibility). Never
+    /// saves on a plain close with no change, so a missing
+    /// remembered user is not silently overwritten.
+    fn persist_prefs(&mut self) {
+        if self.demo || !self.prefs_dirty {
+            return;
+        }
+        let Some(path) = self.prefs_path.clone() else {
+            return;
+        };
+        let prefs = GreeterPrefs {
+            last_user: self.controller.current_user().map(|u| u.username.clone()),
+            last_session: self.controller.current_session().map(|s| s.id.clone()),
+            locale_code: Some(self.locale.locale().code.to_string()),
+            keyboard_code: Some(self.locale.keyboard().code.to_string()),
+            accessibility: self.a11y,
+        };
+        match prefs.save_to(&path) {
+            Ok(()) => self.prefs_dirty = false,
+            Err(e) => {
+                self.status = format!("Could not save remembered choices: {e}");
+            }
+        }
     }
 
     fn seed(&mut self, seed: SeedState, now: i64) {
@@ -231,7 +393,7 @@ impl App {
                 self.status = "Incorrect password (demo). Nothing was verified; try again.".into();
             }
             SeedState::Power => {
-                self.power.request(PowerAction::ShutDown);
+                self.power.request_at(PowerAction::ShutDown, now);
                 self.status =
                     "Power actions are planned and confirmed, never executed here.".into();
             }
@@ -255,6 +417,10 @@ impl App {
     }
 
     fn submit(&mut self) {
+        if self.greetd {
+            self.greetd_submit();
+            return;
+        }
         let now = self.time.now_unix();
         let result = if self.demo {
             let mut auth = DemoAuthenticator::new(
@@ -306,10 +472,278 @@ impl App {
             SubmitResult::AlreadySignedInDemo => {
                 "Already signed in (demo). Preview only: does not log you in.".into()
             }
+            SubmitResult::FamilyBlocked { reason } => {
+                format!("Family limits: {reason}")
+            }
         };
     }
 
+    /// Cancel any in-progress greetd conversation (user/session
+    /// switch, Escape, exit). The secure buffer is wiped.
+    fn cancel_greetd(&mut self, reason: &str) {
+        self.controller.entry_clear();
+        self.prompt = None;
+        if let Some(session) = &mut self.greetd_session {
+            if session.is_active() {
+                match session.cancel() {
+                    Ok(_) => self.status = format!("greetd conversation cancelled ({reason})."),
+                    Err(e) => {
+                        self.status = format!("greetd cancel failed ({reason}): {e}");
+                        self.greetd_session = None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn greetd_submit(&mut self) {
+        let now = self.time.now_unix();
+        // Answering an outstanding PAM prompt.
+        if let Some(kind) = self.prompt {
+            let Some(session) = &mut self.greetd_session else {
+                self.prompt = None;
+                self.controller.entry_clear();
+                self.status = "greetd connection lost; press Sign in to retry.".into();
+                return;
+            };
+            // Take the secure entry out of the controller borrow:
+            // answer_* wipes it.
+            let mut entry = self
+                .controller
+                .secure_entry_mut()
+                .map(|e| std::mem::take(e))
+                .unwrap_or_default();
+            let result = match kind {
+                AuthMessageKind::Secret => session.answer_secret(&mut entry),
+                AuthMessageKind::Visible => session.answer_visible(&mut entry),
+                AuthMessageKind::Info | AuthMessageKind::Error => session.answer_none(),
+            };
+            entry.clear();
+            self.controller.entry_clear();
+            self.prompt = None;
+            match result {
+                Ok(step) => self.handle_greetd_step(step, now),
+                Err(e) => {
+                    self.greetd_session = None;
+                    self.status = format!("greetd answer failed: {e}. Press Sign in to retry.");
+                }
+            }
+            return;
+        }
+        // Starting a new conversation: validate everything that
+        // can fail before the user types a password.
+        let Some(user) = self.controller.current_user().cloned() else {
+            self.status = "No user selected.".into();
+            return;
+        };
+        if user.sample {
+            self.status =
+                "Refused: sample users cannot log in via greetd. Real /etc/passwd users are required."
+                    .into();
+            return;
+        }
+        let Some(session_info) = self.controller.current_session().cloned() else {
+            self.status = "No desktop session selected.".into();
+            return;
+        };
+        if session_info.is_sample() {
+            self.status =
+                "Refused: sample sessions cannot be started. A real session .desktop file is required."
+                    .into();
+            return;
+        }
+        if let Err(e) = parse_exec_argv(&session_info.exec).and_then(|argv| resolve_program(&argv))
+        {
+            self.status = format!("Refused: selected session cannot be started: {e}");
+            return;
+        }
+        if let Some(reason) = self.controller.greetd_blocked_reason(now) {
+            self.controller.entry_clear();
+            self.status = format!("Family limits: {reason}");
+            self.controller.announcement = reason.into();
+            return;
+        }
+        let remaining = self.controller.current_lockout().remaining_secs(now);
+        if remaining > 0 {
+            self.controller.entry_clear();
+            self.status = format!(
+                "Too many attempts. Try again in {}.",
+                format_countdown(remaining)
+            );
+            return;
+        }
+        if self.greetd_session.is_none() {
+            match GreetdSession::connect_env() {
+                Ok(session) => self.greetd_session = Some(session),
+                Err(e) => {
+                    self.status = format!("greetd unavailable: {e}");
+                    return;
+                }
+            }
+        }
+        // Anything typed before the first prompt is not an answer
+        // to anything; wipe it rather than sending it as one.
+        self.controller.entry_clear();
+        let session = self.greetd_session.as_mut().expect("connected above");
+        match session.begin(&user.username) {
+            Ok(step) => self.handle_greetd_step(step, now),
+            Err(e) => {
+                self.greetd_session = None;
+                self.status = format!("greetd create_session failed: {e}");
+            }
+        }
+    }
+
+    fn handle_greetd_step(&mut self, step: GreetdStep, now: i64) {
+        let mut step = step;
+        // Info/error prompts are shown, then acknowledged; loop
+        // (bounded by the conversation prompt cap) to the next
+        // real prompt or outcome.
+        for _ in 0..40 {
+            match step {
+                GreetdStep::Prompt { kind, message } => {
+                    let message = if message.is_empty() {
+                        match kind {
+                            AuthMessageKind::Secret => "Password:".into(),
+                            AuthMessageKind::Visible => "Answer:".into(),
+                            _ => String::new(),
+                        }
+                    } else {
+                        message
+                    };
+                    self.controller.announcement = message.clone();
+                    match kind {
+                        AuthMessageKind::Info | AuthMessageKind::Error => {
+                            self.status = format!("greetd/PAM: {message}");
+                            let Some(session) = &mut self.greetd_session else {
+                                return;
+                            };
+                            match session.answer_none() {
+                                Ok(next) => step = next,
+                                Err(e) => {
+                                    self.greetd_session = None;
+                                    self.status = format!("greetd acknowledgement failed: {e}");
+                                    return;
+                                }
+                            }
+                        }
+                        AuthMessageKind::Secret | AuthMessageKind::Visible => {
+                            self.prompt = Some(kind);
+                            self.controller.entry_clear();
+                            self.status = if kind == AuthMessageKind::Secret {
+                                "greetd/PAM secret prompt: type your answer and press Sign in."
+                                    .into()
+                            } else {
+                                "greetd/PAM visible prompt: type your answer and press Sign in."
+                                    .into()
+                            };
+                            return;
+                        }
+                    }
+                }
+                GreetdStep::Authenticated => {
+                    let username = self
+                        .controller
+                        .current_user()
+                        .map(|u| u.username.clone())
+                        .unwrap_or_default();
+                    self.controller.note_auth_success(&username);
+                    let Some(session_info) = self.controller.current_session().cloned() else {
+                        self.cancel_greetd("no session selected after authentication");
+                        return;
+                    };
+                    let cmd = match parse_exec_argv(&session_info.exec)
+                        .and_then(|argv| resolve_program(&argv))
+                    {
+                        Ok(cmd) => cmd,
+                        Err(e) => {
+                            self.cancel_greetd("session Exec refused after authentication");
+                            self.status = format!("Authenticated, but session refused: {e}");
+                            return;
+                        }
+                    };
+                    let env = build_session_env(self.locale.locale().code, session_info.kind);
+                    let Some(session) = &mut self.greetd_session else {
+                        self.status = "greetd connection lost after authentication.".into();
+                        return;
+                    };
+                    match session.start(&cmd, &env) {
+                        Ok(next) => step = next,
+                        Err(e) => {
+                            self.greetd_session = None;
+                            self.status = format!("greetd start_session failed: {e}");
+                            return;
+                        }
+                    }
+                }
+                GreetdStep::Started => {
+                    self.prompt = None;
+                    self.controller.entry_clear();
+                    self.status = "Session started by greetd. Exiting the greeter.".into();
+                    self.controller.announcement = "Session started.".into();
+                    self.should_exit = true;
+                    return;
+                }
+                GreetdStep::AuthFailed { description } => {
+                    let username = self
+                        .controller
+                        .current_user()
+                        .map(|u| u.username.clone())
+                        .unwrap_or_default();
+                    let (failures, lockout_secs) =
+                        self.controller.note_auth_failure(&username, now);
+                    self.shake_started = Some(Instant::now());
+                    self.prompt = None;
+                    self.controller.entry_clear();
+                    self.status = if lockout_secs > 0 {
+                        format!(
+                            "Authentication failed ({failures} failures). Try again in {}.",
+                            format_countdown(lockout_secs)
+                        )
+                    } else if description.is_empty() {
+                        format!("Authentication failed ({failures} failures). Try again.")
+                    } else {
+                        format!("{description} ({failures} failures). Try again.")
+                    };
+                    self.controller.announcement = "Authentication failed.".into();
+                    return;
+                }
+                GreetdStep::Failed { description } => {
+                    self.prompt = None;
+                    self.controller.entry_clear();
+                    // Stream may be desynced; reconnect on retry.
+                    self.greetd_session = None;
+                    self.status = format!("greetd failed: {description}. Press Sign in to retry.");
+                    return;
+                }
+                GreetdStep::Cancelled => {
+                    self.prompt = None;
+                    self.controller.entry_clear();
+                    self.status = "greetd conversation cancelled.".into();
+                    return;
+                }
+            }
+        }
+        self.cancel_greetd("too many PAM messages");
+        self.status = "greetd conversation exceeded the message cap; cancelled.".into();
+    }
+
     fn activate(&mut self, id: &str) {
+        let prefs_relevant = id.starts_with("user:")
+            || id.starts_with("session:")
+            || id.starts_with("locale-")
+            || id.starts_with("kb-")
+            || id.starts_with("a11y-");
+        if prefs_relevant {
+            self.prefs_dirty = true;
+        }
+        self.activate_inner(id);
+        if prefs_relevant {
+            self.persist_prefs();
+        }
+    }
+
+    fn activate_inner(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -318,14 +752,21 @@ impl App {
             return;
         }
         if let Some(d) = id.strip_prefix("pin:") {
+            // Same gate as keyboard text: no entry after the
+            // demo sign-in or under a power dialog.
+            if self.controller.phase != GreeterPhase::Greeter
+                || self.power.phase != PowerPhase::Idle
+            {
+                return;
+            }
             match d {
                 "back" => {
-                    self.controller.entry.backspace();
+                    self.controller.entry_backspace();
                 }
-                "clear" => self.controller.entry.clear(),
+                "clear" => self.controller.entry_clear(),
                 _ => {
                     if let Some(c) = d.chars().next() {
-                        self.controller.entry.push(c);
+                        self.controller.entry_push(c);
                     }
                 }
             }
@@ -333,6 +774,9 @@ impl App {
         }
         if let Some(n) = id.strip_prefix("user:") {
             if let Ok(i) = n.parse::<usize>() {
+                if self.greetd && i != self.controller.selected_user {
+                    self.cancel_greetd("user switch");
+                }
                 if self.controller.select_user(i) {
                     self.status = format!(
                         "Selected {}. Entry cleared; lockout counters are per user.",
@@ -347,6 +791,9 @@ impl App {
         }
         if let Some(n) = id.strip_prefix("session:") {
             if let Ok(i) = n.parse::<usize>() {
+                if self.greetd && i != self.controller.selected_session {
+                    self.cancel_greetd("session switch");
+                }
                 if self.controller.select_session(i) {
                     let s = self.controller.current_session();
                     self.status = format!(
@@ -371,11 +818,21 @@ impl App {
                 _ => None,
             };
             if let Some(action) = action {
-                self.power.request(action);
-                self.status = format!(
-                    "{}: confirmation required. Nothing will be executed.",
-                    action.label()
-                );
+                // Deadline-bound confirmation: a stale dialog
+                // must not be confirmable minutes later.
+                self.power.request_at(action, self.time.now_unix());
+                self.status = if self.greetd {
+                    format!(
+                        "{}: confirmation required. Confirming asks logind to {}.",
+                        action.label(),
+                        action.label().to_lowercase()
+                    )
+                } else {
+                    format!(
+                        "{}: confirmation required. Nothing will be executed.",
+                        action.label()
+                    )
+                };
             }
             return;
         }
@@ -386,20 +843,32 @@ impl App {
                 self.status = "Back at the greeter preview. No session was started.".into();
             }
             "kind-set:password" | "kind-set:pin" => {
+                if self.greetd {
+                    self.status =
+                        "greetd mode: PAM decides what to ask; entry kind is not switchable."
+                            .into();
+                    return;
+                }
                 let next = if id.ends_with("pin") {
                     CredentialKind::Pin
                 } else {
                     CredentialKind::Password
                 };
                 if next != self.controller.entry.kind {
-                    self.controller.entry.set_kind(next);
+                    self.controller.entry_set_kind(next);
                     self.controller.announcement =
                         format!("{} entry. Type to enter.", next.label());
                 }
             }
             "kind-toggle" => {
+                if self.greetd {
+                    self.status =
+                        "greetd mode: PAM decides what to ask; entry kind is not switchable."
+                            .into();
+                    return;
+                }
                 let next = self.controller.entry.kind.other();
-                self.controller.entry.set_kind(next);
+                self.controller.entry_set_kind(next);
                 self.controller.announcement = format!("{} entry. Type to enter.", next.label());
             }
             "hour12" => self.hour12 = !self.hour12,
@@ -421,35 +890,85 @@ impl App {
             }
             "locale-prev" => {
                 self.locale.cycle_locale(false);
-                self.status = format!(
-                    "Language model: {} ({}). Not applied to the OS in this preview.",
-                    self.locale.locale().name,
-                    self.locale.locale().code
-                );
+                self.status = if self.demo {
+                    format!(
+                        "Language model: {} ({}). Demo: not applied.",
+                        self.locale.locale().name,
+                        self.locale.locale().code
+                    )
+                } else if self.greetd {
+                    format!(
+                        "Language: {} ({}). Passed as LANG to the session greetd starts.",
+                        self.locale.locale().name,
+                        self.locale.locale().code
+                    )
+                } else {
+                    format!(
+                        "Language: {} ({}). Stored for the next session; not applied to this preview process.",
+                        self.locale.locale().name,
+                        self.locale.locale().code
+                    )
+                };
             }
             "locale-next" => {
                 self.locale.cycle_locale(true);
-                self.status = format!(
-                    "Language model: {} ({}). Not applied to the OS in this preview.",
-                    self.locale.locale().name,
-                    self.locale.locale().code
-                );
+                self.status = if self.demo {
+                    format!(
+                        "Language model: {} ({}). Demo: not applied.",
+                        self.locale.locale().name,
+                        self.locale.locale().code
+                    )
+                } else if self.greetd {
+                    format!(
+                        "Language: {} ({}). Passed as LANG to the session greetd starts.",
+                        self.locale.locale().name,
+                        self.locale.locale().code
+                    )
+                } else {
+                    format!(
+                        "Language: {} ({}). Stored for the next session; not applied to this preview process.",
+                        self.locale.locale().name,
+                        self.locale.locale().code
+                    )
+                };
             }
             "kb-prev" => {
                 self.locale.cycle_keyboard(false);
-                self.status = format!(
-                    "Keyboard model: {} ({}). Layout is not applied in this preview.",
-                    self.locale.keyboard().name,
-                    self.locale.keyboard().code
-                );
+                self.status = if self.demo {
+                    format!(
+                        "Keyboard model: {} ({}). Demo: layout not applied.",
+                        self.locale.keyboard().name,
+                        self.locale.keyboard().code
+                    )
+                } else {
+                    match apply_keyboard(self.locale.keyboard().code) {
+                        Ok(msg) => msg,
+                        Err(e) => format!(
+                            "Keyboard {} ({}) not applied: {e}",
+                            self.locale.keyboard().name,
+                            self.locale.keyboard().code
+                        ),
+                    }
+                };
             }
             "kb-next" => {
                 self.locale.cycle_keyboard(true);
-                self.status = format!(
-                    "Keyboard model: {} ({}). Layout is not applied in this preview.",
-                    self.locale.keyboard().name,
-                    self.locale.keyboard().code
-                );
+                self.status = if self.demo {
+                    format!(
+                        "Keyboard model: {} ({}). Demo: layout not applied.",
+                        self.locale.keyboard().name,
+                        self.locale.keyboard().code
+                    )
+                } else {
+                    match apply_keyboard(self.locale.keyboard().code) {
+                        Ok(msg) => msg,
+                        Err(e) => format!(
+                            "Keyboard {} ({}) not applied: {e}",
+                            self.locale.keyboard().name,
+                            self.locale.keyboard().code
+                        ),
+                    }
+                };
             }
             "a11y-large" => self.a11y.large_text = !self.a11y.large_text,
             "a11y-contrast" => self.a11y.high_contrast = !self.a11y.high_contrast,
@@ -457,24 +976,83 @@ impl App {
             "a11y-announce" => self.a11y.announcements = !self.a11y.announcements,
             "a11y-reader" => {
                 self.a11y.screen_reader = !self.a11y.screen_reader;
-                self.status =
-                    "Screen reader toggle is a model only; no reader is started here.".into();
+                if self.demo {
+                    self.status =
+                        "Screen reader toggle is a model only in demo; no reader is started."
+                            .into();
+                } else {
+                    match self
+                        .a11y_launcher
+                        .set(A11yTool::ScreenReader, self.a11y.screen_reader)
+                    {
+                        Ok(msg) => self.status = msg,
+                        Err(e) => {
+                            self.a11y.screen_reader = false;
+                            self.status = e;
+                        }
+                    }
+                }
             }
             "a11y-osk" => {
                 self.a11y.on_screen_keyboard = !self.a11y.on_screen_keyboard;
-                self.status = "On-screen keyboard toggle is a model only in this preview.".into();
+                if self.demo {
+                    self.status = "On-screen keyboard toggle is a model only in demo.".into();
+                } else {
+                    match self
+                        .a11y_launcher
+                        .set(A11yTool::OnScreenKeyboard, self.a11y.on_screen_keyboard)
+                    {
+                        Ok(msg) => self.status = msg,
+                        Err(e) => {
+                            self.a11y.on_screen_keyboard = false;
+                            self.status = e;
+                        }
+                    }
+                }
             }
             "a11y-magnifier" => {
                 self.a11y.magnifier = !self.a11y.magnifier;
-                self.status = "Magnifier toggle is a model only in this preview.".into();
+                if self.demo {
+                    self.status = "Magnifier toggle is a model only in demo.".into();
+                } else {
+                    match self
+                        .a11y_launcher
+                        .set(A11yTool::Magnifier, self.a11y.magnifier)
+                    {
+                        Ok(msg) => self.status = msg,
+                        Err(e) => {
+                            self.a11y.magnifier = !self.a11y.magnifier;
+                            self.status = e;
+                        }
+                    }
+                }
             }
             "power-cancel" => {
                 self.power.cancel();
                 self.status = "Power action cancelled. Nothing was executed.".into();
             }
             "power-confirm" => {
-                if let Some(plan) = self.power.confirm() {
-                    self.status = format!("Planned, not executed: {plan}");
+                let action = match self.power.phase {
+                    PowerPhase::Confirming(a) => Some(a),
+                    _ => None,
+                };
+                if let Some(plan) = self.power.confirm_at(self.time.now_unix()) {
+                    if self.greetd {
+                        // Real execution path: logind, interactive=false.
+                        self.power.cancel();
+                        self.status = match action {
+                            Some(action) => match logind_power(action) {
+                                Ok(msg) => msg,
+                                Err(e) => e,
+                            },
+                            None => "Power action lost; nothing was executed.".into(),
+                        };
+                    } else {
+                        self.status = format!("Planned, not executed: {plan}");
+                    }
+                } else {
+                    self.status =
+                        "Power confirmation expired; nothing was planned or executed.".into();
                 }
             }
             "power-ok" => {
@@ -602,7 +1180,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         w,
         "Crabby Login",
-        "Greeter preview - preview only: does not log you in",
+        if app.greetd {
+            "greetd greeter - PAM sign-in, starts your session"
+        } else if app.demo {
+            "Greeter demo - sample data, does not log you in"
+        } else {
+            "Greeter preview - preview only: does not log you in"
+        },
         app.kind,
         &pal,
         &mut app.hits,
@@ -626,7 +1210,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         w,
         h,
         &app.status.clone(),
-        "Preview only: does not log you in",
+        if app.greetd {
+            "greetd mode: real sign-in"
+        } else {
+            "Preview only: does not log you in"
+        },
         app.kind,
         &pal,
     );
@@ -651,6 +1239,8 @@ fn draw_greeter_panel(
     let cx = x + w / 2.0;
     let chip_label = if app.demo {
         "DEMO AUTH STUB"
+    } else if app.greetd {
+        "GREETD / PAM"
     } else {
         "PREVIEW ONLY"
     };
@@ -772,7 +1362,26 @@ fn draw_greeter_panel(
     p.rounded_rect(Rect::new(lx - 9.0, ly - 5.0, 18.0, 15.0), 3.0, pal.muted);
     p.circle(Point::new(lx, ly + 2.0), 2.6, pal.paper);
     let entry = &app.controller.entry;
-    if entry.is_empty() {
+    let visible_answer = if app.prompt == Some(AuthMessageKind::Visible) {
+        app.controller
+            .secure_entry()
+            .map(|e| e.as_str().to_string())
+            .filter(|t| !t.is_empty())
+    } else {
+        None
+    };
+    if let Some(visible) = &visible_answer {
+        // Visible PAM prompt: the answer is shown, by definition.
+        text.draw_center(
+            p,
+            &text.fit(visible, 16.0, 280.0),
+            cx + 14.0,
+            field.y() + 31.0,
+            16.0,
+            pal.ink,
+            false,
+        );
+    } else if entry.is_empty() {
         text.draw_center(
             p,
             &format!("Enter {}", entry.kind.label().to_lowercase()),
@@ -833,7 +1442,11 @@ fn draw_greeter_panel(
     } else {
         text.draw(
             p,
-            "Auth backend: none (stub)",
+            if app.greetd {
+                "Auth: greetd / PAM"
+            } else {
+                "Auth backend: none (stub)"
+            },
             cx + 12.0,
             y + 335.0,
             12.5,
@@ -890,16 +1503,29 @@ fn draw_greeter_panel(
             .current_session()
             .map(|s| format!("{} ({})", s.name, s.kind.label()))
             .unwrap_or_else(|| "none".into());
-        let lines = [
-            "Type your password on the keyboard.".to_string(),
-            "Characters are masked and, in this".into(),
-            "preview, discarded immediately:".into(),
-            "only the entry length is tracked.".into(),
-            String::new(),
-            format!("Session: {session_name}"),
-            "Backspace corrects, Enter signs in,".into(),
-            "Escape clears, Tab switches user.".into(),
-        ];
+        let lines: [String; 8] = if app.greetd {
+            [
+                "Press Sign in; greetd/PAM will prompt.".into(),
+                "Answers are held in a secure buffer,".into(),
+                "wiped on submit, switch and cancel,".into(),
+                "and relayed only to greetd.".into(),
+                String::new(),
+                format!("Session: {session_name}"),
+                "Enter answers, Escape cancels the".into(),
+                "conversation, Tab switches user.".into(),
+            ]
+        } else {
+            [
+                "Type your password on the keyboard.".to_string(),
+                "Characters are masked and, in this".into(),
+                "preview, discarded immediately:".into(),
+                "only the entry length is tracked.".into(),
+                String::new(),
+                format!("Session: {session_name}"),
+                "Backspace corrects, Enter signs in,".into(),
+                "Escape clears, Tab switches user.".into(),
+            ]
+        };
         for (i, line) in lines.iter().enumerate() {
             text.draw_center(
                 p,
@@ -998,7 +1624,11 @@ fn draw_greeter_panel(
     );
     text.draw_center(
         p,
-        "Typed characters are never stored in this preview.",
+        if app.greetd {
+            "Answers go only to greetd; buffer wiped on submit/cancel."
+        } else {
+            "Typed characters are never stored in this preview."
+        },
         cx,
         y + h - 18.0,
         11.5,
@@ -1247,8 +1877,20 @@ fn draw_side_cards(
     let notes = [
         format!("Locale: {}", app.locale.locale().code),
         format!("Layout: {}", app.locale.keyboard().code),
-        "Model only: not applied to the".into(),
-        "OS or compositor in this preview.".into(),
+        if app.demo {
+            "Demo: model only, not applied.".into()
+        } else if app.greetd {
+            "Keyboard applies via setxkbmap;".into()
+        } else {
+            "Keyboard applies via setxkbmap".into()
+        },
+        if app.demo {
+            String::new()
+        } else if app.greetd {
+            "language is passed to the session.".into()
+        } else {
+            "on explicit change (live mode).".into()
+        },
     ];
     for (i, line) in notes.iter().enumerate() {
         text.draw(
@@ -1295,7 +1937,11 @@ fn draw_side_cards(
     }
     text.draw(
         p,
-        "Reader / keyboard / magnifier are model toggles.",
+        if app.demo {
+            "Reader / keyboard / magnifier are model toggles (demo)."
+        } else {
+            "Reader / keyboard / magnifier launch real tools."
+        },
         ax,
         by + 44.0 + 4.0 * 40.0 + 14.0,
         11.5,
@@ -1317,7 +1963,11 @@ fn draw_side_cards(
     text.draw_bold(p, "Power", x + 46.0, py + 25.0, 13.5, pal.ink);
     text.draw(
         p,
-        "Plan + confirm, never executed here",
+        if app.greetd {
+            "Confirm, then logind executes"
+        } else {
+            "Plan + confirm, never executed here"
+        },
         x + 46.0,
         py + 43.0,
         11.5,
@@ -1468,9 +2118,15 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     text.draw_bold(p, &title, r.x() + 96.0, r.y() + 52.0, 19.0, Color::WHITE);
     let mut lines: Vec<String> = Vec::new();
     if confirming {
-        lines.push("This preview will only record the plan.".into());
-        lines.push("It cannot sleep, restart or shut down".into());
-        lines.push("anything - there is no execution path.".into());
+        if app.greetd {
+            lines.push("Confirming asks logind to do this now".into());
+            lines.push("(interactive=false). A refusal is".into());
+            lines.push("reported, not hidden.".into());
+        } else {
+            lines.push("This preview will only record the plan.".into());
+            lines.push("It cannot sleep, restart or shut down".into());
+            lines.push("anything - there is no execution path.".into());
+        }
         if let Some(warning) = app.power.warning() {
             lines.push(String::new());
             for l in text.wrap(&warning, 13.5, dw - 120.0, 3) {
@@ -1527,11 +2183,13 @@ struct Args {
     theme: Option<ThemeKind>,
     render: Option<String>,
     demo: bool,
+    greetd: bool,
     real: bool,
     help: bool,
     state: SeedState,
     offset_min: Option<i32>,
     now: Option<i64>,
+    prefs: Option<String>,
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args, String> {
@@ -1539,13 +2197,16 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         theme: None,
         render: None,
         demo: false,
+        greetd: false,
         help: false,
         real: false,
         state: SeedState::Greeter,
         offset_min: None,
         now: None,
+        prefs: None,
     };
     let mut seen_state = false;
+    let mut seen_demo = false;
     let mut count = 0usize;
     let mut it = args.into_iter().peekable();
     // Boolean flags take no inline value; value flags refuse repeats,
@@ -1602,8 +2263,14 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             }
             "--demo" => {
                 flag(&inline, "--demo")?;
-                dup(a.demo && !seen_state, "--demo")?;
+                dup(seen_demo, "--demo")?;
+                seen_demo = true;
                 a.demo = true;
+            }
+            "--greetd" => {
+                flag(&inline, "--greetd")?;
+                dup(a.greetd, "--greetd")?;
+                a.greetd = true;
             }
             "--real" => {
                 flag(&inline, "--real")?;
@@ -1649,14 +2316,21 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 }
                 a.offset_min = Some(n);
             }
+            "--prefs" => {
+                dup(a.prefs.is_some(), "--prefs")?;
+                a.prefs = Some(value(&mut it, "--prefs", false)?);
+            }
             "--now" => {
                 dup(a.now.is_some(), "--now")?;
                 let v = value(&mut it, "--now", true)?;
                 let n: i64 = v
                     .parse()
                     .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
-                if n < 0 {
-                    return Err(format!("--now must not be negative, got {n}"));
+                // Bounded so civil-date conversion and seed
+                // arithmetic stay in range: an i64::MAX freeze
+                // time is a panic path, not a QA clock.
+                if !(0..=253_402_300_799).contains(&n) {
+                    return Err(format!("--now out of range 0..=253402300799, got {n}"));
                 }
                 a.now = Some(n);
             }
@@ -1666,13 +2340,23 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     if a.help && count > 1 {
         return Err("--help cannot be combined with other arguments".into());
     }
+    if a.greetd && (a.demo || a.render.is_some()) {
+        return Err("--greetd cannot be combined with --demo/--state/--render".into());
+    }
+    if a.greetd && a.now.is_some() {
+        // A frozen clock would freeze family-gate evaluation,
+        // lockout timing, and power-confirm deadlines in the
+        // real greeter.
+        return Err("--now cannot be combined with --greetd".into());
+    }
     Ok(a)
 }
 
 const HELP: &str = "\
-Crabby Login - greeter preview (preview only: does not log you in)
+Crabby Login - greeter (preview by default; --greetd logs you in)
 
 Usage: crabby-login [--theme light|dark|glass] [--demo] [--real]
+                    [--greetd]
                     [--state greeter|password|pin|error|lockout|power|signed-in]
                     [--offset-min N] [--now UNIX]
                     [--render out.png]
@@ -1682,22 +2366,35 @@ Usage: crabby-login [--theme light|dark|glass] [--demo] [--real]
   --demo           Frozen clock, sample users/sessions and the
                    labelled demo auth stub (accepts any entry,
                    verifies nothing; Simulate reject previews
-                   lockout)
+                   lockout). Accessibility/keyboard are model-only.
+  --greetd         Real greeter mode. Requires GREETD_SOCK
+                   (refused honestly when absent). Relays PAM
+                   prompts from greetd, answers from a wiped
+                   secure buffer, starts the selected session
+                   via greetd, and sends confirmed power actions
+                   to logind. Cannot combine with
+                   --demo/--state/--render.
   --real           Force the real /etc/passwd + XDG session
                    readout even with --demo/--render
   --state <name>   Seed a preview state (implies --demo)
   --offset-min <n> Local UTC offset in minutes (default: env
                    CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
   --now <unix>     Freeze the clock at this Unix time (QA)
+  --prefs <path>   Remembered user/session/locale/keyboard/
+                   accessibility file (env CRABBY_LOGIN_PREFS;
+                   default: Crabby config directory; live
+                   mode only, never in demo/render)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_LOGIN_RENDER too)
   --help           This text
 
-Security: preview only - this window does not log you in, start
-a session, verify any credential, or execute power actions.
-Typed characters are discarded; only entry length is tracked.
-Without --demo, sign-in always fails closed (no auth backend).
-See docs/LOGIN_SCREEN.md for the real platform paths.
+Security: without --greetd this window does not log you in,
+start a session, verify any credential, or execute power
+actions; typed characters are discarded (length only) and
+sign-in fails closed. In live mode, accessibility toggles
+launch allowlisted tools (orca, onboard/squeekboard, magnifier
+via gsettings) and keyboard changes apply via setxkbmap with
+read-back. See docs/LOGIN_SCREEN.md.
 ";
 
 /// Refuse a render destination that would be written through a symlink:
@@ -1739,7 +2436,11 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                     ));
                 }
             }
-            Err(_) => break,
+            // A missing component must not stop the walk: a
+            // symlinked ancestor above it would otherwise be
+            // missed until create_dir_all had already created
+            // directories inside the link target.
+            Err(_) => {}
         }
         cur = dir.parent();
     }
@@ -1755,7 +2456,26 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
             check_render_destination(dest)?;
         }
     }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+    // Open with O_NOFOLLOW on Unix so a destination swapped
+    // for a symlink after the check above is refused at open
+    // instead of written through.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100;
+        options.custom_flags(flags);
+    }
+    use std::io::Write;
+    let mut file = options
+        .open(dest)
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    file.write_all(png)
+        .map_err(|e| format!("write screenshot png: {e}"))
 }
 
 fn main() {
@@ -1786,24 +2506,55 @@ fn main() {
                 .and_then(|v| chrome::theme_from_str(&v))
         })
         .unwrap_or(ThemeKind::Light);
-    let render = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_LOGIN_RENDER").ok());
+    let render = args.render.clone().or_else(|| {
+        std::env::var("CRABBY_LOGIN_RENDER")
+            .ok()
+            .filter(|v| !v.is_empty())
+    });
     let demo = args.demo || render.is_some();
+    if args.greetd && demo {
+        eprintln!("crabby-login: --greetd cannot be combined with --demo/--render");
+        std::process::exit(2);
+    }
+    if args.greetd
+        && std::env::var_os("GREETD_SOCK")
+            .map(|v| v.is_empty())
+            .unwrap_or(true)
+    {
+        eprintln!(
+            "crabby-login: --greetd requires GREETD_SOCK (set by greetd); refusing to fake a greeter"
+        );
+        std::process::exit(2);
+    }
     let (offset_min, offset_source) = match args.offset_min {
         Some(n) => (n, OffsetSource::Explicit),
         None if demo => (-300, OffsetSource::Explicit),
         None => discover_offset_min(),
     };
+    let prefs_path = if demo {
+        None
+    } else {
+        args.prefs
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("CRABBY_LOGIN_PREFS")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .map(std::path::PathBuf::from)
+            .or_else(default_path)
+    };
     let mut app = App::new(
         kind,
         demo,
+        args.greetd,
         args.real,
         offset_min,
         offset_source,
         args.now,
         args.state,
+        prefs_path,
     );
     let text = Text::load();
 
@@ -1821,7 +2572,11 @@ fn main() {
     }
 
     let config = WindowConfig {
-        title: "Crabby Login (preview - does not log you in)".into(),
+        title: if args.greetd {
+            "Crabby Login (greetd)".into()
+        } else {
+            "Crabby Login (preview - does not log you in)".into()
+        },
         width: 1280,
         height: 820,
     };
@@ -1835,7 +2590,13 @@ fn main() {
     let (mut w, mut h) = window.size();
     loop {
         match window.next_event(Duration::from_millis(250)) {
-            Some(Event::Close) => break,
+            Some(Event::Close) => {
+                if app.greetd {
+                    app.cancel_greetd("exit");
+                }
+                app.persist_prefs();
+                break;
+            }
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
@@ -1852,13 +2613,13 @@ fn main() {
                 app.click(Point::new(x as f32, y as f32));
             }
             Some(Event::Text(s)) => {
-                // Validated for class, counted for masked dots,
-                // discarded. Never stored.
+                // Counted for masked dots; stored only in the
+                // secure buffer in greetd mode.
                 if app.controller.phase == GreeterPhase::Greeter
                     && app.power.phase == PowerPhase::Idle
                 {
-                    for c in s.chars() {
-                        app.controller.entry.push(c);
+                    for c in s.chars().take(256) {
+                        app.controller.entry_push(c);
                     }
                 }
             }
@@ -1866,7 +2627,7 @@ fn main() {
                 key, pressed: true, ..
             }) => match key {
                 PKey::Backspace => {
-                    app.controller.entry.backspace();
+                    app.controller.entry_backspace();
                 }
                 PKey::Enter => {
                     if app.power.phase == PowerPhase::Idle
@@ -1878,10 +2639,12 @@ fn main() {
                 PKey::Escape => {
                     if app.power.phase != PowerPhase::Idle {
                         app.activate("power-cancel");
+                    } else if app.greetd && app.prompt.is_some() {
+                        app.cancel_greetd("Escape");
                     } else if app.controller.phase == GreeterPhase::SignedInDemo {
                         app.activate("signout");
                     } else {
-                        app.controller.entry.clear();
+                        app.controller.entry_clear();
                     }
                 }
                 PKey::Tab => {
@@ -1898,6 +2661,11 @@ fn main() {
         let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
         draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
         window.present(fb.pixels(), pw, ph);
+        if app.should_exit {
+            // greetd started the session; the greeter exits.
+            app.persist_prefs();
+            break;
+        }
     }
 }
 
@@ -1925,7 +2693,22 @@ mod args_tests {
             vec!["--theme="],
             vec!["--offset-min", "9999"],
             vec!["--now", "-1"],
+            vec!["--now", "253402300800"],
+            vec!["--now", "9223372036854775807"],
+            vec!["--state", "greeter", "--demo", "--demo"],
             vec!["--bogus"],
+            vec!["--prefs", "a", "--prefs", "b"],
+            vec!["--prefs", "--demo"],
+        ] {
+            assert!(p(&bad).is_err(), "{bad:?}");
+        }
+        assert!(p(&["--prefs", "x.txt"]).is_ok());
+        assert!(p(&["--greetd"]).is_ok());
+        for bad in [
+            vec!["--greetd", "--demo"],
+            vec!["--greetd", "--render", "x.png"],
+            vec!["--greetd", "--greetd"],
+            vec!["--greetd=x"],
         ] {
             assert!(p(&bad).is_err(), "{bad:?}");
         }
@@ -1944,6 +2727,12 @@ mod args_tests {
             std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
             assert!(check_render_destination(&base.join("link.png")).is_err());
             assert!(check_render_destination(&base.join("linkdir/new.png")).is_err());
+            // A not-yet-created subdirectory must not stop the
+            // ancestor walk before the symlinked component.
+            assert!(
+                check_render_destination(&base.join("linkdir/newsub/new.png")).is_err(),
+                "symlinked ancestor above a missing directory still refuses"
+            );
             assert_eq!(
                 std::fs::read(base.join("real/victim.png")).unwrap(),
                 b"keep"
@@ -1951,6 +2740,129 @@ mod args_tests {
         }
         assert!(check_render_destination(&base.join("real/new.png")).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn power_confirmation_expires_in_the_binary() {
+        use super::{App, SeedState};
+        use crabby_login::model::PowerPhase;
+        use crabby_login::time::OffsetSource;
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            None,
+        );
+        app.activate("power:shutdown");
+        assert!(matches!(app.power.phase, PowerPhase::Confirming(_)));
+        assert!(
+            app.power.confirm_deadline_unix.is_some(),
+            "binary must set the confirmation deadline"
+        );
+        // Simulate the dialog sitting past its deadline.
+        app.power.confirm_deadline_unix = Some(app.time.now_unix() - 1);
+        app.activate("power-confirm");
+        assert_eq!(
+            app.power.phase,
+            PowerPhase::Idle,
+            "stale dialog plans nothing"
+        );
+        assert!(app.status.contains("expired"), "{}", app.status);
+    }
+
+    #[test]
+    fn pin_pad_cannot_enter_after_demo_sign_in() {
+        use super::{App, SeedState};
+        use crabby_login::time::OffsetSource;
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::SignedIn,
+            None,
+        );
+        app.activate("pin:1");
+        assert_eq!(app.controller.entry.len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn family_gate_non_utf8_path_fails_closed_not_open() {
+        use std::os::unix::ffi::OsStringExt;
+        // A configured but non-UTF-8 (and nonexistent) gate
+        // path must be a load error that fails closed, never
+        // silently "no gate".
+        let path = std::ffi::OsString::from_vec(b"/nonexistent/gate-\xff".to_vec());
+        let (gate, error) = super::family_gate_from_path(Some(path));
+        assert!(gate.is_none());
+        assert!(error.is_some(), "configured gate must not vanish");
+        let (gate, error) = super::family_gate_from_path(None);
+        assert!(gate.is_none() && error.is_none());
+        let (gate, error) = super::family_gate_from_path(Some(std::ffi::OsString::new()));
+        assert!(gate.is_none() && error.is_none());
+    }
+
+    #[test]
+    fn prefs_load_apply_save_live_only() {
+        use super::{App, SeedState, DEMO_NOW_UNIX};
+        use crabby_login::persist::GreeterPrefs;
+        use crabby_login::time::OffsetSource;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-prefs-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("login-prefs.txt");
+        let mut prefs = GreeterPrefs::default();
+        prefs.last_user = Some("ghost-user".into());
+        prefs.last_session = Some("no-such-session".into());
+        prefs.locale_code = Some("es_ES.UTF-8".into());
+        prefs.accessibility.large_text = true;
+        prefs.save_to(&path).unwrap();
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Greeter,
+            Some(path.clone()),
+        );
+        assert_eq!(app.controller.selected_user, 0);
+        assert_eq!(app.locale.locale().code, "es_ES.UTF-8");
+        assert!(app.a11y.large_text);
+        assert!(app.status.contains("remembered user"), "{}", app.status);
+        app.activate("a11y-contrast");
+        let saved = GreeterPrefs::load_from(&path);
+        assert!(saved.accessibility.high_contrast);
+        assert_eq!(
+            saved.last_user,
+            app.controller.current_user().map(|u| u.username.clone())
+        );
+        let demo_app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            Some(path.clone()),
+        );
+        assert!(demo_app.prefs_path.is_none());
+        assert!(!demo_app.a11y.large_text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1982,5 +2894,22 @@ mod utf8_args_tests {
         use std::os::unix::ffi::OsStringExt;
         let bad = OsString::from_vec(vec![0xff, 0xfe]);
         assert!(utf8_args([OsString::from("ok"), bad].into_iter()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof5_args_tests {
+    use super::parse_args;
+    #[test]
+    fn proof5_greetd_refuses_frozen_clock() {
+        let args = vec![
+            "--greetd".to_string(),
+            "--now".to_string(),
+            "1000".to_string(),
+        ];
+        assert!(
+            parse_args(args).is_err(),
+            "frozen clock in real greeter mode"
+        );
     }
 }

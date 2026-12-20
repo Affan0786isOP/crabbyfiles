@@ -14,9 +14,80 @@ use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx
 use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
 use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
-use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet, SheetClipboard};
+use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
+use crate::sheet::{
+    recalc_workbook, unix_to_excel_serial, AutoFilter, CellAddr, CellValue, NumFmt, Sheet,
+    SheetClipboard,
+};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
+
+/// Write a save/export payload atomically: stage in a uniquely
+/// named `create_new` temp beside the target, fsync, rename.
+/// A plain `fs::write` truncates through a symlink planted at
+/// the (predictable) save name in the working directory and
+/// leaves a torn file on crash; the rename replaces a symlink
+/// at the target itself, never its target. The
+/// remove-then-rename fallback is for Windows, whose rename
+/// does not replace an existing file.
+fn write_payload_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "office".into());
+    let mut staged = None;
+    for _ in 0..100 {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{stem}.tmp-{}-{n}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => {
+                staged = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((tmp, mut f)) = staged else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create a temp file beside the save target",
+        ));
+    };
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let replaceable = std::fs::symlink_metadata(path)
+                .map(|m| m.is_file() || m.file_type().is_symlink())
+                .unwrap_or(false);
+            if replaceable && std::fs::remove_file(path).is_ok() {
+                std::fs::rename(&tmp, path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                })
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppMode {
@@ -104,6 +175,22 @@ pub struct OfficeApp {
     /// replacement field). Enter advances needle -> replacement
     /// -> replace-all; Esc closes without changing anything.
     pub replace_prompt: Option<(String, String, bool)>,
+    /// Sheets AutoFilter criterion prompt (Leap-17):
+    /// (column, buffer) while up; Enter applies the parsed
+    /// criterion to that column, Esc cancels. The buffer is
+    /// prefilled with the column's current criterion spelling.
+    pub filter_prompt: Option<(u32, String)>,
+    /// Sheets conditional-formatting prompt (Leap-20):
+    /// (range lo, range hi, buffer) while up; Enter adds the
+    /// parsed rule over that range, Esc cancels.
+    pub cf_prompt: Option<(CellAddr, CellAddr, String)>,
+    /// Sheets data-validation prompt (Leap-22): same shape
+    /// as the conditional prompt; Enter adds the rule.
+    pub dv_prompt: Option<(CellAddr, CellAddr, String)>,
+    /// Sheets pivot-builder prompt (Leap-25): (source lo,
+    /// source hi, spec buffer) while up; Enter builds the
+    /// pivot into a new sheet tab, Esc cancels.
+    pub pivot_prompt: Option<(CellAddr, CellAddr, String)>,
     /// Slides presenter view: slide fills the window content,
     /// arrows/Enter/click advance, Esc exits. Notes stay hidden
     /// from the audience surface (status line shows them to the
@@ -170,6 +257,10 @@ impl OfficeApp {
             find_prompt: None,
             find_cursor: 0,
             replace_prompt: None,
+            filter_prompt: None,
+            cf_prompt: None,
+            dv_prompt: None,
+            pivot_prompt: None,
             presenting: false,
             notes_focus: false,
             sort_ascending: false,
@@ -366,6 +457,7 @@ impl OfficeApp {
         self.sheet_index = index;
         self.sheet_edit = None;
         self.sheet_anchor = None;
+        self.recalc_workbook_ui();
         self.status = format!(
             "Sheet {} of {}: {}. Save writes all sheets (.crabworkbook); Export writes .xlsx and .ods.",
             index + 1,
@@ -389,6 +481,7 @@ impl OfficeApp {
         self.extra_sheets.sort_by_key(|(i, _)| *i);
         self.sheet_index = index;
         self.sheet_edit = None;
+        self.recalc_workbook_ui();
         self.status = format!("Added {}.", self.sheet.name);
     }
 
@@ -396,7 +489,7 @@ impl OfficeApp {
     /// (the imported Office source is never overwritten).
     pub fn save_to_disk(&mut self) {
         let (name, payload) = self.save_payload();
-        let result = std::fs::write(&name, payload);
+        let result = write_payload_atomic(std::path::Path::new(&name), payload.as_bytes());
         if result.is_ok() {
             self.dirty = false;
         }
@@ -430,6 +523,36 @@ impl OfficeApp {
             .position(|(i, _)| *i == self.sheet_index)
             .unwrap_or(0);
         (ordered.into_iter().map(|(_, sh)| sh).collect(), active)
+    }
+
+    /// Workbook recalc (Leap-23 cross-sheet formulas): assemble
+    /// every tab in order, recalculate, write back. Called
+    /// after every Sheets edit so `Sheet2!A1` dependents on
+    /// other tabs refresh immediately.
+    pub fn recalc_workbook_ui(&mut self) {
+        if self.extra_sheets.is_empty() {
+            // Still link self so qualified self-refs and 3-D
+            // single-sheet spans resolve.
+            let mut one = vec![self.sheet.clone()];
+            recalc_workbook(&mut one);
+            self.sheet = one.into_iter().next().unwrap();
+            return;
+        }
+        let mut ordered: Vec<(usize, Sheet)> = self.extra_sheets.clone();
+        ordered.push((self.sheet_index, self.sheet.clone()));
+        ordered.sort_by_key(|(i, _)| *i);
+        let indices: Vec<usize> = ordered.iter().map(|(i, _)| *i).collect();
+        let mut sheets: Vec<Sheet> = ordered.into_iter().map(|(_, sh)| sh).collect();
+        recalc_workbook(&mut sheets);
+        self.extra_sheets.clear();
+        for (index, sheet) in indices.into_iter().zip(sheets) {
+            if index == self.sheet_index {
+                self.sheet = sheet;
+            } else {
+                self.extra_sheets.push((index, sheet));
+            }
+        }
+        self.extra_sheets.sort_by_key(|(i, _)| *i);
     }
 
     pub fn export_payload(&self) -> (String, Vec<u8>) {
@@ -483,12 +606,12 @@ impl OfficeApp {
                 self.deck.outline().into_bytes(),
             ));
         }
-        self.status = match std::fs::write(&name, payload) {
+        self.status = match write_payload_atomic(std::path::Path::new(&name), &payload) {
             Ok(()) => {
                 let mut written = vec![name];
                 let mut failed: Vec<String> = Vec::new();
                 for (other_name, other_payload) in secondaries {
-                    match std::fs::write(&other_name, other_payload) {
+                    match write_payload_atomic(std::path::Path::new(&other_name), &other_payload) {
                         Ok(()) => written.push(other_name),
                         Err(e) => failed.push(format!("{other_name}: {e}")),
                     }
@@ -536,6 +659,14 @@ impl OfficeApp {
         } else if self.presenting {
             self.presenting = false;
             self.status = self.locale.t("presenter.closed").into();
+        } else if self.cf_prompt.take().is_some() {
+            self.status = "Conditional formatting unchanged.".into();
+        } else if self.dv_prompt.take().is_some() {
+            self.status = "Data validation unchanged.".into();
+        } else if self.pivot_prompt.take().is_some() {
+            self.status = "Pivot builder cancelled; sheet unchanged.".into();
+        } else if self.filter_prompt.take().is_some() {
+            self.status = "Filter criterion unchanged.".into();
         } else if self.replace_prompt.take().is_some() {
             self.status = self.locale.t("replace.closed").into();
         } else if self.find_prompt.take().is_some() {
@@ -552,7 +683,7 @@ impl OfficeApp {
 
     /// Ctrl+F / Find button: in-window Find prompt (Writer).
     pub fn begin_find(&mut self) {
-        if self.mode != AppMode::Writer {
+        if self.mode == AppMode::Sheets {
             self.status = self.locale.t("find.writer.only").into();
             return;
         }
@@ -569,6 +700,23 @@ impl OfficeApp {
         };
         if needle.trim().is_empty() {
             self.status = self.locale.t("find.empty").into();
+            return;
+        }
+        if self.mode == AppMode::Slides {
+            let hits = self.deck.find(&needle);
+            if hits.is_empty() {
+                self.status = self.locale.tf("find.nomatch", &[&needle]);
+                return;
+            }
+            let idx = self.find_cursor % hits.len();
+            self.deck.current = hits[idx].0;
+            self.find_cursor = idx + 1;
+            self.status = format!(
+                "Match {} of {} for {needle:?} on slide {}",
+                idx + 1,
+                hits.len(),
+                hits[idx].0 + 1
+            );
             return;
         }
         let hits = self.doc.find(&needle);
@@ -589,7 +737,7 @@ impl OfficeApp {
     /// (Writer). The model replace-all existed without a GUI;
     /// this wires it with an honest count in the status line.
     pub fn begin_replace(&mut self) {
-        if self.mode != AppMode::Writer {
+        if self.mode == AppMode::Sheets {
             self.status = self.locale.t("replace.writer.only").into();
             return;
         }
@@ -610,7 +758,11 @@ impl OfficeApp {
                 self.status = self.locale.t("replace.empty").into();
                 return;
             }
-            let hits = self.doc.find(&needle).len();
+            let hits = if self.mode == AppMode::Slides {
+                self.deck.find(&needle).len()
+            } else {
+                self.doc.find(&needle).len()
+            };
             self.replace_prompt = Some((needle.clone(), replacement, true));
             self.status = self
                 .locale
@@ -618,11 +770,442 @@ impl OfficeApp {
             return;
         }
         self.replace_prompt = None;
-        let n = self.doc.replace_all(&needle, &replacement);
+        let n = if self.mode == AppMode::Slides {
+            self.deck.replace_all(&needle, &replacement)
+        } else {
+            self.doc.replace_all(&needle, &replacement)
+        };
         if n > 0 {
             self.dirty = true;
         }
         self.status = self.locale.tf("replace.done", &[&n.to_string(), &needle]);
+    }
+
+    /// Host clock anchor for dynamic filters (Leap-19):
+    /// today's Excel serial in UTC. The model has no clock;
+    /// the UI supplies it and the anchor is stored in the
+    /// filter label, so `dynamic:today` in the prompt means
+    /// the real today at apply time and stays auditable.
+    /// UTC, not host-local: the platform layer exposes no
+    /// zone here, and the label shows the exact date used.
+    pub fn today_serial() -> Option<i64> {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs() as i64;
+        unix_to_excel_serial(secs, 0)
+    }
+
+    /// Data > Re-anchor filters (Leap-19): move every
+    /// date-kind dynamic filter (this sheet and the other
+    /// workbook tabs) to today, so an imported or
+    /// yesterday-anchored `this-month` window means this
+    /// month again. Reports exact counts; no-op is said.
+    pub fn reanchor_filters(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Re-anchor filters is a Sheets action.".into();
+            return;
+        }
+        let Some(today) = Self::today_serial() else {
+            self.status = "Re-anchor filters: host clock is outside the supported range.".into();
+            return;
+        };
+        self.reanchor_filters_at(today);
+    }
+
+    /// [`Self::reanchor_filters`] with a stated anchor day
+    /// (tests, host-supplied clock).
+    pub fn reanchor_filters_at(&mut self, reference_serial: i64) {
+        let mut total = self.sheet.reanchor_dynamic_filters(reference_serial);
+        // Leap-21: time-period CF rules re-anchor with filters.
+        let mut cf_changed = self.sheet.reanchor_time_period_rules(reference_serial);
+        for (_, sheet) in &mut self.extra_sheets {
+            let r = sheet.reanchor_dynamic_filters(reference_serial);
+            total.changed += r.changed;
+            total.already_current += r.already_current;
+            total.from_imported_bounds += r.from_imported_bounds;
+            total.not_date_kinds += r.not_date_kinds;
+            cf_changed += sheet.reanchor_time_period_rules(reference_serial);
+        }
+        if total.changed > 0 || cf_changed > 0 {
+            self.dirty = true;
+        }
+        let (visible, rows) = self.sheet.filter_counts();
+        self.status = if total.changed == 0
+            && total.already_current == 0
+            && total.not_date_kinds == 0
+            && cf_changed == 0
+        {
+            "No dynamic filters or time-period rules to re-anchor.".into()
+        } else {
+            format!(
+                    "Re-anchored to today (UTC): {}; {cf_changed} time-period rule(s). {visible} of {rows} data rows visible.",
+                    total.label()
+                )
+        };
+    }
+
+    /// Data > Filter (Leap-17): first press installs an
+    /// AutoFilter over the used range (header row 1) when
+    /// none exists; with a filter present it opens the
+    /// criterion prompt for the selected column, prefilled
+    /// with that column's current criterion. Values are
+    /// comma-separated checkbox values (plus `(blanks)`), or
+    /// a comparison/custom form: `>100`, `>=20 and <30`,
+    /// `contains:foo`, `begins:`, `ends:`, `notcontains:`,
+    /// or a Leap-18 form: `top:10`, `bottom:10%`,
+    /// `colour:FF0000`, `fontcolour:none`, `above-average`,
+    /// `dynamic:today@2026-12-18` (explicit reference date;
+    /// the model has no clock). Empty clears the column.
+    pub fn begin_filter(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Filter is a Sheets action.".into();
+            return;
+        }
+        if self.sheet.filter.is_none() {
+            let Some((max_col, max_row)) = self.sheet.used_range() else {
+                self.status = "Filter: the sheet is empty.".into();
+                return;
+            };
+            if max_row < 1 {
+                self.status = "Filter: need a header row plus data rows.".into();
+                return;
+            }
+            let (lo, hi) = match self.sheet_range() {
+                Some((lo, hi)) if hi.row > lo.row => (lo, hi),
+                _ => (CellAddr::new(0, 0), CellAddr::new(max_col, max_row)),
+            };
+            if self.sheet.set_filter(AutoFilter {
+                lo,
+                hi,
+                criteria: std::collections::BTreeMap::new(),
+            }) {
+                self.dirty = true;
+                self.status = format!(
+                    "AutoFilter on {}:{} - select a column and press Filter again to set its criterion; Clear filter removes it.",
+                    lo.name(),
+                    hi.name()
+                );
+            }
+            return;
+        }
+        let col = self.sheet.selected.col;
+        let current = self
+            .sheet
+            .filter
+            .as_ref()
+            .and_then(|f| f.criteria.get(&col))
+            .map(|c| c.label())
+            .unwrap_or_default();
+        self.open_error = None;
+        self.filter_prompt = Some((col, current));
+        self.status = format!(
+            "Filter column {}: North,South,(blanks), >100, contains:foo, top:10, colour:FF0000, above-average, dynamic:today (anchored to today UTC) or dynamic:today@2026-12-18. Enter applies, Esc cancels.",
+            CellAddr::col_letters(col)
+        );
+    }
+
+    /// Enter in the filter prompt: parse + apply to the
+    /// prompt's column. An unparseable criterion keeps the
+    /// prompt up and says so; nothing is half-applied.
+    pub fn confirm_filter(&mut self) {
+        let Some((col, buf)) = self.filter_prompt.clone() else {
+            return;
+        };
+        if self
+            .sheet
+            .set_filter_column_text_at(col, &buf, Self::today_serial())
+        {
+            self.filter_prompt = None;
+            self.dirty = true;
+            let (visible, total) = self.sheet.filter_counts();
+            self.status = if buf.trim().is_empty() {
+                format!(
+                    "Filter column {} cleared - {visible} of {total} data rows visible.",
+                    CellAddr::col_letters(col)
+                )
+            } else {
+                format!(
+                    "Filter column {}: {} - {visible} of {total} data rows visible.",
+                    CellAddr::col_letters(col),
+                    buf.trim()
+                )
+            };
+        } else {
+            self.status = format!(
+                "Filter criterion not understood: {buf:?}. Use values, >100, contains:foo, top:10, colour:FF0000, above-average, or dynamic:today / dynamic:today@2026-12-18."
+            );
+        }
+    }
+
+    /// Data > Conditional (Leap-20): prompt for a rule over
+    /// the selected range (or the used range when a single
+    /// cell is selected). Enter adds it; the grid then renders
+    /// effective formats live.
+    pub fn begin_conditional(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Conditional formatting is a Sheets action.".into();
+            return;
+        }
+        let (lo, hi) = match self.sheet_range() {
+            Some(range) => range,
+            None => match self.sheet.used_range() {
+                Some((max_col, max_row)) => (CellAddr::new(0, 0), CellAddr::new(max_col, max_row)),
+                None => {
+                    self.status = "Conditional formatting: the sheet is empty.".into();
+                    return;
+                }
+            },
+        };
+        self.open_error = None;
+        self.cf_prompt = Some((lo, hi, String::new()));
+        self.status = format!(
+            "Conditional formatting {}:{}: >100, contains:done, duplicate, top:10, above-average, formula:$A1>50, scale:F8696B-FFEB84-63BE7B, bar:638EC6, icons:3traffic, time:this-month, with fill:FFC7CE ink:9C0006 bold stop. Enter adds, Esc cancels.",
+            lo.name(),
+            hi.name()
+        );
+    }
+
+    /// Enter in the conditional prompt: parse + add the rule.
+    /// `clear` removes rules intersecting the range instead.
+    /// An unparseable rule keeps the prompt up; nothing is
+    /// half-applied.
+    pub fn confirm_conditional(&mut self) {
+        let Some((lo, hi, buf)) = self.cf_prompt.clone() else {
+            return;
+        };
+        if buf.trim().eq_ignore_ascii_case("clear") {
+            let removed = self.sheet.clear_cf_rules_in(lo, hi);
+            self.cf_prompt = None;
+            if removed > 0 {
+                self.dirty = true;
+            }
+            self.status = format!(
+                "Cleared {removed} conditional rule(s) intersecting {}:{}.",
+                lo.name(),
+                hi.name()
+            );
+            return;
+        }
+        match crate::sheet::CfRule::parse_at(&buf, lo, hi, Self::today_serial()) {
+            Some(rule) if self.sheet.add_cf_rule(rule.clone()) => {
+                self.cf_prompt = None;
+                self.dirty = true;
+                let matches = self.sheet.cf_match_count(&rule);
+                self.status = format!(
+                    "Conditional rule added: {} ({matches} cell(s) match now; {} rule(s) on sheet).",
+                    rule.label(),
+                    self.sheet.cf_rules.len()
+                );
+            }
+            _ => {
+                self.status = format!(
+                    "Conditional rule not understood: {buf:?}. Use >100, between 10 20, contains:done, duplicate, top:10, above-average, formula:$A1>50, scale:F8696B-63BE7B, bar:638EC6, icons:3traffic, time:today, or clear."
+                );
+            }
+        }
+    }
+
+    /// Data > Clear conditional: remove rules intersecting
+    /// the selection (or all rules for a single cell).
+    pub fn clear_conditional(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Conditional formatting is a Sheets action.".into();
+            return;
+        }
+        let (lo, hi) = match self.sheet_range() {
+            Some(range) => range,
+            None => (
+                CellAddr::new(0, 0),
+                CellAddr::new(u32::MAX / 2, u32::MAX / 2),
+            ),
+        };
+        let removed = self.sheet.clear_cf_rules_in(lo, hi);
+        if removed > 0 {
+            self.dirty = true;
+            self.status = format!("Cleared {removed} conditional rule(s).");
+        } else {
+            self.status = "No conditional rules to clear.".into();
+        }
+    }
+
+    /// Data > Validate (Leap-22): prompt for a validation
+    /// rule over the selected range (or used range).
+    pub fn begin_validate(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Data validation is a Sheets action.".into();
+            return;
+        }
+        let (lo, hi) = match self.sheet_range() {
+            Some(range) => range,
+            None => match self.sheet.used_range() {
+                Some((max_col, max_row)) => (CellAddr::new(0, 0), CellAddr::new(max_col, max_row)),
+                None => {
+                    self.status = "Data validation: the sheet is empty.".into();
+                    return;
+                }
+            },
+        };
+        self.open_error = None;
+        self.dv_prompt = Some((lo, hi, String::new()));
+        self.status = format!(
+            "Data validation {}:{}: whole between 1 10, decimal >0, list:Red,Green,Blue, list:$F$1:$F$3, date >=2026-01-01, textlen <=20, custom:$A1>0, with no-blank warn info msg:<text>. Enter adds, Esc cancels.",
+            lo.name(),
+            hi.name()
+        );
+    }
+
+    /// Enter in the validation prompt: parse + add the rule.
+    /// `clear` removes rules intersecting the range instead.
+    pub fn confirm_validate(&mut self) {
+        let Some((lo, hi, buf)) = self.dv_prompt.clone() else {
+            return;
+        };
+        if buf.trim().eq_ignore_ascii_case("clear") {
+            let removed = self.sheet.clear_dv_rules_in(lo, hi);
+            self.dv_prompt = None;
+            if removed > 0 {
+                self.dirty = true;
+            }
+            self.status = format!(
+                "Cleared {removed} validation rule(s) intersecting {}:{}.",
+                lo.name(),
+                hi.name()
+            );
+            return;
+        }
+        match crate::sheet::DvRule::parse(&buf, lo, hi) {
+            Some(rule) if self.sheet.add_dv_rule(rule.clone()) => {
+                self.dv_prompt = None;
+                self.dirty = true;
+                let (_, invalid) = self.sheet.dv_invalid_cells(0);
+                self.status = format!(
+                    "Validation rule added: {} ({invalid} invalid cell(s) circled; {} rule(s) on sheet).",
+                    rule.label(),
+                    self.sheet.dv_rules.len()
+                );
+            }
+            _ => {
+                self.status = format!(
+                    "Validation rule not understood: {buf:?}. Use whole between 1 10, decimal >0, list:Red,Green,Blue, date >=2026-01-01, textlen <=20, custom:$A1>0, or clear."
+                );
+            }
+        }
+    }
+
+    /// Data > Clear validation.
+    pub fn clear_validate(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Data validation is a Sheets action.".into();
+            return;
+        }
+        let (lo, hi) = match self.sheet_range() {
+            Some(range) => range,
+            None => (
+                CellAddr::new(0, 0),
+                CellAddr::new(u32::MAX / 2, u32::MAX / 2),
+            ),
+        };
+        let removed = self.sheet.clear_dv_rules_in(lo, hi);
+        if removed > 0 {
+            self.dirty = true;
+            self.status = format!("Cleared {removed} validation rule(s).");
+        } else {
+            self.status = "No validation rules to clear.".into();
+        }
+    }
+
+    /// Data > Pivot (Leap-25): prompt for a pivot spec over
+    /// the selected range (or used range; its top row is the
+    /// header row). Enter materialises the table into a new
+    /// sheet tab; the source sheet is never modified.
+    pub fn begin_pivot(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Pivot builder is a Sheets action.".into();
+            return;
+        }
+        let (lo, hi) = match self.sheet_range() {
+            Some(range) if range.0.row < range.1.row => range,
+            _ => match self.sheet.used_range() {
+                Some((max_col, max_row)) if max_row >= 1 => {
+                    (CellAddr::new(0, 0), CellAddr::new(max_col, max_row))
+                }
+                _ => {
+                    self.status =
+                        "Pivot builder: need a header row plus at least one data row.".into();
+                    return;
+                }
+            },
+        };
+        let headers = sheet_headers(&self.sheet, lo.row, lo.col, hi.col);
+        self.open_error = None;
+        self.pivot_prompt = Some((lo, hi, String::new()));
+        self.status = format!(
+            "Pivot {}:{} headers [{}]: rows:Region cols:Quarter values:sum:Sales, calc:Margin=[Revenue]-[Cost], filter:Quarter=Q1|Q2, date:Date=month, sort:value-desc, top:5, percent:grand. Enter builds a new sheet; Esc cancels.",
+            lo.name(),
+            hi.name(),
+            headers.join(", ")
+        );
+    }
+
+    /// Enter in the pivot prompt: parse the spec, build, and
+    /// land the table on a fresh Pivot sheet tab. A refused
+    /// spec keeps the prompt up; nothing is half-built.
+    pub fn confirm_pivot(&mut self) {
+        let Some((lo, hi, buf)) = self.pivot_prompt.clone() else {
+            return;
+        };
+        let headers = sheet_headers(&self.sheet, lo.row, lo.col, hi.col);
+        let spec = match parse_pivot_spec(&headers, &buf) {
+            Ok(spec) => spec,
+            Err(e) => {
+                self.status = format!("Pivot spec refused: {e}");
+                return;
+            }
+        };
+        let table = match pivot_from_sheet(&self.sheet, lo.row, lo.col, hi.col, hi.row, &spec) {
+            Ok(table) => table,
+            Err(e) => {
+                self.status = format!("Pivot refused: {e}");
+                return;
+            }
+        };
+        // Fresh tab, unique name, source sheet untouched.
+        let taken: Vec<String> = std::iter::once(self.sheet.name.clone())
+            .chain(self.extra_sheets.iter().map(|(_, sh)| sh.name.clone()))
+            .collect();
+        let mut name = "Pivot".to_string();
+        let mut n = 2;
+        while taken.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+            name = format!("Pivot{n}");
+            n += 1;
+        }
+        let mut pivot_sheet = Sheet::new(name.clone());
+        if let Err(e) = write_pivot_to_sheet(&table, &mut pivot_sheet, CellAddr::new(0, 0)) {
+            self.status = format!("Pivot refused: {e}");
+            return;
+        }
+        let index = self
+            .extra_sheets
+            .iter()
+            .map(|(i, _)| *i)
+            .chain([self.sheet_index])
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let old = std::mem::replace(&mut self.sheet, pivot_sheet);
+        self.extra_sheets.push((self.sheet_index, old));
+        self.extra_sheets.sort_by_key(|(i, _)| *i);
+        self.sheet_index = index;
+        self.sheet_edit = None;
+        self.sheet_anchor = None;
+        self.pivot_prompt = None;
+        self.dirty = true;
+        self.recalc_workbook_ui();
+        self.status = format!(
+            "Pivot built on {name}: {}. Source sheet unchanged; values are materialised (rebuild after source edits).",
+            table.summary()
+        );
     }
 
     /// Review > Lint / Ctrl+L: run the Leap-14 lint planner
@@ -861,6 +1444,14 @@ impl OfficeApp {
                             } else if let Some(buf) = &mut self.find_prompt {
                                 *buf = text;
                                 self.find_cursor = 0;
+                            } else if let Some((_, _, buf)) = &mut self.cf_prompt {
+                                *buf = text;
+                            } else if let Some((_, _, buf)) = &mut self.dv_prompt {
+                                *buf = text;
+                            } else if let Some((_, _, buf)) = &mut self.pivot_prompt {
+                                *buf = text;
+                            } else if let Some((_, buf)) = &mut self.filter_prompt {
+                                *buf = text;
                             } else if let Some((needle, replacement, editing)) =
                                 &mut self.replace_prompt
                             {
@@ -1039,6 +1630,7 @@ impl OfficeApp {
             self.status = "Paste refused: the destination partly overlaps a merged cell.".into();
             return false;
         }
+        self.recalc_workbook_ui();
         let end = CellAddr::new(dest.col + clip.width - 1, dest.row + clip.height - 1);
         self.sheet_anchor = (dest != end).then_some(dest);
         self.sheet.selected = end;
@@ -1067,6 +1659,7 @@ impl OfficeApp {
             self.sheet.fill_right(lo, hi)
         };
         if done {
+            self.recalc_workbook_ui();
             self.sheet_edit = None;
             self.status = format!(
                 "Filled {} {}:{} from its {} {}. Undo reverts.",
@@ -1119,7 +1712,9 @@ impl OfficeApp {
                 self.sheet_anchor = None;
                 self.sheet_edit = None;
                 let v = self.sheet.display(addr);
-                self.status = if self.sheet.is_formula(addr) {
+                self.status = if let Some(spill) = self.sheet.spill_at(addr).cloned() {
+                    format!("{n} = {v} ({})", spill.summary())
+                } else if self.sheet.is_formula(addr) {
                     format!("{n}  {}  =  {v}", self.sheet.input(addr))
                 } else if v.is_empty() {
                     format!("{n} is empty. Type a value or =formula, then Enter.")
@@ -1259,6 +1854,7 @@ impl OfficeApp {
                 | "replace"
                 | "replace-confirm"
                 | "replace-close"
+                | "filter-close"
                 | "present"
                 | "present-next"
                 | "present-prev"
@@ -1284,6 +1880,9 @@ impl OfficeApp {
                     AppMode::Sheets => self.sheet.undo(),
                     AppMode::Slides => self.deck.undo(),
                 };
+                if self.mode == AppMode::Sheets {
+                    self.recalc_workbook_ui();
+                }
                 self.status = if done {
                     "Undone.".into()
                 } else {
@@ -1296,6 +1895,9 @@ impl OfficeApp {
                     AppMode::Sheets => self.sheet.redo(),
                     AppMode::Slides => self.deck.redo(),
                 };
+                if self.mode == AppMode::Sheets {
+                    self.recalc_workbook_ui();
+                }
                 self.status = if done {
                     "Redone.".into()
                 } else {
@@ -1361,6 +1963,36 @@ impl OfficeApp {
                 self.writer_block = at;
                 self.status = "Inserted a Heading 2.".into();
             }
+            (AppMode::Writer, "toc") => {
+                let at = (self.writer_block + 1).min(self.doc.blocks.len());
+                let n = self.doc.insert_table_of_contents(at);
+                if n == 0 {
+                    self.status = "No headings yet: add Heading 1-3 paragraphs, then insert Contents.".into();
+                } else {
+                    self.dirty = true;
+                    self.status = format!("Inserted Contents with {n} heading(s) (no page numbers: no pagination model).");
+                }
+            }
+            (AppMode::Writer, "stats") => {
+                let st = self.doc.stats();
+                self.status = format!(
+                    "{} words, {} characters ({} without spaces), {} sentences, {} paragraphs, {} headings, {} tables; reading {} min, speaking {} min",
+                    st.words, st.chars, st.chars_no_spaces, st.sentences, st.paragraphs,
+                    st.headings, st.tables, st.reading_minutes, st.speaking_minutes
+                );
+            }
+            (AppMode::Slides, "timing") => {
+                let plan = self.deck.timing_plan(130, 5);
+                let total: u32 = plan.iter().map(|t| t.total_secs).sum();
+                let no_notes = plan.iter().filter(|t| !t.has_notes).count();
+                self.status = format!(
+                    "Estimated talk {}:{:02} at 130 wpm + 5s transitions ({} slides, {} without notes)",
+                    total / 60,
+                    total % 60,
+                    plan.len(),
+                    no_notes
+                );
+            }
             (_, "lint") => self.run_lint(),
             (_, "lint-close") => self.escape(),
             (_, "find") => self.begin_find(),
@@ -1417,16 +2049,19 @@ impl OfficeApp {
                     }
                 };
                 self.sheet.set(sel, formula.clone());
+                self.recalc_workbook_ui();
                 self.status = format!("{} {formula} = {}", sel.name(), self.sheet.display(sel));
             }
             (AppMode::Sheets, "insert-row") => {
                 let row = self.sheet.selected.row;
                 self.sheet.insert_row(row);
+                self.recalc_workbook_ui();
                 self.status = format!("Inserted a row at {}. Formula refs shifted.", row + 1);
             }
             (AppMode::Sheets, "delete-row") => {
                 let row = self.sheet.selected.row;
                 self.sheet.delete_row(row);
+                self.recalc_workbook_ui();
                 self.status = format!(
                     "Deleted row {}. Formula refs shifted; refs to it show #REF!.",
                     row + 1
@@ -1435,6 +2070,7 @@ impl OfficeApp {
             (AppMode::Sheets, "delete-col") => {
                 let col = self.sheet.selected.col;
                 self.sheet.delete_col(col);
+                self.recalc_workbook_ui();
                 self.status = format!(
                     "Deleted column {}. Formula refs shifted; refs to it show #REF!.",
                     CellAddr::col_letters(col)
@@ -1443,6 +2079,7 @@ impl OfficeApp {
             (AppMode::Sheets, "clear-cell") => {
                 let sel = self.sheet.selected;
                 self.sheet.set(sel, "");
+                self.recalc_workbook_ui();
                 self.sheet_edit = None;
                 self.status = format!("Cleared {}.", sel.name());
             }
@@ -1517,6 +2154,52 @@ impl OfficeApp {
                     }
                 }
             }
+            (AppMode::Sheets, "freeze") => {
+                // Freeze at the selection (columns left of it,
+                // rows above it); A1 freezes the top row, the
+                // common case. Pressing again unfreezes.
+                if self.sheet.freeze != (0, 0) {
+                    self.sheet.set_freeze(0, 0);
+                    self.status = "Panes unfrozen.".into();
+                } else {
+                    let sel = self.sheet.selected;
+                    let (cols, rows) = if sel.col == 0 && sel.row == 0 {
+                        (0, 1)
+                    } else {
+                        (sel.col, sel.row)
+                    };
+                    if self.sheet.set_freeze(cols, rows) {
+                        self.status = format!(
+                            "Froze {cols} column(s) and {rows} row(s) at {}. Freeze again unfreezes; saved in .xlsx/.ods too.",
+                            CellAddr::new(cols, rows).name()
+                        );
+                    }
+                }
+            }
+            (AppMode::Sheets, "filter") => self.begin_filter(),
+            (AppMode::Sheets, "clear-filter") => {
+                if self.sheet.clear_filter() {
+                    self.filter_prompt = None;
+                    self.status = "AutoFilter cleared; all rows visible.".into();
+                } else {
+                    self.dirty = was_dirty;
+                    self.status = "No AutoFilter to clear.".into();
+                }
+            }
+            (AppMode::Sheets, "reanchor-filters") => self.reanchor_filters(),
+            (AppMode::Sheets, "conditional") => self.begin_conditional(),
+            (AppMode::Sheets, "clear-conditional") => self.clear_conditional(),
+            (AppMode::Sheets, "validate") => self.begin_validate(),
+            (AppMode::Sheets, "clear-validate") => self.clear_validate(),
+            (AppMode::Sheets, "pivot") => self.begin_pivot(),
+            (_, "cf-confirm") => self.confirm_conditional(),
+            (_, "cf-close") => self.escape(),
+            (_, "dv-confirm") => self.confirm_validate(),
+            (_, "dv-close") => self.escape(),
+            (_, "pivot-confirm") => self.confirm_pivot(),
+            (_, "pivot-close") => self.escape(),
+            (_, "filter-confirm") => self.confirm_filter(),
+            (_, "filter-close") => self.escape(),
             (_, "copy-cells") => {
                 self.copy_selection();
             }
@@ -1714,6 +2397,22 @@ impl OfficeApp {
             }
             return;
         }
+        if let Some((_, _, buf)) = &mut self.cf_prompt {
+            buf.push_str(s);
+            return;
+        }
+        if let Some((_, _, buf)) = &mut self.dv_prompt {
+            buf.push_str(s);
+            return;
+        }
+        if let Some((_, _, buf)) = &mut self.pivot_prompt {
+            buf.push_str(s);
+            return;
+        }
+        if let Some((_, buf)) = &mut self.filter_prompt {
+            buf.push_str(s);
+            return;
+        }
         if self.presenting {
             return;
         }
@@ -1783,6 +2482,22 @@ impl OfficeApp {
             }
             return;
         }
+        if let Some((_, _, buf)) = &mut self.cf_prompt {
+            buf.pop();
+            return;
+        }
+        if let Some((_, _, buf)) = &mut self.dv_prompt {
+            buf.pop();
+            return;
+        }
+        if let Some((_, _, buf)) = &mut self.pivot_prompt {
+            buf.pop();
+            return;
+        }
+        if let Some((_, buf)) = &mut self.filter_prompt {
+            buf.pop();
+            return;
+        }
         if self.mode == AppMode::Slides && self.notes_focus {
             let cur = self.deck.current;
             let mut notes = self
@@ -1849,6 +2564,22 @@ impl OfficeApp {
             self.confirm_replace();
             return;
         }
+        if self.cf_prompt.is_some() {
+            self.confirm_conditional();
+            return;
+        }
+        if self.dv_prompt.is_some() {
+            self.confirm_validate();
+            return;
+        }
+        if self.pivot_prompt.is_some() {
+            self.confirm_pivot();
+            return;
+        }
+        if self.filter_prompt.is_some() {
+            self.confirm_filter();
+            return;
+        }
         if self.presenting {
             self.present_step(true);
             return;
@@ -1881,8 +2612,34 @@ impl OfficeApp {
             AppMode::Sheets => {
                 if let Some(edit) = self.sheet_edit.take() {
                     let sel = self.sheet.selected;
-                    self.sheet.set(sel, edit);
-                    self.status = format!("{} = {}", sel.name(), self.sheet.display(sel));
+                    // Data validation (Leap-22): a Stop rule
+                    // rejects the entry and keeps the edit up;
+                    // Warning/Information accept with the
+                    // message in the status line.
+                    match self.sheet.dv_check_input(sel, &edit) {
+                        Some(v) if v.style == crate::sheet::DvErrorStyle::Stop => {
+                            self.sheet_edit = Some(edit);
+                            self.status =
+                                format!("Entry rejected at {}: {}", sel.name(), v.message);
+                            return;
+                        }
+                        Some(v) => {
+                            self.sheet.set(sel, edit);
+                            self.recalc_workbook_ui();
+                            self.status = format!(
+                                "{} = {} (validation {}: {})",
+                                sel.name(),
+                                self.sheet.display(sel),
+                                v.style.token(),
+                                v.message
+                            );
+                        }
+                        None => {
+                            self.sheet.set(sel, edit);
+                            self.recalc_workbook_ui();
+                            self.status = format!("{} = {}", sel.name(), self.sheet.display(sel));
+                        }
+                    }
                 }
                 self.sheet_anchor = None;
                 self.sheet.selected.row = (self.sheet.selected.row + 1).min(999);
@@ -2105,6 +2862,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:table", "Table", "table"),
                     b("act:heading", "Heading", "heading"),
+                    b("act:toc", "Contents", "heading"),
+                    b("act:stats", "Stats", "lint"),
                 ],
             },
             RibbonGroup {
@@ -2134,6 +2893,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 label: "Review",
                 buttons: vec![
                     b("act:lint", "Lint", "lint"),
+                    b("act:stats", "Stats", "lint"),
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
                     b("act:undo", "Undo", "undo"),
@@ -2195,6 +2955,15 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 label: "Data",
                 buttons: vec![
                     b("act:sort", "Sort", "sort"),
+                    b("act:filter", "Filter", "filter"),
+                    b("act:clear-filter", "Clear filter", "clear-filter"),
+                    b("act:reanchor-filters", "Re-anchor", "reanchor"),
+                    b("act:conditional", "Conditional", "conditional"),
+                    b("act:clear-conditional", "Clear cond.", "clear-conditional"),
+                    b("act:validate", "Validate", "validate"),
+                    b("act:pivot", "Pivot", "pivot"),
+                    b("act:clear-validate", "Clear valid.", "clear-validate"),
+                    b("act:freeze", "Freeze", "freeze"),
                     b("act:insert-row", "Insert row", "row"),
                     b("act:merge", "Merge", "merge"),
                     b("act:unmerge", "Unmerge", "unmerge"),
@@ -2245,6 +3014,9 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:from-start", "From start", "play"),
                     b("act:present", "Present", "play"),
+                    b("act:timing", "Timing", "lint"),
+                    b("act:find", "Find", "find"),
+                    b("act:replace", "Replace", "find"),
                     b("act:undo", "Undo", "undo"),
                 ],
             },
@@ -2275,7 +3047,12 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
             },
             RibbonGroup {
                 label: "Review",
-                buttons: vec![b("act:lint", "Lint", "lint")],
+                buttons: vec![
+                    b("act:lint", "Lint", "lint"),
+                    b("act:timing", "Timing", "lint"),
+                    b("act:find", "Find", "find"),
+                    b("act:replace", "Replace", "find"),
+                ],
             },
         ],
     }
@@ -2510,6 +3287,70 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                     ink.with_alpha(140),
                 );
             }
+        }
+        "filter" | "clear-filter" | "reanchor" => {
+            // Funnel: wide top narrowing to a stem; clear adds
+            // a crab-orange cross.
+            p.polygon(
+                &[
+                    Point::new(cx - 10.0, cy - 9.0),
+                    Point::new(cx + 10.0, cy - 9.0),
+                    Point::new(cx + 3.0, cy - 1.0),
+                    Point::new(cx + 3.0, cy + 9.0),
+                    Point::new(cx - 3.0, cy + 9.0),
+                    Point::new(cx - 3.0, cy - 1.0),
+                ],
+                ink,
+            );
+            if kind == "reanchor" {
+                // Clock badge: re-anchor dynamic filters to today.
+                p.circle(Point::new(cx + 8.0, cy + 7.0), 6.0, CRAB);
+                p.line(
+                    Point::new(cx + 8.0, cy + 7.0),
+                    Point::new(cx + 8.0, cy + 3.5),
+                    1.8,
+                    Color::WHITE,
+                );
+                p.line(
+                    Point::new(cx + 8.0, cy + 7.0),
+                    Point::new(cx + 11.0, cy + 8.5),
+                    1.8,
+                    Color::WHITE,
+                );
+            }
+            if kind == "clear-filter" {
+                p.line(
+                    Point::new(cx + 4.0, cy + 3.0),
+                    Point::new(cx + 11.0, cy + 10.0),
+                    2.2,
+                    CRAB,
+                );
+                p.line(
+                    Point::new(cx + 11.0, cy + 3.0),
+                    Point::new(cx + 4.0, cy + 10.0),
+                    2.2,
+                    CRAB,
+                );
+            }
+        }
+        "freeze" => {
+            // Grid with the frozen top row + left column filled.
+            let r = Rect::new(cx - 11.0, cy - 9.0, 22.0, 18.0);
+            p.border(r, 2.0, 1.6, ink);
+            p.fill_rect(Rect::new(r.x(), r.y(), 22.0, 6.0), CRAB.with_alpha(200));
+            p.fill_rect(Rect::new(r.x(), r.y(), 7.0, 18.0), CRAB.with_alpha(200));
+            p.line(
+                Point::new(cx + 3.5, cy - 3.0),
+                Point::new(cx + 3.5, cy + 9.0),
+                1.2,
+                ink.with_alpha(140),
+            );
+            p.line(
+                Point::new(cx - 4.0, cy + 3.0),
+                Point::new(cx + 11.0, cy + 3.0),
+                1.2,
+                ink.with_alpha(140),
+            );
         }
         "sum" => {
             text.draw_center(p, "fx", cx, cy + 6.0, 16.0, ink, true);
@@ -3595,6 +4436,25 @@ fn draw_writer(
 
 // ---------------- Sheets surface ----------------
 
+/// Visible indices for one grid axis (Leap-17): the frozen
+/// prefix `0..frozen` pinned first, then the scrollable
+/// window starting at `first`, skipping hidden indices
+/// (AutoFilter rows), `count` entries total. The scan is
+/// bounded so a filter hiding a huge range cannot stall a
+/// frame; a short axis simply renders fewer rows.
+fn visible_axis(frozen: u32, first: u32, count: u32, hidden: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut out: Vec<u32> = (0..frozen.min(count)).collect();
+    let mut i = first.max(frozen);
+    let cap = first.saturating_add(100_000);
+    while (out.len() as u32) < count && i < cap {
+        if !hidden(i) && !out.contains(&i) {
+            out.push(i);
+        }
+        i += 1;
+    }
+    out
+}
+
 fn draw_sheets(
     app: &mut OfficeApp,
     text: &Text,
@@ -3698,10 +4558,16 @@ fn draw_sheets(
     } else {
         sel.row - (rows - 2)
     };
+    // Frozen panes pin the first columns/rows; AutoFilter
+    // hidden rows leave the viewport entirely (Leap-17).
+    let (freeze_cols, freeze_rows) = app.sheet.freeze;
+    let vis_cols = visible_axis(freeze_cols, first_col, cols, |_| false);
+    let vis_rows = visible_axis(freeze_rows, first_row, rows, |r| app.sheet.row_hidden(r));
     let avail_w = grid_w - row_head_w - 12.0;
-    let raw_total: f32 = (0..cols).map(|c| app.sheet.col_width(first_col + c)).sum();
-    let col_ws: Vec<f32> = (0..cols)
-        .map(|c| app.sheet.col_width(first_col + c) / raw_total * avail_w)
+    let raw_total: f32 = vis_cols.iter().map(|c| app.sheet.col_width(*c)).sum();
+    let col_ws: Vec<f32> = vis_cols
+        .iter()
+        .map(|c| app.sheet.col_width(*c) / raw_total * avail_w)
         .collect();
     let row_h = ((grid.height() - col_head_h - 38.0) / rows as f32).max(24.0);
 
@@ -3718,9 +4584,9 @@ fn draw_sheets(
     );
     let mut cx = grid.x() + 6.0 + row_head_w;
     let mut col_xs = Vec::new();
-    for c in 0..cols {
-        let col = first_col + c;
-        let r = Rect::new(cx, grid.y() + 6.0, col_ws[c as usize], col_head_h);
+    for (c, col) in vis_cols.iter().enumerate() {
+        let col = *col;
+        let r = Rect::new(cx, grid.y() + 6.0, col_ws[c], col_head_h);
         let active = col == sel.col;
         p.fill_rect(r, if active { pal.accent_soft } else { pal.chip });
         p.border(r, 0.0, 1.0, pal.border);
@@ -3737,13 +4603,13 @@ fn draw_sheets(
             active,
         );
         col_xs.push(cx);
-        cx += col_ws[c as usize];
+        cx += col_ws[c];
     }
 
     // Rows.
     let mut row_ys: Vec<f32> = Vec::new();
-    for vis_row in 0..rows {
-        let row = first_row + vis_row;
+    for (vis_row, row) in vis_rows.iter().enumerate() {
+        let row = *row;
         let ry = grid.y() + 6.0 + col_head_h + vis_row as f32 * row_h;
         if ry + row_h > grid.bottom() - 34.0 {
             break;
@@ -3776,28 +4642,86 @@ fn draw_sheets(
             active_row,
         );
 
-        for vis_col in 0..cols {
-            let col = first_col + vis_col;
+        for (vis_col, col) in vis_cols.iter().enumerate() {
+            let col = *col;
             let addr = CellAddr::new(col, row);
-            let r = Rect::new(
-                col_xs[vis_col as usize],
-                ry,
-                col_ws[vis_col as usize],
-                row_h,
-            );
+            let r = Rect::new(col_xs[vis_col], ry, col_ws[vis_col], row_h);
             let merge = app.sheet.merge_at(addr);
             // Covered cells take the anchor's fill so the merged
             // span reads as one cell; borders/text are drawn in
             // the merge pass below.
             let fmt = match merge {
-                Some((anchor, _)) => app.sheet.format(anchor),
-                None => app.sheet.format(addr),
+                Some((anchor, _)) => app.sheet.effective_format(anchor),
+                None => app.sheet.effective_format(addr),
             };
             let value = app.sheet.value(addr);
             if let Some(fill) = fmt.fill {
                 p.fill_rect(r, hex(fill));
             } else if row % 2 == 1 && merge.is_none() {
                 p.fill_rect(r, pal.chip.with_alpha(48));
+            }
+            // Visual CF (Leap-21): data bar under the text,
+            // icon glyph at the left edge. Bucket colour runs
+            // red -> amber -> green; shape is down-triangle /
+            // diamond / up-triangle by bucket position.
+            let visual = match merge {
+                Some((anchor, _)) => app.sheet.cf_visual(anchor),
+                None => app.sheet.cf_visual(addr),
+            };
+            if merge.is_none() {
+                if let Some((fraction, colour, _)) = visual.bar {
+                    let bar_w = ((r.width() - 4.0) * fraction as f32).max(0.0);
+                    if bar_w > 0.5 {
+                        p.fill_rect(
+                            Rect::new(r.x() + 2.0, r.y() + 3.0, bar_w, r.height() - 6.0),
+                            hex(colour).with_alpha(150),
+                        );
+                    }
+                }
+                if let Some((_, index, count, _)) = &visual.icon {
+                    let (index, count) = (*index, *count);
+                    let t = if count > 1 {
+                        index as f32 / (count - 1) as f32
+                    } else {
+                        1.0
+                    };
+                    let colour = if t < 0.5 {
+                        hex(0xE0_3A_2E).lerp(hex(0xF2_B8_05), t * 2.0)
+                    } else {
+                        hex(0xF2_B8_05).lerp(hex(0x2E_9E_4F), (t - 0.5) * 2.0)
+                    };
+                    let cx = r.x() + 10.0;
+                    let cy = r.center().y;
+                    if t < 0.34 {
+                        p.polygon(
+                            &[
+                                Point::new(cx - 5.0, cy - 4.0),
+                                Point::new(cx + 5.0, cy - 4.0),
+                                Point::new(cx, cy + 5.0),
+                            ],
+                            colour,
+                        );
+                    } else if t > 0.66 {
+                        p.polygon(
+                            &[
+                                Point::new(cx - 5.0, cy + 4.0),
+                                Point::new(cx + 5.0, cy + 4.0),
+                                Point::new(cx, cy - 5.0),
+                            ],
+                            colour,
+                        );
+                    } else {
+                        p.polygon(
+                            &[
+                                Point::new(cx, cy - 6.0),
+                                Point::new(cx + 5.0, cy),
+                                Point::new(cx, cy + 6.0),
+                                Point::new(cx - 5.0, cy),
+                            ],
+                            colour,
+                        );
+                    }
+                }
             }
             if merge.is_none() {
                 p.border(r, 0.0, 1.0, pal.border.with_alpha(170));
@@ -3812,6 +4736,29 @@ fn draw_sheets(
                     Color::WHITE,
                 );
             }
+            // Circle invalid data (Leap-22): a danger ring on
+            // cells breaking a validation rule, in every theme
+            // (pal.danger is theme-aware).
+            let dv_violation = if merge.is_none() && !app.sheet.dv_rules.is_empty() {
+                app.sheet.dv_violation(addr, None)
+            } else {
+                None
+            };
+            if dv_violation.is_some() {
+                p.border(r.inflate(-2.0), 9.0, 1.8, pal.danger);
+            }
+            // Dynamic-array spill (Leap-25): landed spills get
+            // an accent outline per cell so ghost values read
+            // as one result; an obstructed anchor is danger.
+            if merge.is_none() {
+                if let Some(spill) = app.sheet.spill_at(addr) {
+                    if spill.landed() {
+                        p.border(r.inflate(-1.0), 2.0, 1.2, pal.accent.with_alpha(190));
+                    } else if addr == spill.anchor {
+                        p.border(r.inflate(-2.0), 3.0, 1.8, pal.danger);
+                    }
+                }
+            }
             if merge.is_none() && app.sheet.is_formula(addr) {
                 p.polygon(
                     &[
@@ -3822,7 +4769,25 @@ fn draw_sheets(
                     pal.info.with_alpha(200),
                 );
             }
-            let display = if merge.is_none() {
+            // AutoFilter dropdown marker on header cells
+            // (Leap-17): filled crab when the column carries
+            // a criterion, faint when it does not.
+            if let Some(f) = &app.sheet.filter {
+                if row == f.lo.row && col >= f.lo.col && col <= f.hi.col {
+                    let active = f.criteria.contains_key(&col);
+                    p.polygon(
+                        &[
+                            Point::new(r.right() - 16.0, r.y() + 6.0),
+                            Point::new(r.right() - 6.0, r.y() + 6.0),
+                            Point::new(r.right() - 11.0, r.y() + 13.0),
+                        ],
+                        if active { CRAB } else { pal.faint },
+                    );
+                }
+            }
+            let hide_value = visual.bar.is_some_and(|(_, _, show)| !show)
+                || visual.icon.as_ref().is_some_and(|(_, _, _, show)| !show);
+            let display = if merge.is_none() && !hide_value {
                 app.sheet.display(addr)
             } else {
                 String::new()
@@ -3860,10 +4825,33 @@ fn draw_sheets(
             app.hits.push_semantic(
                 r,
                 format!("cell:{}", addr.name()),
-                HitMeta::button(if display.is_empty() {
-                    format!("Cell {}, empty", addr.name())
+                HitMeta::button(if let Some(spill) = app.sheet.spill_at(addr) {
+                    format!(
+                        "Cell {}, {}, {}",
+                        addr.name(),
+                        app.sheet.display(addr),
+                        spill.summary()
+                    )
+                } else if let Some(v) = &dv_violation {
+                    format!(
+                        "Cell {}, {}, invalid: {}",
+                        addr.name(),
+                        app.sheet.display(addr),
+                        v.message
+                    )
+                } else if visual.is_empty() {
+                    if display.is_empty() {
+                        format!("Cell {}, empty", addr.name())
+                    } else {
+                        format!("Cell {}, {display}", addr.name())
+                    }
                 } else {
-                    format!("Cell {}, {display}", addr.name())
+                    format!(
+                        "Cell {}, {}, {}",
+                        addr.name(),
+                        app.sheet.display(addr),
+                        visual.label()
+                    )
                 })
                 .role(ui::Role::ListItem)
                 .selected(addr == app.sheet.selected)
@@ -3877,25 +4865,33 @@ fn draw_sheets(
     // Shift-selected range gets a translucent overlay + border.
     {
         let rect_for = |lo: CellAddr, hi: CellAddr| -> Option<Rect> {
-            let c0 = lo.col.max(first_col);
-            let c1 = hi.col.min(first_col + cols - 1);
-            let r0 = lo.row.max(first_row);
-            let r1 = hi
-                .row
-                .min(first_row + row_ys.len().saturating_sub(1) as u32);
-            if c0 > c1 || r0 > r1 || row_ys.is_empty() {
-                return None;
-            }
-            let x = col_xs[(c0 - first_col) as usize];
-            let right = col_xs[(c1 - first_col) as usize] + col_ws[(c1 - first_col) as usize];
-            let y = row_ys[(r0 - first_row) as usize];
-            let bottom = row_ys[(r1 - first_row) as usize] + row_h;
+            // Map through the visible axes so merges/selection
+            // stay aligned with frozen panes and hidden rows.
+            let col_idx: Vec<usize> = vis_cols
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c >= lo.col && **c <= hi.col)
+                .map(|(i, _)| i)
+                .collect();
+            let row_idx: Vec<usize> = vis_rows
+                .iter()
+                .take(row_ys.len())
+                .enumerate()
+                .filter(|(_, r)| **r >= lo.row && **r <= hi.row)
+                .map(|(i, _)| i)
+                .collect();
+            let (c0, c1) = (*col_idx.first()?, *col_idx.last()?);
+            let (r0, r1) = (*row_idx.first()?, *row_idx.last()?);
+            let x = col_xs[c0];
+            let right = col_xs[c1] + col_ws[c1];
+            let y = row_ys[r0];
+            let bottom = row_ys[r1] + row_h;
             Some(Rect::new(x, y, right - x, bottom - y))
         };
         for (lo, hi) in app.sheet.merges.clone() {
             let Some(r) = rect_for(lo, hi) else { continue };
             p.border(r, 0.0, 1.0, pal.border.with_alpha(170));
-            let fmt = app.sheet.format(lo);
+            let fmt = app.sheet.effective_format(lo);
             let display = app.sheet.display(lo);
             if !display.is_empty() {
                 let ink = match fmt.ink {
@@ -3942,6 +4938,31 @@ fn draw_sheets(
                     1.0,
                     1.0,
                     Color::WHITE,
+                );
+            }
+        }
+    }
+
+    // Freeze boundary lines (Leap-17): the pinned pane edge
+    // reads as a solid accent rule, like Excel's frozen line.
+    if freeze_cols > 0 {
+        if let Some(i) = vis_cols.iter().position(|c| *c == freeze_cols - 1) {
+            if i + 1 < vis_cols.len() {
+                let x = col_xs[i] + col_ws[i];
+                p.fill_rect(
+                    Rect::new(x - 1.0, grid.y() + 6.0, 2.0, grid.height() - 44.0),
+                    pal.accent,
+                );
+            }
+        }
+    }
+    if freeze_rows > 0 {
+        if let Some(i) = vis_rows.iter().position(|r| *r == freeze_rows - 1) {
+            if i + 1 < row_ys.len() {
+                let y = row_ys[i] + row_h;
+                p.fill_rect(
+                    Rect::new(grid.x() + 6.0, y - 1.0, grid.width() - 12.0, 2.0),
+                    pal.accent,
                 );
             }
         }
@@ -4936,6 +5957,10 @@ fn draw_open_overlay(
         && app.open_error.is_none()
         && app.find_prompt.is_none()
         && app.replace_prompt.is_none()
+        && app.filter_prompt.is_none()
+        && app.cf_prompt.is_none()
+        && app.dv_prompt.is_none()
+        && app.pivot_prompt.is_none()
         && app.pending_confirm.is_none()
     {
         return;
@@ -5048,6 +6073,236 @@ fn draw_open_overlay(
                     "act:replace-confirm",
                     if editing { "Replace all" } else { "Next" },
                 ),
+            ],
+        );
+    } else if let Some((lo, hi, buf)) = app.cf_prompt.clone() {
+        chrome::heading(
+            text,
+            p,
+            &format!("Conditional formatting {}:{}", lo.name(), hi.name()),
+            x,
+            card.y() + 34.0,
+            pal,
+        );
+        for (i, line) in text
+            .wrap(
+                ">100, between 10 20, contains:done, duplicate, unique, top:10, bottom:10%, above-average, formula:$A1>50; style fill:FFC7CE ink:9C0006 bold italic stop; clear removes rules here. Enter adds; Esc cancels.",
+                12.5,
+                inner_w,
+                3,
+            )
+            .iter()
+            .enumerate()
+        {
+            text.draw(p, line, x, card.y() + 58.0 + i as f32 * 17.0, 12.5, pal.muted);
+        }
+        let field = Rect::new(x, card.y() + 116.0, inner_w, 38.0);
+        p.rounded_rect(field, 9.0, pal.field);
+        p.border(field, 9.0, 1.2, pal.accent);
+        app.hits.push_semantic(
+            field,
+            "prompt-field",
+            HitMeta::button("Prompt text field").role(ui::Role::TextField),
+        );
+        let shown = if buf.is_empty() {
+            ">100 fill:FFC7CE ink:9C0006".to_string()
+        } else {
+            buf.clone()
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 13.0, inner_w - 36.0),
+            field.x() + 14.0,
+            field.center().y + 4.5,
+            13.0,
+            if buf.is_empty() { pal.faint } else { pal.ink },
+        );
+        if !buf.is_empty() {
+            let caret_x = field.x() + 16.0 + text.width(&shown, 13.0);
+            if caret_x < field.right() - 8.0 {
+                p.fill_rect(Rect::new(caret_x, field.y() + 9.0, 2.0, 20.0), CRAB);
+            }
+        }
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[("act:cf-close", "Cancel"), ("act:cf-confirm", "Add rule")],
+        );
+    } else if let Some((lo, hi, buf)) = app.dv_prompt.clone() {
+        chrome::heading(
+            text,
+            p,
+            &format!("Data validation {}:{}", lo.name(), hi.name()),
+            x,
+            card.y() + 34.0,
+            pal,
+        );
+        for (i, line) in text
+            .wrap(
+                "whole between 1 10, decimal >0, list:Red,Green,Blue, list:$F$1:$F$3, date >=2026-01-01, time between 0.25 0.75, textlen <=20, custom:$A1>0; options no-blank warn info no-dropdown msg:<text>; clear removes rules here. Enter adds; Esc cancels.",
+                12.5,
+                inner_w,
+                3,
+            )
+            .iter()
+            .enumerate()
+        {
+            text.draw(p, line, x, card.y() + 58.0 + i as f32 * 17.0, 12.5, pal.muted);
+        }
+        let field = Rect::new(x, card.y() + 116.0, inner_w, 38.0);
+        p.rounded_rect(field, 9.0, pal.field);
+        p.border(field, 9.0, 1.2, pal.accent);
+        app.hits.push_semantic(
+            field,
+            "prompt-field",
+            HitMeta::button("Prompt text field").role(ui::Role::TextField),
+        );
+        let shown = if buf.is_empty() {
+            "whole between 1 10".to_string()
+        } else {
+            buf.clone()
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 13.0, inner_w - 36.0),
+            field.x() + 14.0,
+            field.center().y + 4.5,
+            13.0,
+            if buf.is_empty() { pal.faint } else { pal.ink },
+        );
+        if !buf.is_empty() {
+            let caret_x = field.x() + 16.0 + text.width(&shown, 13.0);
+            if caret_x < field.right() - 8.0 {
+                p.fill_rect(Rect::new(caret_x, field.y() + 9.0, 2.0, 20.0), CRAB);
+            }
+        }
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[("act:dv-close", "Cancel"), ("act:dv-confirm", "Add rule")],
+        );
+    } else if let Some((lo, hi, buf)) = app.pivot_prompt.clone() {
+        chrome::heading(
+            text,
+            p,
+            &format!("Pivot builder {}:{}", lo.name(), hi.name()),
+            x,
+            card.y() + 34.0,
+            pal,
+        );
+        for (i, line) in text
+            .wrap(
+                "rows:Region,Product cols:Quarter values:sum:Sales; also calc:Margin=[Revenue]-[Cost], filter:Quarter=Q1|Q2, date:Date=month, sort:value-desc, top:5, percent:grand, grand:off. Enter builds a new Pivot sheet; Esc cancels.",
+                12.5,
+                inner_w,
+                3,
+            )
+            .iter()
+            .enumerate()
+        {
+            text.draw(p, line, x, card.y() + 58.0 + i as f32 * 17.0, 12.5, pal.muted);
+        }
+        let field = Rect::new(x, card.y() + 116.0, inner_w, 38.0);
+        p.rounded_rect(field, 9.0, pal.field);
+        p.border(field, 9.0, 1.2, pal.accent);
+        app.hits.push_semantic(
+            field,
+            "prompt-field",
+            HitMeta::button("Prompt text field").role(ui::Role::TextField),
+        );
+        let shown = if buf.is_empty() {
+            "rows:Region values:sum:Sales".to_string()
+        } else {
+            buf.clone()
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 13.0, inner_w - 36.0),
+            field.x() + 14.0,
+            field.center().y + 4.5,
+            13.0,
+            if buf.is_empty() { pal.faint } else { pal.ink },
+        );
+        if !buf.is_empty() {
+            let caret_x = field.x() + 16.0 + text.width(&shown, 13.0);
+            if caret_x < field.right() - 8.0 {
+                p.fill_rect(Rect::new(caret_x, field.y() + 9.0, 2.0, 20.0), CRAB);
+            }
+        }
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[
+                ("act:pivot-close", "Cancel"),
+                ("act:pivot-confirm", "Build pivot"),
+            ],
+        );
+    } else if let Some((col, buf)) = app.filter_prompt.clone() {
+        chrome::heading(
+            text,
+            p,
+            &format!("Filter column {}", CellAddr::col_letters(col)),
+            x,
+            card.y() + 34.0,
+            pal,
+        );
+        for (i, line) in text
+            .wrap(
+                "Values (North,South,(blanks)), custom (>100, contains:foo), top:10, bottom:10%, colour:FF0000, above-average, dynamic:today, dynamic:today@2026-12-18. Empty clears. Enter applies; Esc cancels.",
+                12.5,
+                inner_w,
+                3,
+            )
+            .iter()
+            .enumerate()
+        {
+            text.draw(p, line, x, card.y() + 58.0 + i as f32 * 17.0, 12.5, pal.muted);
+        }
+        let field = Rect::new(x, card.y() + 116.0, inner_w, 38.0);
+        p.rounded_rect(field, 9.0, pal.field);
+        p.border(field, 9.0, 1.2, pal.accent);
+        app.hits.push_semantic(
+            field,
+            "prompt-field",
+            HitMeta::button("Prompt text field").role(ui::Role::TextField),
+        );
+        let shown = if buf.is_empty() {
+            "North,South or >100".to_string()
+        } else {
+            buf.clone()
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 13.0, inner_w - 36.0),
+            field.x() + 14.0,
+            field.center().y + 4.5,
+            13.0,
+            if buf.is_empty() { pal.faint } else { pal.ink },
+        );
+        if !buf.is_empty() {
+            let caret_x = field.x() + 16.0 + text.width(&shown, 13.0);
+            if caret_x < field.right() - 8.0 {
+                p.fill_rect(Rect::new(caret_x, field.y() + 9.0, 2.0, 20.0), CRAB);
+            }
+        }
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[
+                ("act:filter-close", "Cancel"),
+                ("act:filter-confirm", "Apply filter"),
             ],
         );
     } else if let Some(buf) = app.find_prompt.clone() {
@@ -5442,6 +6697,32 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn payload_write_never_follows_a_planted_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-atomic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        let target = dir.join("document.crabby");
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+        write_payload_atomic(&target, b"payload").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+        assert!(!std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // Overwriting our own previous save still works.
+        write_payload_atomic(&target, b"payload v2").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload v2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn app_switch_and_theme_hits() {
@@ -5936,6 +7217,37 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn leap20_conditional_ribbon_prompt_and_clear() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        app.sheet = Sheet::from_csv("t", "item,total\na,10\nb,200\nc,5\n");
+        app.activate("cell:B2");
+        app.extend_selection_to(CellAddr::parse("B4").unwrap());
+        app.activate("act:conditional");
+        assert!(app.cf_prompt.is_some(), "{}", app.status);
+        app.type_text(">100 fill:FFC7CE ink:9C0006 bold");
+        app.enter();
+        assert!(app.cf_prompt.is_none(), "{}", app.status);
+        assert_eq!(app.sheet.cf_rules.len(), 1);
+        assert!(app.status.contains("1 cell(s) match"), "{}", app.status);
+        assert_eq!(
+            app.sheet
+                .effective_format(CellAddr::parse("B3").unwrap())
+                .fill,
+            Some(0xFFC7CE)
+        );
+        // Bad rule keeps the prompt up.
+        app.activate("act:conditional");
+        app.type_text("frobnicate");
+        app.enter();
+        assert!(app.cf_prompt.is_some());
+        app.escape();
+        assert!(app.cf_prompt.is_none());
+        // Clear conditional removes it (selection still B2:B4).
+        app.activate("act:clear-conditional");
+        assert!(app.sheet.cf_rules.is_empty(), "{}", app.status);
+    }
+
+    #[test]
     fn sort_action_uses_selected_column_and_toggles() {
         let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
         app.sheet = Sheet::from_csv("t", "item,total\na,=1+2\nb,=9+1\nc,=2+2\n");
@@ -6010,6 +7322,209 @@ mod gui_wiring_tests {
                     .any(|b| b.id == "act:lint"),
                 "{mode:?} review ribbon lacks Lint"
             );
+        }
+    }
+
+    #[test]
+    fn freeze_and_filter_ribbon_actions_and_prompt() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        for (addr, v) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("A2", "North"),
+            ("B2", "10"),
+            ("A3", "South"),
+            ("B3", "20"),
+            ("A4", "Northwest"),
+            ("B4", "30"),
+        ] {
+            app.sheet.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        // Data ribbon carries the three buttons.
+        let ids: Vec<&str> = ribbon_groups(AppMode::Sheets, 4)
+            .iter()
+            .flat_map(|g| g.buttons.iter().map(|b| b.id))
+            .collect();
+        for id in ["act:filter", "act:clear-filter", "act:freeze"] {
+            assert!(ids.contains(&id), "Data ribbon lacks {id}");
+        }
+        // Freeze at B2 pins column A + row 1; again unfreezes.
+        app.sheet.selected = CellAddr::parse("B2").unwrap();
+        app.activate("act:freeze");
+        assert_eq!(app.sheet.freeze, (1, 1));
+        assert!(app.status.contains("Froze 1 column"), "{}", app.status);
+        app.activate("act:freeze");
+        assert_eq!(app.sheet.freeze, (0, 0));
+        // A1 freezes the top row.
+        app.sheet.selected = CellAddr::new(0, 0);
+        app.activate("act:freeze");
+        assert_eq!(app.sheet.freeze, (0, 1));
+        app.activate("act:freeze");
+        // First Filter press installs over the used range.
+        app.activate("act:filter");
+        let f = app.sheet.filter.clone().expect("filter installed");
+        assert_eq!(f.reference(), "A1:B4");
+        assert!(app.filter_prompt.is_none());
+        // Second press opens the criterion prompt for the
+        // selected column; typing + Enter applies a custom
+        // criterion and reports visible rows.
+        app.sheet.selected = CellAddr::parse("B2").unwrap();
+        app.activate("act:filter");
+        assert_eq!(app.filter_prompt, Some((1, String::new())));
+        app.type_text(">=20");
+        app.enter();
+        assert!(app.filter_prompt.is_none());
+        assert_eq!(app.sheet.filter_counts(), (2, 3));
+        assert!(app.status.contains("2 of 3"), "{}", app.status);
+        // Prompt prefills the current criterion; a bad
+        // criterion keeps the prompt up and changes nothing.
+        app.activate("act:filter");
+        assert_eq!(app.filter_prompt, Some((1, ">=20".to_string())));
+        app.filter_prompt = Some((1, ">".to_string()));
+        app.enter();
+        assert!(app.filter_prompt.is_some(), "bad criterion keeps prompt");
+        assert_eq!(app.sheet.filter_counts(), (2, 3));
+        app.escape();
+        assert!(app.filter_prompt.is_none());
+        // Checkbox criterion on column A via the prompt.
+        app.sheet.selected = CellAddr::parse("A2").unwrap();
+        app.activate("act:filter");
+        app.type_text("North,Northwest");
+        app.enter();
+        assert_eq!(app.sheet.filter_counts(), (1, 3), "Northwest/30");
+        // Clear filter restores every row.
+        app.activate("act:clear-filter");
+        assert!(app.sheet.filter.is_none());
+        assert!(!app.sheet.row_hidden(2));
+        // Visible axis: frozen prefix pinned, hidden skipped.
+        assert_eq!(visible_axis(1, 5, 4, |_| false), vec![0, 5, 6, 7]);
+        assert_eq!(
+            visible_axis(1, 0, 4, |r| r == 2),
+            vec![0, 1, 3, 4],
+            "hidden row leaves the viewport"
+        );
+        assert_eq!(visible_axis(0, 0, 3, |_| true).len(), 0);
+        // Leap-18 prompt forms through the same prompt:
+        // top:2 on Sales (20,30 visible), then the prompt
+        // prefills it and the card draws in every theme.
+        app.activate("act:filter");
+        app.sheet.selected = CellAddr::parse("B2").unwrap();
+        app.activate("act:filter");
+        app.type_text("top:2");
+        app.enter();
+        assert_eq!(app.sheet.filter_counts(), (2, 3));
+        assert!(app.status.contains("top:2"), "{}", app.status);
+        app.activate("act:filter");
+        assert_eq!(app.filter_prompt, Some((1, "top:2".to_string())));
+        // Grid draws with freeze + filter in every theme
+        // without panicking and registers the ribbon hits.
+        app.sheet.set_freeze(1, 1);
+        let text = Text::load();
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            app.kind = kind;
+            app.ribbon_tab = 4;
+            let mut fb = Framebuffer::new(1280, 820);
+            draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+            assert!(
+                app.hits.entries().any(|(_, id, _)| id == "act:freeze"),
+                "{kind:?} Data ribbon freeze hit"
+            );
+        }
+    }
+
+    #[test]
+    fn leap22_validate_prompt_entry_rejection_and_clear() {
+        for theme in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let mut app = OfficeApp::new(theme, AppMode::Sheets, false);
+            app.sheet = Sheet::from_csv("t", "item,qty\na,5\nb,50\n");
+            app.activate("cell:B2");
+            app.extend_selection_to(CellAddr::parse("B3").unwrap());
+            app.activate("act:validate");
+            assert!(app.dv_prompt.is_some(), "{}", app.status);
+            app.type_text("whole between 1 10 msg:Qty_one_to_ten");
+            app.enter();
+            assert!(app.dv_prompt.is_none(), "{}", app.status);
+            assert_eq!(app.sheet.dv_rules.len(), 1);
+            assert!(app.status.contains("1 invalid cell(s)"), "{}", app.status);
+            // Stop rule rejects typed entry, edit stays up.
+            app.activate("cell:B2");
+            app.sheet_edit = Some("99".into());
+            app.enter();
+            assert_eq!(app.sheet.display(CellAddr::parse("B2").unwrap()), "5");
+            assert!(app.status.contains("Entry rejected"), "{}", app.status);
+            assert_eq!(app.sheet_edit.as_deref(), Some("99"));
+            // Valid entry commits.
+            app.sheet_edit = Some("7".into());
+            app.enter();
+            assert_eq!(app.sheet.display(CellAddr::parse("B2").unwrap()), "7");
+            // Clear validation over the selection.
+            app.activate("cell:B2");
+            app.extend_selection_to(CellAddr::parse("B3").unwrap());
+            app.activate("act:clear-validate");
+            assert!(app.sheet.dv_rules.is_empty(), "{}", app.status);
+        }
+    }
+
+    #[test]
+    fn pivot_builder_prompt_builds_new_sheet_all_themes() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let mut app = OfficeApp::new(kind, AppMode::Sheets, false);
+            app.sheet = Sheet::from_csv(
+                "Data",
+                "Region,Quarter,Sales\nEast,Q1,100\nWest,Q1,50\nEast,Q2,25\n",
+            );
+            app.ribbon_tab = 4;
+            let ids: Vec<&str> = ribbon_groups(AppMode::Sheets, 4)
+                .iter()
+                .flat_map(|g| g.buttons.iter().map(|b| b.id))
+                .collect();
+            assert!(
+                ids.contains(&"act:pivot"),
+                "Data ribbon lacks pivot: {ids:?}"
+            );
+            app.activate("act:pivot");
+            assert!(app.pivot_prompt.is_some(), "{}", app.status);
+            assert!(
+                app.status.contains("Region, Quarter, Sales"),
+                "{}",
+                app.status
+            );
+            // A refused spec keeps the prompt up, builds nothing.
+            app.type_text("rows:Nope values:sum:Sales");
+            app.enter();
+            assert!(app.pivot_prompt.is_some());
+            assert!(app.status.contains("refused"), "{}", app.status);
+            assert!(app.extra_sheets.is_empty());
+            app.escape();
+            assert!(app.pivot_prompt.is_none());
+            app.activate("act:pivot");
+            app.type_text("rows:Region cols:Quarter values:sum:Sales");
+            // Prompt overlay draws in every theme with semantics.
+            let text = Text::load();
+            let mut fb = Framebuffer::new(1280, 820);
+            draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+            assert!(app
+                .hits
+                .entries()
+                .any(|(_, id, _)| id == "act:pivot-confirm"));
+            app.enter();
+            assert!(app.pivot_prompt.is_none(), "{}", app.status);
+            assert_eq!(app.sheet.name, "Pivot");
+            assert_eq!(app.sheet.display(CellAddr::parse("B2").unwrap()), "100");
+            assert_eq!(app.sheet.display(CellAddr::parse("D2").unwrap()), "125");
+            assert_eq!(app.extra_sheets.len(), 1);
+            assert!(app.dirty);
+            // Spill ghost + outline semantics on the source sheet.
+            assert!(app.switch_sheet(0));
+            app.sheet
+                .set(CellAddr::parse("E1").unwrap(), "=SORT(C2:C4)");
+            assert_eq!(app.sheet.display(CellAddr::parse("E3").unwrap()), "100");
+            let mut fb = Framebuffer::new(1280, 820);
+            draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+            assert!(app
+                .hits
+                .entries()
+                .any(|(_, id, meta)| { id == "cell:E2" && meta.label.contains("spills") }));
         }
     }
 }

@@ -157,7 +157,7 @@ class SigningReadinessTests(unittest.TestCase):
         self.write_winget(sha="abc123")
         self.assertIn("not a real 64-hex", self.run_script().stdout)
         self.write_winget(url="http://example.com/crabbyfiles-1.0.0-setup.exe")
-        self.assertIn("not an https setup.exe", self.run_script().stdout)
+        self.assertIn("not a plain https setup.exe", self.run_script().stdout)
         self.write_winget(marker="# DO NOT SUBMIT\n")
         self.assertIn("DO-NOT-SUBMIT markers", self.run_script().stdout)
 
@@ -197,12 +197,96 @@ class SigningReadinessTests(unittest.TestCase):
         self.assertIn("over 262144 bytes", proc.stdout)
         self.assertNotIn("submittable (real hash", proc.stdout)
 
+    def test_commented_key_declaration_is_not_pinned(self):
+        # A commented-out Some([...]) above the real None used to
+        # read as pinned.
+        (self.root / "crates/core/src/update.rs").write_text(
+            "// pub const UPDATE_PUBLIC_KEY: Option<[u8; 32]> = "
+            "Some([1; 32]);\n"
+            "pub const UPDATE_PUBLIC_KEY: Option<[u8; 32]> = None;\n")
+        (self.root / "crates/crabby-store/src/remote.rs").write_text(
+            "//! STORE_PUBLIC_KEY: Option<[u8; 32]> = Some([2; 32])\n"
+            "pub const STORE_PUBLIC_KEY: Option<[u8; 32]> = None;\n")
+        proc = self.run_script()
+        self.assertIn("[missing] crabby_core UPDATE_PUBLIC_KEY is None",
+                      proc.stdout)
+        self.assertIn("[missing] crabby-store STORE_PUBLIC_KEY is None",
+                      proc.stdout)
+        self.assertNotIn("is pinned", proc.stdout)
+
+    def test_winget_zero_hash_credential_url_and_duplicates(self):
+        self.write_keys("None", "None")
+        self.write_winget(sha="0" * 64)
+        proc = self.run_script()
+        self.assertIn("all-zero placeholder", proc.stdout)
+        self.assertNotIn("submittable (real hash", proc.stdout)
+        self.write_winget(
+            url="https://user:pass@example.com/crabbyfiles-1.0.0-setup.exe")
+        proc = self.run_script()
+        self.assertIn("userinfo/credentials", proc.stdout)
+        self.assertNotIn("submittable (real hash", proc.stdout)
+        self.write_winget(
+            url="https://example.com/crabbyfiles-1.0.0-setup.exe?tok=1")
+        self.assertIn("not a plain https", self.run_script().stdout)
+        # A second valid-looking line must not mask the first.
+        self.write_winget(sha="0" * 64)
+        installer = (self.root / "packaging/windows/winget"
+                     / "X.CrabbyFiles.installer.yaml")
+        with installer.open("a") as fh:
+            fh.write("    InstallerSha256: " + "b" * 64 + "\n")
+        proc = self.run_script()
+        self.assertIn("exactly one InstallerSha256", proc.stdout)
+        self.write_winget()
+        with installer.open("a") as fh:
+            fh.write("    InstallerUrl: "
+                     "https://example.com/other-setup.exe\n")
+        proc = self.run_script()
+        self.assertIn("exactly one InstallerUrl", proc.stdout)
+        self.assertNotIn("submittable (real hash", proc.stdout)
+        # Single-quoted values (what the generator now emits via
+        # yaml_scalar) still count as ready.
+        self.write_winget(
+            url="'https://example.com/crabbyfiles-1.0.0-setup.exe'")
+        self.assertIn("submittable (real hash",
+                      self.run_script().stdout)
+
     def test_winget_complete_set_is_ready(self):
         self.write_keys("None", "None")
         self.write_winget()
         proc = self.run_script()
         self.assertIn("[ready]   winget 3-file manifest set submittable",
                       proc.stdout)
+
+
+    def test_unreadable_seed_and_invalid_key_bytes_not_ready(self):
+        self.write_keys("Some([999])", "Some([1, 2, 3])")
+        proc = self.run_script()
+        self.assertNotIn("is pinned", proc.stdout)
+        seed = self.root / "seed.bin"
+        seed.write_bytes(b"x" * 32)
+        os.chmod(seed, 0o000)
+        try:
+            proc = self.run_script(
+                env_extra={"CRABBY_SIGNING_SEED_FILE": str(seed)})
+        finally:
+            os.chmod(seed, 0o600)
+        self.assertIn("not owner-read-only", proc.stdout)
+        self.assertNotIn("CRABBY_SIGNING_SEED_FILE is set, non-empty",
+                         proc.stdout)
+
+    def test_extra_or_dangling_winget_yaml_not_ready(self):
+        self.write_keys("None", "None")
+        self.write_winget()
+        d = self.root / "packaging/windows/winget"
+        (d / "extra.yaml").write_text("PackageVersion: 1.0.0\n")
+        proc = self.run_script()
+        self.assertIn("exactly 3 YAML", proc.stdout)
+        self.assertNotIn("submittable (real hash", proc.stdout)
+        (d / "extra.yaml").unlink()
+        (d / "dangling.yaml").symlink_to(d / "nope.yaml")
+        proc = self.run_script()
+        self.assertIn("exactly 3 YAML", proc.stdout)
+        self.assertNotIn("submittable (real hash", proc.stdout)
 
 
 if __name__ == "__main__":

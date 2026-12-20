@@ -84,6 +84,16 @@ impl FocusSchedule {
         if self.name.trim().is_empty() {
             return Err("schedule needs a name".into());
         }
+        if self.name.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}' | '\u{00ad}' | '\u{2060}'..='\u{2064}'
+                )
+        }) {
+            return Err("schedule name contains control/format characters".into());
+        }
         if self.name.chars().take(MAX_SCHEDULE_NAME_CHARS + 1).count() > MAX_SCHEDULE_NAME_CHARS {
             return Err(format!(
                 "schedule name is longer than {MAX_SCHEDULE_NAME_CHARS} characters"
@@ -140,18 +150,19 @@ impl FocusSchedule {
     /// Is this window active at `weekday` (0=Mon) / `minute`?
     /// Overnight windows are attributed to their start day.
     pub fn is_active(&self, weekday: u8, minute: u16) -> bool {
-        if !self.enabled || self.start_min == self.end_min {
+        let start_min = self.start_min % MINUTES_PER_DAY;
+        let end_min = self.end_min % MINUTES_PER_DAY;
+        if !self.enabled || start_min == end_min {
             return false;
         }
         let weekday = weekday % 7;
         let minute = minute % MINUTES_PER_DAY;
         let starts_today = self.days & (1 << weekday) != 0;
-        if !self.wraps_midnight() {
-            starts_today && minute >= self.start_min && minute < self.end_min
+        if start_min < end_min {
+            starts_today && minute >= start_min && minute < end_min
         } else {
             let started_yesterday = self.days & (1 << ((weekday + 6) % 7)) != 0;
-            (starts_today && minute >= self.start_min)
-                || (started_yesterday && minute < self.end_min)
+            (starts_today && minute >= start_min) || (started_yesterday && minute < end_min)
         }
     }
 
@@ -257,12 +268,57 @@ pub fn parse_days(spec: &str) -> Option<u8> {
 /// (weekday 0=Mon, minute of day). Pure arithmetic; the
 /// caller supplies the offset, so DST is the caller's job.
 pub fn weekday_minute_from_unix(unix_secs: i64, offset_min: i32) -> (u8, u16) {
+    let offset_min = offset_min.clamp(-14 * 60, 14 * 60);
     let local = unix_secs.saturating_add(i64::from(offset_min) * 60);
     let days = local.div_euclid(86_400);
     let minute = (local.rem_euclid(86_400) / 60) as u16;
     // 1970-01-01 was a Thursday (weekday 3 with Mon = 0).
     let weekday = days.saturating_add(3).rem_euclid(7) as u8;
     (weekday, minute)
+}
+
+/// Parse `+HHMM` / `-HHMM` (the `date +%z` shape).
+pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
+    let s = s.trim();
+    let (sign, rest) = match s.strip_prefix('-') {
+        Some(r) => (-1, r),
+        None => (1, s.strip_prefix('+').unwrap_or(s)),
+    };
+    if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hh: i32 = rest[..2].parse().ok()?;
+    let mm: i32 = rest[2..].parse().ok()?;
+    if hh > 14 || mm > 59 || (hh == 14 && mm > 0) || (sign < 0 && hh > 12) {
+        return None;
+    }
+    Some(sign * (hh * 60 + mm))
+}
+
+/// Discover the local fixed UTC offset in minutes (suite
+/// pattern): `CRABBY_TZ_OFFSET_SECS` env (range-checked),
+/// else `/bin/date +%z` on Unix, else UTC. No timezone
+/// database, so DST transitions are not applied; callers
+/// may override with `--offset-min`.
+pub fn discover_offset_min() -> i32 {
+    if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
+        if let Ok(secs) = v.trim().parse::<i64>() {
+            if (-14 * 3600..=14 * 3600).contains(&secs) {
+                return (secs / 60) as i32;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(out) = std::process::Command::new("/bin/date").arg("+%z").output() {
+            if let Ok(text) = String::from_utf8(out.stdout) {
+                if let Some(min) = parse_offset_hhmm(&text) {
+                    return min;
+                }
+            }
+        }
+    }
+    0
 }
 
 /// A validated collection of focus schedules.
@@ -542,6 +598,17 @@ mod tests {
     }
 
     #[test]
+    fn depth_schedule_names_reject_controls() {
+        assert!(
+            FocusSchedule::new("Work\u{1b}[31m", FocusMode::Focus, DAYS_WEEKDAYS, 540, 1020)
+                .is_err()
+        );
+        assert!(
+            FocusSchedule::new("Work\u{202e}", FocusMode::Focus, DAYS_WEEKDAYS, 540, 1020).is_err()
+        );
+    }
+
+    #[test]
     fn parse_days_forms() {
         assert_eq!(parse_days("daily"), Some(DAYS_EVERY_DAY));
         assert_eq!(parse_days("Weekdays"), Some(DAYS_WEEKDAYS));
@@ -587,5 +654,20 @@ mod tests {
         let (wd, min) = weekday_minute_from_unix(i64::MIN, i32::MIN);
         assert!(wd < 7 && min < 1440);
         assert_eq!(parse_days(&"mon,".repeat(10_000)), None);
+    }
+
+    #[test]
+    fn offset_discovery_helpers_and_clamps() {
+        assert_eq!(parse_offset_hhmm("-0500"), Some(-300));
+        assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+        assert_eq!(parse_offset_hhmm("+1430"), None);
+        assert_eq!(parse_offset_hhmm("-1300"), None);
+        assert_eq!(parse_offset_hhmm("garbage"), None);
+        // Extreme offsets clamp to the real-world range.
+        assert_eq!(
+            weekday_minute_from_unix(0, i32::MAX),
+            weekday_minute_from_unix(0, 840)
+        );
+        assert_eq!(weekday_minute_from_unix(i64::MAX, i32::MIN).0 <= 6, true);
     }
 }

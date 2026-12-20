@@ -56,9 +56,28 @@
 //! subset, no transforms, flex/grid/float/positioning are
 //! subsets (see `engine` docs), synchronous fetch. Service
 //! workers register/run/intercept in secure contexts with
-//! Cache Storage, live clients, postMessage, background sync
-//! and navigation preload (`service_worker`,
-//! SERVICE_WORKER.md); no push/periodic-sync (absent APIs).
+//! Cache Storage, live clients, postMessage (with
+//! MessageChannel ports and `statechange`/`updatefound`
+//! firing, Leap-19), background sync and navigation preload
+//! (`service_worker`, SERVICE_WORKER.md); no
+//! push/periodic-sync (absent APIs). Cookies use a curated
+//! Public Suffix List subset (`public_suffix`) for same-site /
+//! `Domain=` decisions and support CHIPS partitioned cookies
+//! (`Partitioned; Secure`, keyed by top-level site). Message payloads travel
+//! as the owned `Send` clone graph in [`message_clone`]
+//! (structuredClone/BroadcastChannel share it); dispatch
+//! itself stays synchronous until the interpreter value
+//! model is `Send`.
+//! [`transport_security`] adds HSTS (known-host https pinning,
+//! persisted beside the cookie jar, cleared with site data),
+//! Referrer-Policy/`Referer` (document header+meta, element
+//! `referrerpolicy`/`rel="noreferrer"`, fetch() init,
+//! `document.referrer`), and `nosniff` MIME blocking for
+//! script/stylesheet loads; no HSTS preload list ships.
+//! [`web_anim`] adds the Leap-22 Web Animations API model
+//! (effect timing, keyframe normalization, composite
+//! sampling, the Animation state machine) that the JS
+//! `element.animate` facades and the Leap-21 clock share.
 //! [`restore`] adds multi-window session snapshots, crash
 //! detection and selective restore planning above the
 //! single-window session model. [`memory_saver`] adds the
@@ -91,7 +110,9 @@
 //! history behind its own grant).
 
 pub mod agent;
+pub mod anim_clock;
 pub mod autofill;
+pub mod css_anim;
 pub mod download_queue;
 pub mod downloads;
 pub mod editor;
@@ -104,6 +125,7 @@ pub mod import_export;
 pub mod js;
 pub mod library;
 pub mod memory_saver;
+pub mod message_clone;
 pub mod mirror;
 pub mod netstate;
 pub mod omnibox;
@@ -112,6 +134,7 @@ pub mod permissions;
 pub mod pickers;
 pub mod print;
 pub mod profile;
+pub mod public_suffix;
 pub mod reading_list;
 pub mod regex;
 pub mod restore;
@@ -122,7 +145,12 @@ pub mod site_data;
 pub mod storage;
 pub mod strip;
 pub mod tools;
+pub mod transport_security;
 pub mod url;
+pub mod urlpattern;
+pub mod web_anim;
+pub mod web_security;
+pub mod webapi;
 pub mod webfonts;
 
 pub use agent::{
@@ -132,9 +160,20 @@ pub use agent::{
     RestoreSummaryView, ServiceWorkerView, SiteDataCleanupView, SiteDataUsageView,
     SiteDataWriteView, SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
 };
+pub use anim_clock::{
+    AnimEvent, AnimEventKind, AnimationRuntime, FRAME_MS as ANIM_FRAME_MS, MAX_ACTIVE_ANIMATIONS,
+    MAX_ACTIVE_TRANSITIONS, MAX_SNAPSHOT_ELEMENTS,
+};
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
     FieldKind, FillDecision, PlannedFill,
+};
+pub use css_anim::{
+    animation_progress, apply_animation_longhand, apply_transition_longhand, find_keyframes,
+    parse_anim_value, parse_animation_shorthand, parse_keyframes, parse_time_ms,
+    parse_transition_shorthand, sample_animation, sample_keyframes, transition_for, AnimValue,
+    AnimationDirection, AnimationPhase, AnimationSpec, FillMode, JumpTerm, Keyframe, KeyframesRule,
+    RunningTransition, TimingFunction, TransitionSpec,
 };
 pub use download_queue::{
     allocate_bandwidth, canonical_queue_url, de_collide_filename, effective_tier,
@@ -154,23 +193,28 @@ pub use downloads::{
 };
 pub use editor::{parse_tags, ChromeEditor, EditorField, EditorTarget};
 pub use engine::{
-    approx_measure, cache_bytes, clear_cache, clear_cookies, cookie_count, decode_entities,
+    approx_measure, cache_bytes, clear_cache, clear_cookies, computed_style_at,
+    computed_style_detached, cookie_count, css_escape, css_supports, decode_entities,
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
-    fetch_binary_from, fetch_download, fetch_from, fetch_range, fetch_request, fetch_subresource,
-    fetch_subresource_from, fetch_worker_script, host_address_space, image_url_for,
-    is_blocked_link, layout_document, layout_document_viewport,
+    fetch_binary_from, fetch_binary_with_referrer, fetch_download, fetch_from,
+    fetch_from_with_policy, fetch_range, fetch_request, fetch_subresource,
+    fetch_subresource_from, fetch_subresource_with_referrer, fetch_worker_script,
+    hsts_pinned_count, hsts_upgraded_url, host_address_space, image_url_for,
+    is_blocked_link, layout_document, layout_document_animated, layout_document_viewport,
     layout_document_viewport_with_scroll, layout_document_with_state, open_net_state, parse_css,
-    parse_html, parse_media_query_list, parse_tracks, pick_srcset, propagate_root_overflow,
-    redirect_refusal, resolve_url, scrollbar_offset_for_thumb, scrollbar_thumb,
+    parse_declarations, parse_declarations_full, parse_html, parse_media_query_list, parse_tracks,
+    pick_srcset, propagate_root_overflow, pseudo_computed_style_at, redirect_refusal, resolve_url,
+    scrollbar_offset_for_thumb, scrollbar_thumb, serialize_computed_style,
     set_block_third_party_cookies, set_document_cookie, status_text_for, validate_download_url,
     AddressSpace, AlignItems, AttrOp, AttrSelector, BorderRadius, Clear, ClipRect, Combinator,
-    Containment, ControlHit, ControlKind, CornerRadii, CssColor, Display, Document, Element,
-    FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState, HttpRequest,
-    InterceptedResponse, Justify, Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Node,
-    Offset, Overflow, Paint, Position, PseudoClass, RadiusValue, RedirectMode, RootOverflow,
-    RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
-    StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
-    MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+    ComputedStyle, Containment, ControlHit, ControlKind, CornerRadii, CssColor, Declaration,
+    Display, Document, Element, FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState,
+    CredentialsMode, HttpRequest, InterceptedResponse, Justify, Layout, LinkHit, MediaEnv,
+    MediaQuery,
+    MediaQueryList, Node, Offset, Overflow, Paint, Position, PseudoClass, RadiusValue,
+    RedirectMode, RootOverflow, RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit,
+    Selector, SimpleSelector, StyleRule, StyleSheet, TrackSize, ViewportOverflowSource,
+    MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
 };
 pub use favicon::{
     capture as capture_favicon, decode_ico, discover_candidates as discover_favicon_candidates,
@@ -179,6 +223,7 @@ pub use favicon::{
 };
 pub use forms::{
     encode_multipart, encode_text_plain, encode_urlencoded, submit_form,
+    submit_form_from_document,
     ControlKind as FormControlKind, Enctype, Form, FormControl, FormEntry, FormMethod,
     SelectOption, Submission,
 };
@@ -192,8 +237,9 @@ pub use import_export::{
     MAX_JSON_DEPTH, MAX_JSON_NODES,
 };
 pub use js::{
-    dispatch_page_event, run_document_scripts, run_document_scripts_with_runtime, DispatchOutcome,
-    PageRuntime, ScriptReport,
+    dispatch_page_event, dispatch_page_event_detailed, drain_page_animations, run_document_scripts,
+    run_document_scripts_with_runtime, sw_drop_all_worker_realms, DispatchOutcome,
+    EventDetailValue, PageRuntime, ScriptReport, ScrollRequest,
 };
 pub use library::{
     clean_display_text, clean_sha256, clean_validator, filename_from_url, history_day_label,
@@ -300,4 +346,28 @@ pub use tools::{
 pub use url::{
     is_local_host, parse_absolute, parse_address, preprocess_url_input, Address, InternalPage,
     ParsedUrl, SearchEngine,
+};
+pub use web_anim::{
+    add_values, computed_timing, normalize_keyframes, Composite, ComputedTiming, EffectTiming,
+    IterationComposite, KeyframeEffectModel, PlayState, RawKeyframe, ReplaceState, SharedEffect,
+    WebAnimEvent, WebAnimation, MAX_ANIM_ID_CHARS, MAX_WEB_ANIMATIONS,
+};
+pub use webapi::{
+    atob, base64_decode_forgiving, base64_encode, btoa, clamp_u8, complete_prefix_len,
+    decode_bytes, decode_windows_1252, dom_exception_code, encode_into, format_uuid_v4,
+    normalize_blob_type, random_bytes, slice_range, DataViewKind, Encoding, TypedKind,
+    MAX_RANDOM_VALUES_BYTES, MAX_WEBAPI_BYTES,
+};
+
+pub use transport_security::{
+    content_type_essence, has_nosniff, nosniff_block, referrer_header, HstsStore,
+    NosniffKind, ReferrerPolicy,
+};
+pub use web_security::{
+    check_actual_response, check_preflight_response, filter_exposed_headers,
+    is_cross_origin, mixed_content_verdict, needs_preflight, origin_of,
+    verify_integrity, CspPolicy, CspSet, MixedVerdict, ResourceKind,
+};
+pub use urlpattern::{
+    ComponentMatch as UrlPatternComponentMatch, UrlPattern, UrlPatternInit, UrlPatternMatch,
 };

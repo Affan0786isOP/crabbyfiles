@@ -90,13 +90,35 @@ pub struct ProbeRoots {
     pub extra_steam_roots: Vec<PathBuf>,
 }
 
+/// A root is only usable when it is a non-empty absolute path.
+/// Empty or relative values would resolve against the process
+/// working directory, so a planted `./wine` (or a fixture tree
+/// under the cwd) could be reported as a system runtime.
+fn is_usable_root(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && path.is_absolute()
+}
+
 impl ProbeRoots {
     pub fn from_env() -> Self {
-        let home = std::env::var_os("HOME")
+        Self::from_values(std::env::var_os("HOME"), std::env::var_os("PATH"))
+    }
+
+    /// `from_env` over explicit values (testable without mutating
+    /// the process environment). An empty or relative `HOME` is
+    /// dropped (no home-derived roots are probed at all), and
+    /// empty or relative `PATH` segments are dropped rather than
+    /// treated as the working directory.
+    fn from_values(home: Option<std::ffi::OsString>, path: Option<std::ffi::OsString>) -> Self {
+        let home = home
             .map(PathBuf::from)
+            .filter(|h| is_usable_root(h))
             .unwrap_or_default();
-        let path_dirs = std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).collect())
+        let path_dirs = path
+            .map(|p| {
+                std::env::split_paths(&p)
+                    .filter(|dir| is_usable_root(dir))
+                    .collect()
+            })
             .unwrap_or_default();
         Self {
             home,
@@ -105,20 +127,30 @@ impl ProbeRoots {
         }
     }
 
+    /// The home directory to derive probe roots from, when it is
+    /// a usable absolute path. Hand-built roots with an empty or
+    /// relative `home` get no home-derived roots either, so
+    /// detection never probes cwd-relative layouts.
+    fn usable_home(&self) -> Option<&Path> {
+        is_usable_root(&self.home).then_some(self.home.as_path())
+    }
+
     fn steam_roots(&self) -> Vec<(PathBuf, RuntimeSource)> {
-        let mut roots = vec![
-            (self.home.join(".steam/steam"), RuntimeSource::Steam),
-            (self.home.join(".local/share/Steam"), RuntimeSource::Steam),
-            (
-                self.home
-                    .join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
-                RuntimeSource::Steam,
-            ),
-            (
-                self.home.join("snap/steam/common/.local/share/Steam"),
-                RuntimeSource::Steam,
-            ),
-        ];
+        let mut roots = Vec::new();
+        if let Some(home) = self.usable_home() {
+            roots.extend([
+                (home.join(".steam/steam"), RuntimeSource::Steam),
+                (home.join(".local/share/Steam"), RuntimeSource::Steam),
+                (
+                    home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+                    RuntimeSource::Steam,
+                ),
+                (
+                    home.join("snap/steam/common/.local/share/Steam"),
+                    RuntimeSource::Steam,
+                ),
+            ]);
+        }
         roots.extend(
             self.extra_steam_roots
                 .iter()
@@ -291,6 +323,13 @@ fn kind_from_name(name: &str, default: RuntimeKind) -> RuntimeKind {
 }
 
 fn push_unique(out: &mut Vec<RuntimeInstall>, install: RuntimeInstall) {
+    // Dedupe by runtime id, keeping the first found: the same
+    // `proton:Proton 9.0` under two roots (Steam and Heroic, say)
+    // is one selectable runtime, and later duplicates would make
+    // id-based selection ambiguous.
+    if out.iter().any(|i| i.id == install.id) {
+        return;
+    }
     // Dedupe by executable path: ~/.steam/steam is usually a symlink
     // to ~/.local/share/Steam, so the same Proton appears twice.
     let key =
@@ -359,22 +398,26 @@ pub fn detect_runtimes(roots: &ProbeRoots) -> Vec<RuntimeInstall> {
 
     // Runner managers: <root>/<runner>/bin/wine (Bottles, Lutris)
     // and Heroic's tools/{proton,wine}/<name>/{proton,bin/wine}.
-    let runner_roots: [(PathBuf, RuntimeSource); 3] = [
-        (
-            roots.home.join(".local/share/bottles/runners"),
-            RuntimeSource::Bottles,
-        ),
-        (
-            roots.home.join(".local/share/lutris/runners/wine"),
-            RuntimeSource::Lutris,
-        ),
-        (
-            roots
-                .home
-                .join(".var/app/com.usebottles.bottles/data/bottles/runners"),
-            RuntimeSource::Bottles,
-        ),
-    ];
+    // No usable home means no home-derived runner roots: joining
+    // onto an empty/relative home would probe the working
+    // directory's layout instead.
+    let runner_roots: Vec<(PathBuf, RuntimeSource)> = match roots.usable_home() {
+        Some(home) => vec![
+            (
+                home.join(".local/share/bottles/runners"),
+                RuntimeSource::Bottles,
+            ),
+            (
+                home.join(".local/share/lutris/runners/wine"),
+                RuntimeSource::Lutris,
+            ),
+            (
+                home.join(".var/app/com.usebottles.bottles/data/bottles/runners"),
+                RuntimeSource::Bottles,
+            ),
+        ],
+        None => Vec::new(),
+    };
     for (root, source) in runner_roots {
         for dir in child_dirs(&root) {
             for cand in [dir.join("bin/wine"), dir.join("bin/wine64")] {
@@ -398,8 +441,14 @@ pub fn detect_runtimes(roots: &ProbeRoots) -> Vec<RuntimeInstall> {
             }
         }
     }
-    let heroic = roots.home.join(".config/heroic/tools");
-    for dir in child_dirs(&heroic.join("proton")) {
+    let heroic = roots
+        .usable_home()
+        .map(|home| home.join(".config/heroic/tools"));
+    for dir in heroic
+        .as_ref()
+        .map(|h| child_dirs(&h.join("proton")))
+        .unwrap_or_default()
+    {
         let exe = dir.join("proton");
         if is_executable_file(&exe) {
             let name = dir_name(&dir);
@@ -418,7 +467,11 @@ pub fn detect_runtimes(roots: &ProbeRoots) -> Vec<RuntimeInstall> {
             );
         }
     }
-    for dir in child_dirs(&heroic.join("wine")) {
+    for dir in heroic
+        .as_ref()
+        .map(|h| child_dirs(&h.join("wine")))
+        .unwrap_or_default()
+    {
         let exe = dir.join("bin/wine");
         if is_executable_file(&exe) {
             let name = dir_name(&dir);
@@ -445,6 +498,12 @@ pub fn detect_runtimes(roots: &ProbeRoots) -> Vec<RuntimeInstall> {
         ("wine", RuntimeKind::Wine),
     ] {
         for dir in &roots.path_dirs {
+            // Empty/relative PATH segments mean the working
+            // directory to a shell; never report a planted
+            // `./wine` as the system runtime.
+            if !is_usable_root(dir) {
+                continue;
+            }
             let exe = dir.join(bin);
             if is_executable_file(&exe) {
                 push_unique(
@@ -693,5 +752,112 @@ mod tests {
             classify_windows_binary(Path::new("run.bat"), b"@echo off").0,
             BinaryKind::BatchScript
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_env_values_drop_empty_and_relative_roots() {
+        let roots = ProbeRoots::from_values(
+            Some("relative/home".into()),
+            Some(":/usr/bin:.:relative/bin:/opt/bin:".into()),
+        );
+        assert!(roots.home.as_os_str().is_empty(), "{roots:?}");
+        assert_eq!(
+            roots.path_dirs,
+            vec![PathBuf::from("/usr/bin"), PathBuf::from("/opt/bin")]
+        );
+        let roots = ProbeRoots::from_values(Some("".into()), Some("".into()));
+        assert!(roots.home.as_os_str().is_empty());
+        assert!(roots.path_dirs.is_empty());
+        let roots = ProbeRoots::from_values(None, None);
+        assert!(roots.home.as_os_str().is_empty());
+        assert!(roots.path_dirs.is_empty());
+        // Absolute values are kept as-is.
+        let roots = ProbeRoots::from_values(Some("/home/u".into()), Some("/usr/bin:/bin".into()));
+        assert_eq!(roots.home, PathBuf::from("/home/u"));
+        assert_eq!(
+            roots.path_dirs,
+            vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")]
+        );
+    }
+
+    #[cfg(unix)]
+    /// Spell `abs` relative to the current directory (via `..`
+    /// components), so a cwd-relative probe would really reach it.
+    fn relative_spelling(abs: &Path) -> PathBuf {
+        let cwd = std::env::current_dir().unwrap();
+        let ups = cwd
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count();
+        let mut rel = PathBuf::new();
+        for _ in 0..ups {
+            rel.push("..");
+        }
+        rel.join(abs.strip_prefix("/").unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_home_and_path_dirs_are_never_probed() {
+        let home = fixture_dir("relative-roots");
+        make_exe(&home.join(".local/share/Steam/steamapps/common/Proton 9.0/proton"));
+        make_exe(&home.join(".local/share/bottles/runners/wine-ge-8-26/bin/wine"));
+        make_exe(&home.join(".config/heroic/tools/proton/Proton 8.0/proton"));
+        let bindir = home.join("bin");
+        make_exe(&bindir.join("wine"));
+
+        // The same tree spelled relative to the cwd is reachable
+        // (the plant is real), but detection must not probe it:
+        // neither home-derived roots nor PATH segments may resolve
+        // against the working directory.
+        let rel_home = relative_spelling(&home);
+        assert!(!rel_home.is_absolute());
+        assert!(rel_home
+            .join(".local/share/Steam/steamapps/common/Proton 9.0/proton")
+            .exists());
+        let roots = ProbeRoots {
+            home: rel_home,
+            path_dirs: vec![
+                PathBuf::new(),
+                PathBuf::from("."),
+                relative_spelling(&bindir),
+            ],
+            extra_steam_roots: vec![],
+        };
+        assert!(detect_runtimes(&roots).is_empty());
+
+        // Empty home with a relative PATH segment likewise.
+        let roots = ProbeRoots {
+            home: PathBuf::new(),
+            path_dirs: vec![relative_spelling(&bindir)],
+            extra_steam_roots: vec![],
+        };
+        assert!(detect_runtimes(&roots).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn duplicate_runtime_ids_keep_first_found() {
+        let home = fixture_dir("dup-runtime-ids");
+        // Same id `proton:Proton 9.0` in Steam and Heroic, at
+        // different executables: only the first (Steam) is kept.
+        make_exe(&home.join(".local/share/Steam/steamapps/common/Proton 9.0/proton"));
+        make_exe(&home.join(".config/heroic/tools/proton/Proton 9.0/proton"));
+        // Same id `wine:wine-ge-8-26` in Bottles and Lutris.
+        make_exe(&home.join(".local/share/bottles/runners/wine-ge-8-26/bin/wine"));
+        make_exe(&home.join(".local/share/lutris/runners/wine/wine-ge-8-26/bin/wine"));
+        let roots = ProbeRoots {
+            home: home.clone(),
+            path_dirs: vec![],
+            extra_steam_roots: vec![],
+        };
+        let found = detect_runtimes(&roots);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        let proton = found.iter().find(|r| r.id == "proton:Proton 9.0").unwrap();
+        assert_eq!(proton.source, RuntimeSource::Steam);
+        let wine = found.iter().find(|r| r.id == "wine:wine-ge-8-26").unwrap();
+        assert_eq!(wine.source, RuntimeSource::Bottles);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

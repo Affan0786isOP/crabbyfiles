@@ -178,7 +178,14 @@ pub fn note_content_hash(note: &Note, notebook_name: Option<&str>) -> String {
     // notes without one keep their pre-reminder hash, so old
     // manifests/blobs still verify instead of all conflicting.
     if let Some(r) = note.reminder {
-        field(format!("reminder:{}:{}", r.at, r.done as u8).as_bytes());
+        // Repeat only enters the hash when present, so plain
+        // reminders keep their pre-recurrence hash.
+        match r.repeat {
+            Some(rep) => {
+                field(format!("reminder:{}:{}:{}", r.at, r.done as u8, rep.encode()).as_bytes())
+            }
+            None => field(format!("reminder:{}:{}", r.at, r.done as u8).as_bytes()),
+        }
     }
     let mut atts: Vec<&str> = note
         .attachments
@@ -737,6 +744,12 @@ fn validate_remote_note(
         .is_some_and(|r| !crate::model::valid_reminder_at(r.at))
     {
         sanitized.reminder = None;
+    }
+    // An invalid repeat rule is dropped, keeping the reminder.
+    if let Some(r) = &mut sanitized.reminder {
+        if r.repeat.is_some_and(|rep| !rep.is_valid(r.at)) {
+            r.repeat = None;
+        }
     }
     sanitized.attachments.retain(|att| {
         att.size_bytes <= MAX_REMOTE_ATTACHMENT_SIZE

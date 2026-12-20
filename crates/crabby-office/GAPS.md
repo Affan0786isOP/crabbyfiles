@@ -38,7 +38,7 @@ external dependencies, no telemetry):
   (Leap-5; the dotted 2010 names carry `_xlfn.` in .xlsx and
   `COM.MICROSOFT.` in .ods, both stripped back on import;
   LibreOffice recalculation of the ODS spelling is
-  unverified, and there is no MODE.MULT/array return),
+  unverified; MODE.MULT array return landed in Leap-25),
   paired-data statistics and linear regression CORREL,
   COVAR/COVARIANCE.P/COVARIANCE.S, SLOPE, INTERCEPT, RSQ,
   STEYX, FORECAST/FORECAST.LINEAR (text/bool/empty pairs
@@ -54,14 +54,15 @@ external dependencies, no telemetry):
   TRIMMEAN (excluded count rounds down to a multiple of two)
   and the 2010 STDEV.S/STDEV.P/VAR.S/VAR.P spellings (Leap-6;
   dotted names carry `_xlfn.`/`COM.MICROSOFT.` as above,
-  LibreOffice recalculation unverified; no LINEST/TREND
-  array return, no MODE.MULT),
+  LibreOffice recalculation unverified; TREND array return
+  landed in Leap-25, LINEST/LOGEST/GROWTH + matrix family
+  in Swoop-D below),
   HLOOKUP (exact/approximate), MATCH
   (exact with wildcards, approximate largest-<= /
   smallest->=), INDEX (one- and two-dimensional) and
   XLOOKUP/XMATCH (exact, next smaller/larger, wildcard,
   reverse/binary search modes, lazy if-not-found for
-  XLOOKUP; one-dimensional arrays only, no spill return),
+  XLOOKUP; Leap-25 adds whole-row/column spill return),
   TEXTJOIN/IFS/IFNA (lazy branches, `_xlfn.` in .xlsx),
   ROUNDUP/ROUNDDOWN/TRUNC/INT/SIGN/CEILING/FLOOR/GCD/LCM,
   SUBSTITUTE/REPT/EXACT/FIND/SEARCH/PROPER/CHAR/CODE/VALUE,
@@ -96,14 +97,46 @@ external dependencies, no telemetry):
   formula-ref shifting (merges shift/shrink with them),
   row sort by evaluated values, undo/redo, CSV import/export,
   own format `CRABSHEET 1` (`.crabsheet`), frozen panes +
-  AutoFilter (Leap-16: model with per-column allowed display
-  values + include-blanks, hidden-row evaluation, distinct
-  value lists; own-format `freeze`/`filter` records; .xlsx
-  `<pane state="frozen">` + `<autoFilter>` with hidden rows,
-  imported back with custom/top-10/dynamic criteria reported
-  not faked; .ods `table:database-ranges` filter conditions
-  exported/imported, ODS freeze panes (settings.xml view
-  config) not yet; GUI ribbon wiring still owed).
+  AutoFilter (Leap-16 model, Leap-17 completion: per-column
+  checkbox values + include-blanks *or* comparison/custom
+  criteria (`>100`, `>=20 and <30`, contains/begins/ends/
+  not-contains, type-aware like COUNTIF criteria), hidden-row
+  evaluation, distinct value lists; own-format
+  `freeze`/`filter`/`filtercustom`/`filtercrit` records;
+  .xlsx `<pane state="frozen">` + `<autoFilter>` incl.
+  `<customFilters>` with hidden rows, imported back
+  plus Leap-18 top-10/colour/dynamic, below); .ods
+  `table:database-ranges` conditions incl. match/not-match
+  text tests exported/imported, and ODS freeze panes via
+  `settings.xml` split config exported/imported (movable
+  splits reported, not approximated); Data ribbon
+  Filter/Clear filter/Freeze buttons, criterion prompt,
+  frozen-pane grid rendering with hidden rows removed and
+  header filter markers. LibreOffice recalculation of the
+  ODS match conditions and split config is unverified).
+  Leap-18 top-10/colour/dynamic filters: top/bottom items
+  (1-500) and percent (1-100, rounds up, threshold ties
+  all shown, numeric only), fill/font colour incl.
+  no-fill/automatic, dynamic above/below-average (live
+  column average) and date kinds (today/yesterday/
+  tomorrow, this/last/next week Sun-Sat, month, quarter,
+  year, year-to-date, Q1-Q4, M1-M12) evaluated against an
+  explicit reference date (`dynamic:today@2026-12-18`;
+  the model has no clock, so nothing guesses "today") or
+  an imported file's Excel `val`/`maxVal` bounds, over
+  numeric serials and ISO text dates; prompt forms
+  `top:10`, `bottom:10%`, `colour:FF0000`,
+  `fontcolour:none`, `above-average`; own-format
+  `filtertop`/`filtercolour`/`filterdynamic` records;
+  .xlsx `<top10>`/`<colorFilter dxfId>` (+ `<dxfs>` in
+  styles)/`<dynamicFilter>` export and import; .ods
+  top/bottom values/percent conditions export/import,
+  while colour/dynamic have no ODF database-range
+  condition and are omitted from .ods (left unfiltered
+  there, never approximated). LibreOffice recalculation
+  of the ODS top conditions is unverified; dynamic
+  filters do not re-anchor to the current date on open
+  (re-apply with a new reference date).
 - **Slides**: decks of slides (Title / Title+Content /
   Two Column / Section / Blank layouts, applied from the
   inspector cards preserving title/body/notes/shapes), ordered shapes
@@ -149,7 +182,7 @@ external dependencies, no telemetry):
   cached values with a warning); slide order, shape geometry/fills/
   strokes/text, backgrounds, speaker notes. Unsupported parts
   (images, charts, SmartArt, headers/footers, footnotes,
-  comments, transitions, embedded objects, conditional formatting, ...) are listed in the import
+  comments, transitions, embedded objects, conditional formatting beyond the Leap-20/21 kinds, ...) are listed in the import
   report's warnings and the UI status line instead of being
   faked; slide pictures become labelled placeholder shapes.
   `crabby-office --open <file>` (or `CRABBY_OFFICE_OPEN`)
@@ -311,6 +344,318 @@ external dependencies, no telemetry):
   details) are still English-only, and document content is
   never translated.
 
+- **Pivot tables** (`src/pivot.rs`, Leap-19): aggregation
+  engine over evaluated cell values — multi-field row
+  groups, optional cross-tab column field, filters,
+  sum/count/count-numbers/average/min/max/median/sample
+  stddev/distinct/product, true-aggregate row/column/grand
+  totals (not averages of averages), percent-of-grand,
+  label/value sorting (numeric-aware, blank last), top-N
+  with the remainder folded into an explicit `(other)` row,
+  non-numeric values counted and reported rather than
+  coerced, text + CSV renderings, and `pivot_from_sheet`
+  over a live rectangle (formulas contribute evaluated
+  values). Leap-23 adds date grouping (row/column field
+  of ISO date/datetime text or Excel serials grouped by
+  year/quarter/month/ISO week/day, grouped-label filters,
+  non-dates kept under their own label and counted,
+  blanks stay `(blank)`) and calculated value fields
+  (arithmetic over `[Field]` bucket sums with comparisons
+  and ABS/SQRT/MIN/MAX/ROUND/lazy IF, Excel semantics;
+  undefined buckets blank and counted, unknown/ambiguous
+  fields refuse). Leap-25 adds the pivot builder: a spec
+  grammar (`rows:`/`cols:`/`values:sum:Field|count`/
+  `calc:`/`filter:`/`date:`/`sort:`/`top:`/`percent:`/
+  `grand:`, quoted field names, unknown/ambiguous fields
+  refuse with a reason), percent-of-row/column and running
+  totals, materialisation into a fresh sheet (overwrite of
+  a non-empty rectangle refused whole; values are
+  materialised, not a live pivotTable — rebuild after
+  source edits), a Data-ribbon Pivot prompt in the window
+  (Light/Dark/Glass), and a read-only agent verb
+  `sheets.pivot` returning summary + CSV. Still owed:
+  XLSX/ODS pivotTable parts and an agent materialise verb;
+  calculated fields are a
+  single value field (no extra calculated columns beside a
+  plain aggregate, no calculated items), and date grouping
+  has no start/end range or multi-level auto-expansion
+  (group two fields explicitly for year+month).
+- **Dynamic-array spill (Leap-25)** (`src/spill.rs` +
+  sheet integration): SORT/SORTBY/UNIQUE/FILTER/SEQUENCE/
+  TAKE/DROP/HSTACK/VSTACK/TOCOL/TOROW/WRAPROWS/WRAPCOLS/
+  EXPAND/CHOOSECOLS/CHOOSEROWS/TEXTSPLIT/MODE.MULT/TREND,
+  whole-row/column INDEX (0 index) and XLOOKUP, broadcast
+  arithmetic/comparisons and an elementwise whitelist
+  (ABS/ROUND/UPPER/IF/IFERROR/IS*/...), `A1#` spill-range
+  references, ghost cells (not stored, not persisted;
+  typing into one obstructs), `#SPILL!` on obstruction
+  (stored cell, merge, earlier spill, grid edge; address
+  order wins), `#CALC!` for empty FILTER/DROP, accent/
+  danger outlines + semantic labels in the grid
+  (Light/Dark/Glass). XLSX writes `_xlfn._xlws.`/`_xlfn.`
+  spellings and ODS `COM.MICROSOFT.*`, both stripped back
+  on import; ghost cells are not written (the anchor
+  formula + cached value travel, the reader recalcs).
+  Honest limits: scalar context is `#VALUE!` (no implicit
+  intersection/`@`), broadcast shape mismatch is
+  `#VALUE!` (Excel pads `#N/A`), no RANDARRAY (no entropy
+  source), omitted-argument `,,` syntax unsupported,
+  cross-sheet `A1#` is `#REF!`, spill capped at 100,000
+  cells, LibreOffice recalculation of the ODS spelling
+  unverified.
+- **BOS refill depth (2026-12-18)**: Sheets gained the math/
+  trig/text/info family (SIN..ATANH, EXP/LN/LOG/LOG10,
+  DEGREES/RADIANS, EVEN/ODD/MROUND/QUOTIENT/CEILING.MATH/
+  FLOOR.MATH, XOR/TRUE/FALSE/NA, CONCATENATE/TEXT (documented
+  format subset: sections, percent/currency/thousands,
+  ISO date/time codes, quoted literals; unknown formats are
+  `#VALUE!`, not guessed)/FIXED/DOLLAR/T/N/TYPE/ISNONTEXT/
+  CLEAN/ADDRESS, lazy CHOOSE/SWITCH, ROW/COLUMN/ROWS/COLUMNS,
+  ISREF/ISFORMULA/FORMULATEXT; SWITCH/XOR/CEILING.MATH/
+  FLOOR.MATH/ISFORMULA/FORMULATEXT/CONCAT carry `_xlfn.` in
+  .xlsx and strip back on import; MOD now takes the divisor's
+  sign as in Excel). Writer gained table-of-contents
+  generation/insertion (no page numbers — no true pagination)
+  and document statistics (words/chars/sentences/reading and
+  speaking minutes). Slides gained deck-wide find/replace
+  (shape text + notes, one undo step) and a presenter timing
+  plan from notes word counts. Chunk-4 wired the GUI (Writer
+  Contents/Stats ribbon, Slides Find/Replace prompts + Timing)
+  and agent verbs writer.toc/stats/insert_toc,
+  slides.find/replace_all/timing; bus registration still owed;
+  ROW()/COLUMN() with no argument and bracket-relative R1C1
+  ADDRESS need a host cell the evaluator does not carry and
+  are honest `#VALUE!`.
+
+- **Leap-20 conditional formatting**: priority-ordered rules
+  over ranges (cell-is with formula operands, text
+  contains/begins/ends/equal, duplicate/unique, top/bottom
+  items/percent, above/below-average, and relative formula
+  rules), differential fill/ink/bold/italic styles with
+  per-property priority cascade and stop-if-true, evaluated
+  live in the grid (`Sheet::effective_format`), Data >
+  Conditional prompt (`>100 fill:FFC7CE ink:9C0006 bold`,
+  `between`, `contains:`, `duplicate`, `top:10`,
+  `above-average`, `formula:$A1>50`, `clear`) + Clear cond.,
+  undo/redo and insert/delete row/column shifting, own-format
+  `cf` records, `.xlsx` `<conditionalFormatting>` + `<dxfs>`
+  export and import (priority order, sqref multi-ranges;
+  colour scales/data bars/icon sets/time-period rules are
+  reported as warnings, not approximated), and lint findings
+  for low-contrast rule styles and rules matching nothing.
+  ODS conditional formatting landed in Leap-24 (below);
+  agent/bus verbs are still owed.
+- **Leap-21 visual/time conditional formatting**: 2/3-stop
+  colour scales (min/max/num/percent/percentile/formula
+  CFVO thresholds, interpolated fill in priority cascade),
+  data bars (clamped fraction, colour, show/hide value) and
+  icon sets (17 Excel sets, percent thresholds from the
+  prompt, reverse, show/hide value) evaluated live
+  (`Sheet::cf_visual`, grid bar + bucket glyph in
+  Light/Dark/Glass, semantic label carries the visual), plus
+  time-period rules (today/yesterday/tomorrow/last7Days/
+  this/last/next week/month) against an explicit anchor
+  date — prompt `scale:F8696B-FFEB84-63BE7B`, `bar:638EC6`,
+  `icons:3traffic`, `time:this-month@2026-12-18` (bare
+  `time:today` anchors to real UTC today in the UI, stored
+  in the label). Own-format `cf` scale/bar/icons/time
+  records, `.xlsx` `<colorScale>`/`<dataBar>`/`<iconSet>`/
+  `timePeriod` export and import (priority order; imported
+  time-period rules have no anchor and match nothing until
+  Data > Re-anchor, which now re-anchors them with dynamic
+  filters; lint names unanchored rules). ODS visual rules
+  landed in Leap-24 (below); icon glyphs are bucket
+  shapes, not Excel's artwork; agent/bus verbs still owed.
+
+- **Leap-23 data validation**: whole/decimal/date/time/
+  text-length comparison rules (formula operands relative
+  to the rule top-left), fixed and range-sourced list
+  rules, and custom-formula rules, with allow-blank,
+  dropdown, stop/warning/information error styles and
+  error/prompt text. Data > Validate prompt (`whole
+  between 1 10`, `list:Red,Green,Blue`, `list:$F$1:$F$3`,
+  `date >=2026-01-01`, `textlen <=20`, `custom:$A1>0`,
+  `no-blank warn msg:<text>`, `clear`) + Clear valid.;
+  typed entry is enforced in the grid (Stop rejects and
+  keeps the edit up, Warning/Information accept with the
+  message in the status line; formula entry is not judged,
+  matching Excel), invalid cells are circled in
+  Light/Dark/Glass with the violation in the semantic
+  label, undo/redo and insert/delete row/column shifting
+  cover the rules, own-format `dv` records round-trip,
+  `.xlsx` `<dataValidations>` export and import (sqref
+  multi-ranges, inverted `showDropDown` flipped both ways,
+  ISO date operands written as Excel serials; cross-sheet
+  list sources reported, not approximated), and lint
+  findings for invalid cells and blank list sources.
+  ODS data validation landed in Leap-24 (below). Leap-26 adds the
+  dropdown picker model backend (`dv_dropdown_choices` —
+  fixed order / live range values, blanks skipped,
+  case-insensitive dedup, bounded — and `dv_apply_choice`,
+  exact listed spelling only, Stop rules honoured, one undo
+  step); the in-window picker rendering is still owed, as
+  are agent/bus verbs.
+
+- **Leap-24 ODS conditional formatting + data validation**:
+  `.ods` export writes standard `style:map` conditions
+  (cell-is/between/formula, materialised on the range cells,
+  capped at 100,000 cells per rule) plus LibreOffice
+  `calcext:conditional-formats` inside each table for every
+  rule kind (text, duplicate/unique, top/bottom,
+  above/below-average, colour scales, data bars, icon sets,
+  date-is), and `table:content-validations` for every
+  validation kind (whole/decimal/date/time/text-length,
+  fixed and range lists, custom formula; allow-blank,
+  dropdown display-list, error/prompt title+message+style),
+  with cells referencing their validation by name. Import
+  reads calcext when present, else reconstructs cell-is/
+  between/formula rules from style:map cell groups, and
+  joins validation definitions to the bounding box of
+  referencing cells; unsupported conditions and cross-sheet
+  list sources are warnings, not approximations. Syntax was
+  grounded in LibreOffice's own ODS output and verified
+  2026-12-18 by LibreOffice headless conversion of a
+  Crabby-written `.ods` (11 CF rules incl. scale/bar/icons/
+  time-period and 8 validation rules) to `.xlsx` with all
+  rules surviving; not opened in real Excel. Honest losses:
+  stop-if-true has no ODF carrier (LibreOffice drops it
+  too), time-period anchors do not travel (re-anchor after
+  import, as with .xlsx), equal-text rides as calcext
+  `equal-text` (LibreOffice writes contains-text for it),
+  icon-set reverse/show-value round-trip in Crabby but
+  LibreOffice conversion dropped them, and CF/DV ranges
+  past the materialisation cap keep their calcext/
+  validation definition without per-cell references.
+  Agent/bus verbs still owed.
+
+- **Swoop-D regression + matrix family** (`src/regress.rs`):
+  `LINEST` (multi-variable, `const`/`stats` five-row block:
+  coefficients reversed, standard errors, R^2/se-y, F/df,
+  SSreg/SSresid, `#N/A` padding), `LOGEST` (exponential fit,
+  stats in log space, non-positive y `#NUM!`), `GROWTH`,
+  multi-variable `TREND` with `const` argument, and
+  `MMULT`/`MINVERSE`/`MDETERM`, all spilling through the
+  Leap-25 engine and composing with INDEX/aggregates.
+  Collinear variables drop Excel-style (coefficient and
+  standard error 0, df counts only retained variables);
+  perfect fits report se 0 and F `#DIV/0!`. `TREND` data is
+  now strict like Excel (text/blank `#VALUE!`, errors
+  propagate; Leap-25 silently dropped non-numeric pairs).
+  All seven names are pre-2007, so `.xlsx` writes them bare
+  and `.ods` plain OpenFormula. Solver is normal equations
+  with partial pivoting (less stable than QR on badly
+  scaled data — named limit). Verification is unit tests
+  against hand-computed values; not recalculated in real
+  Excel/LibreOffice for this swoop.
+
+- **Chief 01:41 function family**: thirty pre-2007 names the
+  evaluator previously answered `#NAME?` for — `FACT`,
+  `FACTDOUBLE`, `COMBIN`, `PERMUT`, `MULTINOMIAL`, `FISHER`,
+  `FISHERINV`, `ROMAN` (forms 0-4), `DELTA`, `GESTEP`,
+  `SUMX2MY2`, `SUMX2PY2`, `SUMXMY2`, `SERIESSUM`, `SLN`,
+  `SYD`, `DDB`, `DB`, `VDB`, `IPMT`, `PPMT`, `CUMIPMT`,
+  `CUMPRINC`, `EFFECT`, `NOMINAL`, `DOLLARDE`, `DOLLARFR`,
+  `MIRR`, `XNPV`, `XIRR`. All bare in `.xlsx`, plain
+  OpenFormula in `.ods`. Limits: `ROMAN` forms 1-4 use a
+  greedy widest-subtractive-pair rule matching the
+  documented 499 examples, not verified against Excel for
+  every value; `XNPV`/`XIRR` dates must be serial numbers
+  (imported date cells are ISO text, so those are `#VALUE!`);
+  depreciation/loan iteration
+  is capped (periods past 1,000,000 are `#NUM!`). Unit tests
+  against documented Excel examples; not recalculated in
+  real Excel/LibreOffice for this bundle.
+- **Database function family**: `DSUM`, `DAVERAGE`, `DCOUNT`,
+  `DCOUNTA`, `DMAX`, `DMIN`, `DPRODUCT`, `DSTDEV`, `DSTDEVP`,
+  `DVAR`, `DVARP`, `DGET` over a header-row database range
+  with a label-or-index field and a criteria range (repeated
+  criteria headers AND, criteria rows OR, blank criteria
+  cells unconstrained, a blank condition row matching every
+  record). Plain text criteria match by prefix with
+  wildcards (Excel's database rule); `="=text"` demands exact
+  text; comparison criteria reuse the COUNTIF engine.
+  `DGET` is `#VALUE!` on no match and `#NUM!` on several;
+  no-match aggregates follow Excel (sum/count/extremes/
+  product 0, average/variance `#DIV/0!`). All pre-2007
+  names, bare in `.xlsx`, plain OpenFormula in `.ods`.
+  Limits: computed criteria (a criteria header naming no
+  database column) are `#VALUE!`, not evaluated; an error
+  cell in a tested column or in the aggregated field
+  propagates (except `DCOUNTA`, which counts it); the
+  record x criteria scan is capped. Unit tests only; not
+  recalculated in real Excel/LibreOffice for this bundle.
+
+- **Array constants**: `{1,2;3,4}` (comma = column,
+  semicolon = row) parse as a first-class array value —
+  bare `={1,2;3,4}` spills through the Leap-25 engine
+  (`#SPILL!` on obstruction), aggregates and paired/matrix
+  functions take them (`SUM`, `SUMPRODUCT`, `SUMXMY2`,
+  `MMULT`, `MDETERM`, database criteria), broadcast
+  arithmetic/comparisons and the elementwise whitelist
+  apply, and `INDEX`/`MATCH`/`XMATCH`/`XLOOKUP`/`VLOOKUP`/
+  `HLOOKUP`/`ROWS`/`COLUMNS`/`COUNTIFS`-family shapes read
+  them (including scalar-nested `INDEX` and the classic
+  `VLOOKUP(x,{0,"low";5,"mid"},2,TRUE)` banding table).
+  Elements are constants only — signed/percent numbers,
+  text, `TRUE`/`FALSE`, error literals; a ref, name, call,
+  nested array, empty element or ragged row is `#VALUE!`,
+  and total elements are capped at the 100,000 spill cap.
+  `;` still separates function arguments outside braces.
+  Copy/fill translation, insert/delete-row shifting and
+  defined-name rename leave constants verbatim (including
+  ref-shaped string elements). `.xlsx` carries the Excel
+  spelling verbatim both ways; `.ods` converts to/from the
+  OpenFormula `{1|2;3|4}` spelling (TRUE/FALSE bare inside
+  the braces; `TRUE()` on import normalises), and a
+  malformed ODS array refuses to the cached value with a
+  warning. Limits: scalar context is `#VALUE!` (no implicit
+  intersection, as for ranges); scalar functions outside
+  the elementwise whitelist flatten their arguments as they
+  already did for ranges, so e.g. `SIN({0,1})` does not
+  spill; LibreOffice recalculation of the ODS spelling is
+  unverified for this bundle (unit round-trips only).
+- **Leap-19 dynamic-filter clock re-anchor**: date-kind
+  dynamic filters can be re-anchored to a host-supplied
+  today (`Sheet::reanchor_dynamic_filters`, Data >
+  Re-anchor across workbook tabs, exact changed/current/
+  imported-bounds counts); the filter prompt accepts bare
+  `dynamic:today` anchored to the real UTC date at apply
+  time (anchor stored in the label, explicit `@date` still
+  wins, no-anchor parse still refuses). Anchor is UTC, not
+  host-local — the platform layer exposes no zone here —
+  and re-anchoring is a user action, not automatic on open.
+
+- **Leap-23 cross-sheet formulas**: `Sheet2!A1`,
+  `'My Sheet'!A1:B2`, `SUM(Sheet2!A1:A9)`,
+  `Sheet2!DefinedName`, and 3-D `SUM(Jan:Feb!A1)` evaluate
+  via `recalc_workbook` (linked value snapshots, fixpoint
+  rounds bounded by sheet count + 2, Tarjan SCC cycle
+  detection across sheets forced to `#CYCLE!` with error
+  propagation, missing sheets `#REF!` and named in the
+  report, duplicate sheet names named). Wired into the GUI
+  (recalc after every Sheets edit, tab switch, add-sheet),
+  the agent set-cell verb, XLSX/ODS import (ODS
+  `[$Sheet.$A$1]` / `['My Sheet'.A1]` / 3-D convert; XLSX
+  qualified refs pass through, external `[Book]` still
+  refused to cached values), XLSX/ODS export (workbook
+  recalc on clones for cached values; ODS writes
+  `[$Sheet.A1:.B2]` / 3-D bracket form), own-format
+  workbook round-trip, insert/delete-row ref rewriting
+  (qualified refs never moved by a local insert; a
+  self-qualified ref is likewise left alone) and copy/fill
+  translation (relative qualified refs shift). Honest
+  limits: single-sheet `recalc()` reuses the last linked
+  snapshot (stale until workbook recalc), 3-D ranges expand
+  only in aggregate/argument contexts (INDEX/VLOOKUP/ROW
+  over a 3-D range is `#VALUE!`), FORMULATEXT/ISFORMULA of
+  a cross-sheet cell is `#VALUE!` (formula text is not in
+  the value snapshot), sheet-qualified defined names export
+  to ODS as the bare name (ODF names are document-scoped),
+  cross-sheet data-validation list sources are still
+  reported not imported, and there is no external-workbook
+  reference support. Verification is unit tests only; not
+  opened in real Excel/LibreOffice for this leap.
+
 What does **not** exist — no compatibility is claimed:
 
 - **No fidelity claim**: import stays read-only (the
@@ -318,8 +663,9 @@ What does **not** exist — no compatibility is claimed:
   files next to it. `.docx` / `.odt` / `.xlsx` /
   `.ods` / `.pptx` / `.odp` export writes only what the Crabby
   models hold — no images, headers/footers, footnotes,
-  comments, hyperlinks, editable chart parts/objects,
-  conditional formatting; the `.pptx`
+  comments, hyperlinks, editable chart parts/objects;
+  conditional formatting is written to `.xlsx` only (Leap-20,
+  omitted from `.ods`); the `.pptx`
   master/layouts/theme and the `.odp` master page are
   minimal-but-valid (one master, five layouts, Calibri theme
   fonts / one Default master page, Liberation Sans), with no
@@ -377,14 +723,16 @@ What does **not** exist — no compatibility is claimed:
   flow), no print/PDF export, no track changes or comments.
   Find and Replace are wired (Ctrl+F / Ctrl+H, two-field
   replace-all prompt with match count, one undo step).
-- Sheets has no cross-sheet formulas; Save writes the whole
+- Sheets cross-sheet formulas landed in Leap-23 (below);
+  Save writes the whole
   workbook (`.crabworkbook` for multi-tab, `.crabsheet` for a
   single sheet, both reopen in-app) and Export writes
   .xlsx/.ods; no
   charts as
   cell objects (the inspector chart is derived from D2:D7),
-  no pivot tables, conditional formatting, data validation,
-  array formulas, a date/time cell type
+  no live pivotTable part (builder materialises values,
+  below), no legacy CSE array formulas (dynamic arrays
+  below), a date/time cell type
   (imported dates become ISO text).
   Formula range expansion is capped. Range selection exists
   (Shift+click / Shift+arrows, with sum/count/average in the

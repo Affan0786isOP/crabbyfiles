@@ -9,7 +9,7 @@ below (guarded, idempotent, fixture-tested in
 plan/validation logic lives in
 `crates/crabby-installer/src/persistence.rs` with
 `crabby-persistence-setup` in the ISO printing the plan and
-refusing setup (no `--yes`). The QEMU two-boot harness
+refusing setup (no `--yes`). The QEMU three-boot harness
 (`qemu-persistence-test.sh`, test plan item 2) is implemented;
 running it green against a built ISO, the LUKS variant, and
 real-USB proof are still owed, so creating/formatting the

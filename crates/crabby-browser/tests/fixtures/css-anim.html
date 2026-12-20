@@ -1,0 +1,81 @@
+<!doctype html>
+<html>
+<head>
+<title>CSS animations clock fixture</title>
+<style>
+  body { margin: 28px; background: #f7f3ec; color: #17233b;
+         font-family: sans-serif; }
+  h1 { font-size: 26px; margin: 0 0 6px 0; }
+  p.note { color: #5a6577; margin: 0 0 18px 0; }
+  .track { background: #e4ddcf; height: 22px; margin: 0 0 14px 0;
+           border-radius: 6px; }
+  @keyframes fill {
+    from { width: 4%; background-color: #c0392b; }
+    50%  { background-color: #e67e22; }
+    to   { width: 96%; background-color: #2e9e5b; }
+  }
+  .bar { height: 22px; border-radius: 6px; width: 4%;
+         animation: fill 3s ease-in-out infinite alternate; }
+  @keyframes slide {
+    from { left: 0px; opacity: 0.35; }
+    to   { left: 420px; opacity: 1; }
+  }
+  .stage { position: relative; height: 54px; margin: 0 0 14px 0;
+           background: #ffffff; border: 1px solid #d8d0bf;
+           border-radius: 8px; }
+  .box { position: absolute; top: 8px; width: 120px; height: 36px;
+         background: #1e3a5f; color: #ffffff; border-radius: 8px;
+         text-align: center; line-height: 36px;
+         animation: slide 2.4s linear infinite alternate; }
+  @keyframes pulse {
+    from { color: #c0392b; font-size: 18px; }
+    to   { color: #1e3a5f; font-size: 30px; }
+  }
+  .pulse { animation: pulse 1.6s ease-in-out infinite alternate;
+           margin: 0 0 14px 0; }
+  #grow { width: 140px; height: 30px; background: #7d3c98;
+          color: #ffffff; border-radius: 8px; text-align: center;
+          line-height: 30px; transition: width 1.2s ease-in-out,
+          background-color 1.2s linear; }
+  #grow.wide { width: 460px; background-color: #2e9e5b; }
+  #status { margin-top: 16px; padding: 12px 14px; background: #ffffff;
+            border: 1px solid #d8d0bf; border-radius: 8px;
+            color: #33415c; }
+</style>
+</head>
+<body>
+<h1>CSS animations, clocked</h1>
+<p class="note">Leap-21 paint-loop clock: keyframes sample into layout
+and paint every frame; the purple bar transitions when the slide
+animation ends and its handler adds a class.</p>
+<div class="track"><div class="bar" id="bar"></div></div>
+<div class="stage"><div class="box" id="box">sliding</div></div>
+<div class="pulse">pulsing text</div>
+<div id="grow">transition target</div>
+<div id="status">events: waiting</div>
+<script>
+  var seen = [];
+  function log(label) {
+    seen.push(label);
+    document.getElementById('status').textContent =
+      'events: ' + seen.join('  |  ');
+  }
+  var bar = document.getElementById('bar');
+  bar.addEventListener('animationstart', function (e) {
+    log('animationstart ' + e.animationName);
+  });
+  bar.addEventListener('animationiteration', function (e) {
+    log('animationiteration ' + e.animationName + ' @' + e.elapsedTime + 's');
+  });
+  var box = document.getElementById('box');
+  box.addEventListener('animationiteration', function (e) {
+    log('box iteration @' + e.elapsedTime + 's');
+    document.getElementById('grow').classList.add('wide');
+  });
+  var grow = document.getElementById('grow');
+  grow.addEventListener('transitionend', function (e) {
+    log('transitionend ' + e.propertyName + ' @' + e.elapsedTime + 's');
+  });
+</script>
+</body>
+</html>

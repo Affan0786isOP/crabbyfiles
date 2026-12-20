@@ -552,7 +552,88 @@ pub fn load_vm_registry_file(path: &Path) -> std::io::Result<(VmRegistry, usize,
 /// the prefix/image registries: writing through a symlink could
 /// clobber an unrelated file, and the registry records local
 /// disk/share paths.
+/// Re-validate a registry about to be saved: `vms` is a pub
+/// field, so save is the last gate. Entry caps, duplicate
+/// names, structurally invalid specs, duplicate/over-cap VFIO
+/// devices, and non-UTF-8 paths (which `to_text` would
+/// lossy-mangle into different paths) are refused, as is a
+/// serialized form over the load cap.
+fn validate_vm_registry_for_save(registry: &VmRegistry) -> std::io::Result<String> {
+    let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    if registry.vms.len() > MAX_REGISTERED_VMS {
+        return Err(invalid(format!(
+            "VM registry holds {} VMs (max {MAX_REGISTERED_VMS}); refusing to save",
+            registry.vms.len()
+        )));
+    }
+    for (i, vm) in registry.vms.iter().enumerate() {
+        if registry.vms[..i].iter().any(|other| other.name == vm.name) {
+            return Err(invalid(format!(
+                "VM {:?} is registered twice; refusing to save",
+                vm.name
+            )));
+        }
+        if vm.shared_folders.len() > MAX_SHARED_FOLDERS_PER_VM {
+            return Err(invalid(format!(
+                "VM {:?} has {} shared folders (max {MAX_SHARED_FOLDERS_PER_VM}); refusing to save",
+                vm.name,
+                vm.shared_folders.len()
+            )));
+        }
+        if vm.vfio_devices.len() > 16
+            || vm
+                .vfio_devices
+                .iter()
+                .enumerate()
+                .any(|(j, addr)| vm.vfio_devices[..j].contains(addr))
+        {
+            return Err(invalid(format!(
+                "VM {:?} has duplicate or over-cap VFIO devices; refusing to save",
+                vm.name
+            )));
+        }
+        let paths: Vec<&Path> = std::iter::once(vm.disk_path.as_path())
+            .chain(vm.looking_glass.as_ref().map(|lg| lg.shm_path.as_path()))
+            .chain(vm.spice_socket.as_deref())
+            .chain(vm.guest_agent_socket.as_deref())
+            .chain(vm.qmp_socket.as_deref())
+            .chain(vm.tpm_socket.as_deref())
+            .chain(
+                vm.firmware
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|fw| [fw.code_path.as_path(), fw.vars_path.as_path()]),
+            )
+            .chain(vm.shared_folders.iter().map(|f| f.host_path.as_path()))
+            .collect();
+        if let Some(path) = paths.iter().find(|path| path.to_str().is_none()) {
+            return Err(invalid(format!(
+                "VM {:?} path {} is not valid UTF-8; refusing to save it lossy",
+                vm.name,
+                path.display()
+            )));
+        }
+        let errors = structural_errors(vm);
+        if !errors.is_empty() {
+            return Err(invalid(format!(
+                "VM {:?} is not a valid spec ({}); refusing to save",
+                vm.name,
+                errors.join("; ")
+            )));
+        }
+    }
+    let text = registry.to_text();
+    if text.len() as u64 > MAX_VM_REGISTRY_BYTES {
+        return Err(invalid(format!(
+            "serialized VM registry is {} bytes, over the {MAX_VM_REGISTRY_BYTES}-byte load cap; refusing to save",
+            text.len()
+        )));
+    }
+    Ok(text)
+}
+
 pub fn save_vm_registry_file(path: &Path, registry: &VmRegistry) -> std::io::Result<()> {
+    let text = validate_vm_registry_for_save(registry)?;
     refuse_symlinked_store_parent(path, "VM registry")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -575,6 +656,10 @@ pub fn save_vm_registry_file(path: &Path, registry: &VmRegistry) -> std::io::Res
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "registry".to_string());
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Cleanup removes only the temp file this call created
+    // (identity-pinned at creation): a pre-existing temp path
+    // makes create_new fail and must survive untouched.
+    let mut created: Option<(u64, u64)> = None;
     let write = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -585,13 +670,40 @@ pub fn save_vm_registry_file(path: &Path, registry: &VmRegistry) -> std::io::Res
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
-        file.write_all(registry.to_text().as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = file.metadata() {
+                created = Some((meta.dev(), meta.ino()));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            created = Some((0, 0));
+        }
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
     })();
     if write.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        if let Some(identity) = created {
+            #[cfg(unix)]
+            let still_ours = {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::symlink_metadata(&tmp)
+                    .map(|m| !m.file_type().is_symlink() && (m.dev(), m.ino()) == identity)
+                    .unwrap_or(false)
+            };
+            #[cfg(not(unix))]
+            let still_ours = {
+                let _ = identity;
+                true
+            };
+            if still_ours {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
     }
     write
 }
@@ -933,5 +1045,61 @@ mod tests {
         let (loaded, skipped) = VmRegistry::parse(&hostile);
         assert_eq!(loaded.vms.len(), 0);
         assert!(skipped >= 1);
+    }
+    #[test]
+    fn save_revalidates_and_tmp_cleanup_is_identity_checked() {
+        let dir = std::env::temp_dir().join(format!("crabby-vmstore-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("vms.txt");
+
+        // Hand-built invalid / duplicate / over-cap registries
+        // (pub field bypasses add) refuse at save, writing nothing.
+        let mut invalid = VmRegistry::new();
+        let mut bad = spec("tiny");
+        bad.ram_mib = 512;
+        invalid.vms.push(bad);
+        assert!(save_vm_registry_file(&target, &invalid).is_err());
+        let mut dup = VmRegistry::new();
+        dup.vms.push(spec("same"));
+        dup.vms.push(spec("same"));
+        assert!(save_vm_registry_file(&target, &dup).is_err());
+        let mut over = VmRegistry::new();
+        for n in 0..=MAX_REGISTERED_VMS {
+            over.vms.push(spec(&format!("vm{n}")));
+        }
+        assert!(save_vm_registry_file(&target, &over).is_err());
+        assert!(!target.exists());
+
+        // Non-UTF-8 disk path refused instead of lossy-mangled.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut reg = VmRegistry::new();
+            let mut vm = spec("nonutf8");
+            vm.disk_path =
+                PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', 0xff, b'.', b'q']));
+            reg.vms.push(vm);
+            assert!(save_vm_registry_file(&target, &reg).is_err());
+            assert!(!target.exists());
+        }
+
+        // Serialized form over the load cap refuses.
+        let mut huge = VmRegistry::new();
+        let mut vm = spec("huge");
+        vm.disk_path = PathBuf::from(format!("/{}.qcow2", "x".repeat(1024 * 1024)));
+        huge.vms.push(vm);
+        assert!(save_vm_registry_file(&target, &huge).is_err());
+        assert!(!target.exists());
+
+        // A pre-existing temp path survives a failed save.
+        let tmp = dir.join(format!(".vms.txt.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, b"planted").unwrap();
+        let mut reg = VmRegistry::new();
+        reg.add(spec("windows-apps")).unwrap();
+        assert!(save_vm_registry_file(&target, &reg).is_err());
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"planted");
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

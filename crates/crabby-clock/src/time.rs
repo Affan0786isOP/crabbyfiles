@@ -330,7 +330,7 @@ pub fn format_offset(offset_min: i32) -> String {
         return "UTC".into();
     }
     let sign = if offset_min < 0 { '-' } else { '+' };
-    let a = (offset_min as i64).abs();
+    let a = offset_min.unsigned_abs() as i64;
     format!("UTC{sign}{:02}:{:02}", a / 60, a % 60)
 }
 
@@ -466,7 +466,7 @@ pub fn format_iso_datetime(c: &Civil, offset_min: i32) -> Option<String> {
         "Z".to_string()
     } else {
         let sign = if offset_min < 0 { '-' } else { '+' };
-        let a = offset_min.abs();
+        let a = offset_min.unsigned_abs() as i32;
         format!("{sign}{:02}:{:02}", a / 60, a % 60)
     };
     Some(format!(

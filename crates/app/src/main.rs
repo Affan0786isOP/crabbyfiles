@@ -99,11 +99,12 @@ use crabby_core::ops;
 use crabby_core::thumb_cache::{PendingThumbs, ThumbCache, ThumbKey};
 use crabby_core::viewport::Viewport;
 use crabby_core::{
-    format_size, grouped_content_height, grouped_grid_cell_top, grouped_grid_col,
-    grouped_grid_content_height, grouped_grid_header_top, grouped_grid_hit, grouped_header_top,
-    grouped_hit, grouped_row_top, grouped_visible_order, list_directory, places, sort_entries_spec,
-    spawn_loader, CollapsedGroups, Entry, FolderViewState, FolderViewStore, GroupHeader, GroupKey,
-    GroupedHit, LoadEvent, Loader, Place, SortKey, SortSpec,
+    format_size, grouped_content_height, grouped_grid_cell_top, grouped_grid_cell_top_with_tops,
+    grouped_grid_col, grouped_grid_content_height, grouped_grid_header_tops, grouped_grid_hit,
+    grouped_header_top, grouped_hit, grouped_row_top, grouped_visible_order, list_directory,
+    places, sort_entries_spec, spawn_loader, CollapsedGroups, Entry, FolderViewState,
+    FolderViewStore, GroupHeader, GroupKey, GroupedHit, LoadEvent, Loader, Place, SortKey,
+    SortSpec,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect, ScaleFactor};
@@ -124,6 +125,7 @@ use ui::{
 
 mod a11y;
 mod archive_ui;
+mod cleanup_ui;
 mod crash;
 mod explorer_depth;
 mod features;
@@ -136,6 +138,7 @@ mod icons;
 mod migration;
 mod nearby_net;
 mod network;
+mod open_with_ui;
 mod ops_ui;
 mod organize;
 mod plugins;
@@ -144,23 +147,30 @@ mod settings;
 mod shell_integration;
 mod speedtest;
 mod terminal;
+mod trash_ui;
 mod update_ui;
 mod views;
+mod volumes_ui;
+mod watch_ui;
 use a11y::FocusTarget;
 use archive_ui::ArchiveState;
+use cleanup_ui::CleanupDlg;
 use explorer_depth::CrumbOverflow;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use folder_tools::{CompareDlg, OrganizeDlg};
 use migration::WizardDlg;
 use nearby_net::NearbyNet;
 use network::NetworkState;
+use open_with_ui::OpenWithDlg;
 use ops_ui::OpsUi;
 use organize::{DragState, GitBadge, TagDlg};
 use properties::PropertiesDlg;
 use settings::{AppSettings, SettingsDlg};
 use speedtest::SpeedDlg;
 use terminal::TerminalPane;
+use trash_ui::TrashDlg;
 use views::Column;
+use volumes_ui::VolumesDlg;
 
 /// Case-insensitive substring match for folder search. `query` is
 /// already lowercased. ASCII names/queries avoid allocation entirely.
@@ -214,7 +224,6 @@ fn apply_grouping(
 const STATUS_H: f32 = 34.0;
 const SIDEBAR_W: f32 = 232.0;
 const CELL_W: f32 = 118.0;
-const CLIP_MARKER: &str = "crabbyfiles-clipboard-v1";
 
 fn load_font() -> Option<Font> {
     // Recursive scored discovery over the system font dirs
@@ -761,6 +770,12 @@ struct App {
     /// Multi-key sort (core SortSpec): header clicks promote a key
     /// and demote the old primary to tie-breaker, up to 3 levels.
     sort_spec: SortSpec,
+    /// Details columns for list view (core detail_columns):
+    /// visibility + widths, remembered per folder with the
+    /// sort/group arrangement. `column_drag` is an in-flight
+    /// header-separator resize (column, start x, start width).
+    detail_columns: crabby_core::detail_columns::ColumnLayout,
+    column_drag: Option<(crabby_core::detail_columns::DetailColumn, f32, u16)>,
     /// Group-by key for the listing (None = ungrouped) plus the
     /// collapsed-group set, toggled from header bands / menu.
     group_key: GroupKey,
@@ -773,6 +788,14 @@ struct App {
     folder_views: FolderViewStore,
     folder_views_path: PathBuf,
     folder_view_customized: bool,
+    /// Address-bar history (core `AddressHistory`, frecency
+    /// ranked) persisted to its sidecar on every navigation;
+    /// feeds Tab completion when no filesystem candidate
+    /// matches. `completion_cycle` is the in-progress
+    /// Tab/Shift+Tab walk, reset by any manual edit.
+    address_history: crabby_core::AddressHistory,
+    address_history_path: PathBuf,
+    completion_cycle: Option<crabby_core::CompletionCycle>,
     properties: Option<PropertiesDlg>,
     last_click: Option<(PathBuf, Instant)>,
     hover: Point,
@@ -848,12 +871,27 @@ struct App {
     /// ext:/kind:/size:/modified:/hidden: query.
     filter_error: Option<String>,
     tag_dlg: Option<TagDlg>,
+    /// Open-with chooser (core association service) plus the
+    /// user's association store sidecar.
+    open_with_dlg: Option<OpenWithDlg>,
+    trash_dlg: Option<TrashDlg>,
+    volumes_dlg: Option<VolumesDlg>,
+    cleanup_dlg: Option<CleanupDlg>,
+    associations: crabby_core::AssociationStore,
+    associations_path: PathBuf,
+    file_tools: Option<explorer_depth::FileToolsDlg>,
     git_badges: HashMap<PathBuf, GitBadge>,
     shelf: Vec<PathBuf>,
     shelf_open: bool,
     shelf_sel: HashSet<PathBuf>,
     drag: Option<DragState>,
     pending_external_drag: Option<Vec<PathBuf>>,
+    /// Folder highlighted under an external drag (DragOver), so a
+    /// drop from another app shows its destination before release.
+    external_drop_dest: Option<PathBuf>,
+    /// Negotiated action of the external drag currently over the
+    /// window (DragOver), for the destination highlight/status.
+    external_drop_action: Option<crabby_core::DropEffect>,
     paste_as_file_pending: bool,
     paste_text_as_file_pending: bool,
     ops: OpsUi,
@@ -889,6 +927,28 @@ struct App {
     /// Last title pushed to the OS window; dedupes `set_title`
     /// so the main loop can sync it every iteration cheaply.
     last_window_title: Option<String>,
+    /// Per-window filesystem watch session (native watcher per
+    /// platform, bounded background polling fallback): open
+    /// folders auto-refresh on external changes and index roots
+    /// are watched recursively, via the coalescer + refresh
+    /// plan. See `watch_ui.rs`.
+    watch: crabby_core::WatchSession,
+    /// Monotonic clock origin for watch debounce/poll timing.
+    watch_started: Instant,
+    /// Open folders whose listing is stale from watch batches
+    /// but not yet reloaded (inactive tab/pane, or an edit in
+    /// progress); reloaded when visible/editable again.
+    watch_stale_folders: HashSet<PathBuf>,
+    /// Coalesced index work scheduled by watch batches:
+    /// `Some(true)` = full refresh, `Some(false)` = incremental.
+    watch_index_pending: Option<bool>,
+    watch_index_due_ms: u64,
+    watch_index_deadline_ms: u64,
+    watch_index_last_run_ms: Option<u64>,
+    /// Last known index roots, remembered while the index is
+    /// taken out for a background refresh so watch batches
+    /// arriving mid-refresh still schedule follow-up work.
+    watch_index_roots: Vec<PathBuf>,
 }
 
 impl App {
@@ -926,6 +986,8 @@ impl App {
             preview_pending: RefCell::new(None),
             terminal: TerminalPane::new(),
             sort_spec: SortSpec::default(),
+            detail_columns: crabby_core::detail_columns::ColumnLayout::default(),
+            column_drag: None,
             group_key: GroupKey::None,
             collapsed_groups: CollapsedGroups::new(),
             folder_views: {
@@ -940,6 +1002,12 @@ impl App {
             },
             folder_views_path: settings::folder_views_path(),
             folder_view_customized: false,
+            address_history: crabby_core::AddressHistory::load_from(
+                &settings::address_history_path(),
+                crabby_core::DEFAULT_HISTORY_CAP,
+            ),
+            address_history_path: settings::address_history_path(),
+            completion_cycle: None,
             properties: None,
             last_click: None,
             hover: Point::ZERO,
@@ -1015,12 +1083,21 @@ impl App {
             tag_filter: None,
             filter_error: None,
             tag_dlg: None,
+            open_with_dlg: None,
+            trash_dlg: None,
+            volumes_dlg: None,
+            cleanup_dlg: None,
+            associations: crabby_core::AssociationStore::load_from(&settings::associations_path()),
+            associations_path: settings::associations_path(),
+            file_tools: None,
             git_badges: HashMap::new(),
             shelf: Vec::new(),
             shelf_open: false,
             shelf_sel: HashSet::new(),
             drag: None,
             pending_external_drag: None,
+            external_drop_dest: None,
+            external_drop_action: None,
             paste_as_file_pending: false,
             paste_text_as_file_pending: false,
             ops: OpsUi::new(),
@@ -1044,6 +1121,14 @@ impl App {
             candidates: None,
             ime_anchor: RefCell::new(None),
             last_window_title: None,
+            watch: watch_ui::watch_session_from_env(),
+            watch_started: Instant::now(),
+            watch_stale_folders: HashSet::new(),
+            watch_index_pending: None,
+            watch_index_due_ms: 0,
+            watch_index_deadline_ms: 0,
+            watch_index_last_run_ms: None,
+            watch_index_roots: Vec::new(),
         };
         let start_folder = app.tab_ref().current.clone();
         app.apply_folder_view(&start_folder);
@@ -1152,6 +1237,103 @@ impl App {
     fn sync_address(&mut self) {
         let p = self.tab_ref().current.display().to_string();
         self.address.set_text(p);
+        self.completion_cycle = None;
+    }
+
+    /// Tab completion in the address field (core path_input):
+    /// first Tab extends to the common prefix or a lone
+    /// candidate; when the prefix cannot extend, Tab walks
+    /// every candidate and back to the typed text
+    /// (Shift+Tab reverse). With no filesystem candidate,
+    /// frecency-ranked address-history suggestions cycle
+    /// instead. Any manual edit resets the walk.
+    fn complete_address(&mut self, reverse: bool) {
+        if let Some(cycle) = &mut self.completion_cycle {
+            let showing = self.address.text().to_string();
+            if cycle.current() == Some(showing.as_str()) {
+                let next = if reverse { cycle.prev() } else { cycle.next() };
+                if let Some(text) = next.map(|t| t.to_string()) {
+                    let position = cycle.position();
+                    self.address.set_text(text);
+                    if let Some((at, of)) = position {
+                        self.tab().status = i18n::tf(
+                            "main.completion_position",
+                            &[("at", &at.to_string()), ("of", &of.to_string())],
+                        );
+                    }
+                    return;
+                }
+            }
+            self.completion_cycle = None;
+        }
+        let typed = self.address.text().to_string();
+        let base = self.tab_ref().current.clone();
+        let resolve_options =
+            crabby_core::ResolveOptions::new(Some(base.to_string_lossy().into_owned()));
+        let completion_options = crabby_core::CompletionOptions {
+            include_hidden: self.show_hidden,
+            ..Default::default()
+        };
+        let result =
+            crabby_core::complete_path_input(&typed, &resolve_options, &completion_options);
+        if let Ok(result) = result {
+            if !result.candidates.is_empty() {
+                if let Some(replacement) = &result.replacement {
+                    if replacement != &typed {
+                        let count = result.candidates.len();
+                        self.address.set_text(replacement.clone());
+                        self.tab().status = if count == 1 {
+                            String::new()
+                        } else {
+                            i18n::tf("main.completions", &[("count", &count.to_string())])
+                        };
+                        return;
+                    }
+                }
+                // Prefix cannot extend: walk the candidates.
+                let mut cycle =
+                    crabby_core::CompletionCycle::new(typed.clone(), result.replacements());
+                let first = if reverse { cycle.prev() } else { cycle.next() };
+                if let Some(text) = first.map(|t| t.to_string()) {
+                    let position = cycle.position();
+                    self.address.set_text(text);
+                    self.completion_cycle = Some(cycle);
+                    if let Some((at, of)) = position {
+                        self.tab().status = i18n::tf(
+                            "main.completion_position",
+                            &[("at", &at.to_string()), ("of", &of.to_string())],
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        // No filesystem candidate: frecency history suggestions.
+        let home = crabby_core::home_dir().map(|h| h.to_string_lossy().into_owned());
+        let suggestions = self.address_history.suggestions(
+            crabby_core::PathFlavor::host(),
+            typed.trim(),
+            home.as_deref(),
+            20,
+        );
+        let mut cycle = crabby_core::CompletionCycle::new(typed, suggestions);
+        let first = if reverse { cycle.prev() } else { cycle.next() };
+        match first.map(|t| t.to_string()) {
+            Some(text) => {
+                let position = cycle.position();
+                self.address.set_text(text);
+                self.completion_cycle = Some(cycle);
+                if let Some((at, of)) = position {
+                    self.tab().status = i18n::tf(
+                        "main.completion_position",
+                        &[("at", &at.to_string()), ("of", &of.to_string())],
+                    );
+                }
+            }
+            None => {
+                self.tab().status = i18n::t("main.no_completions");
+            }
+        }
     }
     fn sync_title(&mut self) {
         if self.active_pane == 1 {
@@ -1251,6 +1433,11 @@ impl App {
     /// never enumerates. A newer reload supersedes any in-flight one
     /// (stale generations are dropped in core and here).
     fn reload(&mut self) {
+        // Watch-before-enumerate: establish/refresh the watch
+        // folder set before the loader enumerates, so a change
+        // landing during the load is coalesced and applied
+        // instead of missed. No-op when the set is unchanged.
+        self.sync_watch_folders();
         let path = self.tab_ref().current.clone();
         self.load_pane_b = self.dual && self.active_pane == 1 && self.pane_b.is_some();
         self.load_tab_id = self.tabs.active_id().unwrap_or(0);
@@ -1428,6 +1615,7 @@ impl App {
             sort_spec: self.sort_spec.clone(),
             group_key: self.group_key,
             collapsed_groups: self.collapsed_groups.clone(),
+            columns: self.detail_columns.clone(),
         }
     }
 
@@ -1460,6 +1648,7 @@ impl App {
                 self.sort_spec = state.sort_spec;
                 self.group_key = state.group_key;
                 self.collapsed_groups = state.collapsed_groups;
+                self.detail_columns = state.columns;
                 self.folder_view_customized = true;
             }
             None => self.folder_view_customized = false,
@@ -1567,6 +1756,13 @@ impl App {
     pub(crate) fn navigate(&mut self, path: PathBuf) {
         self.remember_current_folder_view();
         self.network.session = None;
+        self.network.confirm_delete = None;
+        if let Some(dlg) = &mut self.network.job {
+            // Navigating away abandons the running job's
+            // session: its outcome disconnects instead of
+            // reappearing over the new folder.
+            dlg.abandoned = true;
+        }
         self.archive.session = None;
         self.tag_filter = None;
         self.drag = None;
@@ -1592,7 +1788,11 @@ impl App {
         // folder instead of leaving the user to guess where
         // navigation landed.
         let here = self.tab_ref().current.display().to_string();
-        self.announce(here, false);
+        self.announce(here.clone(), false);
+        // Frecency address history for Tab completion;
+        // best-effort persistence, never blocks navigation.
+        self.address_history.push(here);
+        let _ = self.address_history.save_to(&self.address_history_path);
     }
 
     fn go_history(&mut self, delta: isize) {
@@ -1681,8 +1881,13 @@ impl App {
         if entry.is_dir {
             let path = entry.path.clone();
             self.navigate(path);
+        } else if self.try_open_saved_search(&entry.path.clone()) {
+            // Imported as a collection view (or an error was reported).
         } else if self.try_open_archive(&entry.path.clone()) {
             // Browsing as a virtual folder (or an error was reported).
+        } else if self.open_file_with_policy(entry) {
+            // Chosen handler launched, or the open-with chooser
+            // is showing (dangerous/unknown/masquerade/always-ask).
         } else {
             let _ = platform::shell::open_path(&entry.path);
             self.tab().status = i18n::tf("main.opening", &[("name", &entry.name)]);
@@ -1696,17 +1901,38 @@ impl App {
 
     // ---- file operations -------------------------------------------------
     fn set_clipboard_files(&mut self, window: &mut dyn Window, cut: bool) {
-        let paths: Vec<String> = self
+        let paths: Vec<PathBuf> = self
             .selected_entries()
             .iter()
-            .map(|e| e.path.display().to_string())
+            .map(|e| e.path.clone())
             .collect();
         if paths.is_empty() {
             return;
         }
-        let mode = if cut { "cut" } else { "copy" };
-        window.set_primary_text(paths.join("\n"));
-        window.set_clipboard_text(format!("{CLIP_MARKER}:{mode}\n{}", paths.join("\n")));
+        // Multi-target ownership: the core offer validates and
+        // dedupes the selection; the platform backend owns every
+        // file target (GNOME copied-files with cut, uri-list,
+        // CF_HDROP + Preferred DropEffect, NSFilenames) plus
+        // plain paths as text, so other file managers paste
+        // files instead of marker prose.
+        let offer = crabby_core::clipboard_formats::FileClipboardOffer::new(
+            &paths,
+            if cut {
+                crabby_core::ClipboardEffect::Move
+            } else {
+                crabby_core::ClipboardEffect::Copy
+            },
+        );
+        if offer.is_empty() {
+            return;
+        }
+        let plain: Vec<String> = offer
+            .paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        window.set_primary_text(plain.join("\n"));
+        window.set_clipboard_files(&offer.paths, cut);
         self.tab().status = i18n::tf(
             if cut {
                 "main.cut_items"
@@ -1720,31 +1946,44 @@ impl App {
     fn paste_text(&mut self, text: &str) {
         // A pasted password goes into the masked prompt buffer,
         // never into a file-copy operation under the modal.
+        if self.archive_job_text() {
+            return;
+        }
         if self.archive_prompt_text(text) {
             return;
         }
         if self.network_paste(text) {
             return;
         }
-        let (cut, lines): (bool, Vec<&str>) = if let Some(rest) = text.strip_prefix(CLIP_MARKER) {
-            let mut it = rest.lines();
-            let mode = it.next().unwrap_or("");
-            (mode == ":cut", it.collect())
-        } else {
-            (false, text.lines().collect())
+        // Every file-clipboard format other file managers produce:
+        // our marker, text/uri-list, GNOME copied-files (cut
+        // honored), quoted/plain absolute paths. Prose is not a
+        // file list and pastes as nothing here.
+        let Some(clip) = crabby_core::parse_clipboard_text(text) else {
+            return;
         };
-        let dest_dir = self.tab_ref().current.clone();
-        let sources: Vec<PathBuf> = lines
-            .iter()
-            .map(|line| line.trim().trim_start_matches("file://"))
-            .filter(|line| !line.is_empty())
-            .map(PathBuf::from)
+        let sources: Vec<PathBuf> = clip
+            .paths
+            .into_iter()
             .filter(|src| src.file_name().is_some())
             .collect();
         if sources.is_empty() {
             return;
         }
-        let kind = if cut {
+        let dest_dir = self.tab_ref().current.clone();
+        if clip.effect == crabby_core::ClipboardEffect::Link {
+            // Preferred DropEffect LINK: paste creates links,
+            // validated like a link drop.
+            let plan = crabby_core::drag_drop::plan_drop_with_effect(
+                &sources,
+                &dest_dir,
+                crabby_core::DropEffect::Link,
+            );
+            let status = self.execute_drop_plan(plan);
+            self.tab().status = status;
+            return;
+        }
+        let kind = if clip.effect.is_cut() {
             crabby_core::JobKind::Move
         } else {
             crabby_core::JobKind::Copy
@@ -2061,79 +2300,6 @@ fn window_title_for(path: &Path) -> String {
         "CrabbyFiles".to_string()
     } else {
         format!("{folder} — CrabbyFiles")
-    }
-}
-
-/// List-view column geometry shared by the header labels, the
-/// row cells, and the sort click zones, so they cannot drift
-/// apart. `size_end_x` is where right-aligned size values end;
-/// the other fields are label/value left edges.
-struct ListColumns {
-    type_x: f32,
-    size_x: f32,
-    mod_x: f32,
-    size_end_x: f32,
-}
-
-fn list_columns(list_x: f32, right: f32, rtl: bool) -> ListColumns {
-    let list_w = right - list_x;
-    if rtl {
-        // Pill sits at list_x+12..+96 (see hidden_rect); Modified
-        // starts clear of it, then Size, then Type, Name at right.
-        // Columns are compressed so Name keeps the leftover width.
-        let mod_x = list_x + 104.0;
-        let size_x = list_x + 196.0;
-        let type_x = (list_x + list_w * 0.32).max(size_x + 96.0);
-        ListColumns {
-            type_x,
-            size_x,
-            mod_x,
-            size_end_x: type_x - 16.0,
-        }
-    } else {
-        // Pill sits at right-96..right-12; Modified/Size end well
-        // before it instead of running underneath. Type/Size/
-        // Modified are compressed (dates ~85px, sizes right-aligned)
-        // so Name — the column people scan — gets the leftover
-        // width instead of truncating around 22 characters when
-        // the preview pane is open.
-        let mod_x = right - 176.0;
-        let size_x = right - 264.0;
-        let type_x = (list_x + list_w * 0.62)
-            .min(size_x - 104.0)
-            .max(list_x + 220.0);
-        ListColumns {
-            type_x,
-            size_x,
-            mod_x,
-            size_end_x: mod_x - 16.0,
-        }
-    }
-}
-
-/// Which column a header click at `x` sorts by; zones are the
-/// column spans from `list_columns` (the pill is hit-tested
-/// before this, so its span never sorts).
-fn sort_key_at(x: f32, list_x: f32, right: f32, rtl: bool) -> SortKey {
-    let cols = list_columns(list_x, right, rtl);
-    if rtl {
-        if x < cols.size_x {
-            SortKey::Modified
-        } else if x < cols.type_x {
-            SortKey::Size
-        } else if x < (list_x + (right - list_x) * 0.56).max(cols.type_x + 140.0) {
-            SortKey::Type
-        } else {
-            SortKey::Name
-        }
-    } else if x < cols.type_x {
-        SortKey::Name
-    } else if x < cols.size_x {
-        SortKey::Type
-    } else if x < cols.mod_x {
-        SortKey::Size
-    } else {
-        SortKey::Modified
     }
 }
 
@@ -2571,7 +2737,11 @@ impl App {
             if place.path == tab.current {
                 p.rounded_rect(row, 6.0, t.surface_selected);
                 p.rounded_rect(Rect::new(sx + 10.0, y + 10.0, 3.0, 16.0), 1.5, t.accent);
-            } else {
+            }
+            if self.drop_highlight_dest().as_ref() == Some(&place.path) {
+                p.rounded_rect(row, 6.0, t.accent.with_alpha(40));
+                p.border(row, 6.0, 2.0, t.accent);
+            } else if place.path != tab.current {
                 self.draw_hover(
                     &mut p,
                     row,
@@ -2631,11 +2801,11 @@ impl App {
                 13.0,
                 t.text_muted,
             );
-        } else if let Some(s) = &self.network.session {
+        } else if let Some(s) = self.network_view() {
             let label = i18n::tf(
                 "net.header",
                 &[
-                    ("url", &s.url),
+                    ("url", s.url),
                     (
                         "dir",
                         &if s.dir.is_empty() {
@@ -2655,27 +2825,20 @@ impl App {
                 t.text_muted,
             );
         } else if self.view == ViewMode::List {
-            let cols = list_columns(list_x, right, rtl);
-            let (name_x, type_x, size_x, mod_x) = if rtl {
-                (
-                    right - 58.0 - text.width(&i18n::t("col.name"), 13.0),
-                    cols.type_x,
-                    cols.size_x,
-                    cols.mod_x,
-                )
-            } else {
-                (list_x + 58.0, cols.type_x, cols.size_x, cols.mod_x)
-            };
-            for (label, key, x) in [
-                (i18n::t("col.name"), SortKey::Name, name_x),
-                (i18n::t("col.type"), SortKey::Type, type_x),
-                (i18n::t("col.size"), SortKey::Size, size_x),
-                (i18n::t("col.modified"), SortKey::Modified, mod_x),
-            ] {
+            // Details columns from the shared core geometry:
+            // labels, separators, sort zones, and row cells all
+            // read the same spans. Right-click chooses columns;
+            // dragging a separator resizes.
+            let spans = self.column_spans(list_x, right, rtl);
+            for (i, span) in spans.iter().enumerate() {
+                let label = Self::column_label(span.column);
                 // Multi-key sort: every level shows its direction;
                 // secondary levels carry their level number so the
                 // tie-break order is visible, not hidden state.
-                let level = self.sort_spec.levels.iter().position(|l| l.key == key);
+                let level = span
+                    .column
+                    .sort_key()
+                    .and_then(|key| self.sort_spec.levels.iter().position(|l| l.key == key));
                 let s = match level {
                     Some(0) => format!(
                         "{label} {}",
@@ -2694,14 +2857,26 @@ impl App {
                         },
                         n + 1
                     ),
-                    None => label.to_string(),
+                    None => label,
+                };
+                let fitted = text.fit(&s, 13.0, (span.width - 16.0).max(8.0));
+                let x = if span.column == crabby_core::detail_columns::DetailColumn::Name {
+                    if rtl {
+                        span.right() - 58.0 - text.width(&fitted, 13.0)
+                    } else {
+                        span.x + 58.0
+                    }
+                } else if rtl || span.column.right_aligned() {
+                    span.right() - 12.0 - text.width(&fitted, 13.0)
+                } else {
+                    span.x + 8.0
                 };
                 // The primary sorted column reads in the accent,
                 // like the active tab/sidebar row; secondary levels
                 // read in plain text, unsorted columns muted.
                 text.draw(
                     p,
-                    &s,
+                    &fitted,
                     x,
                     header_y + 25.0,
                     13.0,
@@ -2711,6 +2886,19 @@ impl App {
                         None => t.text_muted,
                     },
                 );
+                // Separator at the trailing edge (leading in
+                // RTL); the last column's edge is the pill reserve.
+                if i + 1 < spans.len() {
+                    let edge = if rtl { span.x } else { span.right() };
+                    let active = self
+                        .column_drag
+                        .map(|(c, _, _)| c == span.column)
+                        .unwrap_or(false);
+                    p.fill_rect(
+                        Rect::new(edge - 0.5, header_y + 8.0, 1.0, HEADER_H - 16.0),
+                        if active { t.accent } else { t.border },
+                    );
+                }
             }
         } else {
             let label = match self.view {
@@ -2728,14 +2916,14 @@ impl App {
         }
         // Hidden-files toggle at header right (view switcher is in the
         // top bar: List / Grid / Columns / Gallery).
-        let hidden_btn = if self.network.session.is_some() || self.archive.session.is_some() {
+        let hidden_btn = if self.network_listing_active() || self.archive.session.is_some() {
             Rect::new(right - 116.0, header_y + 6.0, 104.0, 26.0)
         } else {
             hidden_rect(right, list_x)
         };
         let (hdr_label, hdr_on) = if self.archive.session.is_some() {
             (i18n::t("header.close"), false)
-        } else if self.network.session.is_some() {
+        } else if self.network_listing_active() {
             (i18n::t("header.disconnect"), false)
         } else {
             (i18n::t("header.hidden"), self.show_hidden)
@@ -2751,7 +2939,7 @@ impl App {
                 },
             );
             let tw = text.width(&label, 12.0);
-            if self.archive.session.is_none() && self.network.session.is_none() {
+            if self.archive.session.is_none() && !self.network_listing_active() {
                 icons::glyph(
                     &mut p,
                     Rect::new(r.left() + 7.0, r.center().y - 7.0, 14.0, 14.0),
@@ -2787,7 +2975,7 @@ impl App {
             p.push_clip(Rect::new(list_x, top, list_w, content_h));
             self.draw_archive_listing(&mut p, text, right, top, content_h);
             p.pop_clip();
-        } else if self.network.session.is_some() {
+        } else if self.network_listing_active() {
             p.push_clip(Rect::new(list_x, top, list_w, content_h));
             self.draw_network_listing(&mut p, text, right, top, content_h);
             p.pop_clip();
@@ -2837,7 +3025,7 @@ impl App {
                     s.status
                 )
             }
-        } else if let Some(s) = &self.network.session {
+        } else if let Some(s) = self.network_view() {
             if s.status.is_empty() {
                 shown(s.entries.len())
             } else {
@@ -2929,8 +3117,8 @@ impl App {
         };
         text.draw(p, &left_fit, left_x, sy + 22.0, 12.5, t.text_muted);
         let right = if let Some(s) = &self.archive.session {
-            format!("{} ({})", s.display, archive_ui::format_label(s.format))
-        } else if let Some(s) = &self.network.session {
+            format!("{} ({})", s.display, s.format)
+        } else if let Some(s) = self.network_view() {
             format!("{} ({})", s.name, s.protocol.label())
         } else if self.index_status.is_empty() {
             tab.current.display().to_string()
@@ -2955,6 +3143,7 @@ impl App {
 
         self.draw_focus_ring(&mut p, w, h);
         self.draw_overlays(&mut p, text, w, h);
+        self.draw_file_tools(&mut p, text, w, h);
         self.draw_crumb_overflow(&mut p, text, w);
         self.draw_typeahead(&mut p, text, w, h);
         self.draw_candidates(&mut p, text, w, h);
@@ -3006,10 +3195,24 @@ impl App {
         // Group header bands: label, count, total size, collapse
         // chevron. Clicking a band toggles collapse (entry_at /
         // grouped_hit share this geometry).
-        for (hi, header) in headers.iter().enumerate() {
+        let first_band = {
+            let (mut lo, mut hi) = (0usize, headers.len());
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if top + grouped_header_top(mid, headers, self.row_h(), GROUP_BAND_H) + GROUP_BAND_H
+                    < top + scroll
+                {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        for (hi, header) in headers.iter().enumerate().skip(first_band) {
             let y = top + grouped_header_top(hi, headers, self.row_h(), GROUP_BAND_H) - scroll;
-            if y + GROUP_BAND_H < top || y > top + content_h {
-                continue;
+            if y > top + content_h {
+                break;
             }
             let band = Rect::new(list_x + 6.0, y + 2.0, list_w - 12.0, GROUP_BAND_H - 4.0);
             p.rounded_rect(band, 6.0, t.surface_hover);
@@ -3044,7 +3247,10 @@ impl App {
                 continue;
             };
             let row = Rect::new(list_x + 6.0, y + 2.0, list_w - 12.0, self.row_h() - 4.0);
-            if tab.selected.contains(&entry.path) {
+            if self.drop_highlight_dest().as_ref() == Some(&entry.path) {
+                p.rounded_rect(row, 6.0, t.accent.with_alpha(40));
+                p.border(row, 6.0, 2.0, t.accent);
+            } else if tab.selected.contains(&entry.path) {
                 p.rounded_rect(row, 6.0, t.surface_selected);
             } else {
                 self.draw_hover(
@@ -3063,14 +3269,10 @@ impl App {
                 entry.is_dir,
                 t,
             );
-            let cols = list_columns(list_x, w, rtl);
-            // Keep the name clear of the Type column (which moved
-            // left with Size/Modified to clear the Hidden pill).
-            let name_avail = if rtl {
-                (w - 52.0 - (cols.type_x + 100.0)).max(40.0)
-            } else {
-                (cols.type_x - (list_x + 52.0) - 12.0).max(40.0)
-            };
+            let spans = self.column_spans(list_x, w, rtl);
+            let name_span = spans[0];
+            // Keep the name clear of the next column.
+            let name_avail = (name_span.width - 64.0).max(40.0);
             let fitted_name = text.fit(&entry.name, t.font_size, name_avail);
             if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                 let field = &self.rename.as_ref().unwrap().1;
@@ -3101,29 +3303,56 @@ impl App {
                 let used = self.draw_entry_marks(p, text, entry, marks_x, y + self.row_h() / 2.0);
                 self.draw_git_badge(p, text, entry, marks_x + used + 4.0, y + self.row_h() / 2.0);
             }
-            text.draw(
-                p,
-                &i18n::kind_label(entry.kind),
-                cols.type_x,
-                y + 24.0,
-                13.0,
-                t.text_muted,
-            );
-            let size = if entry.is_dir {
-                "—".into()
-            } else {
-                i18n::fmt_size(entry.size)
-            };
-            let sw = text.width(&size, 13.0);
-            text.draw(p, &size, cols.size_end_x - sw, y + 24.0, 13.0, t.text_muted);
-            text.draw(
-                p,
-                &i18n::fmt_date(entry.modified_unix),
-                cols.mod_x,
-                y + 24.0,
-                13.0,
-                t.text_muted,
-            );
+            // Remaining details columns, each fitted to its span.
+            for span in spans.iter().skip(1) {
+                use crabby_core::detail_columns::DetailColumn as C;
+                let value = match span.column {
+                    C::Name => String::new(),
+                    C::Type => i18n::kind_label(entry.kind),
+                    C::Size => {
+                        if entry.is_dir {
+                            "—".into()
+                        } else {
+                            i18n::fmt_size(entry.size)
+                        }
+                    }
+                    C::Modified => i18n::fmt_date(entry.modified_unix),
+                    C::Extension => {
+                        if entry.extension.is_empty() {
+                            "—".into()
+                        } else {
+                            entry.extension.clone()
+                        }
+                    }
+                    C::Rating => {
+                        let rating = self
+                            .library
+                            .meta(&entry.path)
+                            .map(|m| m.rating)
+                            .unwrap_or(0);
+                        if rating == 0 {
+                            "—".into()
+                        } else {
+                            "★".repeat(rating as usize)
+                        }
+                    }
+                    C::Tags => self
+                        .library
+                        .meta(&entry.path)
+                        .map(|m| m.tags.join(", "))
+                        .unwrap_or_default(),
+                };
+                if value.is_empty() {
+                    continue;
+                }
+                let fitted = text.fit(&value, 13.0, (span.width - 16.0).max(8.0));
+                let x = if rtl || span.column.right_aligned() {
+                    span.right() - 12.0 - text.width(&fitted, 13.0)
+                } else {
+                    span.x + 8.0
+                };
+                text.draw(p, &fitted, x, y + 24.0, 13.0, t.text_muted);
+            }
             p.fill_rect(
                 Rect::new(list_x, y + self.row_h() - 1.0, list_w, 1.0),
                 t.border.with_alpha(90),
@@ -3151,6 +3380,16 @@ impl App {
         // hit-testing/wheel/keyboard). Ungrouped keeps the plain
         // virtualized viewport window.
         let headers: &[GroupHeader] = if self.dual { &[] } else { &tab.group_headers };
+        // Header tops in one O(groups) pass; per-band/per-cell
+        // formula calls were O(groups) each (O(groups^2) a frame on
+        // extension-grouped huge folders).
+        let header_tops = grouped_grid_header_tops(
+            tab.visible.len(),
+            headers,
+            cols,
+            self.cell_h(),
+            GROUP_BAND_H,
+        );
         let (scroll, range) = if headers.is_empty() {
             // Grid content starts 10px below the top edge; fold that
             // into the viewport height so the window covers every
@@ -3181,10 +3420,10 @@ impl App {
             let mut hi = tab.visible.len();
             while lo < hi {
                 let mid = (lo + hi) / 2;
-                let cell_top = grouped_grid_cell_top(
+                let cell_top = grouped_grid_cell_top_with_tops(
                     mid,
-                    tab.visible.len(),
                     headers,
+                    &header_tops,
                     cols,
                     self.cell_h(),
                     GROUP_BAND_H,
@@ -3197,20 +3436,13 @@ impl App {
             }
             (scroll, lo..tab.visible.len())
         };
-        for (hi, header) in headers.iter().enumerate() {
-            let y = top
-                + 10.0
-                + grouped_grid_header_top(
-                    hi,
-                    tab.visible.len(),
-                    headers,
-                    cols,
-                    self.cell_h(),
-                    GROUP_BAND_H,
-                )
-                - scroll;
-            if y + GROUP_BAND_H < top || y > top + content_h {
-                continue;
+        // Only bands intersecting the viewport (tops are monotonic).
+        let first_band =
+            header_tops.partition_point(|&t| top + 10.0 + t + GROUP_BAND_H < top + scroll);
+        for (hi, header) in headers.iter().enumerate().skip(first_band) {
+            let y = top + 10.0 + header_tops[hi] - scroll;
+            if y > top + content_h {
+                break;
             }
             let band = Rect::new(list_x + 6.0, y + 2.0, w - list_x - 12.0, GROUP_BAND_H - 4.0);
             p.rounded_rect(band, 6.0, t.surface_hover);
@@ -3240,10 +3472,10 @@ impl App {
                 let x = list_x + 12.0 + vis_col as f32 * CELL_W;
                 let y = top
                     + 10.0
-                    + grouped_grid_cell_top(
+                    + grouped_grid_cell_top_with_tops(
                         vi,
-                        tab.visible.len(),
                         headers,
+                        &header_tops,
                         cols,
                         self.cell_h(),
                         GROUP_BAND_H,
@@ -3253,7 +3485,10 @@ impl App {
                     break;
                 }
                 let cell = Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0);
-                if tab.selected.contains(&entry.path) {
+                if self.drop_highlight_dest().as_ref() == Some(&entry.path) {
+                    p.rounded_rect(cell, 10.0, t.accent.with_alpha(40));
+                    p.border(cell, 10.0, 2.0, t.accent);
+                } else if tab.selected.contains(&entry.path) {
                     p.rounded_rect(cell, 10.0, t.surface_selected);
                 } else {
                     self.draw_hover(
@@ -3352,7 +3587,7 @@ fn hidden_rect(right: f32, list_x: f32) -> Rect {
 /// and archive context menus.
 pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
     Some(match id {
-        "open" | "arc-open" => MenuIcon::Open,
+        "open" | "arc-open" | "open-with" => MenuIcon::Open,
         "quick-look" => MenuIcon::QuickLook,
         "copy" => MenuIcon::Copy,
         "cut" => MenuIcon::Cut,
@@ -3363,6 +3598,7 @@ pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
         "trash" => MenuIcon::Trash,
         "nearby" => MenuIcon::Share,
         "tags" => MenuIcon::Tag,
+        "file-tools" => MenuIcon::Organize,
         "pin" => MenuIcon::Pin,
         "compare" => MenuIcon::Compare,
         "organize" => MenuIcon::Organize,
@@ -3572,6 +3808,7 @@ impl App {
         let entries = if on_entry {
             let mut v = vec![
                 item("open", i18n::t("menu.open"), "Enter"),
+                item("open-with", i18n::t("menu.open_with"), ""),
                 item("quick-look", i18n::t("menu.quick_look"), "Space"),
                 header(i18n::t("main.menu_clipboard")),
                 item("copy", i18n::t("menu.copy"), "Ctrl+C"),
@@ -3588,6 +3825,7 @@ impl App {
                 item("nearby", i18n::t("menu.nearby"), ""),
                 item("compare", i18n::t("main.menu_compare"), ""),
                 item("organize", i18n::t("main.menu_auto_organize"), ""),
+                item("file-tools", i18n::t("tools.menu"), ""),
             ];
             // Archive actions: extract for a single archive file,
             // compress for any selection (same group).
@@ -3726,6 +3964,7 @@ impl App {
     fn menu_action(&mut self, id: &str, window: &mut dyn Window) {
         match id {
             "open" => self.open_selected(),
+            "open-with" => self.open_with_selected(),
             "copy" => self.set_clipboard_files(window, false),
             "cut" => self.set_clipboard_files(window, true),
             "copy-path" => {
@@ -3766,8 +4005,9 @@ impl App {
                 self.tab().status = i18n::t("status.refreshed");
             }
             "new-folder" => self.new_folder(),
-            "paste" => window.request_clipboard_text(),
+            "paste" => window.request_clipboard_files(),
             "tags" => self.open_tag_dialog(),
+            "file-tools" => self.open_file_tools(),
             "pin" => self.toggle_pin_selected(),
             "compare" => self.open_compare(),
             "organize" => self.open_organize(),
@@ -3777,6 +4017,9 @@ impl App {
             "paste-file" => self.paste_as_file(window),
             "toggle-hidden" => {
                 self.toggle_show_hidden();
+            }
+            id if id.starts_with("col-") => {
+                self.columns_menu_action(id);
             }
             "view-list" => self.set_view(ViewMode::List),
             "view-grid" => self.set_view(ViewMode::Grid),
@@ -3883,7 +4126,9 @@ impl App {
         // The archive password prompt is modal for every
         // button: right/middle clicks must not open menus or
         // paste under it (left clicks route via overlay_click).
-        if self.archive.prompt.is_some() && button != MouseButton::Left {
+        if (self.archive.prompt.is_some() || self.archive.job.is_some())
+            && button != MouseButton::Left
+        {
             return;
         }
         if button == MouseButton::Middle {
@@ -3910,6 +4155,12 @@ impl App {
                     return;
                 }
             }
+        }
+        if button == MouseButton::Left && self.archive_job_click(x, y, w, h) {
+            return;
+        }
+        if button == MouseButton::Left && self.file_tools_click(x, y, w, h) {
+            return;
         }
         if button == MouseButton::Left && self.crumb_overflow_click(x, y, w) {
             return;
@@ -4052,19 +4303,23 @@ impl App {
             }
             return;
         }
-        // Header: sort + toggles
+        // Header: sort + toggles + choose/resize columns
         if y < content_top() {
+            let right = self.content_right(w);
+            let list_x = self.content_left(w);
+            let local_list = self.view == ViewMode::List
+                && self.archive.session.is_none()
+                && self.network.session.is_none();
+            if button == MouseButton::Right && local_list && x >= list_x && x < right {
+                self.open_columns_menu(x, y, w, h, text);
+                return;
+            }
             if button == MouseButton::Left {
                 let hidden_btn = if self.network.session.is_some() || self.archive.session.is_some()
                 {
-                    Rect::new(
-                        self.content_right(w) - 116.0,
-                        TABS_H + TOOLBAR_H + 6.0,
-                        104.0,
-                        26.0,
-                    )
+                    Rect::new(right - 116.0, TABS_H + TOOLBAR_H + 6.0, 104.0, 26.0)
                 } else {
-                    hidden_rect(self.content_right(w), self.content_left(w))
+                    hidden_rect(right, list_x)
                 };
                 if hidden_btn.contains(p) && self.archive.session.is_some() {
                     self.archive_close();
@@ -4079,12 +4334,41 @@ impl App {
                     self.toggle_show_hidden();
                     return;
                 }
-                if self.view == ViewMode::List {
-                    let right = self.content_right(w);
-                    let list_x = self.content_left(w);
-                    let key = sort_key_at(x, list_x, right, i18n::is_rtl());
-                    self.kb_focus = Some(FocusTarget::Sort(key));
-                    self.click_sort_column(key);
+                if local_list {
+                    let rtl = i18n::is_rtl();
+                    // Separator drag wins over sort.
+                    if let Some(column) = self.detail_columns.separator_at(
+                        x,
+                        list_x,
+                        right,
+                        explorer_depth::COLUMN_PILL_RESERVE,
+                        rtl,
+                        4.0,
+                    ) {
+                        let width = self.detail_columns.width(column).unwrap_or(100);
+                        // Name flexes, so its stored width is only a
+                        // minimum: seed the drag from the live span
+                        // so the separator tracks the pointer.
+                        let width = if column == crabby_core::detail_columns::DetailColumn::Name {
+                            self.column_spans(list_x, right, rtl)[0].width.round() as u16
+                        } else {
+                            width
+                        };
+                        self.column_drag = Some((column, x, width));
+                        return;
+                    }
+                    if let Some(column) = self.detail_columns.column_at(
+                        x,
+                        list_x,
+                        right,
+                        explorer_depth::COLUMN_PILL_RESERVE,
+                        rtl,
+                    ) {
+                        if let Some(key) = column.sort_key() {
+                            self.kb_focus = Some(FocusTarget::Sort(key));
+                            self.click_sort_column(key);
+                        }
+                    }
                 }
             }
             return;
@@ -4140,17 +4424,14 @@ impl App {
                     self.kb_focus = Some(FocusTarget::Row(vi));
                     let entry = self.visible_entry(vi).cloned();
                     self.select_click(vi, mods);
-                    self.drag = Some(DragState {
-                        paths: self
-                            .selected_entries()
+                    self.drag = Some(DragState::new(
+                        self.selected_entries()
                             .iter()
                             .map(|e| e.path.clone())
                             .collect(),
-                        start: Point::new(x, y),
-                        active: false,
-                        from_shelf: false,
-                        external_started: false,
-                    });
+                        Point::new(x, y),
+                        false,
+                    ));
                     if let Some(entry) = entry {
                         let now = Instant::now();
                         let double = register_click(&mut self.last_click, entry.path.clone(), now);
@@ -4384,6 +4665,16 @@ impl App {
                 return false; // printable text arrives via on_text
             }
         }
+        // Tab in the address field completes the path
+        // (Shift+Tab walks candidates in reverse once a
+        // cycle is running; otherwise it still traverses
+        // focus backwards for keyboard users).
+        if key == Key::Tab && !mods.primary() && self.focus == Focus::Address {
+            if !mods.shift || self.completion_cycle.is_some() {
+                self.complete_address(mods.shift);
+                return false;
+            }
+        }
         // Keyboard focus traversal across tabs/toolbar/sidebar/list.
         if key == Key::Tab && !mods.primary() {
             if self.focus == Focus::Rename {
@@ -4493,7 +4784,7 @@ impl App {
                         return false;
                     }
                     'v' if self.focus == Focus::None => {
-                        window.request_clipboard_text();
+                        window.request_clipboard_files();
                         return false;
                     }
                     'n' if mods.shift => {
@@ -4554,14 +4845,49 @@ impl App {
                 match key {
                     Key::Enter => match self.focus {
                         Focus::Address => {
-                            let path = PathBuf::from(self.address.text().trim());
-                            if path.is_dir() {
-                                self.navigate(path);
-                            } else {
-                                self.tab().status = i18n::tf(
-                                    "main.not_folder",
-                                    &[("path", &path.display().to_string())],
-                                );
+                            // Full address-bar grammar (core
+                            // path_input): ~, %VAR%/$VAR, file://
+                            // URLs, quotes, and relative paths all
+                            // resolve against the current folder.
+                            let base = self.tab_ref().current.clone();
+                            let options = crabby_core::ResolveOptions::new(Some(
+                                base.to_string_lossy().into_owned(),
+                            ));
+                            let typed = self.address.text().to_string();
+                            match crabby_core::resolve_path_input(&typed, &options) {
+                                Ok(resolved) => {
+                                    let path = resolved.to_path_buf();
+                                    if path.is_dir() {
+                                        self.navigate(path);
+                                    } else if path.is_file() {
+                                        // A file path opens its folder
+                                        // with the file selected.
+                                        if let Some(parent) = path.parent().map(|p| p.to_path_buf())
+                                        {
+                                            self.navigate(parent);
+                                            self.tab().selected = HashSet::from([path]);
+                                        }
+                                    } else {
+                                        let probe = crabby_core::probe_resolved(&resolved);
+                                        self.tab().status = match probe.suggestions.first() {
+                                            Some(suggestion) => i18n::tf(
+                                                "main.did_you_mean",
+                                                &[
+                                                    ("path", &resolved.text),
+                                                    ("suggestion", suggestion),
+                                                ],
+                                            ),
+                                            None => i18n::tf(
+                                                "main.not_folder",
+                                                &[("path", &resolved.text)],
+                                            ),
+                                        };
+                                    }
+                                }
+                                Err(_) => {
+                                    self.tab().status =
+                                        i18n::tf("main.not_folder", &[("path", typed.trim())]);
+                                }
                             }
                         }
                         Focus::Search => self.focus = Focus::None,
@@ -4585,12 +4911,14 @@ impl App {
                         Focus::None => {}
                     },
                     Key::Backspace => {
+                        self.completion_cycle = None;
                         field.backspace();
                         if self.focus == Focus::Search {
                             self.refilter();
                         }
                     }
                     Key::Delete => {
+                        self.completion_cycle = None;
                         field.delete();
                         if self.focus == Focus::Search {
                             self.refilter();
@@ -4732,7 +5060,10 @@ impl App {
             return;
         }
         match self.focus {
-            Focus::Address => self.address.insert(s),
+            Focus::Address => {
+                self.completion_cycle = None;
+                self.address.insert(s);
+            }
             Focus::Search => {
                 self.search.insert(s);
                 self.refilter();
@@ -5005,6 +5336,7 @@ fn main() {
             app.navigate(parent);
         }
         app.try_open_archive(&path);
+        app.wait_archive_job();
         if let Ok(dir) = std::env::var("CRABBY_ARCHIVE_DIR") {
             if let Some(s) = &mut app.archive.session {
                 s.dir = dir;
@@ -5311,15 +5643,16 @@ fn main() {
                     }
                     dirty = true;
                 }
-                Some(Event::MouseMove { x, y, .. }) => {
+                Some(Event::MouseMove { x, y, modifiers }) => {
                     app.hover = Point::new(x as f32, y as f32);
                     if app.dual_dragging {
                         let left = app.content_left(width as f32);
                         let right = app.content_right(width as f32);
                         app.dual_split = explorer_depth::dual_split_from_x(x as f32, left, right);
                     }
+                    app.column_drag_move(x as f32);
                     dirty = true; // hover states repaint (damage-present keeps it cheap)
-                    app.drag_move(x as f32, y as f32, width as f32, height as f32);
+                    app.drag_move(x as f32, y as f32, width as f32, height as f32, modifiers);
                     if app.drag.as_ref().map(|d| d.active).unwrap_or(false) {
                         dirty = true;
                     }
@@ -5329,9 +5662,12 @@ fn main() {
                         }
                     }
                 }
-                Some(Event::MouseUp { x, y, .. }) => {
+                Some(Event::MouseUp {
+                    x, y, modifiers, ..
+                }) => {
                     app.dual_dragging = false;
-                    app.drag_up(x as f32, y as f32, width as f32, height as f32);
+                    app.column_drag_up();
+                    app.drag_up(x as f32, y as f32, width as f32, height as f32, modifiers);
                     dirty = true;
                 }
                 Some(Event::PointerLeave) => {
@@ -5426,25 +5762,49 @@ fn main() {
                     app.paste_image(&mime, &bytes, &mut *window);
                     dirty = true;
                 }
-                Some(Event::DropFiles { paths, x, y }) => {
+                Some(Event::DragOver { x, y, action }) => {
+                    app.hover = Point::new(x as f32, y as f32);
+                    app.external_drop_dest =
+                        app.drop_dest_at(x as f32, y as f32, width as f32, height as f32);
+                    app.external_drop_action = action.map(|a| match a {
+                        platform::dnd::DropAction::Move => crabby_core::DropEffect::Move,
+                        platform::dnd::DropAction::Link => crabby_core::DropEffect::Link,
+                        _ => crabby_core::DropEffect::Copy,
+                    });
+                    dirty = true;
+                }
+                Some(Event::DragLeave) => {
+                    app.external_drop_dest = None;
+                    app.external_drop_action = None;
+                    dirty = true;
+                }
+                Some(Event::DropFiles {
+                    paths,
+                    x,
+                    y,
+                    action,
+                    source_deletes,
+                }) => {
                     if app.archive.prompt.is_some() {
-                        // Modal password prompt: drops are ignored.
-                    } else if app.shelf_open
-                        && app
-                            .shelf_rect(width as f32, height as f32)
-                            .contains(Point::new(x as f32, y as f32))
-                    {
-                        organize::shelf_add(&mut app.shelf, &paths);
-                        dirty = true;
+                        // Modal password prompt: drops are ignored,
+                        // and the source is told so (a Move source
+                        // must keep its originals).
+                        app.external_drop_dest = None;
+                        app.external_drop_action = None;
+                        window.confirm_external_drop(false);
                     } else {
-                        let text = paths
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        app.paste_text(&text);
-                        dirty = true;
+                        let accepted = app.drop_external_files(
+                            paths,
+                            x as f32,
+                            y as f32,
+                            width as f32,
+                            height as f32,
+                            action,
+                            source_deletes,
+                        );
+                        window.confirm_external_drop(accepted);
                     }
+                    dirty = true;
                 }
                 Some(_) => {}
                 None => {}
@@ -5485,6 +5845,18 @@ fn main() {
         if app.poll_properties() {
             dirty = true;
         }
+        if app.poll_file_tools() {
+            dirty = true;
+        }
+        if app.poll_archive_job() {
+            dirty = true;
+        }
+        if app.poll_network_job() {
+            dirty = true;
+        }
+        if app.poll_cleanup() {
+            dirty = true;
+        }
         if app.poll_update() {
             dirty = true;
         }
@@ -5492,6 +5864,12 @@ fn main() {
             dirty = true;
         }
         if app.poll_loader() {
+            dirty = true;
+        }
+        // External filesystem changes in open folders: drain the
+        // watch coalescer and apply the refresh plan (reload /
+        // row update / selection follow / index scheduling).
+        if app.poll_watch() {
             dirty = true;
         }
         // Launches forwarded from a second process: open the
@@ -5740,66 +6118,56 @@ mod perf_tests {
     }
 
     #[test]
-    fn list_columns_clear_hidden_pill() {
+    fn detail_columns_clear_hidden_pill() {
+        use crabby_core::detail_columns::{ColumnLayout, DetailColumn};
         // Default window: sidebar 232, content right edge 1180.
+        let layout = ColumnLayout::default();
         let (list_x, right) = (SIDEBAR_W, 1180.0);
-        let cols = list_columns(list_x, right, false);
+        let spans = layout.spans(list_x, right, explorer_depth::COLUMN_PILL_RESERVE, false);
         let pill = Rect::new(right - 96.0, 0.0, 84.0, 26.0); // hidden_rect LTR
-        assert_eq!((cols.size_x, cols.mod_x), (right - 264.0, right - 176.0));
-        // Modified header label (~60px) and row dates (~70px) end
-        // before the pill; size values end before Modified.
-        assert!(cols.mod_x + 72.0 < pill.left(), "modified under pill");
-        assert!(cols.size_end_x < cols.mod_x);
-        assert!(cols.type_x + 100.0 <= cols.size_x, "type/size overlap");
+        assert!(
+            spans.last().unwrap().right() < pill.left(),
+            "last column under pill"
+        );
         // Name keeps a usable width even with the preview pane open
         // (content right edge 876 at the default 1180 window).
-        let narrow = list_columns(SIDEBAR_W, 876.0, false);
+        let narrow = layout.spans(SIDEBAR_W, 876.0, explorer_depth::COLUMN_PILL_RESERVE, false);
         assert!(
-            narrow.type_x - (SIDEBAR_W + 52.0) > 210.0,
+            narrow[0].width - 52.0 > 210.0,
             "name column too narrow with preview open: {}",
-            narrow.type_x - (SIDEBAR_W + 52.0)
+            narrow[0].width
         );
-        // Sort zones follow the columns, pill span excluded by
-        // hit-test order in on_mouse_down.
-        assert_eq!(
-            sort_key_at(list_x + 60.0, list_x, right, false),
-            SortKey::Name
-        );
-        assert_eq!(
-            sort_key_at(cols.type_x + 4.0, list_x, right, false),
-            SortKey::Type
-        );
-        assert_eq!(
-            sort_key_at(cols.size_x + 4.0, list_x, right, false),
-            SortKey::Size
-        );
-        assert_eq!(
-            sort_key_at(cols.mod_x + 4.0, list_x, right, false),
-            SortKey::Modified
-        );
-
-        // RTL mirror: pill at the left, Modified starts after it.
+        // Sort zones follow the columns.
+        for span in &spans {
+            assert_eq!(
+                layout.column_at(
+                    span.x + 4.0,
+                    list_x,
+                    right,
+                    explorer_depth::COLUMN_PILL_RESERVE,
+                    false
+                ),
+                Some(span.column)
+            );
+        }
+        assert_eq!(spans[0].column, DetailColumn::Name);
+        // RTL mirror: pill at the left, spans clear of it, Name right.
         let (list_x, right) = (0.0, 1180.0 - SIDEBAR_W);
-        let cols = list_columns(list_x, right, true);
+        let spans = layout.spans(list_x, right, explorer_depth::COLUMN_PILL_RESERVE, true);
         let pill = Rect::new(list_x + 12.0, 0.0, 84.0, 26.0); // hidden_rect RTL
-        assert!(cols.mod_x > pill.right(), "rtl modified under pill");
-        assert!(cols.mod_x < cols.size_x && cols.size_x < cols.type_x);
-        assert!(cols.size_end_x > cols.size_x);
-        assert_eq!(
-            sort_key_at(cols.mod_x + 4.0, list_x, right, true),
-            SortKey::Modified
+        assert!(
+            spans.iter().all(|s| s.x >= pill.right()),
+            "rtl column under pill"
         );
         assert_eq!(
-            sort_key_at(cols.size_x + 4.0, list_x, right, true),
-            SortKey::Size
-        );
-        assert_eq!(
-            sort_key_at(cols.type_x + 4.0, list_x, right, true),
-            SortKey::Type
-        );
-        assert_eq!(
-            sort_key_at(right - 60.0, list_x, right, true),
-            SortKey::Name
+            layout.column_at(
+                right - 60.0,
+                list_x,
+                right,
+                explorer_depth::COLUMN_PILL_RESERVE,
+                true
+            ),
+            Some(DetailColumn::Name)
         );
     }
 

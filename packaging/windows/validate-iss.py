@@ -84,9 +84,9 @@ def read_head_bounded(path, count):
     return _read_bounded(path, count, head=True)
 
 KNOWN_SECTIONS = [
-    "Setup", "Languages", "Types", "Components", "Tasks", "Files",
-    "Icons", "Registry", "UninstallRun", "UninstallDelete", "Run",
-    "Code",
+    "Setup", "Languages", "Messages", "Types", "Components",
+    "Tasks", "Files", "Icons", "Registry", "UninstallRun",
+    "UninstallDelete", "Run", "Code",
 ]
 # Flags this script is allowed to use, per section. Deliberately
 # the subset CrabbyFiles needs: a new flag is a reviewable diff
@@ -160,15 +160,79 @@ def unquote(value):
     return value
 
 
+def quote_problem(line):
+    """Why an entry line's double quotes break ISCC, or None.
+
+    Inno Setup has no backslash escape: a quote inside a quoted
+    value is written doubled (""Open with""), and \\" aborts
+    ISCC with "Mismatched or misplaced quotes" -- which broke
+    the Packaging workflow on main while this validator, whose
+    parser toggled on the stray quote and kept going, passed.
+    A backslash before a closing quote is a legitimate path
+    tail ("{app}\\"), so only \\" followed by value text is
+    the escape attempt. Unbalanced quotes (doubled pairs
+    excepted) are likewise an ISCC abort.
+    """
+    i = 0
+    while i < len(line):
+        if line[i:i + 2] == '\\"' and \
+                line[i + 2:i + 3] not in ("", ";", " ", "\t"):
+            return ('backslash-escaped quote; Inno doubles quotes '
+                    'inside a value (""...""), it does not '
+                    'backslash-escape them')
+        i += 1
+    in_quote, i = False, 0
+    while i < len(line):
+        if line[i] == '"':
+            if in_quote and line[i + 1:i + 2] == '"':
+                i += 2
+                continue
+            in_quote = not in_quote
+        i += 1
+    if in_quote:
+        return "unbalanced double quotes"
+    return None
+
+
 def parse_entry(line):
-    """'Name: \"x\"; Flags: fixed' -> {'name': 'x', 'flags': 'fixed'}"""
+    """'Name: \"x\"; Flags: fixed' -> {'name': 'x', 'flags': 'fixed'}
+
+    A repeated parameter (any case) is malformed, never
+    last-wins: Source: good; Source: evil must not validate
+    whichever copy this parser happened to keep.
+    """
     params = {}
     for part in split_params(line):
         if ":" not in part:
             return None, part
         key, value = part.split(":", 1)
-        params[key.strip().lower()] = unquote(value)
+        key = key.strip().lower()
+        if key in params:
+            return None, f"duplicate parameter {key!r}"
+        params[key] = unquote(value)
     return params, None
+
+
+def app_relative_problem(value):
+    """Why an {app}-relative Inno path escapes {app}, or None.
+
+    DestDir/Filename/Name values are checked to start with
+    {app}, but {app}\\..\\..\\evil starts with {app} too and
+    installs/deletes outside the app dir. Every component after
+    {app} must be a plain name: no .., ., empty, drive, or
+    rooted components.
+    """
+    if value == "{app}":
+        return None
+    if not value.startswith("{app}\\"):
+        return "must be under {app}"
+    rest = value[len("{app}\\"):]
+    if not rest:
+        return "must name a path under {app}"
+    for part in rest.replace("/", "\\").split("\\"):
+        if part in ("", ".", "..") or any(c in part for c in ":*?"):
+            return f"component {part!r} escapes {{app}}"
+    return None
 
 
 class Validator:
@@ -196,6 +260,14 @@ class Validator:
                 self.sections["Code"].append((lineno, line))
                 continue
             if not stripped or stripped.startswith(";"):
+                continue
+            problem = quote_problem(stripped)
+            if problem:
+                self.err(f"line {lineno}: {problem}: {stripped!r}")
+            if stripped.startswith(("#ifexist", "#ifndef",
+                                     "#endif", "#error")):
+                # Inno preprocessor directives (stub-marker
+                # guard); presence pinned in check_setup.
                 continue
             if stripped.startswith("#define"):
                 m = re.match(r'#define\s+([A-Za-z_]\w*)\s+(.+)$', stripped)
@@ -257,8 +329,9 @@ class Validator:
 
     def check_constants(self, section, lineno, params):
         for value in params.values():
-            for name in re.findall(r"\{([a-z]+)(?::[^}]*)?\}", value):
-                if name not in KNOWN_CONSTANTS:
+            for name in re.findall(
+                    r"\{([A-Za-z]+)(?::[^}]*)?\}", value):
+                if name.lower() not in KNOWN_CONSTANTS:
                     self.err(f"[{section}] line {lineno}: unknown "
                              f"Inno constant {{{name}}}")
 
@@ -297,14 +370,30 @@ class Validator:
                 continue
             key, value = line.split("=", 1)
             key = key.strip()
-            if key in setup:
+            # Inno keys are case-insensitive: AppVersion plus a
+            # second appversion= is a duplicate, not a distinct
+            # key this checker ignores while ISCC reads it.
+            if key.lower() in {k.lower() for k in setup}:
                 self.err(f"[Setup] line {lineno}: duplicate key {key}")
+                continue
             setup[key] = (lineno, self.expand(value.strip(), lineno))
+        setup = {next((c for c in ("AppId", "AppName", "AppVersion",
+                                    "AppPublisher", "DefaultDirName",
+                                    "LicenseFile", "OutputDir",
+                                    "OutputBaseFilename",
+                                    "PrivilegesRequired",
+                                    "PrivilegesRequiredOverridesAllowed",
+                                    "ArchitecturesAllowed",
+                                    "ArchitecturesInstallIn64BitMode",
+                                    "SetupIconFile",
+                                    "UninstallDisplayIcon", "MinVersion")
+                       if c.lower() == k.lower()), k): v
+                 for k, v in setup.items()}
         for key in ("AppId", "AppName", "AppVersion", "AppPublisher",
                     "DefaultDirName", "LicenseFile", "OutputDir",
                     "OutputBaseFilename", "PrivilegesRequired",
                     "ArchitecturesAllowed", "SetupIconFile",
-                    "UninstallDisplayIcon"):
+                    "UninstallDisplayIcon", "MinVersion"):
             if key not in setup:
                 self.err(f"[Setup] missing required key {key}")
         if self.problems and "AppVersion" not in setup:
@@ -328,10 +417,21 @@ class Validator:
         if setup.get("PrivilegesRequired", (0, ""))[1] != "lowest":
             self.err("[Setup] PrivilegesRequired must stay 'lowest' "
                      "(per-user default; overrides are opt-in)")
-        if "x64compatible" not in \
-                setup.get("ArchitecturesAllowed", (0, ""))[1]:
-            self.err("[Setup] ArchitecturesAllowed must include "
+        # Exact token set: substring matching accepted
+        # "notx64compatible" and "x64compatible arm64".
+        if setup.get("ArchitecturesAllowed", (0, ""))[1].split() != \
+                ["x64compatible"]:
+            self.err("[Setup] ArchitecturesAllowed must be exactly "
                      "x64compatible")
+        for key, want in (
+                ("ArchitecturesInstallIn64BitMode", "x64compatible"),
+                ("PrivilegesRequiredOverridesAllowed",
+                 "dialog commandline"),
+                ("DefaultDirName", "{autopf}\\CrabbyFiles"),
+                ("UninstallDisplayIcon", "{app}\\crabbyfiles.exe")):
+            if key in setup and setup[key][1] != want:
+                self.err(f"[Setup] {key} must stay {want!r}, "
+                         f"got {setup[key][1]!r}")
         expected_out = f"crabbyfiles-{version}-setup"
         if setup.get("OutputBaseFilename", (0, ""))[1] != expected_out:
             self.err(f"[Setup] OutputBaseFilename must be "
@@ -356,6 +456,20 @@ class Validator:
             if rel is not None and rel != "dist":
                 self.err(f"[Setup] OutputDir resolves to {rel!r}, "
                          f"expected 'dist'")
+        if setup.get("MinVersion", (0, ""))[1] != "10.0.17763":
+            self.err("[Setup] MinVersion must stay 10.0.17763 "
+                     "(Windows 10 1809 floor)")
+        for needle in (".crabby-stub-binaries", "#ifexist",
+                       "AllowStubBinaries"):
+            if needle not in text:
+                self.err(f".iss stub-marker preprocessor guard is "
+                         f"missing {needle!r}")
+        welcome = " ".join(
+            line for _, line in self.sections.get("Messages", [])
+            if line.startswith("WelcomeLabel2="))
+        if "unsigned" not in welcome:
+            self.err("[Messages] WelcomeLabel2 must state the "
+                     "build is unsigned")
         for needle in SILENT_CONTRACT:
             if needle not in text:
                 self.err(f".iss header silent-install contract is "
@@ -364,6 +478,7 @@ class Validator:
 
     def named_entries(self, section):
         names = {}
+        folded = set()
         for lineno, params in self.entries(section):
             self.check_constants(section, lineno, params)
             self.check_flags(section, lineno, params)
@@ -371,9 +486,10 @@ class Validator:
             if not name:
                 self.err(f"[{section}] line {lineno}: entry without Name")
                 continue
-            if name in names:
+            if name.casefold() in folded:
                 self.err(f"[{section}] line {lineno}: duplicate "
                          f"Name {name!r}")
+            folded.add(name.casefold())
             if not params.get("description"):
                 self.err(f"[{section}] line {lineno}: {name!r} has "
                          f"no Description")
@@ -408,14 +524,25 @@ class Validator:
                 self.err(f"[Files] line {lineno}: Source and DestDir "
                          f"are both required")
                 continue
-            if dest != "{app}" and not dest.startswith("{app}\\"):
+            problem = app_relative_problem(dest)
+            if problem:
                 self.err(f"[Files] line {lineno}: DestDir {dest!r} "
-                         f"must be under {{app}}")
+                         f"{problem}")
+                continue
+            dest_name = params.get("destname", "")
+            if dest_name and (dest_name in (".", "..")
+                              or any(c in dest_name
+                                     for c in "\\/:*?\"<>|")):
+                self.err(f"[Files] line {lineno}: DestName "
+                         f"{dest_name!r} must be a plain file name "
+                         "under DestDir")
+                continue
             rel = self.resolve_repo_path("Files", lineno, source)
             if rel is None:
                 continue
             dest_rel = (dest[len("{app}"):].strip("\\") + "\\" +
-                        pathlib.PurePosixPath(rel).name).strip("\\")
+                        (dest_name or
+                         pathlib.PurePosixPath(rel).name)).strip("\\")
             key = dest_rel.lower()
             if key in dests:
                 self.err(f"[Files] line {lineno}: duplicate install "
@@ -444,10 +571,17 @@ class Validator:
         # a catalog binary missing here would not ship on Windows.
         tsv = self.root / "packaging/suite-apps.tsv"
         if tsv.is_file():
-            catalog = {line.split("\t")[1] + ".exe"
-                       for line in read_text_bounded(tsv).splitlines()
-                       if line and not line.startswith("#")
-                       and not line.startswith("id\t")}
+            catalog = set()
+            for line in read_text_bounded(tsv).splitlines():
+                if not line or line.startswith("#") \
+                        or line.startswith("id\t"):
+                    continue
+                fields = line.split("\t")
+                if len(fields) < 2 or not fields[1]:
+                    self.err("suite-apps.tsv: malformed catalog "
+                             f"row {line[:40]!r}")
+                    continue
+                catalog.add(fields[1] + ".exe")
             shipped = {pathlib.PurePosixPath(p).name
                        for p in self.build_outputs}
             for name in sorted(catalog - shipped):
@@ -459,9 +593,10 @@ class Validator:
                 self.err("[Files] crabby_shell.dll (core) is missing")
 
     def check_installed_target(self, section, lineno, filename):
-        if not filename.startswith("{app}\\"):
+        problem = app_relative_problem(filename)
+        if problem or filename == "{app}":
             self.err(f"[{section}] line {lineno}: Filename "
-                     f"{filename!r} must be under {{app}}")
+                     f"{filename!r} {problem or 'must name a file'}")
             return
         rel = filename[len("{app}\\"):].lower()
         if rel not in self.installed:
@@ -476,9 +611,18 @@ class Validator:
             self.check_refs("Icons", lineno, params, types,
                             components, tasks)
             name = params.get("name", "")
-            if name in icon_names:
+            if name.casefold() in icon_names:
                 self.err(f"[Icons] line {lineno}: duplicate Name {name!r}")
-            icon_names.add(name)
+            icon_names.add(name.casefold())
+            # Shortcut names stay in the Start Menu group or on
+            # the desktop: {group}\..\..\Startup\evil would plant
+            # a shortcut outside both.
+            if not name.startswith(("{group}\\", "{autodesktop}\\")) \
+                    or any(p in ("", ".", "..")
+                           for p in name.split("\\")[1:]):
+                self.err(f"[Icons] line {lineno}: Name {name!r} "
+                         "must be a plain name under {group} or "
+                         "{autodesktop}")
             self.check_installed_target("Icons", lineno,
                                         params.get("filename", ""))
         for lineno, params in self.entries("Registry"):
@@ -511,9 +655,14 @@ class Validator:
                                           "filesandordirs"):
                 self.err(f"[UninstallDelete] line {lineno}: unknown "
                          f"Type {params.get('type')!r}")
-            if not params.get("name", "").startswith("{app}"):
+            problem = app_relative_problem(params.get("name", ""))
+            if params.get("name") == "{app}" and \
+                    params.get("type") != "dirifempty":
+                problem = "must not delete {app} itself"
+            if problem:
                 self.err(f"[UninstallDelete] line {lineno}: Name "
-                         f"must be under {{app}}")
+                         f"{params.get('name')!r} {problem} "
+                         "(recursive delete must stay in {app})")
         for lineno, params in self.entries("Languages"):
             messages = params.get("messagesfile", "")
             if not messages.startswith("compiler:"):
@@ -574,8 +723,12 @@ class Validator:
         deferred = "" if self.require_binaries else \
             " (existence deferred: pass --require-binaries after " \
             "building the suite)"
+        try:
+            shown = self.iss_path.relative_to(self.root)
+        except ValueError:
+            shown = self.iss_path
         print(f"validate-iss: OK static validation of "
-              f"{self.iss_path.relative_to(self.root)}: "
+              f"{shown}: "
               f"{len(self.sections)} sections, "
               f"{len(components)} components, {len(types)} types, "
               f"{len(tasks)} tasks, {len(set(self.repo_files))} repo "
@@ -587,10 +740,10 @@ class Validator:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--root", type=pathlib.Path, default=None,
+    parser.add_argument("--root", type=str, default=None,
                         help="repo root (default: two levels above "
                              "this script)")
-    parser.add_argument("--iss", type=pathlib.Path, default=None,
+    parser.add_argument("--iss", type=str, default=None,
                         help="crabbyfiles.iss path (default under "
                              "--root)")
     parser.add_argument("--require-binaries", action="store_true",
@@ -600,9 +753,15 @@ def main():
         parser.error("--root given more than once")
     if sum(a == "--iss" or a.startswith("--iss=") for a in sys.argv[1:]) > 1:
         parser.error("--iss given more than once")
+    if sys.argv[1:].count("--require-binaries") > 1:
+        parser.error("--require-binaries given more than once")
     args = parser.parse_args()
-    root = args.root or pathlib.Path(__file__).resolve().parents[2]
-    iss = args.iss or root / "packaging/windows/crabbyfiles.iss"
+    if args.root == "" or args.iss == "":
+        parser.error("--root/--iss must not be empty")
+    root = pathlib.Path(args.root) if args.root is not None else \
+        pathlib.Path(__file__).resolve().parents[2]
+    iss = pathlib.Path(args.iss) if args.iss is not None else \
+        root / "packaging/windows/crabbyfiles.iss"
     return Validator(root, iss, args.require_binaries).run()
 
 

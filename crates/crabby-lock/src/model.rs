@@ -3,22 +3,27 @@
 //! entry, lockout/backoff, auto-lock policy and accessibility
 //! settings.
 //!
-//! SECURITY BOUNDARY (read before integrating): this module does
-//! NOT handle, store or verify real passwords or PINs, and it does
-//! not lock any real session. [`CredentialEntry`] deliberately
-//! tracks only the *length* of what was typed so the preview can
-//! draw masked dots; the characters themselves are discarded at
-//! the input boundary. Real verification belongs to the operating
-//! system's authentication stack (PAM on Linux, Winlogon
-//! credential providers on Windows, loginwindow on macOS) behind
-//! the [`Authenticator`] trait, and real session locking belongs
-//! to the compositor / OS. See `docs/LOCK_SCREEN.md`.
+//! SECURITY BOUNDARY (read before integrating): by default this
+//! module does NOT handle, store or verify real passwords or PINs,
+//! and it does not lock any real session. [`CredentialEntry`]
+//! deliberately tracks only the *length* of what was typed so the
+//! preview can draw masked dots; the characters themselves are
+//! discarded at the input boundary. The single exception is the
+//! explicit opt-in `--auth=unix-chkpwd` mode: only then does the
+//! controller keep typed characters, in a capped [`SecureEntry`]
+//! that is wiped on clear/switch/submit/drop and handed only to a
+//! [`SecureAuthenticator`] (the `unix_chkpwd` helper for the
+//! current user). Real session locking still belongs to the
+//! compositor / OS. See `docs/LOCK_SCREEN.md`.
 //!
 //! All state machines take `now` (Unix seconds) as a parameter so
 //! lockout timing is deterministic in tests.
 
 // Shared login/lock model (single copy in `crabby-auth`):
 // credential entry, lockout, authenticator boundary, privacy.
+pub use crabby_auth::family_gate::{
+    load_family_gate, parse_family_gate, FamilyGate, GateDecision, GateVerdict,
+};
 pub use crabby_auth::{
     AuthContext, AuthOutcome, Authenticator, CredentialEntry, CredentialKind, DemoAuthenticator,
     LockoutPolicy, LockoutState, NotificationPrivacy, UnavailableAuthenticator,
@@ -34,6 +39,8 @@ pub struct UserAccount {
     /// "2 apps running". Never a credential hint.
     pub session_hint: String,
     pub signed_in: bool,
+    /// True only for the labelled demo/render sample users.
+    pub sample: bool,
 }
 
 impl UserAccount {
@@ -48,6 +55,7 @@ impl UserAccount {
             display_name: display_name.into(),
             session_hint: session_hint.into(),
             signed_in,
+            sample: false,
         }
     }
 
@@ -59,7 +67,7 @@ impl UserAccount {
 
 // ---------- notifications preview ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LockNotification {
     pub id: u64,
     pub app: String,
@@ -71,15 +79,45 @@ pub struct LockNotification {
     pub sensitive: bool,
 }
 
+/// Debug never carries notification content: title/body can
+/// hold one-time codes, and a stray `{:?}` log line must not
+/// become the leak the privacy filter exists to prevent.
+impl std::fmt::Debug for LockNotification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockNotification")
+            .field("id", &self.id)
+            .field("app", &self.app)
+            .field("title", &"<redacted>")
+            .field("body", &"<redacted>")
+            .field("at_unix", &self.at_unix)
+            .field("sensitive", &self.sensitive)
+            .finish()
+    }
+}
+
 /// What the lock screen may render for one notification after the
 /// privacy filter. `None` fields must not be drawn or announced.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NotificationPreview {
     pub id: u64,
     pub app: Option<String>,
     pub title: Option<String>,
     pub body: Option<String>,
     pub at_unix: i64,
+}
+
+impl std::fmt::Debug for NotificationPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Notification text can carry codes/secrets; never leak
+        // it through Debug/logs (same rule as LockNotification).
+        f.debug_struct("NotificationPreview")
+            .field("id", &self.id)
+            .field("app", &self.app.as_ref().map(|_| "<redacted>"))
+            .field("title", &self.title.as_ref().map(|_| "<redacted>"))
+            .field("body", &self.body.as_ref().map(|_| "<redacted>"))
+            .field("at_unix", &self.at_unix)
+            .finish()
+    }
 }
 
 pub fn preview_notification(
@@ -149,8 +187,9 @@ pub enum PlaybackState {
 }
 
 /// Model of an OS media session (MPRIS on Linux, SMTC on Windows,
-/// Now Playing on macOS). Controls here only mutate the model;
-/// no real player is driven yet.
+/// Now Playing on macOS). In live mode the binary fills this from
+/// a real MPRIS player and drives that player; in demo/render it
+/// is labelled sample data and controls mutate only the model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaSession {
     pub title: String,
@@ -159,10 +198,12 @@ pub struct MediaSession {
     pub state: PlaybackState,
     pub position_secs: i64,
     pub duration_secs: i64,
-    /// 0..=100.
-    pub volume: u8,
+    /// 0..=100 when the player reports a volume; `None` when it
+    /// does not (never invented).
+    pub volume: Option<u8>,
     pub can_next: bool,
     pub can_previous: bool,
+    pub can_play_pause: bool,
 }
 
 impl MediaSession {
@@ -212,7 +253,10 @@ impl MediaSession {
         }
     }
     pub fn set_volume(&mut self, volume: i32) {
-        self.volume = volume.clamp(0, 100) as u8;
+        // Only a player that reported a volume gets one set.
+        if self.volume.is_some() {
+            self.volume = Some(volume.clamp(0, 100) as u8);
+        }
     }
 }
 
@@ -234,14 +278,19 @@ pub enum BatteryState {
     Charging,
     Discharging,
     Full,
+    /// Plugged in but not charging (sysfs `Not charging`).
+    NotCharging,
+    /// A battery exists but its state/charge could not be read.
+    Unknown,
     /// Desktop / no battery reported by the OS.
     NoBattery,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatteryStatus {
-    /// 0..=100; ignored when `state == NoBattery`.
-    pub percent: u8,
+    /// 0..=100 when known; `None` for no battery or an unreadable
+    /// charge. There is deliberately no default percentage.
+    pub percent: Option<u8>,
     pub state: BatteryState,
     /// Minutes to full (charging) or empty (discharging), if known.
     pub minutes_remaining: Option<i64>,
@@ -250,32 +299,54 @@ pub struct BatteryStatus {
 impl BatteryStatus {
     pub fn new(percent: i32, state: BatteryState, minutes_remaining: Option<i64>) -> Self {
         Self {
-            percent: percent.clamp(0, 100) as u8,
+            percent: if state == BatteryState::NoBattery {
+                None
+            } else {
+                Some(percent.clamp(0, 100) as u8)
+            },
             state,
             // Negative or absurd estimates are clamped, never
             // rendered as "-90 min left".
             minutes_remaining: minutes_remaining.map(|m| m.clamp(0, 7 * 24 * 60)),
         }
     }
+    /// Honest absent-battery state (desktop / VM / no sysfs entry).
+    pub fn no_battery() -> Self {
+        Self {
+            percent: None,
+            state: BatteryState::NoBattery,
+            minutes_remaining: None,
+        }
+    }
+    pub fn unknown() -> Self {
+        Self {
+            percent: None,
+            state: BatteryState::Unknown,
+            minutes_remaining: None,
+        }
+    }
     pub fn is_low(&self) -> bool {
-        self.state == BatteryState::Discharging && self.percent <= 20
+        self.state == BatteryState::Discharging && self.percent.map(|p| p <= 20).unwrap_or(false)
     }
     pub fn label(&self) -> String {
-        match self.state {
-            BatteryState::NoBattery => "AC power".into(),
-            BatteryState::Full => format!("Battery {}% · full", self.percent.min(100)),
-            BatteryState::Charging => match self.minutes_remaining {
-                Some(m) => format!(
-                    "Battery {}% · charging, {} to full",
-                    self.percent.min(100),
-                    fmt_mins(m)
-                ),
-                None => format!("Battery {}% · charging", self.percent.min(100)),
+        let pct = self.percent.map(|p| p.min(100));
+        match (self.state, pct) {
+            (BatteryState::NoBattery, _) => "No battery · AC power".into(),
+            (BatteryState::Unknown, None) => "Battery unknown".into(),
+            (BatteryState::Full, Some(p)) => format!("Battery {p}% · full"),
+            (BatteryState::NotCharging, Some(p)) => {
+                format!("Battery {p}% · not charging")
+            }
+            (BatteryState::Charging, Some(p)) => match self.minutes_remaining {
+                Some(m) => format!("Battery {p}% · charging, {} to full", fmt_mins(m)),
+                None => format!("Battery {p}% · charging"),
             },
-            BatteryState::Discharging => match self.minutes_remaining {
-                Some(m) => format!("Battery {}% · {} left", self.percent.min(100), fmt_mins(m)),
-                None => format!("Battery {}%", self.percent.min(100)),
+            (BatteryState::Discharging, Some(p)) => match self.minutes_remaining {
+                Some(m) => format!("Battery {p}% · {} left", fmt_mins(m)),
+                None => format!("Battery {p}%"),
             },
+            (_, Some(p)) => format!("Battery {p}%"),
+            (_, None) => "Battery unknown".into(),
         }
     }
 }
@@ -297,7 +368,7 @@ pub enum NetworkKind {
     AirplaneMode,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NetworkStatus {
     pub kind: NetworkKind,
     /// SSID for Wi-Fi. Shown on the lock screen only because the
@@ -306,6 +377,18 @@ pub struct NetworkStatus {
     /// 0..=4 bars for Wi-Fi.
     pub signal_bars: u8,
     pub vpn_active: bool,
+}
+
+/// Debug never carries the SSID (see the field note).
+impl std::fmt::Debug for NetworkStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkStatus")
+            .field("kind", &self.kind)
+            .field("ssid", &self.ssid.as_ref().map(|_| "<redacted>"))
+            .field("signal_bars", &self.signal_bars)
+            .field("vpn_active", &self.vpn_active)
+            .finish()
+    }
 }
 
 impl NetworkStatus {
@@ -340,6 +423,137 @@ impl NetworkStatus {
     }
 }
 
+// ---------- secure entry (opt-in real-auth mode only) ----------
+
+/// Best-effort wipe the compiler may not elide.
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: b is a valid, uniquely borrowed byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::hint::black_box(bytes);
+}
+
+fn wipe_spare(bytes: &mut Vec<u8>) {
+    for slot in bytes.spare_capacity_mut() {
+        // SAFETY: slot is valid, uniquely borrowed memory.
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    std::hint::black_box(bytes);
+}
+
+/// Capped credential buffer used ONLY when a real backend is
+/// explicitly enabled (`--auth=unix-chkpwd`). In every other mode
+/// the controller never constructs one and typed characters are
+/// discarded after counting. Wiped on clear, backspace (spare
+/// capacity included), kind switch, submit and drop. No `Clone`,
+/// no `Display`, redacted `Debug`; the only reader is the
+/// [`SecureAuthenticator`] call the controller makes on submit.
+/// This is not `mlock`ed memory — an honest limit, documented in
+/// the README.
+pub struct SecureEntry {
+    bytes: Vec<u8>,
+    chars: usize,
+}
+
+impl SecureEntry {
+    pub fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            chars: 0,
+        }
+    }
+    pub fn char_len(&self) -> usize {
+        self.chars
+    }
+    pub fn is_empty(&self) -> bool {
+        self.chars == 0
+    }
+    /// Accept one character under the same class rules and cap as
+    /// the length-only entry. Returns false (storing nothing) for
+    /// a wrong class or a full field.
+    pub fn push(&mut self, kind: CredentialKind, c: char) -> bool {
+        let ok = match kind {
+            CredentialKind::Pin => c.is_ascii_digit(),
+            CredentialKind::Password => {
+                !c.is_control()
+                    && !matches!(c,
+                        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}')
+            }
+        };
+        if !ok || self.chars >= kind.max_len() {
+            return false;
+        }
+        let mut buf = [0u8; 4];
+        self.bytes
+            .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        self.chars += 1;
+        true
+    }
+    pub fn backspace(&mut self) -> bool {
+        if self.chars == 0 {
+            return false;
+        }
+        while let Some(b) = self.bytes.pop() {
+            if b & 0xC0 != 0x80 {
+                break;
+            }
+        }
+        wipe_spare(&mut self.bytes);
+        self.chars -= 1;
+        true
+    }
+    pub fn clear(&mut self) {
+        wipe_bytes(&mut self.bytes);
+        self.bytes.clear();
+        wipe_spare(&mut self.bytes);
+        self.chars = 0;
+    }
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    #[cfg(test)]
+    pub(crate) fn spare_is_zeroed(&self) -> bool {
+        // SAFETY: reading spare capacity we uniquely own; only
+        // used to prove backspace/clear wiped popped bytes.
+        let spare = self.bytes.capacity() - self.bytes.len();
+        // SAFETY: spare capacity is allocated and uniquely owned.
+        let slice =
+            unsafe { std::slice::from_raw_parts(self.bytes.as_ptr().add(self.bytes.len()), spare) };
+        slice.iter().all(|b| *b == 0)
+    }
+}
+
+impl Default for SecureEntry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for SecureEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecureEntry(<redacted, {} chars>)", self.chars)
+    }
+}
+
+impl Drop for SecureEntry {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.bytes);
+        wipe_spare(&mut self.bytes);
+    }
+}
+
+/// A real authentication backend that receives the secret itself.
+/// Separate from [`Authenticator`] (length-only) so the demo and
+/// unavailable stubs can never be handed a credential, and so a
+/// secure backend cannot be plugged into the length-only path.
+pub trait SecureAuthenticator {
+    fn verify_secure(&mut self, ctx: &AuthContext<'_>, secret: &[u8]) -> AuthOutcome;
+    fn backend_label(&self) -> &'static str;
+}
+
 // ---------- lock controller ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,11 +562,16 @@ pub enum LockPhase {
     /// Only reachable through the demo stub in this preview; a
     /// real unlock hands the session back to the OS.
     UnlockedDemo,
+    /// A real backend (`--auth=unix-chkpwd`) verified the entry.
+    /// This window still did not lock the session itself.
+    UnlockedVerified,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitResult {
     AcceptedDemo,
+    /// Verified by a real secure backend (opt-in mode only).
+    Accepted,
     Rejected {
         failures: u32,
         lockout_secs: i64,
@@ -366,6 +585,13 @@ pub enum SubmitResult {
     /// Demo flow already unlocked; submitting again is refused
     /// rather than re-running the authenticator.
     AlreadyUnlockedDemo,
+    /// Family limits refuse this user right now (fresh block,
+    /// or a stale blocking verdict failing closed). The
+    /// authenticator was not consulted and no lockout penalty
+    /// was recorded.
+    FamilyBlocked {
+        reason: &'static str,
+    },
 }
 
 // ---------- entry feedback (wrong attempt / caps / shake) ----------
@@ -426,11 +652,26 @@ pub struct LockController {
     pub users: Vec<UserAccount>,
     pub selected: usize,
     pub entry: CredentialEntry,
+    /// Present only in opt-in real-auth mode. `entry` remains the
+    /// length-only mirror the UI draws; characters live here and
+    /// nowhere else.
+    secure_entry: Option<SecureEntry>,
     pub policy: LockoutPolicy,
     pub phase: LockPhase,
     lockouts: Vec<(String, LockoutState)>,
     /// Screen-reader style announcement of the last state change.
     pub announcement: String,
+    /// Family-limits verdict consulted before an attempt, when
+    /// the binary loaded one (`CRABBY_FAMILY_GATE_FILE`). `None`
+    /// = no gate; behaviour is then exactly as before.
+    family_gate: Option<FamilyGate>,
+    /// Why an explicitly configured gate file failed to load.
+    /// Present = fail closed (corrupt-state block), never
+    /// silently "no gate": the file was configured on purpose.
+    family_gate_error: Option<String>,
+    /// Local offset (minutes east of UTC) used to turn `now`
+    /// into the civil date/hour the gate is keyed by.
+    family_offset_min: i32,
 }
 
 impl LockController {
@@ -439,11 +680,153 @@ impl LockController {
             users,
             selected: 0,
             entry: CredentialEntry::new(kind),
+            secure_entry: None,
             policy: LockoutPolicy::default(),
             phase: LockPhase::Locked,
             lockouts: Vec::new(),
             announcement: "Locked. Enter your PIN or password.".into(),
+            family_gate: None,
+            family_gate_error: None,
+            family_offset_min: 0,
         }
+    }
+
+    /// Enable the secure buffer (opt-in real-auth mode only).
+    /// Any length-only entry in progress is cleared first so the
+    /// mirror and the buffer can never disagree.
+    pub fn enable_secure_entry(&mut self) {
+        self.entry.clear();
+        self.secure_entry = Some(SecureEntry::new());
+    }
+    pub fn secure_entry_enabled(&self) -> bool {
+        self.secure_entry.is_some()
+    }
+    /// Route one typed character. Without secure mode it is
+    /// counted and discarded; with it, it enters the secure
+    /// buffer and only its length reaches the UI mirror.
+    pub fn entry_push(&mut self, c: char) -> bool {
+        match &mut self.secure_entry {
+            Some(secure) => {
+                if !secure.push(self.entry.kind, c) {
+                    return false;
+                }
+                if !self.entry.push(c) {
+                    secure.backspace();
+                    return false;
+                }
+                true
+            }
+            None => self.entry.push(c),
+        }
+    }
+    pub fn entry_backspace(&mut self) -> bool {
+        if let Some(secure) = &mut self.secure_entry {
+            secure.backspace();
+        }
+        self.entry.backspace()
+    }
+    pub fn entry_clear(&mut self) {
+        if let Some(secure) = &mut self.secure_entry {
+            secure.clear();
+        }
+        self.entry.clear();
+    }
+    pub fn entry_set_kind(&mut self, kind: CredentialKind) {
+        if let Some(secure) = &mut self.secure_entry {
+            secure.clear();
+        }
+        self.entry.set_kind(kind);
+    }
+
+    /// Install (or clear) the family-limits gate. `offset_min`
+    /// is the local fixed offset the gate's date/hour are in.
+    /// Installing a gate clears any recorded load error.
+    pub fn set_family_gate(&mut self, gate: Option<FamilyGate>, offset_min: i32) {
+        self.family_gate = gate;
+        self.family_gate_error = None;
+        self.family_offset_min = offset_min;
+    }
+
+    /// Record that an explicitly configured gate file failed
+    /// to load (corrupt/unreadable). Verdicts then fail
+    /// closed as corrupt-state until a gate loads cleanly;
+    /// the child identity inside a corrupt file is unknowable,
+    /// so the block is not scoped to one account.
+    pub fn set_family_gate_load_error(&mut self, error: Option<String>, offset_min: i32) {
+        self.family_gate = None;
+        self.family_gate_error = error;
+        self.family_offset_min = offset_min;
+    }
+
+    pub fn family_gate_error(&self) -> Option<&str> {
+        self.family_gate_error.as_deref()
+    }
+
+    pub fn family_gate(&self) -> Option<&FamilyGate> {
+        self.family_gate.as_ref()
+    }
+
+    /// Gate verdict for the selected user at `now_unix`, or
+    /// `None` when no gate is installed / no user is selected.
+    pub fn family_verdict(&self, now_unix: i64) -> Option<GateVerdict> {
+        if self.family_gate_error.is_some() {
+            return Some(GateVerdict::Blocked(GateDecision::CorruptState));
+        }
+        let gate = self.family_gate.as_ref()?;
+        let user = self.current_user()?;
+        let local = crate::time::civil_from_unix(now_unix, self.family_offset_min);
+        let date = format!("{:04}-{:02}-{:02}", local.year, local.month, local.day);
+        Some(gate.evaluate_at(
+            &user.id,
+            &date,
+            local.hour as u8,
+            now_unix,
+            Some(crabby_auth::family_gate::MAX_FAMILY_GATE_AGE_SECS),
+        ))
+    }
+
+    /// Launch verdict for exactly `app` for the selected
+    /// user. Honest limit: unlocking resumes an existing
+    /// session and launches no app, so this seam has no real
+    /// app identity of its own to thread into `submit` — an
+    /// app-scoped refusal therefore does not block unlock.
+    /// A post-unlock launcher that knows the app it is about
+    /// to start consults this verdict: the snapshot
+    /// passes/refuses only the identity it checked, any
+    /// other app is `UnknownApp` and fails closed for launch.
+    pub fn family_launch_verdict(&self, now_unix: i64, app: &str) -> Option<GateVerdict> {
+        if self.family_gate_error.is_some() {
+            return Some(GateVerdict::Blocked(GateDecision::CorruptState));
+        }
+        let gate = self.family_gate.as_ref()?;
+        let user = self.current_user()?;
+        let local = crate::time::civil_from_unix(now_unix, self.family_offset_min);
+        let date = format!("{:04}-{:02}-{:02}", local.year, local.month, local.day);
+        Some(gate.evaluate_launch_at(
+            &user.id,
+            &date,
+            local.hour as u8,
+            app,
+            now_unix,
+            Some(crabby_auth::family_gate::MAX_FAMILY_GATE_AGE_SECS),
+        ))
+    }
+
+    /// Human reason when launching exactly `app` is refused
+    /// for the selected user (exact refusal, session-level
+    /// block, corrupt state, or unchecked identity).
+    pub fn family_launch_blocked_reason(&self, now_unix: i64, app: &str) -> Option<&'static str> {
+        self.family_launch_verdict(now_unix, app)
+            .filter(|v| v.blocks_launch())
+            .and_then(|v| v.reason())
+    }
+
+    /// Human reason when family limits currently refuse the
+    /// selected user, for the announcement/status line.
+    pub fn family_blocked_reason(&self, now_unix: i64) -> Option<&'static str> {
+        self.family_verdict(now_unix)
+            .filter(|v| v.blocks_login())
+            .and_then(|v| v.reason())
     }
 
     pub fn current_user(&self) -> Option<&UserAccount> {
@@ -455,7 +838,7 @@ impl LockController {
             return false;
         }
         self.selected = index;
-        self.entry.clear();
+        self.entry_clear();
         self.phase = LockPhase::Locked;
         if let Some(u) = self.current_user() {
             self.announcement = format!("Locked. Signing in as {}.", u.display_name);
@@ -510,18 +893,83 @@ impl LockController {
         }
     }
 
+    /// Length-only submit (demo / unavailable stubs). Refused
+    /// when the secure buffer is enabled: a real secret must only
+    /// ever go through [`Self::submit_secure`].
     pub fn submit(&mut self, auth: &mut dyn Authenticator, now_unix: i64) -> SubmitResult {
+        if self.secure_entry.is_some() {
+            self.entry_clear();
+            self.announcement =
+                "Unlock unavailable: secure entry requires the secure backend.".into();
+            return SubmitResult::BackendUnavailable;
+        }
+        self.submit_with(now_unix, false, |ctx, _secret| auth.verify(ctx))
+    }
+
+    /// Secure submit for a real backend. The secret is borrowed
+    /// by the authenticator for this call only and wiped on every
+    /// outcome. Without the secure buffer enabled this fails
+    /// closed rather than verifying a length.
+    pub fn submit_secure(
+        &mut self,
+        auth: &mut dyn SecureAuthenticator,
+        now_unix: i64,
+    ) -> SubmitResult {
+        if self.secure_entry.is_none() {
+            self.entry_clear();
+            self.announcement = "Unlock unavailable: secure entry is not enabled.".into();
+            return SubmitResult::BackendUnavailable;
+        }
+        // Mirror/secure desync must fail closed: never hand the
+        // backend a secret whose length disagrees with the
+        // submittable entry the context claims.
+        let secure_len = self
+            .secure_entry
+            .as_ref()
+            .map(|e| e.char_len())
+            .unwrap_or(0);
+        if secure_len != self.entry.len()
+            || secure_len < self.entry.kind.min_len()
+            || secure_len > self.entry.kind.max_len()
+        {
+            self.entry_clear();
+            self.announcement = "Unlock unavailable: entry state is inconsistent.".into();
+            return SubmitResult::BackendUnavailable;
+        }
+        self.submit_with(now_unix, true, |ctx, secret| {
+            auth.verify_secure(ctx, secret.unwrap_or(&[]))
+        })
+    }
+
+    fn submit_with<F: FnOnce(&AuthContext<'_>, Option<&[u8]>) -> AuthOutcome>(
+        &mut self,
+        now_unix: i64,
+        real_backend: bool,
+        verify: F,
+    ) -> SubmitResult {
         let Some(user_id) = self.current_user().map(|u| u.id.clone()) else {
+            // Nothing may stay entered with nobody to submit to.
+            self.entry_clear();
             return SubmitResult::NoUserSelected;
         };
-        if self.phase == LockPhase::UnlockedDemo {
-            self.entry.clear();
+        if self.phase != LockPhase::Locked {
+            self.entry_clear();
             return SubmitResult::AlreadyUnlockedDemo;
+        }
+        // Family limits refuse before lockout/authenticator:
+        // not a wrong credential, so no penalty, and the entry
+        // is cleared rather than left sitting in the field.
+        if let Some(reason) = self.family_blocked_reason(now_unix) {
+            self.entry_clear();
+            self.announcement = format!("{reason} This preview does not lock your session.");
+            return SubmitResult::FamilyBlocked { reason };
         }
         let remaining = self.lockout_state(&user_id).remaining_secs(now_unix);
         if remaining > 0 {
             // Refused before verification: does not extend lockout
-            // and does not consume an attempt.
+            // and does not consume an attempt. A credential typed
+            // during lockout must not sit in the field either.
+            self.entry_clear();
             self.announcement = format!(
                 "Too many attempts. Try again in {}.",
                 crate::time::format_countdown(remaining)
@@ -534,21 +982,32 @@ impl LockController {
             self.announcement = format!("Enter at least {} characters.", self.entry.kind.min_len());
             return SubmitResult::EntryTooShort;
         }
-        let outcome = auth.verify(&AuthContext {
+        let ctx = AuthContext {
             user_id: &user_id,
             session_id: None,
             kind: self.entry.kind,
             entry_len: self.entry.len(),
-        });
-        // The entry is cleared on every submit path.
-        self.entry.clear();
+        };
+        let secret = self.secure_entry.as_ref().map(|e| e.as_bytes());
+        let outcome = verify(&ctx, secret);
+        // The entry (and any secret) is cleared/wiped on every
+        // submit path that reached verification.
+        self.entry_clear();
         match outcome {
             AuthOutcome::Accepted => {
                 self.lockout_mut(&user_id).record_success();
-                self.phase = LockPhase::UnlockedDemo;
-                self.announcement =
-                    "Demo unlock accepted. This preview does not lock your session.".into();
-                SubmitResult::AcceptedDemo
+                if real_backend {
+                    self.phase = LockPhase::UnlockedVerified;
+                    self.announcement =
+                        "Verified by the system helper. This window did not lock your session."
+                            .into();
+                    SubmitResult::Accepted
+                } else {
+                    self.phase = LockPhase::UnlockedDemo;
+                    self.announcement =
+                        "Demo unlock accepted. This preview does not lock your session.".into();
+                    SubmitResult::AcceptedDemo
+                }
             }
             AuthOutcome::Rejected => {
                 let policy = self.policy;
@@ -582,7 +1041,7 @@ impl LockController {
     /// Return to the locked preview (demo flow only).
     pub fn relock(&mut self) {
         self.phase = LockPhase::Locked;
-        self.entry.clear();
+        self.entry_clear();
         self.announcement = "Locked. Enter your PIN or password.".into();
     }
 }
@@ -974,9 +1433,10 @@ mod tests {
             state: PlaybackState::Playing,
             position_secs: 80,
             duration_secs: 214,
-            volume: 60,
+            volume: Some(60),
             can_next: true,
             can_previous: true,
+            can_play_pause: true,
         };
         m.tick(10);
         assert_eq!(m.position_secs, 90);
@@ -994,9 +1454,9 @@ mod tests {
         m.can_next = false;
         assert!(!m.next());
         m.set_volume(250);
-        assert_eq!(m.volume, 100);
+        assert_eq!(m.volume, Some(100));
         m.set_volume(-5);
-        assert_eq!(m.volume, 0);
+        assert_eq!(m.volume, Some(0));
         assert_eq!(format_media_time(204), "3:24");
         assert_eq!(format_media_time(3723), "1:02:03");
     }
@@ -1010,13 +1470,17 @@ mod tests {
         assert!(!BatteryStatus::new(15, BatteryState::Charging, None).is_low());
         assert_eq!(
             BatteryStatus::new(150, BatteryState::Full, None).percent,
-            100,
+            Some(100),
             "percent clamps"
         );
+        assert_eq!(BatteryStatus::no_battery().percent, None);
         assert_eq!(
-            BatteryStatus::new(0, BatteryState::NoBattery, None).label(),
-            "AC power"
+            BatteryStatus::new(82, BatteryState::NoBattery, None).percent,
+            None,
+            "no battery never carries a percentage"
         );
+        assert_eq!(BatteryStatus::no_battery().label(), "No battery · AC power");
+        assert_eq!(BatteryStatus::unknown().label(), "Battery unknown");
         let net = NetworkStatus {
             kind: NetworkKind::Wifi,
             ssid: Some("HomeNet".into()),
@@ -1179,9 +1643,10 @@ mod shell_depth_tests {
             state: PlaybackState::Playing,
             position_secs: i64::MAX - 1,
             duration_secs: i64::MAX,
-            volume: 50,
+            volume: Some(50),
             can_next: false,
             can_previous: false,
+            can_play_pause: true,
         };
         m.tick(100);
         assert_eq!(m.state, PlaybackState::Paused);
@@ -1258,5 +1723,379 @@ mod shell_depth_tests {
         );
         let mut empty = LockController::new(vec![], CredentialKind::Pin);
         assert_eq!(empty.submit(&mut demo, 1_000), SubmitResult::NoUserSelected);
+    }
+}
+
+#[cfg(test)]
+mod family_gate_tests {
+    use super::*;
+
+    // now = 0 at offset 0 is 1970-01-01 hour 0.
+    fn gate(child: &str, date: &str, hour: u8, decision: &str, rest: &str) -> FamilyGate {
+        parse_family_gate(&format!(
+            "crabby-family-gate 1\nchild\t{child}\ndate\t{date}\nhour\t{hour}\n\
+             decision\t{decision}\n{rest}"
+        ))
+        .unwrap()
+    }
+
+    fn fresh(decision: &str, rest: &str) -> FamilyGate {
+        gate("roshan", "1970-01-01", 0, decision, rest)
+    }
+
+    struct PanicAuth;
+    impl Authenticator for PanicAuth {
+        fn verify(&mut self, _ctx: &AuthContext<'_>) -> AuthOutcome {
+            panic!("authenticator must not be consulted when family-blocked")
+        }
+        fn backend_label(&self) -> &'static str {
+            "panic"
+        }
+    }
+
+    fn controller_with(gate: Option<FamilyGate>) -> LockController {
+        let users = vec![
+            UserAccount::new("roshan", "Roshan Kumar Singh", "Signed in", true),
+            UserAccount::new("guest", "Guest", "Not signed in", false),
+        ];
+        let mut c = LockController::new(users, CredentialKind::Pin);
+        c.set_family_gate(gate, 0);
+        for d in "1234".chars() {
+            c.entry.push(d);
+        }
+        c
+    }
+
+    #[test]
+    fn blocked_refuses_with_reason_and_no_penalty() {
+        for (decision, rest, needle) in [
+            (
+                "bedtime",
+                "remaining-mins\tnone\ncategory\tnone\n",
+                "bedtime",
+            ),
+            (
+                "screen-time-exhausted",
+                "remaining-mins\tnone\ncategory\tnone\n",
+                "Screen time",
+            ),
+            (
+                "category-blocked",
+                "remaining-mins\tnone\ncategory\tgames\n",
+                "category",
+            ),
+        ] {
+            let mut c = controller_with(Some(fresh(decision, rest)));
+            let reason = c.family_blocked_reason(0).expect("blocked state exposed");
+            assert!(reason.contains(needle), "{reason}");
+            let result = c.submit(&mut PanicAuth, 0);
+            assert_eq!(result, SubmitResult::FamilyBlocked { reason });
+            assert!(c.announcement.contains(needle));
+            assert!(c.announcement.contains("does not lock your session"));
+            assert_eq!(c.entry.len(), 0, "entry cleared");
+            assert_eq!(c.current_lockout().consecutive_failures, 0, "no penalty");
+            assert_eq!(c.phase, LockPhase::Locked);
+        }
+    }
+
+    #[test]
+    fn stale_blocking_fails_closed() {
+        let stale = gate(
+            "roshan",
+            "1969-12-31",
+            23,
+            "bedtime",
+            "remaining-mins\tnone\ncategory\tnone\n",
+        );
+        let mut c = controller_with(Some(stale));
+        assert!(matches!(
+            c.submit(&mut PanicAuth, 0),
+            SubmitResult::FamilyBlocked { .. }
+        ));
+    }
+
+    #[test]
+    fn allowed_stale_allowed_no_gate_and_other_child_unchanged() {
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        for rest in [
+            "remaining-mins\t30\ncategory\tnone\n",
+            "remaining-mins\tnone\ncategory\tnone\n",
+        ] {
+            let mut c = controller_with(Some(fresh("allowed", rest)));
+            assert_eq!(c.family_blocked_reason(0), None);
+            assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+        }
+        let stale = gate(
+            "roshan",
+            "1969-12-31",
+            23,
+            "allowed",
+            "remaining-mins\t30\ncategory\tnone\n",
+        );
+        let mut c = controller_with(Some(stale));
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+        let mut c = controller_with(None);
+        assert_eq!(c.family_verdict(0), None);
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+        let other = gate(
+            "guest",
+            "1970-01-01",
+            0,
+            "bedtime",
+            "remaining-mins\tnone\ncategory\tnone\n",
+        );
+        let mut c = controller_with(Some(other));
+        assert_eq!(c.family_verdict(0), Some(GateVerdict::NoProfile));
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+        let mut c = controller_with(Some(fresh(
+            "no-profile",
+            "remaining-mins\tnone\ncategory\tnone\n",
+        )));
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+    }
+
+    #[test]
+    fn switching_user_leaves_the_block_behind() {
+        let mut c = controller_with(Some(fresh(
+            "bedtime",
+            "remaining-mins\tnone\ncategory\tnone\n",
+        )));
+        assert!(c.family_blocked_reason(0).is_some());
+        assert!(c.select_user(1)); // guest, not the gated child
+        assert_eq!(c.family_blocked_reason(0), None);
+        for d in "1234".chars() {
+            c.entry.push(d);
+        }
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+    }
+    fn v3_gate(decision: &str, app: &str) -> FamilyGate {
+        parse_family_gate(&format!(
+            "crabby-family-gate 3\nchild\troshan\ndate\t1970-01-01\nhour\t0\n\
+             decision\t{decision}\nremaining-mins\tnone\ncategory\tnone\n\
+             app\t{app}\nwriter-pid\t4242\nupdated-epoch-secs\t0\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn app_identity_threads_through_lock_seam_without_overblocking_unlock() {
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        // Allowed checked app passes; unchecked fails closed
+        // for launch only.
+        let mut c = controller_with(Some(v3_gate("allowed", "Paint")));
+        assert!(matches!(
+            c.family_launch_verdict(0, "Paint"),
+            Some(GateVerdict::Allowed { .. })
+        ));
+        assert_eq!(
+            c.family_launch_verdict(0, "Browser"),
+            Some(GateVerdict::UnknownApp)
+        );
+        assert!(c.family_launch_blocked_reason(0, "Browser").is_some());
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+
+        // Unlock launches no app, so an app-scoped refusal
+        // does not block it; the exact launch verdict is
+        // still refused for a post-unlock launcher.
+        let mut c = controller_with(Some(v3_gate("app-not-allowed", "Browser")));
+        assert_eq!(
+            c.family_launch_verdict(0, "Browser"),
+            Some(GateVerdict::AppNotAllowed)
+        );
+        assert_eq!(c.family_blocked_reason(0), None);
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+
+        // Corrupt-state gate and a failed gate load both fail
+        // closed for unlock and launch.
+        let mut c = controller_with(Some(v3_gate("corrupt-state", "Paint")));
+        assert!(c
+            .family_blocked_reason(0)
+            .unwrap()
+            .contains("could not be read"));
+        assert!(matches!(
+            c.submit(&mut PanicAuth, 0),
+            SubmitResult::FamilyBlocked { .. }
+        ));
+        let mut c = controller_with(None);
+        c.set_family_gate_load_error(Some("bad header".into()), 0);
+        assert_eq!(
+            c.family_verdict(0),
+            Some(GateVerdict::Blocked(GateDecision::CorruptState))
+        );
+        assert_eq!(
+            c.family_launch_verdict(0, "Paint"),
+            Some(GateVerdict::Blocked(GateDecision::CorruptState))
+        );
+        assert!(matches!(
+            c.submit(&mut PanicAuth, 0),
+            SubmitResult::FamilyBlocked { .. }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod hostile_submit_tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_leaks_notification_content_or_ssid() {
+        let n = LockNotification {
+            id: 7,
+            app: "Messages".into(),
+            title: "Your code is 123456".into(),
+            body: "secret-body-123456".into(),
+            at_unix: 0,
+            sensitive: true,
+        };
+        let dbg = format!("{n:?}");
+        assert!(!dbg.contains("123456"), "sensitive content in Debug: {dbg}");
+        let net = NetworkStatus {
+            kind: NetworkKind::Wifi,
+            ssid: Some("HomeNetSecret".into()),
+            signal_bars: 3,
+            vpn_active: false,
+        };
+        assert!(!format!("{net:?}").contains("HomeNetSecret"));
+    }
+
+    #[test]
+    fn locked_out_and_no_user_submits_clear_entry() {
+        let users = vec![UserAccount::new("a", "A", "signed in", true)];
+        let mut c = LockController::new(users, CredentialKind::Pin);
+        let mut reject = DemoAuthenticator::new(true, "demo");
+        for i in 0..4 {
+            for d in "1234".chars() {
+                c.entry.push(d);
+            }
+            c.submit(&mut reject, 1_000 + i);
+        }
+        for d in "1234".chars() {
+            c.entry.push(d);
+        }
+        assert!(matches!(
+            c.submit(&mut reject, 1_004),
+            SubmitResult::LockedOut { .. }
+        ));
+        assert_eq!(c.entry.len(), 0, "locked-out submit clears the entry");
+        let mut empty = LockController::new(vec![], CredentialKind::Pin);
+        for d in "1234".chars() {
+            empty.entry.push(d);
+        }
+        assert_eq!(
+            empty.submit(&mut reject, 1_000),
+            SubmitResult::NoUserSelected
+        );
+        assert_eq!(empty.entry.len(), 0);
+    }
+
+    #[test]
+    fn secure_entry_wipe_cap_and_controller_routing() {
+        let mut e = SecureEntry::new();
+        for c in "hunter2".chars() {
+            assert!(e.push(CredentialKind::Password, c));
+        }
+        assert_eq!(e.char_len(), 7);
+        assert!(!format!("{e:?}").contains("hunter"));
+        assert!(e.backspace());
+        assert!(e.spare_is_zeroed(), "backspace wipes popped bytes");
+        e.clear();
+        assert!(e.is_empty() && e.spare_is_zeroed());
+        // PIN class + cap.
+        let mut pin = SecureEntry::new();
+        assert!(!pin.push(CredentialKind::Pin, 'a'));
+        for _ in 0..12 {
+            assert!(pin.push(CredentialKind::Pin, '1'));
+        }
+        assert!(!pin.push(CredentialKind::Pin, '1'), "cap enforced");
+
+        // Controller: characters only enter the buffer when
+        // secure mode is enabled; length mirror stays in sync;
+        // switch/kind/submit wipe.
+        struct Accept;
+        impl SecureAuthenticator for Accept {
+            fn verify_secure(&mut self, _ctx: &AuthContext<'_>, secret: &[u8]) -> AuthOutcome {
+                assert_eq!(secret, b"hunter2");
+                AuthOutcome::Accepted
+            }
+            fn backend_label(&self) -> &'static str {
+                "test"
+            }
+        }
+        let users = vec![
+            UserAccount::new("a", "A", "", true),
+            UserAccount::new("b", "B", "", false),
+        ];
+        let mut c = LockController::new(users, CredentialKind::Password);
+        assert!(!c.secure_entry_enabled());
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push(ch));
+        }
+        assert_eq!(c.entry.len(), 7);
+        // Length-only submit refuses and wipes in secure mode.
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::BackendUnavailable);
+        assert_eq!(c.entry.len(), 0);
+        for ch in "hunter2".chars() {
+            c.entry_push(ch);
+        }
+        assert!(c.select_user(1), "switch wipes the buffer");
+        assert_eq!(c.entry.len(), 0);
+        assert!(c.select_user(0));
+        for ch in "hunter2".chars() {
+            c.entry_push(ch);
+        }
+        assert_eq!(c.submit_secure(&mut Accept, 0), SubmitResult::Accepted);
+        assert_eq!(c.phase, LockPhase::UnlockedVerified);
+        assert_eq!(c.entry.len(), 0);
+    }
+
+    #[test]
+    fn proof5_preview_debug_redacts_and_secure_desync_fails_closed() {
+        let preview = preview_notification(
+            &LockNotification {
+                id: 1,
+                app: "Mail".into(),
+                title: "code 123456".into(),
+                body: "secret body".into(),
+                at_unix: 0,
+                sensitive: false,
+            },
+            NotificationPrivacy::ShowAll,
+        );
+        let debug = format!("{preview:?}");
+        assert!(
+            !debug.contains("123456") && !debug.contains("secret body"),
+            "{debug}"
+        );
+        // Mirror says submittable, secure buffer is empty (desync):
+        // the backend must never be handed an empty secret as ready.
+        struct AcceptEmpty;
+        impl SecureAuthenticator for AcceptEmpty {
+            fn verify_secure(&mut self, _ctx: &AuthContext<'_>, secret: &[u8]) -> AuthOutcome {
+                if secret.is_empty() {
+                    AuthOutcome::Accepted
+                } else {
+                    AuthOutcome::Rejected
+                }
+            }
+            fn backend_label(&self) -> &'static str {
+                "test"
+            }
+        }
+        let mut c = LockController::new(
+            vec![UserAccount::new("roshan", "Roshan", "", true)],
+            CredentialKind::Password,
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            c.entry.push(ch);
+        }
+        assert_eq!(
+            c.submit_secure(&mut AcceptEmpty, 0),
+            SubmitResult::BackendUnavailable
+        );
+        assert_ne!(c.phase, LockPhase::UnlockedVerified);
     }
 }

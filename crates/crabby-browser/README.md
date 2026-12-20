@@ -184,8 +184,36 @@ Real today:
   engine (`src/regex.rs`; literals, `RegExp`, named groups
   with `match.groups`/`$<name>`/`\k<name>`, lookahead and
   lookbehind, string
-  match/replace/split/search, ReDoS step cap), and
-  **async/await** over the synchronous drain. Bounded by
+  match/replace/split/search, ReDoS step cap, group-nesting
+  and matcher-frame caps; char/class/literal repeats scan
+  iteratively over long text), and
+  **async/await** over the synchronous drain. Byte/text web
+  APIs (`src/webapi.rs` pure rules + `js.rs` wiring):
+  `atob`/`btoa` (WHATWG forgiving base64, Latin-1 checks),
+  `TextEncoder`/`encodeInto` and `TextDecoder` (utf-8,
+  utf-16le/be and windows-1252 labels, BOM handling,
+  `fatal`, streaming decode holding truncated sequences;
+  other labels throw `RangeError`), `ArrayBuffer` plus all
+  nine numeric typed arrays (shared-buffer views, wrap/
+  clamp/float conversion, `set`/`subarray`/`slice`/`fill`/
+  sort/map/filter/reduce/iterators, `from`/`of`) and
+  `DataView` (both endiannesses, bounds-checked), `Blob`/
+  `File` (parts, type normalization, `slice`/`text()`/
+  `arrayBuffer()`/`bytes()`; real fetch bodies with the
+  blob type as Content-Type; `Response.arrayBuffer()`/
+  `blob()`/`bytes()`), `AbortController`/`AbortSignal`
+  (`abort`/`timeout`/`any`, listeners, `throwIfAborted`;
+  fetch rejects pre-aborted signals with the reason),
+  `DOMException` with legacy codes, `structuredClone`
+  (cycles, Map/Set, views, Blob), `crypto.getRandomValues`
+  (OS randomness, 65,536-byte quota), `crypto.randomUUID`
+  and `crypto.subtle.digest` (SHA-256 only),
+  `history.pushState`/`replaceState`/`state` (same-origin
+  checked, location really updates; back/forward stay
+  shell-owned), `getComputedStyle` (inline style plus
+  defaults; full cascade not exposed yet), `performance.now`,
+  and Event/CustomEvent/Mouse/Keyboard/Pointer/Input/Focus
+  constructors honouring their init dicts. Bounded by
   step/depth/size caps. Architecture and limits:
   `JS_ARCHITECTURE.md`.
 - **SVG images** decode via the render crate's own rasterizer
@@ -233,7 +261,7 @@ Real today:
   the bottom margin edge, `contain` is not parsed (so it
   cannot disable body propagation), and `scrollTop` etc.
   are not exposed to JS yet.
-- **Service workers** (Leap-17/18, `src/service_worker.rs` +
+- **Service workers** (Leap-17/18/19, `src/service_worker.rs` +
   `src/js.rs`): wired in secure contexts (https, localhost
   http) -- `navigator.serviceWorker.register/getRegistration(s)/
   ready/controller`, script fetch with interception bypass,
@@ -257,17 +285,37 @@ Real today:
   `new Response()`/`new Request()` constructors included.
   Leap-18 adds live clients (`clients.matchAll/get/claim`,
   `controllerchange`), `postMessage` both ways (bounded
-  mailbox, JSON-shaped clone subset), background-sync tags
-  (persisted, dispatched on the next online opportunity),
-  navigation preload (persisted; preload response serves
-  when the worker does not respondWith), a retained killable
-  worker realm (top-level state survives between events),
-  agent-facade registration listing behind the history grant
-  plus a confirmed unregister verb, and the `--page sw`
-  screenshot fixture. Limits: dispatch is synchronous on the
-  calling thread (a worker thread needs a `Send` JS value
-  model), and push/periodic-sync/notifications are absent
-  so pages feature-detect. See `SERVICE_WORKER.md`.
+  mailbox), background-sync tags (persisted, dispatched on
+  the next online opportunity), navigation preload
+  (persisted; preload response serves when the worker does
+  not respondWith), a retained killable worker realm
+  (top-level state survives between events), agent-facade
+  registration listing behind the history grant plus a
+  confirmed unregister verb, and the `--page sw` screenshot
+  fixture. Leap-19 adds `MessageChannel`/`MessagePort`
+  (entangled ports, `start()`/`close()`, `onmessage`
+  implicit start, transfer neutering/validation) in page
+  and worker realms, transferred ports in both SW
+  `postMessage` directions (`event.ports`), worker
+  `statechange` + registration `updatefound` firing over
+  identity-cached facades (live `state`/`controller`,
+  canonical update pattern, skipWaiting promotion
+  dispatching `activate`), container
+  `onmessage`/`oncontrollerchange`, and one
+  structured-clone core shared by `structuredClone`,
+  `BroadcastChannel` (same-origin, page/worker) and
+  `window.postMessage` (origin-checked): payloads travel
+  as the owned `Send` clone graph in `src/message_clone.rs`
+  (cycles/shared identity, `undefined`/`NaN`/`-0`,
+  `Map`/`Set`/`Date`/`RegExp` preserved; functions/host
+  objects are `DataCloneError`), delivered realm-correctly
+  at the synchronous drain/checkpoints. Limits: dispatch
+  is synchronous on the calling thread (the clone graph is
+  `Send`, the interpreter value model is not yet -- that
+  is the remaining worker-thread prerequisite), message
+  queues/tasks are bounded, and push/periodic-sync/
+  notifications are absent so pages feature-detect. See
+  `SERVICE_WORKER.md`.
 - Reader fallback from the loaded page's DOM (drops
   script/style/nav/header/footer/aside/form and `display:none`
   subtrees); sample article only when no page is loaded, labeled.
@@ -350,7 +398,8 @@ fields/import maps; destructuring, spread and rest/default
 parameters are in; see `JS_ARCHITECTURE.md`); WOFF2
 webfonts need Brotli and `local()` faces are unresolved
 (`WEBFONTS.md`); service workers run synchronously with live clients,
-postMessage, background sync and navigation preload but no
+postMessage/MessageChannel ports, statechange/updatefound,
+background sync and navigation preload but no
 push/periodic-sync (`SERVICE_WORKER.md`);
 SVG is a static subset (no
 text/filters); flex/grid are subsets (no baseline alignment,
@@ -359,6 +408,35 @@ sizing -- shrink-to-fit is estimated); floats/positioning are subsets
 (floats as block-container children, sticky without a scroll
 offset, fixed boxes scroll with the document, percentage
 relative top/bottom against container width, no transforms;
+CSS `animation`/`transition` specs and `@keyframes` parse
+into computed style with a tested sampler core
+(`src/css_anim.rs`), and the Leap-21 paint-loop clock
+(`src/anim_clock.rs`) drives them: the shell ticks a
+retained runtime before each page layout, sampled values
+(width/height/margin/padding/offsets/font-size/opacity/
+color/background/border/gap/flex-grow/z-index) reflow and
+repaint per frame at a 16ms cadence while anything is
+active, transitions trigger on computed-value changes
+(including spec reversing), and
+`animationstart`/`animationiteration`/`animationend`/
+`animationcancel` + `transitionrun`/`transitionstart`/
+`transitionend`/`transitioncancel` dispatch into the page
+realm with `animationName`/`propertyName`/`elapsedTime`
+(`--page cssanim` fixture; pin a frame for screenshot QA
+with `CRABBY_BROWSER_ANIM_MS`); the Web Animations API
+(Leap-22, `src/web_anim.rs`) runs on the same clock:
+`element.animate()` (array and property-indexed keyframes,
+offset distribution, composite add/accumulate),
+`Animation`/`KeyframeEffect` constructors,
+`document.timeline`, `getAnimations()`, play/pause/cancel/
+finish/reverse/seek/playback-rate, `commitStyles()`/
+`persist()` with replaceable-animation auto-removal, and
+finish/cancel events plus `finished`/`ready` promises
+dispatch into the page realm, compositing between CSS
+animations and CSS transitions (`--page webanim` fixture;
+play/pause apply immediately so `pending` is false, CSS
+animations are not yet reflected in `getAnimations()`, no
+scroll/view timelines or pseudo-element targets);
 dynamic pseudo-classes like `:hover` never match a static
 render; `::before`/`::after` generate string/`attr()` content
 in block and inline flow, counters/`url()` content is not
@@ -423,7 +501,11 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/netstate.rs` -- cookie jar + HTTP cache.
 - `src/forms.rs` -- form model, encoding, submission.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
-- `src/regex.rs` -- own backtracking regex engine (step-capped).
+- `src/webapi.rs` -- pure byte/text web-platform rules
+  (base64, encoding, typed arrays, Blob, DOMException,
+  UUID/random) behind the JS globals.
+- `src/regex.rs` -- own backtracking regex engine (step-,
+  nesting- and frame-capped; iterative simple repeats).
 - `src/webfonts.rs` -- `@font-face` parsing/matching, WOFF
   decode, loaded-face model.
 - `WEBFONTS.md` -- webfont design + remaining WOFF2 decision.

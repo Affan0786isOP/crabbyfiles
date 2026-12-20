@@ -36,8 +36,17 @@
 //! an unconfigured account still shows the labeled demo
 //! mailbox, never a fake "connected". HTML-only bodies render as
 //! safe extracted text (no scripts, images, or link following).
+//!
+//! Real-server proof is still owed and is not claimed here:
+//! the IMAP/SMTP/WKD/keyserver paths are exercised against
+//! scripted transports and local fixtures, not against a
+//! live provider account. Until a real account sync, send,
+//! and key lookup are run end to end, treat server behaviour
+//! (provider quirks, OAuth consent, rate limits) as
+//! unverified, however green the unit tests are.
 
 pub mod protocol;
+pub mod sasl;
 pub use protocol::{
     apply_mailbox_events, attachment_refetch_blocker, compact_uid_set, drain_queue,
     format_imap_internal_date, imap_label, is_valid_smtp_address, needs_smtputf8, parse_imap_label,
@@ -53,6 +62,7 @@ pub use protocol::{
     SmtpReceipt, SmtpSendOptions, SyncReport, Transport, IDLE_REISSUE_SECS,
     MAX_REFETCH_ATTACHMENT_BYTES,
 };
+pub use sasl::SaslMechanism;
 
 pub mod keychain;
 pub mod oauth;
@@ -70,11 +80,11 @@ pub use keychain::{
 pub use wiring::{
     account_is_configured, append_sent_with_client, apply_oauth_account,
     attachment_refetch_error_label, attempt_pending_appends, complete_oauth_sign_in,
-    enqueue_pending_appends, idle_round, is_valid_host, message_id_of_raw,
-    perform_cycle_auth_with_clients, perform_cycle_with_clients, perform_live_attachment_refetch,
-    perform_live_cycle, perform_live_cycle_auth, run_idle_session, upload_drafts_with_client,
-    AccountSetupForm, CredentialSourceKind, CycleOutcome, IdleAction, IdleSessionOutcome,
-    IdleState, IdleWatch, QueueStatus, SessionVault, SyncPhase, SyncSession,
+    complete_oauth_sign_in_for_scopes, enqueue_pending_appends, idle_round, is_valid_host,
+    message_id_of_raw, perform_cycle_auth_with_clients, perform_cycle_with_clients,
+    perform_live_attachment_refetch, perform_live_cycle, perform_live_cycle_auth, run_idle_session,
+    upload_drafts_with_client, AccountSetupForm, CredentialSourceKind, CycleOutcome, IdleAction,
+    IdleSessionOutcome, IdleState, IdleWatch, QueueStatus, SessionVault, SyncPhase, SyncSession,
     IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV, POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
 };
 
@@ -111,6 +121,66 @@ pub use sieve::{
     VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
+pub mod trust_reporting;
+pub use trust_reporting::{
+    mta_sts_mx_matches, mta_sts_policy_url, parse_bimi_record, parse_mta_sts_policy,
+    parse_mta_sts_txt, parse_tls_rpt_record, plan_bimi_display, plan_mta_sts_delivery,
+    summarize_tls_rpt_report, trust_posture_lines, BimiDisplayPlan, BimiRecord, MtaStsDecision,
+    MtaStsMode, MtaStsPolicy, MtaStsTxtRecord, TlsRptRecord, TlsRptSummary, MAX_MTA_STS_MAX_AGE,
+    MAX_MTA_STS_MX_PATTERNS, MAX_TLS_RPT_ENDPOINTS, MAX_TRUST_RECORD_BYTES,
+};
+pub mod arc;
+pub mod jmap;
+pub use arc::{
+    arc_summary, parse_arc_header_block, parse_arc_headers, plan_arc_seal, plan_arc_trust,
+    validate_arc_chain, ArcAuthResults, ArcChain, ArcError, ArcIssue, ArcMessageSignature,
+    ArcResult, ArcSeal, ArcSealPlan, ArcSet, ArcTrust, ArcValidation, ArcVerdict, ChainValidation,
+    MAX_ARC_HEADERS, MAX_ARC_HEADER_BYTES, MAX_ARC_INSTANCES, MAX_ARC_METHODS,
+};
+pub use jmap::{
+    build_request, expand_download_url, expand_event_source_url, expand_upload_url,
+    flags_from_keywords, keywords_from_flags, local_folder_for_role, negotiate, parse_changes,
+    parse_email_summary, parse_identity, parse_mailbox, parse_response, parse_search_snippet,
+    parse_session, parse_set_result, parse_state_change, parse_thread, plan_changes,
+    plan_email_patch, plan_email_query, plan_get, plan_push_subscription, plan_search_snippets,
+    plan_set, plan_submission, plan_sync_round, plan_upload, plan_vacation, result_reference,
+    validate_creation_id, validate_email_filter, validate_id, validate_keyword, Changes,
+    CoreLimits, JmapAccount, JmapEmailSummary, JmapError, JmapIdentity, JmapMailbox, JmapResult,
+    JmapThread, MethodCall, MethodResponse, Negotiation, Response, SearchSnippet, Session,
+    SetResult, StateChange, SyncStep, UploadPlan, CAP_CORE, CAP_MAIL, CAP_SUBMISSION, CAP_VACATION,
+    MAX_JMAP_BYTES,
+};
+pub mod dsn;
+pub use dsn::{
+    parse_delivery_status, parse_disposition_notification, plan_dsn_follow_up, DeliveryStatus,
+    DispositionKind, DispositionNotification, DsnAction, DsnError, DsnPlan, DsnRecipient,
+    DsnResult, EnhancedStatus, FollowUp as DsnFollowUp, RecipientPlan, StatusClass, MAX_DSN_BYTES,
+    MAX_DSN_FIELD_BYTES, MAX_DSN_RECIPIENTS,
+};
+pub mod carddav;
+pub use carddav::{
+    addressbook_home_request, apply_remote_cards, card_content_hash, collection_list_request,
+    contact_content_hash, delete_request, href_for_uid, href_in_collection, multiget_request,
+    parse_card_listing, parse_discovery, plan_carddav_sync, principal_discovery_request,
+    put_new_request, put_update_request, query_request, sync_collection_request,
+    ApplyReport as CardDavApplyReport, CardDavAction, CardDavActionKind, CardDavError, CardDavPlan,
+    CardDavPlanOptions, CardDavResult, CardDavState, CardListing, CollectionInfo, DavRequest,
+    Discovery as CardDavDiscovery, RemoteCard, SyncEntry as CardDavSyncEntry, MAX_CARDDAV_BYTES,
+    MAX_CARDDAV_RESOURCES,
+};
+pub mod carddav_transport;
+pub use carddav_transport::{
+    CardDavSession, CardDavSyncModel, CardDavSyncRow, DavAuth, DavEndpoint, DavResponse, DavResult,
+    DavTransportError, SyncRoundReport as CardDavSyncRoundReport,
+};
+pub mod contacts;
+pub use contacts::{
+    autocomplete, history_counts, import_contacts, normalize_email, parse_contacts_csv,
+    parse_vcards, plausible_email, suggest_contacts, write_contacts_csv, write_vcards, AddressBook,
+    AutocompleteHit, Contact, ContactEmail, ContactError, ContactGroup, ContactImportReport,
+    ContactPhone, ContactSuggestion, EmailKind, MAX_AUTOCOMPLETE, MAX_CONTACTS,
+    MAX_EMAILS_PER_CONTACT, MAX_GROUPS, MAX_PHONES_PER_CONTACT, MAX_SUGGESTIONS,
+};
 pub mod conversation;
 pub mod deferral;
 pub use deferral::{
@@ -138,6 +208,7 @@ pub use retention::{
     MAX_RETENTION_MESSAGES, MAX_RETENTION_POLICIES, MAX_RETENTION_SUBJECT_CHARS,
 };
 pub mod outbox_planner;
+pub mod quota;
 pub use outbox_planner::{
     backoff_delay_secs, classify_smtp_reply, parse_enhanced_status, plan_outbox,
     plan_recipient_retry, snapshots_from_queue, DrainDecision, FailureClass, OutboxEntrySnapshot,
@@ -146,12 +217,54 @@ pub use outbox_planner::{
     MAX_OUTBOX_AGE_SECS, MAX_OUTBOX_ATTEMPTS, MAX_OUTBOX_ID_BYTES, MAX_OUTBOX_MESSAGE_BYTES,
     MAX_OUTBOX_PLAN_ENTRIES, MAX_OUTBOX_RECIPIENTS,
 };
+pub use quota::{
+    capabilities_offer_quota, parse_quota_response, parse_quota_responses,
+    parse_quotaroot_response, quota_resources_from_capabilities, storage_reclaim_bytes,
+    validate_setquota, MailboxQuota, QuotaBook, QuotaPressure, QuotaResource, QuotaRoot,
+    QuotaSnapshot, MAX_QUOTA_RESOURCES, MAX_QUOTA_ROOTS, MAX_QUOTA_SNAPSHOTS,
+    QUOTA_STALE_AFTER_SECS,
+};
+pub mod itip_queue;
+pub use itip_queue::{
+    handoff_counts, handoff_file_name, parse_itip_handoff, queue_itip_reply, scan_handoff_inbox,
+    serialize_itip_handoff, HandoffEntry, ItipQueueOutcome, ItipQueueRequest, ItipQueueState,
+    ITIP_HANDOFF_VERSION, MAX_HANDOFF_INBOX, MAX_ITIP_HANDOFF_BYTES,
+};
+pub mod openpgp;
+pub mod pgp_surface;
+pub use openpgp::{
+    assess_message, build_autocrypt_header, build_encrypted_mime, build_signed_mime, clearsign,
+    contains_armor, decrypt_encrypted_mime, decrypt_message, encrypt_symmetric, encrypt_to,
+    encrypt_to_bytes, export_public_key, export_secret_key, fingerprint_grouped, generate_key,
+    key_summary, parse_armor, parse_autocrypt_header, parse_keys, parse_packets, parse_pgp_mime,
+    protect_key, revoke_key, sign_detached, sign_inline, unlock_key, verify_clearsigned,
+    verify_detached, verify_signed_mime, AeadMode, ArmorBlock, ArmorKind, AutocryptHeader,
+    DecryptedMessage, EncryptOptions, ImportReport as PgpImportReport, KeyComponent, KeyStatus,
+    KeyTrust, Keyring, MessageSecurity, MessageSecurityKind, MimeSecurity, Packet, PgpCipher,
+    PgpError, PgpHash, PgpKey, PgpResult, PublicMaterial, SigVerdict, SigVerdictKind,
+    Signature as PgpSignature, Subkey, UserId,
+};
+pub use pgp_surface::{
+    build_compose_pgp_mime, build_inner_mime_part, build_key_get_request, effective_trust,
+    encryption_recommendation, fetch_key_lookup, fetch_key_lookup_chain, fingerprint_chunks,
+    harvest_message, harvest_message_fingerprint, harvest_store, harvest_store_watermarked,
+    import_fetched_key, key_rows, key_rows_with_trust, normalize_fingerprint_input,
+    parse_key_http_response, parse_key_https_url, parse_keyserver_index, plan_key_lookup,
+    plan_key_lookup_chain, recipient_trust_warnings, resolve_key_redirect, resolve_recipient_keys,
+    wkd_url, zbase32_encode, AutocryptPeer, AutocryptPeers, AutocryptPreference, ComposePgpMode,
+    EffectiveTrust, EncryptionRecommendation, HarvestAction, HarvestOutcome, HarvestWatermark,
+    HttpsKeyFetchTransport, KeyAction, KeyFetchResponse, KeyFetchTransport, KeyFormMode,
+    KeyFormState, KeyLookupAttempt, KeyLookupFetchReport, KeyLookupPlan, KeyManager, KeyPager,
+    KeyRow, KeyserverIndexEntry, LookupSource, TrustRecord, TrustRecords, VerificationMethod,
+    VerifyCeremony, MAX_AUTOCRYPT_PEERS, MAX_HARVEST_WATERMARK, MAX_KEY_FETCH_BYTES,
+    MAX_KEY_FETCH_REDIRECTS, MAX_TRUST_RECORDS,
+};
 pub mod safety;
 pub use safety::{
     assess_attachment, assess_attachments, assess_link, assess_message_safety, assess_sender,
     build_mdn_draft, extract_links_html, extract_links_text, parse_mdn_request, plan_mdn,
-    AttachmentAssessment, AttachmentKind, AttachmentReport, LinkAssessment, MdnDecision,
-    MdnPlan, MdnPolicy, MessageSafety, RiskLevel, SenderAssessment, MAX_ATTACHMENTS_ASSESSED,
+    AttachmentAssessment, AttachmentKind, AttachmentReport, LinkAssessment, MdnDecision, MdnPlan,
+    MdnPolicy, MessageSafety, RiskLevel, SenderAssessment, MAX_ATTACHMENTS_ASSESSED,
     MAX_BODY_SCAN_BYTES, MAX_LINKS_ASSESSED,
 };
 pub mod search_index;
@@ -1163,6 +1276,15 @@ pub struct Message {
     /// carried no auth headers (local/demo/older-store mail),
     /// which is not a failure and never banners.
     pub authentication: Option<SenderAuthentication>,
+    /// Raw `Autocrypt:` header value (Leap-16), kept verbatim
+    /// (bounded) so peer-key harvesting can run on receipt and
+    /// be re-run later without the original headers. `None`
+    /// when absent; presence alone is not trust — harvesting
+    /// validates addr==From and imports unverified.
+    pub autocrypt: Option<String>,
+    /// Raw `Autocrypt-Gossip:` header values (bounded count),
+    /// for Cc'd peers' keys on encrypted mail.
+    pub autocrypt_gossip: Vec<String>,
 }
 
 impl Message {
@@ -1447,6 +1569,10 @@ pub struct MailStore {
     /// Leap-7: stored vacation auto-reply configuration
     /// (disabled by default; trigger queues Outbox drafts).
     pub vacation: crate::sieve::VacationConfig,
+    /// Leap-15: last server-reported IMAP quota per account/root
+    /// (RFC 2087/9208), refreshed best-effort by the sync cycle.
+    /// Absent in older stores: quota unknown, never assumed ok.
+    pub quota: crate::quota::QuotaBook,
     /// Account shown on launch (multi-account switching).
     /// `None` in older stores: the GUI falls back to the first
     /// configured account, then the first account.
@@ -2087,7 +2213,7 @@ pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
     let day: u32 = toks[0].parse().ok()?;
     let month = MONTHS.iter().position(|m| *m == toks[1])? as u32 + 1;
     let mut year: i64 = toks[2].parse().ok()?;
-    if year < 100 {
+    if (0..100).contains(&year) {
         year += if year < 50 { 2000 } else { 1900 };
     }
     let mut time = toks[3].split(':');
@@ -2098,10 +2224,16 @@ pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
         None => 0,
         Some(z) => {
             let z = *z;
-            if (z.starts_with('+') || z.starts_with('-')) && z.len() == 5 {
+            if (z.starts_with('+') || z.starts_with('-'))
+                && z.len() == 5
+                && z[1..].bytes().all(|b| b.is_ascii_digit())
+            {
                 let sign = if z.starts_with('-') { -1 } else { 1 };
                 let zh: i64 = z[1..3].parse().ok()?;
                 let zm: i64 = z[3..5].parse().ok()?;
+                if zh > 23 || zm > 59 {
+                    return None;
+                }
                 sign * (zh * 3600 + zm * 60)
             } else {
                 match z.to_ascii_uppercase().as_str() {
@@ -2119,7 +2251,25 @@ pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
             }
         }
     };
-    if !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
+    // Full range validation: negative time fields, impossible
+    // days (31 Feb rolling into March), and years outside the
+    // RFC 2822 four-digit form (whose civil arithmetic would
+    // overflow) are refused, not normalised into another date.
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let dim = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if !(0..=9999).contains(&year)
+        || day == 0
+        || day > dim
+        || !(0..=23).contains(&hh)
+        || !(0..=59).contains(&mm)
+        || !(0..=60).contains(&ss)
+    {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86_400 + hh * 3600 + mm * 60 + ss - offset_secs)
@@ -2891,7 +3041,11 @@ fn percent_decode_bytes(value: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&value[i + 1..i + 3], 16) {
+            // get(): "%a\u{e9}" would split a multibyte char.
+            if let Some(v) = value
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
                 out.push(v as char);
                 i += 3;
                 continue;
@@ -3005,6 +3159,8 @@ pub struct ParsedMessage {
     pub list_id: Option<String>,
     pub auto_submitted: Option<AutoSubmitted>,
     pub authentication: Option<SenderAuthentication>,
+    pub autocrypt: Option<String>,
+    pub autocrypt_gossip: Vec<String>,
 }
 
 fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
@@ -3314,6 +3470,18 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         list_id: get_header(&headers, "list-id").map(|v| v.trim().chars().take(1024).collect()),
         auto_submitted: get_header(&headers, "auto-submitted").and_then(AutoSubmitted::parse),
         authentication,
+        // Leap-16: keep the raw Autocrypt header (bounded:
+        // keydata for a normal key is ~1-2 KiB; 16 KiB cap
+        // refuses header-flood abuse) for peer harvesting.
+        autocrypt: get_header(&headers, "autocrypt")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && v.len() <= 16_384),
+        autocrypt_gossip: header_values("autocrypt-gossip")
+            .into_iter()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && v.len() <= 16_384)
+            .take(8)
+            .collect(),
         headers,
     }
 }
@@ -3352,6 +3520,8 @@ impl ParsedMessage {
             list_id: self.list_id,
             auto_submitted: self.auto_submitted,
             authentication: self.authentication,
+            autocrypt: self.autocrypt,
+            autocrypt_gossip: self.autocrypt_gossip,
         }
     }
 }
@@ -3395,6 +3565,12 @@ pub struct ComposeDraft {
     pub remote_uid: Option<u64>,
     pub remote_uid_validity: Option<u64>,
     pub uploaded_revision: Option<u64>,
+    /// Leap-16 PGP/MIME: when set, `body` is a prebuilt
+    /// RFC 3156 multipart body and this is its Content-Type
+    /// header value. Attachments are already inside the
+    /// (possibly encrypted) inner part; the outgoing builder
+    /// must not wrap it again. `None` for ordinary drafts.
+    pub pgp_mime_content_type: Option<String>,
 }
 
 impl ComposeDraft {
@@ -3420,6 +3596,7 @@ impl ComposeDraft {
             remote_uid: None,
             remote_uid_validity: None,
             uploaded_revision: None,
+            pgp_mime_content_type: None,
         }
     }
 
@@ -3611,6 +3788,8 @@ impl ComposeDraft {
             list_id: None,
             auto_submitted: None,
             authentication: None,
+            autocrypt: None,
+            autocrypt_gossip: Vec::new(),
         }
     }
 
@@ -3989,6 +4168,8 @@ fn demo_msg(
         list_id: None,
         auto_submitted: None,
         authentication: None,
+        autocrypt: None,
+        autocrypt_gossip: Vec::new(),
     }
 }
 
@@ -4268,13 +4449,31 @@ impl Json {
     }
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Json::Num(n) => Some(*n as i64),
+            // Integral and in range only: a fractional or huge
+            // persisted number must not truncate/saturate into a
+            // plausible different value (993.9 is not port 993,
+            // 1e30 is not a timestamp).
+            Json::Num(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= -9_223_372_036_854_775_808.0
+                    && *n < 9_223_372_036_854_775_808.0 =>
+            {
+                Some(*n as i64)
+            }
             _ => None,
         }
     }
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Json::Num(n) if *n >= 0.0 => Some(*n as u64),
+            Json::Num(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= 0.0
+                    && *n < 18_446_744_073_709_551_616.0 =>
+            {
+                Some(*n as u64)
+            }
             _ => None,
         }
     }
@@ -4736,7 +4935,13 @@ fn server_from_json(j: Option<&Json>) -> Option<ServerConfig> {
     }
     Some(ServerConfig {
         host: j.str_or("host", ""),
-        port: j.get("port").and_then(Json::as_u64).unwrap_or(0) as u16,
+        // Out-of-range ports become 0 (unconfigured), never a
+        // wrapped plausible port (66029 must not dial 493).
+        port: j
+            .get("port")
+            .and_then(Json::as_u64)
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(0),
         tls: j
             .get("tls")
             .and_then(Json::as_str)
@@ -4964,6 +5169,11 @@ impl MailStore {
                                         .map(|a| Json::Str(a.to_store_string()))
                                         .unwrap_or(Json::Null),
                                 ),
+                                (
+                                    "autocrypt".into(),
+                                    m.autocrypt.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                ("autocrypt_gossip".into(), strings_json(&m.autocrypt_gossip)),
                             ])
                         })
                         .collect(),
@@ -5032,6 +5242,13 @@ impl MailStore {
                                         .map(|v| Json::Num(v as f64))
                                         .unwrap_or(Json::Null),
                                 ),
+                                (
+                                    "pgp_mime_content_type".into(),
+                                    d.pgp_mime_content_type
+                                        .clone()
+                                        .map(Json::Str)
+                                        .unwrap_or(Json::Null),
+                                ),
                             ])
                         })
                         .collect(),
@@ -5052,6 +5269,7 @@ impl MailStore {
                 Json::Str(self.vacation_replies.serialize()),
             ),
             ("vacation".into(), Json::Str(self.vacation.serialize())),
+            ("quota".into(), Json::Str(self.quota.serialize())),
             (
                 "rules".into(),
                 Json::Arr(
@@ -5338,6 +5556,17 @@ impl MailStore {
                     .get("authentication")
                     .and_then(Json::as_str)
                     .and_then(SenderAuthentication::from_store_string),
+                // Absent in older stores.
+                autocrypt: m
+                    .get("autocrypt")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .filter(|v| v.len() <= 16_384),
+                autocrypt_gossip: strings_from_json(m.get("autocrypt_gossip"))
+                    .into_iter()
+                    .filter(|v| v.len() <= 16_384)
+                    .take(8)
+                    .collect(),
             });
         }
         for d in j.get("drafts").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -5380,6 +5609,10 @@ impl MailStore {
                 remote_uid: d.get("remote_uid").and_then(Json::as_u64),
                 remote_uid_validity: d.get("remote_uid_validity").and_then(Json::as_u64),
                 uploaded_revision: d.get("uploaded_revision").and_then(Json::as_u64),
+                pgp_mime_content_type: d
+                    .get("pgp_mime_content_type")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
             });
         }
         if let Some(text) = j.get("snoozed").and_then(Json::as_str) {
@@ -5399,6 +5632,9 @@ impl MailStore {
         }
         if let Some(text) = j.get("vacation").and_then(Json::as_str) {
             store.vacation = crate::sieve::VacationConfig::deserialize(text);
+        }
+        if let Some(text) = j.get("quota").and_then(Json::as_str) {
+            store.quota = crate::quota::QuotaBook::deserialize(text);
         }
         for r in j.get("rules").and_then(Json::as_arr).unwrap_or(&[]) {
             store.rules.push(Rule {
@@ -5435,7 +5671,11 @@ impl MailStore {
                 recipients: strings_from_json(q.get("recipients")),
                 raw_message: q.str_or("raw_message", ""),
                 queued_unix: q.get("queued_unix").and_then(Json::as_i64).unwrap_or(0),
-                attempts: q.get("attempts").and_then(Json::as_u64).unwrap_or(0) as u32,
+                attempts: q
+                    .get("attempts")
+                    .and_then(Json::as_u64)
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                    .unwrap_or(0),
                 next_attempt_unix: q
                     .get("next_attempt_unix")
                     .and_then(Json::as_i64)
@@ -5481,7 +5721,11 @@ impl MailStore {
                     .and_then(Json::as_str)
                     .map(str::to_string),
                 queued_unix: q.get("queued_unix").and_then(Json::as_i64).unwrap_or(0),
-                attempts: q.get("attempts").and_then(Json::as_u64).unwrap_or(0) as u32,
+                attempts: q
+                    .get("attempts")
+                    .and_then(Json::as_u64)
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                    .unwrap_or(0),
                 next_attempt_unix: q
                     .get("next_attempt_unix")
                     .and_then(Json::as_i64)
@@ -5781,6 +6025,17 @@ pub enum ViewChoice {
     /// Reading pane on a calendar-invite message with the
     /// RSVP card (render/demo surface).
     Invite,
+    /// Reading pane on an OpenPGP-signed message with the
+    /// verification banner (render/demo surface; demo key
+    /// generated in memory, nothing contacted).
+    Pgp,
+    /// OpenPGP key-management dialog (Leap-16; render/demo
+    /// seeds demo keys in memory, nothing contacted).
+    Keys,
+    /// Scheduling replies dialog (Leap-18 Calendar handoff
+    /// inbox; render/demo seeds pending handoffs in memory,
+    /// nothing contacted or queued).
+    Handoff,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5853,9 +6108,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "foldercounts" => ViewChoice::FolderCounts,
                     "accounts" => ViewChoice::Accounts,
                     "invite" => ViewChoice::Invite,
+                    "pgp" => ViewChoice::Pgp,
+                    "keys" => ViewChoice::Keys,
+                    "handoff" => ViewChoice::Handoff,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff)"
                     ))
                     }
                 };
@@ -5885,9 +6143,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "foldercounts" => ViewChoice::FolderCounts,
                     "accounts" => ViewChoice::Accounts,
                     "invite" => ViewChoice::Invite,
+                    "pgp" => ViewChoice::Pgp,
+                    "keys" => ViewChoice::Keys,
+                    "handoff" => ViewChoice::Handoff,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff)"
                     ))
                     }
                 };
@@ -5902,7 +6163,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
-                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff]
                    [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -5914,6 +6175,14 @@ Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
                    unsupported tags error; env CRABBY_LOCALE /
                    LC_ALL / LANG stay lenient)
   --once           Print a one-shot mailbox summary and exit
+  --pgp-list       List OpenPGP keys in the keyring and exit
+  --pgp-generate 'Name' you@example.com
+                   Generate an own OpenPGP key (passphrase
+                   from CRABBY_PGP_PASSPHRASE, required)
+  --pgp-import <file.asc>   Import a public/secret key block
+  --pgp-export <fingerprint-or-email>  Print a public key
+  --pgp-trust <fingerprint> verified|unverified|revoked
+  --pgp-remove <fingerprint>
   --version, -V    Print version and exit
   --help           This text
 

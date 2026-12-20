@@ -555,3 +555,309 @@ mod tests {
         assert!(check_text("don't can't", &d2).misspellings.is_empty());
     }
 }
+
+// ------------------------------------------------------------------
+// User dictionary + ignore state (Leap-8)
+// ------------------------------------------------------------------
+//
+// `Dictionary` above is one flat word set. A real editor
+// needs three distinct states for a word the base
+// dictionary does not know: added to the personal
+// dictionary (persisted, offered as a suggestion),
+// ignored for this session only ("ignore once" / ignore
+// all in this document), and ignored permanently without
+// becoming a suggestion. `UserDictionary` models exactly
+// that, plus a plain-text wordlist format for persistence:
+//
+// ```text
+// # crabby personal dictionary
+// crabbyfiles
+// !teh            <- permanently ignored, never suggested
+// ```
+//
+// Session ignores are deliberately not serialised.
+
+use std::collections::HashSet as Leap8Set;
+
+impl Dictionary {
+    /// Remove a word. Returns whether it was present.
+    pub fn remove_word(&mut self, word: &str) -> bool {
+        self.words.remove(&word.trim().to_lowercase())
+    }
+
+    /// All words, sorted — the deterministic order
+    /// persistence and diffs need (the set itself is not).
+    pub fn words_sorted(&self) -> Vec<String> {
+        let mut words: Vec<String> = self.words.iter().cloned().collect();
+        words.sort();
+        words
+    }
+
+    /// Merge another dictionary into this one, respecting
+    /// the size cap. Returns words actually added.
+    pub fn merge(&mut self, other: &Dictionary) -> usize {
+        let mut added = 0usize;
+        for word in &other.words {
+            if self.words.len() >= MAX_DICTIONARY_WORDS {
+                break;
+            }
+            if self.words.insert(word.clone()) {
+                added += 1;
+            }
+        }
+        added
+    }
+}
+
+/// Outcome of parsing a wordlist file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WordlistReport {
+    pub personal_added: usize,
+    pub ignored_added: usize,
+    pub duplicates: usize,
+    /// Lines skipped as unusable (digits, too long, junk).
+    pub skipped: usize,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UserDictionary {
+    personal: Dictionary,
+    /// Permanently ignored: never flagged, never suggested.
+    ignored: Leap8Set<String>,
+    /// Session-only ignores: never flagged until cleared,
+    /// never persisted.
+    session_ignored: Leap8Set<String>,
+}
+
+impl UserDictionary {
+    pub fn new() -> UserDictionary {
+        UserDictionary::default()
+    }
+
+    /// Add to the personal dictionary (persisted, and used
+    /// for suggestions). Adding a word also un-ignores it:
+    /// the newest explicit decision wins.
+    pub fn add_personal(&mut self, word: &str) -> bool {
+        let lower = word.trim().to_lowercase();
+        self.ignored.remove(&lower);
+        self.session_ignored.remove(&lower);
+        self.personal.add_word(word)
+    }
+
+    pub fn remove_personal(&mut self, word: &str) -> bool {
+        self.personal.remove_word(word)
+    }
+
+    /// Ignore permanently (persisted with `!` prefix).
+    pub fn ignore(&mut self, word: &str) -> bool {
+        let lower = word.trim().to_lowercase();
+        if lower.is_empty() || lower.chars().count() > MAX_WORD_CHARS {
+            return false;
+        }
+        self.personal.remove_word(&lower);
+        self.ignored.insert(lower)
+    }
+
+    /// Ignore for this session only.
+    pub fn ignore_session(&mut self, word: &str) -> bool {
+        let lower = word.trim().to_lowercase();
+        if lower.is_empty() || lower.chars().count() > MAX_WORD_CHARS {
+            return false;
+        }
+        self.session_ignored.insert(lower)
+    }
+
+    pub fn unignore(&mut self, word: &str) -> bool {
+        let lower = word.trim().to_lowercase();
+        self.ignored.remove(&lower) | self.session_ignored.remove(&lower)
+    }
+
+    pub fn clear_session_ignores(&mut self) {
+        self.session_ignored.clear();
+    }
+
+    pub fn is_ignored(&self, word: &str) -> bool {
+        let lower = word.to_lowercase();
+        self.ignored.contains(&lower) || self.session_ignored.contains(&lower)
+    }
+
+    pub fn personal_len(&self) -> usize {
+        self.personal.len()
+    }
+
+    pub fn ignored_len(&self) -> usize {
+        self.ignored.len()
+    }
+
+    pub fn session_ignored_len(&self) -> usize {
+        self.session_ignored.len()
+    }
+
+    /// The dictionary to check/suggest with: base plus
+    /// personal words. Ignored words are filtered from
+    /// the report instead, so they never become
+    /// suggestions.
+    pub fn effective_dictionary(&self, base: &Dictionary) -> Dictionary {
+        let mut dict = base.clone();
+        dict.merge(&self.personal);
+        dict
+    }
+
+    /// Check text against base + personal, dropping
+    /// ignored (permanent or session) words from the
+    /// report. `words_checked` still counts them: they
+    /// were examined, just not flagged.
+    pub fn check(&self, text: &str, base: &Dictionary) -> SpellReport {
+        let dict = self.effective_dictionary(base);
+        let mut report = check_text(text, &dict);
+        report.misspellings.retain(|m| !self.is_ignored(&m.word));
+        report
+    }
+
+    /// Parse the wordlist format (see module note). Junk
+    /// lines are counted, never fatal; input is capped.
+    pub fn from_wordlist(text: &str) -> (UserDictionary, WordlistReport) {
+        let mut user = UserDictionary::new();
+        let mut report = WordlistReport::default();
+        let mut seen: Leap8Set<String> = Leap8Set::new();
+        for line in text.lines().take(MAX_DICTIONARY_WORDS) {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (ignored, word) = match line.strip_prefix('!') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, line),
+            };
+            let key = format!("{}{}", if ignored { "!" } else { "" }, word.to_lowercase());
+            if !seen.insert(key) {
+                report.duplicates += 1;
+                continue;
+            }
+            let added = if ignored {
+                user.ignore(word)
+            } else {
+                user.add_personal(word)
+            };
+            if added {
+                if ignored {
+                    report.ignored_added += 1;
+                } else {
+                    report.personal_added += 1;
+                }
+            } else {
+                report.skipped += 1;
+            }
+        }
+        if text.lines().count() > MAX_DICTIONARY_WORDS {
+            report.truncated = true;
+        }
+        (user, report)
+    }
+
+    /// Serialise deterministically: header, personal words
+    /// sorted, then `!`-prefixed ignored words sorted.
+    /// Session ignores are not written.
+    pub fn to_wordlist(&self) -> String {
+        let mut out = String::from("# crabby personal dictionary\n");
+        for word in self.personal.words_sorted() {
+            out.push_str(&word);
+            out.push('\n');
+        }
+        let mut ignored: Vec<&String> = self.ignored.iter().collect();
+        ignored.sort();
+        for word in ignored {
+            out.push('!');
+            out.push_str(word);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Merge another user dictionary (personal + permanent
+    /// ignores; session state is not merged). Personal
+    /// wins over ignored on conflict.
+    pub fn merge(&mut self, other: &UserDictionary) {
+        for word in other.personal.words_sorted() {
+            self.add_personal(&word);
+        }
+        for word in &other.ignored {
+            if !self.personal.contains(word) {
+                self.ignore(word);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod user_dictionary_tests {
+    use super::*;
+
+    #[test]
+    fn personal_ignored_and_session_states() {
+        let base = Dictionary::builtin();
+        let mut user = UserDictionary::new();
+        assert_eq!(user.check("teh crabbyfiles", &base).misspellings.len(), 2);
+        assert!(user.add_personal("crabbyfiles"));
+        assert!(user.ignore_session("teh"));
+        assert!(user.check("teh crabbyfiles", &base).misspellings.is_empty());
+        user.clear_session_ignores();
+        let flagged: Vec<String> = user
+            .check("teh crabbyfiles", &base)
+            .misspellings
+            .into_iter()
+            .map(|m| m.word)
+            .collect();
+        assert_eq!(flagged, vec!["teh".to_string()]);
+        // Permanent ignore, then personal add overrides it.
+        assert!(user.ignore("teh"));
+        assert!(user.is_ignored("TEH"));
+        assert!(user.add_personal("teh"));
+        assert!(!user.is_ignored("teh"));
+        assert_eq!(user.personal_len(), 2);
+        assert!(user.remove_personal("teh"));
+        assert!(user.unignore("teh") == false);
+    }
+
+    #[test]
+    fn wordlist_round_trip_and_junk() {
+        let (user, report) = UserDictionary::from_wordlist(
+            "# comment\nzebra\napple\n!teh\napple\nbad9word\n\n!teh\n",
+        );
+        assert_eq!(report.personal_added, 2);
+        assert_eq!(report.ignored_added, 1);
+        assert_eq!(report.duplicates, 2);
+        assert_eq!(report.skipped, 1);
+        let text = user.to_wordlist();
+        assert_eq!(text, "# crabby personal dictionary\napple\nzebra\n!teh\n");
+        let (again, _) = UserDictionary::from_wordlist(&text);
+        assert_eq!(again.to_wordlist(), text);
+        // Session ignores never persist.
+        let mut user = user;
+        user.ignore_session("sessionword");
+        assert!(!user.to_wordlist().contains("sessionword"));
+    }
+
+    #[test]
+    fn dictionary_remove_merge_sorted() {
+        let mut d = Dictionary::from_words(["banana", "apple"]);
+        assert_eq!(d.words_sorted(), vec!["apple", "banana"]);
+        assert!(d.remove_word("APPLE"));
+        assert!(!d.remove_word("apple"));
+        let other = Dictionary::from_words(["cherry", "banana"]);
+        assert_eq!(d.merge(&other), 1);
+        assert_eq!(d.len(), 2);
+    }
+
+    #[test]
+    fn user_dictionary_hostile() {
+        let mut user = UserDictionary::new();
+        assert!(!user.add_personal(""));
+        assert!(!user.ignore(""));
+        assert!(!user.ignore_session(&"x".repeat(MAX_WORD_CHARS + 1)));
+        let (user, report) = UserDictionary::from_wordlist("!\n#\n😀\n");
+        assert_eq!(user.personal_len(), 0);
+        assert!(report.skipped >= 1);
+    }
+}

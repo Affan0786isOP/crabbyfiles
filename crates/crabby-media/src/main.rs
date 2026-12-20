@@ -71,14 +71,18 @@ use crabby_media::analysis::{
 use crabby_media::demo::demo_library;
 use crabby_media::i18n::Locale;
 use crabby_media::persist;
+use crabby_media::playlist_io::{
+    export_m3u, export_pls, export_xspf, parse_playlist, playlist_from_import, resolve_import,
+    PlaylistFormat,
+};
 use crabby_media::settings::{EqPreset, NormalizeMode};
 use crabby_media::smart::{
     presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats,
 };
 use crabby_media::{
-    format_duration, load_embedded_cues, open_decoder, open_video, AudioOutput, CueSheet, Library,
-    MediaKind, PlaybackState, Player, Playlist, Query, RecentlyPlayed, RepeatMode, ScanOptions,
-    SortOrder, Track, VideoDecoder,
+    format_duration, load_embedded_cues, load_lyrics_for_track, open_decoder, open_video,
+    AudioOutput, CueSheet, Library, Lyrics, MediaKind, PlaybackState, Player, Playlist, Query,
+    RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track, VideoDecoder,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -252,6 +256,10 @@ struct App {
     /// never silently drops state it does not display.
     preserved_bookmarks: Vec<(PathBuf, f64, String)>,
     preserved_unknown_lines: Vec<String>,
+    /// Dropped-entry count last surfaced in the status line
+    /// for a truncated session save, so debounced saves do
+    /// not repeat the same notice (0 = nothing to report).
+    state_truncation_reported: usize,
     state_dirty_since: Option<Instant>,
     last_click: Option<(u64, Instant)>,
     /// Open video decoder for the current track, cached by id.
@@ -264,6 +272,9 @@ struct App {
     /// Decoded cover art for the current track, cached by id
     /// (None image = track has no decodable art).
     cover_img: RefCell<Option<(u64, Option<render::image::Image>)>>,
+    /// Lyrics sheet for the current track, cached by id
+    /// (None = no sidecar or embedded lyrics).
+    lyrics_cache: RefCell<Option<(u64, Option<Lyrics>)>>,
 }
 
 fn now_secs() -> u64 {
@@ -280,7 +291,18 @@ impl App {
             (lib, playlists, true, "Demo catalog loaded".to_string())
         } else {
             let mut lib = Library::new();
-            let report = lib.scan(folders, &ScanOptions::default());
+            // Honour the saved scan settings: peek the state
+            // file (bounded load) before scanning. A failed
+            // peek falls back to defaults; the full restore
+            // below still reports an unreadable state file.
+            let mut scan_options = ScanOptions::default();
+            if let Some(path) = &state_path {
+                if let Ok(saved) = persist::load(path) {
+                    scan_options.include_hidden = saved.settings.scan_hidden;
+                    scan_options.follow_symlinks = saved.settings.scan_follow_symlinks;
+                }
+            }
+            let report = lib.scan(folders, &scan_options);
             let status = format!(
                 "Scanned {} audio, {} video ({} errors)",
                 report.audio, report.video, report.errors
@@ -323,12 +345,14 @@ impl App {
             state_load_failed: false,
             preserved_bookmarks: Vec::new(),
             preserved_unknown_lines: Vec::new(),
+            state_truncation_reported: 0,
             state_dirty_since: None,
             last_click: None,
             video_dec: RefCell::new(None),
             video_frame: RefCell::new(None),
             cue_sheet: RefCell::new(None),
             cover_img: RefCell::new(None),
+            lyrics_cache: RefCell::new(None),
         };
         // Start on the first playlist (or first tracks) so the
         // now-playing bar and queue show real model state.
@@ -406,6 +430,17 @@ impl App {
                                 }
                             );
                             restored = true;
+                            if app.player.settings.autoplay_on_launch
+                                && app.player.settings.resume_on_launch
+                                && app.player.start_restored(
+                                    &app.library,
+                                    &mut app.recent,
+                                    now_secs(),
+                                )
+                            {
+                                app.status =
+                                    format!("{} - autoplay on launch", app.status);
+                            }
                         }
                         Err(e) => {
                             // Remember for the whole session:
@@ -438,6 +473,21 @@ impl App {
         }
     }
 
+    /// Status line for a truncated session save. The drop
+    /// policy is first-wins per section (queue in play
+    /// order, playlists/bookmarks in stored order, recent
+    /// most-recent-first), so over-cap tail entries are
+    /// dropped on every save while the state stays over
+    /// the cap — there is no rotation that would let them
+    /// in later. Say exactly that instead of implying
+    /// oldest-first eviction across the board.
+    fn truncation_status(dropped: usize) -> String {
+        format!(
+            "Session saved with {dropped} entries dropped to fit the state size cap \
+             (first entries kept; entries past the cap are dropped on every save)"
+        )
+    }
+
     fn save_state_now(&mut self) {
         self.state_dirty_since = None;
         if let Some(path) = &self.state_path {
@@ -449,9 +499,23 @@ impl App {
                 &self.preserved_bookmarks,
                 &self.preserved_unknown_lines,
             );
-            match persist::save_after_load(&state, path, self.state_load_failed) {
-                Ok(persist::SaveOutcome::Saved) => {}
-                Ok(persist::SaveOutcome::SkippedLoadFailed) => {
+            match persist::save_after_load_with_report(&state, path, self.state_load_failed) {
+                Ok((persist::SaveOutcome::Saved, report)) => {
+                    // Honest truncation notice, once per
+                    // changed count: the state cap dropped
+                    // entries rather than writing a file
+                    // the next launch refuses. Wording
+                    // states the first-wins policy exactly
+                    // (see `truncation_status`).
+                    let dropped = report.dropped_total();
+                    if dropped != self.state_truncation_reported {
+                        self.state_truncation_reported = dropped;
+                        if dropped > 0 {
+                            self.status = Self::truncation_status(dropped);
+                        }
+                    }
+                }
+                Ok((persist::SaveOutcome::SkippedLoadFailed, _)) => {
                     self.status = format!(
                         "Session not saved: {} was unreadable at startup and is left untouched for recovery",
                         path.display()
@@ -540,6 +604,8 @@ impl App {
                     "Playlist created - use Add to playlist from any view to fill it.".into();
                 self.mark_state_dirty();
             }
+            5 if self.view == View::Playlists => self.export_selected_playlist(PlaylistFormat::M3u),
+            6 if self.view == View::Playlists => self.export_selected_playlist(PlaylistFormat::Xspf),
             4 if self.view == View::Playlists && !self.playlists.is_empty() => {
                 self.playlist_selected = (self.playlist_selected + 1) % self.playlists.len();
                 self.scroll = 0;
@@ -548,6 +614,50 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Export the selected playlist (Playlists-view chips) to
+    /// a new file in the working directory: paths relative to
+    /// it so the file stays portable, never overwriting an
+    /// existing file (numeric suffix instead).
+    fn export_selected_playlist(&mut self, format: PlaylistFormat) {
+        if self.playlists.is_empty() {
+            self.status = "No playlist to export yet.".into();
+            return;
+        }
+        let idx = self.selected_playlist();
+        let playlist = self.playlists[idx].clone();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let report = match format {
+            PlaylistFormat::M3u => export_m3u(&playlist, &self.library, Some(&cwd)),
+            PlaylistFormat::Pls => export_pls(&playlist, &self.library, Some(&cwd)),
+            PlaylistFormat::Xspf => export_xspf(&playlist, &self.library, Some(&cwd)),
+        };
+        let stem: String = playlist
+            .name
+            .chars()
+            .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
+            .collect();
+        let stem = if stem.trim_matches('-').is_empty() { "playlist".to_string() } else { stem };
+        let mut out = cwd.join(format!("{stem}.{}", format.extension()));
+        let mut n = 1;
+        while out.exists() {
+            out = cwd.join(format!("{stem}-{n}.{}", format.extension()));
+            n += 1;
+        }
+        self.status = match std::fs::write(&out, &report.text) {
+            Ok(()) => format!(
+                "Exported {} tracks to {}{}",
+                report.written,
+                out.display(),
+                if report.skipped_dangling > 0 {
+                    format!(" ({} dangling skipped)", report.skipped_dangling)
+                } else {
+                    String::new()
+                }
+            ),
+            Err(e) => format!("Playlist export failed: {e}"),
+        };
     }
 
     fn stats(&self) -> StatsMap {
@@ -903,6 +1013,57 @@ impl App {
             .map(|cue| cue.text.clone())
     }
 
+    /// Truncation notice for the active subtitle sheet, when
+    /// the cached sheet is the current track's active track
+    /// and a cap dropped cues/text. Surfaced in the now-bar
+    /// subtitle label, the subtitle panel and the CC status
+    /// so a capped sheet is never presented as complete.
+    fn cue_truncation_notice(&self) -> Option<String> {
+        let track = self.player.current(&self.library)?;
+        let active = self.player.subtitles.active?;
+        let cache = self.cue_sheet.borrow();
+        let (id, idx, sheet) = cache.as_ref()?;
+        if (*id, *idx) != (track.id, active) {
+            return None;
+        }
+        sheet.truncation_notice()
+    }
+
+    /// Active lyric line at the transport position (synced
+    /// sheets), or the first line of a plain sheet. Sidecar
+    /// first, embedded tags as fallback; cached per track.
+    fn current_lyric(&self) -> Option<String> {
+        let track = self.player.current(&self.library)?;
+        {
+            let mut cache = self.lyrics_cache.borrow_mut();
+            if cache.as_ref().map(|(id, _)| *id) != Some(track.id) {
+                let sheet = if track.path.as_os_str().is_empty() {
+                    None
+                } else {
+                    load_lyrics_for_track(&track.path)
+                };
+                *cache = Some((track.id, sheet));
+            }
+        }
+        let cache = self.lyrics_cache.borrow();
+        let (_, sheet) = cache.as_ref()?;
+        let sheet = sheet.as_ref()?;
+        let line = if sheet.is_synced() {
+            sheet
+                .active_index(self.player.position_secs)
+                .and_then(|i| sheet.lines.get(i))
+                .map(|l| l.text.clone())
+        } else {
+            sheet.lines.first().map(|l| l.text.clone())
+        };
+        // A capped lyric sheet says so next to the line it
+        // shows, instead of looking complete.
+        match (line, sheet.truncation_notice()) {
+            (Some(line), Some(notice)) => Some(format!("{line}  [{notice}]")),
+            (line, _) => line,
+        }
+    }
+
     fn play_track(&mut self, id: u64) {
         let ids: Vec<u64> = self.visible().iter().map(|t| t.id).collect();
         if let Some(idx) = ids.iter().position(|t| *t == id) {
@@ -1019,6 +1180,8 @@ fn action_labels(locale: Locale, view: View) -> Vec<&'static str> {
             locale.tr("remove"),
             locale.tr("new_playlist"),
             locale.tr("next_playlist"),
+            "Export M3U",
+            "Export XSPF",
         ]
     } else {
         vec![
@@ -1032,8 +1195,10 @@ fn action_labels(locale: Locale, view: View) -> Vec<&'static str> {
 fn action_chip_rect(main: Rect, i: usize) -> Rect {
     // Chip widths stay fixed: labels still fit at 150% (checked
     // in the scale renders) and growing them would push the
-    // fifth Playlists chip out of the main column.
-    let widths = [76.0f32, 104.0, 148.0, 128.0, 132.0];
+    // last Playlists chip out of the main column.
+    // Seven Playlists chips share the row; widths trimmed so
+    // the export chips stay inside the main column at 1280.
+    let widths = [64.0f32, 92.0, 84.0, 104.0, 104.0, 104.0, 110.0];
     let mut x = main.x() + 24.0 * layout_s();
     for w in &widths[..i] {
         x += w + 8.0;
@@ -2686,9 +2851,17 @@ fn draw_right(
                 },
                 Color::WHITE,
             );
+            let row_label = if active {
+                match app.cue_truncation_notice() {
+                    Some(notice) => format!("{} - {notice}", sub.label),
+                    None => sub.label.clone(),
+                }
+            } else {
+                sub.label.clone()
+            };
             text.draw_fit(
                 p,
-                &sub.label,
+                &row_label,
                 x + 6.0 * v + pill_w(text, "CC") + 10.0 * v,
                 y + 20.0 * v,
                 13.0,
@@ -2940,11 +3113,33 @@ fn draw_nowbar(
         12.0,
         bar_muted,
     );
+    // Active lyric line, centered in the progress column;
+    // size honours the subtitle/lyric scale setting.
+    if let Some(lyric) = app.current_lyric() {
+        let size = 12.5 * f32::from(app.player.settings.subtitle_scale_pct) / 100.0;
+        let w_lyric = text.width(&lyric, size);
+        let x = (prog.center().x - w_lyric / 2.0).max(prog.x() + 44.0 * v);
+        text.draw_fit(
+            p,
+            &lyric,
+            x,
+            prog.y() + 30.0 * v,
+            size,
+            (prog.width() - 88.0 * v).max(40.0),
+            bar_ink,
+        );
+    }
 
     // Right cluster: subtitles, volume, output honesty
     let rx = w - 300.0 * v;
     let sub_label = match &current {
-        Some(t) if !t.subtitles.is_empty() => app.player.subtitles.label(&t.subtitles),
+        Some(t) if !t.subtitles.is_empty() => {
+            let label = app.player.subtitles.label(&t.subtitles);
+            match app.cue_truncation_notice() {
+                Some(notice) => format!("{label} - {notice}"),
+                None => label,
+            }
+        }
         _ => "Subtitles: none for this track".to_string(),
     };
     pill(
@@ -3162,7 +3357,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 .current(&app.library)
                 .map(|t| app.player.subtitles.label(&t.subtitles))
                 .unwrap_or_default();
-            app.status = label;
+            // Load the newly selected sheet now so a capped
+            // track is named in the status immediately, not
+            // only once a cue happens to be on screen.
+            let _ = app.current_cue();
+            app.status = match app.cue_truncation_notice() {
+                Some(notice) => format!("{label} - {notice}"),
+                None => label,
+            };
         }
         return;
     }
@@ -3278,6 +3480,25 @@ fn probe(
                                     path.display()
                                 );
                             }
+                            if extraction.cues_truncated {
+                                println!(
+                                    "{}: embedded subtitle cues truncated at cap ({} cue(s) dropped in total)",
+                                    path.display(),
+                                    extraction.dropped_cues
+                                );
+                            } else if extraction.dropped_cues > 0 {
+                                println!(
+                                    "{}: embedded subtitle cue(s) dropped instead of shown ({})",
+                                    path.display(),
+                                    extraction.dropped_cues
+                                );
+                            }
+                            for warning in &extraction.warnings {
+                                println!(
+                                    "{}: embedded subtitle warning: {warning}",
+                                    path.display()
+                                );
+                            }
                         }
                         Err(e) => {
                             println!(
@@ -3330,6 +3551,13 @@ fn probe(
                                     path.display()
                                 );
                             }
+                            if extraction.dropped_cues > 0 {
+                                println!(
+                                    "{}: embedded subtitle cue(s) dropped instead of shown ({})",
+                                    path.display(),
+                                    extraction.dropped_cues
+                                );
+                            }
                         }
                         Err(e) => {
                             println!(
@@ -3338,13 +3566,9 @@ fn probe(
                             );
                         }
                     }
-                    println!(
-                        "indexed only: {}",
-                        info.unsupported_reason
-                            .as_deref()
-                            .unwrap_or("frame decoding not implemented")
-                    );
-                    return 0;
+                    // Fall through to the generic video report:
+                    // frames are indexed and MJPEG/H.264-I
+                    // decode, audio may be decodable.
                 }
                 println!(
                     "{}: {} {} ({}), {}x{}, {:.2} fps, {} frames, duration {}",
@@ -3373,13 +3597,9 @@ fn probe(
                     None => println!("audio: none"),
                 }
                 if !info.decodable {
-                    println!(
-                        "indexed only: {}",
-                        info.unsupported_reason
-                            .as_deref()
-                            .unwrap_or("frame decoding not implemented")
-                    );
-                    return 0;
+                    // Fall through to the generic video report:
+                    // frames are indexed and MJPEG/H.264-I
+                    // decode, audio may be decodable.
                 }
                 if info.frame_count == 0 {
                     println!("indexed only: container has no video frames");
@@ -3418,6 +3638,12 @@ fn probe(
                                     }
                                 }
                             }
+                        }
+                        Err(crabby_media::DecodeError::Unsupported(m)) => {
+                            // Inter frames in a partially
+                            // decodable stream are named, not
+                            // a probe failure.
+                            println!("frame {idx} not decoded: {m}");
                         }
                         Err(e) => {
                             eprintln!("frame {idx} decode error: {e}");
@@ -3468,15 +3694,39 @@ fn probe(
                     // when --resample is given, decoded otherwise.
                     let mut buf: Vec<f32> = Vec::new();
                     let mut converted: Vec<f32> = Vec::new();
-                    let mut dump: Vec<u8> = Vec::new();
+                    // Stream the PCM dump to disk: buffering a
+                    // whole (possibly streaming-WAV, uncapped)
+                    // decode in RAM is a memory DoS. On decode
+                    // error the partial dump is removed below.
+                    let mut dump_writer = match dump_pcm {
+                        Some(out) => match std::fs::File::create(out) {
+                            Ok(f) => Some(std::io::BufWriter::new(f)),
+                            Err(e) => {
+                                eprintln!("cannot write {}: {e}", out.display());
+                                return 1;
+                            }
+                        },
+                        None => None,
+                    };
+                    let mut dump_bytes = 0u64;
+                    let mut dump_error: Option<std::io::Error> = None;
                     let (mut frames, mut peak, mut sum_sq) = (0u64, 0.0f32, 0.0f64);
-                    let mut account = |samples: &[f32]| {
+                    let mut account = |samples: &[f32],
+                                       dump_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+                                       dump_bytes: &mut u64,
+                                       dump_error: &mut Option<std::io::Error>| {
+                        use std::io::Write;
                         frames += (samples.len() / channels) as u64;
                         for &s in samples {
                             peak = peak.max(s.abs());
                             sum_sq += (s as f64) * (s as f64);
-                            if dump_pcm.is_some() {
-                                dump.extend_from_slice(&s.to_le_bytes());
+                            if let Some(w) = dump_writer.as_mut() {
+                                if dump_error.is_none() {
+                                    match w.write_all(&s.to_le_bytes()) {
+                                        Ok(()) => *dump_bytes += 4,
+                                        Err(e) => *dump_error = Some(e),
+                                    }
+                                }
                             }
                         }
                     };
@@ -3488,7 +3738,7 @@ fn probe(
                                     converted.clear();
                                     r.finish(&mut converted);
                                     let tail = std::mem::take(&mut converted);
-                                    account(&tail);
+                                    account(&tail, &mut dump_writer, &mut dump_bytes, &mut dump_error);
                                 }
                                 break;
                             }
@@ -3497,14 +3747,18 @@ fn probe(
                                     converted.clear();
                                     r.process(&buf, &mut converted);
                                     let chunk = std::mem::take(&mut converted);
-                                    account(&chunk);
+                                    account(&chunk, &mut dump_writer, &mut dump_bytes, &mut dump_error);
                                 } else {
                                     let chunk = std::mem::take(&mut buf);
-                                    account(&chunk);
+                                    account(&chunk, &mut dump_writer, &mut dump_bytes, &mut dump_error);
                                 }
                             }
                             Err(e) => {
                                 eprintln!("decode error after {frames} frames: {e}");
+                                drop(dump_writer);
+                                if let Some(out) = dump_pcm {
+                                    let _ = std::fs::remove_file(out);
+                                }
                                 return 1;
                             }
                         }
@@ -3516,14 +3770,20 @@ fn probe(
                     };
                     println!("decoded {frames} frames, peak {peak:.4}, rms {rms:.4}");
                     if let Some(out) = dump_pcm {
-                        match std::fs::write(out, &dump) {
-                            Ok(()) => println!(
+                        use std::io::Write;
+                        let flushed = dump_writer
+                            .take()
+                            .map(|mut w| w.flush())
+                            .unwrap_or(Ok(()));
+                        match dump_error.or_else(|| flushed.err()) {
+                            None => println!(
                                 "wrote {} f32le PCM bytes to {}",
-                                dump.len(),
+                                dump_bytes,
                                 out.display()
                             ),
-                            Err(e) => {
+                            Some(e) => {
                                 eprintln!("cannot write {}: {e}", out.display());
+                                let _ = std::fs::remove_file(out);
                                 return 1;
                             }
                         }
@@ -3556,6 +3816,9 @@ Usage: crabby-media [folder ...] [--state PATH] [--no-state] [--locale en|fr|de|
                   $CRABBY_MEDIA_STATE or ~/.local/share/crabby-media)
   --no-state      Do not load or save session state
   --probe <file>  Decode headlessly and print codec/duration/stats
+  --playlist <f>  Parse an M3U/M3U8/PLS/XSPF playlist and report
+                  how its entries resolve against scanned folders;
+                  --export <out> also converts matched tracks
   --help          This text
 
 In the window: click a row, double-click plays; action chips play,
@@ -3797,41 +4060,208 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
     }
 }
 
+/// `--playlist <file> [--export <out.m3u8|.pls|.xspf>] [folder ...]`: parse a playlist
+/// file and resolve it against a scan of the given folders
+/// (default: the playlist's own folder). Read-only report:
+/// matched, missing and remote entries are all named.
+fn playlist_cli(args: &[String]) -> i32 {
+    let Some(file) = args.get(1) else {
+        eprintln!("usage: crabby-media --playlist <file.m3u8|file.pls|file.xspf> [--export <out>] [folder ...]");
+        return 2;
+    };
+    let path = std::path::Path::new(file);
+    // Bounded regular-file read: a FIFO would block and a
+    // giant playlist would exhaust memory before the
+    // parser's own byte cap ever applied.
+    let text = match crabby_media::bounded::read_text_capped(
+        path,
+        crabby_media::playlist_io::MAX_PLAYLIST_BYTES as u64,
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("crabby-media: reading {file}: {e}");
+            return 1;
+        }
+    };
+    let Some(format) = PlaylistFormat::detect(path, &text) else {
+        eprintln!("crabby-media: {file} is not an M3U/M3U8, PLS or XSPF playlist");
+        return 1;
+    };
+    let parsed = parse_playlist(&text, format);
+    let base = path.parent().unwrap_or(std::path::Path::new("."));
+    let mut export_out: Option<PathBuf> = None;
+    let mut folder_args: Vec<PathBuf> = Vec::new();
+    let mut rest = args[2..].iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--export" {
+            if export_out.is_some() {
+                eprintln!("crabby-media: --export given twice");
+                return 2;
+            }
+            match rest.next() {
+                Some(out) => export_out = Some(PathBuf::from(out)),
+                None => {
+                    eprintln!("crabby-media: --export needs an output file");
+                    return 2;
+                }
+            }
+        } else if arg.starts_with('-') {
+            eprintln!("crabby-media: unknown option {arg:?} (try --help)");
+            return 2;
+        } else {
+            folder_args.push(PathBuf::from(arg));
+        }
+    }
+    let folders: Vec<PathBuf> = if folder_args.is_empty() {
+        vec![base.to_path_buf()]
+    } else {
+        folder_args
+    };
+    let mut library = Library::new();
+    let scan = library.scan(&folders, &ScanOptions::default());
+    let report = resolve_import(&parsed, base, &library);
+    println!(
+        "playlist {}{}: {} entries ({} scanned tracks)",
+        parsed.name.as_deref().unwrap_or(file),
+        if parsed.truncated {
+            " (truncated at cap)"
+        } else {
+            ""
+        },
+        parsed.entries.len(),
+        scan.audio + scan.video
+    );
+    for id in &report.track_ids {
+        if let Some(track) = library.get(*id) {
+            println!("  matched {} - {}", track.artist, track.title);
+        }
+    }
+    for missing in &report.missing_paths {
+        println!("  missing {}", missing.display());
+    }
+    for remote in &report.remote_locations {
+        println!("  remote (not fetched) {remote}");
+    }
+    println!("{}", report.summary());
+    if let Some(out) = export_out {
+        // Convert: only matched tracks are written (missing and
+        // remote entries were named above, never faked), paths
+        // relative to the output file's folder.
+        let out_format = PlaylistFormat::detect(&out, "");
+        let Some(out_format) = out_format else {
+            eprintln!("crabby-media: --export output must end .m3u8, .pls or .xspf");
+            return 2;
+        };
+        let playlist = playlist_from_import(file, &parsed, &report);
+        let out_base = out.parent().filter(|p| !p.as_os_str().is_empty());
+        let exported = match out_format {
+            PlaylistFormat::M3u => export_m3u(&playlist, &library, out_base),
+            PlaylistFormat::Pls => export_pls(&playlist, &library, out_base),
+            PlaylistFormat::Xspf => export_xspf(&playlist, &library, out_base),
+        };
+        // create_new: refuse to overwrite (including via a
+        // symlink planted after any existence check).
+        let write_result = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out)
+            .and_then(|mut f| {
+                use std::io::Write;
+                f.write_all(exported.text.as_bytes())
+            });
+        match write_result {
+            Ok(()) => println!("exported {} tracks to {}", exported.written, out.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                eprintln!("crabby-media: {} already exists; not overwriting", out.display());
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("crabby-media: writing {}: {e}", out.display());
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+struct ProbeArgs {
+    file: String,
+    dump_pcm: Option<PathBuf>,
+    resample: Option<u32>,
+    dump_frame: Option<PathBuf>,
+}
+
+/// Strict `--probe` parsing: unknown options, missing
+/// values, duplicates, and out-of-range resample rates are
+/// usage errors, never silently ignored.
+fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
+    let file = args
+        .get(1)
+        .filter(|f| !f.starts_with('-'))
+        .ok_or_else(|| {
+            "usage: crabby-media --probe <file> [--resample <hz>] [--dump-pcm <file>] [--dump-frame <file.ppm>]"
+                .to_string()
+        })?
+        .clone();
+    let mut parsed = ProbeArgs {
+        file,
+        dump_pcm: None,
+        resample: None,
+        dump_frame: None,
+    };
+    let mut it = args[2..].iter();
+    while let Some(arg) = it.next() {
+        let slot_taken = match arg.as_str() {
+            "--dump-pcm" => parsed.dump_pcm.is_some(),
+            "--dump-frame" => parsed.dump_frame.is_some(),
+            "--resample" => parsed.resample.is_some(),
+            other => return Err(format!("unknown option {other:?} (try --help)")),
+        };
+        if slot_taken {
+            return Err(format!("{arg} given twice"));
+        }
+        let value = it
+            .next()
+            .ok_or_else(|| format!("{arg} needs a value (try --help)"))?;
+        match arg.as_str() {
+            "--dump-pcm" => parsed.dump_pcm = Some(PathBuf::from(value)),
+            "--dump-frame" => parsed.dump_frame = Some(PathBuf::from(value)),
+            "--resample" => {
+                let rate: u32 = value
+                    .parse()
+                    .map_err(|_| format!("--resample needs a rate in Hz, got {value:?}"))?;
+                if !(4_000..=768_000).contains(&rate) {
+                    return Err(format!(
+                        "--resample rate {rate} Hz outside 4000..=768000"
+                    ));
+                }
+                parsed.resample = Some(rate);
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(parsed)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{HELP}");
         return;
     }
+    if args.first().map(|a| a == "--playlist").unwrap_or(false) {
+        std::process::exit(playlist_cli(&args));
+    }
     if args.first().map(|a| a == "--probe").unwrap_or(false) {
-        match args.get(1) {
-            Some(file) => {
-                let dump = args
-                    .iter()
-                    .position(|a| a == "--dump-pcm")
-                    .and_then(|i| args.get(i + 1))
-                    .map(std::path::Path::new);
-                let resample = args
-                    .iter()
-                    .position(|a| a == "--resample")
-                    .and_then(|i| args.get(i + 1))
-                    .and_then(|v| v.parse::<u32>().ok());
-                let dump_frame = args
-                    .iter()
-                    .position(|a| a == "--dump-frame")
-                    .and_then(|i| args.get(i + 1))
-                    .map(std::path::Path::new);
-                std::process::exit(probe(
-                    std::path::Path::new(file),
-                    dump,
-                    resample,
-                    dump_frame,
-                ))
-            }
-            None => {
-                eprintln!(
-                    "usage: crabby-media --probe <file> [--resample <hz>] [--dump-pcm <file>] [--dump-frame <file.ppm>]"
-                );
+        match parse_probe_args(&args) {
+            Ok(parsed) => std::process::exit(probe(
+                std::path::Path::new(&parsed.file),
+                parsed.dump_pcm.as_deref(),
+                parsed.resample,
+                parsed.dump_frame.as_deref(),
+            )),
+            Err(msg) => {
+                eprintln!("crabby-media: {msg}");
                 std::process::exit(2);
             }
         }
@@ -3859,21 +4289,28 @@ fn main() {
         match arg.as_str() {
             "--no-state" => state_path = None,
             "--locale" => match it.next() {
-                Some(v) => std::env::set_var("CRABBY_MEDIA_LOCALE", v),
-                None => {
+                Some(v) if matches!(v.as_str(), "en" | "fr" | "de" | "es") => {
+                    std::env::set_var("CRABBY_MEDIA_LOCALE", v)
+                }
+                _ => {
                     eprintln!("crabby-media: --locale needs en|fr|de|es");
                     std::process::exit(2);
                 }
             },
             "--state" => match it.next() {
-                Some(path) => state_path = Some(PathBuf::from(path)),
-                None => {
+                Some(path) if !path.is_empty() => state_path = Some(PathBuf::from(path)),
+                _ => {
                     eprintln!("crabby-media: --state needs a path (try --help)");
                     std::process::exit(2);
                 }
             },
             other if other.starts_with("--state=") => {
-                state_path = Some(PathBuf::from(&other["--state=".len()..]));
+                let path = &other["--state=".len()..];
+                if path.is_empty() {
+                    eprintln!("crabby-media: --state needs a path (try --help)");
+                    std::process::exit(2);
+                }
+                state_path = Some(PathBuf::from(path));
             }
             other if other.starts_with('-') => {
                 eprintln!("crabby-media: unknown option {other:?} (try --help)");
@@ -4109,5 +4546,40 @@ mod tests {
         assert_ne!(app.player.repeat, repeat);
         handle_key(&mut app, Key::Char('+'), false);
         assert!(app.player.volume > volume);
+    }
+    #[test]
+    fn probe_args_are_strict() {
+        let ok = |v: &[&str]| {
+            parse_probe_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert!(ok(&["--probe", "a.wav"]).is_ok());
+        assert!(ok(&["--probe", "a.wav", "--resample", "48000"]).is_ok());
+        for bad in [
+            vec!["--probe"],
+            vec!["--probe", "--resample", "48000"],
+            vec!["--probe", "a.wav", "--bogus"],
+            vec!["--probe", "a.wav", "extra.wav"],
+            vec!["--probe", "a.wav", "--resample"],
+            vec!["--probe", "a.wav", "--resample", "fast"],
+            vec!["--probe", "a.wav", "--resample", "0"],
+            vec!["--probe", "a.wav", "--resample", "4000000000"],
+            vec!["--probe", "a.wav", "--dump-pcm"],
+            vec!["--probe", "a.wav", "--dump-pcm", "x", "--dump-pcm", "y"],
+        ] {
+            assert!(ok(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn truncation_status_states_first_wins_policy() {
+        let status = App::truncation_status(42);
+        assert!(status.contains("42 entries dropped"), "{status}");
+        assert!(status.contains("first entries kept"), "{status}");
+        assert!(status.contains("dropped on every save"), "{status}");
+        // No wording implying rotation or blanket
+        // oldest-first eviction: only recent (MRU-first)
+        // drops its oldest entries.
+        assert!(!status.contains("oldest"), "{status}");
+        assert!(!status.contains("rotat"), "{status}");
     }
 }

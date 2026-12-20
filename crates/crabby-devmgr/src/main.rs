@@ -155,7 +155,7 @@ fn local_permission() -> Permission {
     // agent API will honestly refuse admin actions.
     #[cfg(target_os = "linux")]
     {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Ok(status) = read_bounded_text(std::path::Path::new("/proc/self/status"), 64 * 1024).ok_or(()) {
             for line in status.lines() {
                 if let Some(rest) = line.strip_prefix("Uid:") {
                     if rest.split_whitespace().next() == Some("0") {
@@ -1461,12 +1461,22 @@ fn render_png(app: &App, text: &Text, path: &str) {
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
-    std::fs::write(path, png).expect("write screenshot png");
+    if let Err(e) = write_render_png(path, &png) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
     println!("rendered {path} ({w}x{h})");
 }
 
 fn main() {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let argv = match utf8_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-devmgr: {e}");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-devmgr: {e}");

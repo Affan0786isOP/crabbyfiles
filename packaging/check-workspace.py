@@ -78,14 +78,23 @@ EXPECTED_EDITION = "2021"
 
 
 def load_toml(path, problems):
+    # Bounded regular-file read like every other checker: a
+    # fifo Cargo.toml hung this checker on open, and an
+    # oversized one loaded whole, because load_toml bypassed
+    # read_text_bounded with a plain path open.
     try:
-        with path.open("rb") as fh:
-            return tomllib.load(fh)
+        data = tomllib.loads(read_text_bounded(path))
     except FileNotFoundError:
         problems.append(f"{path} is missing")
-    except tomllib.TOMLDecodeError as exc:
+        return None
+    except (OSError, UnicodeDecodeError, RecursionError,
+            tomllib.TOMLDecodeError) as exc:
         problems.append(f"{path} does not parse: {exc}")
-    return None
+        return None
+    if not isinstance(data, dict):
+        problems.append(f"{path} is not a TOML table")
+        return None
+    return data
 
 
 def dep_tables(manifest):
@@ -113,8 +122,36 @@ def check(root):
     if workspace is None:
         return problems
     ws = workspace.get("workspace", {})
+    if not isinstance(ws, dict):
+        problems.append("root Cargo.toml [workspace] is not a table")
+        return problems
     members = ws.get("members", [])
     exclude = ws.get("exclude", [])
+    # TOML type confusion (members = "crates/app", members =
+    # [123]) iterated characters / crashed on .startswith
+    # instead of listing the drift.
+    for label, value in (("members", members), ("exclude", exclude)):
+        if not isinstance(value, list) or not all(
+                isinstance(v, str) and v for v in value):
+            problems.append(
+                f"workspace {label} must be a list of paths")
+            return problems
+        # Plain relative paths only: an absolute or ../ member
+        # loaded a manifest outside the repo and checked that
+        # tree instead of this one; aliases (crates/app/../app)
+        # double-counted one crate under two spellings.
+        for v in value:
+            parts = v.split("/")
+            if v.startswith(("/", "\\")) or "\\" in v or \
+                    any(p in ("", ".", "..") for p in parts) or \
+                    any(c in v for c in "*?["):
+                problems.append(
+                    f"workspace {label} entry {v!r} is not a "
+                    "plain repo-relative path")
+        if problems:
+            return problems
+    if len(set(exclude)) != len(exclude):
+        problems.append("workspace exclude contains duplicates")
     if not members:
         problems.append("root Cargo.toml lists no workspace members")
         return problems
@@ -144,10 +181,13 @@ def check(root):
         if manifest is not None:
             manifests[rel] = manifest
 
-    app = manifests.get("crates/app", {}).get("package", {})
+    app_pkg = manifests.get("crates/app", {}).get("package", {})
+    app = app_pkg if isinstance(app_pkg, dict) else {}
     app_version = app.get("version")
-    if app_version is None:
-        problems.append("crates/app has no package version")
+    if not isinstance(app_version, str) or not app_version:
+        # A non-string version (123) compared equal across every
+        # member and passed uniformity packaging cannot stamp.
+        problems.append("crates/app has no string package version")
         return problems
 
     names = {}
@@ -163,9 +203,14 @@ def check(root):
                 continue
             manifests[rel] = manifest
         pkg = manifest.get("package", {})
+        if not isinstance(pkg, dict):
+            problems.append(f"{rel} [package] is not a table")
+            continue
         name = pkg.get("name")
-        if not name:
-            problems.append(f"{rel} has no package name")
+        if not isinstance(name, str) or not name:
+            # name = ["x"] is unhashable and crashed the
+            # duplicate-name dict with a TypeError traceback.
+            problems.append(f"{rel} has no string package name")
         elif rel in members:
             if name in names:
                 problems.append(
@@ -194,11 +239,17 @@ def check(root):
             for dep_name, spec in deps.items():
                 if not isinstance(spec, dict) or "path" not in spec:
                     continue
-                target = (root / rel / spec["path"]).resolve()
+                if not isinstance(spec["path"], str) or not isinstance(
+                        spec.get("package", dep_name), str):
+                    problems.append(
+                        f"{rel} {table}.{dep_name} path/package "
+                        "must be strings")
+                    continue
                 try:
+                    target = (root / rel / spec["path"]).resolve()
                     target_rel = target.relative_to(
                         root.resolve()).as_posix()
-                except ValueError:
+                except (ValueError, RuntimeError):
                     problems.append(
                         f"{rel} {table}.{dep_name} path "
                         f"{spec['path']} escapes the repo")
@@ -211,6 +262,8 @@ def check(root):
                     continue
                 target_pkg = manifests.get(target_rel, {}).get(
                     "package", {})
+                if not isinstance(target_pkg, dict):
+                    target_pkg = {}
                 expected = spec.get("package", dep_name)
                 if target_pkg.get("name") != expected:
                     problems.append(
@@ -226,7 +279,8 @@ def main(argv):
     args = list(argv)
     while args:
         arg = args.pop(0)
-        if (arg == "--root" and args and not args[0].startswith("-")
+        if (arg == "--root" and args and args[0]
+                and not args[0].startswith("-")
                 and not seen_root):
             root = pathlib.Path(args.pop(0))
             seen_root = True

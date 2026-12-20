@@ -490,6 +490,121 @@ fn unesc(s: &str) -> String {
         .replace("%25", "%")
 }
 
+// ---------------------------------------------------------------------
+// Host executor round 2: Speech settings -> host
+// ---------------------------------------------------------------------
+// Dictation/voice-command profiles are Crabby speech-engine state
+// with no host writer. The real host legs are the platform screen
+// reader switches: GNOME a11y applications schema (read back) and
+// macOS VoiceOver defaults. Windows Narrator auto-start values are
+// undocumented binary/identity-keyed state and are refused rather
+// than guessed.
+
+use crate::settings_backends::{CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+pub fn apply_speech_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &SpeechSettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            a.gsettings_bool(
+                runner,
+                "screen reader",
+                "org.gnome.desktop.a11y.applications",
+                "screen-reader-enabled",
+                s.enabled,
+            );
+            if s.start_on_login != s.enabled {
+                a.leg_refused("screen reader start-on-login split",
+                    "GNOME screen-reader-enabled is both the switch and its autostart; no separate leg exists");
+            }
+        }
+        OsKind::MacOs => {
+            a.defaults_bool(
+                runner,
+                "VoiceOver",
+                "com.apple.universalaccess",
+                "voiceOverOnOffKey",
+                s.enabled,
+            );
+        }
+        OsKind::Windows => {
+            a.leg_refused("Narrator",
+                "Narrator auto-start state is undocumented identity-keyed registry data; not guessing it");
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "speech settings",
+                "no host speech backend known for this OS",
+            );
+        }
+    }
+    if os != OsKind::Other {
+        if s.dictation_enabled {
+            a.leg_refused("dictation",
+                "dictation is the Crabby speech engine; host dictation has no stock settings writer");
+        }
+        if s.voice_commands_enabled {
+            a.leg_refused(
+                "voice commands",
+                "voice commands are Crabby-shell policy with no host equivalent",
+            );
+        }
+        if !s.profiles.is_empty() {
+            a.leg_refused(
+                "speech profiles and calibration",
+                "profiles belong to the Crabby speech engine; no host profile store is written",
+            );
+        }
+        if s.push_to_talk {
+            a.leg_refused(
+                "push-to-talk",
+                "Crabby-shell input policy with no host setting",
+            );
+        }
+    }
+    a.finish("Speech")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn speech_screen_reader_legs_and_refusals() {
+        let mut s = SpeechSettings::default();
+        s.enabled = true;
+        s.dictation_enabled = true;
+        let probe = apply_speech_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_speech_host_with(&mock, OsKind::Linux, &s);
+        assert!(out.applied_legs >= 1, "{}", out.message);
+        assert!(out.message.contains("dictation"), "{}", out.message);
+        let out = apply_speech_host_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        let out = apply_speech_host_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "defaults"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

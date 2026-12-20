@@ -16,8 +16,8 @@
 //! collisions), and total size. `create_archive` runs this same
 //! preflight so the GUI report and the writer can never disagree.
 
-use crate::{format_size, CreateItem, Encryption, EntryView};
-use std::collections::BTreeMap;
+use crate::{format_size, ratio_budget_refuses, CreateItem, Encryption, EntryView, LinkEscape};
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ListingHealth {
@@ -32,6 +32,12 @@ pub struct ListingHealth {
     pub empty_files: usize,
     pub encrypted: usize,
     pub links: usize,
+    /// Link entries whose stored target is absolute or climbs
+    /// above the destination (all links refuse extraction;
+    /// these are the ones that would escape if created and
+    /// written through). Internal/unknown-target links count
+    /// in `links` only.
+    pub escaping_links: Vec<String>,
     /// Device/fifo/socket/anti-item entries (list only).
     pub special: usize,
     pub split: usize,
@@ -48,9 +54,12 @@ pub struct ListingHealth {
     /// `.tar.xz`, `.deb`, `.iso`, ...): extraction writes them
     /// as files; opening them is a separate, explicit step.
     pub nested_archives: Vec<String>,
-    /// Entries whose known packed size expands more than 100x
-    /// to at least 10 MiB: classic decompression-bomb shape,
-    /// flagged before extraction (the budget still decides).
+    /// Entries the shared decompression-bomb budget refuses on
+    /// ratio alone (past the 16 MiB allowance and expanding
+    /// more than 100:1, packed size zero included): exactly the
+    /// entries read/extract/convert refuse, judged by the same
+    /// `crate::ratio_budget_refuses`, so health and extraction
+    /// can never disagree about the bound.
     pub extreme_ratio: Vec<String>,
     /// Names Windows cannot extract as-is (reserved device
     /// names, trailing dot/space, illegal characters).
@@ -67,11 +76,13 @@ impl ListingHealth {
             && self.split == 0
             && self.extreme_ratio.is_empty()
             && self.windows_hostile.is_empty()
+            && self.nested_archives.is_empty()
+            && self.encrypted == 0
     }
 
     /// One-line health verdict for the sidebar/status bar.
     pub fn summary(&self) -> String {
-        if self.is_clean() && self.encrypted == 0 {
+        if self.is_clean() {
             return match self.savings_ratio {
                 Some(r) if self.total_unpacked > 0 => {
                     format!("Clean · {:.0}% smaller packed", r * 100.0)
@@ -125,6 +136,11 @@ pub fn unsafe_entry_name(name: &str) -> bool {
     if n.is_empty() {
         return true;
     }
+    // NUL/control bytes can truncate or smuggle the name in
+    // downstream C/terminal handling; never a real entry name.
+    if n.chars().any(|c| c.is_control()) {
+        return true;
+    }
     if n.starts_with('/') || n.starts_with('\\') {
         return true;
     }
@@ -132,16 +148,24 @@ pub fn unsafe_entry_name(name: &str) -> bool {
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return true; // drive letter
     }
-    n.split(['/', '\\']).any(|c| c == "..")
+    // Windows strips trailing dots/spaces from each component,
+    // so ".. ", ".. ." and ".." are the same traversal there;
+    // judge the stripped component, not the raw bytes.
+    n.split(['/', '\\']).any(|c| {
+        let t = c.trim_end_matches(' ');
+        t == ".."
+            || (t.len() > 2 && t.starts_with("..") && t[2..].chars().all(|x| x == '.' || x == ' '))
+    })
 }
 
 /// Archive-looking entry name (by extension only; content is
 /// not inspected, so this is a hint, never a verdict).
 pub fn looks_like_nested_archive(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    const EXTS: [&str; 18] = [
+    const EXTS: [&str; 21] = [
         ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst",
-        ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".iso", ".deb", ".cpio",
+        ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".iso", ".deb", ".cpio", ".cab", ".rpm",
+        ".lz4",
     ];
     EXTS.iter().any(|e| lower.ends_with(e))
 }
@@ -150,29 +174,34 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
     let mut h = ListingHealth::default();
     let mut exact: BTreeMap<&str, usize> = BTreeMap::new();
     let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut folded_seen: HashSet<(String, String)> = HashSet::new();
     let mut known_unpacked: u64 = 0;
     for e in entries {
         let key = e.name.trim_end_matches('/');
         *exact.entry(key).or_default() += 1;
-        let group = folded.entry(key.to_lowercase()).or_default();
-        if !group.iter().any(|n| n == key) {
-            group.push(key.to_string());
+        // HashSet membership, not a linear scan of the group:
+        // an archive of case-variants of one name (a/A combos)
+        // must not make listing analysis quadratic.
+        let fold = key.to_lowercase();
+        if folded_seen.insert((fold.clone(), key.to_string())) {
+            folded.entry(fold).or_default().push(key.to_string());
         }
         if unsafe_entry_name(&e.name) {
             h.unsafe_names.push(e.name.clone());
-        } else if windows_hostile(key) {
+        } else if windows_hostile_name(key) {
             h.windows_hostile.push(e.name.clone());
         }
         if !e.is_dir && looks_like_nested_archive(&e.name) {
             h.nested_archives.push(e.name.clone());
         }
-        if let Some(packed) = e.packed_size {
-            if e.size >= 10 * 1024 * 1024 && packed > 0 && e.size / packed > 100 {
-                h.extreme_ratio.push(e.name.clone());
-            }
+        if !e.is_dir && ratio_budget_refuses(e.size, e.packed_size) {
+            h.extreme_ratio.push(e.name.clone());
         }
         if e.is_link {
             h.links += 1;
+            if e.link_escape().is_some_and(LinkEscape::escapes) {
+                h.escaping_links.push(e.name.clone());
+            }
         }
         if e.special.is_some() {
             h.special += 1;
@@ -199,7 +228,20 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
             }
             None => h.packed_unknown += 1,
         }
-        h.largest.push((e.name.clone(), e.size));
+        // Bounded top-5: never materialize/sort every name.
+        let cand = (e.name.clone(), e.size);
+        let pos = h
+            .largest
+            .iter()
+            .position(|x| cand.1 > x.1 || (cand.1 == x.1 && cand.0 < x.0));
+        match pos {
+            Some(i) => {
+                h.largest.insert(i, cand);
+                h.largest.truncate(5);
+            }
+            None if h.largest.len() < 5 => h.largest.push(cand),
+            None => {}
+        }
     }
     h.duplicate_names = exact
         .into_iter()
@@ -210,9 +252,6 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
     if known_unpacked > 0 {
         h.savings_ratio = Some(1.0 - h.total_packed_known as f64 / known_unpacked as f64);
     }
-    h.largest
-        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    h.largest.truncate(5);
     h
 }
 
@@ -229,6 +268,8 @@ pub enum CreateProblem {
     /// dot or space: Windows strips/rejects these, so an archive
     /// that is fine on Linux breaks on extraction there.
     WindowsHostile(String),
+    /// A directory item carrying data every writer would drop.
+    DirWithData(String),
 }
 
 impl std::fmt::Display for CreateProblem {
@@ -248,6 +289,9 @@ impl std::fmt::Display for CreateProblem {
             }
             Self::WindowsHostile(n) => {
                 write!(f, "name Windows cannot extract as-is: {n}")
+            }
+            Self::DirWithData(n) => {
+                write!(f, "folder {n} carries data that would be dropped")
             }
         }
     }
@@ -286,19 +330,28 @@ impl CreatePreflight {
     }
 }
 
-fn windows_hostile(name: &str) -> bool {
-    const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+/// Windows-hostile name check (see `CreateProblem::WindowsHostile`),
+/// shared with the strict audit so both judge identically.
+pub(crate) fn windows_hostile_name(name: &str) -> bool {
+    const RESERVED: [&str; 24] = [
+        "CON", "PRN", "AUX", "NUL", "COM0", "LPT0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
+        "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+        "LPT9",
     ];
-    name.split('/').any(|comp| {
+    // Backslash is a separator on Windows, so judge both
+    // spellings; a reserved name smuggled as `dir\\CON.txt`
+    // is the same device file there.
+    name.split(['/', '\\']).any(|comp| {
         let stem = comp.split('.').next().unwrap_or(comp);
+        // Windows also strips trailing dots/spaces before the
+        // reserved-name check ("CON .txt", "CON. ").
+        let stem = stem.trim_end_matches(['.', ' ']);
         RESERVED.contains(&stem.to_ascii_uppercase().as_str())
             || comp.ends_with('.')
             || comp.ends_with(' ')
             || comp
                 .chars()
-                .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+                .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control())
     })
 }
 
@@ -316,7 +369,7 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         if unsafe_entry_name(&item.archive_name) {
             pf.problems
                 .push(CreateProblem::UnsafeName(item.archive_name.clone()));
-        } else if windows_hostile(&key) {
+        } else if windows_hostile_name(&key) {
             pf.problems
                 .push(CreateProblem::WindowsHostile(item.archive_name.clone()));
         }
@@ -336,27 +389,30 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         }
         if item.is_dir {
             pf.directories += 1;
+            if !item.data.is_empty() {
+                pf.problems
+                    .push(CreateProblem::DirWithData(item.archive_name.clone()));
+            }
         } else {
             pf.files += 1;
             pf.total_bytes = pf.total_bytes.saturating_add(item.data.len() as u64);
             file_names.push(key);
         }
     }
+    // Ancestor lookup in a set, not items x files: at the
+    // 100k-item create cap the pairwise scan was ~10^10
+    // comparisons on attacker-chosen names.
+    let file_set: HashSet<&str> = file_names.iter().map(|f| f.as_str()).collect();
+    let mut reported_parents: HashSet<&str> = HashSet::new();
     for item in items {
         let key = item.archive_name.trim_end_matches('/');
-        if file_names
-            .iter()
-            .any(|f| key.len() > f.len() && key.starts_with(f) && key[f.len()..].starts_with('/'))
-        {
-            let parent = file_names
-                .iter()
-                .find(|f| key.len() > f.len() && key.starts_with(f.as_str()))
-                .cloned()
-                .unwrap_or_default();
-            let problem = CreateProblem::FileIsParent(parent);
-            if !pf.problems.contains(&problem) {
-                pf.problems.push(problem);
+        let mut ancestor = key;
+        while let Some((parent, _)) = ancestor.rsplit_once('/') {
+            if file_set.contains(parent) && reported_parents.insert(parent) {
+                pf.problems
+                    .push(CreateProblem::FileIsParent(parent.to_string()));
             }
+            ancestor = parent;
         }
     }
     pf
@@ -379,6 +435,8 @@ mod tests {
             encryption: Encryption::No,
             decryptable: false,
             is_link: false,
+            link_kind: None,
+            link_target: None,
             special: None,
             crc32: None,
             solid: false,
@@ -442,6 +500,33 @@ mod tests {
         assert!(!looks_like_nested_archive("notes.txt"));
     }
 
+    #[test]
+    fn extreme_ratio_matches_the_extraction_budget_boundaries() {
+        // The health flag and the bomb budget are one bound:
+        // 16 MiB allowance, 100:1, packed zero included. (This
+        // used to flag at 10 MiB via integer division and exempt
+        // packed==0, so listing and extraction disagreed.)
+        let mib = 1024 * 1024;
+        let cases = [
+            entry("at-allowance.bin", 16 * mib, Some(1)),
+            entry("past-allowance.bin", 16 * mib + 1, Some(1)),
+            entry("exactly-100x.bin", 20_000_000, Some(200_000)),
+            entry("just-over-100x.bin", 20_000_001, Some(200_000)),
+            entry("packed-zero.bin", 20 * mib, Some(0)),
+            entry("packed-unknown.bin", 20 * mib, None),
+            entry("dir/", 20 * mib, Some(0)),
+        ];
+        let h = analyze_listing(&cases);
+        assert_eq!(
+            h.extreme_ratio,
+            vec![
+                "past-allowance.bin",
+                "just-over-100x.bin",
+                "packed-zero.bin"
+            ]
+        );
+    }
+
     fn item(name: &str, data: &[u8], is_dir: bool) -> CreateItem {
         CreateItem {
             archive_name: name.into(),
@@ -499,5 +584,135 @@ mod tests {
             &[item("a.txt", b"x", false), item("A.txt", b"y", false)]
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod chunk4_tests {
+    use super::*;
+    use crate::Encryption;
+
+    fn entry(name: &str, size: u64) -> EntryView {
+        EntryView {
+            index: 0,
+            name: name.into(),
+            size,
+            packed_size: Some(size),
+            is_dir: name.ends_with('/'),
+            modified_unix: None,
+            method: "Stored".into(),
+            encryption: Encryption::No,
+            decryptable: false,
+            is_link: false,
+            link_kind: None,
+            link_target: None,
+            special: None,
+            crc32: None,
+            solid: false,
+            split: false,
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn unsafe_names_windows_stripped_traversal() {
+        for name in [
+            "a/.. /evil",
+            "a/.. ./evil",
+            ".. ",
+            "a\\.. \\evil",
+            "x\0y",
+            "x\ty",
+        ] {
+            assert!(unsafe_entry_name(name), "{name:?}");
+        }
+        for name in ["a/b.txt", "a..b/c", ".hidden/x"] {
+            assert!(!unsafe_entry_name(name), "{name:?}");
+        }
+        // Dot-only components are stripped to nothing/dot by
+        // Windows normalization; refuse them as traversal-shaped.
+        assert!(unsafe_entry_name(".../x"));
+    }
+
+    #[test]
+    fn windows_hostile_backslash_and_reserved_variants() {
+        let items = [
+            ("dir\\CON.txt", true),
+            ("COM0.txt", true),
+            ("LPT0", true),
+            ("CON .txt", true),
+            ("a/b.txt", false),
+        ];
+        for (name, hostile) in items {
+            let pf = preflight_create(&[CreateItem {
+                archive_name: name.into(),
+                data: vec![1],
+                is_dir: false,
+                modified_unix: None,
+            }]);
+            assert_eq!(!pf.is_ready(), hostile, "{name}: {}", pf.summary());
+        }
+    }
+
+    #[test]
+    fn preflight_dir_with_data_and_health_honesty() {
+        let pf = preflight_create(&[CreateItem {
+            archive_name: "dir".into(),
+            data: b"dropped".to_vec(),
+            is_dir: true,
+            modified_unix: None,
+        }]);
+        assert!(pf
+            .problems
+            .iter()
+            .any(|p| matches!(p, CreateProblem::DirWithData(_))));
+        // Nested archives / encryption are not "clean".
+        let h = analyze_listing(&[entry("inner.zip", 10)]);
+        assert!(!h.is_clean());
+        assert!(h.summary().contains("nested"));
+        let mut enc = entry("secret.txt", 10);
+        enc.encryption = Encryption::Yes;
+        let h = analyze_listing(&[enc]);
+        assert!(!h.is_clean());
+        assert!(h.summary().contains("password-protected"));
+    }
+
+    #[test]
+    fn largest_top5_bounded_and_tie_ordered() {
+        let entries: Vec<EntryView> = (0..1000)
+            .map(|i| entry(&format!("f{i:04}.bin"), (i % 50) as u64))
+            .collect();
+        let h = analyze_listing(&entries);
+        assert_eq!(h.largest.len(), 5);
+        assert!(h.largest.iter().all(|(_, size)| *size == 49));
+        let names: Vec<&str> = h.largest.iter().map(|(n, _)| n.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "ties ordered by name");
+    }
+
+    #[test]
+    fn case_variant_flood_stays_one_group() {
+        // 2^11 case variants of one name: analysis must not be
+        // quadratic in the collision group.
+        let entries: Vec<EntryView> = (0..2048u32)
+            .map(|bits| {
+                let name: String = "abcdefghijk"
+                    .chars()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        if bits & (1 << i) != 0 {
+                            c.to_ascii_uppercase()
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                entry(&format!("{name}.txt"), 1)
+            })
+            .collect();
+        let h = analyze_listing(&entries);
+        assert_eq!(h.case_collisions.len(), 1);
+        assert_eq!(h.case_collisions[0].len(), 2048);
     }
 }

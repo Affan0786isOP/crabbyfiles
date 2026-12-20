@@ -11,12 +11,17 @@ Pins the macOS bundle surface against drift:
   scheme / Bonjour service / local-network usage description
   stay as shipped;
 - Info-suite.plist.in keeps its __DISPLAY__/__BINARY__/
-  __BUNDLE_ID__/__VERSION__ tokens and agrees with the core
-  plist on icon and minimum system version;
-- make-app.sh reads the version from crates/app/Cargo.toml,
-  its hardcoded fallback matches that version, it substitutes
-  __VERSION__ for the core bundle too, derives suite bundle
-  ids under com.crabbyfiles., and keeps the honest
+  __BUNDLE_ID__/__VERSION__/__CATEGORY__/__HANDLER_TYPES__ tokens
+  and agrees with the core plist on icon and minimum system
+  version; make-app.sh generates Alternate-role document/URL
+  handler types from the catalog MimeType (unmapped MIME types
+  refuse) and the app category from catalog Categories;
+- make-app.sh reads the version from crates/app/Cargo.toml
+  and refuses (no hardcoded fallback) when it cannot parse
+  one, substitutes __VERSION__ for the core bundle too with
+  XML/sed escaping, gates bundled binaries on Mach-O
+  magic/CPU (stub escape is explicit opt-in), derives suite
+  bundle ids under com.crabbyfiles., and keeps the honest
   unsigned/unnotarized note (signing needs Roshan's Developer
   ID account);
 - package-zip.sh only accepts arm64/x86_64, ships
@@ -85,8 +90,23 @@ def check(cond, msg):
 
 
 def load_plist(path):
-    with open(path, "rb") as fh:
-        return plistlib.load(fh)
+    """Parsed plist dict, or {} after a recorded failure.
+
+    Bounded regular-file read (a fifo Info.plist hung the
+    checker; open() bypassed read_bytes_bounded) and malformed
+    or non-dict plists are a clean FAIL, not a plistlib
+    traceback / .get AttributeError.
+    """
+    try:
+        data = plistlib.loads(read_bytes_bounded(path))
+    except Exception as exc:  # plistlib raises several types
+        check(False, f"{path.name} does not parse as a plist "
+                     f"({type(exc).__name__})")
+        return {}
+    if not isinstance(data, dict):
+        check(False, f"{path.name} plist root is not a dict")
+        return {}
+    return data
 
 
 def main():
@@ -95,7 +115,9 @@ def main():
     if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
         parser.error("--root given more than once")
     args = parser.parse_args()
-    root = (pathlib.Path(args.root) if args.root
+    if args.root == "":
+        parser.error("--root must not be empty")
+    root = (pathlib.Path(args.root) if args.root is not None
             else pathlib.Path(__file__).resolve().parent.parent.parent)
     macos = root / "packaging/macos"
 
@@ -103,6 +125,8 @@ def main():
     match = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
     check(match is not None, "crates/app/Cargo.toml declares a version")
     version = match.group(1) if match else ""
+    check(re.fullmatch(r"\d+\.\d+\.\d+", version) is not None,
+          "crates/app version is plain X.Y.Z")
 
     core = load_plist(macos / "Info.plist")
     check(core.get("CFBundleVersion") == "__VERSION__"
@@ -120,21 +144,33 @@ def main():
     check(core.get("LSMinimumSystemVersion") == "11.0",
           "core minimum system version is 11.0")
     doc_types = core.get("CFBundleDocumentTypes", [])
-    check(any("public.folder" in d.get("LSItemContentTypes", [])
+    if not isinstance(doc_types, list):
+        doc_types = []
+    check(any(isinstance(d, dict)
+              and isinstance(d.get("LSItemContentTypes"), list)
+              and "public.folder" in d["LSItemContentTypes"]
               for d in doc_types),
           "core plist declares the folder document type")
     url_types = core.get("CFBundleURLTypes", [])
-    check(any("crabby-share" in u.get("CFBundleURLSchemes", [])
+    if not isinstance(url_types, list):
+        url_types = []
+    check(any(isinstance(u, dict)
+              and isinstance(u.get("CFBundleURLSchemes"), list)
+              and "crabby-share" in u["CFBundleURLSchemes"]
               for u in url_types),
           "core plist declares the crabby-share:// URL scheme")
-    check("_crabby-share._tcp" in core.get("NSBonjourServices", []),
+    bonjour = core.get("NSBonjourServices", [])
+    check(isinstance(bonjour, list)
+          and "_crabby-share._tcp" in bonjour,
           "core plist declares the _crabby-share._tcp Bonjour service")
-    check(bool(core.get("NSLocalNetworkUsageDescription")),
+    check(isinstance(core.get("NSLocalNetworkUsageDescription"), str)
+          and bool(core["NSLocalNetworkUsageDescription"].strip()),
           "core plist explains local-network use")
 
     suite_text = read_text_bounded((macos / "Info-suite.plist.in"))
     for token in ("__DISPLAY__", "__BINARY__", "__BUNDLE_ID__",
-                  "__VERSION__"):
+                  "__VERSION__", "__CATEGORY__",
+                  "__HANDLER_TYPES__"):
         check(token in suite_text,
               f"suite plist template keeps the {token} token")
     suite = load_plist(macos / "Info-suite.plist.in")
@@ -149,14 +185,28 @@ def main():
     make_app = read_text_bounded((macos / "make-app.sh"))
     check("crates/app/Cargo.toml" in make_app,
           "make-app.sh reads the version from crates/app/Cargo.toml")
-    fallback = re.search(r'VERSION=([0-9][0-9A-Za-z.\-]*)', make_app)
-    check(fallback is not None and fallback.group(1) == version,
-          f"make-app.sh fallback version matches Cargo ({version})"
-          + ("" if fallback and fallback.group(1) == version
-             else f" -- desync: fallback="
-                  f"{fallback.group(1) if fallback else 'missing'}"))
-    check(make_app.count('s/__VERSION__/$VERSION/g') >= 2,
+    check(not re.search(r'VERSION=[0-9]', make_app)
+          and "refusing to guess" in make_app,
+          "make-app.sh has no hardcoded version fallback; an "
+          "unparseable Cargo version refuses")
+    check(make_app.count('s/__VERSION__/$(plist_value "$VERSION")/g') >= 2,
           "make-app.sh substitutes __VERSION__ for core and suite")
+    check("CRABBY_ALLOW_STUB_BINARIES" in make_app
+          and "check_macho" in make_app,
+          "make-app.sh gates binaries on Mach-O magic/CPU with "
+          "an explicit stub escape")
+    check("mime_uti_exts" in make_app
+          and "handler_fragment" in make_app
+          and "CFBundleDocumentTypes" in make_app
+          and "CFBundleURLTypes" in make_app
+          and "Alternate" in make_app
+          and "no macOS UTI mapping" in make_app,
+          "make-app.sh generates Alternate-role handler types "
+          "from the catalog, refusing unmapped MIME types")
+    check("app_category" in make_app
+          and "public.app-category." in make_app,
+          "make-app.sh derives LSApplicationCategoryType from "
+          "catalog Categories")
     check('bundle_id="com.crabbyfiles.' in make_app,
           "suite bundle ids derive under com.crabbyfiles.")
     check("NOT Developer ID signed or notarized" in make_app,

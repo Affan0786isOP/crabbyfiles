@@ -3970,3 +3970,304 @@ mod tests {
         assert!(s.is_valid());
     }
 }
+
+// ---------------------------------------------------------------------
+// Backend executor: apply multitasking settings to the host
+// ---------------------------------------------------------------------
+//
+// Linux: GNOME mutter/wm/shell gsettings with read-back (edge
+// tiling, dynamic/fixed workspaces, names, focus mode, switcher
+// scope). Windows: HKCU Explorer snap/shake values that Explorer
+// actually reads. macOS: Sequoia WindowManager tiling defaults +
+// Dock spaces behaviour. Tiling algorithms, gaps, shake tuning and
+// per-desktop backgrounds are Crabby-compositor features with no
+// host equivalent: refused by name.
+
+use crate::settings_backends::{CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+pub fn apply_multitasking_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &MultitaskingSettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            a.gsettings_bool(
+                runner,
+                "edge tiling (snap)",
+                "org.gnome.mutter",
+                "edge-tiling",
+                s.snap.enabled && s.snap.drag_to_edge,
+            );
+            a.gsettings_bool(
+                runner,
+                "dynamic workspaces",
+                "org.gnome.mutter",
+                "dynamic-workspaces",
+                s.workspaces.mode == WorkspaceMode::Dynamic,
+            );
+            if s.workspaces.mode == WorkspaceMode::Fixed {
+                a.gsettings(
+                    runner,
+                    "workspace count",
+                    "org.gnome.desktop.wm.preferences",
+                    "num-workspaces",
+                    &s.workspaces.count.clamp(1, 36).to_string(),
+                );
+            } else {
+                a.leg_refused(
+                    "workspace count",
+                    "GNOME dynamic workspaces ignore a fixed count",
+                );
+            }
+            let names: Vec<&str> = s
+                .workspaces
+                .names
+                .iter()
+                .map(|n| n.as_str())
+                .filter(|n| {
+                    !n.is_empty()
+                        && n.len() <= 64
+                        && !n.chars().any(|c| c.is_control() || c == '\'' || c == '"')
+                })
+                .collect();
+            if names.len() == s.workspaces.names.len() && !names.is_empty() {
+                let value = format!(
+                    "[{}]",
+                    names
+                        .iter()
+                        .map(|n| format!("'{n}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                a.gsettings(
+                    runner,
+                    "workspace names",
+                    "org.gnome.desktop.wm.preferences",
+                    "workspace-names",
+                    &value,
+                );
+            } else if !s.workspaces.names.is_empty() {
+                a.leg_refused(
+                    "workspace names",
+                    "a name is empty/unsafe for GVariant text",
+                );
+            }
+            a.gsettings(
+                runner,
+                "focus mode",
+                "org.gnome.desktop.wm.preferences",
+                "focus-mode",
+                if s.tiling.focus_follows_mouse {
+                    "sloppy"
+                } else {
+                    "click"
+                },
+            );
+            a.gsettings_bool(
+                runner,
+                "app switcher current workspace",
+                "org.gnome.shell.app-switcher",
+                "current-workspace-only",
+                s.alt_tab.scope == AltTabScope::CurrentDesktop,
+            );
+            a.gsettings_bool(
+                runner,
+                "window switcher current workspace",
+                "org.gnome.shell.window-switcher",
+                "current-workspace-only",
+                s.alt_tab.scope == AltTabScope::CurrentDesktop,
+            );
+            a.gsettings_bool(
+                runner,
+                "workspaces on all monitors",
+                "org.gnome.mutter",
+                "workspaces-only-on-primary",
+                !s.workspaces.per_monitor,
+            );
+            a.leg_refused(
+                "snap layouts / assist",
+                "GNOME has no snap-layout picker setting; Crabby compositor feature",
+            );
+            a.leg_refused(
+                "tiling algorithm / gaps",
+                "GNOME is not a tiling WM; Crabby compositor feature",
+            );
+            a.leg_refused(
+                "shake to minimize",
+                "no GNOME equivalent; Crabby compositor feature",
+            );
+        }
+        OsKind::Windows => {
+            let adv = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+            a.reg_dword(
+                runner,
+                "snap windows",
+                adv,
+                "SnapAssist",
+                u32::from(s.snap.enabled),
+            );
+            a.reg_dword(
+                runner,
+                "snap assist flyout",
+                adv,
+                "EnableSnapAssistFlyout",
+                u32::from(s.snap.snap_assist),
+            );
+            a.reg_dword(
+                runner,
+                "snap layout hover",
+                adv,
+                "EnableSnapBar",
+                u32::from(s.snap.show_layouts_on_hover),
+            );
+            a.reg_dword(
+                runner,
+                "shake to minimize",
+                adv,
+                "DisallowShaking",
+                u32::from(!s.shake.enabled),
+            );
+            a.reg_dword(
+                runner,
+                "taskbar on all desktops",
+                adv,
+                "MMTaskbarEnabled",
+                u32::from(s.workspaces.pinned_on_all_desktops),
+            );
+            a.leg_refused(
+                "virtual desktop count/names",
+                "Windows virtual desktops have no stock count/name command",
+            );
+            a.leg_refused(
+                "alt-tab scope",
+                "AltTabSettings bitfield is undocumented; not rewritten blind",
+            );
+            a.leg_refused(
+                "tiling algorithm / gaps",
+                "Windows snap has no tiling algorithm/gap setting; Crabby feature",
+            );
+        }
+        OsKind::MacOs => {
+            let wm = "com.apple.WindowManager";
+            a.defaults_bool(
+                runner,
+                "tile by edge drag",
+                wm,
+                "EnableTilingByEdgeDrag",
+                s.snap.enabled && s.snap.drag_to_edge,
+            );
+            a.defaults_bool(
+                runner,
+                "tile by top edge drag",
+                wm,
+                "EnableTopTilingByEdgeDrag",
+                s.snap.enabled,
+            );
+            a.defaults_bool(
+                runner,
+                "tiling option accelerator",
+                wm,
+                "EnableTilingOptionAccelerator",
+                s.snap.keyboard_shortcuts,
+            );
+            // mru-spaces = auto-rearrange Spaces by recent use;
+            // wrap navigation has no macOS equivalent, so this leg
+            // maps the closest real behaviour and says so in label.
+            a.defaults_bool(
+                runner,
+                "spaces auto-rearrange (closest to wrap)",
+                "com.apple.dock",
+                "mru-spaces",
+                s.workspaces.wrap_navigation,
+            );
+            a.defaults_bool(
+                runner,
+                "group windows by app in Expose",
+                "com.apple.dock",
+                "expose-group-apps",
+                s.alt_tab.scope == AltTabScope::CurrentApp,
+            );
+            a.leg_refused(
+                "workspace count/names",
+                "macOS Spaces count/names have no defaults key",
+            );
+            a.leg_refused("shake to minimize", "no macOS equivalent");
+            a.leg_refused(
+                "tiling algorithm / gaps",
+                "macOS tiling has no algorithm/gap defaults key; Crabby feature",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused("multitasking", "no host backend known for this OS");
+        }
+    }
+    if os != OsKind::Other {
+        a.leg_refused(
+            "per-desktop backgrounds",
+            "host wallpaper is applied by Personalization settings, not duplicated here",
+        );
+    }
+    a.finish("Multitasking")
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn linux_multitasking_legs() {
+        let mut s = MultitaskingSettings::default();
+        s.workspaces.mode = WorkspaceMode::Fixed;
+        s.workspaces.count = 4;
+        s.workspaces.names = vec!["Code".into(), "Chat".into()];
+        let probe = apply_multitasking_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_multitasking_with(&mock, OsKind::Linux, &s);
+        assert_eq!(out.status, HostStatus::Partial, "{}", out.message);
+        assert!(out.applied_legs >= 8, "{}", out.message);
+        assert!(out
+            .attempted
+            .iter()
+            .any(|a| a.contains(&"['Code', 'Chat']".to_string())));
+    }
+
+    #[test]
+    fn windows_mac_multitasking_and_unsafe_names() {
+        let s = MultitaskingSettings::default();
+        let out = apply_multitasking_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out.message.contains("virtual desktop"), "{}", out.message);
+        let out = apply_multitasking_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "defaults"));
+        assert!(out.message.contains("shake"), "{}", out.message);
+
+        let mut s = MultitaskingSettings::default();
+        s.workspaces.names = vec!["it's".into()];
+        let out = apply_multitasking_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(out.message.contains("workspace names"), "{}", out.message);
+        assert!(out
+            .attempted
+            .iter()
+            .all(|a| !a.iter().any(|x| x.contains("it's"))));
+
+        let out = apply_multitasking_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+    }
+}

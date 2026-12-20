@@ -172,8 +172,9 @@ use foundation::crypto::Sha256;
 pub mod agent;
 pub mod bundle;
 pub use bundle::{
-    execute_bundle_import, export_bundle, inspect_bundle, plan_bundle_import, BundleImportPlan,
-    BundleImportReport, BundleInfo,
+    execute_bundle_import, execute_bundle_import_with_trust, export_bundle, inspect_bundle,
+    inspect_bundle_with_trust, plan_bundle_import, plan_bundle_import_with_trust, BundleImportPlan,
+    BundleImportReport, BundleInfo, BundleTrustPolicy,
 };
 pub mod dedup;
 pub use dedup::{
@@ -207,14 +208,17 @@ pub use drill::{
     MAX_DRILL_POINTS, MAX_DRILL_POLICY_TEXT_BYTES,
 };
 pub mod excludes;
-pub use excludes::{ExcludePattern, ExcludeSet};
+pub use excludes::{
+    ExcludeCheck, ExcludeCheckReport, ExcludeDiagnostic, ExcludeDiagnosticKind, ExcludePattern,
+    ExcludeSet, ExcludeTraceStep, MAX_EXCLUDE_CHECK_PATHS, MAX_EXCLUDE_PATTERNS,
+};
 pub mod daemon;
 pub mod editor;
 pub use editor::{
-    create_job_in_file, cycle_schedule, execute_delete_job, parse_excludes_field,
-    parse_retention_text, parse_schedule_text, parse_sources_field, plan_delete_job,
-    retention_text, schedule_text, set_job_enabled_in_file, unique_job_id, update_job_in_file,
-    DeleteJobPlan, JobDraft,
+    create_job_in_file, cycle_schedule, execute_delete_job, orchestration_text,
+    parse_excludes_field, parse_orchestration_text, parse_retention_text, parse_schedule_text,
+    parse_sources_field, plan_delete_job, retention_text, schedule_text, set_job_enabled_in_file,
+    unique_job_id, update_job_in_file, DeleteJobPlan, JobDraft,
 };
 pub mod i18n;
 pub use compare::{
@@ -222,14 +226,23 @@ pub use compare::{
     RestoreSelection, SnapshotDiff,
 };
 pub use daemon::{
-    default_jobs_path, load_jobs_file, parse_jobs_file, run_due_jobs, save_jobs_file,
-    serialize_jobs_file, JobOutcome, JobTickReport,
+    backoff_secs, daemon_state_path, default_jobs_path, load_daemon_state, load_jobs_file,
+    parse_jobs_file, plan_due_orchestration, run_daemon_loop, run_due_jobs,
+    run_due_jobs_orchestrated, save_jobs_file, serialize_jobs_file, DaemonJobState,
+    DaemonLoopConfig, DaemonLoopReport, JobOutcome, JobTickReport, OrchestratedTickReport,
+    BASE_BACKOFF_SECS, DAEMON_STATE_NAME, MAX_BACKOFF_SECS,
 };
 pub mod integrity;
 pub mod lock;
+pub mod orchestration;
 pub use lock::{
     execute_lock_break, plan_lock_break, JobLock, LockBreakEntry, LockBreakPlan, LockOwner,
     JOB_LOCK_NAME, LEGACY_DAEMON_LOCK_NAME,
+};
+pub use orchestration::{
+    plan_orchestration, simulate_outcomes, DeferredJob, FailurePolicy, JobNode, JobOrchestration,
+    OrchestrationPlan, OrchestrationPolicy, OutcomeSimulation, PlannedJob, SimulatedOutcome, Wave,
+    MAX_AGING_BONUS, MAX_ORCHESTRATION_EDGES, MAX_ORCHESTRATION_JOBS,
 };
 pub mod planning;
 pub mod retention;
@@ -238,11 +251,35 @@ pub use retention::{
     PruneAction, PruneDecision, PrunePlan, PrunePolicy, PruneProjection, SafetyGate, SnapshotMeta,
     MAX_POLICY_TEXT_BYTES, MAX_RETENTION_SNAPSHOTS,
 };
+pub mod service;
+pub mod signing;
+pub use signing::{
+    execute_key_rotation, generate_signing_key, key_id as signing_key_id, load_public_key,
+    load_signature_text, load_signing_seed, parse_hex_32, plan_key_rotation, public_key_for_seed,
+    sign_all_manifests, sign_manifest, signature_path, verify_job_signatures,
+    verify_manifest_signature, verify_signature_text, ManifestSignature, RotationPlan,
+    RotationReport, RotationRow, SignatureReport, SignatureVerdict, MAX_TRUSTED_KEYS,
+    SIGNATURE_NAME,
+};
+pub mod shared_store;
 pub mod timeline;
 pub mod verify_plan;
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
     CatchUpPolicy, DueAssessment, DueState, GfsDecision, GfsPolicy,
+};
+pub use service::{
+    install_stop_signals, local_schedule_label, new_stop_flag, next_after_local, plan_service,
+    stop_signal_received, GapPolicy, OverlapPolicy, ServiceFile, ServiceKind, ServicePlan,
+    TimeZone,
+};
+pub use shared_store::{
+    execute_shared_store_gc, execute_shared_store_migration, inventory_from_manifests,
+    plan_shared_store, plan_shared_store_for_jobs, plan_shared_store_gc, shared_store_for_job_dir,
+    shared_store_marker, JobChunkInventory, JobSharing, SharedGcPlan, SharedGcReport,
+    SharedStoreJobReport, SharedStoreMarker, SharedStoreMigrationReport, SharedStorePlan,
+    SharedStorePolicy, SharedStoreStep, SharedStoreVerdict, MAX_SHARED_CHUNK_REFS, MAX_SHARED_JOBS,
+    MAX_SHARED_LISTED, SHARED_STORE_MARKER,
 };
 pub use timeline::{
     ChainHealth, Churn, ChurnEntry, ChurnKind, DeletedFile, FileVersion, QuotaForecast,
@@ -352,6 +389,43 @@ pub enum Schedule {
         hour: u8,
         minute: u8,
     },
+    /// Monthly on `day` (1..=31), clamped to the month's
+    /// last day in shorter months (a day-31 job runs Feb
+    /// 28/29, never skips February). Leap-18.
+    Monthly {
+        day: u8,
+        hour: u8,
+        minute: u8,
+    },
+}
+
+/// Days in a Gregorian month.
+pub fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Unix seconds for a UTC civil date/time (inverse of
+/// [`civil_from_unix`], Howard Hinnant's days-from-civil).
+pub fn unix_from_civil(year: i64, month: u32, day: u32, hour: u32, minute: u32) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    (days.max(0) as u64) * 86_400 + hour as u64 * 3600 + minute as u64 * 60
 }
 
 impl Schedule {
@@ -375,6 +449,12 @@ impl Schedule {
                 }
                 hm(hour, minute)
             }
+            Schedule::Monthly { day, hour, minute } => {
+                if !(1..=31).contains(&day) {
+                    return invalid("monthly day must be 1 .. 31");
+                }
+                hm(hour, minute)
+            }
         }
     }
 
@@ -391,6 +471,9 @@ impl Schedule {
                 "Weekly on {} at {hour:02}:{minute:02} UTC",
                 WEEKDAYS[(weekday % 7) as usize]
             ),
+            Schedule::Monthly { day, hour, minute } => {
+                format!("Monthly on day {day} at {hour:02}:{minute:02} UTC")
+            }
         }
     }
 
@@ -422,6 +505,21 @@ impl Schedule {
                     let _ = delta;
                 }
                 Some(at)
+            }
+            Schedule::Monthly { day, hour, minute } => {
+                let (year, month, ..) = civil_from_unix(now_unix);
+                let at_in = |y: i64, m: u32| {
+                    let d = (day as u32).min(days_in_month(y, m));
+                    unix_from_civil(y, m, d, hour as u32, minute as u32)
+                };
+                let at = at_in(year, month);
+                if at > now_unix {
+                    Some(at)
+                } else if month == 12 {
+                    Some(at_in(year + 1, 1))
+                } else {
+                    Some(at_in(year, month + 1))
+                }
             }
         }
     }
@@ -518,6 +616,15 @@ pub struct BackupJob {
     /// directories, `/` patterns match source-relative paths,
     /// trailing `/` is directories-only, `!` re-includes.
     pub excludes: Vec<String>,
+    /// Multi-job orchestration settings (Leap-22): priority,
+    /// dependencies, exclusive group, resource estimates.
+    /// Default = no dependencies, unit resources.
+    pub orchestration: orchestration::JobOrchestration,
+    /// Auto-signing key custody (Leap-25): when set, every
+    /// backup signs its manifest with this seed file before
+    /// the snapshot lands. The seed never passes through the
+    /// agent facade; the jobs file holds only the path.
+    pub signing_key_file: Option<PathBuf>,
 }
 
 impl BackupJob {
@@ -532,6 +639,8 @@ impl BackupJob {
             retention: Retention::default(),
             enabled: true,
             excludes: vec!["*.tmp".into(), ".DS_Store".into()],
+            orchestration: orchestration::JobOrchestration::default(),
+            signing_key_file: None,
         }
     }
 
@@ -542,9 +651,16 @@ impl BackupJob {
         self.job_dir().join("snapshots")
     }
     /// Content-addressed chunk store shared by all snapshots of
-    /// this job (see [`dedup`]).
+    /// this job (see [`dedup`]). Leap-20: a job repointed at a
+    /// cross-job shared store by a `shared-store.txt` marker
+    /// ingests/verifies/restores against that store instead,
+    /// so new backups deduplicate across jobs too. A malformed
+    /// marker is ignored here (per-job store, which then
+    /// verifies loudly as missing after a retire) and refused
+    /// by migration, never guessed around.
     pub fn chunk_store_dir(&self) -> PathBuf {
-        self.job_dir().join("chunks")
+        shared_store::shared_store_for_job_dir(&self.job_dir())
+            .unwrap_or_else(|| self.job_dir().join("chunks"))
     }
 
     /// Shape checks that do not touch the filesystem, plus the
@@ -584,6 +700,9 @@ impl BackupJob {
             return invalid("job has no destination");
         }
         self.schedule.validate()?;
+        self.orchestration
+            .validate(&self.id)
+            .map_err(|e| BackupError::Invalid(format!("job {:?}: {e}", self.id)))?;
         // A malformed exclude pattern is a job error, reported by
         // pattern text, never a pattern that silently matches
         // nothing while the job backs up what it meant to skip.
@@ -607,6 +726,27 @@ impl BackupJob {
                     src_abs.display(),
                     dest.display()
                 ));
+            }
+        }
+        // The auto-sign seed must never be inside a source (it
+        // would be ingested and exported as plaintext chunk
+        // content) or inside the destination (snapshot readers
+        // would hold the signing key). Lexical check, matching
+        // the source/destination rule above; a symlinked parent
+        // aliasing a source is not resolved here.
+        if let Some(seed) = &self.signing_key_file {
+            let seed_abs = absolute_lexical(seed);
+            if seed_abs.starts_with(&dest) {
+                return invalid(
+                    "signing key file is inside the destination; keep the seed outside the backup",
+                );
+            }
+            for src in &self.sources {
+                if seed_abs.starts_with(absolute_lexical(src)) {
+                    return invalid(
+                        "signing key file is inside a source; it would be backed up in plaintext",
+                    );
+                }
             }
         }
         // Overlapping sources would back the same files up twice
@@ -988,6 +1128,9 @@ impl SnapshotManifest {
             }
             match parts[0] {
                 "crabby-backup-manifest" => {
+                    if parts.len() != 2 {
+                        return Err(bad("manifest header needs exactly one version"));
+                    }
                     m.version = parts
                         .get(1)
                         .and_then(|v| v.parse().ok())
@@ -997,32 +1140,50 @@ impl SnapshotManifest {
                     }
                 }
                 "snapshot" => {
-                    m.snapshot_id = unescape(parts.get(1).ok_or_else(|| bad("snapshot"))?)
+                    if parts.len() != 2 {
+                        return Err(bad("snapshot needs exactly one id"));
+                    }
+                    m.snapshot_id = unescape(parts[1])
                 }
                 "job" => {
-                    m.job_id = unescape(parts.get(1).ok_or_else(|| bad("job id"))?);
+                    if !(2..=3).contains(&parts.len()) {
+                        return Err(bad("job needs id and optional name"));
+                    }
+                    m.job_id = unescape(parts[1]);
                     m.job_name = unescape(parts.get(2).copied().unwrap_or(""));
                 }
                 "created" => {
+                    if parts.len() != 2 {
+                        return Err(bad("created needs exactly one timestamp"));
+                    }
                     m.created_unix = parts
                         .get(1)
                         .and_then(|v| v.parse().ok())
                         .ok_or_else(|| bad("bad created"))?
                 }
                 "parent" => {
-                    let v = unescape(parts.get(1).copied().unwrap_or("-"));
+                    if parts.len() != 2 {
+                        return Err(bad("parent needs exactly one id"));
+                    }
+                    let v = unescape(parts[1]);
                     m.parent_id = if v == "-" { None } else { Some(v) };
                 }
                 "parent-manifest-sha256" => {
-                    let v = parts.get(1).copied().unwrap_or("");
+                    if parts.len() != 2 {
+                        return Err(bad("parent-manifest-sha256 needs exactly one digest"));
+                    }
+                    let v = parts[1];
                     if !is_sha256_hex(v) {
                         return Err(bad("parent-manifest-sha256 is not 64 hex digits"));
                     }
                     m.parent_manifest_sha256 = Some(v.to_ascii_lowercase());
                 }
-                "source" => m
-                    .sources
-                    .push(unescape(parts.get(1).ok_or_else(|| bad("source"))?)),
+                "source" => {
+                    if parts.len() != 2 {
+                        return Err(bad("source needs exactly one path"));
+                    }
+                    m.sources.push(unescape(parts[1]))
+                }
                 "empty-dir" => {
                     if parts.len() != 2 {
                         return Err(bad("empty-dir needs exactly one rel path"));
@@ -1201,6 +1362,25 @@ impl SnapshotManifest {
                     return invalid("manifest sources are empty or duplicated");
                 }
             }
+        }
+        // Control characters (raw or %-escaped, e.g. ESC) in
+        // header fields are terminal/log injection when ids and
+        // names are rendered; the writer only ever escapes
+        // tab/newline/CR, and only job_name/sources may carry
+        // those. Anything else is a spliced manifest.
+        let bad_control = |s: &str, allow_ws: bool| {
+            s.chars()
+                .any(|c| c.is_control() && !(allow_ws && matches!(c, '\t' | '\n' | '\r')))
+        };
+        if bad_control(&m.snapshot_id, false)
+            || bad_control(&m.job_id, false)
+            || bad_control(&m.job_name, true)
+            || m.parent_id
+                .as_deref()
+                .is_some_and(|id| bad_control(id, false))
+            || m.sources.iter().any(|src| bad_control(src, true))
+        {
+            return invalid("manifest header field contains a control character");
         }
         if m.snapshot_id.len() > 256
             || m.job_id.len() > 256
@@ -1516,7 +1696,14 @@ fn unescape(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        // Both escape bytes must be ASCII hex before slicing:
+        // `%a` + a multi-byte char otherwise slices across a
+        // char boundary and panics on a hostile manifest.
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
             if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                 out.push(v);
                 i += 3;
@@ -1530,6 +1717,38 @@ fn unescape(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------- hashing / scan
+
+/// Create a staging temp file without ever writing through a
+/// planted symlink at its (often predictable) name:
+/// `create_new` only. A leftover *regular* temp from a crashed
+/// run is removed and retried once; a symlink or other
+/// non-regular entry is refused, never followed or removed.
+pub(crate) fn create_temp_file(path: &Path) -> Result<fs::File> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(f) => Ok(f),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let regular = fs::symlink_metadata(path)
+                .map(|md| md.is_file() && !md.file_type().is_symlink())
+                .unwrap_or(false);
+            if !regular {
+                return invalid(format!(
+                    "temp file {} already exists and is not a regular file; refusing",
+                    path.display()
+                ));
+            }
+            fs::remove_file(path)?;
+            Ok(fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 
 pub fn hash_file(path: &Path) -> Result<(u64, String)> {
     let mut file = fs::File::open(path)?;
@@ -1666,6 +1885,22 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
             .map(|d| d.rel_path.clone())
             .filter(|d| !excluded.contains(d.as_str()))
             .collect();
+        // Ancestors of every kept file/link, once: scanning all
+        // files per directory is quadratic on large trees.
+        let mut content_ancestors: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        for rel in scan
+            .files
+            .iter()
+            .map(|(f, _)| f.rel_path.as_str())
+            .chain(scan.symlinks.iter().map(|l| l.rel_path.as_str()))
+        {
+            let mut rest = rel;
+            while let Some((parent, _)) = rest.rsplit_once('/') {
+                content_ancestors.insert(parent);
+                rest = parent;
+            }
+        }
         let mut deepest_first: Vec<&DirEntry> = dirs.iter().collect();
         deepest_first.sort_by_key(|d| std::cmp::Reverse(d.rel_path.matches('/').count()));
         for dir in deepest_first {
@@ -1673,11 +1908,7 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
                 continue;
             }
             let under = format!("{}/", dir.rel_path);
-            let keeps_something = scan
-                .files
-                .iter()
-                .any(|(f, _)| f.rel_path.starts_with(&under))
-                || scan.symlinks.iter().any(|l| l.rel_path.starts_with(&under))
+            let keeps_something = content_ancestors.contains(dir.rel_path.as_str())
                 || kept.iter().any(|k| k.starts_with(&under));
             if keeps_something {
                 kept.insert(dir.rel_path.clone());
@@ -1685,19 +1916,25 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
         }
         dirs.retain(|d| kept.contains(&d.rel_path));
     }
+    // Ancestor set once, not a full file/link scan per
+    // directory (quadratic on large trees).
+    let mut content_ancestors: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for rel in scan
+        .files
+        .iter()
+        .map(|(f, _)| f.rel_path.as_str())
+        .chain(scan.symlinks.iter().map(|l| l.rel_path.as_str()))
+    {
+        let mut rest = rel;
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            content_ancestors.insert(parent);
+            rest = parent;
+        }
+    }
     scan.empty_dirs = dirs
         .iter()
         .map(|d| d.rel_path.clone())
-        .filter(|dir| {
-            !scan
-                .files
-                .iter()
-                .any(|(f, _)| f.rel_path.starts_with(&format!("{dir}/")))
-                && !scan
-                    .symlinks
-                    .iter()
-                    .any(|l| l.rel_path.starts_with(&format!("{dir}/")))
-        })
+        .filter(|dir| !content_ancestors.contains(dir.as_str()))
         .collect();
     scan.dirs = dirs;
     Ok(scan)
@@ -2437,6 +2674,10 @@ pub struct RunReport {
     pub skipped_symlinks: usize,
     pub skipped_special: usize,
     pub skipped_excluded: usize,
+    /// Key id of the auto-signing key when the job is
+    /// configured with `signing-key-file` (Leap-25); the
+    /// snapshot's `manifest.sig` was written before landing.
+    pub signed_key_id: Option<String>,
 }
 
 /// Phase of a running backup, reported through
@@ -2505,6 +2746,19 @@ pub fn run_backup_with_progress(
     if !job.enabled {
         return invalid(format!("job {:?} is disabled", job.name));
     }
+    // Auto-sign custody (Leap-25): load the seed before any
+    // ingest so a missing/corrupt key file fails the run
+    // with no snapshot created, never an unsigned snapshot
+    // the operator believes is signed.
+    let signing_seed = match &job.signing_key_file {
+        Some(path) => Some(signing::load_signing_seed(path).map_err(|e| {
+            BackupError::Invalid(format!(
+                "auto-sign key file {} unusable, backup not started: {e}",
+                path.display()
+            ))
+        })?),
+        None => None,
+    };
     // Held across scan, ingest, manifest landing and history:
     // GC/retention/restore/a second backup of this job refuse
     // with the owner named instead of racing the chunk store.
@@ -2551,22 +2805,27 @@ pub fn run_backup_with_progress(
     // Unique snapshot id even for two runs in the same second.
     let base_id = snapshot_id_for(now_unix);
     let snapshots_dir = job.snapshots_dir();
-    fs::create_dir_all(&snapshots_dir)?;
+    // The job dir is lock-guarded and real (see JobLock); the
+    // snapshots component below it must be real too, or a
+    // planted symlink redirects every snapshot outside the
+    // destination the user chose.
+    ensure_real_dir(&snapshots_dir)?;
     let mut snapshot_id = base_id.clone();
     let mut n = 2;
-    while snapshots_dir.join(&snapshot_id).exists() {
+    while fs::symlink_metadata(snapshots_dir.join(&snapshot_id)).is_ok() {
         snapshot_id = format!("{base_id}-{n}");
         n += 1;
     }
     let partial = snapshots_dir.join(format!(".partial-{snapshot_id}"));
-    if partial.exists() {
+    if fs::symlink_metadata(&partial).is_ok() {
         return invalid(format!(
             "leftover partial snapshot {} - remove it to retry",
             partial.display()
         ));
     }
     let files_root = partial.join("files");
-    fs::create_dir_all(&files_root)?;
+    fs::create_dir(&partial)?;
+    fs::create_dir(&files_root)?;
 
     let unchanged: Vec<&str> = diff.unchanged.iter().map(|s| s.as_str()).collect();
     let store = job.chunk_store_dir();
@@ -2584,16 +2843,18 @@ pub fn run_backup_with_progress(
         let mut files_done = 0usize;
         let mut bytes_done = 0u64;
         for dir in &scan.empty_dirs {
-            fs::create_dir_all(files_root.join(dir))?;
+            ensure_rel_dirs(&files_root, dir)?;
         }
         for link in symlinks.iter_mut() {
             let dest = files_root.join(&link.rel_path);
-            let made = dest
-                .parent()
-                .map(fs::create_dir_all)
-                .transpose()
-                .map_err(BackupError::from)
-                .and_then(|_| create_symlink(&link.target, link.target_kind, &dest));
+            // Parents component-checked: a link stored earlier
+            // in this loop must not become a redirect for a
+            // later link's parent chain.
+            let made = match link.rel_path.rsplit_once('/') {
+                Some((parent_rel, _)) => ensure_rel_dirs(&files_root, parent_rel).map(|_| ()),
+                None => Ok(()),
+            }
+            .and_then(|_| create_symlink(&link.target, link.target_kind, &dest));
             // Manifest-only fallback: a platform that refuses
             // link creation (Windows privilege) must not fail
             // the whole backup, and the record says so honestly.
@@ -2665,7 +2926,7 @@ pub fn run_backup_with_progress(
         // Best-effort cleanup of the partial we just created.
         // Chunks already written stay in the store unreferenced;
         // plan-first GC reclaims them, never an implicit delete.
-        let _ = fs::remove_dir_all(&partial);
+        remove_partial_dir(&partial);
         let _ = append_history(
             &job.job_dir(),
             &HistoryEntry {
@@ -2689,7 +2950,7 @@ pub fn run_backup_with_progress(
         bytes_total,
         current: String::new(),
     }) {
-        let _ = fs::remove_dir_all(&partial);
+        remove_partial_dir(&partial);
         let _ = append_history(
             &job.job_dir(),
             &HistoryEntry {
@@ -2722,8 +2983,48 @@ pub fn run_backup_with_progress(
         dirs: scan.dirs.clone(),
         files: current,
     };
-    fs::write(partial.join(MANIFEST_NAME), manifest.to_text())?;
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(partial.join(MANIFEST_NAME))?;
+        f.write_all(manifest.to_text().as_bytes())?;
+        f.sync_all()?;
+    }
+    // Sign inside the partial folder so the sidecar lands
+    // atomically with the snapshot rename; a signing failure
+    // removes the partial and records the failure, exactly
+    // like a build failure.
+    let signed_key_id = match &signing_seed {
+        Some(seed) => match signing::sign_manifest(&partial, &job.id, seed, now_unix) {
+            Ok(sig) => Some(signing::key_id(&sig.public_key)),
+            Err(e) => {
+                remove_partial_dir(&partial);
+                let _ = append_history(
+                    &job.job_dir(),
+                    &HistoryEntry {
+                        unix: now_unix,
+                        job_id: job.id.clone(),
+                        event: HistoryEvent::BackupFailed,
+                        snapshot_id: snapshot_id.clone(),
+                        files: 0,
+                        bytes: 0,
+                        message: format!("auto-sign failed: {e}"),
+                    },
+                );
+                return Err(e);
+            }
+        },
+        None => None,
+    };
     let snapshot_dir = snapshots_dir.join(&snapshot_id);
+    if fs::symlink_metadata(&snapshot_dir).is_ok() {
+        remove_partial_dir(&partial);
+        return invalid(format!(
+            "snapshot {} appeared during backup; refusing to overwrite it",
+            snapshot_id
+        ));
+    }
     fs::rename(&partial, &snapshot_dir)?;
 
     append_history(
@@ -2735,7 +3036,10 @@ pub fn run_backup_with_progress(
             snapshot_id: snapshot_id.clone(),
             files: manifest.files.len(),
             bytes: manifest.total_bytes(),
-            message: diff.summary(),
+            message: match &signed_key_id {
+                Some(key) => format!("{}; manifest signed (key {key})", diff.summary()),
+                None => diff.summary(),
+            },
         },
     )?;
 
@@ -2772,6 +3076,7 @@ pub fn run_backup_with_progress(
         skipped_symlinks: scan.skipped_symlinks,
         skipped_special: scan.skipped_special,
         skipped_excluded: scan.skipped_excluded,
+        signed_key_id,
     })
 }
 
@@ -3019,23 +3324,33 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
     // deleted file's folder) is unlisted content. For a legacy
     // manifest with no empty-dir records this reduces to exactly
     // the file ancestors an old snapshot would contain.
-    let expected_dir = |dir: &str| {
-        manifest.empty_dirs.iter().any(|d| d == dir)
-            || manifest
-                .files
-                .iter()
-                .filter(|f| !f.is_chunked())
-                .any(|f| f.rel_path.starts_with(&format!("{dir}/")))
-            || manifest
-                .empty_dirs
-                .iter()
-                .any(|d| d.starts_with(&format!("{dir}/")))
-            || manifest
+    // Expected dirs = recorded empty dirs plus every ancestor
+    // of a listed path, computed once: testing each on-disk
+    // directory against every manifest record (with a fresh
+    // format! per pair) is quadratic on hostile snapshots.
+    let mut expected_dirs: std::collections::HashSet<&str> =
+        manifest.empty_dirs.iter().map(String::as_str).collect();
+    for rel in manifest
+        .files
+        .iter()
+        .filter(|f| !f.is_chunked())
+        .map(|f| f.rel_path.as_str())
+        .chain(manifest.empty_dirs.iter().map(String::as_str))
+        .chain(
+            manifest
                 .symlinks
                 .iter()
                 .filter(|l| l.stored)
-                .any(|l| l.rel_path.starts_with(&format!("{dir}/")))
-    };
+                .map(|l| l.rel_path.as_str()),
+        )
+    {
+        let mut rest = rel;
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            expected_dirs.insert(parent);
+            rest = parent;
+        }
+    }
+    let expected_dir = |dir: &str| expected_dirs.contains(dir);
     report.missing_chunks.sort();
     report.missing_chunks.dedup();
     report.corrupt_chunks.sort();
@@ -3059,33 +3374,43 @@ fn collect_snapshot_files(
     dirs_out: &mut Vec<String>,
     report: &mut VerifyReport,
 ) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && prefix.is_empty() => return,
-        Err(_) => {
-            if !prefix.is_empty() {
-                report.corrupt.push(prefix.to_string());
+    // Explicit stack, not recursion: nesting depth on disk is
+    // attacker-controlled and must not become stack depth.
+    let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), prefix.to_string())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && prefix.is_empty() => continue,
+            Err(_) => {
+                if !prefix.is_empty() {
+                    report.corrupt.push(prefix);
+                }
+                continue;
             }
-            return;
-        }
-    };
-    let mut names: Vec<_> = entries.flatten().collect();
-    names.sort_by_key(|e| e.file_name());
-    for entry in names {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let rel = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
         };
-        match fs::symlink_metadata(entry.path()) {
-            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
-                dirs_out.push(rel.clone());
-                collect_snapshot_files(&entry.path(), &rel, out, dirs_out, report)
+        let mut names: Vec<_> = entries.flatten().collect();
+        names.sort_by_key(|e| e.file_name());
+        // Push in reverse so traversal order matches the old
+        // recursive walk (callers sort, but corrupt order is
+        // user-visible).
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        for entry in names {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            match fs::symlink_metadata(entry.path()) {
+                Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                    dirs_out.push(rel.clone());
+                    subdirs.push((entry.path(), rel));
+                }
+                Ok(_) => out.push(rel),
+                Err(_) => report.corrupt.push(rel),
             }
-            Ok(_) => out.push(rel),
-            Err(_) => report.corrupt.push(rel),
         }
+        stack.extend(subdirs.into_iter().rev());
     }
 }
 
@@ -3322,8 +3647,9 @@ impl RestorePlan {
             // content bytes; one whose primary was filtered
             // out of a selective plan copies, and counts.
             .filter(|a| self.hardlink_primary(a).is_none())
-            .map(|a| a.size)
-            .sum()
+            // Hostile legacy sizes near u64::MAX must saturate,
+            // not panic (debug) or wrap to a tiny total (release).
+            .fold(0u64, |acc, a| acc.saturating_add(a.size))
     }
     pub fn summary(&self) -> String {
         let count = |k: RestoreActionKind| self.actions.iter().filter(|a| a.kind == k).count();
@@ -3908,18 +4234,23 @@ fn restore_ancestor_has_symlink(target_root: &Path, destination: &Path) -> bool 
     false
 }
 
-/// Create the staging temp file beside a restore destination
-/// (same directory, so landing is a same-filesystem rename).
-fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
+/// Create a staging temp file in `dir` that no pre-planted
+/// entry can redirect: the name carries pid + a process-wide
+/// sequence and is opened `create_new`, so a symlink (or any
+/// file) planted at a guessed name is never followed or
+/// truncated — the next sequence number is tried instead.
+/// Every atomic-write path in this crate (restore, bundle
+/// export/import, encryption, signing, repair, chunk store,
+/// shared store) stages through here; a predictable
+/// `File::create` temp name would let anyone who can write
+/// the directory aim the write at a victim file through a
+/// planted symlink.
+pub(crate) fn create_unique_temp(dir: &Path, prefix: &str) -> Result<(PathBuf, fs::File)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let parent = destination
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
     for _ in 0..100 {
         let seq = SEQ.fetch_add(1, Ordering::SeqCst);
-        let candidate = parent.join(format!(".crabby-restore-{}-{seq}", std::process::id()));
+        let candidate = dir.join(format!(".{prefix}-{}-{seq}", std::process::id()));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -3930,7 +4261,107 @@ fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
             Err(e) => return Err(e.into()),
         }
     }
-    invalid("restore refused: cannot create a temp file beside the destination")
+    invalid(format!(
+        "cannot create a temp file in {}; refusing",
+        dir.display()
+    ))
+}
+
+/// Refuse when `path` exists but is not a real directory (a
+/// planted symlink must never redirect writes below a root
+/// the caller chose), creating it when absent. Only the
+/// final component is created; callers walk components so
+/// every level below their root is checked.
+pub(crate) fn ensure_real_dir(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => Ok(()),
+        Ok(_) => invalid(format!(
+            "{} exists but is not a real directory; refusing to write through it",
+            path.display()
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            // A concurrent creator (another ingest landing the
+            // same fanout) is fine iff what appeared is a real
+            // directory; anything else still refuses.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                match fs::symlink_metadata(path) {
+                    Ok(md) if md.is_dir() && !md.file_type().is_symlink() => Ok(()),
+                    _ => invalid(format!(
+                        "{} exists but is not a real directory; refusing to write through it",
+                        path.display()
+                    )),
+                }
+            }
+            Err(e) => Err(e.into()),
+        },
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Create `root/<rel>` component by component, refusing any
+/// existing component that is not a real directory: a planted
+/// symlink inside a tree we are writing (partial snapshot,
+/// bundle import, repair) must never redirect a file, empty
+/// dir or link outside that tree. `rel` must already be
+/// `check_rel_path`-clean (or scan-produced with the same
+/// shape).
+pub(crate) fn ensure_rel_dirs(root: &Path, rel: &str) -> Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for component in rel.split('/') {
+        cur.push(component);
+        ensure_real_dir(&cur)?;
+    }
+    Ok(cur)
+}
+
+/// Remove a partial snapshot/import directory we created, but
+/// only while it is still a real directory: if it was swapped
+/// for a symlink meanwhile, leave the link (and its target)
+/// alone.
+pub(crate) fn remove_partial_dir(partial: &Path) {
+    if fs::symlink_metadata(partial)
+        .map(|md| md.is_dir() && !md.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir_all(partial);
+    }
+}
+
+/// Land a staged temp over its target. Plain rename replaces a
+/// symlink at the target itself (never its target) on Unix;
+/// Windows rename refuses an existing file, so fall back to
+/// removing the file/link itself and renaming again. A
+/// directory at the target is never removed.
+pub(crate) fn rename_replace(tmp: &Path, dst: &Path) -> Result<()> {
+    match fs::rename(tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let replaceable = fs::symlink_metadata(dst)
+                .map(|m| m.is_file() || m.file_type().is_symlink())
+                .unwrap_or(false);
+            if replaceable && fs::remove_file(dst).is_ok() {
+                fs::rename(tmp, dst)?;
+                Ok(())
+            } else {
+                Err(e.into())
+            }
+        }
+    }
+}
+
+/// Create the staging temp file beside a restore destination
+/// (same directory, so landing is a same-filesystem rename).
+fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
+    let parent = destination
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    create_unique_temp(&parent, "crabby-restore").map_err(|_| {
+        BackupError::Invalid(
+            "restore refused: cannot create a temp file beside the destination".into(),
+        )
+    })
 }
 
 /// Land a hash-verified, fsynced staging temp at its destination
@@ -5289,6 +5720,33 @@ pub struct Args {
     pub locale: Option<String>,
     /// `--daemon-once <jobs-file>`: run due jobs once, exit.
     pub daemon_once: Option<String>,
+    /// `--daemon-loop <jobs-file>`: tick repeatedly in-process
+    /// (Leap-18), reloading the jobs file each tick, until
+    /// `--daemon-ticks` is reached or the stop file appears.
+    /// Still not an installed OS service: a host starts it.
+    pub daemon_loop: Option<String>,
+    /// `--daemon-ticks <n>`: bound the loop (default: until
+    /// the stop file appears; one of the two is required so
+    /// a bare loop cannot run forever by accident).
+    pub daemon_ticks: Option<u64>,
+    /// `--daemon-interval-secs <n>`: seconds between ticks
+    /// (default 60, 1..=86400).
+    pub daemon_interval_secs: Option<u64>,
+    /// `--daemon-stop-file <path>`: loop exits when this
+    /// file appears (checked between and during sleeps).
+    pub daemon_stop_file: Option<String>,
+    /// `--service-plan <systemd|launchd|windows>`: print the OS
+    /// service install plan (Leap-19) and exit; writes/installs
+    /// nothing. Needs `--service-exe` and `--service-jobs`.
+    pub service_plan: Option<String>,
+    pub service_exe: Option<String>,
+    pub service_jobs: Option<String>,
+    /// `--service-interval-secs <n>` (default 60).
+    pub service_interval_secs: Option<u64>,
+    /// `--tz-next <schedule-text> --tz <zone>`: print the next
+    /// local-time run of e.g. `daily 02:00` in `us:-05:00`.
+    pub tz_next: Option<String>,
+    pub tz: Option<String>,
     /// `--skip-missed`: overdue jobs wait for next occurrence.
     pub skip_missed: bool,
     /// `--jobs <path>`: jobs file for the GUI / `--once`
@@ -5304,6 +5762,16 @@ pub struct Args {
     /// replaces the default exclude list (`*.tmp`, `.DS_Store`)
     /// when at least one is given. See [`excludes`].
     pub excludes: Vec<String>,
+    /// `--exclude-check`: print pattern diagnostics and, for
+    /// each `--exclude-path`, the verdict with its full match
+    /// trace, then exit (1 when anything is excluded or any
+    /// diagnostic fires). Patterns come from `--exclude`;
+    /// needs no jobs file and touches no disk.
+    pub exclude_check: bool,
+    /// `--exclude-path <rel-path>` (repeatable, with
+    /// `--exclude-check`): a path relative to a source root;
+    /// a trailing `/` marks a directory.
+    pub exclude_paths: Vec<String>,
     /// `--run-job <id>`: back up one job from the jobs file now.
     pub run_job: Option<String>,
     /// `--gc-plan <id>`: print the chunk GC plan for a job
@@ -5394,6 +5862,86 @@ pub struct Args {
     /// bytes re-hashed, post-repair verify); exit 1 when the
     /// snapshot is still not fully repaired.
     pub repair_execute: Option<String>,
+    /// `--shared-store-plan <shared-dir> --shared-job <id>...`:
+    /// print the cross-job shared chunk-store migration plan
+    /// (Leap-20) and its confirmation fingerprint; writes
+    /// nothing. Jobs come from the jobs file.
+    pub shared_store_plan: Option<String>,
+    /// `--shared-store-execute <shared-dir>:<fingerprint>`:
+    /// execute exactly the reviewed plan (copy verified
+    /// chunks, repoint jobs); with `--shared-retire` also
+    /// delete per-job copies after a healthy verify.
+    pub shared_store_execute: Option<String>,
+    pub shared_jobs: Vec<String>,
+    pub shared_retire: bool,
+    /// `--shared-gc-plan <shared-dir> --shared-job <id>...`:
+    /// plan shared-store chunk GC against the union of every
+    /// marker-named job's references (Leap-21); writes nothing.
+    pub shared_gc_plan: Option<String>,
+    /// `--shared-gc-execute <shared-dir>:<fingerprint>`:
+    /// execute exactly the reviewed GC plan under every
+    /// job's lock.
+    pub shared_gc_execute: Option<String>,
+    /// `--daemon-orchestrated`: daemon-once/loop ticks execute
+    /// the orchestration wave plan (Leap-22) instead of
+    /// jobs-file order: dependencies first, wave jobs in
+    /// parallel, exclusive groups never sharing a wave.
+    pub daemon_orchestrated: bool,
+    /// `--orch-parallel <n>` / `--orch-cpu <n>` /
+    /// `--orch-io <n>`: wave budgets (defaults 2/4/2).
+    pub orch_parallel: Option<usize>,
+    pub orch_cpu: Option<u32>,
+    pub orch_io: Option<u32>,
+    /// `--orch-byte-budget <bytes>` / `--orch-window-secs <n>`:
+    /// defer work that would exceed them, with named reasons.
+    pub orch_byte_budget: Option<u64>,
+    pub orch_window_secs: Option<u64>,
+    /// `--orch-run-dependents`: dependents run even when a
+    /// dependency failed (default: skipped transitively).
+    pub orch_run_dependents: bool,
+    /// `--orchestration-plan <jobs-file>`: print the wave plan
+    /// for the jobs due now and exit; runs nothing.
+    pub orchestration_plan: Option<String>,
+    /// `--sign-manifest <job-id>:<snapshot-id>` with
+    /// `--signing-key-file <seed-file>`: write the Ed25519
+    /// manifest.sig sidecar for one snapshot (Leap-23).
+    pub sign_manifest: Option<String>,
+    /// `--sign-all-manifests <job-id>` with
+    /// `--signing-key-file`: sign every snapshot of the job.
+    pub sign_all_manifests: Option<String>,
+    /// `--signing-key-file <path>`: 64-hex-char Ed25519 seed.
+    pub signing_key_file: Option<String>,
+    /// `--generate-signing-key <path>`: create a fresh seed
+    /// file (Leap-25, create-new, owner-only on Unix) and
+    /// print its public key; needs no jobs file.
+    pub generate_signing_key: Option<String>,
+    /// `--signing-public-key <seed-file>` (Leap-26): print
+    /// the public key + key id for an existing seed file
+    /// (rotation/trust setup); seed never printed, needs no
+    /// jobs file.
+    pub signing_public_key: Option<String>,
+    /// `--verify-signatures <job-id>`: verify manifest.sig
+    /// sidecars + parent chain; exit 1 on invalid/untrusted/
+    /// chain break (and on unsigned with --require-signed).
+    pub verify_signatures: Option<String>,
+    /// `--trusted-key <64-hex>` (repeatable) /
+    /// `--trusted-key-file <path>` (repeatable).
+    pub trusted_keys: Vec<String>,
+    pub trusted_key_files: Vec<String>,
+    pub require_signed: bool,
+    /// `--require-trusted` (Leap-24): bundle inspect/import
+    /// refuse unless signed by a configured trusted key.
+    pub require_trusted: bool,
+    /// `--rotate-signing-key-plan <job-id>` with
+    /// `--signing-key-file <new-seed>` (Swoop-D): print the
+    /// key-rotation plan + confirmation fingerprint; writes
+    /// nothing.
+    pub rotate_signing_key_plan: Option<String>,
+    /// `--rotate-signing-key <job-id>:<fingerprint>` with
+    /// `--signing-key-file <new-seed>`: execute exactly the
+    /// reviewed rotation, then point the job's
+    /// signing-key-file line at the new seed.
+    pub rotate_signing_key: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5608,6 +6156,61 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 }
                 a.restore_policy = Some(v);
             }
+            "--sign-manifest" => {
+                a.sign_manifest = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--sign-manifest needs <job-id>:<snapshot-id>".into())
+                })?);
+            }
+            "--sign-all-manifests" => {
+                a.sign_all_manifests = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--sign-all-manifests needs a job id".into())
+                })?);
+            }
+            "--signing-key-file" => {
+                a.signing_key_file = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--signing-key-file needs a seed file path".into())
+                })?);
+            }
+            "--generate-signing-key" => {
+                a.generate_signing_key = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--generate-signing-key needs a seed file path".into())
+                })?);
+            }
+            "--signing-public-key" => {
+                a.signing_public_key = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--signing-public-key needs a seed file path".into())
+                })?);
+            }
+            "--rotate-signing-key-plan" => {
+                a.rotate_signing_key_plan = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--rotate-signing-key-plan needs a job id".into())
+                })?);
+            }
+            "--rotate-signing-key" => {
+                a.rotate_signing_key = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid(
+                        "--rotate-signing-key needs <job-id>:<fingerprint> from --rotate-signing-key-plan"
+                            .into(),
+                    )
+                })?);
+            }
+            "--verify-signatures" => {
+                a.verify_signatures = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--verify-signatures needs a job id".into())
+                })?);
+            }
+            "--trusted-key" => {
+                a.trusted_keys.push(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--trusted-key needs 64 hex characters".into())
+                })?);
+            }
+            "--trusted-key-file" => {
+                a.trusted_key_files.push(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--trusted-key-file needs a path".into())
+                })?);
+            }
+            "--require-signed" => a.require_signed = true,
+            "--require-trusted" => a.require_trusted = true,
             "--repair-plan" => {
                 a.repair_plan = Some(it.next().ok_or_else(|| {
                     BackupError::Invalid("--repair-plan needs <job-id>:<snapshot-id>".into())
@@ -5670,9 +6273,128 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                         .ok_or_else(|| BackupError::Invalid("--exclude needs a pattern".into()))?,
                 );
             }
+            "--exclude-check" => a.exclude_check = true,
+            "--exclude-path" => {
+                a.exclude_paths.push(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--exclude-path needs a relative path".into())
+                })?);
+            }
             "--daemon-once" => {
                 a.daemon_once = Some(it.next().ok_or_else(|| {
                     BackupError::Invalid("--daemon-once needs a jobs file path".into())
+                })?);
+            }
+            "--daemon-loop" => {
+                a.daemon_loop = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--daemon-loop needs a jobs file path".into())
+                })?);
+            }
+            "--daemon-ticks" | "--daemon-interval-secs" => {
+                let flag = arg.clone();
+                let v = it.next().ok_or_else(|| {
+                    BackupError::Invalid(format!("{flag} needs a positive integer"))
+                })?;
+                let n: u64 = v.parse().map_err(|_| {
+                    BackupError::Invalid(format!("{flag} needs a positive integer, got {v:?}"))
+                })?;
+                if flag == "--daemon-ticks" {
+                    a.daemon_ticks = Some(n);
+                } else {
+                    a.daemon_interval_secs = Some(n);
+                }
+            }
+            "--daemon-stop-file" => {
+                a.daemon_stop_file = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--daemon-stop-file needs a path".into())
+                })?);
+            }
+            "--daemon-orchestrated" => a.daemon_orchestrated = true,
+            "--orch-run-dependents" => a.orch_run_dependents = true,
+            "--orch-parallel" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid("--orch-parallel needs a number".into()))?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| BackupError::Invalid(format!("bad --orch-parallel {v:?}")))?;
+                if n == 0 || n > 64 {
+                    return invalid("--orch-parallel must be 1..=64");
+                }
+                a.orch_parallel = Some(n);
+            }
+            "--orch-cpu" | "--orch-io" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid(format!("{arg} needs a number")))?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| BackupError::Invalid(format!("bad {arg} {v:?}")))?;
+                if n == 0 || n > 1024 {
+                    return invalid(format!("{arg} must be 1..=1024"));
+                }
+                if arg == "--orch-cpu" {
+                    a.orch_cpu = Some(n);
+                } else {
+                    a.orch_io = Some(n);
+                }
+            }
+            "--orch-byte-budget" | "--orch-window-secs" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid(format!("{arg} needs a number")))?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| BackupError::Invalid(format!("bad {arg} {v:?}")))?;
+                if arg == "--orch-byte-budget" {
+                    a.orch_byte_budget = Some(n);
+                } else {
+                    a.orch_window_secs = Some(n);
+                }
+            }
+            "--orchestration-plan" => {
+                a.orchestration_plan = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--orchestration-plan needs a jobs file".into())
+                })?);
+            }
+            "--shared-store-plan"
+            | "--shared-store-execute"
+            | "--shared-job"
+            | "--shared-gc-plan"
+            | "--shared-gc-execute" => {
+                let flag = arg.clone();
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid(format!("{flag} needs a value")))?;
+                match flag.as_str() {
+                    "--shared-store-plan" => a.shared_store_plan = Some(v),
+                    "--shared-store-execute" => a.shared_store_execute = Some(v),
+                    "--shared-gc-plan" => a.shared_gc_plan = Some(v),
+                    "--shared-gc-execute" => a.shared_gc_execute = Some(v),
+                    _ => a.shared_jobs.push(v),
+                }
+            }
+            "--shared-retire" => a.shared_retire = true,
+            "--service-plan" | "--service-exe" | "--service-jobs" | "--tz-next" | "--tz" => {
+                let flag = arg.clone();
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid(format!("{flag} needs a value")))?;
+                match flag.as_str() {
+                    "--service-plan" => a.service_plan = Some(v),
+                    "--service-exe" => a.service_exe = Some(v),
+                    "--service-jobs" => a.service_jobs = Some(v),
+                    "--tz-next" => a.tz_next = Some(v),
+                    _ => a.tz = Some(v),
+                }
+            }
+            "--service-interval-secs" => {
+                let v = it.next().ok_or_else(|| {
+                    BackupError::Invalid("--service-interval-secs needs a positive integer".into())
+                })?;
+                a.service_interval_secs = Some(v.parse().map_err(|_| {
+                    BackupError::Invalid(format!(
+                        "--service-interval-secs needs a positive integer, got {v:?}"
+                    ))
                 })?);
             }
             "--theme" => {
@@ -5739,6 +6461,83 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if a.drill_plan.is_none() && a.drill_record.is_none() && a.drill_policy.is_some() {
         return invalid("--drill-policy needs --drill-plan or --drill-record");
     }
+    // Daemon loop flags are one command, not decorations.
+    if a.daemon_once.is_some() && a.daemon_loop.is_some() {
+        return invalid("--daemon-once and --daemon-loop cannot be combined");
+    }
+    if a.daemon_loop.is_none()
+        && (a.daemon_ticks.is_some()
+            || a.daemon_interval_secs.is_some()
+            || a.daemon_stop_file.is_some())
+    {
+        return invalid(
+            "--daemon-ticks/--daemon-interval-secs/--daemon-stop-file need --daemon-loop",
+        );
+    }
+    if a.daemon_loop.is_some() && a.daemon_ticks.is_none() && a.daemon_stop_file.is_none() {
+        return invalid(
+            "--daemon-loop needs --daemon-ticks <n> or --daemon-stop-file <path> so it cannot run forever by accident",
+        );
+    }
+    if a.daemon_ticks == Some(0) {
+        return invalid("--daemon-ticks must be at least 1");
+    }
+    if let Some(secs) = a.daemon_interval_secs {
+        if !(1..=86_400).contains(&secs) {
+            return invalid("--daemon-interval-secs must be 1..=86400");
+        }
+    }
+    if a.service_plan.is_some() && (a.service_exe.is_none() || a.service_jobs.is_none()) {
+        return invalid("--service-plan needs --service-exe <path> and --service-jobs <path>");
+    }
+    if a.service_plan.is_none()
+        && (a.service_exe.is_some()
+            || a.service_jobs.is_some()
+            || a.service_interval_secs.is_some())
+    {
+        return invalid("--service-exe/--service-jobs/--service-interval-secs need --service-plan");
+    }
+    if let Some(kind) = &a.service_plan {
+        crate::service::ServiceKind::parse(kind)?;
+    }
+    if a.tz_next.is_some() != a.tz.is_some() {
+        return invalid("--tz-next <schedule> and --tz <zone> go together");
+    }
+    if let Some(zone) = &a.tz {
+        crate::service::TimeZone::parse(zone)?;
+    }
+    let shared_cmds = [
+        a.shared_store_plan.is_some(),
+        a.shared_store_execute.is_some(),
+        a.shared_gc_plan.is_some(),
+        a.shared_gc_execute.is_some(),
+    ]
+    .iter()
+    .filter(|x| **x)
+    .count();
+    if shared_cmds > 1 {
+        return invalid("shared-store plan/execute and shared-gc plan/execute cannot be combined");
+    }
+    if (a.shared_store_plan.is_some() || a.shared_store_execute.is_some())
+        && a.shared_jobs.len() < 2
+    {
+        return invalid("shared store needs at least two --shared-job <id> flags");
+    }
+    if (a.shared_gc_plan.is_some() || a.shared_gc_execute.is_some()) && a.shared_jobs.is_empty() {
+        return invalid(
+            "shared-store GC needs at least one --shared-job <id> flag (every marker-named job)",
+        );
+    }
+    if shared_cmds == 0 {
+        if !a.shared_jobs.is_empty() || a.shared_retire {
+            return invalid(
+                "--shared-job/--shared-retire need a shared-store or shared-gc command",
+            );
+        }
+    }
+    if a.shared_retire && a.shared_store_execute.is_none() {
+        return invalid("--shared-retire needs --shared-store-execute");
+    }
     Ok(a)
 }
 
@@ -5767,8 +6566,49 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    Run every due job from the jobs file once and
                    exit (for OS scheduler / shell service ticks;
                    retention is never run implicitly)
-  --skip-missed    With --daemon-once: overdue jobs wait for
-                   their next occurrence instead of catching up
+  --orchestration-plan <jobs-file>
+                   Print the wave plan for jobs due now
+                   (dependencies, exclusive groups, budgets,
+                   deferrals with reasons) and exit; runs
+                   nothing. Jobs-file keys: priority, depends,
+                   exclusive-group, cpu-units, io-units,
+                   est-bytes, est-secs
+  --daemon-orchestrated
+                   With --daemon-once/--daemon-loop: execute
+                   the wave plan (dependencies first, wave
+                   jobs in parallel) instead of jobs-file
+                   order. Budgets: --orch-parallel/--orch-cpu/
+                   --orch-io (2/4/2), --orch-byte-budget,
+                   --orch-window-secs defer with reasons;
+                   --orch-run-dependents runs dependents of
+                   failed jobs (default: deferred)
+  --skip-missed    With --daemon-once/--daemon-loop: overdue
+                   jobs wait for their next occurrence instead
+                   of catching up
+  --daemon-loop <jobs-file> --daemon-ticks <n>
+  --daemon-loop <jobs-file> --daemon-stop-file <path>
+                   Tick in-process, reloading the jobs file
+                   each tick (default every 60s;
+                   --daemon-interval-secs <1-86400>), until the
+                   tick bound or the stop file appears. A
+                   failing job backs off exponentially (5m
+                   doubling to 6h, persisted). Not an installed
+                   service: a host starts and stops it. On Unix
+                   SIGINT/SIGTERM also stop it gracefully between
+                   ticks (a running backup finishes its job)
+  --service-plan <systemd|launchd|windows>
+                   --service-exe <path> --service-jobs <path>
+                   [--service-interval-secs <n>]
+                   Print the OS service install plan (unit /
+                   plist / task XML + install and uninstall
+                   steps) and exit. Plan only: nothing is
+                   written, installed, or run
+  --tz-next <schedule> --tz <zone>
+                   Print the next run of a schedule template
+                   (daily HH:MM, weekly <0-6> HH:MM, monthly
+                   <1-31> HH:MM) read as local wall-clock in a
+                   zone (utc, +05:30, us:-05:00, eu:+01:00),
+                   with US/EU DST gap/overlap handling
   --jobs <path>    Jobs file for the window / --once
                    (default: $CRABBY_BACKUP_JOBS or
                    ~/.config/crabby/backup-jobs.txt)
@@ -5784,6 +6624,15 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    /build anchors to the root, build/ matches
                    directories only, ** spans segments, and a
                    later !pattern re-includes (last match wins)
+  --exclude-check --exclude <pattern>...
+                   [--exclude-path <rel-path>...]
+                   Check exclude patterns without a backup:
+                   print pattern warnings (dead/shadowed/
+                   over-broad patterns) and, per path, whether
+                   it is backed up or excluded with every
+                   matching pattern in order (trailing / on a
+                   path means directory). Exit 1 when a path
+                   is excluded or a warning fires
   --run-job <id>   Back up one job from the jobs file now
   --list-jobs      List jobs from the jobs file and exit
   --enable-job <id> / --disable-job <id>
@@ -5794,6 +6643,43 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    disk) plus a confirmation token
   --delete-job <id>:<token>
                    Delete exactly the job the plan token covers
+  --sign-manifest <job-id>:<snapshot-id> --signing-key-file <seed>
+  --sign-all-manifests <job-id> --signing-key-file <seed>
+                   Write Ed25519 manifest.sig sidecars (seed file:
+                   64 hex chars; keep it owner-only and outside
+                   the backup destination). A job with a
+                   signing-key-file line in the jobs file
+                   auto-signs every new snapshot before it lands
+  --generate-signing-key <seed>
+                   Create a fresh Ed25519 seed file (refuses
+                   to overwrite; owner-only on Unix) and print
+                   the public key + key id to trust. Keep the
+                   seed outside the backup destination
+  --signing-public-key <seed>
+                   Print the public key + key id for an
+                   existing seed file (the seed itself is
+                   never printed)
+  --rotate-signing-key-plan <job-id> --signing-key-file <new-seed>
+                   Print the signing-key rotation plan (every
+                   snapshot, its current key, invalid sidecars
+                   block) plus a confirmation fingerprint;
+                   writes nothing. Generate the new seed first
+                   with --generate-signing-key
+  --rotate-signing-key <job-id>:<fingerprint>
+                   --signing-key-file <new-seed>
+                   Execute exactly the reviewed rotation:
+                   re-sign every snapshot with the new key,
+                   verify all trusted under it, and point the
+                   job's signing-key-file line at the new seed
+                   so auto-sign follows. Trust the new public
+                   key and retire the old seed afterwards
+  --verify-signatures <job-id> [--trusted-key <64-hex>...]
+                   [--trusted-key-file <path>...] [--require-signed]
+                   Verify manifest signatures + parent digest
+                   chain. Exit 1 on invalid, untrusted, or chain
+                   break (unsigned too with --require-signed).
+                   With no trusted key a valid signature is
+                   reported untrusted, never trusted
   --verify-job <id>
                    Re-hash the job's latest snapshot; exit 1
                    when missing or unhealthy
@@ -5816,9 +6702,15 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    legacy file it references, hash-verified) as
                    a self-contained .crabbundle file; refuses to
                    overwrite an existing file
-  --inspect-bundle <path>
+  --inspect-bundle <path> [--trusted-key <64-hex>...]
+                   [--trusted-key-file <path>...]
+                   [--require-signed] [--require-trusted]
                    Fully verify a bundle (payloads re-hashed,
-                   record set cross-checked); writes nothing
+                   record set cross-checked, signature record
+                   verified when present); writes nothing.
+                   --import-bundle takes the same trust flags;
+                   a signed bundle lands its manifest.sig with
+                   the snapshot, an invalid signature refuses
   --timeline <id> [--timeline-file <rel-path>]
                    [--timeline-at <epoch>] [--timeline-quota <bytes>]
                    [--timeline-limit <n>]
@@ -5828,6 +6720,35 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    file history, point-in-time state with a
                    restore-to-time plan vs the latest snapshot, and
                    a quota forecast. Read-only; restores nothing
+  --shared-store-plan <shared-dir> --shared-job <id> --shared-job <id>...
+                   Print the cross-job shared chunk-store plan:
+                   union/saving/reclaim per job, ordered steps,
+                   and the confirmation fingerprint. Writes
+                   nothing; jobs come from the jobs file
+  --shared-store-execute <shared-dir>:<fingerprint>
+                   --shared-job <id> --shared-job <id>...
+                   [--shared-retire]
+                   Execute exactly the reviewed plan under every
+                   job's lock: donor chunks re-hashed at copy
+                   time, shared store verified whole, jobs
+                   repointed by marker (new backups then dedup
+                   across jobs). --shared-retire deletes per-job
+                   copies last, per job, only after its
+                   snapshots verify healthy against the shared
+                   store; without it copies are kept
+  --shared-gc-plan <shared-dir> --shared-job <id>...
+                   Plan shared-store chunk GC against the union
+                   of every marker-named job's references:
+                   unreferenced/missing/corrupt chunks and the
+                   confirmation fingerprint. Writes nothing;
+                   omitting a marker-named job refuses
+  --shared-gc-execute <shared-dir>:<fingerprint>
+                   --shared-job <id>...
+                   Execute exactly the reviewed GC plan under
+                   every job's lock (re-planned; a changed
+                   inventory refuses). Only union-unreferenced
+                   chunks are deleted; unknown entries and
+                   referenced/corrupt chunks are kept
   --repair-plan <job-id>:<snapshot-id>
                    Print the snapshot repair plan: files repairable
                    from hash-verified sibling donors, unrecoverable
@@ -6127,6 +7048,84 @@ mod tests {
         }
         .validate()
         .is_err());
+        // Monthly (Leap-18): day 31 clamps to Feb 28 in 2027
+        // and Feb 29 in leap-year 2028; never skips a month.
+        let monthly = Schedule::Monthly {
+            day: 31,
+            hour: 2,
+            minute: 0,
+        };
+        let jan31_2027 = unix_from_civil(2027, 1, 31, 3, 0);
+        let next = monthly.next_after(jan31_2027).unwrap();
+        assert_eq!(civil_from_unix(next), (2027, 2, 28, 2, 0, 0));
+        let next = monthly.next_after(next).unwrap();
+        assert_eq!(civil_from_unix(next), (2027, 3, 31, 2, 0, 0));
+        let jan31_2028 = unix_from_civil(2028, 1, 31, 3, 0);
+        assert_eq!(
+            civil_from_unix(monthly.next_after(jan31_2028).unwrap()),
+            (2028, 2, 29, 2, 0, 0)
+        );
+        // Exactly at the occurrence: strictly after means
+        // next month.
+        let at = unix_from_civil(2027, 4, 30, 2, 0);
+        assert_eq!(
+            civil_from_unix(monthly.next_after(at).unwrap()),
+            (2027, 5, 31, 2, 0, 0)
+        );
+        // Year rollover.
+        let dec = unix_from_civil(2027, 12, 31, 3, 0);
+        assert_eq!(
+            civil_from_unix(monthly.next_after(dec).unwrap()),
+            (2028, 1, 31, 2, 0, 0)
+        );
+        assert_eq!(monthly.label(), "Monthly on day 31 at 02:00 UTC");
+        assert!(Schedule::Monthly {
+            day: 0,
+            hour: 0,
+            minute: 0
+        }
+        .validate()
+        .is_err());
+        assert!(Schedule::Monthly {
+            day: 32,
+            hour: 0,
+            minute: 0
+        }
+        .validate()
+        .is_err());
+        // unix_from_civil inverts civil_from_unix.
+        for t in [0u64, 1_767_000_000, 1_797_379_200, 4_102_444_800] {
+            let (y, mo, d, h, mi, sec) = civil_from_unix(t);
+            assert_eq!(unix_from_civil(y, mo, d, h, mi) + sec as u64, t);
+        }
+        // Daemon-loop CLI validation (Leap-18).
+        let parse = |args: &[&str]| parse_args(args.iter().map(|a| a.to_string()));
+        assert!(
+            parse(&["--daemon-loop", "jobs.txt"]).is_err(),
+            "unbounded loop refused"
+        );
+        assert!(parse(&["--daemon-loop", "jobs.txt", "--daemon-ticks", "3"]).is_ok());
+        assert!(parse(&["--daemon-loop", "jobs.txt", "--daemon-stop-file", "stop"]).is_ok());
+        assert!(parse(&["--daemon-ticks", "3"]).is_err());
+        assert!(parse(&["--daemon-loop", "jobs.txt", "--daemon-ticks", "0"]).is_err());
+        assert!(parse(&[
+            "--daemon-loop",
+            "jobs.txt",
+            "--daemon-ticks",
+            "3",
+            "--daemon-interval-secs",
+            "0"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--daemon-once",
+            "a",
+            "--daemon-loop",
+            "b",
+            "--daemon-ticks",
+            "1"
+        ])
+        .is_err());
     }
 
     #[test]
@@ -6170,6 +7169,12 @@ mod tests {
         assert!(check_rel_path("a/b.txt").is_ok());
         let evil = m.to_text().replace("0-documents/a b.txt", "../escape");
         assert!(SnapshotManifest::from_text(&evil).is_err());
+        // A '%' followed by one ASCII byte and a multi-byte char
+        // must not slice across the char boundary (panic on a
+        // hostile manifest); the escape is simply not valid hex.
+        let hostile = m.to_text().replace("My%09Documents %25100", "%a\u{e9}");
+        let parsed = SnapshotManifest::from_text(&hostile).unwrap();
+        assert_eq!(parsed.job_name, "%a\u{e9}");
     }
 
     #[test]
@@ -7224,6 +8229,24 @@ mod tests {
         assert!(parse_args(["--exclude"].into_iter().map(String::from)).is_err());
         assert!(HELP.contains("--exclude"));
         let a = parse_args(
+            [
+                "--exclude-check",
+                "--exclude",
+                "build/",
+                "--exclude-path",
+                "build/keep.txt",
+                "--exclude-path",
+                "src/",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(a.exclude_check);
+        assert_eq!(a.exclude_paths, vec!["build/keep.txt", "src/"]);
+        assert!(parse_args(["--exclude-path"].into_iter().map(String::from)).is_err());
+        assert!(HELP.contains("--exclude-check"));
+        let a = parse_args(
             ["--locale", "fr-FR", "--version"]
                 .into_iter()
                 .map(String::from),
@@ -7236,6 +8259,16 @@ mod tests {
         assert!(a.version);
         assert!(parse_args(["--locale", "ja-JP"].into_iter().map(String::from)).is_err());
         assert!(parse_args(["--locale"].into_iter().map(String::from)).is_err());
+        // Leap-26 signing-public-key derivation arg.
+        let a = parse_args(
+            ["--signing-public-key", "/keys/seed.hex"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.signing_public_key.as_deref(), Some("/keys/seed.hex"));
+        assert!(parse_args(["--signing-public-key"].into_iter().map(String::from)).is_err());
+        assert!(HELP.contains("--signing-public-key"));
         // Drill command shape: plan xor record, measurements
         // and policy only with their command.
         let a = parse_args(
@@ -7780,6 +8813,46 @@ mod empty_dir_tests {
         assert!(dirs[2].join("files/0-documents/empty/nested/deep").is_dir());
         assert!(verify_snapshot(&dirs[2]).unwrap().is_healthy());
         assert_eq!(list_snapshots(&job).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_symlinks_never_redirect_backup_writes() {
+        let (tmp, job) = fixture();
+        // Victim directory outside the job destination.
+        let victim = tmp.path().join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        // snapshots/ planted as a symlink: backup refuses and
+        // nothing lands in the victim.
+        fs::create_dir_all(job.job_dir()).unwrap();
+        std::os::unix::fs::symlink(&victim, job.snapshots_dir()).unwrap();
+        assert!(run_backup(&job, 1_765_000_000).is_err());
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
+        fs::remove_file(job.snapshots_dir()).unwrap();
+        // ensure_rel_dirs refuses a symlinked component and
+        // creates real nested dirs otherwise.
+        let root = tmp.path().join("tree");
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("link")).unwrap();
+        assert!(ensure_rel_dirs(&root, "link/sub").is_err());
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
+        let made = ensure_rel_dirs(&root, "a/b").unwrap();
+        assert!(made.is_dir());
+        assert!(ensure_rel_dirs(&root, "a/b").is_ok(), "idempotent");
+        // A regular file where a directory must go refuses.
+        fs::write(root.join("plain"), "x").unwrap();
+        assert!(ensure_real_dir(&root.join("plain")).is_err());
+        // Job dir itself planted as a symlink: the lock (and
+        // therefore the backup) refuses before writing.
+        let job2 = BackupJob::new(
+            "Other",
+            vec![tmp.path().join("src")],
+            tmp.path().join("dest2"),
+        );
+        fs::create_dir_all(tmp.path().join("dest2")).unwrap();
+        std::os::unix::fs::symlink(&victim, job2.job_dir()).unwrap();
+        assert!(run_backup(&job2, 1_765_000_000).is_err());
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
     }
 
     #[test]
@@ -8642,5 +9715,70 @@ mod hardlink_tests {
         assert!(job.validate().is_err());
         job.retention.keep_last = 7;
         assert!(job.validate().is_ok());
+    }
+
+    #[test]
+    fn manifest_header_extra_fields_and_controls_are_refused() {
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJob\ncreated\t100\nparent\t-\nsource\t/src\n";
+        assert!(SnapshotManifest::from_text(base).is_ok());
+        for evil in [
+            base.replace("snapshot\ts1", "snapshot\ts1\textra"),
+            base.replace("created\t100", "created\t100\tgarbage"),
+            base.replace("job\tj\tJob", "job\tj\tJob\textra"),
+            base.replace("source\t/src", "source\t/src\textra"),
+            base.replace("parent\t-", "parent\t-\textra"),
+            // ESC smuggled through percent-escaping or raw.
+            base.replace("job\tj\tJob", "job\tj\tJob%1B[31m"),
+            base.replace("snapshot\ts1", "snapshot\ts%1B1"),
+            base.replace("job\tj\tJob", "job\tj%00x\tJob"),
+        ] {
+            assert!(SnapshotManifest::from_text(&evil).is_err(), "{evil:?}");
+        }
+    }
+
+    #[test]
+    fn proof5_signing_seed_outside_sources_and_destination() {
+        let mut job = BackupJob::new(
+            "Docs",
+            vec![PathBuf::from("/data/docs")],
+            PathBuf::from("/backups"),
+        );
+        job.signing_key_file = Some(PathBuf::from("/data/docs/seed.txt"));
+        assert!(job.validate().is_err(), "seed inside source accepted");
+        job.signing_key_file = Some(PathBuf::from("/backups/seed.txt"));
+        assert!(job.validate().is_err(), "seed inside destination accepted");
+        job.signing_key_file = Some(PathBuf::from("/keys/seed.txt"));
+        assert!(job.validate().is_ok());
+    }
+
+    #[test]
+    fn proof5_writable_bytes_saturates() {
+        let action = |rel: &str, size: u64| RestoreAction {
+            rel_path: rel.into(),
+            source: PathBuf::from("/snap/files/x"),
+            destination: PathBuf::from("/target/x"),
+            kind: RestoreActionKind::Copy,
+            size,
+            sha256_hex: String::new(),
+            chunks: Vec::new(),
+            modified_unix: 0,
+            mode: None,
+            hardlink_of: None,
+        };
+        let plan = RestorePlan {
+            snapshot_id: "s".into(),
+            snapshot_dir: PathBuf::from("/snap"),
+            target_root: PathBuf::from("/target"),
+            policy: ConflictPolicy::SkipExisting,
+            actions: vec![action("a", u64::MAX / 2 + 1), action("b", u64::MAX / 2 + 1)],
+            empty_dirs: Vec::new(),
+            links: Vec::new(),
+            dir_meta: Vec::new(),
+        };
+        assert_eq!(plan.writable_bytes(), u64::MAX);
+        assert_eq!(
+            crate::compare::estimate_plan(&plan, Vec::new()).bytes_to_write,
+            u64::MAX
+        );
     }
 }

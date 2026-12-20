@@ -37,8 +37,9 @@
 use std::collections::BTreeSet;
 
 use crate::bus::{
-    arg_str, arg_u64, classify, opt_bool, opt_str, opt_u64, schema, ActionDescriptor, BusError,
-    CallOutcome, Registry, SemanticApp, UndoToken,
+    arg_bool, arg_str, arg_u64, classify, opt_arr, opt_bool, opt_bool_opt, opt_f64, opt_i64,
+    opt_str, opt_str_arr as strs_arg, opt_u64, schema, ActionDescriptor, BusError, CallOutcome,
+    Registry, SemanticApp, UndoToken,
 };
 use crate::json::Json;
 
@@ -50,11 +51,20 @@ fn desc(
     requires_confirmation: bool,
     input_schema: Json,
 ) -> ActionDescriptor {
+    // Descriptor copy matches enforcement: a host-confirmation-
+    // only verb says client-asserted confirmation is not enough.
+    let description = if is_host_confirmation_only(app, name) {
+        format!(
+            "{description} (host confirmation only; client-asserted confirmation is not accepted)"
+        )
+    } else {
+        description.to_string()
+    };
     ActionDescriptor {
         id: format!("{app}.{name}"),
         app: app.to_string(),
         name: name.to_string(),
-        description: description.to_string(),
+        description,
         mutates,
         requires_confirmation,
         available: !is_unavailable(app, name),
@@ -117,7 +127,19 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Window titles are withheld at the bus.
                 | "assess_session_health"
                 | "plan_session_restore"
-        ) | ("notifications", "list" | "search")
+                // Leap-14 digest plan carries notification
+                // ids/apps/truncated titles, like
+                // list_notifications. (validate_digest_policy
+                // is caller-supplied policy only, plain read.)
+                | "plan_notification_digest"
+        ) | (
+            "notifications",
+            // list/search carry titles/bodies; list_schedules
+            // names/times reveal the user's routine;
+            // list_redacted is metadata-only but still reveals
+            // which apps notified and when.
+            "list" | "search" | "list_schedules" | "list_redacted"
+        )
             | ("wm", "list_windows")
             // search.query returns file names/paths and (when
             // the host opted in) the installed-apps inventory:
@@ -131,6 +153,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 "search",
                 "query" | "facets" | "query_grouped" | "federation_plan"
                     | "plan_index_maintenance"
+                    // Leap-14 smart-folder evaluation returns
+                    // matched paths/names, like query.
+                    // (presets/validate are definitions only.)
+                    | "evaluate_smart_folder"
             )
             | (
                 "eventviewer",
@@ -138,7 +164,11 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             )
             | (
                 "settings",
+                // plan_set/plan_reset return current values, so
+                // they are the same disclosure class as get/list
+                // and must not launder them through `readonly`.
                 "get" | "audit" | "list" | "history" | "export" | "search" | "plan_import"
+                    | "plan_set" | "plan_reset"
             )
             | ("security", "audit")
             | ("devmgr", "audit")
@@ -161,7 +191,11 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
             | ("shell", "launch_app")
             | ("launcher", "launch")
             | ("wm", "close")
-            | ("settings", "import")
+            | ("settings", "import" | "set" | "reset")
+            | (
+                "shell",
+                "apply_settings_import" | "rollback_settings_import" | "apply_profile_migration"
+            )
     )
 }
 
@@ -196,6 +230,93 @@ fn read(result: Json) -> Result<CallOutcome, BusError> {
 
 fn mutated(result: Json, note: &str) -> Result<CallOutcome, BusError> {
     Ok(CallOutcome::mutated(result, None, Some(note.to_string())))
+}
+
+/// Result of a confirmed `settings.import`: changed/refused
+/// counts, the applet-backend resync outcomes, and the core
+/// system batch report. A module whose resync refused
+/// (`ok == false`) is named in `stored_but_not_applied`, and
+/// every system batch step that did not fully apply
+/// (stored-only, partial, verify/rollback failure, skipped)
+/// is named in `system_not_applied` with its outcome label
+/// in `system_batch_steps` — those imported values are in
+/// the settings document but the system never took them, and
+/// the result must not read as a fully applied import. A
+/// batch that refused before running reports
+/// `system_batch_refused` and names every planned step in
+/// `system_not_applied`. Notes come from
+/// `resync_imported_applets`, whose plan excludes sensitive
+/// keys and URL-credential values, and batch labels carry
+/// step ids/reasons only, so no secret value can ride along
+/// here.
+fn settings_import_result(
+    changed: usize,
+    refused: usize,
+    resync: &[crabby_shell::settings_bundle::ImportResyncOutcome],
+    system_plan: &[crabby_shell::settings_bundle::ImportSystemStep],
+    system: &Result<crabby_shell::settings_apply_engine::BatchReport, String>,
+) -> Json {
+    let stored_but_not_applied: Vec<Json> = resync
+        .iter()
+        .filter(|o| !o.ok)
+        .map(|o| Json::s(&o.module))
+        .collect();
+    let (system_steps, system_summary, system_refused, system_not_applied) = match system {
+        Ok(report) => (
+            report
+                .steps
+                .iter()
+                .map(|s| {
+                    Json::obj(vec![
+                        ("id", Json::s(s.id)),
+                        ("outcome", Json::s(s.outcome.label())),
+                    ])
+                })
+                .collect::<Vec<Json>>(),
+            Json::s(report.summary()),
+            Json::Null,
+            report
+                .steps
+                .iter()
+                .filter(|s| !s.outcome.applied())
+                .map(|s| Json::s(s.id))
+                .collect::<Vec<Json>>(),
+        ),
+        Err(reason) => (
+            Vec::new(),
+            Json::Null,
+            Json::s(reason),
+            system_plan.iter().map(|s| Json::s(s.id)).collect(),
+        ),
+    };
+    Json::obj(vec![
+        ("changed", Json::Num(changed as f64)),
+        ("refused", Json::Num(refused as f64)),
+        (
+            "applet_resync",
+            Json::Arr(
+                resync
+                    .iter()
+                    .map(|o| {
+                        Json::obj(vec![
+                            ("module", Json::s(&o.module)),
+                            ("ok", Json::Bool(o.ok)),
+                            ("note", Json::s(&o.note)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "applet_resync_failed",
+            Json::Num(stored_but_not_applied.len() as f64),
+        ),
+        ("stored_but_not_applied", Json::Arr(stored_but_not_applied)),
+        ("system_batch_steps", Json::Arr(system_steps)),
+        ("system_batch_summary", system_summary),
+        ("system_batch_refused", system_refused),
+        ("system_not_applied", Json::Arr(system_not_applied)),
+    ])
 }
 
 /// Mutation with a real bus undo token.
@@ -257,19 +378,6 @@ fn strings(items: &[String]) -> Json {
     Json::Arr(items.iter().map(Json::s).collect())
 }
 
-fn strs_arg(args: &Json, key: &str) -> Vec<String> {
-    args.get(key)
-        .and_then(Json::as_arr)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Json::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Leap-13 saved-session snapshot from bus args: caller/host
 /// supplied (the adapter holds no live session snapshot, so
 /// none supplied = an empty snapshot saved now, never an
@@ -277,36 +385,33 @@ fn strs_arg(args: &Json, key: &str) -> Vec<String> {
 fn saved_session_arg(args: &Json, now: i64) -> Result<crabby_shell::SavedSession, BusError> {
     use crabby_shell::workspace_layouts::{LayoutWindowState, RelativeGeo};
     let mut session = crabby_shell::SavedSession::new(
-        args.get("saved_at").and_then(Json::as_i64).unwrap_or(now),
-        opt_bool(args, "clean_shutdown", true),
+        opt_i64(args, "saved_at")?.unwrap_or(now),
+        opt_bool(args, "clean_shutdown", true)?,
     );
-    session.active_workspace = opt_u64(args, "active_workspace").unwrap_or(0) as usize;
-    session.mru_apps = strs_arg(args, "mru_apps");
-    if let Some(Json::Arr(rows)) = args.get("windows") {
+    session.active_workspace = opt_u64(args, "active_workspace")?.unwrap_or(0) as usize;
+    session.mru_apps = strs_arg(args, "mru_apps")?;
+    if let Some(rows) = opt_arr(args, "windows")? {
         for row in rows {
-            let app_id =
-                row.get("app_id")
-                    .and_then(Json::as_str)
-                    .ok_or_else(|| BusError::InvalidInput {
-                        reason: "each windows row needs a string app_id".into(),
-                    })?;
+            let app_id = opt_str(row, "app_id")?.ok_or_else(|| BusError::InvalidInput {
+                reason: "each windows row needs a string app_id".into(),
+            })?;
             let geometry = RelativeGeo::new(
-                opt_u64(row, "x_milli").unwrap_or(0) as u32,
-                opt_u64(row, "y_milli").unwrap_or(0) as u32,
-                opt_u64(row, "w_milli").unwrap_or(1000) as u32,
-                opt_u64(row, "h_milli").unwrap_or(1000) as u32,
+                opt_u64(row, "x_milli")?.unwrap_or(0) as u32,
+                opt_u64(row, "y_milli")?.unwrap_or(0) as u32,
+                opt_u64(row, "w_milli")?.unwrap_or(1000) as u32,
+                opt_u64(row, "h_milli")?.unwrap_or(1000) as u32,
             );
             let mut window = crabby_shell::SavedWindow::new(
                 app_id,
-                opt_u64(row, "workspace").unwrap_or(0) as usize,
+                opt_u64(row, "workspace")?.unwrap_or(0) as usize,
                 geometry,
             );
-            window.title = opt_str(row, "title").unwrap_or("").to_string();
-            window.monitor_name = opt_str(row, "monitor_name").unwrap_or("").to_string();
-            if let Some(n) = opt_u64(row, "scale_milli") {
+            window.title = opt_str(row, "title")?.unwrap_or("").to_string();
+            window.monitor_name = opt_str(row, "monitor_name")?.unwrap_or("").to_string();
+            if let Some(n) = opt_u64(row, "scale_milli")? {
                 window.scale_milli = n as u32;
             }
-            window.state = match opt_str(row, "state").unwrap_or("normal") {
+            window.state = match opt_str(row, "state")?.unwrap_or("normal") {
                 "normal" => LayoutWindowState::Normal,
                 "minimized" => LayoutWindowState::Minimized,
                 "maximized" => LayoutWindowState::Maximized,
@@ -320,43 +425,43 @@ fn saved_session_arg(args: &Json, now: i64) -> Result<crabby_shell::SavedSession
                     })
                 }
             };
-            window.sticky = opt_bool(row, "sticky", false);
-            if let Some(n) = opt_u64(row, "focus_rank") {
+            window.sticky = opt_bool(row, "sticky", false)?;
+            if let Some(n) = opt_u64(row, "focus_rank")? {
                 window.focus_rank = n.min(u64::from(u32::MAX)) as u32;
             }
-            window.depends_on = strs_arg(row, "depends_on");
-            window.crash_count = opt_u64(row, "crash_count").unwrap_or(0) as u32;
-            window.last_crash_at = row.get("last_crash_at").and_then(Json::as_i64);
+            window.depends_on = strs_arg(row, "depends_on")?;
+            window.crash_count = opt_u64(row, "crash_count")?.unwrap_or(0) as u32;
+            window.last_crash_at = opt_i64(row, "last_crash_at")?;
             session.windows.push(window);
         }
     }
     Ok(session)
 }
 
-fn session_policy_arg(args: &Json) -> crabby_shell::SessionRestorePolicy {
+fn session_policy_arg(args: &Json) -> Result<crabby_shell::SessionRestorePolicy, BusError> {
     let mut policy = crabby_shell::SessionRestorePolicy::default();
-    if let Some(n) = args.get("max_age_secs").and_then(Json::as_i64) {
+    if let Some(n) = opt_i64(args, "max_age_secs")? {
         policy.max_age_secs = n;
     }
-    if let Some(n) = opt_u64(args, "stagger_ms") {
+    if let Some(n) = opt_u64(args, "stagger_ms")? {
         policy.stagger_ms = n.min(u64::from(u32::MAX)) as u32;
     }
-    if let Some(n) = opt_u64(args, "max_parallel_launches") {
+    if let Some(n) = opt_u64(args, "max_parallel_launches")? {
         policy.max_parallel_launches = n as usize;
     }
-    if let Some(n) = opt_u64(args, "crash_loop_threshold") {
+    if let Some(n) = opt_u64(args, "crash_loop_threshold")? {
         policy.crash_loop_threshold = n.min(u64::from(u32::MAX)) as u32;
     }
-    if let Some(n) = args.get("crash_loop_window_secs").and_then(Json::as_i64) {
+    if let Some(n) = opt_i64(args, "crash_loop_window_secs")? {
         policy.crash_loop_window_secs = n;
     }
-    if let Some(v) = args.get("restore_minimized").and_then(Json::as_bool) {
+    if let Some(v) = opt_bool_opt(args, "restore_minimized")? {
         policy.restore_minimized = v;
     }
-    if let Some(v) = args.get("restore_focus").and_then(Json::as_bool) {
+    if let Some(v) = opt_bool_opt(args, "restore_focus")? {
         policy.restore_focus = v;
     }
-    policy
+    Ok(policy)
 }
 
 /// One planned session step as JSON; window titles withheld.
@@ -421,15 +526,12 @@ fn session_step_json(step: &crabby_shell::SessionStep) -> Json {
 /// supplied; the facade walks no filesystem).
 fn index_roots_arg(args: &Json) -> Result<Vec<crabby_search::RootState>, BusError> {
     let mut roots = Vec::new();
-    if let Some(Json::Arr(rows)) = args.get("roots") {
+    if let Some(rows) = opt_arr(args, "roots")? {
         for row in rows {
-            let label =
-                row.get("label")
-                    .and_then(Json::as_str)
-                    .ok_or_else(|| BusError::InvalidInput {
-                        reason: "each roots row needs a string label".into(),
-                    })?;
-            let kind = match opt_str(row, "kind").unwrap_or("documents") {
+            let label = opt_str(row, "label")?.ok_or_else(|| BusError::InvalidInput {
+                reason: "each roots row needs a string label".into(),
+            })?;
+            let kind = match opt_str(row, "kind")?.unwrap_or("documents") {
                 "documents" => crabby_search::RootKind::Documents,
                 "apps" => crabby_search::RootKind::Apps,
                 "catalog" => crabby_search::RootKind::Catalog,
@@ -445,59 +547,275 @@ fn index_roots_arg(args: &Json) -> Result<Vec<crabby_search::RootState>, BusErro
                 }
             };
             let mut root = crabby_search::RootState::new(label, kind);
-            root.indexed_files = opt_u64(row, "indexed_files").unwrap_or(0);
-            root.changed_files = opt_u64(row, "changed_files").unwrap_or(0);
-            root.error_files = opt_u64(row, "error_files").unwrap_or(0);
-            root.excluded_indexed_files = opt_u64(row, "excluded_indexed_files").unwrap_or(0);
-            root.last_indexed_at = row.get("last_indexed_at").and_then(Json::as_i64);
-            if let Some(n) = opt_u64(row, "schema_version") {
+            root.indexed_files = opt_u64(row, "indexed_files")?.unwrap_or(0);
+            root.changed_files = opt_u64(row, "changed_files")?.unwrap_or(0);
+            root.error_files = opt_u64(row, "error_files")?.unwrap_or(0);
+            root.excluded_indexed_files = opt_u64(row, "excluded_indexed_files")?.unwrap_or(0);
+            root.last_indexed_at = opt_i64(row, "last_indexed_at")?;
+            if let Some(n) = opt_u64(row, "schema_version")? {
                 root.schema_version = n.min(u64::from(u32::MAX)) as u32;
             }
-            root.recent_query_hits = opt_u64(row, "recent_query_hits").unwrap_or(0);
-            root.available = opt_bool(row, "available", true);
+            root.recent_query_hits = opt_u64(row, "recent_query_hits")?.unwrap_or(0);
+            root.available = opt_bool(row, "available", true)?;
             roots.push(root);
         }
     }
     Ok(roots)
 }
 
-fn index_policy_arg(args: &Json) -> crabby_search::MaintenancePolicy {
+fn index_policy_arg(args: &Json) -> Result<crabby_search::MaintenancePolicy, BusError> {
     let mut policy = crabby_search::MaintenancePolicy::default();
-    if let Some(n) = args.get("stale_after_secs").and_then(Json::as_i64) {
+    if let Some(n) = opt_i64(args, "stale_after_secs")? {
         policy.stale_after_secs = n;
     }
-    if let Some(n) = opt_u64(args, "current_schema_version") {
+    if let Some(n) = opt_u64(args, "current_schema_version")? {
         policy.current_schema_version = n.min(u64::from(u32::MAX)) as u32;
     }
-    if let Some(n) = opt_u64(args, "rebuild_error_permille") {
+    if let Some(n) = opt_u64(args, "rebuild_error_permille")? {
         policy.rebuild_error_permille = n.min(u64::from(u32::MAX)) as u32;
     }
-    if let Some(n) = opt_u64(args, "rebuild_churn_permille") {
+    if let Some(n) = opt_u64(args, "rebuild_churn_permille")? {
         policy.rebuild_churn_permille = n.min(u64::from(u32::MAX)) as u32;
     }
-    if let Some(n) = opt_u64(args, "max_files_per_run") {
+    if let Some(n) = opt_u64(args, "max_files_per_run")? {
         policy.max_files_per_run = n;
     }
-    if let Some(n) = opt_u64(args, "max_estimated_ms_per_run") {
+    if let Some(n) = opt_u64(args, "max_estimated_ms_per_run")? {
         policy.max_estimated_ms_per_run = n;
     }
-    if let Some(n) = opt_u64(args, "estimated_files_per_sec") {
+    if let Some(n) = opt_u64(args, "estimated_files_per_sec")? {
         policy.estimated_files_per_sec = n;
     }
-    if let Some(v) = args.get("defer_on_battery").and_then(Json::as_bool) {
+    if let Some(v) = opt_bool_opt(args, "defer_on_battery")? {
         policy.defer_on_battery = v;
     }
-    if let Some(v) = args
-        .get("defer_rebuild_when_active")
-        .and_then(Json::as_bool)
-    {
+    if let Some(v) = opt_bool_opt(args, "defer_rebuild_when_active")? {
         policy.defer_rebuild_when_active = v;
     }
-    if let Some(n) = opt_u64(args, "min_free_disk_permille_of_index") {
+    if let Some(n) = opt_u64(args, "min_free_disk_permille_of_index")? {
         policy.min_free_disk_permille_of_index = n.min(u64::from(u32::MAX)) as u32;
     }
-    policy.exclusion_patterns = strs_arg(args, "exclusion_patterns");
-    policy
+    policy.exclusion_patterns = strs_arg(args, "exclusion_patterns")?;
+    Ok(policy)
+}
+
+/// Leap-14 digest policy/clock from bus args: defaults are the
+/// facade policy (weekday 08:00 + daily 18:00) and a clock read
+/// as UTC from `now` unless the host supplies local weekday /
+/// minute_of_day (no timezone database at the bus).
+fn digest_args(
+    args: &Json,
+    now: i64,
+) -> Result<(crabby_shell::DigestPolicy, crabby_shell::DigestClock), BusError> {
+    let mut policy = crabby_shell::DigestPolicy::default();
+    if let Some(v) = opt_bool_opt(args, "enabled")? {
+        policy.enabled = v;
+    }
+    if let Some(rows) = opt_arr(args, "schedules")? {
+        policy.schedules = rows
+            .iter()
+            .map(|row| {
+                let mut schedule = crabby_shell::DigestSchedule::new(
+                    opt_str(row, "id")?.unwrap_or(""),
+                    0,
+                    0,
+                    opt_u64(row, "weekday_mask")?.unwrap_or(0b0111_1111) as u8,
+                );
+                schedule.minute_of_day =
+                    opt_u64(row, "minute_of_day")?.unwrap_or(0).min(65_535) as u16;
+                schedule.enabled = opt_bool(row, "enabled", true)?;
+                Ok(schedule)
+            })
+            .collect::<Result<Vec<_>, BusError>>()?;
+    }
+    if let Some(rows) = opt_arr(args, "app_rules")? {
+        let mut rules = Vec::new();
+        for row in rows {
+            let app = opt_str(row, "app")?.ok_or_else(|| BusError::InvalidInput {
+                reason: "each app_rules row needs a string app".into(),
+            })?;
+            let mode_id = opt_str(row, "mode")?.unwrap_or("digest");
+            let mode = crabby_shell::AppDigestMode::from_id(mode_id).ok_or_else(|| {
+                BusError::InvalidInput {
+                    reason: format!(
+                        "unknown app digest mode {mode_id:?} (immediate|digest|exclude)"
+                    ),
+                }
+            })?;
+            rules.push(crabby_shell::AppDigestRule {
+                app: app.to_string(),
+                mode,
+            });
+        }
+        policy.app_rules = rules;
+    }
+    if let Some(v) = opt_bool_opt(args, "critical_bypass")? {
+        policy.critical_bypass = v;
+    }
+    if let Some(v) = opt_bool_opt(args, "include_read")? {
+        policy.include_read = v;
+    }
+    if let Some(n) = opt_u64(args, "max_items")? {
+        policy.max_items = n as usize;
+    }
+    if let Some(n) = opt_u64(args, "max_per_app")? {
+        policy.max_per_app = n as usize;
+    }
+    if let Some(n) = opt_u64(args, "due_window_mins")? {
+        policy.due_window_mins = n.min(u64::from(u32::MAX)) as u32;
+    }
+    // Default clock: `now` read as UTC (1970-01-01 was a
+    // Thursday, index 3 with Monday = 0).
+    let days = now.div_euclid(86_400);
+    let weekday_index = (days + 3).rem_euclid(7) as usize;
+    let weekday = match opt_str(args, "weekday")? {
+        Some(name) => match name {
+            "monday" => crabby_shell::settings_notifications::Weekday::Monday,
+            "tuesday" => crabby_shell::settings_notifications::Weekday::Tuesday,
+            "wednesday" => crabby_shell::settings_notifications::Weekday::Wednesday,
+            "thursday" => crabby_shell::settings_notifications::Weekday::Thursday,
+            "friday" => crabby_shell::settings_notifications::Weekday::Friday,
+            "saturday" => crabby_shell::settings_notifications::Weekday::Saturday,
+            "sunday" => crabby_shell::settings_notifications::Weekday::Sunday,
+            other => {
+                return Err(BusError::InvalidInput {
+                    reason: format!("unknown weekday {other:?} (monday..sunday)"),
+                })
+            }
+        },
+        None => crabby_shell::settings_notifications::Weekday::ALL[weekday_index],
+    };
+    let clock = crabby_shell::DigestClock {
+        now_unix: opt_i64(args, "now_unix")?.unwrap_or(now),
+        weekday,
+        minute_of_day: opt_u64(args, "minute_of_day")?
+            .map(|n| n.min(65_535) as u16)
+            .unwrap_or_else(|| (now.rem_euclid(86_400) / 60) as u16),
+    };
+    Ok((policy, clock))
+}
+
+/// Leap-14 smart-folder definition from bus args: structured
+/// criteria rows {kind, value|values|number|flag}; unknown
+/// kinds are refused, never dropped.
+fn smart_folder_arg(args: &Json) -> Result<crabby_search::SmartFolder, BusError> {
+    use crabby_search::{Criterion, FileKind, MatchMode, SmartSort};
+    let mut criteria = Vec::new();
+    if let Some(rows) = opt_arr(args, "criteria")? {
+        for row in rows {
+            let kind = opt_str(row, "kind")?.ok_or_else(|| BusError::InvalidInput {
+                reason: "each criteria row needs a string kind".into(),
+            })?;
+            let text = || -> Result<String, BusError> {
+                opt_str(row, "value")?
+                    .map(str::to_string)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: format!("criterion {kind:?} needs a string value"),
+                    })
+            };
+            let number = || -> Result<u64, BusError> {
+                opt_u64(row, "number")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: format!("criterion {kind:?} needs an integer number"),
+                })
+            };
+            criteria.push(match kind {
+                "name-contains" => Criterion::NameContains(text()?),
+                "name-starts-with" => Criterion::NameStartsWith(text()?),
+                "path-contains" => Criterion::PathContains(text()?),
+                "path-under" => Criterion::PathUnder(text()?),
+                "tag" => Criterion::Tag(text()?),
+                "content-contains" => Criterion::ContentContains(text()?),
+                "extension-in" => Criterion::ExtensionIn(strs_arg(row, "values")?),
+                "kind-in" => {
+                    let mut kinds = Vec::new();
+                    for id in strs_arg(row, "values")? {
+                        kinds.push(FileKind::from_id(&id).ok_or_else(|| {
+                            BusError::InvalidInput {
+                                reason: format!("unknown file kind {id:?}"),
+                            }
+                        })?);
+                    }
+                    Criterion::KindIn(kinds)
+                }
+                "size-at-least" => Criterion::SizeAtLeast(number()?),
+                "size-at-most" => Criterion::SizeAtMost(number()?),
+                "modified-within-days" => {
+                    Criterion::ModifiedWithinDays(number()?.min(u64::from(u32::MAX)) as u32)
+                }
+                "created-within-days" => {
+                    Criterion::CreatedWithinDays(number()?.min(u64::from(u32::MAX)) as u32)
+                }
+                "modified-before" => {
+                    Criterion::ModifiedBefore(opt_i64(row, "number")?.ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: "criterion \"modified-before\" needs an integer number".into(),
+                        }
+                    })?)
+                }
+                "hidden" => Criterion::Hidden(opt_bool(row, "flag", true)?),
+                other => {
+                    return Err(BusError::InvalidInput {
+                        reason: format!("unknown smart-folder criterion kind {other:?}"),
+                    })
+                }
+            });
+        }
+    }
+    let mut folder =
+        crabby_search::SmartFolder::new(opt_str(args, "name")?.unwrap_or(""), criteria);
+    folder.description = opt_str(args, "description")?.unwrap_or("").to_string();
+    if let Some(mode) = opt_str(args, "match_mode")? {
+        folder.match_mode = MatchMode::from_id(mode).ok_or_else(|| BusError::InvalidInput {
+            reason: format!("unknown match_mode {mode:?} (all|any)"),
+        })?;
+    }
+    if let Some(sort) = opt_str(args, "sort")? {
+        folder.sort = SmartSort::from_id(sort).ok_or_else(|| BusError::InvalidInput {
+            reason: format!(
+                "unknown sort {sort:?} (modified-desc|created-desc|size-desc|name-asc)"
+            ),
+        })?;
+    }
+    if let Some(n) = opt_u64(args, "limit")? {
+        folder.limit = n as usize;
+    }
+    Ok(folder)
+}
+
+/// Leap-14 caller-supplied file entries for smart-folder
+/// evaluation; the facade walks no filesystem.
+fn smart_entries_arg(args: &Json) -> Result<Vec<crabby_search::FileEntry>, BusError> {
+    let mut entries = Vec::new();
+    if let Some(rows) = opt_arr(args, "entries")? {
+        for row in rows {
+            let path = opt_str(row, "path")?.ok_or_else(|| BusError::InvalidInput {
+                reason: "each entries row needs a string path".into(),
+            })?;
+            let mut entry = crabby_search::FileEntry::new(
+                path,
+                opt_u64(row, "size_bytes")?.unwrap_or(0),
+                opt_i64(row, "modified_unix")?.unwrap_or(0),
+            );
+            if let Some(name) = opt_str(row, "name")? {
+                entry.name = name.to_string();
+            }
+            if let Some(kind) = opt_str(row, "kind")? {
+                entry.kind = crabby_search::FileKind::from_id(kind).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: format!("unknown file kind {kind:?}"),
+                    }
+                })?;
+            }
+            entry.created_unix = opt_i64(row, "created_unix")?;
+            entry.tags = strs_arg(row, "tags")?;
+            if let Some(hidden) = opt_bool_opt(row, "hidden")? {
+                entry.hidden = hidden;
+            }
+            entry.content_excerpt = opt_str(row, "content_excerpt")?.map(str::to_string);
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
 }
 
 // ---------------------------------------------------------------- shell
@@ -542,14 +860,11 @@ fn placement_arg(row: &Json) -> Result<crabby_shell::workspace_layouts::Placemen
     use crabby_shell::workspace_layouts::{
         LayoutWindowState, MonitorRef, Placement, PlacementGeometry, RelativeGeo,
     };
-    let app_id =
-        row.get("app_id")
-            .and_then(Json::as_str)
-            .ok_or_else(|| BusError::InvalidInput {
-                reason: "each placement needs a string app_id".into(),
-            })?;
-    let workspace = opt_u64(row, "workspace").unwrap_or(0) as usize;
-    let geometry = match row.get("snap").and_then(Json::as_str) {
+    let app_id = opt_str(row, "app_id")?.ok_or_else(|| BusError::InvalidInput {
+        reason: "each placement needs a string app_id".into(),
+    })?;
+    let workspace = opt_u64(row, "workspace")?.unwrap_or(0) as usize;
+    let geometry = match opt_str(row, "snap")? {
         Some(zone_name) => {
             let zone = crabby_wm::model::SnapZone::ALL
                 .into_iter()
@@ -563,15 +878,15 @@ fn placement_arg(row: &Json) -> Result<crabby_shell::workspace_layouts::Placemen
             PlacementGeometry::Snap(zone)
         }
         None => PlacementGeometry::Relative(RelativeGeo::new(
-            opt_u64(row, "x_milli").unwrap_or(0) as u32,
-            opt_u64(row, "y_milli").unwrap_or(0) as u32,
-            opt_u64(row, "w_milli").unwrap_or(1000) as u32,
-            opt_u64(row, "h_milli").unwrap_or(1000) as u32,
+            opt_u64(row, "x_milli")?.unwrap_or(0) as u32,
+            opt_u64(row, "y_milli")?.unwrap_or(0) as u32,
+            opt_u64(row, "w_milli")?.unwrap_or(1000) as u32,
+            opt_u64(row, "h_milli")?.unwrap_or(1000) as u32,
         )),
     };
     let mut pl = Placement::new(app_id, workspace, geometry);
-    pl.title_contains = opt_str(row, "title_contains").map(str::to_string);
-    if let Some(monitor) = opt_str(row, "monitor") {
+    pl.title_contains = opt_str(row, "title_contains")?.map(str::to_string);
+    if let Some(monitor) = opt_str(row, "monitor")? {
         pl.monitor = if monitor.eq_ignore_ascii_case("primary") {
             MonitorRef::Primary
         } else if let Some(idx) = monitor.strip_prefix("index:") {
@@ -586,7 +901,7 @@ fn placement_arg(row: &Json) -> Result<crabby_shell::workspace_layouts::Placemen
             });
         };
     }
-    if let Some(state) = opt_str(row, "state") {
+    if let Some(state) = opt_str(row, "state")? {
         pl.state = match state.to_ascii_lowercase().as_str() {
             "normal" => LayoutWindowState::Normal,
             "minimized" => LayoutWindowState::Minimized,
@@ -599,28 +914,47 @@ fn placement_arg(row: &Json) -> Result<crabby_shell::workspace_layouts::Placemen
             }
         };
     }
-    pl.sticky = opt_bool(row, "sticky", false);
-    pl.always_on_top = opt_bool(row, "always_on_top", false);
-    pl.z_order = row.get("z_order").and_then(Json::as_i64).unwrap_or(0) as i32;
-    pl.launch_if_missing = opt_bool(row, "launch_if_missing", true);
-    pl.focus_after_restore = opt_bool(row, "focus_after_restore", false);
+    pl.sticky = opt_bool(row, "sticky", false)?;
+    pl.always_on_top = opt_bool(row, "always_on_top", false)?;
+    pl.z_order = opt_i64(row, "z_order")?.unwrap_or(0) as i32;
+    pl.launch_if_missing = opt_bool(row, "launch_if_missing", true)?;
+    pl.focus_after_restore = opt_bool(row, "focus_after_restore", false)?;
     Ok(pl)
 }
 
-fn geo_arg(row: &Json, key: &str) -> crabby_wm::model::Geo {
-    let g = row.get(key);
-    let get = |k: &str, d: i32| {
-        g.and_then(|v| v.get(k))
-            .and_then(Json::as_i64)
-            .unwrap_or(d as i64) as i32
+fn geo_arg(row: &Json, key: &str) -> Result<crabby_wm::model::Geo, BusError> {
+    // Absent/`null` geometry keeps the default rect; a present
+    // non-object or wrong-typed field is refused, not defaulted.
+    let empty = Json::obj(vec![]);
+    let g = match row.get(key) {
+        None | Some(Json::Null) => &empty,
+        Some(v @ Json::Obj(_)) => v,
+        Some(_) => {
+            return Err(BusError::InvalidInput {
+                reason: format!("argument {key:?} must be an object with x/y/w/h integers"),
+            })
+        }
     };
-    crabby_wm::model::Geo::new(get("x", 0), get("y", 0), get("w", 1920), get("h", 1080))
+    Ok(crabby_wm::model::Geo::new(
+        opt_i64(g, "x")?.unwrap_or(0) as i32,
+        opt_i64(g, "y")?.unwrap_or(0) as i32,
+        opt_i64(g, "w")?.unwrap_or(1920) as i32,
+        opt_i64(g, "h")?.unwrap_or(1080) as i32,
+    ))
 }
 
 /// Leap-11 migration plan as JSON: keys/pages/kinds/reasons and
 /// counts only, never old/new values (the bundle text itself is
-/// the export verb's job, behind its sensitive grant).
-fn migration_plan_json(plan: &crabby_shell::settings_migration::MigrationPlan) -> Json {
+/// the export verb's job, behind its sensitive grant). Also
+/// names the follow-through a confirmed apply would run —
+/// applet resync/clear modules and core system-batch steps,
+/// module/step ids only, like `settings.plan_import` — or
+/// `resync_enabled: false` when the host disabled it and an
+/// apply would store only.
+fn migration_plan_json(
+    plan: &crabby_shell::settings_migration::MigrationPlan,
+    follow: &crabby_shell::agent::SettingsImportFollowThroughPlan,
+) -> Json {
     use crabby_shell::settings_migration::ActionKind;
     Json::obj(vec![
         ("summary", Json::s(plan.summary())),
@@ -705,9 +1039,44 @@ fn migration_plan_json(plan: &crabby_shell::settings_migration::MigrationPlan) -
                     .collect(),
             ),
         ),
+        ("resync_enabled", Json::Bool(follow.resync_enabled)),
+        (
+            "applet_resync_modules",
+            Json::Arr(follow.applet_resync_modules.iter().map(Json::s).collect()),
+        ),
+        (
+            "applet_clear_modules",
+            Json::Arr(follow.applet_clear_modules.iter().map(Json::s).collect()),
+        ),
+        (
+            "system_batch_plan",
+            Json::Arr(
+                follow
+                    .system_batch_plan
+                    .iter()
+                    .map(|step| {
+                        Json::obj(vec![
+                            ("id", Json::s(step.id)),
+                            ("gated", Json::Bool(step.gated)),
+                            (
+                                "unplannable",
+                                step.unplannable
+                                    .as_deref()
+                                    .map(Json::s)
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
         (
             "note",
-            Json::s("dry-run plan; nothing changed, values not returned"),
+            Json::s(if follow.resync_enabled {
+                "dry-run plan; nothing changed, values not returned; a confirmed                  apply persists the document first, then runs the named applet                  resync/clear and system-batch steps"
+            } else {
+                "dry-run plan; nothing changed, values not returned; resync is                  disabled by the host, so a confirmed apply would store only                  and values would apply on restart"
+            }),
         ),
     ])
 }
@@ -760,19 +1129,183 @@ fn profile_plan_json(plan: &crabby_shell::settings_migration::ProfileMigrationPl
     ])
 }
 
+/// Bounded profiles load: missing file is an empty store, but
+/// oversized/non-UTF-8 is an error the caller surfaces as
+/// unavailable instead of silently treating profiles as empty
+/// (a following profile migration would then overwrite them).
+fn load_profiles_bounded() -> Result<crabby_shell::settings_profiles::ProfileStore, String> {
+    use std::io::Read;
+    const MAX_PROFILES_BYTES: u64 = 2 * 1024 * 1024;
+    let path = crabby_shell::settings_profiles::profiles_path(&crabby_shell::data_dir());
+    let mut f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(crabby_shell::settings_profiles::ProfileStore::new())
+        }
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let mut buf = Vec::new();
+    f.by_ref()
+        .take(MAX_PROFILES_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_PROFILES_BYTES {
+        return Err(format!(
+            "{} exceeds {MAX_PROFILES_BYTES} bytes; refusing settings-bundle verbs",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(buf).map_err(|_| {
+        format!(
+            "{} is not valid UTF-8; refusing to overwrite it",
+            path.display()
+        )
+    })?;
+    Ok(crabby_shell::settings_profiles::ProfileStore::deserialize(
+        &text,
+    ))
+}
+
+/// Atomic owner-only text write (temp file + rename), for the
+/// profiles store the shell GUI also writes.
+fn write_text_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("txt.tmp-{}-{nonce}", std::process::id()));
+    let write_tmp = |tmp: &std::path::Path| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    };
+    if let Err(e) = write_tmp(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Where the shell settings-bundle verbs get their document.
+/// `Live` reloads the checked settings file + profiles before
+/// every bundle verb and persists mutations back; `InProcess`
+/// is host-supplied state via [`ShellApp::new`] (mutations stay
+/// in-process, which the descriptor says); `Unavailable` lists
+/// the bundle verbs as not available instead of running them
+/// against an empty document nobody chose.
+enum BundleMode {
+    InProcess,
+    Live,
+    Unavailable(String),
+}
+
 pub struct ShellApp {
     api: crabby_shell::agent::AgentApi,
     undo_notifications: Vec<(u64, Vec<crabby_shell::Notification>)>,
     next_undo_key: u64,
+    bundle_mode: BundleMode,
 }
 
 impl ShellApp {
-    pub fn new(api: crabby_shell::agent::AgentApi) -> ShellApp {
+    pub fn new(mut api: crabby_shell::agent::AgentApi) -> ShellApp {
+        // In-process state is never persisted, so an import
+        // must not resync real applet backends/host surfaces
+        // for a document nobody saved; the facade summary
+        // reports stored-only instead. `live` re-enables it.
+        api.settings_import_resync = false;
         ShellApp {
             api,
             undo_notifications: Vec::new(),
             next_undo_key: 1,
+            bundle_mode: BundleMode::InProcess,
         }
+    }
+
+    fn empty_api() -> crabby_shell::agent::AgentApi {
+        crabby_shell::agent::AgentApi::new(
+            crabby_shell::NotificationCenter::default(),
+            crabby_shell::ClipboardHistory::new(200),
+            Vec::new(),
+            crabby_shell::agent::AgentPermissions {
+                can_read: true,
+                can_read_sensitive: false,
+                can_control: true,
+                can_screenshot: false,
+                require_confirmation: true,
+            },
+        )
+    }
+
+    /// Live shell adapter: settings-bundle verbs load the
+    /// checked settings document and the named profiles from
+    /// disk (reloaded before every bundle verb, persisted on
+    /// mutation). A corrupt/oversized settings or profiles
+    /// file makes the bundle verbs unavailable with the reason
+    /// in the descriptor, never an empty-document fake.
+    pub fn live() -> ShellApp {
+        let mut app = ShellApp::new(Self::empty_api());
+        app.bundle_mode = BundleMode::Live;
+        // Live imports persist, so they also resync applet
+        // backends/host surfaces like `settings.import`.
+        app.api.settings_import_resync = true;
+        if let Err(e) = app.refresh_bundle_live() {
+            app.bundle_mode = BundleMode::Unavailable(e.to_string());
+        }
+        app
+    }
+
+    /// Reload settings config + profiles from disk (checked /
+    /// bounded). No-op for host-supplied in-process state;
+    /// unavailable mode refuses honestly.
+    fn refresh_bundle_live(&mut self) -> Result<(), BusError> {
+        match &self.bundle_mode {
+            BundleMode::InProcess => Ok(()),
+            BundleMode::Unavailable(reason) => Err(BusError::Unavailable {
+                id: "shell.settings_bundle".into(),
+                reason: reason.clone(),
+            }),
+            BundleMode::Live => {
+                self.api.settings_config =
+                    crabby_shell::settings::load_config_file_checked().map_err(err)?;
+                self.api.settings_profiles = load_profiles_bounded().map_err(err)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Persist a bundle mutation in live mode (profiles for
+    /// profile migration), atomically. Settings import and
+    /// rollback persist through the facade's persisting entry
+    /// points instead, so the document is saved before any
+    /// applet/host resync runs. In-process mode keeps the
+    /// mutation in memory, as its descriptor says.
+    fn persist_bundle_profiles(&self) -> Result<(), BusError> {
+        if !matches!(self.bundle_mode, BundleMode::Live) {
+            return Ok(());
+        }
+        let path = crabby_shell::settings_profiles::profiles_path(&crabby_shell::data_dir());
+        write_text_atomic(&path, &self.api.settings_profiles.serialize())
+            .map_err(|e| err(format!("save settings profiles: {e}")))?;
+        Ok(())
     }
 
     fn stash_notifications(&mut self, items: Vec<crabby_shell::Notification>) -> u64 {
@@ -787,20 +1320,18 @@ impl ShellApp {
 
     /// Empty in-process shell state; sensitive clipboard reads
     /// and screenshots stay off (separate permissions the bus
-    /// cannot express).
+    /// cannot express). Settings-bundle verbs are unavailable
+    /// here: there is no settings document behind them, and
+    /// running them against an empty one would fake success.
+    /// Live registration uses [`ShellApp::live`].
     pub fn empty() -> ShellApp {
-        ShellApp::new(crabby_shell::agent::AgentApi::new(
-            crabby_shell::NotificationCenter::default(),
-            crabby_shell::ClipboardHistory::new(200),
-            Vec::new(),
-            crabby_shell::agent::AgentPermissions {
-                can_read: true,
-                can_read_sensitive: false,
-                can_control: true,
-                can_screenshot: false,
-                require_confirmation: true,
-            },
-        ))
+        let mut app = ShellApp::new(Self::empty_api());
+        app.bundle_mode = BundleMode::Unavailable(
+            "no live settings state in this shell adapter; \
+             settings-bundle verbs need the live registration"
+                .into(),
+        );
+        app
     }
 }
 
@@ -814,15 +1345,6 @@ impl SemanticApp for ShellApp {
             .api
             .actions()
             .iter()
-            // Leap-14 digest facade verbs have no adapter
-            // dispatch yet: not advertised until wired (the
-            // catalog pin counts only dispatchable verbs).
-            .filter(|a| {
-                !matches!(
-                    a.name,
-                    "plan_notification_digest" | "validate_digest_policy"
-                )
-            })
             .map(|a| {
                 let (mutates, input) = match a.name {
                     "list_notifications" | "list_apps" => (false, schema(&[])),
@@ -841,9 +1363,10 @@ impl SemanticApp for ShellApp {
                             ("urgency", "string", false),
                         ]),
                     ),
-                    "dismiss_notification" | "activate_notification_action" => (
+                    "dismiss_notification" => (true, schema(&[("id", "integer", true)])),
+                    "activate_notification_action" => (
                         true,
-                        schema(&[("id", "integer", true), ("action_id", "string", false)]),
+                        schema(&[("id", "integer", true), ("action_id", "string", true)]),
                     ),
                     "clear_clipboard" | "request_screenshot" => (true, schema(&[])),
                     "launch_app" => (true, schema(&[("name", "string", true)])),
@@ -931,14 +1454,14 @@ impl SemanticApp for ShellApp {
                         true,
                         schema(&[
                             ("text", "string", true),
-                            ("policy", "string", false),
+                            ("policy", "string", true),
                             ("allow_deletions", "boolean", false),
                         ]),
                     ),
                     "rollback_settings_import" => (true, schema(&[])),
                     "apply_profile_migration" => (
                         true,
-                        schema(&[("text", "string", true), ("policy", "string", false)]),
+                        schema(&[("text", "string", true), ("policy", "string", true)]),
                     ),
                     // Leap-12 Start/search federation planners:
                     // read-only (federation sensitive like
@@ -953,7 +1476,7 @@ impl SemanticApp for ShellApp {
                     ),
                     "plan_start_history_forget" => (
                         false,
-                        schema(&[("scope", "string", false), ("value", "string", false)]),
+                        schema(&[("scope", "string", true), ("value", "string", false)]),
                     ),
                     // Leap-13 session snapshot planners over a
                     // caller/host-supplied snapshot (none = empty
@@ -1000,6 +1523,26 @@ impl SemanticApp for ShellApp {
                             ("running_apps", "array", false),
                         ]),
                     ),
+                    // Leap-14 notification digest planners:
+                    // read-only (plan sensitive: titles/apps;
+                    // validate is caller policy only). Clock
+                    // defaults to now read as UTC.
+                    "plan_notification_digest" | "validate_digest_policy" => (
+                        false,
+                        schema(&[
+                            ("enabled", "boolean", false),
+                            ("schedules", "array", false),
+                            ("app_rules", "array", false),
+                            ("critical_bypass", "boolean", false),
+                            ("include_read", "boolean", false),
+                            ("max_items", "integer", false),
+                            ("max_per_app", "integer", false),
+                            ("due_window_mins", "integer", false),
+                            ("now_unix", "integer", false),
+                            ("weekday", "string", false),
+                            ("minute_of_day", "integer", false),
+                        ]),
+                    ),
                     _ => (true, schema(&[])),
                 };
                 facade_desc(
@@ -1014,6 +1557,35 @@ impl SemanticApp for ShellApp {
                 )
             })
             .collect();
+        // Settings-bundle honesty per adapter mode: live loads
+        // and persists the real document/profiles, in-process
+        // is host-supplied state only, unavailable is listed
+        // but never grantable.
+        for d in out.iter_mut() {
+            if matches!(
+                d.name.as_str(),
+                "export_settings_bundle"
+                    | "plan_settings_import"
+                    | "plan_profile_migration"
+                    | "apply_settings_import"
+                    | "rollback_settings_import"
+                    | "apply_profile_migration"
+            ) {
+                match &self.bundle_mode {
+                    BundleMode::Live => d.description.push_str(
+                        " (live settings document and profiles, reloaded before each verb; mutations persist and imports resync applet backends/host surfaces)",
+                    ),
+                    BundleMode::InProcess => d.description.push_str(
+                        " (host-supplied in-process settings state only; mutations are not persisted and imports do not resync applet backends/host surfaces)",
+                    ),
+                    BundleMode::Unavailable(reason) => {
+                        d.available = false;
+                        d.description
+                            .push_str(&format!(" [unavailable: {reason}]"));
+                    }
+                }
+            }
+        }
         out.push(desc(
             "shell",
             "clear_notifications",
@@ -1062,16 +1634,21 @@ impl SemanticApp for ShellApp {
                 )]))
             }
             "push_notification" => {
-                let urgency = match opt_str(args, "urgency").unwrap_or("normal") {
+                let urgency = match opt_str(args, "urgency")?.unwrap_or("normal") {
                     "low" => crabby_shell::Urgency::Low,
+                    "normal" => crabby_shell::Urgency::Normal,
                     "critical" => crabby_shell::Urgency::Critical,
-                    _ => crabby_shell::Urgency::Normal,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("urgency must be low|normal|critical, got {other:?}"),
+                        })
+                    }
                 };
                 let id = self
                     .api
                     .push_notification(
                         arg_str(args, "title")?,
-                        opt_str(args, "body").unwrap_or(""),
+                        opt_str(args, "body")?.unwrap_or(""),
                         urgency,
                         Vec::new(),
                         now,
@@ -1148,7 +1725,7 @@ impl SemanticApp for ShellApp {
             "list_clipboard" => {
                 let items = self
                     .api
-                    .list_clipboard(opt_str(args, "query").unwrap_or(""))
+                    .list_clipboard(opt_str(args, "query")?.unwrap_or(""))
                     .map_err(err)?;
                 read(Json::obj(vec![(
                     "entries",
@@ -1222,7 +1799,7 @@ impl SemanticApp for ShellApp {
             }
             "search_overlay" => {
                 use crabby_shell::search_overlay_model::SearchFilter;
-                let filter = match opt_str(args, "filter") {
+                let filter = match opt_str(args, "filter")? {
                     None => SearchFilter::All,
                     Some(id) => {
                         SearchFilter::from_id(id).ok_or_else(|| BusError::InvalidInput {
@@ -1280,8 +1857,8 @@ impl SemanticApp for ShellApp {
                     .api
                     .start_search_federation(
                         arg_str(args, "query")?,
-                        opt_u64(args, "limit").unwrap_or(20) as usize,
-                        opt_bool(args, "private_mode", false),
+                        opt_u64(args, "limit")?.unwrap_or(20) as usize,
+                        opt_bool(args, "private_mode", false)?,
                         now,
                     )
                     .map_err(err)?;
@@ -1339,8 +1916,8 @@ impl SemanticApp for ShellApp {
                 let v = self
                     .api
                     .plan_start_history_forget(
-                        opt_str(args, "scope").unwrap_or("all"),
-                        opt_str(args, "value").unwrap_or(""),
+                        arg_str(args, "scope")?,
+                        opt_str(args, "value")?.unwrap_or(""),
                     )
                     .map_err(err)?;
                 read(Json::obj(vec![
@@ -1361,7 +1938,7 @@ impl SemanticApp for ShellApp {
             }
             "assess_session_health" => {
                 let session = saved_session_arg(args, now)?;
-                let policy = session_policy_arg(args);
+                let policy = session_policy_arg(args)?;
                 let health = self
                     .api
                     .assess_session_health(&session, &policy, now)
@@ -1387,20 +1964,20 @@ impl SemanticApp for ShellApp {
             }
             "plan_session_restore" => {
                 let session = saved_session_arg(args, now)?;
-                let policy = session_policy_arg(args);
+                let policy = session_policy_arg(args)?;
                 let mut monitors = Vec::new();
-                if let Some(Json::Arr(rows)) = args.get("monitors") {
+                if let Some(rows) = opt_arr(args, "monitors")? {
                     for row in rows {
                         monitors.push(crabby_shell::MonitorInfo::new(
-                            opt_str(row, "name").unwrap_or(""),
+                            opt_str(row, "name")?.unwrap_or(""),
                             crabby_wm::model::Geo::new(
-                                row.get("x").and_then(Json::as_i64).unwrap_or(0) as i32,
-                                row.get("y").and_then(Json::as_i64).unwrap_or(0) as i32,
-                                opt_u64(row, "w").unwrap_or(1920) as i32,
-                                opt_u64(row, "h").unwrap_or(1080) as i32,
+                                opt_i64(row, "x")?.unwrap_or(0) as i32,
+                                opt_i64(row, "y")?.unwrap_or(0) as i32,
+                                opt_u64(row, "w")?.unwrap_or(1920) as i32,
+                                opt_u64(row, "h")?.unwrap_or(1080) as i32,
                             ),
-                            opt_bool(row, "primary", monitors.is_empty()),
-                            opt_u64(row, "scale_milli").unwrap_or(1000) as u32,
+                            opt_bool(row, "primary", monitors.is_empty())?,
+                            opt_u64(row, "scale_milli")?.unwrap_or(1000) as u32,
                         ));
                     }
                 }
@@ -1417,9 +1994,9 @@ impl SemanticApp for ShellApp {
                 }
                 let env = crabby_shell::RestoreEnvironment {
                     monitors,
-                    workspace_count: opt_u64(args, "workspace_count").unwrap_or(1) as usize,
-                    installed_apps: strs_arg(args, "installed_apps").into_iter().collect(),
-                    running_apps: strs_arg(args, "running_apps").into_iter().collect(),
+                    workspace_count: opt_u64(args, "workspace_count")?.unwrap_or(1) as usize,
+                    installed_apps: strs_arg(args, "installed_apps")?.into_iter().collect(),
+                    running_apps: strs_arg(args, "running_apps")?.into_iter().collect(),
                     now,
                 };
                 let plan = self
@@ -1486,6 +2063,163 @@ impl SemanticApp for ShellApp {
                     "plan only; host has not executed the restore waves, nothing launched or moved",
                 )
             }
+            "plan_notification_digest" => {
+                let (policy, clock) = digest_args(args, now)?;
+                let plan = self
+                    .api
+                    .plan_notification_digest(&policy, &clock)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("summary", Json::s(plan.summary())),
+                    ("valid", Json::Bool(plan.valid)),
+                    ("errors", strings(&plan.errors)),
+                    ("due_now", Json::Bool(plan.due_now)),
+                    (
+                        "due_schedule",
+                        plan.due_schedule
+                            .as_ref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "next_release_in_secs",
+                        plan.next_release_in_secs
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "sections",
+                        Json::Arr(
+                            plan.sections
+                                .iter()
+                                .map(|section| {
+                                    Json::obj(vec![
+                                        ("app", Json::s(&section.app)),
+                                        ("summary", Json::s(section.summary())),
+                                        ("overflow", Json::Num(section.overflow as f64)),
+                                        (
+                                            "items",
+                                            Json::Arr(
+                                                section
+                                                    .items
+                                                    .iter()
+                                                    .map(|item| {
+                                                        Json::obj(vec![
+                                                            (
+                                                                "id",
+                                                                Json::Num(item.id as f64),
+                                                            ),
+                                                            ("app", Json::s(&item.app)),
+                                                            (
+                                                                "title",
+                                                                Json::s(&item.title),
+                                                            ),
+                                                            (
+                                                                "urgency",
+                                                                Json::s(match item.urgency {
+                                                                    crabby_shell::Urgency::Low => {
+                                                                        "low"
+                                                                    }
+                                                                    crabby_shell::Urgency::Normal => {
+                                                                        "normal"
+                                                                    }
+                                                                    crabby_shell::Urgency::Critical => {
+                                                                        "critical"
+                                                                    }
+                                                                }),
+                                                            ),
+                                                            (
+                                                                "created_unix",
+                                                                Json::Num(
+                                                                    item.created_unix as f64,
+                                                                ),
+                                                            ),
+                                                            (
+                                                                "repeats",
+                                                                Json::Num(
+                                                                    item.repeats as f64,
+                                                                ),
+                                                            ),
+                                                        ])
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "deliver_now",
+                        Json::Arr(
+                            plan.deliver_now
+                                .iter()
+                                .map(|id| Json::Num(*id as f64))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "held",
+                        Json::Arr(
+                            plan.held
+                                .iter()
+                                .map(|h| {
+                                    Json::obj(vec![
+                                        ("id", Json::Num(h.id as f64)),
+                                        ("app", Json::s(&h.app)),
+                                        (
+                                            "release_in_secs",
+                                            h.release_in_secs
+                                                .map(|n| Json::Num(n as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "excluded",
+                        Json::Arr(
+                            plan.excluded
+                                .iter()
+                                .map(|(reason, count)| {
+                                    Json::obj(vec![
+                                        ("reason", Json::s(reason.id())),
+                                        ("count", Json::Num(*count as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("truncated_input", Json::Num(plan.truncated_input as f64)),
+                    ("critical_held", Json::Num(plan.critical_held as f64)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only notification digest plan over the center (clock defaults to now read as UTC unless weekday/minute_of_day supplied); ids/apps/truncated titles only, bodies never included, nothing marked read or presented - the host presents a due digest and arms the timer",
+                        ),
+                    ),
+                ]))
+            }
+            "validate_digest_policy" => {
+                let (policy, clock) = digest_args(args, now)?;
+                let errors = self
+                    .api
+                    .validate_digest_policy(&policy, &clock)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("valid", Json::Bool(errors.is_empty())),
+                    ("errors", strings(&errors)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only digest policy/clock validation; all problems at once, nothing changed",
+                        ),
+                    ),
+                ]))
+            }
             "privacy_overview" => {
                 let kinds = self.api.privacy_overview(now).map_err(err)?;
                 read(Json::obj(vec![(
@@ -1535,13 +2269,13 @@ impl SemanticApp for ShellApp {
                 )]))
             }
             "recent_permission_access" => {
-                let limit = match opt_u64(args, "limit") {
+                let limit = match opt_u64(args, "limit")? {
                     Some(n) => n as usize,
                     None => 50,
                 };
                 let entries = self
                     .api
-                    .recent_permission_access(opt_str(args, "kind"), limit, now)
+                    .recent_permission_access(opt_str(args, "kind")?, limit, now)
                     .map_err(err)?;
                 read(Json::obj(vec![(
                     "entries",
@@ -1661,7 +2395,7 @@ impl SemanticApp for ShellApp {
                     .api
                     .save_workspace_layout(
                         &name,
-                        opt_str(args, "description").unwrap_or(""),
+                        opt_str(args, "description")?.unwrap_or(""),
                         placements,
                         confirmed,
                         now,
@@ -1697,7 +2431,7 @@ impl SemanticApp for ShellApp {
                     .api
                     .duplicate_workspace_layout(
                         arg_str(args, "name")?,
-                        opt_str(args, "new_name"),
+                        opt_str(args, "new_name")?,
                         confirmed,
                         now,
                     )
@@ -1742,7 +2476,7 @@ impl SemanticApp for ShellApp {
                         items.into_iter().find(|v| v.name == name).map(|v| v.hotkey)
                     });
                 self.api
-                    .set_workspace_layout_hotkey(&name, opt_str(args, "hotkey"), confirmed, now)
+                    .set_workspace_layout_hotkey(&name, opt_str(args, "hotkey")?, confirmed, now)
                     .map_err(err)?;
                 match prior {
                     Some(prior) => undoable(
@@ -1750,7 +2484,7 @@ impl SemanticApp for ShellApp {
                             ("name", Json::s(&name)),
                             (
                                 "hotkey",
-                                opt_str(args, "hotkey").map(Json::s).unwrap_or(Json::Null),
+                                opt_str(args, "hotkey")?.map(Json::s).unwrap_or(Json::Null),
                             ),
                         ]),
                         format!("Restore previous hotkey for layout {name}"),
@@ -1782,28 +2516,28 @@ impl SemanticApp for ShellApp {
                     RestoreOptions,
                 };
                 let mut current: Vec<CurrentWindow> = Vec::new();
-                if let Some(Json::Arr(rows)) = args.get("current_windows") {
+                if let Some(rows) = opt_arr(args, "current_windows")? {
                     for row in rows {
                         current.push(CurrentWindow {
-                            id: opt_u64(row, "id").unwrap_or(0),
-                            app_id: opt_str(row, "app_id").unwrap_or("").to_string(),
-                            title: opt_str(row, "title").unwrap_or("").to_string(),
-                            workspace: opt_u64(row, "workspace").unwrap_or(0) as usize,
-                            monitor_index: opt_u64(row, "monitor_index").unwrap_or(0) as usize,
-                            rect: geo_arg(row, "rect"),
+                            id: opt_u64(row, "id")?.unwrap_or(0),
+                            app_id: opt_str(row, "app_id")?.unwrap_or("").to_string(),
+                            title: opt_str(row, "title")?.unwrap_or("").to_string(),
+                            workspace: opt_u64(row, "workspace")?.unwrap_or(0) as usize,
+                            monitor_index: opt_u64(row, "monitor_index")?.unwrap_or(0) as usize,
+                            rect: geo_arg(row, "rect")?,
                             state: LayoutWindowState::Normal,
-                            sticky: opt_bool(row, "sticky", false),
-                            always_on_top: opt_bool(row, "always_on_top", false),
+                            sticky: opt_bool(row, "sticky", false)?,
+                            always_on_top: opt_bool(row, "always_on_top", false)?,
                         });
                     }
                 }
                 let mut monitors: Vec<MonitorProfile> = Vec::new();
-                if let Some(Json::Arr(rows)) = args.get("monitors") {
+                if let Some(rows) = opt_arr(args, "monitors")? {
                     for row in rows {
                         monitors.push(MonitorProfile::new(
-                            opt_str(row, "name").unwrap_or("primary"),
-                            geo_arg(row, "work_area"),
-                            opt_bool(row, "primary", monitors.is_empty()),
+                            opt_str(row, "name")?.unwrap_or("primary"),
+                            geo_arg(row, "work_area")?,
+                            opt_bool(row, "primary", monitors.is_empty())?,
                         ));
                     }
                 }
@@ -1814,15 +2548,10 @@ impl SemanticApp for ShellApp {
                         true,
                     ));
                 }
-                let installed: BTreeSet<String> = match args.get("installed_apps") {
-                    Some(Json::Arr(items)) => items
-                        .iter()
-                        .filter_map(|i| i.as_str().map(str::to_string))
-                        .collect(),
-                    _ => BTreeSet::new(),
-                };
+                let installed: BTreeSet<String> =
+                    strs_arg(args, "installed_apps")?.into_iter().collect();
                 let mut options = RestoreOptions::default();
-                if let Some(missing) = opt_str(args, "missing") {
+                if let Some(missing) = opt_str(args, "missing")? {
                     options.missing = match missing {
                         "launch_if_installed" => MissingAppPolicy::LaunchIfInstalled,
                         "skip" => MissingAppPolicy::Skip,
@@ -1834,11 +2563,11 @@ impl SemanticApp for ShellApp {
                         }
                     };
                 }
-                options.resolve_overlaps = opt_bool(args, "resolve_overlaps", true);
-                if let Some(gap) = args.get("snap_gap").and_then(Json::as_i64) {
+                options.resolve_overlaps = opt_bool(args, "resolve_overlaps", true)?;
+                if let Some(gap) = opt_i64(args, "snap_gap")? {
                     options.snap_gap = gap as i32;
                 }
-                if let Some(count) = opt_u64(args, "workspace_count") {
+                if let Some(count) = opt_u64(args, "workspace_count")? {
                     options.workspace_count = count as usize;
                 }
                 let plan = self
@@ -1884,25 +2613,14 @@ impl SemanticApp for ShellApp {
                 )
             }
             "export_settings_bundle" => {
-                let pages: Vec<String> = match args.get("pages") {
-                    Some(Json::Arr(items)) => items
-                        .iter()
-                        .map(|i| {
-                            i.as_str()
-                                .map(str::to_string)
-                                .ok_or_else(|| BusError::InvalidInput {
-                                    reason: "pages must be an array of strings".into(),
-                                })
-                        })
-                        .collect::<Result<Vec<_>, BusError>>()?,
-                    _ => Vec::new(),
-                };
+                self.refresh_bundle_live()?;
+                let pages: Vec<String> = strs_arg(args, "pages")?;
                 let page_refs: Vec<&str> = pages.iter().map(String::as_str).collect();
                 let text = self
                     .api
                     .export_settings_bundle(
                         &page_refs,
-                        opt_bool(args, "include_profiles", false),
+                        opt_bool(args, "include_profiles", false)?,
                         now,
                     )
                     .map_err(err)?;
@@ -1915,35 +2633,52 @@ impl SemanticApp for ShellApp {
                 ]))
             }
             "plan_settings_import" => {
+                self.refresh_bundle_live()?;
                 let plan = self
                     .api
                     .plan_settings_import(
                         arg_str(args, "text")?,
-                        opt_str(args, "policy").unwrap_or("prefer-incoming"),
-                        opt_bool(args, "allow_deletions", false),
+                        opt_str(args, "policy")?.unwrap_or("prefer-incoming"),
+                        opt_bool(args, "allow_deletions", false)?,
                     )
                     .map_err(err)?;
-                read(migration_plan_json(&plan))
+                let follow = self.api.plan_settings_import_follow_through(&plan);
+                read(migration_plan_json(&plan, &follow))
             }
             "plan_profile_migration" => {
+                self.refresh_bundle_live()?;
                 let plan = self
                     .api
                     .plan_profile_migration(
                         arg_str(args, "text")?,
-                        opt_str(args, "policy").unwrap_or("skip-existing"),
+                        opt_str(args, "policy")?.unwrap_or("skip-existing"),
                     )
                     .map_err(err)?;
                 read(profile_plan_json(&plan))
             }
             "apply_settings_import" => {
+                self.refresh_bundle_live()?;
+                // Persist inside the facade call, BEFORE any
+                // applet/host resync: persisting afterwards
+                // left a failed save applied-but-unstored with
+                // no undo token issued.
+                let live = matches!(self.bundle_mode, BundleMode::Live);
                 let summary = self
                     .api
-                    .apply_settings_import(
+                    .apply_settings_import_persisting(
                         arg_str(args, "text")?,
-                        opt_str(args, "policy").unwrap_or("prefer-incoming"),
-                        opt_bool(args, "allow_deletions", false),
+                        arg_str(args, "policy")?,
+                        opt_bool(args, "allow_deletions", false)?,
                         confirmed,
                         now,
+                        &mut |config| {
+                            if live {
+                                crabby_shell::settings::write_config_document(config)
+                                    .map_err(|e| format!("save settings: {e}"))
+                            } else {
+                                Ok(())
+                            }
+                        },
                     )
                     .map_err(err)?;
                 undoable(
@@ -1953,9 +2688,21 @@ impl SemanticApp for ShellApp {
                 )
             }
             "rollback_settings_import" => {
+                self.refresh_bundle_live()?;
+                // Persist-first, as apply: a failed save keeps
+                // the snapshot for retry instead of stranding
+                // restored-but-unstored values.
+                let live = matches!(self.bundle_mode, BundleMode::Live);
                 let summary = self
                     .api
-                    .rollback_settings_import(confirmed, now)
+                    .rollback_settings_import_persisting(confirmed, now, &mut |config| {
+                        if live {
+                            crabby_shell::settings::write_config_document(config)
+                                .map_err(|e| format!("save settings: {e}"))
+                        } else {
+                            Ok(())
+                        }
+                    })
                     .map_err(err)?;
                 mutated(
                     Json::obj(vec![("summary", Json::s(summary))]),
@@ -1963,15 +2710,17 @@ impl SemanticApp for ShellApp {
                 )
             }
             "apply_profile_migration" => {
+                self.refresh_bundle_live()?;
                 let summary = self
                     .api
                     .apply_profile_migration(
                         arg_str(args, "text")?,
-                        opt_str(args, "policy").unwrap_or("skip-existing"),
+                        arg_str(args, "policy")?,
                         confirmed,
                         now,
                     )
                     .map_err(err)?;
+                self.persist_bundle_profiles()?;
                 mutated(
                     Json::obj(vec![("summary", Json::s(summary))]),
                     "delete imported profiles to undo",
@@ -1992,7 +2741,7 @@ impl SemanticApp for ShellApp {
     }
 
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("dismiss_notification") => {
                 let id = arg_u64(&token.payload, "id")?;
                 self.api.dismiss_notification(id, true, now).map_err(err)?;
@@ -2027,7 +2776,19 @@ impl SemanticApp for ShellApp {
                 Ok(Json::obj(vec![("name", Json::s(new_name))]))
             }
             Some("rollback_settings_import") => {
-                let summary = self.api.rollback_settings_import(true, now).map_err(err)?;
+                self.refresh_bundle_live()?;
+                let live = matches!(self.bundle_mode, BundleMode::Live);
+                let summary = self
+                    .api
+                    .rollback_settings_import_persisting(true, now, &mut |config| {
+                        if live {
+                            crabby_shell::settings::write_config_document(config)
+                                .map_err(|e| format!("save settings: {e}"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .map_err(err)?;
                 Ok(Json::obj(vec![("summary", Json::s(summary))]))
             }
             Some("set_workspace_layout_hotkey") => {
@@ -2035,7 +2796,7 @@ impl SemanticApp for ShellApp {
                 self.api
                     .set_workspace_layout_hotkey(
                         &name,
-                        opt_str(&token.payload, "hotkey"),
+                        opt_str(&token.payload, "hotkey")?,
                         true,
                         now,
                     )
@@ -2054,30 +2815,80 @@ impl SemanticApp for ShellApp {
 pub struct SettingsApp {
     api: crabby_shell::settings::AgentApi,
     persist: bool,
+    /// Core config as of the last load/persist in persisting
+    /// mode. Persist writes only keys that changed against
+    /// this baseline, merged onto the current on-disk
+    /// document, so GUI/import changes to other core keys
+    /// between agent calls are never clobbered by a stale
+    /// in-memory model.
+    persist_baseline: Option<foundation::Config>,
+    /// Server-side undo stash for sensitive settings: the
+    /// previous value never rides in the undo token
+    /// description/payload the agent can read.
+    undo_settings: Vec<(u64, String, String)>,
+    next_undo_key: u64,
 }
 
 impl SettingsApp {
     pub fn new(mut api: crabby_shell::settings::AgentApi) -> SettingsApp {
         // The bus host does not apply system writes (rfkill,
         // mimeapps, autostart) or persist on the agent's behalf;
-        // sets land in the adapter's settings model only.
+        // sets land in the adapter's settings model only, and
+        // extension rows refuse rather than writing the
+        // settings file behind the adapter's back. The one
+        // exception is a host-confirmed `settings.import`,
+        // which writes the merged document and then resyncs
+        // applet backends + runs the core system batch exactly
+        // like the CLI import, reporting non-applied steps.
         api.apply_system_writes = false;
+        api.persist_ext_writes = false;
         SettingsApp {
             api,
             persist: false,
+            persist_baseline: None,
+            undo_settings: Vec::new(),
+            next_undo_key: 1,
         }
     }
 
     /// Live stored settings + system snapshot, persisted back
-    /// to the shared settings file after every mutation/undo
-    /// (merge-save: other writers' keys are preserved). System
-    /// writes (rfkill/mimeapps/autostart) stay off — the host
-    /// persists the model, the shell applies it. Writes still
-    /// refuse until the user enables Privacy > Agent access.
+    /// to the shared settings file after every mutation/undo.
+    /// Only dirty core keys are merge-saved onto the current
+    /// on-disk document (GUI/import changes survive), and
+    /// stored extension rows may persist their override.
+    /// System/backend writes (rfkill/mimeapps/autostart and
+    /// backend-write ext rows) stay off and refuse for
+    /// set/reset — the host persists the model, the shell
+    /// applies it. A host-confirmed `settings.import` is the
+    /// exception: it resyncs applet backends and runs the
+    /// core system batch like the CLI import. Writes still
+    /// refuse until the user enables Privacy > Agent access
+    /// (and no Disabled agent.access policy).
     pub fn live_persisting() -> SettingsApp {
         let mut app = SettingsApp::live();
         app.persist = true;
+        app.api.persist_ext_writes = true;
+        app.persist_baseline = Some(app.api.settings.to_config());
         app
+    }
+
+    fn read_gate(&self, what: &str) -> Result<(), BusError> {
+        if self.api.permissions.can_read {
+            Ok(())
+        } else {
+            Err(err(format!("permission denied: agent may not read {what}")))
+        }
+    }
+
+    fn stash_undo_setting(&mut self, id: &str, previous: &str) -> u64 {
+        let key = self.next_undo_key;
+        self.next_undo_key += 1;
+        self.undo_settings
+            .push((key, id.to_string(), previous.to_string()));
+        if self.undo_settings.len() > 64 {
+            self.undo_settings.remove(0);
+        }
+        key
     }
 
     /// Live stored settings + system snapshot. Writes still
@@ -2093,6 +2904,21 @@ impl SettingsApp {
             },
         ))
     }
+}
+
+/// Keys whose value differs between `baseline` and `current`
+/// (added/changed leaves; the core settings config always
+/// carries the same key set, so there are no deletions to
+/// propagate). This is the only part of the in-memory model a
+/// persist may overlay onto disk.
+fn dirty_config(baseline: &foundation::Config, current: &foundation::Config) -> foundation::Config {
+    let mut dirty = foundation::Config::new();
+    for (key, value) in current.flatten() {
+        if baseline.get(&key) != Some(&value) {
+            dirty.set(&key, value);
+        }
+    }
+    dirty
 }
 
 fn setting_json(d: &crabby_shell::settings::SettingDescriptor) -> Json {
@@ -2116,19 +2942,34 @@ impl SemanticApp for SettingsApp {
     }
 
     fn descriptors(&self) -> Vec<ActionDescriptor> {
+        // Copy matches this adapter's actual persistence:
+        // non-persisting sets land in the model only and ext
+        // rows refuse; live-persisting merge-saves dirty core
+        // keys and stored ext overrides, while backend-write
+        // ext rows refuse (system writes stay off here).
+        let set_desc = if self.persist {
+            "Set one setting (core or ext.* extension row; stored ext rows persist as stored preferences, backend-write ext rows refuse because system writes are off in this adapter); refuses while Privacy > Agent access is off or agent.access policy is disabled; sensitive and extension keys always need host confirmation"
+        } else {
+            "Set one core setting in the adapter model only (not persisted; extension rows refuse in this non-persisting adapter and never write the settings file); refuses while Privacy > Agent access is off or agent.access policy is disabled; sensitive keys always need host confirmation"
+        };
+        let reset_desc = if self.persist {
+            "Reset one setting, a category, or all; stored ext overrides clear, backend-write ext rows refuse because system writes are off in this adapter; sensitive/category/all resets need host confirmation"
+        } else {
+            "Reset one core setting, a category, or all in the adapter model only (not persisted; extension override clear refuses in this non-persisting adapter); sensitive/category/all resets need host confirmation"
+        };
         vec![
             desc("settings", "list", "List core settings (16 categories, 59 core pages) with sensitive classification; extension rows are reachable via settings.search/get; secret values are never returned", false, false, schema(&[("category", "string", false)])),
             desc("settings", "get", "Get one setting by id (core or ext.<module>.<native> extension row); unknown id is an explicit error", false, false, schema(&[("id", "string", true)])),
-            desc("settings", "plan_set", "Plan a set without mutating; sensitive keys are flagged", false, false, schema(&[("id", "string", true), ("value", "string", true)])),
-            desc("settings", "set", "Set one setting (core or ext.* extension row; dispatched ext rows apply through the core backend, other ext rows persist as stored preferences and say so); refuses while Privacy > Agent access is off; sensitive and extension keys always need host confirmation", true, true, schema(&[("id", "string", true), ("value", "string", true)])),
-            desc("settings", "plan_reset", "Plan a reset (id, category:Name, or all) without mutating", false, false, schema(&[("target", "string", false)])),
-            desc("settings", "reset", "Reset one setting, a category, or all; sensitive/category/all resets need host confirmation", true, true, schema(&[("target", "string", false)])),
+            desc("settings", "plan_set", "Plan a set without mutating (returns the current value); sensitive keys are flagged", false, false, schema(&[("id", "string", true), ("value", "string", true)])),
+            desc("settings", "set", set_desc, true, true, schema(&[("id", "string", true), ("value", "string", true)])),
+            desc("settings", "plan_reset", "Plan a reset (id, category:Name, or all) without mutating (returns the current value)", false, false, schema(&[("target", "string", false)])),
+            desc("settings", "reset", reset_desc, true, true, schema(&[("target", "string", false)])),
             desc("settings", "audit", "Recent settings agent audit entries, including denials", false, false, schema(&[])),
             desc("settings", "search", "Ranked multi-token search over core + extension settings (keywords, accent-folded); returns deep-links", false, false, schema(&[("query", "string", true)])),
             desc("settings", "history", "Recent local settings changes (sensitive values redacted at write time)", false, false, schema(&[("limit", "integer", false)])),
             desc("settings", "export", "Export the settings document as text; sensitive values are redacted, never returned", false, false, schema(&[])),
-            desc("settings", "plan_import", "Preview a settings import (changed/unchanged/refused keys) without writing", false, false, schema(&[("text", "string", true)])),
-            desc("settings", "import", "Apply a validated settings import as a merge; sensitive keys refused; host confirmation required", true, true, schema(&[("text", "string", true)])),
+            desc("settings", "plan_import", "Preview a settings import (changed/unchanged/refused keys, applet backends that would resync, core system batch steps that would run) without writing", false, false, schema(&[("text", "string", true)])),
+            desc("settings", "import", "Apply a validated settings import as a merge, resync touched applet backends, and run the core system batch for core/host-surface keys (refused resyncs and non-applied system steps reported as stored-but-not-applied); sensitive keys refused; refuses while Privacy > Agent access is off or agent.access policy is disabled; host confirmation required", true, true, schema(&[("text", "string", true)])),
         ]
     }
 
@@ -2139,17 +2980,58 @@ impl SemanticApp for SettingsApp {
                 .api
                 .plan_set(arg_str(args, "id")?, arg_str(args, "value")?)
                 .map_err(err),
-            "reset" => self.api.plan_reset(opt_str(args, "target")).map_err(err),
+            "reset" => self.api.plan_reset(opt_str(args, "target")?).map_err(err),
             "import" => {
                 let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
                 let preview =
                     crabby_shell::settings_bundle::import_preview(&current, arg_str(args, "text")?)
                         .map_err(err)?;
+                // Name the follow-through the confirmation
+                // authorizes: applet backends that would
+                // resync and core system batch steps that
+                // would run (ids only; nothing is written or
+                // executed while planning).
+                let (merged, _) =
+                    crabby_shell::settings_bundle::import_apply(&current, arg_str(args, "text")?)
+                        .map_err(err)?;
+                let resync_modules: Vec<String> =
+                    crabby_shell::settings_bundle::import_applet_resync_plan(
+                        &merged,
+                        &preview.changed,
+                    )
+                    .iter()
+                    .map(|p| p.module.clone())
+                    .collect();
+                let snap = crabby_shell::settings::snapshot();
+                let system_steps: Vec<String> =
+                    crabby_shell::settings_bundle::import_system_batch_plan(
+                        &snap,
+                        &current,
+                        &merged,
+                        &preview.changed,
+                    )
+                    .iter()
+                    .map(|s| match &s.unplannable {
+                        Some(reason) => format!("{} (stored only: {reason})", s.id),
+                        None => s.id.to_string(),
+                    })
+                    .collect();
                 Ok(format!(
-                    "import {} changed, {} unchanged, {} refused",
+                    "import {} changed, {} unchanged, {} refused; applet resync: {}; \
+                     system batch: {}",
                     preview.changed.len(),
                     preview.unchanged,
-                    preview.refused.len()
+                    preview.refused.len(),
+                    if resync_modules.is_empty() {
+                        "none".to_string()
+                    } else {
+                        resync_modules.join(", ")
+                    },
+                    if system_steps.is_empty() {
+                        "none".to_string()
+                    } else {
+                        system_steps.join(", ")
+                    }
                 ))
             }
             other => Ok(format!("settings.{other}")),
@@ -2166,7 +3048,7 @@ impl SemanticApp for SettingsApp {
         guard_args(args)?;
         match action {
             "list" => {
-                let items = self.api.list(opt_str(args, "category")).map_err(err)?;
+                let items = self.api.list(opt_str(args, "category")?).map_err(err)?;
                 read(Json::obj(vec![
                     (
                         "categories",
@@ -2203,27 +3085,42 @@ impl SemanticApp for SettingsApp {
                     .api
                     .set(&id, arg_str(args, "value")?, confirmed)
                     .map_err(err)?;
+                let result = Json::obj(vec![
+                    ("status", Json::s(status)),
+                    ("effect", Json::s(format!("{effect:?}"))),
+                ]);
+                // Undo-token redaction: a sensitive previous
+                // value is stashed server-side (payload carries
+                // only the stash key); a secret previous value
+                // is never retained at all, so no undo token.
+                if crabby_shell::settings::is_secret_id(&id) {
+                    return mutated(result, "no undo: secret previous value is not retained");
+                }
+                if crabby_shell::settings::is_sensitive(&id) {
+                    let key = self.stash_undo_setting(&id, &previous);
+                    let undo = UndoToken {
+                        description: format!("restore {id} to its previous value (redacted)"),
+                        payload: Json::obj(vec![
+                            ("id", Json::s(&id)),
+                            ("key", Json::Num(key as f64)),
+                        ]),
+                    };
+                    return Ok(CallOutcome::mutated(result, Some(undo), None));
+                }
                 let undo = UndoToken {
                     description: format!("restore {id} to {previous:?}"),
                     payload: Json::obj(vec![("id", Json::s(&id)), ("previous", Json::s(previous))]),
                 };
-                Ok(CallOutcome::mutated(
-                    Json::obj(vec![
-                        ("status", Json::s(status)),
-                        ("effect", Json::s(format!("{effect:?}"))),
-                    ]),
-                    Some(undo),
-                    None,
-                ))
+                Ok(CallOutcome::mutated(result, Some(undo), None))
             }
             "plan_reset" => {
-                let plan = self.api.plan_reset(opt_str(args, "target")).map_err(err)?;
+                let plan = self.api.plan_reset(opt_str(args, "target")?).map_err(err)?;
                 read(Json::obj(vec![("plan", Json::s(plan))]))
             }
             "reset" => {
                 let status = self
                     .api
-                    .reset(opt_str(args, "target"), confirmed)
+                    .reset(opt_str(args, "target")?, confirmed)
                     .map_err(err)?;
                 mutated(
                     Json::obj(vec![("status", Json::s(status))]),
@@ -2231,6 +3128,7 @@ impl SemanticApp for SettingsApp {
                 )
             }
             "search" => {
+                self.read_gate("settings search")?;
                 let query = arg_str(args, "query")?;
                 let snapshot = crabby_shell::settings::snapshot();
                 let mut all = Vec::new();
@@ -2271,7 +3169,8 @@ impl SemanticApp for SettingsApp {
                 )]))
             }
             "history" => {
-                let limit = opt_u64(args, "limit").unwrap_or(20).min(200) as usize;
+                self.read_gate("settings history")?;
+                let limit = opt_u64(args, "limit")?.unwrap_or(20).min(200) as usize;
                 read(Json::obj(vec![(
                     "entries",
                     Json::Arr(
@@ -2289,6 +3188,7 @@ impl SemanticApp for SettingsApp {
                 )]))
             }
             "export" => {
+                self.read_gate("settings export")?;
                 let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
                 read(Json::obj(vec![(
                     "text",
@@ -2296,10 +3196,50 @@ impl SemanticApp for SettingsApp {
                 )]))
             }
             "plan_import" => {
+                self.read_gate("settings import plan")?;
                 let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
                 let preview =
                     crabby_shell::settings_bundle::import_preview(&current, arg_str(args, "text")?)
                         .map_err(err)?;
+                // Name the applet backends a confirmed import
+                // would resync (module names only; the merge is
+                // pure and nothing is written here).
+                let (merged, _) =
+                    crabby_shell::settings_bundle::import_apply(&current, arg_str(args, "text")?)
+                        .map_err(err)?;
+                let resync_modules: Vec<Json> =
+                    crabby_shell::settings_bundle::import_applet_resync_plan(
+                        &merged,
+                        &preview.changed,
+                    )
+                    .iter()
+                    .map(|p| Json::s(&p.module))
+                    .collect();
+                // Name the core system batch steps a confirmed
+                // import would run (core backend-plan rows and
+                // host surfaces; unplannable rows carry the
+                // stored-only reason). Planning executes
+                // nothing.
+                let snap = crabby_shell::settings::snapshot();
+                let system_plan: Vec<Json> =
+                    crabby_shell::settings_bundle::import_system_batch_plan(
+                        &snap,
+                        &current,
+                        &merged,
+                        &preview.changed,
+                    )
+                    .iter()
+                    .map(|s| {
+                        Json::obj(vec![
+                            ("id", Json::s(s.id)),
+                            ("gated", Json::Bool(s.gated)),
+                            (
+                                "unplannable",
+                                s.unplannable.as_deref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
                 read(Json::obj(vec![
                     (
                         "changed",
@@ -2310,6 +3250,8 @@ impl SemanticApp for SettingsApp {
                         "refused",
                         Json::Arr(preview.refused.iter().map(Json::s).collect()),
                     ),
+                    ("applet_resync_modules", Json::Arr(resync_modules)),
+                    ("system_batch_plan", Json::Arr(system_plan)),
                 ]))
             }
             "import" => {
@@ -2317,40 +3259,108 @@ impl SemanticApp for SettingsApp {
                     return Err(err("settings.import requires host confirmation".to_string()));
                 }
                 let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
+                // Same write gate as set/reset, against the
+                // on-disk document being merged (authoritative
+                // for Privacy > Agent access) plus the
+                // agent.access policy.
+                self.api
+                    .check_agent_write(current.get_bool("privacy.agent_access").unwrap_or(false))
+                    .map_err(err)?;
                 let (merged, preview) =
                     crabby_shell::settings_bundle::import_apply(&current, arg_str(args, "text")?)
                         .map_err(err)?;
+                // Name the core system batch steps up front so
+                // a batch that refuses before running can
+                // still report exactly which steps stayed
+                // stored-but-not-applied.
+                let snap = crabby_shell::settings::snapshot();
+                let system_plan = crabby_shell::settings_bundle::import_system_batch_plan(
+                    &snap,
+                    &current,
+                    &merged,
+                    &preview.changed,
+                );
                 crabby_shell::settings::write_config_document(&merged)
                     .map_err(|e| err(format!("save settings: {e}")))?;
+                // Resync applet backends the import touched, or
+                // their state/consumer files keep serving
+                // pre-import values. A refused resync does not
+                // undo the stored import; it is reported in the
+                // result as stored-but-not-applied. The write
+                // gate above (agent access + policy) already
+                // authorized this mutation, and the resync plan
+                // excludes sensitive keys/values.
+                let resync = crabby_shell::settings_bundle::resync_imported_applets(
+                    &merged,
+                    &preview.changed,
+                );
+                // Core system batch, mirroring the CLI import:
+                // core backend-plan rows and host surfaces
+                // (incl. non-applet host pages like gaming,
+                // which have no applet backend to resync) run
+                // best-effort behind the same confirmation +
+                // write gate. Non-applied steps are reported
+                // by id in the result, never as success; the
+                // apply journal records the run like the CLI.
+                let system = crabby_shell::settings_bundle::run_import_system_batch(
+                    &current,
+                    &merged,
+                    &preview.changed,
+                );
+                if let Ok(report) = &system {
+                    if !report.steps.is_empty() {
+                        let _ = crabby_shell::settings_apply_engine::ApplyJournal::record_and_save(
+                            &crabby_shell::settings_apply_engine::journal_path(
+                                &crabby_shell::data_dir(),
+                            ),
+                            report,
+                            _now,
+                        );
+                    }
+                }
+                // Reload the model from the merged document so
+                // a following persist() cannot clobber the
+                // just-imported core keys with stale in-memory
+                // values. The persist baseline stays at the
+                // pre-import state, so persist's dirty diff is
+                // exactly the imported core changes (idempotent
+                // merge onto the already-written document).
+                self.api.settings = crabby_shell::settings::Settings::from_config(&merged);
                 let _ = crabby_shell::settings_bundle::record_history(
                     "settings.import",
                     &format!("{} keys (agent)", preview.changed.len()),
                 );
                 mutated(
-                    Json::obj(vec![
-                        ("changed", Json::Num(preview.changed.len() as f64)),
-                        ("refused", Json::Num(preview.refused.len() as f64)),
-                    ]),
+                    settings_import_result(
+                        preview.changed.len(),
+                        preview.refused.len(),
+                        &resync,
+                        &system_plan,
+                        &system,
+                    ),
                     "no undo for import; re-import the previous export",
                 )
             }
-            "audit" => read(Json::obj(vec![(
-                "entries",
-                Json::Arr(
-                    self.api
-                        .audit()
-                        .iter()
-                        .map(|a| {
-                            Json::obj(vec![
-                                ("action", Json::s(&a.action)),
-                                ("id", Json::s(&a.id)),
-                                ("detail", Json::s(&a.detail)),
-                                ("ok", Json::Bool(a.ok)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            )])),
+            "audit" => {
+                self.read_gate("settings audit")?;
+                read(Json::obj(vec![(
+                    "entries",
+                    Json::Arr(
+                        self.api
+                            .audit()
+                            .iter()
+                            .map(|a| {
+                                Json::obj(vec![
+                                    ("action", Json::s(&a.action)),
+                                    ("id", Json::s(&a.id)),
+                                    ("detail", Json::s(&a.detail)),
+                                    ("ok", Json::Bool(a.ok)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
             other => Err(unknown("settings", other)),
         }
     }
@@ -2359,18 +3369,45 @@ impl SemanticApp for SettingsApp {
         if !self.persist {
             return Ok(());
         }
-        self.api
-            .settings
-            .save()
-            .map_err(|e| format!("save settings: {e}"))
+        // Dirty-key merge-save: only core keys changed since
+        // the baseline are overlaid onto the current on-disk
+        // document, so GUI/import changes to other keys made
+        // between agent calls survive. Then reload the model
+        // from the merged document so later reads/gates see
+        // those external changes instead of a stale copy.
+        let current = self.api.settings.to_config();
+        let dirty = match &self.persist_baseline {
+            Some(baseline) => dirty_config(baseline, &current),
+            None => current.clone(),
+        };
+        let mut disk = crabby_shell::settings::load_config_file_checked()
+            .map_err(|e| format!("save settings: {e}"))?;
+        if !dirty.flatten().is_empty() {
+            crabby_shell::settings::write_config_merged(&dirty)
+                .map_err(|e| format!("save settings: {e}"))?;
+            disk.merge(&dirty);
+        }
+        self.api.settings = crabby_shell::settings::Settings::from_config(&disk);
+        self.persist_baseline = Some(self.api.settings.to_config());
+        Ok(())
     }
     fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        let id = token.payload.get("id").and_then(Json::as_str).unwrap_or("");
-        let previous = token
-            .payload
-            .get("previous")
-            .and_then(Json::as_str)
-            .unwrap_or("");
+        // Sensitive undo: previous value comes from the
+        // server-side stash, never from the token payload.
+        if let Some(key) = opt_u64(&token.payload, "key")? {
+            let pos = self
+                .undo_settings
+                .iter()
+                .position(|(k, _, _)| *k == key)
+                .ok_or_else(|| BusError::Failed {
+                    reason: "settings undo snapshot expired (too many later mutations)".into(),
+                })?;
+            let (_, id, previous) = self.undo_settings.remove(pos);
+            let (_, status) = self.api.set(&id, &previous, true).map_err(err)?;
+            return Ok(Json::obj(vec![("status", Json::s(status))]));
+        }
+        let id = opt_str(&token.payload, "id")?.unwrap_or("");
+        let previous = opt_str(&token.payload, "previous")?.unwrap_or("");
         // Bus undo already re-confirmed when the original needed
         // it, so the restore may pass confirmed=true.
         let (_, status) = self.api.set(id, previous, true).map_err(err)?;
@@ -2443,6 +3480,18 @@ fn notification_json(n: &crabby_notifications::model::Notification) -> Json {
     ])
 }
 
+fn focus_schedule_json(s: &crabby_notifications::schedule::FocusSchedule) -> Json {
+    Json::obj(vec![
+        ("name", Json::s(&s.name)),
+        ("mode", Json::s(s.mode.tag())),
+        ("days", Json::Num(f64::from(s.days))),
+        ("start_min", Json::Num(f64::from(s.start_min))),
+        ("end_min", Json::Num(f64::from(s.end_min))),
+        ("enabled", Json::Bool(s.enabled)),
+        ("label", Json::s(s.label())),
+    ])
+}
+
 impl SemanticApp for NotificationsApp {
     fn app_id(&self) -> &'static str {
         "notifications"
@@ -2452,12 +3501,13 @@ impl SemanticApp for NotificationsApp {
             .api
             .actions()
             .iter()
-            // list_redacted facade verb has no adapter
-            // dispatch yet: not advertised until wired.
-            .filter(|a| a.name != "list_redacted")
-            .map(|a| {
+            // Any facade verb without an explicit schema row
+            // below is not advertised: the catalog counts
+            // only dispatchable verbs.
+            .filter_map(|a| {
                 let (mutates, input) = match a.name {
-                    "list" | "summary" | "history" | "health" => (false, schema(&[])),
+                    "list" | "list_redacted" | "summary" | "history" | "health"
+                    | "list_schedules" => (false, schema(&[])),
                     "post" => (
                         true,
                         schema(&[
@@ -2478,6 +3528,18 @@ impl SemanticApp for NotificationsApp {
                     ),
                     "clear_all" => (true, schema(&[("include_critical", "boolean", false)])),
                     "set_focus" => (true, schema(&[("mode", "string", true)])),
+                    "upsert_schedule" => (
+                        true,
+                        schema(&[
+                            ("name", "string", true),
+                            ("mode", "string", true),
+                            ("days", "integer", true),
+                            ("start_min", "integer", true),
+                            ("end_min", "integer", true),
+                            ("enabled", "boolean", false),
+                        ]),
+                    ),
+                    "remove_schedule" => (true, schema(&[("name", "string", true)])),
                     "set_app_permission" => (
                         true,
                         schema(&[
@@ -2487,9 +3549,9 @@ impl SemanticApp for NotificationsApp {
                             ("value", "boolean", true),
                         ]),
                     ),
-                    _ => (true, schema(&[])),
+                    _ => return None,
                 };
-                facade_desc(
+                Some(facade_desc(
                     "notifications",
                     a.name,
                     a.description,
@@ -2498,7 +3560,7 @@ impl SemanticApp for NotificationsApp {
                     a.requires_confirmation,
                     mutates,
                     input,
-                )
+                ))
             })
             .collect();
         out.push(desc(
@@ -2527,6 +3589,29 @@ impl SemanticApp for NotificationsApp {
                     .map_err(err)?
                     .iter()
                     .map(notification_json)
+                    .collect();
+                read(Json::obj(vec![("notifications", Json::Arr(items))]))
+            }
+            "list_redacted" => {
+                // Metadata only: ids/apps/urgency/state, never
+                // titles or bodies (facade enforces can_read).
+                let items: Vec<Json> = self
+                    .api
+                    .list_redacted(now)
+                    .map_err(err)?
+                    .iter()
+                    .map(|n| {
+                        Json::obj(vec![
+                            ("id", Json::Num(n.id as f64)),
+                            ("app_id", Json::s(&n.app_id)),
+                            ("urgency", Json::s(format!("{:?}", n.urgency))),
+                            ("read", Json::Bool(n.read)),
+                            ("snoozed", Json::Bool(n.snoozed)),
+                            ("created_unix", Json::Num(n.created_unix as f64)),
+                            ("action_count", Json::Num(n.action_count as f64)),
+                            ("has_body", Json::Bool(n.has_body)),
+                        ])
+                    })
                     .collect();
                 read(Json::obj(vec![("notifications", Json::Arr(items))]))
             }
@@ -2562,9 +3647,9 @@ impl SemanticApp for NotificationsApp {
                     "crabby-agent",
                     "Crabby Agent",
                     arg_str(args, "title")?,
-                    opt_str(args, "body").unwrap_or(""),
+                    opt_str(args, "body")?.unwrap_or(""),
                 );
-                if let Some(u) = opt_str(args, "urgency") {
+                if let Some(u) = opt_str(args, "urgency")? {
                     new.urgency =
                         crabby_notifications::model::Urgency::parse(u).ok_or_else(|| {
                             BusError::InvalidInput {
@@ -2572,7 +3657,7 @@ impl SemanticApp for NotificationsApp {
                             }
                         })?;
                 }
-                if let Some(g) = opt_str(args, "group") {
+                if let Some(g) = opt_str(args, "group")? {
                     new = new.group(g);
                 }
                 let outcome = self.api.post(new, confirmed, now).map_err(err)?;
@@ -2622,7 +3707,7 @@ impl SemanticApp for NotificationsApp {
                 let previous = self.api.center.get(id).map(|n| n.snoozed_until_unix);
                 let until = self
                     .api
-                    .snooze(id, opt_u64(args, "minutes").unwrap_or(15) as i64, now)
+                    .snooze(id, opt_u64(args, "minutes")?.unwrap_or(15) as i64, now)
                     .map_err(err)?;
                 undoable(
                     Json::obj(vec![("snoozed_until_unix", Json::Num(until as f64))]),
@@ -2659,7 +3744,7 @@ impl SemanticApp for NotificationsApp {
                 let snapshot = self.api.center.items().to_vec();
                 let n = self
                     .api
-                    .clear_all(opt_bool(args, "include_critical", false), confirmed, now)
+                    .clear_all(opt_bool(args, "include_critical", false)?, confirmed, now)
                     .map_err(err)?;
                 // Only the items actually cleared come back:
                 // critical items kept by clear_all are already
@@ -2698,6 +3783,104 @@ impl SemanticApp for NotificationsApp {
                     ]),
                 )
             }
+            "list_schedules" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_schedules(now)
+                    .map_err(err)?
+                    .iter()
+                    .map(focus_schedule_json)
+                    .collect();
+                read(Json::obj(vec![("schedules", Json::Arr(items))]))
+            }
+            "upsert_schedule" => {
+                let mode = match arg_str(args, "mode")? {
+                    "do_not_disturb" | "dnd" => {
+                        crabby_notifications::model::FocusMode::DoNotDisturb
+                    }
+                    "focus" => crabby_notifications::model::FocusMode::Focus,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "unknown schedule mode {other:?} (dnd|focus; off is not a schedule)"
+                            ),
+                        })
+                    }
+                };
+                let bounded = |key: &str, max: u64| -> Result<u64, BusError> {
+                    let value = arg_u64(args, key)?;
+                    if value > max {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("argument {key:?} out of range (0..={max})"),
+                        });
+                    }
+                    Ok(value)
+                };
+                let mut schedule = crabby_notifications::schedule::FocusSchedule::new(
+                    arg_str(args, "name")?,
+                    mode,
+                    bounded("days", 0x7F)? as u8,
+                    bounded("start_min", 1439)? as u16,
+                    bounded("end_min", 1439)? as u16,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                schedule.enabled = opt_bool(args, "enabled", true)?;
+                let previous = self
+                    .api
+                    .center
+                    .schedules
+                    .schedules()
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&schedule.name))
+                    .cloned();
+                let result = focus_schedule_json(&schedule);
+                let name = schedule.name.clone();
+                self.api.upsert_schedule(schedule, now).map_err(err)?;
+                match previous {
+                    Some(previous) => undoable(
+                        result,
+                        format!("Restore focus schedule {}", previous.name),
+                        Json::obj(vec![
+                            ("op", Json::s("upsert_schedule")),
+                            ("schedule", focus_schedule_json(&previous)),
+                        ]),
+                    ),
+                    None => undoable(
+                        result,
+                        format!("Remove focus schedule {name}"),
+                        Json::obj(vec![
+                            ("op", Json::s("remove_schedule")),
+                            ("name", Json::s(name)),
+                        ]),
+                    ),
+                }
+            }
+            "remove_schedule" => {
+                let name = arg_str(args, "name")?.to_string();
+                let previous = self
+                    .api
+                    .center
+                    .schedules
+                    .schedules()
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&name))
+                    .cloned();
+                let removed = self.api.remove_schedule(&name, now).map_err(err)?;
+                match (removed, previous) {
+                    (true, Some(previous)) => undoable(
+                        Json::obj(vec![("removed", Json::Bool(true))]),
+                        format!("Restore focus schedule {}", previous.name),
+                        Json::obj(vec![
+                            ("op", Json::s("upsert_schedule")),
+                            ("schedule", focus_schedule_json(&previous)),
+                        ]),
+                    ),
+                    _ => mutated(
+                        Json::obj(vec![("removed", Json::Bool(removed))]),
+                        "no schedule was removed; nothing to undo",
+                    ),
+                }
+            }
             "set_app_permission" => {
                 let app_id = arg_str(args, "app_id")?.to_string();
                 let field = arg_str(args, "field")?.to_string();
@@ -2715,9 +3898,9 @@ impl SemanticApp for NotificationsApp {
                 self.api
                     .set_app_permission(
                         &app_id,
-                        opt_str(args, "app_name").unwrap_or(""),
+                        opt_str(args, "app_name")?.unwrap_or(""),
                         &field,
-                        opt_bool(args, "value", false),
+                        opt_bool(args, "value", false)?,
                         confirmed,
                         now,
                     )
@@ -2743,7 +3926,7 @@ impl SemanticApp for NotificationsApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("restore_notifications") => {
                 let key = arg_u64(&token.payload, "key")?;
                 let pos = self
@@ -2759,10 +3942,7 @@ impl SemanticApp for NotificationsApp {
             }
             Some("restore_snooze") => {
                 let id = arg_u64(&token.payload, "id")?;
-                let until = token
-                    .payload
-                    .get("snoozed_until_unix")
-                    .and_then(Json::as_i64);
+                let until = opt_i64(&token.payload, "snoozed_until_unix")?;
                 // Center has no unsnooze verb; restore the field
                 // directly on the live item.
                 let item = self
@@ -2785,31 +3965,49 @@ impl SemanticApp for NotificationsApp {
                 Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
             }
             Some("set_focus") => {
-                let mode = token
-                    .payload
-                    .get("mode")
-                    .and_then(Json::as_str)
+                let mode = opt_str(&token.payload, "mode")?
                     .and_then(crabby_notifications::model::FocusMode::parse)
                     .unwrap_or(crabby_notifications::model::FocusMode::Off);
                 self.api.set_focus(mode, now).map_err(err)?;
                 Ok(Json::obj(vec![("focus", Json::s(mode.label()))]))
             }
+            Some("upsert_schedule") => {
+                let row = token.payload.get("schedule").cloned().unwrap_or(Json::Null);
+                let mode = opt_str(&row, "mode")?
+                    .and_then(crabby_notifications::model::FocusMode::parse)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "schedule undo token has no valid mode".into(),
+                    })?;
+                let mut schedule = crabby_notifications::schedule::FocusSchedule::new(
+                    arg_str(&row, "name")?,
+                    mode,
+                    u8::try_from(arg_u64(&row, "days")?).map_err(|_| BusError::Failed {
+                        reason: "schedule undo token days out of range".into(),
+                    })?,
+                    u16::try_from(arg_u64(&row, "start_min")?).map_err(|_| BusError::Failed {
+                        reason: "schedule undo token start_min out of range".into(),
+                    })?,
+                    u16::try_from(arg_u64(&row, "end_min")?).map_err(|_| BusError::Failed {
+                        reason: "schedule undo token end_min out of range".into(),
+                    })?,
+                )
+                .map_err(|reason| BusError::Failed { reason })?;
+                schedule.enabled = opt_bool(&row, "enabled", true)?;
+                let result = focus_schedule_json(&schedule);
+                self.api.upsert_schedule(schedule, now).map_err(err)?;
+                Ok(result)
+            }
+            Some("remove_schedule") => {
+                let name = arg_str(&token.payload, "name")?;
+                let removed = self.api.remove_schedule(name, now).map_err(err)?;
+                Ok(Json::obj(vec![("removed", Json::Bool(removed))]))
+            }
             Some("set_app_permission") => {
-                let app_id = token
-                    .payload
-                    .get("app_id")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
-                let field = token
-                    .payload
-                    .get("field")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
-                let value = token
-                    .payload
-                    .get("value")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(true);
+                // A corrupt token must not default to granting
+                // the permission back.
+                let app_id = arg_str(&token.payload, "app_id")?;
+                let field = arg_str(&token.payload, "field")?;
+                let value = arg_bool(&token.payload, "value")?;
                 self.api
                     .set_app_permission(app_id, "", field, value, true, now)
                     .map_err(err)?;
@@ -2990,18 +4188,6 @@ impl SemanticApp for SearchApp {
             .api
             .actions()
             .iter()
-            // Leap-14 smart-folder facade verbs have no
-            // adapter dispatch yet: not advertised until
-            // wired (the catalog pin counts only
-            // dispatchable verbs).
-            .filter(|a| {
-                !matches!(
-                    a.name,
-                    "evaluate_smart_folder"
-                        | "list_smart_folder_presets"
-                        | "validate_smart_folder"
-                )
-            })
             .map(|a| {
                 let (mutates, input) = match a.name {
                     "query" => (
@@ -3022,7 +4208,7 @@ impl SemanticApp for SearchApp {
                     ),
                     "plan_history_forget" => (
                         false,
-                        schema(&[("scope", "string", false), ("value", "string", false)]),
+                        schema(&[("scope", "string", true), ("value", "string", false)]),
                     ),
                     // Leap-13 index maintenance/health planners
                     // over caller-supplied root statistics:
@@ -3064,6 +4250,33 @@ impl SemanticApp for SearchApp {
                             ("defer_rebuild_when_active", "boolean", false),
                             ("min_free_disk_permille_of_index", "integer", false),
                             ("exclusion_patterns", "array", false),
+                        ]),
+                    ),
+                    // Leap-14 smart-folder verbs: read-only
+                    // (evaluate sensitive: matched paths/names;
+                    // presets/validate definitions only).
+                    "evaluate_smart_folder" => (
+                        false,
+                        schema(&[
+                            ("name", "string", false),
+                            ("description", "string", false),
+                            ("match_mode", "string", false),
+                            ("criteria", "array", false),
+                            ("sort", "string", false),
+                            ("limit", "integer", false),
+                            ("entries", "array", false),
+                        ]),
+                    ),
+                    "list_smart_folder_presets" => (false, schema(&[])),
+                    "validate_smart_folder" => (
+                        false,
+                        schema(&[
+                            ("name", "string", false),
+                            ("description", "string", false),
+                            ("match_mode", "string", false),
+                            ("criteria", "array", false),
+                            ("sort", "string", false),
+                            ("limit", "integer", false),
                         ]),
                     ),
                     _ => (true, schema(&[])),
@@ -3139,7 +4352,7 @@ impl SemanticApp for SearchApp {
                     .api
                     .query(
                         arg_str(args, "text")?,
-                        opt_u64(args, "limit").unwrap_or(20) as usize,
+                        opt_u64(args, "limit")?.unwrap_or(20) as usize,
                         now,
                     )
                     .map_err(err)?;
@@ -3198,7 +4411,7 @@ impl SemanticApp for SearchApp {
             }
             "facets" => {
                 let text = arg_str(args, "text")?.to_string();
-                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(100) as usize;
                 let results = self.api.query(&text, limit, now).map_err(err)?;
                 read(Json::obj(vec![
                     ("explanation", search_explanation_json(&text)),
@@ -3216,9 +4429,9 @@ impl SemanticApp for SearchApp {
             }
             "query_grouped" => {
                 let text = arg_str(args, "text")?.to_string();
-                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
-                let offset = opt_u64(args, "offset").unwrap_or(0) as usize;
-                let page_size = opt_u64(args, "page_size").unwrap_or(20) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(100) as usize;
+                let offset = opt_u64(args, "offset")?.unwrap_or(0) as usize;
+                let page_size = opt_u64(args, "page_size")?.unwrap_or(20) as usize;
                 let results = self.api.query(&text, limit, now).map_err(err)?;
                 // Group by category, sections ordered by their
                 // best score (explain::group_results semantics
@@ -3326,8 +4539,8 @@ impl SemanticApp for SearchApp {
                     .api
                     .federation_plan(
                         arg_str(args, "text")?,
-                        opt_u64(args, "limit").unwrap_or(20) as usize,
-                        opt_bool(args, "private_mode", false),
+                        opt_u64(args, "limit")?.unwrap_or(20) as usize,
+                        opt_bool(args, "private_mode", false)?,
                         now,
                     )
                     .map_err(err)?;
@@ -3385,8 +4598,8 @@ impl SemanticApp for SearchApp {
                 let v = self
                     .api
                     .plan_history_forget(
-                        opt_str(args, "scope").unwrap_or("all"),
-                        opt_str(args, "value").unwrap_or(""),
+                        arg_str(args, "scope")?,
+                        opt_str(args, "value")?.unwrap_or(""),
                         now,
                     )
                     .map_err(err)?;
@@ -3409,13 +4622,13 @@ impl SemanticApp for SearchApp {
             }
             "plan_index_maintenance" => {
                 let roots = index_roots_arg(args)?;
-                let policy = index_policy_arg(args);
+                let policy = index_policy_arg(args)?;
                 let conditions = crabby_search::MaintenanceConditions {
                     now,
-                    on_battery: opt_bool(args, "on_battery", false),
-                    user_active: opt_bool(args, "user_active", false),
-                    disk_free_bytes: opt_u64(args, "disk_free_bytes").unwrap_or(u64::MAX),
-                    index_bytes: opt_u64(args, "index_bytes").unwrap_or(0),
+                    on_battery: opt_bool(args, "on_battery", false)?,
+                    user_active: opt_bool(args, "user_active", false)?,
+                    disk_free_bytes: opt_u64(args, "disk_free_bytes")?.unwrap_or(u64::MAX),
+                    index_bytes: opt_u64(args, "index_bytes")?.unwrap_or(0),
                 };
                 let v = self
                     .api
@@ -3472,7 +4685,7 @@ impl SemanticApp for SearchApp {
             }
             "assess_index_health" => {
                 let roots = index_roots_arg(args)?;
-                let policy = index_policy_arg(args);
+                let policy = index_policy_arg(args)?;
                 let (score, grade, notes) = self
                     .api
                     .assess_index_health(&roots, &policy, now)
@@ -3485,6 +4698,105 @@ impl SemanticApp for SearchApp {
                         "note",
                         Json::s(
                             "read-only index health over caller-supplied root statistics (none supplied = no roots); counts and notes only",
+                        ),
+                    ),
+                ]))
+            }
+            "evaluate_smart_folder" => {
+                let folder = smart_folder_arg(args)?;
+                let entries = smart_entries_arg(args)?;
+                let v = self
+                    .api
+                    .evaluate_smart_folder(&folder, &entries, now)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("summary", Json::s(&v.summary)),
+                    ("valid", Json::Bool(v.valid)),
+                    ("errors", strings(&v.errors)),
+                    (
+                        "matches",
+                        Json::Arr(
+                            v.matches
+                                .iter()
+                                .map(|m| {
+                                    Json::obj(vec![
+                                        ("path", Json::s(&m.path)),
+                                        ("name", Json::s(&m.name)),
+                                        ("kind", Json::s(&m.kind)),
+                                        ("size_bytes", Json::Num(m.size_bytes as f64)),
+                                        (
+                                            "modified_unix",
+                                            Json::Num(m.modified_unix as f64),
+                                        ),
+                                        ("matched", strings(&m.matched)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("matched_total", Json::Num(v.matched_total as f64)),
+                    ("scanned", Json::Num(v.scanned as f64)),
+                    ("truncated_entries", Json::Num(v.truncated_entries as f64)),
+                    ("invalid_entries", Json::Num(v.invalid_entries as f64)),
+                    (
+                        "counts_by_kind",
+                        Json::Arr(
+                            v.counts_by_kind
+                                .iter()
+                                .map(|(kind, count)| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(kind)),
+                                        ("count", Json::Num(*count as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("total_size_bytes", Json::Num(v.total_size_bytes as f64)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only smart-folder evaluation over caller-supplied entries (none supplied = nothing scanned); walks no filesystem, opens no index, creates nothing, invalid definitions fail closed",
+                        ),
+                    ),
+                ]))
+            }
+            "list_smart_folder_presets" => {
+                let presets = self.api.list_smart_folder_presets(now).map_err(err)?;
+                read(Json::obj(vec![
+                    (
+                        "presets",
+                        Json::Arr(
+                            presets
+                                .iter()
+                                .map(|(name, description, criteria)| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(name)),
+                                        ("description", Json::s(description)),
+                                        ("criteria", strings(criteria)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only built-in smart-folder presets; definitions only, evaluating one still needs caller-supplied entries",
+                        ),
+                    ),
+                ]))
+            }
+            "validate_smart_folder" => {
+                let folder = smart_folder_arg(args)?;
+                let errors = self.api.validate_smart_folder(&folder, now).map_err(err)?;
+                read(Json::obj(vec![
+                    ("valid", Json::Bool(errors.is_empty())),
+                    ("errors", strings(&errors)),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only smart-folder validation; all problems at once, nothing changed",
                         ),
                     ),
                 ]))
@@ -3528,7 +4840,7 @@ impl SemanticApp for SearchApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        let id = token.payload.get("id").and_then(Json::as_str).unwrap_or("");
+        let id = opt_str(&token.payload, "id")?.unwrap_or("");
         if self.undoable_executions.last().map(String::as_str) != Some(id) {
             return Err(BusError::Failed {
                 reason: format!(
@@ -3663,7 +4975,7 @@ impl SemanticApp for QuickSettingsApp {
                                 reason: "unknown toggle id".into(),
                             }
                         })?,
-                        opt_bool(args, "on", false),
+                        opt_bool(args, "on", false)?,
                     ),
                     "slider" => Change::Slider(
                         Slider::from_id(arg_str(args, "id")?).ok_or_else(|| {
@@ -3671,9 +4983,9 @@ impl SemanticApp for QuickSettingsApp {
                                 reason: "unknown slider id".into(),
                             }
                         })?,
-                        opt_u64(args, "value").unwrap_or(0).min(100) as u8,
+                        opt_u64(args, "value")?.unwrap_or(0).min(100) as u8,
                     ),
-                    "muted" => Change::Muted(opt_bool(args, "on", false)),
+                    "muted" => Change::Muted(opt_bool(args, "on", false)?),
                     other => {
                         return Err(BusError::InvalidInput {
                             reason: format!("unknown change kind {other:?} (toggle|slider|muted)"),
@@ -3704,7 +5016,7 @@ impl SemanticApp for QuickSettingsApp {
                 };
                 let message = self
                     .api
-                    .set_toggle(now, &id, opt_bool(args, "on", false), confirmed)
+                    .set_toggle(now, &id, arg_bool(args, "on")?, confirmed)
                     .map_err(err)?;
                 undoable(
                     Json::obj(vec![("message", Json::s(message))]),
@@ -3728,7 +5040,11 @@ impl SemanticApp for QuickSettingsApp {
                     .set_slider(
                         now,
                         &id,
-                        opt_u64(args, "value").unwrap_or(0) as i32,
+                        i32::try_from(arg_u64(args, "value")?).map_err(|_| {
+                            BusError::InvalidInput {
+                                reason: "value out of range".into(),
+                            }
+                        })?,
                         confirmed,
                     )
                     .map_err(err)?;
@@ -3746,7 +5062,7 @@ impl SemanticApp for QuickSettingsApp {
                 let previous = self.api.state.muted;
                 let message = self
                     .api
-                    .set_muted(now, opt_bool(args, "muted", false), confirmed)
+                    .set_muted(now, arg_bool(args, "muted")?, confirmed)
                     .map_err(err)?;
                 undoable(
                     Json::obj(vec![("message", Json::s(message))]),
@@ -3791,7 +5107,7 @@ impl SemanticApp for QuickSettingsApp {
                 )]))
             }
             "tray_overflow" => {
-                let capacity = opt_u64(args, "capacity").unwrap_or(4) as usize;
+                let capacity = opt_u64(args, "capacity")?.unwrap_or(4) as usize;
                 let (visible, overflow) = self.api.tray_overflow(capacity).map_err(err)?;
                 let item = |t: &crabby_quicksettings::tray::TrayItem| {
                     Json::obj(vec![
@@ -3810,7 +5126,7 @@ impl SemanticApp for QuickSettingsApp {
             "set_tray_pinned" => {
                 let service = arg_str(args, "service")?.to_string();
                 let path = arg_str(args, "path")?.to_string();
-                let pinned = opt_bool(args, "pinned", false);
+                let pinned = arg_bool(args, "pinned")?;
                 let message = self
                     .api
                     .set_tray_pinned(now, &service, &path, pinned)
@@ -3827,7 +5143,12 @@ impl SemanticApp for QuickSettingsApp {
                 )
             }
             "schedule_status" => {
-                let minute = opt_u64(args, "minute_of_day").unwrap_or(0) as u32;
+                let minute = u32::try_from(arg_u64(args, "minute_of_day")?)
+                    .ok()
+                    .filter(|m| *m < 1440)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "minute_of_day must be in 0..1440".into(),
+                    })?;
                 let status = self.api.schedule_status(minute).map_err(err)?;
                 let opt = |v: Option<bool>| v.map(Json::Bool).unwrap_or(Json::Null);
                 read(Json::obj(vec![
@@ -3874,59 +5195,34 @@ impl SemanticApp for QuickSettingsApp {
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
         // Restore the exact captured previous value, never the
         // facade's undo-last (which could revert a later change).
-        let message = match token.payload.get("op").and_then(Json::as_str) {
+        let message = match opt_str(&token.payload, "op")? {
             Some("set_toggle") => self.api.set_toggle(
                 now,
-                token.payload.get("id").and_then(Json::as_str).unwrap_or(""),
-                token
-                    .payload
-                    .get("on")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false),
+                opt_str(&token.payload, "id")?.unwrap_or(""),
+                opt_bool_opt(&token.payload, "on")?.unwrap_or(false),
                 true,
             ),
             Some("set_slider") => self.api.set_slider(
                 now,
-                token.payload.get("id").and_then(Json::as_str).unwrap_or(""),
-                token
-                    .payload
-                    .get("value")
-                    .and_then(Json::as_f64)
-                    .unwrap_or(0.0) as i32,
+                opt_str(&token.payload, "id")?.unwrap_or(""),
+                opt_f64(&token.payload, "value")?.unwrap_or(0.0) as i32,
                 true,
             ),
             Some("set_muted") => self.api.set_muted(
                 now,
-                token
-                    .payload
-                    .get("muted")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false),
+                opt_bool_opt(&token.payload, "muted")?.unwrap_or(false),
                 true,
             ),
             Some("set_tray_pinned") => self.api.set_tray_pinned(
                 now,
-                token
-                    .payload
-                    .get("service")
-                    .and_then(Json::as_str)
-                    .unwrap_or(""),
-                token
-                    .payload
-                    .get("path")
-                    .and_then(Json::as_str)
-                    .unwrap_or(""),
-                token
-                    .payload
-                    .get("pinned")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false),
+                opt_str(&token.payload, "service")?.unwrap_or(""),
+                opt_str(&token.payload, "path")?.unwrap_or(""),
+                opt_bool_opt(&token.payload, "pinned")?.unwrap_or(false),
             ),
-            Some("set_power_profile") => self.api.set_power_profile(
-                now,
-                token.payload.get("id").and_then(Json::as_str).unwrap_or(""),
-                true,
-            ),
+            Some("set_power_profile") => {
+                self.api
+                    .set_power_profile(now, opt_str(&token.payload, "id")?.unwrap_or(""), true)
+            }
             _ => {
                 return Err(BusError::Failed {
                     reason: "unknown quicksettings undo token".into(),
@@ -4018,7 +5314,7 @@ impl SemanticApp for LauncherApp {
         now: i64,
     ) -> Result<CallOutcome, BusError> {
         guard_args(args)?;
-        let category = match opt_str(args, "category") {
+        let category = match opt_str(args, "category")? {
             Some(name) => Some(
                 crabby_launcher::registry::Category::from_label(name).ok_or_else(|| {
                     BusError::InvalidInput {
@@ -4050,7 +5346,7 @@ impl SemanticApp for LauncherApp {
                 read(Json::obj(vec![("apps", Json::Arr(apps))]))
             }
             "pinned_recent_frequent" => {
-                let limit = opt_u64(args, "limit").unwrap_or(10) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(10) as usize;
                 let section = |items: Vec<&crabby_launcher::registry::AppEntry>| {
                     Json::Arr(items.iter().map(|e| launcher_entry_json(e)).collect())
                 };
@@ -4079,7 +5375,7 @@ impl SemanticApp for LauncherApp {
                 let app_id = arg_str(args, "app_id")?.to_string();
                 let previous = self.api.registry.is_pinned(&app_id);
                 self.api
-                    .set_pinned(&app_id, opt_bool(args, "pinned", false), confirmed, now)
+                    .set_pinned(&app_id, arg_bool(args, "pinned")?, confirmed, now)
                     .map_err(err)?;
                 undoable(
                     Json::obj(vec![("updated", Json::Bool(true))]),
@@ -4095,18 +5391,10 @@ impl SemanticApp for LauncherApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("set_pinned") => {
-                let app_id = token
-                    .payload
-                    .get("app_id")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
-                let pinned = token
-                    .payload
-                    .get("pinned")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false);
+                let app_id = opt_str(&token.payload, "app_id")?.unwrap_or("");
+                let pinned = opt_bool_opt(&token.payload, "pinned")?.unwrap_or(false);
                 self.api
                     .set_pinned(app_id, pinned, true, now)
                     .map_err(err)?;
@@ -4359,7 +5647,7 @@ impl SemanticApp for WidgetsApp {
                     .api
                     .move_widget(
                         id,
-                        opt_u64(args, "index").unwrap_or(0) as usize,
+                        opt_u64(args, "index")?.unwrap_or(0) as usize,
                         confirmed,
                         now,
                     )
@@ -4408,12 +5696,12 @@ impl SemanticApp for WidgetsApp {
             }
             "configure_widget" => {
                 let patch = crabby_widgets::agent::ConfigPatch {
-                    title: opt_str(args, "title").map(str::to_string),
-                    hour12: args.get("hour12").and_then(Json::as_bool),
-                    show_seconds: args.get("show_seconds").and_then(Json::as_bool),
-                    location: opt_str(args, "location").map(str::to_string),
-                    units_celsius: args.get("units_celsius").and_then(Json::as_bool),
-                    note: opt_str(args, "note").map(str::to_string),
+                    title: opt_str(args, "title")?.map(str::to_string),
+                    hour12: opt_bool_opt(args, "hour12")?,
+                    show_seconds: opt_bool_opt(args, "show_seconds")?,
+                    location: opt_str(args, "location")?.map(str::to_string),
+                    units_celsius: opt_bool_opt(args, "units_celsius")?,
+                    note: opt_str(args, "note")?.map(str::to_string),
                     todos: None,
                 };
                 let id = arg_u64(args, "id")?;
@@ -4596,7 +5884,7 @@ impl SemanticApp for WidgetsApp {
             }
             "toggle_todo" => {
                 let id = arg_u64(args, "id")?;
-                let index = opt_u64(args, "index").unwrap_or(0) as usize;
+                let index = opt_u64(args, "index")?.unwrap_or(0) as usize;
                 let done = self
                     .api
                     .toggle_todo(id, index, confirmed, now)
@@ -4643,7 +5931,7 @@ impl SemanticApp for WidgetsApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("remove_widget") => {
                 let id = arg_u64(&token.payload, "id")?;
                 self.api.remove_widget(id, true, now).map_err(err)?;
@@ -4657,10 +5945,7 @@ impl SemanticApp for WidgetsApp {
             }
             Some("resize_widget") => {
                 let id = arg_u64(&token.payload, "id")?;
-                let size = token
-                    .payload
-                    .get("size")
-                    .and_then(Json::as_str)
+                let size = opt_str(&token.payload, "size")?
                     .and_then(crabby_widgets::model::WidgetSize::from_id)
                     .ok_or_else(|| BusError::Failed {
                         reason: "unknown widget size in undo token".into(),
@@ -4670,7 +5955,7 @@ impl SemanticApp for WidgetsApp {
             }
             Some("restore_widget") | Some("restore_widget_config") => {
                 let restore_config_only =
-                    token.payload.get("op").and_then(Json::as_str) == Some("restore_widget_config");
+                    opt_str(&token.payload, "op")? == Some("restore_widget_config");
                 let key = arg_u64(&token.payload, "key")?;
                 let pos = self
                     .undo_widgets
@@ -4705,7 +5990,7 @@ impl SemanticApp for WidgetsApp {
             }
             Some("toggle_todo") => {
                 let id = arg_u64(&token.payload, "id")?;
-                let index = opt_u64(&token.payload, "index").unwrap_or(0) as usize;
+                let index = opt_u64(&token.payload, "index")?.unwrap_or(0) as usize;
                 let done = self.api.toggle_todo(id, index, true, now).map_err(err)?;
                 Ok(Json::obj(vec![("done", Json::Bool(done))]))
             }
@@ -5089,9 +6374,9 @@ impl SemanticApp for WmApp {
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
         let num = |key: &str| arg_u64(&token.payload, key);
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("focus") => {
-                match token.payload.get("id").and_then(Json::as_u64) {
+                match opt_u64(&token.payload, "id")? {
                     Some(id) => {
                         self.api.focus(id, now).map_err(err)?;
                     }
@@ -5120,10 +6405,7 @@ impl SemanticApp for WmApp {
                 Ok(Json::obj(vec![("moved", Json::Bool(true))]))
             }
             Some("tile") => {
-                let layout = token
-                    .payload
-                    .get("layout")
-                    .and_then(Json::as_str)
+                let layout = opt_str(&token.payload, "layout")?
                     .and_then(crabby_wm::model::LayoutKind::from_label)
                     .ok_or_else(|| BusError::Failed {
                         reason: "unknown layout in undo token".into(),
@@ -5132,10 +6414,7 @@ impl SemanticApp for WmApp {
                 Ok(Json::obj(vec![("tiled", Json::Bool(true))]))
             }
             Some("set_state") => {
-                let state = match token
-                    .payload
-                    .get("state")
-                    .and_then(Json::as_str)
+                let state = match opt_str(&token.payload, "state")?
                     .unwrap_or("")
                     .to_ascii_lowercase()
                     .as_str()
@@ -5276,7 +6555,7 @@ impl SemanticApp for DevmgrApp {
             return Ok(format!(
                 "{} {} (needs {} permission)",
                 act.label(),
-                opt_str(args, "id").unwrap_or("(global)"),
+                opt_str(args, "id")?.unwrap_or("(global)"),
                 act.required_permission().label()
             ));
         }
@@ -5292,7 +6571,7 @@ impl SemanticApp for DevmgrApp {
         guard_args(args)?;
         match action {
             "list" => {
-                let query = opt_str(args, "query").unwrap_or("");
+                let query = opt_str(args, "query")?.unwrap_or("");
                 let devices: Vec<Json> = self
                     .manager
                     .search(query)
@@ -5326,7 +6605,7 @@ impl SemanticApp for DevmgrApp {
                     .perform_action(
                         &self.actor.clone(),
                         permission,
-                        opt_str(args, "id"),
+                        opt_str(args, "id")?,
                         act,
                         confirmed,
                     )
@@ -5334,16 +6613,20 @@ impl SemanticApp for DevmgrApp {
                 if outcome.undoable {
                     self.undoable_actions.push((
                         arg_str(args, "action")?.to_string(),
-                        opt_str(args, "id").unwrap_or("").to_string(),
+                        opt_str(args, "id")?.unwrap_or("").to_string(),
                     ));
                 }
-                let undo = outcome.undoable.then(|| UndoToken {
-                    description: format!("undo {}", act.label()),
-                    payload: Json::obj(vec![
-                        ("action", Json::s(arg_str(args, "action").unwrap_or(""))),
-                        ("id", Json::s(opt_str(args, "id").unwrap_or(""))),
-                    ]),
-                });
+                let undo = if outcome.undoable {
+                    Some(UndoToken {
+                        description: format!("undo {}", act.label()),
+                        payload: Json::obj(vec![
+                            ("action", Json::s(arg_str(args, "action")?)),
+                            ("id", Json::s(opt_str(args, "id")?.unwrap_or(""))),
+                        ]),
+                    })
+                } else {
+                    None
+                };
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![
                         ("message", Json::s(&outcome.message)),
@@ -5434,7 +6717,7 @@ impl SemanticApp for DevmgrApp {
                 ]))
             }
             "export" => {
-                let fmt = opt_str(args, "format").unwrap_or("csv");
+                let fmt = opt_str(args, "format")?.unwrap_or("csv");
                 let body = match fmt {
                     "csv" => crabby_devmgr::export_csv(self.manager.devices()),
                     "text" => crabby_devmgr::export_text(self.manager.devices()),
@@ -5473,18 +6756,8 @@ impl SemanticApp for DevmgrApp {
     }
     fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
         let want = (
-            token
-                .payload
-                .get("action")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_string(),
-            token
-                .payload
-                .get("id")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_string(),
+            opt_str(&token.payload, "action")?.unwrap_or("").to_string(),
+            opt_str(&token.payload, "id")?.unwrap_or("").to_string(),
         );
         if self.undoable_actions.last() != Some(&want) {
             return Err(BusError::Failed {
@@ -5709,16 +6982,10 @@ impl SemanticApp for DiskmgrApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("execute") => {
-                let kind = diskmgr_kind(
-                    token
-                        .payload
-                        .get("kind")
-                        .and_then(Json::as_str)
-                        .unwrap_or(""),
-                )?;
-                let id = token.payload.get("id").and_then(Json::as_str).unwrap_or("");
+                let kind = diskmgr_kind(opt_str(&token.payload, "kind")?.unwrap_or(""))?;
+                let id = opt_str(&token.payload, "id")?.unwrap_or("");
                 let mut req = crabby_diskmgr::ActionRequest::new(kind, id, &self.actor);
                 req.confirmed = true;
                 let message = self.manager.execute(&req).map_err(|e| err(e.to_string()))?;
@@ -5856,7 +7123,7 @@ impl SemanticApp for EventViewerApp {
     ) -> Result<CallOutcome, BusError> {
         guard_args(args)?;
         let filter = crabby_eventviewer::Filter {
-            query: opt_str(args, "query").unwrap_or("").to_string(),
+            query: opt_str(args, "query")?.unwrap_or("").to_string(),
             ..Default::default()
         };
         match action {
@@ -5881,7 +7148,7 @@ impl SemanticApp for EventViewerApp {
             }
             "load" => {
                 let source_id = arg_str(args, "source_id")?.to_string();
-                let limit = opt_u64(args, "limit").unwrap_or(1000) as usize;
+                let limit = opt_u64(args, "limit")?.unwrap_or(1000) as usize;
                 let previous = self.loaded.clone();
                 let n = self.api.load(&source_id, limit).map_err(err)?;
                 self.loaded = Some((source_id, limit));
@@ -5907,7 +7174,7 @@ impl SemanticApp for EventViewerApp {
             "query" => {
                 let events = self
                     .api
-                    .query(&filter, opt_u64(args, "limit").unwrap_or(100) as usize)
+                    .query(&filter, opt_u64(args, "limit")?.unwrap_or(100) as usize)
                     .map_err(err)?;
                 read(Json::obj(vec![(
                     "events",
@@ -5933,7 +7200,7 @@ impl SemanticApp for EventViewerApp {
             }
             "export" => {
                 let format = crabby_eventviewer::ExportFormat::parse(
-                    opt_str(args, "format").unwrap_or("text"),
+                    opt_str(args, "format")?.unwrap_or("text"),
                 )
                 .ok_or_else(|| BusError::InvalidInput {
                     reason: "unknown export format (text|csv|json)".into(),
@@ -5951,7 +7218,7 @@ impl SemanticApp for EventViewerApp {
             "save_view" => {
                 let view = crabby_eventviewer::SavedView::new(
                     arg_str(args, "name")?,
-                    opt_str(args, "source_id").map(|s| s.to_string()),
+                    opt_str(args, "source_id")?.map(|s| s.to_string()),
                     filter.clone(),
                     crabby_eventviewer::EventSort::Newest,
                 )
@@ -5967,7 +7234,7 @@ impl SemanticApp for EventViewerApp {
                     .api
                     .apply_view(
                         arg_str(args, "name")?,
-                        opt_u64(args, "limit").unwrap_or(1000) as usize,
+                        opt_u64(args, "limit")?.unwrap_or(1000) as usize,
                     )
                     .map_err(err)?;
                 read(Json::obj(vec![
@@ -6017,14 +7284,10 @@ impl SemanticApp for EventViewerApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
-            Some("restore_view") => match token.payload.get("source_id").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
+            Some("restore_view") => match opt_str(&token.payload, "source_id")? {
                 Some(source_id) => {
-                    let limit = token
-                        .payload
-                        .get("limit")
-                        .and_then(Json::as_f64)
-                        .unwrap_or(1000.0) as usize;
+                    let limit = opt_f64(&token.payload, "limit")?.unwrap_or(1000.0) as usize;
                     let n = self.api.load(source_id, limit).map_err(err)?;
                     self.loaded = Some((source_id.to_string(), limit));
                     Ok(Json::obj(vec![("loaded", Json::Num(n as f64))]))
@@ -6129,7 +7392,7 @@ impl SemanticApp for ServicesApp {
                 let services = self
                     .api
                     .list(
-                        opt_str(args, "query").unwrap_or(""),
+                        opt_str(args, "query")?.unwrap_or(""),
                         crabby_services::StateFilter::All,
                     )
                     .map_err(err)?;
@@ -6231,14 +7494,10 @@ impl SemanticApp for ServicesApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("request_action") => {
-                let id = token.payload.get("id").and_then(Json::as_str).unwrap_or("");
-                let verb = token
-                    .payload
-                    .get("action")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
+                let id = opt_str(&token.payload, "id")?.unwrap_or("");
+                let verb = opt_str(&token.payload, "action")?.unwrap_or("");
                 let act = crabby_services::Action::ALL
                     .into_iter()
                     .find(|a| a.verb() == verb)
@@ -6312,14 +7571,42 @@ impl SemanticApp for FirewallApp {
                     "list_rules" => (false, schema(&[("query", "string", false)])),
                     "get_rule" => (false, schema(&[("id", "string", true)])),
                     "status" => (false, schema(&[])),
+                    // action/direction/protocol are explicit:
+                    // absent must never default to an allow
+                    // rule. Port range is in the schema so the
+                    // bus refuses it before confirmation, not
+                    // clamped onto a different port.
                     "create_rule" => (
                         true,
-                        schema(&[
-                            ("name", "string", true),
-                            ("action", "string", false),
-                            ("direction", "string", false),
-                            ("protocol", "string", false),
-                            ("port", "integer", true),
+                        Json::obj(vec![
+                            ("type", Json::s("object")),
+                            (
+                                "properties",
+                                Json::obj(vec![
+                                    ("name", Json::obj(vec![("type", Json::s("string"))])),
+                                    ("action", Json::obj(vec![("type", Json::s("string"))])),
+                                    ("direction", Json::obj(vec![("type", Json::s("string"))])),
+                                    ("protocol", Json::obj(vec![("type", Json::s("string"))])),
+                                    (
+                                        "port",
+                                        Json::obj(vec![
+                                            ("type", Json::s("integer")),
+                                            ("minimum", Json::Num(1.0)),
+                                            ("maximum", Json::Num(65535.0)),
+                                        ]),
+                                    ),
+                                ]),
+                            ),
+                            (
+                                "required",
+                                Json::Arr(vec![
+                                    Json::s("name"),
+                                    Json::s("action"),
+                                    Json::s("direction"),
+                                    Json::s("protocol"),
+                                    Json::s("port"),
+                                ]),
+                            ),
                         ]),
                     ),
                     "delete_rule" => (true, schema(&[("id", "string", true)])),
@@ -6362,7 +7649,7 @@ impl SemanticApp for FirewallApp {
             "list_rules" => {
                 let rules: Vec<Json> = self
                     .session
-                    .list_rules(&self.snapshot, opt_str(args, "query").unwrap_or(""))
+                    .list_rules(&self.snapshot, opt_str(args, "query")?.unwrap_or(""))
                     .map_err(err)?
                     .iter()
                     .map(|r| {
@@ -6410,20 +7697,46 @@ impl SemanticApp for FirewallApp {
                 ]))
             }
             "create_rule" => {
-                let port = arg_u64(args, "port")?.min(65535) as u16;
+                let port = u16::try_from(arg_u64(args, "port")?)
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "port must be in 1..=65535".into(),
+                    })?;
                 let rule = crabby_firewall::Rule::new_port(
                     arg_str(args, "name")?,
-                    match opt_str(args, "action").unwrap_or("allow") {
+                    // Unknown/wrong-typed action must never
+                    // become an allow rule.
+                    match arg_str(args, "action")? {
+                        "allow" => crabby_firewall::Action::Allow,
                         "block" => crabby_firewall::Action::Block,
-                        _ => crabby_firewall::Action::Allow,
+                        other => {
+                            return Err(BusError::InvalidInput {
+                                reason: format!(
+                                    "firewall action must be allow|block, got {other:?}"
+                                ),
+                            })
+                        }
                     },
-                    match opt_str(args, "direction").unwrap_or("inbound") {
+                    match arg_str(args, "direction")? {
+                        "inbound" => crabby_firewall::Direction::Inbound,
                         "outbound" => crabby_firewall::Direction::Outbound,
-                        _ => crabby_firewall::Direction::Inbound,
+                        other => {
+                            return Err(BusError::InvalidInput {
+                                reason: format!(
+                                    "firewall direction must be inbound|outbound, got {other:?}"
+                                ),
+                            })
+                        }
                     },
-                    match opt_str(args, "protocol").unwrap_or("tcp") {
+                    match arg_str(args, "protocol")? {
+                        "tcp" => crabby_firewall::Protocol::Tcp,
                         "udp" => crabby_firewall::Protocol::Udp,
-                        _ => crabby_firewall::Protocol::Tcp,
+                        other => {
+                            return Err(BusError::InvalidInput {
+                                reason: format!("firewall protocol must be tcp|udp, got {other:?}"),
+                            })
+                        }
                     },
                     (port, port),
                     crabby_firewall::Profile::All,
@@ -6451,11 +7764,7 @@ impl SemanticApp for FirewallApp {
             "set_enabled" => {
                 let plan = self
                     .session
-                    .request_set_enabled(
-                        &self.snapshot,
-                        opt_bool(args, "enabled", false),
-                        confirmed,
-                    )
+                    .request_set_enabled(&self.snapshot, arg_bool(args, "enabled")?, confirmed)
                     .map_err(err)?;
                 mutated(
                     planned_json(&plan),
@@ -6480,7 +7789,7 @@ impl SemanticApp for FirewallApp {
                     .request_set_rule_enabled(
                         &self.snapshot,
                         arg_str(args, "id")?,
-                        opt_bool(args, "enabled", false),
+                        arg_bool(args, "enabled")?,
                         confirmed,
                     )
                     .map_err(err)?;
@@ -6621,7 +7930,7 @@ impl SemanticApp for SecurityApp {
             "audit" => {
                 let text = crabby_security::api_audit_tail(
                     &self.audit,
-                    opt_u64(args, "limit").unwrap_or(20) as usize,
+                    opt_u64(args, "limit")?.unwrap_or(20) as usize,
                 );
                 read(Json::parse(&text).map_err(|e| BusError::Failed { reason: e })?)
             }
@@ -6720,10 +8029,8 @@ impl SemanticApp for RecoveryApp {
             "health" => read(self.dispatch("recovery.health", "", "")?),
             "export" => read(self.dispatch("recovery.export", "", "")?),
             "plan_retention" => {
-                let keep = args
-                    .get("keep_last")
-                    .and_then(|v| v.as_f64())
-                    .map(|n| (n as i64).to_string())
+                let keep = opt_i64(args, "keep_last")?
+                    .map(|n| n.to_string())
                     .unwrap_or_default();
                 let result = self.dispatch("recovery.plan_retention", "", &keep)?;
                 mutated(result, "plan only; nothing pruned, nothing to undo")
@@ -6732,7 +8039,7 @@ impl SemanticApp for RecoveryApp {
                 let result = self.dispatch(
                     "recovery.plan_create",
                     arg_str(args, "provider_id")?,
-                    opt_str(args, "label").unwrap_or(""),
+                    opt_str(args, "label")?.unwrap_or(""),
                 )?;
                 mutated(result, "plan only; nothing executed, nothing to undo")
             }
@@ -6740,7 +8047,7 @@ impl SemanticApp for RecoveryApp {
                 let result = self.dispatch(
                     "recovery.plan_drive",
                     "",
-                    opt_str(args, "label").unwrap_or(""),
+                    opt_str(args, "label")?.unwrap_or(""),
                 )?;
                 mutated(result, "plan only; nothing executed, nothing to undo")
             }
@@ -6758,10 +8065,11 @@ impl SemanticApp for RecoveryApp {
 /// shell-adjacent apps. Grants are *not* added here: the
 /// registry stays deny-by-default until the host grants.
 /// Live variant: settings load from and persist to the real
-/// shared settings file; everything else matches
-/// [`register_shell_suite`].
+/// shared settings file, and the shell settings-bundle verbs
+/// load/persist the checked document + profiles; everything
+/// else matches [`register_shell_suite`].
 pub fn register_shell_suite_live(registry: &mut Registry, actor: &str, search: &SearchScope) {
-    registry.register(Box::new(ShellApp::empty()));
+    registry.register(Box::new(ShellApp::live()));
     registry.register(Box::new(SettingsApp::live_persisting()));
     registry.register(Box::new(DevmgrApp::system(actor)));
     registry.register(Box::new(DiskmgrApp::live(actor)));
@@ -7081,8 +8389,27 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("no such setting"), "{err}");
-        // Host-confirmed (trusted client confirmation) lands.
+        // settings.set is host-confirmation-only: even trusted
+        // client-asserted confirmation does not suffice.
         registry.set_trust_client_confirmation(true);
+        let err = registry
+            .call(
+                "agent",
+                "settings.set",
+                &Json::obj(vec![
+                    ("id", Json::s("privacy.camera")),
+                    ("value", Json::s("on")),
+                ]),
+                CallOptions {
+                    dry_run: false,
+                    confirmed: true,
+                },
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "needs_confirmation");
+        // Host prompt approval lands.
+        registry.set_prompt(Box::new(|_| true));
         registry
             .call(
                 "agent",
@@ -7162,6 +8489,128 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn notifications_schedules_and_list_redacted_dispatch() {
+        // Catalog gate: every advertised notifications verb
+        // dispatches with a real schema, including the
+        // metadata-only list_redacted read.
+        let mut registry = registry_with("*");
+        registry.set_trust_client_confirmation(true);
+        let confirmed = CallOptions {
+            dry_run: false,
+            confirmed: true,
+        };
+        let descriptors = registry.descriptors();
+        let ids: Vec<&str> = descriptors.iter().map(|(d, _, _)| d.id.as_str()).collect();
+        assert!(ids.contains(&"notifications.list_redacted"));
+        let redacted = descriptors
+            .iter()
+            .find(|(d, _, _)| d.id == "notifications.list_redacted")
+            .map(|(d, _, _)| d)
+            .unwrap();
+        assert!(!redacted.mutates && redacted.sensitive);
+        let redacted_out = registry
+            .call(
+                "agent",
+                "notifications.list_redacted",
+                &Json::obj(vec![]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap();
+        let redacted_text = redacted_out.to_string_compact();
+        assert!(redacted_text.contains("\"notifications\""));
+        assert!(!redacted_text.contains("\"title\""));
+        assert!(!redacted_text.contains("\"body\""));
+        for verb in [
+            "notifications.list_schedules",
+            "notifications.upsert_schedule",
+            "notifications.remove_schedule",
+        ] {
+            assert!(ids.contains(&verb), "missing {verb}");
+        }
+        let list = descriptors
+            .iter()
+            .find(|(d, _, _)| d.id == "notifications.list_schedules")
+            .map(|(d, _, _)| d)
+            .unwrap();
+        assert!(!list.mutates && list.sensitive);
+        let upsert = descriptors
+            .iter()
+            .find(|(d, _, _)| d.id == "notifications.upsert_schedule")
+            .map(|(d, _, _)| d)
+            .unwrap();
+        assert!(upsert.mutates);
+        assert!(upsert
+            .input_schema
+            .to_string_compact()
+            .contains("\"start_min\""));
+        registry
+            .call(
+                "agent",
+                "notifications.upsert_schedule",
+                &Json::obj(vec![
+                    ("name", Json::s("Work")),
+                    ("mode", Json::s("focus")),
+                    ("days", Json::Num(31.0)),
+                    ("start_min", Json::Num(540.0)),
+                    ("end_min", Json::Num(1020.0)),
+                ]),
+                confirmed,
+                1,
+            )
+            .unwrap();
+        let listed = registry
+            .call(
+                "agent",
+                "notifications.list_schedules",
+                &Json::obj(vec![]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap();
+        assert!(listed.to_string_compact().contains("\"name\":\"Work\""));
+        // Invalid mode / out-of-range minutes are typed errors,
+        // never a silent schedule.
+        for args in [
+            Json::obj(vec![
+                ("name", Json::s("Bad")),
+                ("mode", Json::s("off")),
+                ("days", Json::Num(31.0)),
+                ("start_min", Json::Num(540.0)),
+                ("end_min", Json::Num(1020.0)),
+            ]),
+            Json::obj(vec![
+                ("name", Json::s("Bad")),
+                ("mode", Json::s("dnd")),
+                ("days", Json::Num(31.0)),
+                ("start_min", Json::Num(1440.0)),
+                ("end_min", Json::Num(1020.0)),
+            ]),
+        ] {
+            let err = registry
+                .call(
+                    "agent",
+                    "notifications.upsert_schedule",
+                    &args,
+                    confirmed,
+                    1,
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), "invalid_input");
+        }
+        let removed = registry
+            .call(
+                "agent",
+                "notifications.remove_schedule",
+                &Json::obj(vec![("name", Json::s("work"))]),
+                confirmed,
+                1,
+            )
+            .unwrap();
+        assert!(removed.to_string_compact().contains("\"removed\":true"));
     }
 
     #[test]
@@ -7372,5 +8821,426 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code(), "invalid_input");
+    }
+
+    fn settings_app(can_read: bool) -> SettingsApp {
+        let mut settings = crabby_shell::settings::Settings::default();
+        settings.agent_access = true;
+        SettingsApp::new(crabby_shell::settings::AgentApi::new(
+            settings,
+            crabby_shell::settings::Snapshot::default(),
+            crabby_shell::settings::AgentPermissions {
+                can_read,
+                can_write: true,
+                require_confirmation: true,
+            },
+        ))
+    }
+
+    #[test]
+    fn settings_gates_classification_and_read_refusals() {
+        // plan_set/plan_reset are sensitive reads; set/reset/
+        // import and shell bundle mutations are
+        // host-confirmation-only, and copy says so.
+        for name in ["plan_set", "plan_reset"] {
+            assert!(is_sensitive("settings", name), "{name}");
+        }
+        for (app, name) in [
+            ("settings", "set"),
+            ("settings", "reset"),
+            ("settings", "import"),
+            ("shell", "apply_settings_import"),
+            ("shell", "rollback_settings_import"),
+            ("shell", "apply_profile_migration"),
+        ] {
+            assert!(is_host_confirmation_only(app, name), "{app}.{name}");
+        }
+        let app = settings_app(true);
+        let set = app
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == "set")
+            .unwrap();
+        assert!(set.host_confirmation_only);
+        assert!(
+            set.description.contains("host confirmation only"),
+            "{}",
+            set.description
+        );
+        assert!(
+            set.description.contains("non-persisting"),
+            "{}",
+            set.description
+        );
+
+        // can_read=false refuses search/history/export/audit/
+        // plan_import before touching disk state.
+        let mut app = settings_app(false);
+        for (action, args) in [
+            ("search", Json::obj(vec![("query", Json::s("theme"))])),
+            ("history", Json::obj(vec![])),
+            ("export", Json::obj(vec![])),
+            ("audit", Json::obj(vec![])),
+            (
+                "plan_import",
+                Json::obj(vec![(
+                    "text",
+                    Json::s("personalization.theme = \"dark\"\n"),
+                )]),
+            ),
+        ] {
+            let err = app.call(action, &args, false, 1).err().unwrap();
+            assert_eq!(err.code(), "permission_denied", "{action}: {err}");
+        }
+    }
+
+    #[test]
+    fn migration_plan_json_names_follow_through() {
+        // Regression: shell.plan_settings_import named only
+        // document actions, never the applet resync/clear
+        // modules or system-batch steps a confirmed apply
+        // would run. The JSON must name them (ids only), and
+        // say resync_enabled:false for a stored-only host.
+        let plan = crabby_shell::settings_migration::MigrationPlan {
+            actions: Vec::new(),
+            conflicts: Vec::new(),
+            refused: Vec::new(),
+            warnings: Vec::new(),
+            unchanged: 0,
+            per_page: Default::default(),
+            blocked: false,
+            requires_confirmation: true,
+        };
+        let follow = crabby_shell::agent::SettingsImportFollowThroughPlan {
+            resync_enabled: true,
+            applet_resync_modules: vec!["fonts".into()],
+            applet_clear_modules: vec!["advanced".into()],
+            system_batch_plan: vec![crabby_shell::settings_bundle::ImportSystemStep {
+                id: "host.gaming",
+                gated: true,
+                unplannable: None,
+            }],
+        };
+        let text = migration_plan_json(&plan, &follow).to_string_compact();
+        assert!(text.contains("\"resync_enabled\":true"), "{text}");
+        assert!(
+            text.contains("\"applet_resync_modules\":[\"fonts\"]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"applet_clear_modules\":[\"advanced\"]"),
+            "{text}"
+        );
+        assert!(text.contains("\"id\":\"host.gaming\""), "{text}");
+        assert!(text.contains("\"gated\":true"), "{text}");
+
+        let follow = crabby_shell::agent::SettingsImportFollowThroughPlan::default();
+        let text = migration_plan_json(&plan, &follow).to_string_compact();
+        assert!(text.contains("\"resync_enabled\":false"), "{text}");
+        assert!(text.contains("store only"), "{text}");
+    }
+
+    #[test]
+    fn settings_import_result_surfaces_stored_but_not_applied() {
+        use crabby_shell::settings_bundle::ImportResyncOutcome;
+        let resync = vec![
+            ImportResyncOutcome {
+                module: "fonts".into(),
+                ok: true,
+                note: "fonts: backend state applied".into(),
+            },
+            ImportResyncOutcome {
+                module: "speech".into(),
+                ok: false,
+                note: "speech: backend resync failed: corrupt state; imported values are \
+                       stored in settings but not applied to the applet backend"
+                    .into(),
+            },
+        ];
+        // Core system batch: an applied step, a stored-only
+        // host surface, and a partial — only the applied one
+        // may read as applied.
+        use crabby_shell::settings_apply_engine::{BatchReport, StepOutcome, StepReport};
+        use crabby_shell::settings_bundle::ImportSystemStep;
+        let plan = vec![
+            ImportSystemStep {
+                id: "power.sleep",
+                gated: false,
+                unplannable: None,
+            },
+            ImportSystemStep {
+                id: "host.gaming",
+                gated: true,
+                unplannable: None,
+            },
+            ImportSystemStep {
+                id: "host.sound",
+                gated: true,
+                unplannable: None,
+            },
+        ];
+        let report = BatchReport {
+            dry_run: false,
+            steps: vec![
+                StepReport {
+                    id: "power.sleep",
+                    label: "Sleep".into(),
+                    outcome: StepOutcome::Applied {
+                        via: "gsettings",
+                        verified: true,
+                    },
+                },
+                StepReport {
+                    id: "host.gaming",
+                    label: "gaming host surface".into(),
+                    outcome: StepOutcome::StoredOnly {
+                        reason: "corrupt override".into(),
+                    },
+                },
+                StepReport {
+                    id: "host.sound",
+                    label: "sound host surface".into(),
+                    outcome: StepOutcome::Partial {
+                        detail: "mono applied, EQ refused".into(),
+                    },
+                },
+            ],
+        };
+        let text = settings_import_result(3, 1, &resync, &plan, &Ok(report)).to_string_compact();
+        assert!(text.contains("\"changed\":3"), "{text}");
+        assert!(text.contains("\"refused\":1"), "{text}");
+        assert!(text.contains("\"applet_resync_failed\":1"), "{text}");
+        assert!(
+            text.contains("\"stored_but_not_applied\":[\"speech\"]"),
+            "{text}"
+        );
+        assert!(text.contains("\"module\":\"fonts\""), "{text}");
+        assert!(text.contains("\"ok\":false"), "{text}");
+        assert!(text.contains("not applied to the applet backend"), "{text}");
+        assert!(
+            text.contains("\"system_not_applied\":[\"host.gaming\",\"host.sound\"]"),
+            "{text}"
+        );
+        assert!(text.contains("stored only (corrupt override)"), "{text}");
+        assert!(text.contains("partially applied"), "{text}");
+        assert!(text.contains("\"system_batch_refused\":null"), "{text}");
+        // Batch refused before running: every planned step is
+        // named not-applied, no step outcomes fabricated.
+        let text = settings_import_result(
+            3,
+            0,
+            &[],
+            &plan,
+            &Err("batch has 200 steps (max 128)".to_string()),
+        )
+        .to_string_compact();
+        assert!(text.contains("\"system_batch_steps\":[]"), "{text}");
+        assert!(
+            text.contains(
+                "\"system_not_applied\":[\"power.sleep\",\"host.gaming\",\"host.sound\"]"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("system batch refused") || text.contains("max 128"),
+            "{text}"
+        );
+        // No resync/batch needed: empty lists, zero failures —
+        // never a fabricated module or step.
+        let empty = BatchReport::default();
+        let text = settings_import_result(1, 0, &[], &[], &Ok(empty)).to_string_compact();
+        assert!(text.contains("\"applet_resync\":[]"), "{text}");
+        assert!(text.contains("\"applet_resync_failed\":0"), "{text}");
+        assert!(text.contains("\"stored_but_not_applied\":[]"), "{text}");
+        assert!(text.contains("\"system_batch_steps\":[]"), "{text}");
+        assert!(text.contains("\"system_not_applied\":[]"), "{text}");
+        // Descriptor copy matches the resync + batch behavior.
+        let app = settings_app(true);
+        let import = app
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == "import")
+            .unwrap();
+        assert!(
+            import.description.contains("stored-but-not-applied"),
+            "{}",
+            import.description
+        );
+        assert!(
+            import.description.contains("core system batch"),
+            "{}",
+            import.description
+        );
+        assert!(import.description.contains("sensitive keys refused"));
+        let plan_import = app
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == "plan_import")
+            .unwrap();
+        assert!(
+            plan_import.description.contains("core system batch"),
+            "{}",
+            plan_import.description
+        );
+    }
+
+    #[test]
+    fn settings_sensitive_undo_token_redacted_and_restores() {
+        let mut app = settings_app(true);
+        let outcome = app
+            .call(
+                "set",
+                &Json::obj(vec![
+                    ("id", Json::s("privacy.camera")),
+                    ("value", Json::s("on")),
+                ]),
+                true,
+                1,
+            )
+            .unwrap();
+        let token = outcome.undo.unwrap();
+        assert!(
+            token.description.contains("redacted"),
+            "{}",
+            token.description
+        );
+        assert!(!token.description.contains("off"), "{}", token.description);
+        assert!(token.payload.get("previous").is_none());
+        assert!(token.payload.get("key").is_some());
+        // Undo still restores via the server-side stash.
+        app.undo(&token, 2).unwrap();
+        assert!(!app.api.settings.camera);
+    }
+
+    #[test]
+    fn dirty_persist_preserves_gui_and_import_changes() {
+        // Baseline at adapter load; GUI then changes volume on
+        // disk, agent changes theme in memory. Dirty diff is
+        // theme only, so merging onto the GUI document keeps
+        // the GUI volume instead of clobbering it with the
+        // stale in-memory value.
+        let mut baseline_settings = crabby_shell::settings::Settings::default();
+        baseline_settings.agent_access = true;
+        let baseline = baseline_settings.to_config();
+        let mut current_settings = baseline_settings.clone();
+        current_settings.theme = "dark".into();
+        let dirty = dirty_config(&baseline, &current_settings.to_config());
+        let dirty_keys: Vec<String> = dirty.flatten().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(dirty_keys, ["personalization.theme"]);
+        let mut gui_doc = baseline.clone();
+        gui_doc.set("sound.volume_pct", foundation::ConfigValue::Integer(80));
+        gui_doc.set(
+            "ext.gaming.game.mode",
+            foundation::ConfigValue::String("on".into()),
+        );
+        gui_doc.merge(&dirty);
+        assert_eq!(gui_doc.get_int("sound.volume_pct"), Some(80));
+        assert_eq!(gui_doc.get_string("personalization.theme"), Some("dark"));
+        assert_eq!(gui_doc.get_string("ext.gaming.game.mode"), Some("on"));
+    }
+
+    #[test]
+    fn shell_empty_bundle_verbs_unavailable_not_empty_document() {
+        let mut app = ShellApp::empty();
+        for name in [
+            "export_settings_bundle",
+            "plan_settings_import",
+            "apply_settings_import",
+            "rollback_settings_import",
+            "apply_profile_migration",
+        ] {
+            let d = app
+                .descriptors()
+                .into_iter()
+                .find(|d| d.name == name)
+                .unwrap();
+            assert!(!d.available, "{name}");
+            assert!(
+                d.description.contains("unavailable"),
+                "{name}: {}",
+                d.description
+            );
+        }
+        let err = app
+            .call("export_settings_bundle", &Json::obj(vec![]), false, 1)
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), "not_available");
+    }
+
+    #[test]
+    fn firewall_wrong_typed_options_fail_closed_not_allow() {
+        // Regression: action:123 (or a typo like "blok") used to
+        // plan an ALLOW rule; enabled:"yes" used to mean false.
+        use crabby_firewall::Permission;
+        let mut app = FirewallApp::new(
+            crabby_firewall::AgentSession::new(
+                "agent",
+                [
+                    Permission::Read,
+                    Permission::CreateRule,
+                    Permission::DeleteRule,
+                    Permission::ToggleFirewall,
+                ],
+            ),
+            crabby_firewall::Snapshot::default(),
+        );
+        for (action, args) in [
+            (
+                "create_rule",
+                Json::obj(vec![
+                    ("name", Json::s("x")),
+                    ("port", Json::Num(22.0)),
+                    ("action", Json::Num(123.0)),
+                ]),
+            ),
+            (
+                "create_rule",
+                Json::obj(vec![
+                    ("name", Json::s("x")),
+                    ("port", Json::Num(22.0)),
+                    ("action", Json::s("blok")),
+                ]),
+            ),
+            (
+                "create_rule",
+                Json::obj(vec![
+                    ("name", Json::s("x")),
+                    ("port", Json::Num(22.0)),
+                    ("action", Json::s("block")),
+                    ("direction", Json::Bool(true)),
+                ]),
+            ),
+            ("set_enabled", Json::obj(vec![("enabled", Json::s("yes"))])),
+            (
+                "set_rule_enabled",
+                Json::obj(vec![("id", Json::s("r1")), ("enabled", Json::Num(1.0))]),
+            ),
+        ] {
+            let err = app.call(action, &args, true, 1).err().unwrap();
+            assert_eq!(err.code(), "invalid_input", "{action} {args:?}");
+        }
+    }
+
+    #[test]
+    fn search_wrong_typed_private_mode_fail_closed() {
+        // private_mode:"yes" used to run with private mode off.
+        let mut app = SearchApp::empty();
+        for (action, args) in [
+            (
+                "federation_plan",
+                Json::obj(vec![
+                    ("text", Json::s("x")),
+                    ("private_mode", Json::s("yes")),
+                ]),
+            ),
+            (
+                "plan_history_forget",
+                Json::obj(vec![("scope", Json::Num(1.0))]),
+            ),
+        ] {
+            let err = app.call(action, &args, false, 1).err().unwrap();
+            assert_eq!(err.code(), "invalid_input", "{action}");
+        }
     }
 }

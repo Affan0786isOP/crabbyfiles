@@ -255,8 +255,9 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
 pub(crate) fn enumerate_macos() -> Vec<Device> {
     // One invocation, several data types. If it fails entirely we
     // return empty and platform_note explains; never fabricated.
-    let out = std::process::Command::new("system_profiler")
-        .args([
+    let out = crate::run_bounded_cmd(
+        "system_profiler",
+        &[
             "SPHardwareDataType",
             "SPDisplaysDataType",
             "SPUSBDataType",
@@ -269,10 +270,12 @@ pub(crate) fn enumerate_macos() -> Vec<Device> {
             "SPBluetoothDataType",
             "SPCameraDataType",
             "SPThunderboltDataType",
-        ])
-        .output();
+        ],
+        std::time::Duration::from_secs(30),
+        8 * 1024 * 1024,
+    );
     match out {
-        Ok(o) if o.status.success() => parse_system_profiler(&String::from_utf8_lossy(&o.stdout)),
+        Ok(o) if o.success() => parse_system_profiler(&String::from_utf8_lossy(&o.stdout)),
         _ => Vec::new(),
     }
 }

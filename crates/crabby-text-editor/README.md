@@ -47,10 +47,11 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   goal columns and steps over collapsed folds, and the primary
   cursor keeps its identity across edits. Extra
   selections/carets are painted and the status bar shows the
-  cursor count. Limits: occurrence search is single-line only
-  (a multi-line selection is refused, not mangled), movement is
-  char-wise rather than grapheme-cluster-wise, Enter inserts a
-  bare newline at each cursor without copying indent, and
+  cursor count. Occurrence search accepts multi-line
+  selections (overlapping candidates skipped), movement and
+  Backspace/Delete are grapheme-cluster-wise, and Enter
+  copies each cursor line's indent (plus a level after
+  `{`/`[`/`(`/`:`) like single-cursor Enter. Limit:
   primary-only jumps (Home/End, word move, PageUp/Down, Ctrl+A)
   drop the extra cursors instead of editing at stale offsets.
 - **Code folding** (`src/folding.rs`): bracket blocks (`{}`,
@@ -122,9 +123,9 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   in the file, non-UTF-8 Unix paths round-trip losslessly, and
   only absolute config/home roots are honoured for the default
   location. `SessionState::save_to`/`load_from` provide an
-  atomic owner-only (0600 on Unix) write and a capped read;
-  the GUI still writes via its own tmp+rename, so wiring it to
-  `save_to` is the follow-up for end-to-end 0600. Tabs restore
+  atomic owner-only (0600 on Unix) write and a capped read,
+  and the GUI writes through `save_to`, so the session file
+  is owner-only end to end. Tabs restore
   only when no files are
   named on the command line; settings/recent always restore.
   `CRABBY_EDIT_SESSION=<path>` relocates the file,
@@ -136,7 +137,9 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   replacement text on disk in the per-user session file, where
   they can outlive the tab they were searched in (the same file
   already holds unsaved buffer text; `CRABBY_EDIT_SESSION=off`
-  disables all persistence). Undo history is not restored.
+  disables all persistence). Multi-cursor selection sets restore per tab (capped,
+offsets clamped to the restored text). Undo history is
+not restored.
 - **Regex find/replace** (`.*` toggle in the find bar): the
   snippet-transform Pike-VM subset (no lookahead/backreferences;
   unsupported constructs are an error in the status bar, never a
@@ -181,8 +184,11 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   Shift+Alt+Right expands the selection outward — word →
   string content → string with quotes → bracket interior →
   brackets included → line(s) → paragraph → whole document
-  (lexical, strings/comments masked; no shrink-selection, as
-  no selection history is kept). The command palette gains
+  (lexical, strings/comments masked), and Shift+Alt+Left
+  shrinks back down the exact ladder the expansions climbed
+  (the ladder is keyed to the text it was computed on, so
+  editing or clicking away makes shrink refuse instead of
+  selecting stale offsets). The command palette gains
   reverse lines, remove duplicate lines (first occurrence
   kept, exact match, blank lines dedupe like any other),
   convert indentation to spaces/tabs (leading whitespace of
@@ -196,9 +202,12 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   than rounded) and transpose characters (grapheme clusters
   move whole). Line commands act on the selected lines or
   the whole document, each is one undo step, and a no-op
-  takes no undo step and does not dirty the buffer. These
-  are GUI/palette commands; the agent facade does not expose
-  them yet (its catalog is unchanged).
+  takes no undo step and does not dirty the buffer. The
+  agent facade exposes the document-scoped forms as
+  `reverse_lines`, `remove_duplicate_lines`,
+  `convert_indentation`, `adjust_number` (at the caret) and
+  `transpose_chars` (control grant + confirmation, audited
+  counts only).
 - **Save safety** (`src/save.rs`): GUI save, save-as and the
   agent facade share one atomic write (create_new temp in the
   same directory, synced, renamed over the destination;
@@ -237,15 +246,28 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   tabs, and every touched tab is left dirty/unsaved, one undo
   step each: rename never writes to disk by itself, and file
   create/rename/delete operations in an edit are refused by
-  name), Shift+Alt+F format selection/document as one undo
-  step. Document sync follows the server's declared kind:
+  name), Ctrl+. code actions (quick fix/refactor/source for
+  the selection or caret line, diagnostics in range sent as
+  context, preferred action preselected, disabled actions
+  shown with their reason and refused; the picked action's
+  edit is validated like rename and lands in dirty tabs,
+  then its command runs via `workspace/executeCommand` when
+  the server offered it; code-action resolve is not
+  advertised, so edits/commands must come back inline),
+  semantic tokens (full-document, server legend remapped
+  onto the standard types/modifiers, non-standard types
+  dropped, painted over the lexical highlighting and
+  refreshed debounced 600 ms after edits stop; stale tokens
+  never paint over changed text), Shift+Alt+F format
+  selection/document as one undo step. Document sync
+  follows the server's declared kind:
   incremental servers (`textDocumentSync.change: 2`, static or
   dynamically registered) get single range edits computed by
   prefix/suffix diff, full-sync servers get the whole
   document, and sync-none servers get no change events. Only
   capabilities the server actually offers are used;
-  code actions/semantic tokens are not implemented and not
-  advertised.
+  code-action resolve and semantic-token range/delta
+  requests are not implemented and not advertised.
 
 - **Chrome i18n** (`src/strings.rs`): toolbar, find/replace
   card, command palette, path/go-to/rename cards,
@@ -258,6 +280,86 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   language names stay untranslated; native-speaker review
   is still owed. `CRABBY_EDIT_RENDER_STATE=locale-fr` renders
   the French demo scene for screenshot QA.
+- **Modal keymaps, macros, grammar (Leap-9)**
+  (`src/keymap.rs`, `src/macros.rs`, `src/grammar.rs`):
+  pure-logic models, not yet GUI modes. The keymap planner
+  translates Vim sequences (counts, registers, operators
+  with motions/text objects, visual, insert, search and
+  `:` commands) and Emacs chords (`C-x` prefix, kill/yank,
+  `M-x`) into neutral action plans, reporting incomplete
+  sequences and unsupported keys honestly; binding tables
+  parse from text and are analysed for duplicates and
+  prefix shadowing. The macro layer is a recorder state
+  machine with coalescing and caps, a `crabby-macro 1`
+  text library format, all-or-nothing playback expansion
+  (nested invokes, cycle/depth/step guards), a pure
+  apply-to-buffer simulator, an Emacs kill ring with
+  yank-pop, Vim registers (uppercase appends, read-only
+  registers refuse) and dot-repeat. The grammar checker
+  is a high-precision heuristic table (article agreement,
+  `could of`, pronoun/verb agreement, homophones in clear
+  contexts, missing apostrophes, passive voice and
+  wordiness as style) with positioned findings and
+  suggestions; fenced/inline code is skipped. Agent verbs:
+  `keymap_plan` and `macro_plan` (caller-supplied,
+  `can_read`) and `grammar_check_tab` (body grant), all
+  audited with counts only.
+- **Merge, table ops, headings, edit plans (Leap-10)**
+  (`src/merge3.rs`, `src/table_ops.rs`, `src/heading_ops.rs`,
+  `src/multi_plan.rs`): pure-logic models, not yet GUI
+  surfaces. Three-way merge diffs ours/theirs against a
+  common base, applies non-overlapping hunks cleanly and
+  emits standard conflict markers (optional diff3 base
+  section, ours/theirs/union favour policies, shared edge
+  lines hoisted out of conflicts). Table ops are the write
+  side of CSV/TSV mode: row/column insert/delete/move,
+  series fill, gap interpolation, filtering, group-by
+  aggregation, pivot, key join, schema inference/validation
+  and a spreadsheet formula evaluator (relative/`$`-locked
+  refs, ranges, SUM/AVG/MIN/MAX/COUNT/ABS/ROUND/SQRT/IF)
+  for computed columns. Heading ops work on Markdown
+  structure outside fenced code: GitHub slugs, TOC
+  generation/refresh between `<!-- toc -->` markers,
+  section extract/move/promote/demote, dotted renumbering
+  and structural diagnostics. Multi-cursor edit planning
+  previews batch edits without applying them — template
+  numbering (`$n`, padded, alpha, roman, case transforms),
+  number increment (padding/hex preserved), surround
+  toggle, caret alignment, case conversion — with
+  validation, atomic apply and offset mapping. Agent verbs
+  (all body grant, counts-only audit): `merge3_tabs`,
+  `table_schema_tab`, `heading_report_tab`,
+  `multi_plan_tab`.
+- **Links, annotations, colours, concordance, a11y
+  (Leap-11)** (`src/links.rs`, `src/annotations.rs`,
+  `src/colors.rs`, `src/concordance.rs`, `src/a11y.rs`):
+  pure-logic models, not yet GUI surfaces. The link audit
+  extracts inline/image/reference/footnote/autolink/bare
+  links outside code and flags undefined or unused
+  references, duplicate definitions, unsafe schemes, empty
+  targets, missing alt text and malformed percent-escapes,
+  with a host census. The annotation index parses
+  TODO/FIXME/HACK/BUG/NOTE/XXX markers in comments with
+  owner, priority (`p0`–`p3` or bangs) and validated due
+  dates, and renders an overdue-first triage list. The
+  colour model parses hex/rgb/hsl/named literals (rejecting
+  out-of-range components), converts between notations,
+  computes WCAG luminance/contrast verdicts, composites
+  alpha, scans documents for literals (named colours opt-in)
+  and rewrites them to a chosen notation. The concordance
+  computes word frequencies with type/hapax stats, n-grams
+  that respect sentence boundaries, KWIC lines,
+  collocations, dispersion and signed log-likelihood (G²)
+  keyness against a reference text. The accessibility model
+  verbalizes text at three verbosity levels (punctuation
+  names, capital indication, number spelling), builds a
+  screen-reader reading order over Markdown blocks, audits
+  for missing alt text / vague link text / empty headings /
+  shouting paragraphs / headerless tables, and announces
+  caret, selection and severity-ordered diagnostics. Agent
+  verbs (all body grant, counts-only audit):
+  `link_audit_tab`, `annotation_report_tab`,
+  `color_scan_tab`, `a11y_audit_tab`.
 - **File-size cap**: open, session-restore and external-change
   reload read through a 32 MiB capped reader; a larger file
   is refused whole with an honest status, never truncated
@@ -285,7 +387,9 @@ write unrepresentable characters as `?` is refused, and
 `rename_file` renames within the file's own directory only.
 `format_document` is a conservative whitespace formatter.
 `replace_all_regex` (control + body grants, counts-only audit),
-`sort_lines`, `trim_trailing_whitespace` and `document_stats`
+`sort_lines`, `trim_trailing_whitespace`, `reverse_lines`,
+`remove_duplicate_lines`, `convert_indentation`,
+`adjust_number`, `transpose_chars` and `document_stats`
 (line/word counts + detected indentation, body grant) cover the
 palette commands agents may run; wrap/palette/theme settings
 remain user-only.

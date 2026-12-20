@@ -378,44 +378,77 @@ impl CharmapSettings {
         )
     }
 
-    pub fn from_text(text: &str) -> Result<CharmapSettings, CharmapError> {
+    /// Counted parse for the backend boundary, same standard
+    /// as the sibling applet parsers: oversize is an error
+    /// (never silently defaults), and every dropped line or
+    /// token is counted — malformed line, unknown key, unknown
+    /// block, unparseable/empty codepoint token, duplicate
+    /// favorite/recent (the model keeps both deduplicated),
+    /// and tokens past the favorites/recents/copy caps. A
+    /// corrupt `charmap.txt` therefore reports a non-zero
+    /// skipped count instead of collapsing into clean state.
+    pub fn from_text_counted(text: &str) -> Result<(CharmapSettings, usize), String> {
         if text.len() > MAX_TEXT_BYTES {
-            return Err(CharmapError::TextTooLong(text.len()));
+            return Err(CharmapError::TextTooLong(text.len()).to_string());
+        }
+        fn parse_list(value: &str, cap: usize, dedupe: bool, skipped: &mut usize) -> Vec<char> {
+            if value.is_empty() {
+                return Vec::new();
+            }
+            let mut out: Vec<char> = Vec::new();
+            for token in value.split(',') {
+                match parse_codepoint(token) {
+                    Some(c) if dedupe && out.contains(&c) => *skipped += 1,
+                    Some(_) if out.len() >= cap => *skipped += 1,
+                    Some(c) => out.push(c),
+                    None => *skipped += 1,
+                }
+            }
+            out
         }
         let mut s = CharmapSettings::default();
+        let mut skipped = 0usize;
         for line in text.lines() {
-            let Some((key, value)) = line.trim().split_once('=') else {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                skipped += 1;
                 continue;
             };
             match key {
                 "charmap.block" => {
-                    s.select_block(value);
+                    if !s.select_block(value) {
+                        skipped += 1;
+                    }
                 }
                 "charmap.favorites" => {
-                    s.favorites = value
-                        .split(',')
-                        .filter_map(parse_codepoint)
-                        .take(MAX_FAVORITES)
-                        .collect();
+                    s.favorites = parse_list(value, MAX_FAVORITES, true, &mut skipped);
                 }
                 "charmap.recents" => {
-                    s.recents = value
-                        .split(',')
-                        .filter_map(parse_codepoint)
-                        .take(MAX_RECENTS)
-                        .collect();
+                    s.recents = parse_list(value, MAX_RECENTS, true, &mut skipped);
                 }
                 "charmap.copy" => {
-                    s.copy_buffer = value
-                        .split(',')
-                        .filter_map(parse_codepoint)
-                        .take(MAX_COPY_LEN)
+                    s.copy_buffer = parse_list(value, MAX_COPY_LEN, false, &mut skipped)
+                        .into_iter()
                         .collect();
                 }
-                _ => {}
+                _ => skipped += 1,
             }
         }
-        Ok(s)
+        Ok((s, skipped))
+    }
+
+    /// Lossy convenience parse; backend uses counted. Oversize
+    /// still errors rather than defaulting.
+    pub fn from_text(text: &str) -> Result<CharmapSettings, CharmapError> {
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(CharmapError::TextTooLong(text.len()));
+        }
+        Ok(Self::from_text_counted(text)
+            .map(|(s, _)| s)
+            .unwrap_or_default())
     }
 }
 
@@ -468,6 +501,44 @@ mod tests {
         assert_eq!(parsed.recents, vec!['←']);
         assert_eq!(parsed.copy_buffer, "←");
         assert!(CharmapSettings::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn counted_parse_refuses_corrupt_with_counts() {
+        // Clean round-trip counts zero.
+        let mut s = CharmapSettings::default();
+        s.select_block("Arrows");
+        s.toggle_favorite('→').unwrap();
+        s.pick('←').unwrap();
+        let (back, skipped) = CharmapSettings::from_text_counted(&s.to_text()).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(back, s);
+        // Every corrupt element is counted, none silently
+        // absorbed: unknown block, surrogate + garbage tokens,
+        // duplicate favorite, unknown key, malformed line.
+        let corrupt = "charmap.block=No Such Block\n\
+                       charmap.favorites=U+2192,U+D800,banana,U+2192\n\
+                       charmap.recents=U+2190,U+2190\n\
+                       charmap.copy=U+0041,,U+110000\n\
+                       charmap.bogus=1\n\
+                       not a key value line\n";
+        let (parsed, skipped) = CharmapSettings::from_text_counted(corrupt).unwrap();
+        assert_eq!(skipped, 1 + 3 + 1 + 2 + 1 + 1);
+        assert_eq!(parsed.block, "Basic Latin", "unknown block keeps default");
+        assert_eq!(parsed.favorites, vec!['→']);
+        assert_eq!(parsed.recents, vec!['←']);
+        assert_eq!(parsed.copy_buffer, "A");
+        // Over-cap tokens are counted, not truncated silently.
+        let many = (0..MAX_FAVORITES + 3)
+            .map(|i| codepoint_label(char::from_u32(0x100 + i as u32).unwrap()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let (parsed, skipped) =
+            CharmapSettings::from_text_counted(&format!("charmap.favorites={many}")).unwrap();
+        assert_eq!(parsed.favorites.len(), MAX_FAVORITES);
+        assert_eq!(skipped, 3);
+        // Oversize is corrupt (Err), never clean defaults.
+        assert!(CharmapSettings::from_text_counted(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
     }
 }
 

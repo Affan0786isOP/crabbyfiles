@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{format_bytes, RestorePoint, SnapshotKind};
+use crate::{format_bytes, sanitize_text, RestorePoint, SnapshotKind};
 
 /// One file in a snapshot manifest. `sha256_hex` is `None` when the
 /// source provider did not record a checksum — verification then
@@ -53,17 +53,190 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn total_bytes(&self) -> u64 {
-        self.entries.iter().map(|e| e.size_bytes).sum()
+        // Saturating: hostile sizes must not overflow-panic or wrap.
+        self.entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes))
+    }
+    /// Paths appearing more than once (sorted, unique). A
+    /// duplicate is reported, never silently collapsed.
+    pub fn duplicate_paths(&self) -> Vec<String> {
+        // Exact duplicates AND aliases that collide on the
+        // filesystems a restore may land on: case-insensitive
+        // (Windows/macOS), separator-insensitive, trailing
+        // dot/space stripping (Windows), and decomposed vs
+        // precomposed accents (macOS). Two entries that would
+        // write the same file are duplicates, however spelled.
+        let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for e in &self.entries {
+            groups
+                .entry(path_alias_key(&e.path))
+                .or_default()
+                .push(e.path.clone());
+        }
+        let mut dup = std::collections::BTreeSet::new();
+        for paths in groups.values() {
+            if paths.len() > 1 {
+                // Exact-duplicate spelling collapses to one
+                // reported path; distinct alias spellings are
+                // each reported so the collision is visible.
+                for p in paths {
+                    dup.insert(p.clone());
+                }
+            }
+        }
+        dup.into_iter().collect()
+    }
+    /// Entries whose recorded checksum is present but malformed
+    /// (not 64 lower-case hex): present-but-unusable is not
+    /// "checksummed", and must never verify or diff as equal.
+    pub fn malformed_checksum_paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.sha256_hex
+                    .as_deref()
+                    .is_some_and(|h| !valid_sha256_hex(h))
+            })
+            .map(|e| e.path.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+    /// Paths that escape the snapshot root or are unusable:
+    /// absolute, `..` components, empty, or control characters.
+    /// Manifest paths are relative to the snapshot root.
+    pub fn invalid_paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .entries
+            .iter()
+            .map(|e| e.path.clone())
+            .filter(|path| !manifest_path_ok(path))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
     pub fn checksummed_entries(&self) -> usize {
         self.entries
             .iter()
-            .filter(|e| e.sha256_hex.is_some())
+            .filter(|e| e.sha256_hex.as_deref().is_some_and(valid_sha256_hex))
             .count()
     }
     fn by_path(&self) -> BTreeMap<&str, &ManifestEntry> {
-        self.entries.iter().map(|e| (e.path.as_str(), e)).collect()
+        // First occurrence wins; duplicates are reported via
+        // duplicate_paths(), not collapsed silently.
+        let mut map = BTreeMap::new();
+        for e in &self.entries {
+            map.entry(e.path.as_str()).or_insert(e);
+        }
+        map
     }
+}
+
+pub fn valid_sha256_hex(h: &str) -> bool {
+    h.len() == 64
+        && h.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn path_alias_key(path: &str) -> String {
+    // Lower-case, strip combining marks, and fold common
+    // precomposed Latin letters to their base letter, so NFC
+    // and NFD spellings of one name alias.
+    fn base(c: char) -> char {
+        match c {
+            '\u{e0}'..='\u{e5}' => 'a',
+            '\u{e8}'..='\u{eb}' => 'e',
+            '\u{ec}'..='\u{ef}' => 'i',
+            '\u{f2}'..='\u{f6}' | '\u{f8}' => 'o',
+            '\u{f9}'..='\u{fc}' => 'u',
+            '\u{fd}' | '\u{ff}' => 'y',
+            '\u{f1}' => 'n',
+            '\u{e7}' => 'c',
+            _ => c,
+        }
+    }
+    path.split(['/', '\\'])
+        .map(|part| {
+            part.trim_end_matches(['.', ' '])
+                .chars()
+                .flat_map(|c| c.to_lowercase())
+                .filter(|c| !matches!(c, '\u{300}'..='\u{36f}'))
+                .map(base)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn manifest_path_ok(path: &str) -> bool {
+    if path.is_empty() || path.len() > 4096 {
+        return false;
+    }
+    if path.starts_with('/') || path.starts_with('\\') || path.contains(':') {
+        return false;
+    }
+    if path.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2028}' | '\u{2029}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    }) {
+        return false;
+    }
+    // No empty, `.` or `..` components, no trailing dot/space
+    // (Windows strips them, aliasing another file), no reserved
+    // device names, no over-long components.
+    path.split(['/', '\\']).all(|part| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part.len() <= 255
+            && !part.ends_with('.')
+            && !part.ends_with(' ')
+            && !matches!(
+                part.split('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase()
+                    .as_str(),
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "CONIN$"
+                    | "CONOUT$"
+                    | "CLOCK$"
+                    | "COM0"
+                    | "COM\u{b9}"
+                    | "COM\u{b2}"
+                    | "COM\u{b3}"
+                    | "LPT0"
+                    | "LPT\u{b9}"
+                    | "LPT\u{b2}"
+                    | "LPT\u{b3}"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
+            )
+    })
 }
 
 /// What changed between two manifests (older -> newer). This is
@@ -79,11 +252,19 @@ pub struct ManifestDiff {
     pub unchanged: usize,
     /// Bytes that differ (added + removed + new size of changed).
     pub differing_bytes: u64,
+    /// Duplicate paths in either manifest (reported, not collapsed).
+    pub duplicates: Vec<String>,
+    /// Escaping/invalid paths in either manifest.
+    pub invalid_paths: Vec<String>,
 }
 
 impl ManifestDiff {
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.changed.is_empty()
+            && self.duplicates.is_empty()
+            && self.invalid_paths.is_empty()
     }
     pub fn summary(&self) -> String {
         if self.is_empty() {
@@ -111,17 +292,24 @@ pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
         match old.get(path) {
             None => {
                 diff.added.push(path.to_string());
-                diff.differing_bytes += entry.size_bytes;
+                diff.differing_bytes = diff.differing_bytes.saturating_add(entry.size_bytes);
             }
             Some(prev) => {
                 let changed = prev.size_bytes != entry.size_bytes
                     || match (&prev.sha256_hex, &entry.sha256_hex) {
-                        (Some(a), Some(b)) => a != b,
-                        _ => prev.modified_unix != entry.modified_unix,
+                        // Malformed checksums prove nothing:
+                        // identical garbage on both sides is
+                        // changed/unproven, never unchanged.
+                        (Some(a), Some(b)) if valid_sha256_hex(a) && valid_sha256_hex(b) => a != b,
+                        (Some(_), Some(_)) => true,
+                        (None, None) => prev.modified_unix != entry.modified_unix,
+                        // One-sided checksum: content equality is
+                        // unproven, never "unchanged" by mtime.
+                        _ => true,
                     };
                 if changed {
                     diff.changed.push(path.to_string());
-                    diff.differing_bytes += entry.size_bytes;
+                    diff.differing_bytes = diff.differing_bytes.saturating_add(entry.size_bytes);
                 } else {
                     diff.unchanged += 1;
                 }
@@ -131,12 +319,26 @@ pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
     for (path, entry) in &old {
         if !new.contains_key(path) {
             diff.removed.push(path.to_string());
-            diff.differing_bytes += entry.size_bytes;
+            diff.differing_bytes = diff.differing_bytes.saturating_add(entry.size_bytes);
         }
     }
     diff.added.sort();
     diff.removed.sort();
     diff.changed.sort();
+    let mut duplicates = older.duplicate_paths();
+    duplicates.extend(newer.duplicate_paths());
+    duplicates.sort();
+    duplicates.dedup();
+    diff.duplicates = duplicates;
+    let mut invalid = older.invalid_paths();
+    invalid.extend(newer.invalid_paths());
+    // Malformed-checksum entries ride in invalid_paths so
+    // is_empty()/summary consumers cannot read the diff clean.
+    invalid.extend(older.malformed_checksum_paths());
+    invalid.extend(newer.malformed_checksum_paths());
+    invalid.sort();
+    invalid.dedup();
+    diff.invalid_paths = invalid;
     diff
 }
 
@@ -150,30 +352,60 @@ pub struct VerifyReport {
     pub missing: Vec<String>,
     /// Entries with no recorded checksum: cannot be verified.
     pub unverifiable: Vec<String>,
+    /// Duplicate paths (only the first occurrence is verified).
+    pub duplicates: Vec<String>,
+    /// Escaping/invalid manifest paths.
+    pub invalid_paths: Vec<String>,
+    /// Files present in `actual` but absent from the manifest:
+    /// a superset tree is not the snapshot that was verified.
+    pub extra: Vec<String>,
 }
 
 impl VerifyReport {
     pub fn is_clean(&self) -> bool {
-        self.mismatched.is_empty() && self.missing.is_empty()
+        // Unverifiable, duplicate or escaping entries mean the
+        // manifest is NOT clean, however the rest checked out.
+        self.verified > 0
+            && self.mismatched.is_empty()
+            && self.missing.is_empty()
+            && self.unverifiable.is_empty()
+            && self.duplicates.is_empty()
+            && self.invalid_paths.is_empty()
+            && self.extra.is_empty()
     }
     pub fn summary(&self) -> String {
         format!(
-            "{} verified, {} mismatched, {} missing, {} without checksum",
+            "{} verified, {} mismatched, {} missing, {} without checksum, {} extra, {} duplicate, {} invalid",
             self.verified,
             self.mismatched.len(),
             self.missing.len(),
-            self.unverifiable.len()
+            self.unverifiable.len(),
+            self.extra.len(),
+            self.duplicates.len(),
+            self.invalid_paths.len()
         )
     }
 }
 
 pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) -> VerifyReport {
-    let mut report = VerifyReport::default();
+    let mut report = VerifyReport {
+        duplicates: manifest.duplicate_paths(),
+        invalid_paths: manifest.invalid_paths(),
+        ..VerifyReport::default()
+    };
+    let mut seen = std::collections::BTreeSet::new();
     for entry in &manifest.entries {
+        if !seen.insert(entry.path.as_str()) {
+            continue; // duplicate: reported above, not re-verified
+        }
         let Some(expected) = &entry.sha256_hex else {
             report.unverifiable.push(entry.path.clone());
             continue;
         };
+        if !valid_sha256_hex(expected) {
+            report.unverifiable.push(entry.path.clone());
+            continue;
+        }
         match actual.get(&entry.path) {
             None => report.missing.push(entry.path.clone()),
             Some(bytes) => {
@@ -185,6 +417,13 @@ pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) 
             }
         }
     }
+    let manifest_paths: std::collections::BTreeSet<&str> =
+        manifest.entries.iter().map(|e| e.path.as_str()).collect();
+    report.extra = actual
+        .keys()
+        .filter(|k| !manifest_paths.contains(k.as_str()))
+        .cloned()
+        .collect();
     report
 }
 
@@ -229,26 +468,70 @@ pub fn plan_retention(
     policy: &RetentionPolicy,
     now_unix: i64,
 ) -> Vec<RetentionDecision> {
+    // A negative window is a malformed policy, not "prune
+    // everything": never emit prune decisions from it.
+    if policy.keep_daily_days < 0 || policy.keep_weekly_weeks < 0 {
+        return points
+            .iter()
+            .map(|p| RetentionDecision {
+                point_id: p.id.clone(),
+                keep: true,
+                reason: "Invalid retention policy (negative window); nothing pruned".into(),
+            })
+            .collect();
+    }
     let day = 86_400i64;
-    let mut dated: Vec<&RestorePoint> =
-        points.iter().filter(|p| p.created_unix.is_some()).collect();
-    dated.sort_by_key(|p| std::cmp::Reverse(p.created_unix.unwrap()));
-    let newest_id = dated.first().map(|p| p.id.clone());
-
-    let mut kept_days: Vec<i64> = Vec::new();
-    let mut kept_weeks: Vec<i64> = Vec::new();
-    let mut decisions: BTreeMap<String, RetentionDecision> = BTreeMap::new();
-
-    for (rank, point) in dated.iter().enumerate() {
+    // Index-based throughout: duplicate point ids each get their
+    // own decision (reported, kept), never collapsed into one.
+    let mut dated: Vec<usize> = points
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.created_unix.is_some())
+        .map(|(i, _)| i)
+        .collect();
+    dated.sort_by_key(|&i| std::cmp::Reverse(points[i].created_unix.unwrap()));
+    let newest_idx = dated.first().copied();
+    // Every point sharing a duplicated id is kept: pruning the
+    // first occurrence while keeping a later one would emit
+    // keep+prune decisions for the same point_id.
+    let mut id_counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for point in points {
+        *id_counts.entry(point.id.as_str()).or_default() += 1;
+    }
+    let duplicate_idx: std::collections::BTreeSet<usize> = points
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| id_counts.get(p.id.as_str()).copied().unwrap_or(0) > 1)
+        .map(|(i, _)| i)
+        .collect();
+    let daily_window = policy.keep_daily_days;
+    let weekly_window = policy
+        .keep_daily_days
+        .saturating_add(policy.keep_weekly_weeks.saturating_mul(7));
+    let mut kept_days: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+    let mut kept_weeks: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+    let mut decisions: Vec<Option<RetentionDecision>> = vec![None; points.len()];
+    for (rank, &idx) in dated.iter().enumerate() {
+        let point = &points[idx];
         let created = point.created_unix.unwrap();
-        let age_days = (now_unix - created).max(0) / day;
-        let (keep, reason) = if Some(&point.id) == newest_id.as_ref() {
+        let age_days = now_unix.saturating_sub(created) / day;
+        let (keep, reason) = if duplicate_idx.contains(&idx) {
+            (
+                true,
+                "Duplicate point id (reported, never pruned on ambiguous identity)".to_string(),
+            )
+        } else if created > now_unix {
+            (
+                true,
+                "Future-dated point (never prune what cannot be dated sanely)".to_string(),
+            )
+        } else if Some(idx) == newest_idx {
             (true, "Newest restore point (always kept)".to_string())
         } else if point.kind == SnapshotKind::Manual {
             (true, "Manual restore point (always kept)".to_string())
         } else if rank < policy.keep_last {
             (true, format!("Within newest {} points", policy.keep_last))
-        } else if age_days <= policy.keep_daily_days {
+        } else if age_days <= daily_window {
             let day_bucket = created.div_euclid(day);
             if kept_days.contains(&day_bucket) {
                 (
@@ -256,10 +539,10 @@ pub fn plan_retention(
                     "Older same-day snapshot (daily thinning)".to_string(),
                 )
             } else {
-                kept_days.push(day_bucket);
+                kept_days.insert(day_bucket);
                 (true, "Daily keeper".to_string())
             }
-        } else if age_days <= policy.keep_daily_days + policy.keep_weekly_weeks * 7 {
+        } else if age_days <= weekly_window {
             let week_bucket = created.div_euclid(day * 7);
             if kept_weeks.contains(&week_bucket) {
                 (
@@ -267,37 +550,32 @@ pub fn plan_retention(
                     "Older same-week snapshot (weekly thinning)".to_string(),
                 )
             } else {
-                kept_weeks.push(week_bucket);
+                kept_weeks.insert(week_bucket);
                 (true, "Weekly keeper".to_string())
             }
         } else {
             (false, "Beyond retention window".to_string())
         };
-        decisions.insert(
-            point.id.clone(),
-            RetentionDecision {
-                point_id: point.id.clone(),
-                keep,
-                reason,
-            },
-        );
+        decisions[idx] = Some(RetentionDecision {
+            point_id: point.id.clone(),
+            keep,
+            reason,
+        });
     }
-    // Undated points: keep, with the honest reason.
-    for point in points.iter().filter(|p| p.created_unix.is_none()) {
-        decisions.insert(
-            point.id.clone(),
-            RetentionDecision {
+    for (idx, point) in points.iter().enumerate() {
+        if point.created_unix.is_none() {
+            decisions[idx] = Some(RetentionDecision {
                 point_id: point.id.clone(),
                 keep: true,
-                reason: "Creation time unknown (never prune undated points)".to_string(),
-            },
-        );
+                reason: if duplicate_idx.contains(&idx) {
+                    "Duplicate point id (reported, never pruned on ambiguous identity)".into()
+                } else {
+                    "Creation time unknown (never prune undated points)".into()
+                },
+            });
+        }
     }
-    // Preserve caller's order.
-    points
-        .iter()
-        .filter_map(|p| decisions.get(&p.id).cloned())
-        .collect()
+    decisions.into_iter().map(|d| d.unwrap()).collect()
 }
 
 /// A reviewable restore plan. `executable` is always false in this
@@ -323,7 +601,7 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
         format!(
             "Verify {} checksums in snapshot {} before touching anything",
             target.checksummed_entries(),
-            target.snapshot_id
+            sanitize_text(&target.snapshot_id)
         ),
         "Create a fresh pre-restore snapshot of the current state".to_string(),
     ];
@@ -342,10 +620,20 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
                 ));
             }
             steps.push("Re-verify checksums after restore and report mismatches".to_string());
+            // Bytes to write are target-side (changed + removed
+            // target sizes); differing_bytes also counts files
+            // being removed, which are not written.
+            let target_by_path = target.by_path();
+            let bytes_to_write = diff
+                .changed
+                .iter()
+                .chain(diff.removed.iter())
+                .filter_map(|path| target_by_path.get(path.as_str()))
+                .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
             (
-                diff.changed.len() + diff.removed.len(),
+                diff.changed.len().saturating_add(diff.removed.len()),
                 diff.added.len(),
-                diff.differing_bytes,
+                bytes_to_write,
             )
         }
         None => {
@@ -363,14 +651,52 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
          cannot be executed from Crabby Recovery"
             .to_string(),
     ];
+    if target.entries.is_empty() {
+        blockers.push(
+            "Snapshot manifest is empty: restoring it would write nothing and proves no coverage"
+                .to_string(),
+        );
+    }
+    let malformed = target.malformed_checksum_paths();
+    if !malformed.is_empty() {
+        blockers.push(format!(
+            "{} file(s) carry a malformed checksum (e.g. {}) and cannot be integrity-checked",
+            malformed.len(),
+            sanitize_text(&malformed[0])
+        ));
+    }
     let unverifiable = target.entries.len() - target.checksummed_entries();
     if unverifiable > 0 {
         blockers.push(format!(
             "{unverifiable} file(s) have no recorded checksum and cannot be integrity-checked"
         ));
     }
+    let invalid = target.invalid_paths();
+    if !invalid.is_empty() {
+        blockers.push(format!(
+            "{} manifest path(s) escape the snapshot root or are invalid (e.g. {}); restore refused for those entries",
+            invalid.len(),
+            sanitize_text(&invalid[0])
+        ));
+    }
+    let duplicates = target.duplicate_paths();
+    if !duplicates.is_empty() {
+        blockers.push(format!(
+            "{} duplicate manifest path(s) (e.g. {}); which entry is authoritative is ambiguous",
+            duplicates.len(),
+            sanitize_text(&duplicates[0])
+        ));
+    }
+    if let Some(current) = current {
+        if !current.invalid_paths().is_empty() || !current.duplicate_paths().is_empty() {
+            blockers.push(
+                "Current-state manifest has escaping or duplicate paths; diff cannot be trusted"
+                    .to_string(),
+            );
+        }
+    }
     RestorePlan {
-        snapshot_id: target.snapshot_id.clone(),
+        snapshot_id: sanitize_text(&target.snapshot_id.chars().take(256).collect::<String>()),
         steps,
         files_to_restore,
         files_to_remove,
@@ -415,23 +741,23 @@ mod tests {
         let older = manifest(
             "snap-1",
             &[
-                ("/etc/a", b"aaa", 100),
-                ("/etc/b", b"bbb", 100),
-                ("/etc/c", b"ccc", 100),
+                ("etc/a", b"aaa", 100),
+                ("etc/b", b"bbb", 100),
+                ("etc/c", b"ccc", 100),
             ],
         );
         let newer = manifest(
             "snap-2",
             &[
-                ("/etc/a", b"aaa", 100),
-                ("/etc/b", b"BBB!", 200),
-                ("/etc/d", b"ddd", 200),
+                ("etc/a", b"aaa", 100),
+                ("etc/b", b"BBB!", 200),
+                ("etc/d", b"ddd", 200),
             ],
         );
         let diff = diff_manifests(&older, &newer);
-        assert_eq!(diff.added, vec!["/etc/d"]);
-        assert_eq!(diff.removed, vec!["/etc/c"]);
-        assert_eq!(diff.changed, vec!["/etc/b"]);
+        assert_eq!(diff.added, vec!["etc/d"]);
+        assert_eq!(diff.removed, vec!["etc/c"]);
+        assert_eq!(diff.changed, vec!["etc/b"]);
         assert_eq!(diff.unchanged, 1);
         assert!(!diff.is_empty());
         assert!(diff.summary().contains("1 added"));
@@ -441,20 +767,20 @@ mod tests {
 
     #[test]
     fn verify_detects_mismatch_missing_and_unverifiable() {
-        let mut m = manifest("snap-1", &[("/a", b"hello", 1), ("/b", b"world", 1)]);
+        let mut m = manifest("snap-1", &[("a", b"hello", 1), ("b", b"world", 1)]);
         m.entries.push(ManifestEntry {
-            path: "/c".into(),
+            path: "c".into(),
             size_bytes: 3,
             modified_unix: 1,
             sha256_hex: None,
         });
         let mut actual = BTreeMap::new();
-        actual.insert("/a".to_string(), b"hello".to_vec());
-        actual.insert("/b".to_string(), b"tampered".to_vec());
+        actual.insert("a".to_string(), b"hello".to_vec());
+        actual.insert("b".to_string(), b"tampered".to_vec());
         let report = verify_manifest(&m, &actual);
         assert_eq!(report.verified, 1);
-        assert_eq!(report.mismatched, vec!["/b"]);
-        assert_eq!(report.unverifiable, vec!["/c"]);
+        assert_eq!(report.mismatched, vec!["b"]);
+        assert_eq!(report.unverifiable, vec!["c"]);
         assert!(!report.is_clean());
         // Known SHA-256 test vector ("abc").
         assert_eq!(
@@ -496,8 +822,8 @@ mod tests {
 
     #[test]
     fn restore_plan_is_honest_and_never_executable() {
-        let target = manifest("snap-1", &[("/a", b"aaa", 1), ("/b", b"bbb", 1)]);
-        let current = manifest("now", &[("/a", b"changed!", 2), ("/c", b"new", 2)]);
+        let target = manifest("snap-1", &[("a", b"aaa", 1), ("b", b"bbb", 1)]);
+        let current = manifest("now", &[("a", b"changed!", 2), ("c", b"new", 2)]);
         let plan = plan_restore(&target, Some(&current));
         assert!(
             !plan.executable,
@@ -514,5 +840,197 @@ mod tests {
         let full = plan_restore(&target, None);
         assert_eq!(full.files_to_restore, 2);
         assert!(full.steps.iter().any(|s| s.contains("diff unknown")));
+    }
+
+    #[test]
+    fn hostile_manifests_reported_not_collapsed() {
+        let entry = |path: &str, size: u64| ManifestEntry {
+            path: path.into(),
+            size_bytes: size,
+            modified_unix: 1,
+            sha256_hex: None,
+        };
+        let m = Manifest {
+            snapshot_id: "s".into(),
+            created_unix: 1,
+            entries: vec![
+                entry("a", u64::MAX),
+                entry("a", 1),
+                entry("../escape", 1),
+                entry("/absolute", 1),
+                entry("ok", u64::MAX),
+            ],
+        };
+        assert_eq!(m.total_bytes(), u64::MAX);
+        assert_eq!(m.duplicate_paths(), vec!["a"]);
+        assert_eq!(m.invalid_paths(), vec!["../escape", "/absolute"]);
+        let diff = diff_manifests(&m, &m);
+        assert!(!diff.is_empty());
+        assert_eq!(diff.duplicates, vec!["a"]);
+        let report = verify_manifest(&m, &BTreeMap::new());
+        assert!(!report.is_clean());
+        assert_eq!(report.duplicates, vec!["a"]);
+        let plan = plan_restore(&m, None);
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("escape")),
+            "{:?}",
+            plan.blockers
+        );
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("duplicate")),
+            "{:?}",
+            plan.blockers
+        );
+        assert_eq!(plan.bytes_to_write, u64::MAX);
+        let now = 1_800_000_000;
+        let pts = vec![
+            point("dup", Some(now - 400 * 86_400), SnapshotKind::Scheduled),
+            point("dup", Some(now - 400 * 86_400), SnapshotKind::Scheduled),
+            point("future", Some(now + 86_400), SnapshotKind::Scheduled),
+        ];
+        let policy = RetentionPolicy {
+            keep_last: 0,
+            keep_daily_days: i64::MAX,
+            keep_weekly_weeks: i64::MAX,
+        };
+        let decisions = plan_retention(&pts, &policy, now);
+        assert_eq!(decisions.len(), 3);
+        assert!(decisions[1].keep && decisions[1].reason.contains("Duplicate"));
+        assert!(decisions[2].keep && decisions[2].reason.contains("Future"));
+        let policy = RetentionPolicy {
+            keep_last: 0,
+            keep_daily_days: -5,
+            keep_weekly_weeks: i64::MIN,
+        };
+        assert_eq!(plan_retention(&pts, &policy, now).len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod hostile_audit_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn point(id: &str, created: Option<i64>, kind: SnapshotKind) -> RestorePoint {
+        RestorePoint {
+            id: id.into(),
+            provider_id: "timeshift".into(),
+            label: id.into(),
+            created_unix: created,
+            created_label: String::new(),
+            kind,
+            size_bytes: None,
+            description: String::new(),
+            verified: false,
+            tags: Vec::new(),
+        }
+    }
+
+    fn entry(path: &str, size: u64, hash: Option<String>) -> ManifestEntry {
+        ManifestEntry {
+            path: path.into(),
+            size_bytes: size,
+            modified_unix: 100,
+            sha256_hex: hash,
+        }
+    }
+
+    #[test]
+    fn verify_extra_empty_and_malformed_hash_not_clean() {
+        let empty = Manifest {
+            snapshot_id: "s".into(),
+            created_unix: 0,
+            entries: vec![],
+        };
+        assert!(!verify_manifest(&empty, &BTreeMap::new()).is_clean());
+        let m = Manifest {
+            snapshot_id: "s".into(),
+            created_unix: 0,
+            entries: vec![ManifestEntry::from_contents("a.txt", b"hi", 100)],
+        };
+        let mut actual = BTreeMap::new();
+        actual.insert("a.txt".to_string(), b"hi".to_vec());
+        actual.insert("extra.txt".to_string(), b"x".to_vec());
+        let report = verify_manifest(&m, &actual);
+        assert_eq!(report.extra, vec!["extra.txt".to_string()]);
+        assert!(!report.is_clean());
+        let bad = Manifest {
+            snapshot_id: "s".into(),
+            created_unix: 0,
+            entries: vec![entry("a.txt", 2, Some("ZZZ".into()))],
+        };
+        assert!(!verify_manifest(&bad, &actual).is_clean());
+    }
+
+    #[test]
+    fn diff_one_sided_checksum_and_path_rules() {
+        let older = Manifest {
+            snapshot_id: "o".into(),
+            created_unix: 0,
+            entries: vec![entry("a", 2, Some(sha256_hex(b"hi")))],
+        };
+        let newer = Manifest {
+            snapshot_id: "n".into(),
+            created_unix: 0,
+            entries: vec![entry("a", 2, None)],
+        };
+        assert_eq!(
+            diff_manifests(&older, &newer).changed,
+            vec!["a".to_string()]
+        );
+        for bad in [".", "a/./b", "ab:c", "CON.txt", "a/b.", "a/b ", "nul"] {
+            assert!(!manifest_path_ok(bad), "{bad}");
+        }
+        assert!(manifest_path_ok("etc/hosts"));
+    }
+
+    #[test]
+    fn alias_duplicates_and_malformed_checksums_block() {
+        let m = Manifest {
+            snapshot_id: "s\u{1b}[31m".into(),
+            created_unix: 0,
+            entries: vec![
+                entry("Docs/A.txt", 2, Some("ZZZ".into())),
+                entry("docs\\a.txt", 2, Some("ZZZ".into())),
+                entry("cafe\u{301}.txt", 2, None),
+                entry("caf\u{e9}.txt", 2, None),
+            ],
+        };
+        assert_eq!(m.duplicate_paths().len(), 4, "{:?}", m.duplicate_paths());
+        assert_eq!(m.checksummed_entries(), 0);
+        assert_eq!(m.malformed_checksum_paths().len(), 2);
+        assert!(!diff_manifests(&m, &m).is_empty());
+        let plan = plan_restore(&m, None);
+        assert!(plan
+            .blockers
+            .iter()
+            .any(|b| b.contains("malformed checksum")));
+        assert!(!plan.snapshot_id.contains('\u{1b}'));
+        for bad in ["COM0", "com\u{b9}.txt", "CONIN$", "LPT0.log", "CLOCK$"] {
+            assert!(!manifest_path_ok(bad), "{bad}");
+        }
+        let empty = Manifest {
+            snapshot_id: "e".into(),
+            created_unix: 0,
+            entries: vec![],
+        };
+        assert!(plan_restore(&empty, None)
+            .blockers
+            .iter()
+            .any(|b| b.contains("empty")));
+        // Negative policy prunes nothing.
+        let now = 1_800_000_000;
+        let pts = vec![
+            point("old", Some(now - 400 * 86_400), SnapshotKind::Scheduled),
+            point("new", Some(now), SnapshotKind::Scheduled),
+        ];
+        let bad_policy = RetentionPolicy {
+            keep_last: 0,
+            keep_daily_days: -1,
+            keep_weekly_weeks: 0,
+        };
+        assert!(plan_retention(&pts, &bad_policy, now)
+            .iter()
+            .all(|d| d.keep));
     }
 }

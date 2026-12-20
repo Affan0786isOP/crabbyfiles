@@ -124,14 +124,14 @@ impl SourceStatus {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ItemAction {
-    /// Launch an app by catalog id (shell hookup pending).
+    /// Launch an app by catalog/installed id (host spawns).
     LaunchApp(String),
-    /// Open a file/folder path (shell hookup pending).
+    /// Open a file/folder path (host xdg-open).
     OpenPath(String),
-    /// Open a settings page by id (shell hookup pending).
+    /// Open a settings page by slug (host spawns crabby-shell).
     OpenSetting(String),
-    /// Run a named action; some are real inside the overlay
-    /// (theme, clear recents), the rest explain themselves.
+    /// Run a named action; theme/clear-recents are real inside
+    /// the overlay, system actions run via the host plan.
     RunAction(String),
     /// Copy text to the clipboard (real, via the platform).
     CopyText(String),
@@ -156,16 +156,32 @@ impl ItemAction {
         matches!(self, ItemAction::RunAction(id)
             if matches!(id.as_str(), "empty-trash" | "clear-recents" | "restart" | "shut-down"))
     }
-    /// Whether executing actually does the thing today, versus
-    /// honestly reporting the missing shell/OS hookup.
+    /// Whether executing does the thing today: in-library
+    /// (copy/theme/clear-recents) or via the overlay host
+    /// plan (launch/open/settings/system actions). Info rows
+    /// and unknown actions are not wired.
     pub fn is_wired(&self) -> bool {
         match self {
-            ItemAction::CopyText(_) => true,
+            ItemAction::CopyText(_)
+            | ItemAction::LaunchApp(_)
+            | ItemAction::OpenPath(_)
+            | ItemAction::OpenSetting(_) => true,
             ItemAction::RunAction(id) => matches!(
                 id.as_str(),
-                "theme-light" | "theme-dark" | "theme-glass" | "clear-recents"
+                "theme-light"
+                    | "theme-dark"
+                    | "theme-glass"
+                    | "clear-recents"
+                    | "lock-screen"
+                    | "sleep"
+                    | "restart"
+                    | "shut-down"
+                    | "empty-trash"
+                    | "screenshot"
+                    | "new-folder"
+                    | "open-terminal-here"
             ),
-            _ => false,
+            ItemAction::Info => false,
         }
     }
 }
@@ -814,6 +830,9 @@ const SCOPE_PREFIXES: &[(&str, Category)] = &[
     ("app:", Category::App),
     ("clip:", Category::Clipboard),
     ("calc:", Category::Calculator),
+    ("convert:", Category::Calculator),
+    ("units:", Category::Calculator),
+    ("unit:", Category::Calculator),
     ("set:", Category::Setting),
     ("act:", Category::Action),
 ];
@@ -851,11 +870,13 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
             // Calculator scope keeps the `=` marker so a bare
             // `calc:12` still answers (a bare number is
             // otherwise not treated as math).
-            let text = if *cat == Category::Calculator && !rest.starts_with('=') {
-                format!("={rest}")
-            } else {
-                rest.to_string()
-            };
+            let is_conversion_scope = matches!(*prefix, "convert:" | "units:" | "unit:");
+            let text =
+                if *cat == Category::Calculator && !is_conversion_scope && !rest.starts_with('=') {
+                    format!("={rest}")
+                } else {
+                    rest.to_string()
+                };
             return ParsedQuery {
                 text,
                 scope: Some(*cat),
@@ -1086,6 +1107,7 @@ impl Engine {
             // Calculator items are query-shaped; their id encodes
             // the expression so execute can rebuild them.
             .or_else(|| crate::providers::calculator_item_from_id(id))
+            .or_else(|| crate::providers::conversion_item_from_id(id))
     }
 }
 

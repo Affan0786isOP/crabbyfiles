@@ -227,6 +227,9 @@ dependencies = [
 [[package]]
 name = "crabby-auth"
 version = "0.2.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "crabby-backup"
@@ -586,6 +589,7 @@ dependencies = [
 name = "crabby-shell"
 version = "0.2.0"
 dependencies = [
+ "crabby-quicksettings",
  "crabby-suite-ui",
  "crabby-text",
  "crabby-wm",

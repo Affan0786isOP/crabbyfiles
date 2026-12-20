@@ -20,6 +20,19 @@ Honest limits:
 - Notifications carry at most 3 validated action buttons.
   Action ids are opaque identifiers the host dispatches —
   never shell commands, paths or URLs.
+- Tray: real StatusNotifierItem/Watcher over the session bus
+  (shared `crabby-quicksettings` transport; `CRABBY_SHELL_SNI=0`
+  disables). Icons render as initial tiles — IconPixmap decoding
+  is not done; click activates, right-click sends ContextMenu.
+- Accessibility/input settings are applied to Crabby's own
+  chrome (sticky/filter/mouse keys, dwell, pointer mapping,
+  contrast/text/cursor/focus presentation, colour filters,
+  magnifier, captions/announcer, on-screen keyboard) via
+  `src/a11y_input.rs`. Speech recognition/synthesis are external:
+  `crabby-shell voice-command` is the transcript dispatch surface.
+- Unity LauncherEntry signals drive taskbar badges/progress;
+  the DND schedule and Start pins/recommended persist in the
+  data dir and are honoured live.
 - The agent API (`src/agent.rs`) is a library facade with
   permissions, confirmation and audit — including separate
   `can_read_sensitive` and `can_screenshot` permissions, both

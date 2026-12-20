@@ -29,8 +29,8 @@
 //!    (so the view can move selection instead of leaving it
 //!    dangling). Nothing outside the affected subtrees is touched.
 //! 3. [`diff_snapshots`] — the polling fallback for platforms
-//!    without a native watcher (Windows/macOS until
-//!    ReadDirectoryChangesW/FSEvents land): diff two bounded
+//!    without a native watcher, and for native-watch failures:
+//!    diff two bounded
 //!    directory snapshots into the same [`Change`] vocabulary, so
 //!    the rest of the pipeline is identical. Honest limits:
 //!    polling sees net state only (a create+delete between polls

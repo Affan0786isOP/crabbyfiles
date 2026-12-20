@@ -749,7 +749,7 @@ impl Registry {
         let pinned = self.pinned.clone();
         self.usage.retain(|id, u| {
             pinned.iter().any(|p| p == id)
-                || (u.launches > 0 && now_unix - u.last_launched_unix <= max_age_secs)
+                || (u.launches > 0 && now_unix.saturating_sub(u.last_launched_unix) <= max_age_secs)
         });
         before - self.usage.len()
     }

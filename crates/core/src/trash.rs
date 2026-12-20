@@ -55,14 +55,14 @@ impl Trash {
     pub fn root(&self) -> &Path {
         &self.root
     }
-    fn files_dir(&self) -> PathBuf {
+    pub(crate) fn files_dir(&self) -> PathBuf {
         self.root.join("files")
     }
-    fn info_dir(&self) -> PathBuf {
+    pub(crate) fn info_dir(&self) -> PathBuf {
         self.root.join("info")
     }
 
-    fn ensure_dirs(&self) -> io::Result<()> {
+    pub(crate) fn ensure_dirs(&self) -> io::Result<()> {
         fs::create_dir_all(self.files_dir())?;
         fs::create_dir_all(self.info_dir())?;
         Ok(())
@@ -71,7 +71,7 @@ impl Trash {
     /// A trash name is a single bare file name, never a path: a
     /// crafted `../../x` (or `.`/`..`, or a name with a separator)
     /// must not let restore/delete/empty reach outside the trash.
-    fn validate_name(name: &str) -> io::Result<()> {
+    pub(crate) fn validate_name(name: &str) -> io::Result<()> {
         let path = Path::new(name);
         let ok = !name.is_empty()
             && name != "."
@@ -91,7 +91,7 @@ impl Trash {
         }
     }
 
-    fn occupied(path: &Path) -> bool {
+    pub(crate) fn occupied(path: &Path) -> bool {
         // symlink_metadata, not exists(): a broken symlink occupies
         // its name, and writing/moving through it would follow it.
         fs::symlink_metadata(path).is_ok()

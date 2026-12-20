@@ -147,7 +147,10 @@ pub fn init() -> Ps2Setup {
 /// with IF cleared (interrupt gate); bounded so a stuck controller
 /// cannot livelock the CPU in the handler.
 pub fn handle_irq() {
-    for _ in 0..16 {
+    // Drain until empty (bounded at ring capacity x4): with
+    // edge-triggered IRQ1, leaving bytes queued strands the
+    // keyboard with OBF asserted and no new edge.
+    for _ in 0..256 {
         if unsafe { inb(STATUS) } & 0x01 == 0 {
             break;
         }
@@ -162,6 +165,12 @@ pub fn handle_irq() {
 /// this (single-producer IRQ / single-consumer main ring).
 pub fn pop_scancode() -> Option<u8> {
     unsafe { (*core::ptr::addr_of_mut!(RING)).pop() }
+}
+
+/// Main-loop poll fallback: drain any bytes the IRQ path
+/// missed. Caller masks interrupts (same ring discipline).
+pub fn poll() {
+    handle_irq();
 }
 
 pub fn dropped_scancodes() -> u64 {

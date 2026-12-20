@@ -9,13 +9,19 @@
 //!
 //! Honest limits: suite apps/settings/system-actions are
 //! catalogs and OS installed apps are enumerated read-only
-//! (`installed_apps`: .desktop/.app/Start Menu, never executed);
-//! executing any of them explains the missing shell hookup
-//! instead of pretending, files are a bounded live scan of a home subset
+//! (`installed_apps`: .desktop/.app/Start Menu); executing any
+//! of them returns a validated `agent::HostPlan` that the
+//! overlay host spawns/opens (sibling/PATH program, gio launch,
+//! xdg-open, crabby-shell settings page, loginctl/systemctl
+//! system actions) and reports honestly when no program is
+//! installed, files are a bounded live scan of a home subset
 //! by default or the persistent CrabbyFiles index with
 //! operator/content search when opted in (`file_search`,
-//! `--index`/`--index-cache`; synchronous at open, no watcher
-//! yet), clipboard reads the real Crabby Clipboard store
+//! `--index`/`--index-cache`; synchronous at open), index
+//! maintenance executes through `index_executor::IndexHost`
+//! (native watcher per platform - inotify/ReadDirectoryChangesW/FSEvents - polling fallback, + armed next-run timer, ticked by the
+//! overlay loop; `--index-maintain` one-shot), clipboard
+//! reads the real Crabby Clipboard store
 //! when one is supplied (`--clipboard-store`, loaded once
 //! read-only, sensitive entries excluded) and is honestly
 //! not wired otherwise, the global-hotkey chord/overlay model
@@ -39,8 +45,8 @@ pub mod smart_folder;
 pub mod unit_convert;
 
 pub use agent::{
-    ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,
-    FederationView, ForgetPlanView, IndexMaintenanceView, ResultView, RootPlanView,
+    host_plan, ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,
+    FederationView, ForgetPlanView, HostPlan, IndexMaintenanceView, ResultView, RootPlanView,
     SmartFolderMatchView, SmartFolderView,
 };
 pub use explain::{
@@ -73,13 +79,14 @@ pub use model::{
     MAX_ITEM_TITLE_CHARS, MAX_QUERY_TOKENS, MAX_SEARCH_QUERY_CHARS,
 };
 pub use overlay::{
-    empty_state_message, hotkey_conflict, EscapeResult, HotkeyChord, OverlayState, ProviderHealth,
-    RecentQueries,
+    empty_state_message, hotkey_conflict, sanitize_query_text, EscapeResult, HotkeyChord,
+    OverlayState, ProviderHealth, RecentQueries, MAX_PROVIDERS, MAX_PROVIDER_LABEL_CHARS,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use providers::{
-    demo_providers, live_providers, live_providers_indexed, live_providers_indexed_with_clipboard,
-    live_providers_with_clipboard, ClipboardProvider, FilesProvider,
+    conversion_item, conversion_item_from_id, demo_providers, live_providers,
+    live_providers_indexed, live_providers_indexed_with_clipboard, live_providers_with_clipboard,
+    ClipboardProvider, FilesProvider, UnitConversionProvider,
 };
 pub use smart_folder::{
     evaluate_smart_folder, preset_smart_folders, smart_folder_from_text, smart_folder_to_text,

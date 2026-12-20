@@ -20,6 +20,7 @@ cargo run --manifest-path crates/crabby-clipboard/Cargo.toml
 cargo run --manifest-path crates/crabby-clipboard/Cargo.toml -- --demo
 cargo run --manifest-path crates/crabby-clipboard/Cargo.toml -- --store ~/clipboard.crabby
 cargo run --manifest-path crates/crabby-clipboard/Cargo.toml -- --theme glass --render out.png
+cargo run --manifest-path crates/crabby-clipboard/Cargo.toml -- --store ~/clipboard.crabby --census sql
 ```
 
 Capture/copy go through the platform clipboard
@@ -251,13 +252,73 @@ the read-gated `pipeline_preview` verb.
   add/pin/delete/clear/clear-sensitive behind permissions
   (+ confirmation for destructive actions), content-free
   stats, bounded audit with dedupe/eviction notes.
+- Leap-12 depth: `markdown` (safe Markdown<->HTML/plain,
+  outline/TOC, link audit), `cards` (vCard/iCalendar
+  parse/validate/render), `fuzzy` (typo-tolerant search +
+  suggestions), `handoff` (cross-device handoff planning:
+  channels, frames, resume, expiry), `schedule`
+  (retention scheduling: per-kind TTLs, grace, quiet
+  hours, pin review). Sensitive entries are refused or
+  excluded-and-uncounted in all of these; read-gated agent
+  verbs: `markdown_convert`, `card_summary`,
+  `fuzzy_search`, `handoff_plan`, `schedule_report`.
+- Leap-13 depth: `compress` (LZ77 + length-limited
+  Huffman container with stored fallback, CRC-checked,
+  history compression-potential report), `cronlite`
+  (five-field cron + aliases, L/W/# specials, UTC
+  projection, gap stats, collision scans), `transcribe`
+  (braille grade 1/2-subset with back-translation, Morse
+  with Farnsworth timing, NATO spelling, spoken form),
+  `dataquery` (JSON/YAML/TOML conversion plus
+  JSONPath-lite queries; YAML includes block scalars,
+  anchors/aliases with merge keys under an expansion
+  budget, and core tags, TOML includes multiline
+  strings). Sensitive entries are refused or
+  excluded-and-uncounted in all of these; read-gated
+  agent verbs: `compress_history`, `transcribe_entry`,
+  `data_query`.
+- Leap-14 depth: `tables` (HTML/RTF table+list
+  extraction), `imagemeta` (PNG/JPEG-EXIF metadata, pixel
+  stats), `smartpaste` (URL cleaning, reindent, wrap,
+  punctuation pipelines), `ranksearch` (BM25 with typo
+  expansion), `crdtmerge` (conflict-free history merge).
+  Agent verbs: `table_report`, `bm25_search`,
+  `smart_pipeline`.
+- Leap-15/16 depth: temporal rhythm/TF-IDF/containment/
+  encoding forensics/eviction simulation, and shell-lint,
+  link census, tagging rules, log mining, embedded-
+  payload forensics, date agenda. Agent verbs include
+  `rhythm_report`, `topic_report`, `shell_lint`,
+  `link_census`, `date_agenda`.
+- Leap-17..23 depth: forty report-only inventory
+  subsystems (numeric/identifier/network/geo/env/SQL;
+  patch/HTTP/JSON-schema/path/CSS; regex/manifest/ngram/
+  fence/shortcut; git-log/Docker/semver/SPDX/SVG/BibTeX;
+  QR/systemd/crontab/CSV/JSON-Schema-validation/email;
+  INI/Makefile/zone/GraphQL/Proto/Prometheus; OpenAPI/
+  Kubernetes/Terraform/nginx/PGN/subtitles). Nothing is
+  executed, fetched, applied or mutated; sensitive
+  entries are excluded before scanning and never
+  counted, secret-shaped values refuse whole inputs
+  where a subsystem reads values, and reports carry
+  counts/kinds/shapes only. All forty are wired into the
+  agent facade as read-gated `inventory_entry` /
+  `inventory_census` (plus `inventory_schema_entry` /
+  `inventory_schema_census`) returning content-free
+  summary lines / normalised censuses, and into the CLI
+  as `--census <kind>`.
+- `vault` ETH addresses: mixed-case addresses are
+  verified against the EIP-55 checksum (dependency-free
+  Keccak-256); a failed checksum is labelled, never
+  upgraded, and unchecksummed addresses stay shape-only.
 - `png` — dependency-free PNG writer for screenshot QA.
 
-- No localisation yet: the suite has no i18n framework to
-  plug into, so UI strings are English (kind labels, status
-  lines, accessible names). Store tokens are stable and
-  never localised. This is a shared-platform gap, not a
-  Clipboard-only one.
+- Localisation: window chrome ships in English, French,
+  German and Spanish (`--locale en|fr|de|es`, regional tags
+  accepted, unsupported explicit locale exits 2; native-
+  speaker review still owed). Entry content, status
+  messages, transform names and relative times stay as
+  written. Store tokens are stable and never localised.
 
 ## Tests
 

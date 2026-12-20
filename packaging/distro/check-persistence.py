@@ -13,6 +13,9 @@ With no argument, checks the design's shipped template line.
 (exactly '/ union'); each scope rejects the other's conf and
 mixed/multi-entry confs. Exit 1 with one line per problem.
 """
+import os
+import re
+import stat
 import sys
 
 TEMPLATE = "/home/crabby union\n"
@@ -26,17 +29,26 @@ def check(text, full_union=False):
     # twin (is_control covers DEL/C1; len() there is bytes).
     if len(text.encode()) > 4096:
         return ["conf is oversized (>4096 bytes)"]
-    if any((ord(c) < 32 or 127 <= ord(c) <= 159) and c not in "\n\t\r" for c in text):
-        return ["conf contains control characters"]
+    # ASCII whitespace only: live-boot splits on space/tab, so a
+    # NBSP/Unicode-space "separator" the checker accepted would
+    # be one malformed field to the consumer (false-ready).
+    # Bidi/zero-width/line-separator spoofing chars refuse too.
+    if any((ord(c) < 32 or 127 <= ord(c) <= 159) and c not in "\n\t\r"
+           or ord(c) in (0x2028, 0x2029, 0xfeff)
+           or 0x200b <= ord(c) <= 0x200f
+           or 0x202a <= ord(c) <= 0x202e
+           or 0x2066 <= ord(c) <= 0x2069
+           or (c.isspace() and c not in " \t\r\n") for c in text):
+        return ["conf contains control or non-ASCII whitespace characters"]
     entries = []
-    for lineno, raw in enumerate(text.splitlines(), 1):
+    for lineno, raw in enumerate(text.split("\n"), 1):
         if len(raw.encode()) > 256:
             problems.append(f"line {lineno}: oversized line")
             continue
-        line = raw.strip()
+        line = raw.strip(" \t\r")
         if not line or line.startswith("#"):
             continue
-        parts = line.split()
+        parts = re.split(r"[ \t]+", line)
         if len(parts) != 2:
             problems.append(
                 f"line {lineno}: expected '<path> <option>', got {raw!r}")
@@ -93,11 +105,32 @@ def main():
         return 2
     if paths:
         source = paths[0]
+        # Bounded, non-regular-refusing read: O_NONBLOCK + fstat
+        # so a fifo conf refuses instead of hanging the checker
+        # on open; symlinks refuse too (the conf checked must be
+        # the conf spelled). One byte past the limit proves
+        # oversize without loading an unbounded file.
+        if os.path.islink(source):
+            print(f"FAIL: refusing symlinked conf: {source}")
+            return 1
         try:
-            with open(source, "rb") as handle:
-                # One byte past the limit proves oversize without
-                # reading an unbounded file into memory.
-                data = handle.read(4097)
+            fd = os.open(source, os.O_RDONLY
+                         | getattr(os, "O_NONBLOCK", 0)
+                         | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    print(f"FAIL: refusing non-regular conf: {source}")
+                    return 1
+                chunks, total = [], 0
+                while total < 4097:
+                    chunk = os.read(fd, 4097 - total)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                data = b"".join(chunks)
+            finally:
+                os.close(fd)
         except OSError as error:
             print(f"FAIL: cannot read {source}: {error.strerror or error}")
             return 1

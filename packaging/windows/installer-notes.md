@@ -37,7 +37,16 @@ release asset must have a matching line in the release
    `pwsh packaging/windows/build-installer.ps1` (locates ISCC,
    preflights every catalog exe + DLL, prints the SHA-256), or
    directly `ISCC.exe packaging\windows\crabbyfiles.iss`.
-   Output: `dist\crabbyfiles-<version>-setup.exe`.
+   Output: `dist\crabbyfiles-<version>-setup.exe`. The direct
+   ISCC route refuses (preprocessor `#ifexist`/`#error` in the
+   `.iss`) while `target\release\.crabby-stub-binaries` exists,
+   so stub binaries left by a CI-style stub build cannot be
+   compiled into a publishable-looking installer by accident;
+   only `build-installer.ps1 -StubBinaries` passes the
+   `AllowStubBinaries` define that lifts the guard. The
+   installer requires Windows 10 1809 / build 17763 or newer
+   (`MinVersion=10.0.17763`) and its welcome page states the
+   build is unsigned.
 
 CI (`.github/workflows/packaging.yml`): the `windows-installer`
 job compiles the `.iss` with ISCC against stub binaries (a copied
@@ -77,13 +86,22 @@ still a human release step).
   the suite exes yet (same TODO as the core exe icon), so shortcuts
   show each exe's default icon until that lands.
 - Desktop icon opt-in (core only).
+- Optional, opt-in, per-user file associations (`fileassoc` task,
+  unchecked by default): each selected suite app is listed in
+  Explorer "Open with" (OpenWithProgids) and Settings > Default
+  apps (Capabilities registration) for the file types / URL
+  schemes its catalog row claims. It never changes an existing
+  default handler; uninstall removes the registrations.
 - Optional, opt-in, per-user folder context-menu entry
   ("Open with CrabbyFiles"). It does **not** replace Explorer as the
   default shell. The default folder handler and the full context-menu set
   are opt-in inside the app (Settings -> System) or via
   `crabbyfiles --register-shell`; see `docs/SHELL_INTEGRATION.md`.
-  The app itself is runtime-tested on real Windows 11 hardware;
-  shell-integration registration still needs a confirmation pass.
+  The app has not yet been run on real Windows hardware by us:
+  Windows evidence so far is CI (stub-binary installer smoke
+  and hosted-runner builds), so real Windows 10/11 install,
+  launch, and shell-integration registration all still need a
+  confirmation pass (see the blockers list below).
 - The DLL is installed beside the exe with `restartreplace`
   (Explorer may have it loaded during an upgrade), but handler
   registration is **not** done by the installer: it stays opt-in
@@ -117,7 +135,7 @@ installer and the portable exe. Release notes must say so plainly
 and tell users to verify before choosing "More info → Run anyway":
 
 ```powershell
-Get-FileHash .\crabbyfiles-windows-x86_64.zip -Algorithm SHA256
+Get-FileHash .\crabbyfiles-0.2.0-windows-x64.zip -Algorithm SHA256
 ```
 
 The hash must match that file's line in `SHA256SUMS.txt` on the
@@ -197,7 +215,7 @@ crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /COMPON
 Per-user by default (no admin); `/CURRENTUSER` / `/ALLUSERS`
 force the scope (`PrivilegesRequiredOverridesAllowed=dialog
 commandline`), `/DIR="C:\path"` overrides the install dir, and
-optional tasks are `/TASKS="desktopicon,folderassoc"` (both
+optional tasks are `/TASKS="desktopicon,folderassoc,fileassoc"` (all
 unchecked by default, including in silent installs; the shell
 component likewise never installs unless named in `/COMPONENTS`).
 Component names are the catalog ids from `packaging/suite-apps.tsv`

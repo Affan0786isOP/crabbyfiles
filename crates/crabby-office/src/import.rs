@@ -36,7 +36,12 @@ use std::path::Path;
 
 use crabby_core::archive::{list_zip, read_zip_entry, ArchiveError, ZipEntry};
 
-use crate::sheet::{format_number, AutoFilter, Cell, CellAddr, CellFormat, NumFmt, Sheet};
+use crate::sheet::{
+    cf_icon_count, format_number, recalc_workbook, AutoFilter, Cell, CellAddr, CellFormat, CfKind,
+    CfOp, CfRule, CfStyle, CfTextOp, CfThreshold, CfThresholdKind, ColourFilter, ColumnFilter,
+    CustomCriterion, DvErrorStyle, DvKind, DvRule, DynamicFilter, DynamicFilterKind, FilterOp,
+    NumFmt, Sheet, TopFilter, CF_TIME_PERIODS,
+};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, Slide, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{
     Align, Block, CharStyle, Document, ListKind, ParaStyle, Paragraph, Run, Table,
@@ -1660,6 +1665,11 @@ struct XlsxStyles {
     /// cellXfs entries resolved to Crabby cell formats, plus a
     /// flag for date/time number formats (serial conversion).
     formats: Vec<(CellFormat, bool)>,
+    /// Differential formats (`<dxfs>`): the conditional-
+    /// formatting style plus the colour-filter reading
+    /// ((colour, is_font); `None` when the dxf carries no
+    /// colour a colour filter can use).
+    dxfs: Vec<(CfStyle, Option<(Option<u32>, bool)>)>,
 }
 
 fn builtin_num_fmt(id: i64) -> (NumFmt, bool) {
@@ -1726,6 +1736,7 @@ fn custom_num_fmt(code: &str) -> (NumFmt, bool) {
 fn xlsx_styles(pkg: &Package) -> Result<XlsxStyles> {
     let mut out = XlsxStyles {
         formats: Vec::new(),
+        dxfs: Vec::new(),
     };
     let Some(root) = pkg.xml("xl/styles.xml")? else {
         return Ok(out);
@@ -1796,7 +1807,56 @@ fn xlsx_styles(pkg: &Package) -> Result<XlsxStyles> {
             ));
         }
     }
+    // Differential formats (colour filters Leap-18,
+    // conditional formatting Leap-20): font bold/italic/
+    // colour, fill bgColor/fgColor (Excel writes the dxf
+    // fill in bgColor), plus the explicit no-fill/automatic
+    // sentinel a colour filter needs.
+    if let Some(dxfs) = root.child("dxfs") {
+        for dxf in dxfs.children_named("dxf").take(10_000) {
+            let font = dxf.child("font");
+            let font_colour = font
+                .and_then(|f| f.child("color"))
+                .and_then(|c| c.attr("rgb"))
+                .and_then(parse_color);
+            let pattern = dxf.child("fill").and_then(|f| f.child("patternFill"));
+            let fill_colour = pattern
+                .and_then(|pf| pf.child("bgColor").or_else(|| pf.child("fgColor")))
+                .and_then(|c| c.attr("rgb"))
+                .and_then(parse_color);
+            let style = CfStyle {
+                fill: fill_colour,
+                ink: font_colour,
+                bold: font.and_then(|f| f.child("b")).map(|b| on_off(Some(b))),
+                italic: font.and_then(|f| f.child("i")).map(|i| on_off(Some(i))),
+            };
+            let colour = match (font_colour, fill_colour) {
+                (Some(c), _) => Some((Some(c), true)),
+                (None, Some(c)) => Some((Some(c), false)),
+                (None, None) => {
+                    let no_fill = pattern.and_then(|pf| pf.attr("patternType")) == Some("none");
+                    let auto_font = font.and_then(|f| f.child("color")).is_some();
+                    if no_fill {
+                        Some((None, false))
+                    } else if auto_font {
+                        Some((None, true))
+                    } else {
+                        None
+                    }
+                }
+            };
+            out.dxfs.push((style, colour));
+        }
+    }
     Ok(out)
+}
+
+/// One `<cfvo>` threshold element (Leap-21 visual CF).
+fn parse_cfvo(el: &Xml) -> Option<CfThreshold> {
+    let kind = CfThresholdKind::from_token(el.attr("type")?)?;
+    let value = el.attr("val").map(str::to_string);
+    let threshold = CfThreshold { kind, value };
+    threshold.is_valid().then_some(threshold)
 }
 
 /// Excel serial date to ISO text. Handles the 1900 leap-year
@@ -2055,8 +2115,9 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
             )),
         }
     }
+    // Cross-sheet formulas resolve against the whole workbook.
+    recalc_workbook(&mut sheets);
     for sheet in &mut sheets {
-        sheet.recalc();
         sheet.dirty = false;
     }
     let active = active.min(sheets.len() - 1);
@@ -2109,11 +2170,6 @@ fn xlsx_sheet(
     total_cells: &mut usize,
 ) -> Result<Sheet> {
     for (local, label) in [
-        (
-            "conditionalFormatting",
-            "conditional formatting not imported",
-        ),
-        ("dataValidations", "data validation not imported"),
         ("hyperlinks", "cell hyperlinks not imported (values kept)"),
         ("drawing", "drawings/charts on sheets not imported"),
         (
@@ -2359,8 +2415,12 @@ fn xlsx_sheet(
             }
         }
     }
-    // AutoFilter: checkbox criteria only; custom/top10/dynamic
-    // filters are reported, not faked.
+    // AutoFilter: checkbox criteria, comparison/custom
+    // criteria (Leap-17) and top10/dynamic/colour filters
+    // (Leap-18). Dynamic date kinds keep Excel's computed
+    // val/maxVal bounds (the model has no clock to
+    // re-anchor "today" with); unknown forms are reported,
+    // not faked.
     if let Some(af) = root.child("autoFilter") {
         let range = af.attr("ref").and_then(|r| {
             let (a, b) = r.split_once(':')?;
@@ -2380,12 +2440,96 @@ fn xlsx_sheet(
                     unsupported = true;
                     continue;
                 };
-                if fc.child("customFilters").is_some()
-                    || fc.child("top10").is_some()
-                    || fc.child("dynamicFilter").is_some()
-                    || fc.child("colorFilter").is_some()
-                {
-                    unsupported = true;
+                if let Some(top10) = fc.child("top10") {
+                    let count = top10
+                        .attr("val")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v >= 1.0)
+                        .map(|v| v as u32);
+                    let percent = matches!(top10.attr("percent"), Some("1") | Some("true"));
+                    let bottom = matches!(top10.attr("top"), Some("0") | Some("false"));
+                    match count.and_then(|c| TopFilter::new(c, percent, bottom)) {
+                        Some(top) => {
+                            filter
+                                .criteria
+                                .insert(lo.col + col_id, ColumnFilter::top(top));
+                        }
+                        None => unsupported = true,
+                    }
+                    continue;
+                }
+                if let Some(color) = fc.child("colorFilter") {
+                    let dxf = color
+                        .attr("dxfId")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .and_then(|i| styles.dxfs.get(i).copied())
+                        .and_then(|(_, colour)| colour);
+                    match dxf {
+                        Some((colour, dxf_font)) => {
+                            // cellColor="0" means font colour;
+                            // absent/1 means cell (fill)
+                            // colour. The dxf itself says which
+                            // it carries; cellColor wins when
+                            // explicit.
+                            let font = match color.attr("cellColor") {
+                                Some("0") | Some("false") => true,
+                                Some("1") | Some("true") => false,
+                                _ => dxf_font,
+                            };
+                            filter.criteria.insert(
+                                lo.col + col_id,
+                                ColumnFilter::colour(ColourFilter { colour, font }),
+                            );
+                        }
+                        None => unsupported = true,
+                    }
+                    continue;
+                }
+                if let Some(dynamic) = fc.child("dynamicFilter") {
+                    let kind = dynamic
+                        .attr("type")
+                        .and_then(DynamicFilterKind::from_xlsx_type);
+                    let val = dynamic
+                        .attr("val")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite());
+                    let max_val = dynamic
+                        .attr("maxVal")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite());
+                    match kind {
+                        Some(kind) if !kind.needs_reference() || val.is_some() => {
+                            filter.criteria.insert(
+                                lo.col + col_id,
+                                ColumnFilter::dynamic(DynamicFilter {
+                                    kind,
+                                    reference_serial: None,
+                                    val,
+                                    max_val,
+                                }),
+                            );
+                        }
+                        _ => unsupported = true,
+                    }
+                    continue;
+                }
+                if let Some(custom) = fc.child("customFilters") {
+                    let mut criteria = Vec::new();
+                    for c in custom.children_named("customFilter").take(8) {
+                        match (c.attr("operator"), c.attr("val")) {
+                            (Some(op), Some(val)) => match CustomCriterion::from_xlsx(op, val) {
+                                Some(crit) => criteria.push(crit),
+                                None => unsupported = true,
+                            },
+                            _ => unsupported = true,
+                        }
+                    }
+                    if !criteria.is_empty() {
+                        let and = custom.attr("and") == Some("1");
+                        filter
+                            .criteria
+                            .insert(lo.col + col_id, ColumnFilter::custom(criteria, and));
+                    }
                     continue;
                 }
                 if let Some(filters) = fc.child("filters") {
@@ -2395,13 +2539,382 @@ fn xlsx_sheet(
                         .take(10_000)
                         .collect();
                     let blanks = filters.attr("blank") == Some("1");
-                    filter.criteria.insert(lo.col + col_id, (allowed, blanks));
+                    filter
+                        .criteria
+                        .insert(lo.col + col_id, ColumnFilter::values(allowed, blanks));
                 }
             }
             if unsupported {
-                w.push("some AutoFilter criteria (custom/top-10/dynamic) were not imported");
+                w.push("some AutoFilter criteria were not imported");
             }
             sheet.set_filter(filter);
+        }
+    }
+
+    // Conditional formatting (Leap-20, visual/time Leap-21):
+    // cellIs, text, duplicate/unique, top10, above/below-
+    // average, expression, colour scales, data bars, icon
+    // sets and time-period rules, priority-ordered. Other
+    // rule types are reported, not approximated. Imported
+    // time-period rules carry no anchor (Excel evaluates
+    // against today; this model has no clock) and match
+    // nothing until re-anchored in the UI.
+    {
+        let mut rules: Vec<(i64, CfRule)> = Vec::new();
+        let mut unsupported: Vec<String> = Vec::new();
+        for cf in root.children_named("conditionalFormatting") {
+            let Some(sqref) = cf.attr("sqref") else {
+                continue;
+            };
+            let ranges: Vec<(CellAddr, CellAddr)> = sqref
+                .split_whitespace()
+                .filter_map(|part| {
+                    let (a, b) = match part.split_once(':') {
+                        Some((a, b)) => (CellAddr::parse(a)?, CellAddr::parse(b)?),
+                        None => {
+                            let a = CellAddr::parse(part)?;
+                            (a, a)
+                        }
+                    };
+                    Some((
+                        CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+                        CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+                    ))
+                })
+                .collect();
+            if ranges.is_empty() {
+                unsupported.push("conditional formatting with an unreadable range".into());
+                continue;
+            }
+            for rule_el in cf.children_named("cfRule") {
+                let priority = attr_i64(rule_el, "priority").unwrap_or(i64::MAX);
+                let style = rule_el
+                    .attr("dxfId")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .and_then(|i| styles.dxfs.get(i).copied())
+                    .map(|(style, _)| style)
+                    .unwrap_or_default();
+                let stop_if_true = matches!(rule_el.attr("stopIfTrue"), Some("1") | Some("true"));
+                let formulas: Vec<String> = rule_el
+                    .children_named("formula")
+                    .map(|f| {
+                        let text = f.text_all();
+                        let text = text.trim().trim_start_matches('=');
+                        normalize_xlsx_formula(text).unwrap_or_else(|| text.to_string())
+                    })
+                    .collect();
+                let kind = match rule_el.attr("type").unwrap_or_default() {
+                    "cellIs" => rule_el
+                        .attr("operator")
+                        .and_then(CfOp::from_token)
+                        .and_then(|op| {
+                            formulas.first().map(|value| CfKind::CellIs {
+                                op,
+                                value: value.clone(),
+                                value2: formulas.get(1).cloned(),
+                            })
+                        }),
+                    "containsText" => {
+                        rule_el
+                            .attr("operator")
+                            .and_then(CfTextOp::from_token)
+                            .map(|op| CfKind::Text {
+                                op,
+                                text: rule_el.attr("text").unwrap_or_default().to_string(),
+                            })
+                    }
+                    "duplicateValues" => Some(CfKind::Duplicate { unique: false }),
+                    "uniqueValues" => Some(CfKind::Duplicate { unique: true }),
+                    "top10" => {
+                        let count = attr_i64(rule_el, "rank")
+                            .filter(|v| *v >= 1)
+                            .map(|v| v as u32);
+                        let percent = matches!(rule_el.attr("percent"), Some("1") | Some("true"));
+                        let bottom = matches!(rule_el.attr("bottom"), Some("1") | Some("true"));
+                        count
+                            .filter(|c| TopFilter::new(*c, percent, bottom).is_some())
+                            .map(|count| CfKind::Top {
+                                count,
+                                percent,
+                                bottom,
+                            })
+                    }
+                    "aboveAverage" => Some(CfKind::AboveAverage {
+                        below: matches!(rule_el.attr("aboveAverage"), Some("0") | Some("false")),
+                        equal: matches!(rule_el.attr("equalAverage"), Some("1") | Some("true")),
+                    }),
+                    "expression" => formulas
+                        .first()
+                        .filter(|f| !f.is_empty())
+                        .map(|f| CfKind::Formula(f.clone())),
+                    "colorScale" => (|| {
+                        let el = rule_el.child("colorScale")?;
+                        let thresholds: Vec<CfThreshold> = el
+                            .children_named("cfvo")
+                            .map(parse_cfvo)
+                            .collect::<Option<Vec<_>>>()?;
+                        let colours: Vec<u32> = el
+                            .children_named("color")
+                            .map(|c| c.attr("rgb").and_then(parse_color))
+                            .collect::<Option<Vec<_>>>()?;
+                        if thresholds.len() != colours.len() || !(2..=3).contains(&thresholds.len())
+                        {
+                            return None;
+                        }
+                        Some(CfKind::ColorScale {
+                            stops: thresholds.into_iter().zip(colours).collect(),
+                        })
+                    })(),
+                    "dataBar" => (|| {
+                        let el = rule_el.child("dataBar")?;
+                        let thresholds: Vec<CfThreshold> = el
+                            .children_named("cfvo")
+                            .map(parse_cfvo)
+                            .collect::<Option<Vec<_>>>()?;
+                        if thresholds.len() != 2 {
+                            return None;
+                        }
+                        let colour = el
+                            .child("color")
+                            .and_then(|c| c.attr("rgb"))
+                            .and_then(parse_color)?;
+                        let mut it = thresholds.into_iter();
+                        Some(CfKind::DataBar {
+                            min: it.next()?,
+                            max: it.next()?,
+                            colour,
+                            show_value: !matches!(el.attr("showValue"), Some("0") | Some("false")),
+                        })
+                    })(),
+                    "iconSet" => (|| {
+                        let el = rule_el.child("iconSet")?;
+                        let set = el.attr("iconSet").unwrap_or("3TrafficLights1").to_string();
+                        let count = cf_icon_count(&set)?;
+                        let thresholds: Vec<CfThreshold> = el
+                            .children_named("cfvo")
+                            .map(parse_cfvo)
+                            .collect::<Option<Vec<_>>>()?;
+                        if thresholds.len() != count {
+                            return None;
+                        }
+                        Some(CfKind::IconSet {
+                            set,
+                            thresholds,
+                            reverse: matches!(el.attr("reverse"), Some("1") | Some("true")),
+                            show_value: !matches!(el.attr("showValue"), Some("0") | Some("false")),
+                        })
+                    })(),
+                    "timePeriod" => rule_el
+                        .attr("timePeriod")
+                        .filter(|period| CF_TIME_PERIODS.contains(period))
+                        .map(|period| CfKind::TimePeriod {
+                            period: period.to_string(),
+                            reference_serial: None,
+                        }),
+                    other => {
+                        unsupported.push(format!(
+                            "conditional formatting rule type {other:?} not imported"
+                        ));
+                        None
+                    }
+                };
+                let Some(kind) = kind else {
+                    if rule_el.attr("type").is_some_and(|t| {
+                        matches!(
+                            t,
+                            "cellIs"
+                                | "containsText"
+                                | "duplicateValues"
+                                | "uniqueValues"
+                                | "top10"
+                                | "aboveAverage"
+                                | "expression"
+                        )
+                    }) {
+                        unsupported
+                            .push("a conditional formatting rule was malformed and skipped".into());
+                    }
+                    continue;
+                };
+                for (lo, hi) in &ranges {
+                    rules.push((
+                        priority,
+                        CfRule {
+                            lo: *lo,
+                            hi: *hi,
+                            kind: kind.clone(),
+                            style,
+                            stop_if_true,
+                        },
+                    ));
+                }
+            }
+        }
+        rules.sort_by_key(|(priority, _)| *priority);
+        let mut dropped = false;
+        for (_, rule) in rules {
+            if !sheet.add_cf_rule_quiet(rule) {
+                dropped = true;
+            }
+        }
+        if dropped {
+            unsupported
+                .push("conditional formatting rules past the model caps were skipped".into());
+        }
+        for warning in unsupported {
+            w.push(warning);
+        }
+    }
+
+    // Data validation (Leap-22): whole/decimal/date/time/
+    // textLength/list/custom rules with error/prompt text.
+    // OOXML showDropDown is inverted (1 = hide); flip it.
+    // Cross-sheet list sources and `any` rules are reported,
+    // not approximated.
+    if let Some(validations) = root.child("dataValidations") {
+        let mut unsupported: Vec<String> = Vec::new();
+        for el in validations.children_named("dataValidation") {
+            let Some(sqref) = el.attr("sqref") else {
+                continue;
+            };
+            let ranges: Vec<(CellAddr, CellAddr)> = sqref
+                .split_whitespace()
+                .filter_map(|part| {
+                    let (a, b) = match part.split_once(':') {
+                        Some((a, b)) => (CellAddr::parse(a)?, CellAddr::parse(b)?),
+                        None => {
+                            let a = CellAddr::parse(part)?;
+                            (a, a)
+                        }
+                    };
+                    Some((
+                        CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+                        CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+                    ))
+                })
+                .collect();
+            if ranges.is_empty() {
+                unsupported.push("data validation with an unreadable range".into());
+                continue;
+            }
+            let formula = |name: &str| -> Option<String> {
+                el.child(name).map(|f| {
+                    let text = f.text_all();
+                    let text = text.trim().trim_start_matches('=');
+                    normalize_xlsx_formula(text).unwrap_or_else(|| text.to_string())
+                })
+            };
+            let formula1 = formula("formula1").unwrap_or_default();
+            let formula2 = formula("formula2");
+            let op = el
+                .attr("operator")
+                .and_then(CfOp::from_token)
+                .unwrap_or(CfOp::Between);
+            let kind = match el.attr("type").unwrap_or("none") {
+                "whole" => Some(DvKind::Whole {
+                    op,
+                    formula1,
+                    formula2,
+                }),
+                "decimal" => Some(DvKind::Decimal {
+                    op,
+                    formula1,
+                    formula2,
+                }),
+                "date" => Some(DvKind::Date {
+                    op,
+                    formula1,
+                    formula2,
+                }),
+                "time" => Some(DvKind::Time {
+                    op,
+                    formula1,
+                    formula2,
+                }),
+                "textLength" => Some(DvKind::TextLength {
+                    op,
+                    formula1,
+                    formula2,
+                }),
+                "custom" => Some(DvKind::Custom { formula: formula1 }),
+                "list" => {
+                    let f = formula1.trim();
+                    if let Some(quoted) = f.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+                        let items: Vec<String> = quoted
+                            .split(',')
+                            .map(|i| i.trim().to_string())
+                            .filter(|i| !i.is_empty())
+                            .collect();
+                        (!items.is_empty()).then_some(DvKind::List { items })
+                    } else {
+                        // Range source, optionally sheet-qualified.
+                        let range_part = match f.rsplit_once('!') {
+                            Some((sheet_part, rest)) => {
+                                let sheet_name = sheet_part.trim_matches('\'').replace("''", "'");
+                                if sheet_name == sheet.name {
+                                    Some(rest)
+                                } else {
+                                    unsupported.push(format!(
+                                        "data validation list source on sheet {sheet_name:?} not imported (cross-sheet lists are not modelled)"
+                                    ));
+                                    None
+                                }
+                            }
+                            None => Some(f),
+                        };
+                        range_part.and_then(|rest| {
+                            let (a, b) = match rest.split_once(':') {
+                                Some((a, b)) => (CellAddr::parse(a)?, CellAddr::parse(b)?),
+                                None => {
+                                    let a = CellAddr::parse(rest)?;
+                                    (a, a)
+                                }
+                            };
+                            Some(DvKind::ListRange {
+                                lo: CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+                                hi: CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+                            })
+                        })
+                    }
+                }
+                "none" => None,
+                other => {
+                    unsupported.push(format!("data validation type {other:?} not imported"));
+                    None
+                }
+            };
+            let Some(kind) = kind else { continue };
+            let flag = |name: &str, default: bool| match el.attr(name) {
+                Some("1") | Some("true") => true,
+                Some("0") | Some("false") => false,
+                _ => default,
+            };
+            for (lo, hi) in &ranges {
+                let rule = DvRule {
+                    lo: *lo,
+                    hi: *hi,
+                    kind: kind.clone(),
+                    allow_blank: flag("allowBlank", false),
+                    show_dropdown: !flag("showDropDown", false),
+                    error_style: el
+                        .attr("errorStyle")
+                        .and_then(DvErrorStyle::from_token)
+                        .unwrap_or_default(),
+                    show_error: flag("showErrorMessage", true),
+                    error_title: el.attr("errorTitle").unwrap_or_default().to_string(),
+                    error_message: el.attr("error").unwrap_or_default().to_string(),
+                    show_prompt: flag("showInputMessage", false),
+                    prompt_title: el.attr("promptTitle").unwrap_or_default().to_string(),
+                    prompt_message: el.attr("prompt").unwrap_or_default().to_string(),
+                };
+                if !sheet.add_dv_rule_quiet(rule) {
+                    unsupported
+                        .push("a data validation rule past the model caps was skipped".into());
+                }
+            }
+        }
+        for warning in unsupported {
+            w.push(warning);
         }
     }
     sheet.recalc();
@@ -2483,6 +2996,32 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "VAR.S",
                     "VAR.P",
                     "FORECAST.LINEAR",
+                    "SWITCH",
+                    "XOR",
+                    "CEILING.MATH",
+                    "FLOOR.MATH",
+                    "ISFORMULA",
+                    "FORMULATEXT",
+                    "CONCAT",
+                    // Leap-25 dynamic-array family (SORT etc.
+                    // arrive as _xlfn._xlws.*, stripped above).
+                    "SORT",
+                    "SORTBY",
+                    "UNIQUE",
+                    "FILTER",
+                    "SEQUENCE",
+                    "TAKE",
+                    "DROP",
+                    "HSTACK",
+                    "VSTACK",
+                    "TOCOL",
+                    "TOROW",
+                    "WRAPROWS",
+                    "WRAPCOLS",
+                    "EXPAND",
+                    "CHOOSECOLS",
+                    "CHOOSEROWS",
+                    "TEXTSPLIT",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -2973,6 +3512,9 @@ struct OdfStyle {
     /// Property attributes by local name, merged across the
     /// style's `*-properties` children.
     props: HashMap<String, String>,
+    /// Leap-24 `style:map` conditions: (condition, applied
+    /// style name, base cell address).
+    maps: Vec<(String, String, String)>,
 }
 
 #[derive(Default)]
@@ -3001,11 +3543,26 @@ impl OdfStyles {
                             parent: el.attr("parent-style-name").map(|s| s.to_string()),
                             data_style: el.attr("data-style-name").map(|s| s.to_string()),
                             props: HashMap::new(),
+                            maps: Vec::new(),
                         };
                         for props_el in el.elements() {
                             if props_el.local().ends_with("-properties") {
                                 for (n, v) in &props_el.attrs {
                                     style.props.insert(local_name(n).to_string(), v.clone());
+                                }
+                            } else if props_el.local() == "map" {
+                                if let (Some(condition), Some(apply)) = (
+                                    props_el.attr("condition"),
+                                    props_el.attr("apply-style-name"),
+                                ) {
+                                    style.maps.push((
+                                        condition.to_string(),
+                                        apply.to_string(),
+                                        props_el
+                                            .attr("base-cell-address")
+                                            .unwrap_or("")
+                                            .to_string(),
+                                    ));
                                 }
                             }
                         }
@@ -3103,6 +3660,27 @@ impl OdfStyles {
             current = style.parent.as_deref();
         }
         None
+    }
+
+    /// style:map conditions on a style (Leap-24), walking the
+    /// parent chain like `prop`.
+    fn maps(&self, style_name: Option<&str>) -> Vec<(String, String, String)> {
+        let mut current = style_name;
+        let mut guard = 0;
+        while let Some(name) = current {
+            guard += 1;
+            if guard > 32 {
+                return Vec::new();
+            }
+            let Some(style) = self.styles.get(name) else {
+                return Vec::new();
+            };
+            if !style.maps.is_empty() {
+                return style.maps.clone();
+            }
+            current = style.parent.as_deref();
+        }
+        Vec::new()
     }
 
     fn char_style(&self, style_name: Option<&str>, base: CharStyle) -> CharStyle {
@@ -3473,9 +4051,11 @@ fn import_odt(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<Do
 
 /// Convert an ODF `table:formula` (`of:=SUM([.A1:.A3])`,
 /// `oooc:=A1+B1`) to a Crabby formula, or `None` when it uses
-/// constructs the evaluator cannot run (external references,
-/// cross-sheet refs, array constants...). Callers then keep
-/// the cached cell value and warn.
+/// constructs the evaluator cannot run (external references
+/// ...). Array constants convert (`{1|2;3|4}` OpenFormula to
+/// `{1,2;3,4}`); cross-sheet refs convert to
+/// `Sheet!A1` form (Leap-23). Callers keep the cached cell
+/// value and warn on `None`.
 fn odf_formula_to_crabby(formula: &str) -> Option<String> {
     // Strip the namespace prefix: of:, oooc:, m:, com.sun.star...
     let body = match formula.split_once(":=") {
@@ -3483,9 +4063,11 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
         None => formula.strip_prefix('=')?,
     };
     let mut out = String::new();
-    let mut sheet_qualifier = false;
     let chars: Vec<char> = body.chars().collect();
     let mut i = 0;
+    // Inside `{...}`: `|` is the column separator and `;` the
+    // row separator (outside, `;` separates arguments).
+    let mut array_depth = 0usize;
     while i < chars.len() {
         match chars[i] {
             '"' => {
@@ -3501,6 +4083,7 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     i += 1;
                 }
             }
+            '[' if array_depth > 0 => return None, // no refs in a constant
             '[' => {
                 // Bracketed reference: [.A1], [$Sheet1.$A$1],
                 // [.A1:.A3], ['My Sheet'.A1]...
@@ -3511,7 +4094,29 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                 i = end + 1;
             }
             ';' => {
+                out.push(if array_depth > 0 { ';' } else { ',' });
+                i += 1;
+            }
+            '|' if array_depth > 0 => {
                 out.push(',');
+                i += 1;
+            }
+            '|' => return None,
+            ',' if array_depth > 0 => return None,
+            '{' => {
+                if array_depth > 0 {
+                    return None; // nested array constant
+                }
+                array_depth += 1;
+                out.push('{');
+                i += 1;
+            }
+            '}' => {
+                if array_depth == 0 {
+                    return None;
+                }
+                array_depth -= 1;
+                out.push('}');
                 i += 1;
             }
             c if c.is_ascii_alphabetic() => {
@@ -3526,6 +4131,17 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     i += 1;
                 }
                 let ident: String = chars[start..i].iter().collect();
+                if array_depth > 0
+                    && (ident.eq_ignore_ascii_case("TRUE") || ident.eq_ignore_ascii_case("FALSE"))
+                    && chars.get(i) == Some(&'(')
+                    && chars.get(i + 1) == Some(&')')
+                {
+                    // A boolean constant, however the writer
+                    // spelled it; Crabby constants are bare.
+                    out.push_str(&ident.to_ascii_uppercase());
+                    i += 2;
+                    continue;
+                }
                 // Implemented COM.MICROSOFT.* spellings map
                 // back to the bare Crabby name; anything else
                 // copies verbatim (and keeps its cached value
@@ -3548,6 +4164,23 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "VAR.S",
                     "VAR.P",
                     "FORECAST.LINEAR",
+                    "SORT",
+                    "SORTBY",
+                    "UNIQUE",
+                    "FILTER",
+                    "SEQUENCE",
+                    "TAKE",
+                    "DROP",
+                    "HSTACK",
+                    "VSTACK",
+                    "TOCOL",
+                    "TOROW",
+                    "WRAPROWS",
+                    "WRAPCOLS",
+                    "EXPAND",
+                    "CHOOSECOLS",
+                    "CHOOSEROWS",
+                    "TEXTSPLIT",
                 ]
                 .into_iter()
                 .find(|name| {
@@ -3559,41 +4192,125 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     None => out.push_str(&ident),
                 }
             }
-            '{' | '}' => return None, // array constants
             c => {
-                // A '!' outside a string literal is a sheet
-                // qualifier we did not convert; the evaluator
-                // is single-sheet, so refuse rather than
-                // miscompute. (`"!"` as text is fine.)
-                if c == '!' {
-                    sheet_qualifier = true;
-                }
                 out.push(c);
                 i += 1;
             }
         }
     }
-    if sheet_qualifier {
+    if array_depth != 0 {
         return None;
     }
     Some(out)
 }
 
-/// `[.A1:.A3]` inner text to `A1:A3`; cross-sheet refs refuse.
+/// `[.A1:.A3]` inner text to `A1:A3`; `[$Sheet1.$A$1]` to
+/// `Sheet1!$A$1`, `['My Sheet'.A1:.B2]` to `'My Sheet'!A1:B2`,
+/// and a 3-D `[$Sheet1.A1:$Sheet3.A1]` to `Sheet1:Sheet3!A1`
+/// (Leap-23). External refs (file URLs, `$$` sheet anchors
+/// naming another document) refuse.
 fn convert_odf_ref(inner: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    for part in inner.split(':') {
-        let part = part.trim();
-        // Same-sheet refs start with '.'; `$Sheet.$A$1` and
-        // `'Sheet'.A1` name another sheet.
-        let cell = part.strip_prefix('.')?;
-        if cell.is_empty() || !cell.chars().all(|c| c.is_ascii_alphanumeric() || c == '$') {
+    // Split a range on ':' outside quoted sheet names.
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                cur.push(c);
+                loop {
+                    let c = chars.next()?;
+                    cur.push(c);
+                    if c == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            cur.push(chars.next().unwrap());
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            ':' => parts.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    if parts.len() > 2 {
+        return None;
+    }
+    let parsed: Vec<(Option<String>, String)> = parts
+        .iter()
+        .map(|part| parse_odf_ref_part(part.trim()))
+        .collect::<Option<Vec<_>>>()?;
+    let quote = |name: &str| -> String {
+        let bare = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+            && !name.chars().next().unwrap().is_ascii_digit()
+            && CellAddr::parse(name).is_none();
+        if bare {
+            name.to_string()
+        } else {
+            format!("'{}'", name.replace('\'', "''"))
+        }
+    };
+    match parsed.as_slice() {
+        [(None, cell)] => Some(cell.clone()),
+        [(Some(sheet), cell)] => Some(format!("{}!{cell}", quote(sheet))),
+        [(None, a), (None, b)] => Some(format!("{a}:{b}")),
+        [(Some(sheet), a), (None, b)] => Some(format!("{}!{a}:{b}", quote(sheet))),
+        [(Some(s1), a), (Some(s2), b)] if s1.eq_ignore_ascii_case(s2) => {
+            Some(format!("{}!{a}:{b}", quote(s1)))
+        }
+        // Different sheets on the two ends: a 3-D range only
+        // when the rectangle matches; otherwise refuse rather
+        // than approximate.
+        [(Some(s1), a), (Some(s2), b)] if a == b => {
+            Some(format!("{}:{}!{a}", quote(s1), quote(s2)))
+        }
+        _ => None,
+    }
+}
+
+/// One ODF reference part: `.A1`, `$Sheet1.$A$1`,
+/// `'My Sheet'.A1`, `Sheet1.A1` -> (sheet, cell).
+fn parse_odf_ref_part(part: &str) -> Option<(Option<String>, String)> {
+    if part.contains("://") || part.starts_with("$$") {
+        return None; // external document reference
+    }
+    let (sheet, cell): (Option<String>, String) = if let Some(rest) = part.strip_prefix('.') {
+        (None, rest.to_string())
+    } else if let Some(rest) = part.strip_prefix('\'') {
+        // 'My Sheet'.A1 with '' escape
+        let mut name = String::new();
+        let mut chars = rest.chars().peekable();
+        loop {
+            match chars.next()? {
+                '\'' if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    name.push('\'');
+                }
+                '\'' => break,
+                c => name.push(c),
+            }
+        }
+        let rest: String = chars.collect();
+        let cell = rest.strip_prefix('.')?.to_string();
+        (Some(name), cell)
+    } else {
+        let (sheet, cell) = part.rsplit_once('.')?;
+        let sheet = sheet.strip_prefix('$').unwrap_or(sheet);
+        if sheet.is_empty() {
             return None;
         }
-        CellAddr::parse(cell)?;
-        parts.push(cell.to_string());
+        (Some(sheet.to_string()), cell.to_string())
+    };
+    if cell.is_empty() || !cell.chars().all(|c| c.is_ascii_alphanumeric() || c == '$') {
+        return None;
     }
-    Some(parts.join(":"))
+    CellAddr::parse(&cell)?;
+    Some((sheet, cell))
 }
 
 /// Map an ODF error display (`Err:502`, `#DIV/0!`) to a Crabby
@@ -3614,6 +4331,894 @@ fn odf_error_code(text: &str) -> &'static str {
         _ if text.contains("/0") => "#DIV/0!",
         _ => "#VALUE!",
     }
+}
+
+/// One ODF `table:filter-condition` as a custom criterion
+/// (Leap-17). `match`/`not-match` carry regular expressions;
+/// only the anchored shapes the exporter writes (and
+/// LibreOffice's contains/begins/ends forms) decode back to
+/// text tests, with regex escapes undone. Anything else is
+/// `None` (reported, not faked).
+fn ods_filter_criterion(cond: &Xml) -> Option<CustomCriterion> {
+    let value = cond.attr("value").unwrap_or("");
+    let regex_unesc = |v: &str| -> String {
+        let mut out = String::new();
+        let mut chars = v.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    // A decoded literal must not still contain unescaped
+    // regex metacharacters (that would be a real pattern we
+    // cannot represent as a text test).
+    let literal = |v: &str| -> Option<String> {
+        let mut chars = v.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
+                    return None
+                }
+                _ => {}
+            }
+        }
+        Some(regex_unesc(v))
+    };
+    Some(match cond.attr("operator")? {
+        "=" => CustomCriterion::new(FilterOp::Equal, value),
+        "!=" | "<>" => CustomCriterion::new(FilterOp::NotEqual, value),
+        ">" => CustomCriterion::new(FilterOp::GreaterThan, value),
+        ">=" => CustomCriterion::new(FilterOp::GreaterOrEqual, value),
+        "<" => CustomCriterion::new(FilterOp::LessThan, value),
+        "<=" => CustomCriterion::new(FilterOp::LessOrEqual, value),
+        "match" | "not-match" => {
+            let not = cond.attr("operator") == Some("not-match");
+            if let Some(mid) = value.strip_prefix(".*").and_then(|v| v.strip_suffix(".*")) {
+                CustomCriterion::new(
+                    if not {
+                        FilterOp::NotContains
+                    } else {
+                        FilterOp::Contains
+                    },
+                    literal(mid)?,
+                )
+            } else if not {
+                return None;
+            } else if let Some(rest) = value.strip_suffix(".*") {
+                CustomCriterion::new(FilterOp::BeginsWith, literal(rest)?)
+            } else if let Some(rest) = value.strip_prefix(".*") {
+                CustomCriterion::new(FilterOp::EndsWith, literal(rest)?)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    })
+}
+
+// ---------------- ODS conditional formatting + validation (Leap-24) ----------------
+//
+// Reads what the exporter writes and what LibreOffice writes
+// (syntax inspected from LO conversion output 2026-12-18):
+// calcext:conditional-formats for every CF kind, standard
+// style:map conditions when no calcext block exists, and
+// table:content-validations referenced by cell. Unparseable
+// conditions are reported in warnings, never approximated.
+
+/// Per-sheet cell marks collected while reading table rows:
+/// validation references and style:map conditions, in
+/// encounter order (priority order for style:map rules).
+#[derive(Default)]
+struct OdsSheetMarks {
+    validations: Vec<(String, CellAddr)>,
+    maps: Vec<((String, String, String), CellAddr)>,
+    truncated: bool,
+}
+
+const MAX_ODS_MARKS: usize = 1_000_000;
+
+/// `Data.A1:Data.A4` / `'My Sheet'.A1:'My Sheet'.A4` /
+/// `Data.A1` -> (sheet, lo, hi).
+fn parse_ods_address_range(text: &str) -> Option<(String, CellAddr, CellAddr)> {
+    // Split on ':' outside quoted sheet names.
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                cur.push(c);
+                loop {
+                    let c = chars.next()?;
+                    cur.push(c);
+                    if c == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            cur.push(chars.next().unwrap());
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            ':' => parts.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    let parse_side = |side: &str| -> Option<(String, CellAddr)> {
+        let (sheet, cell) = parse_odf_ref_part(side.trim())?;
+        Some((sheet?, CellAddr::parse(&cell)?))
+    };
+    match parts.as_slice() {
+        [one] => {
+            let (sheet, addr) = parse_side(one)?;
+            Some((sheet, addr, addr))
+        }
+        [a, b] => {
+            let (sheet, lo) = parse_side(a)?;
+            let (sheet2, hi) = parse_side(b)?;
+            if !sheet.eq_ignore_ascii_case(&sheet2) {
+                return None;
+            }
+            Some((
+                sheet,
+                CellAddr::new(lo.col.min(hi.col), lo.row.min(hi.row)),
+                CellAddr::new(lo.col.max(hi.col), lo.row.max(hi.row)),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Differential style from an applied-style name.
+fn ods_cf_style(styles: &OdfStyles, name: Option<&str>) -> CfStyle {
+    let bold = styles
+        .prop(name, "font-weight")
+        .map(|w| w == "bold" || w.parse::<i64>().map(|n| n >= 600).unwrap_or(false));
+    let italic = styles
+        .prop(name, "font-style")
+        .map(|f| f == "italic" || f == "oblique");
+    CfStyle {
+        fill: styles.prop(name, "background-color").and_then(parse_color),
+        ink: styles.prop(name, "color").and_then(parse_color),
+        bold,
+        italic,
+    }
+}
+
+/// Split on a separator at paren/bracket depth 0, outside
+/// double-quoted strings (with `""` escapes).
+fn split_top_level(text: &str, sep: char) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                cur.push(c);
+                loop {
+                    match chars.next() {
+                        Some('"') => {
+                            cur.push('"');
+                            if chars.peek() == Some(&'"') {
+                                cur.push(chars.next().unwrap());
+                                continue;
+                            }
+                            break;
+                        }
+                        Some(other) => cur.push(other),
+                        None => break,
+                    }
+                }
+            }
+            '(' | '[' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' | ']' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            c if c == sep && depth == 0 => parts.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    parts
+}
+
+/// Inner text of `name(...)` when the whole string is that call.
+fn call_inner<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.strip_prefix(name)?
+        .strip_prefix('(')?
+        .strip_suffix(')')
+}
+
+/// ODF operand (number, `[.$B$1]`, formula with `;`) to
+/// Crabby formula operand text.
+fn odf_operand_to_crabby(operand: &str) -> Option<String> {
+    let t = operand.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.contains('[') || t.contains(';') {
+        odf_formula_to_crabby(&format!("of:={t}"))
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn cf_op_from_symbol(sym: &str) -> Option<CfOp> {
+    Some(match sym {
+        "=" => CfOp::Equal,
+        "<>" | "!=" => CfOp::NotEqual,
+        ">" => CfOp::GreaterThan,
+        ">=" => CfOp::GreaterEqual,
+        "<" => CfOp::LessThan,
+        "<=" => CfOp::LessEqual,
+        _ => return None,
+    })
+}
+
+/// Leading comparison operator of `>100` / `>= [.$B$1]`.
+fn split_leading_op(text: &str) -> Option<(CfOp, &str)> {
+    for sym in [">=", "<=", "<>", "!=", ">", "<", "="] {
+        if let Some(rest) = text.strip_prefix(sym) {
+            return Some((cf_op_from_symbol(sym)?, rest.trim()));
+        }
+    }
+    None
+}
+
+fn parse_between_operands(inner: &str) -> Option<(String, String)> {
+    // LibreOffice writes between(5,50) with a comma in both
+    // style:map and calcext; accept `;` too.
+    let parts = split_top_level(inner, ',');
+    let parts = if parts.len() == 2 {
+        parts
+    } else {
+        split_top_level(inner, ';')
+    };
+    if parts.len() != 2 {
+        return None;
+    }
+    Some((
+        odf_operand_to_crabby(&parts[0])?,
+        odf_operand_to_crabby(&parts[1])?,
+    ))
+}
+
+/// calcext:condition value -> CF kind.
+fn parse_calcext_value(value: &str) -> Option<CfKind> {
+    let v = value.trim();
+    for (name, op) in [
+        ("contains-text", CfTextOp::Contains),
+        ("not-contains-text", CfTextOp::NotContains),
+        ("begins-with", CfTextOp::BeginsWith),
+        ("ends-with", CfTextOp::EndsWith),
+        ("equal-text", CfTextOp::Equal),
+    ] {
+        if let Some(inner) = call_inner(v, name) {
+            let text = parse_odf_quoted(inner.trim())?;
+            return Some(CfKind::Text { op, text });
+        }
+    }
+    if let Some(inner) = call_inner(v, "between") {
+        let (a, b) = parse_between_operands(inner)?;
+        return Some(CfKind::CellIs {
+            op: CfOp::Between,
+            value: a,
+            value2: Some(b),
+        });
+    }
+    if let Some(inner) = call_inner(v, "not-between") {
+        let (a, b) = parse_between_operands(inner)?;
+        return Some(CfKind::CellIs {
+            op: CfOp::NotBetween,
+            value: a,
+            value2: Some(b),
+        });
+    }
+    if let Some(inner) = call_inner(v, "formula-is") {
+        return Some(CfKind::Formula(odf_operand_to_crabby(inner)?));
+    }
+    for (name, percent, bottom) in [
+        ("top-elements", false, false),
+        ("bottom-elements", false, true),
+        ("top-percent", true, false),
+        ("bottom-percent", true, true),
+    ] {
+        if let Some(inner) = call_inner(v, name) {
+            let count: u32 = inner.trim().parse().ok()?;
+            TopFilter::new(count, percent, bottom)?;
+            return Some(CfKind::Top {
+                count,
+                percent,
+                bottom,
+            });
+        }
+    }
+    match v {
+        "duplicate" => return Some(CfKind::Duplicate { unique: false }),
+        "unique" => return Some(CfKind::Duplicate { unique: true }),
+        "above-average" => {
+            return Some(CfKind::AboveAverage {
+                below: false,
+                equal: false,
+            })
+        }
+        "below-average" => {
+            return Some(CfKind::AboveAverage {
+                below: true,
+                equal: false,
+            })
+        }
+        "above-equal-average" => {
+            return Some(CfKind::AboveAverage {
+                below: false,
+                equal: true,
+            })
+        }
+        "below-equal-average" => {
+            return Some(CfKind::AboveAverage {
+                below: true,
+                equal: true,
+            })
+        }
+        _ => {}
+    }
+    let (op, operand) = split_leading_op(v)?;
+    Some(CfKind::CellIs {
+        op,
+        value: odf_operand_to_crabby(operand)?,
+        value2: None,
+    })
+}
+
+/// `"text"` with `""` escapes -> text.
+fn parse_odf_quoted(text: &str) -> Option<String> {
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.replace("\"\"", "\""))
+}
+
+/// Standard style:map condition -> CF kind.
+fn parse_style_map_condition(condition: &str) -> Option<CfKind> {
+    let v = condition.trim();
+    if let Some(inner) = call_inner(v, "cell-content-is-between") {
+        let (a, b) = parse_between_operands(inner)?;
+        return Some(CfKind::CellIs {
+            op: CfOp::Between,
+            value: a,
+            value2: Some(b),
+        });
+    }
+    if let Some(inner) = call_inner(v, "cell-content-is-not-between") {
+        let (a, b) = parse_between_operands(inner)?;
+        return Some(CfKind::CellIs {
+            op: CfOp::NotBetween,
+            value: a,
+            value2: Some(b),
+        });
+    }
+    if let Some(inner) = call_inner(v, "is-true-formula") {
+        return Some(CfKind::Formula(odf_operand_to_crabby(inner)?));
+    }
+    let rest = v.strip_prefix("cell-content()")?;
+    let (op, operand) = split_leading_op(rest.trim())?;
+    Some(CfKind::CellIs {
+        op,
+        value: odf_operand_to_crabby(operand)?,
+        value2: None,
+    })
+}
+
+fn ods_threshold(entry: &Xml) -> Option<CfThreshold> {
+    let kind = match entry.attr("type")? {
+        "minimum" | "min" => CfThresholdKind::Min,
+        "maximum" | "max" => CfThresholdKind::Max,
+        "number" | "num" => CfThresholdKind::Num,
+        "percent" => CfThresholdKind::Percent,
+        "percentile" => CfThresholdKind::Percentile,
+        "formula" => CfThresholdKind::Formula,
+        _ => return None,
+    };
+    let value = match kind {
+        CfThresholdKind::Min | CfThresholdKind::Max => None,
+        CfThresholdKind::Formula => Some(odf_operand_to_crabby(entry.attr("value")?)?),
+        _ => Some(entry.attr("value")?.trim().to_string()),
+    };
+    let t = CfThreshold { kind, value };
+    t.is_valid().then_some(t)
+}
+
+/// Import calcext conditional formats (preferred) or, when
+/// absent, standard style:map conditions grouped by the
+/// cells carrying them. Returns rules added.
+fn import_ods_cf(
+    body: &Xml,
+    styles: &OdfStyles,
+    sheets: &mut [Sheet],
+    marks: &[OdsSheetMarks],
+    w: &mut Warnings,
+) -> usize {
+    let mut added = 0usize;
+    let mut skipped = 0usize;
+    // LibreOffice nests calcext:conditional-formats inside
+    // each table:table; accept spreadsheet level too.
+    let formats_blocks: Vec<&Xml> = body
+        .children_named("conditional-formats")
+        .chain(
+            body.children_named("table")
+                .flat_map(|t| t.children_named("conditional-formats")),
+        )
+        .collect();
+    if !formats_blocks.is_empty() {
+        for format in formats_blocks
+            .iter()
+            .flat_map(|b| b.children_named("conditional-format"))
+        {
+            let Some((sheet_name, lo, hi)) = format
+                .attr("target-range-address")
+                .and_then(parse_ods_address_range)
+            else {
+                skipped += 1;
+                continue;
+            };
+            let Some(sheet_idx) = sheets
+                .iter()
+                .position(|sh| sh.name.eq_ignore_ascii_case(&sheet_name))
+            else {
+                skipped += 1;
+                continue;
+            };
+            for child in format.elements() {
+                let kind_style: Option<(CfKind, CfStyle)> = match child.local() {
+                    "condition" => child
+                        .attr("value")
+                        .and_then(parse_calcext_value)
+                        .map(|kind| (kind, ods_cf_style(styles, child.attr("apply-style-name")))),
+                    "color-scale" => {
+                        let stops: Option<Vec<(CfThreshold, u32)>> = child
+                            .children_named("color-scale-entry")
+                            .map(|e| Some((ods_threshold(e)?, parse_color(e.attr("color")?)?)))
+                            .collect();
+                        stops
+                            .filter(|stops| (2..=3).contains(&stops.len()))
+                            .map(|stops| (CfKind::ColorScale { stops }, CfStyle::default()))
+                    }
+                    "data-bar" => {
+                        let entries: Vec<&Xml> = child.children_named("formatting-entry").collect();
+                        if entries.len() == 2 {
+                            match (ods_threshold(entries[0]), ods_threshold(entries[1])) {
+                                (Some(min), Some(max)) => Some((
+                                    CfKind::DataBar {
+                                        min,
+                                        max,
+                                        colour: child
+                                            .attr("positive-color")
+                                            .and_then(parse_color)
+                                            .unwrap_or(0x638EC6),
+                                        show_value: child.attr("show-value") != Some("false"),
+                                    },
+                                    CfStyle::default(),
+                                )),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    "icon-set" => {
+                        let set = child.attr("icon-set-type").unwrap_or("").to_string();
+                        let entries: Vec<&Xml> = child.children_named("formatting-entry").collect();
+                        let thresholds: Option<Vec<CfThreshold>> =
+                            entries.iter().map(|e| ods_threshold(e)).collect();
+                        match thresholds {
+                            Some(thresholds)
+                                if cf_icon_count(&set).is_some_and(|n| thresholds.len() == n) =>
+                            {
+                                Some((
+                                    CfKind::IconSet {
+                                        set,
+                                        thresholds,
+                                        reverse: child.attr("reverse") == Some("true"),
+                                        show_value: entries
+                                            .first()
+                                            .and_then(|e| e.attr("show-value"))
+                                            != Some("false"),
+                                    },
+                                    CfStyle::default(),
+                                ))
+                            }
+                            _ => None,
+                        }
+                    }
+                    "date-is" => {
+                        let period = match child.attr("date").unwrap_or("") {
+                            "today" => Some("today"),
+                            "yesterday" => Some("yesterday"),
+                            "tomorrow" => Some("tomorrow"),
+                            "last-7-days" => Some("last7Days"),
+                            "this-week" => Some("thisWeek"),
+                            "last-week" => Some("lastWeek"),
+                            "next-week" => Some("nextWeek"),
+                            "this-month" => Some("thisMonth"),
+                            "last-month" => Some("lastMonth"),
+                            "next-month" => Some("nextMonth"),
+                            _ => None,
+                        };
+                        period.map(|period| {
+                            (
+                                CfKind::TimePeriod {
+                                    period: period.to_string(),
+                                    // No anchor in ODF; re-anchor
+                                    // before it evaluates.
+                                    reference_serial: None,
+                                },
+                                ods_cf_style(styles, child.attr("style")),
+                            )
+                        })
+                    }
+                    _ => None,
+                };
+                match kind_style {
+                    Some((kind, style)) => {
+                        let rule = CfRule {
+                            lo,
+                            hi,
+                            kind,
+                            style,
+                            stop_if_true: false,
+                        };
+                        if sheets[sheet_idx].add_cf_rule_quiet(rule) {
+                            added += 1;
+                        } else {
+                            skipped += 1;
+                        }
+                    }
+                    None => skipped += 1,
+                }
+            }
+        }
+    } else {
+        // Standard style:map only: group identical conditions
+        // by bounding box of the cells carrying them, in
+        // first-encounter (priority) order.
+        for (sheet_idx, sheet_marks) in marks.iter().enumerate() {
+            let mut groups: Vec<((String, String, String), CellAddr, CellAddr)> = Vec::new();
+            for (key, addr) in &sheet_marks.maps {
+                match groups.iter_mut().find(|(k, _, _)| k == key) {
+                    Some((_, lo, hi)) => {
+                        lo.col = lo.col.min(addr.col);
+                        lo.row = lo.row.min(addr.row);
+                        hi.col = hi.col.max(addr.col);
+                        hi.row = hi.row.max(addr.row);
+                    }
+                    None => groups.push((key.clone(), *addr, *addr)),
+                }
+            }
+            for ((condition, apply, _base), lo, hi) in groups {
+                match parse_style_map_condition(&condition) {
+                    Some(kind) => {
+                        let rule = CfRule {
+                            lo,
+                            hi,
+                            kind,
+                            style: ods_cf_style(styles, Some(&apply)),
+                            stop_if_true: false,
+                        };
+                        if sheets[sheet_idx].add_cf_rule_quiet(rule) {
+                            added += 1;
+                        } else {
+                            skipped += 1;
+                        }
+                    }
+                    None => skipped += 1,
+                }
+            }
+        }
+    }
+    if skipped > 0 {
+        w.push(format!(
+            "{skipped} conditional formatting rule(s) were not imported (unsupported condition or range)"
+        ));
+    }
+    added
+}
+
+/// Date operand back: `2026-1-1` -> `2026-01-01`, formula
+/// operands convert, anything else passes through.
+fn odf_date_operand_to_crabby(operand: &str) -> Option<String> {
+    let t = operand.trim();
+    let parts: Vec<&str> = t.split('-').collect();
+    if parts.len() == 3
+        && parts[0].len() == 4
+        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        let (y, m, d) = (
+            parts[0].parse::<i64>().ok()?,
+            parts[1].parse::<u32>().ok()?,
+            parts[2].parse::<u32>().ok()?,
+        );
+        return Some(format!("{y:04}-{m:02}-{d:02}"));
+    }
+    odf_operand_to_crabby(t)
+}
+
+/// Time operand back: `9:0` -> `09:00`, `9:0:30` -> `09:00:30`.
+fn odf_time_operand_to_crabby(operand: &str) -> Option<String> {
+    let t = operand.trim();
+    let parts: Vec<&str> = t.split(':').collect();
+    if (2..=3).contains(&parts.len()) && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        let nums: Vec<u32> = parts.iter().filter_map(|p| p.parse().ok()).collect();
+        if nums.len() == parts.len() {
+            return Some(
+                nums.iter()
+                    .map(|n| format!("{n:02}"))
+                    .collect::<Vec<_>>()
+                    .join(":"),
+            );
+        }
+    }
+    odf_operand_to_crabby(t)
+}
+
+/// Comparison tail of a validation condition -> (op, f1, f2).
+fn parse_dv_comparison(
+    text: &str,
+    operand: fn(&str) -> Option<String>,
+) -> Option<(CfOp, String, Option<String>)> {
+    let v = text.trim();
+    if let Some(inner) = call_inner(v, "cell-content-is-between") {
+        let parts = split_top_level(inner, ',');
+        let parts = if parts.len() == 2 {
+            parts
+        } else {
+            split_top_level(inner, ';')
+        };
+        if parts.len() != 2 {
+            return None;
+        }
+        return Some((
+            CfOp::Between,
+            operand(&parts[0])?,
+            Some(operand(&parts[1])?),
+        ));
+    }
+    if let Some(inner) = call_inner(v, "cell-content-is-not-between") {
+        let parts = split_top_level(inner, ',');
+        let parts = if parts.len() == 2 {
+            parts
+        } else {
+            split_top_level(inner, ';')
+        };
+        if parts.len() != 2 {
+            return None;
+        }
+        return Some((
+            CfOp::NotBetween,
+            operand(&parts[0])?,
+            Some(operand(&parts[1])?),
+        ));
+    }
+    let rest = v.strip_prefix("cell-content()")?;
+    let (op, operand_text) = split_leading_op(rest.trim())?;
+    Some((op, operand(operand_text)?, None))
+}
+
+/// ODF validation condition -> DV kind. `sheet_name` is the
+/// sheet the referencing cells live on (list ranges must be
+/// same-sheet, as in the XLSX importer).
+fn parse_dv_condition(condition: &str, sheet_name: &str) -> Option<DvKind> {
+    let v = condition
+        .trim()
+        .strip_prefix("of:")
+        .unwrap_or(condition.trim())
+        .trim();
+    if let Some(inner) = call_inner(v, "cell-content-is-in-list") {
+        let inner = inner.trim();
+        if inner.starts_with('[') {
+            // Range form: [.$F$1:.$F$2] or [$Sheet.$F$1:.$F$2]
+            let converted = odf_formula_to_crabby(&format!("of:={inner}"))?;
+            let (range_sheet, range) = match converted.split_once('!') {
+                Some((sheet, range)) => (
+                    Some(sheet.trim_matches('\'').replace("''", "'")),
+                    range.to_string(),
+                ),
+                None => (None, converted),
+            };
+            if let Some(sheet) = &range_sheet {
+                if !sheet.eq_ignore_ascii_case(sheet_name) {
+                    return None; // cross-sheet list: reported by caller
+                }
+            }
+            let (a, b) = range.split_once(':')?;
+            let lo = CellAddr::parse(a)?;
+            let hi = CellAddr::parse(b)?;
+            return Some(DvKind::ListRange {
+                lo: CellAddr::new(lo.col.min(hi.col), lo.row.min(hi.row)),
+                hi: CellAddr::new(lo.col.max(hi.col), lo.row.max(hi.row)),
+            });
+        }
+        let items: Option<Vec<String>> = split_top_level(inner, ';')
+            .iter()
+            .map(|item| parse_odf_quoted(item.trim()))
+            .collect();
+        let items = items?;
+        if items.is_empty() {
+            return None;
+        }
+        return Some(DvKind::List { items });
+    }
+    if let Some(inner) = call_inner(v, "is-true-formula") {
+        return Some(DvKind::Custom {
+            formula: odf_operand_to_crabby(inner)?,
+        });
+    }
+    for (prefix, make) in [
+        ("cell-content-is-whole-number() and ", 0u8),
+        ("cell-content-is-decimal-number() and ", 1u8),
+        ("cell-content-is-date() and ", 2u8),
+        ("cell-content-is-time() and ", 3u8),
+    ] {
+        if let Some(rest) = v.strip_prefix(prefix) {
+            let operand: fn(&str) -> Option<String> = match make {
+                2 => odf_date_operand_to_crabby,
+                3 => odf_time_operand_to_crabby,
+                _ => odf_operand_to_crabby,
+            };
+            let (op, formula1, formula2) = parse_dv_comparison(rest, operand)?;
+            return Some(match make {
+                0 => DvKind::Whole {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                1 => DvKind::Decimal {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                2 => DvKind::Date {
+                    op,
+                    formula1,
+                    formula2,
+                },
+                _ => DvKind::Time {
+                    op,
+                    formula1,
+                    formula2,
+                },
+            });
+        }
+    }
+    if v.starts_with("cell-content-text-length()") {
+        // Single comparison, or the and/or between forms.
+        if let Some((a, b)) = v.split_once(" and cell-content-text-length()<=") {
+            let f1 = a.strip_prefix("cell-content-text-length()>=")?;
+            return Some(DvKind::TextLength {
+                op: CfOp::Between,
+                formula1: odf_operand_to_crabby(f1)?,
+                formula2: Some(odf_operand_to_crabby(b)?),
+            });
+        }
+        if let Some((a, b)) = v.split_once(" or cell-content-text-length()>") {
+            let f1 = a.strip_prefix("cell-content-text-length()<")?;
+            return Some(DvKind::TextLength {
+                op: CfOp::NotBetween,
+                formula1: odf_operand_to_crabby(f1)?,
+                formula2: Some(odf_operand_to_crabby(b)?),
+            });
+        }
+        let rest = v.strip_prefix("cell-content-text-length()")?;
+        let (op, operand) = split_leading_op(rest.trim())?;
+        return Some(DvKind::TextLength {
+            op,
+            formula1: odf_operand_to_crabby(operand)?,
+            formula2: None,
+        });
+    }
+    None
+}
+
+/// Import content validations: definitions joined with the
+/// bounding box of cells referencing each name.
+fn import_ods_dv(
+    body: &Xml,
+    sheets: &mut [Sheet],
+    marks: &[OdsSheetMarks],
+    w: &mut Warnings,
+) -> usize {
+    let Some(validations) = body.child("content-validations") else {
+        return 0;
+    };
+    let mut added = 0usize;
+    let mut skipped = 0usize;
+    // name -> (sheet idx, lo, hi) from referencing cells.
+    let mut refs: Vec<(String, usize, CellAddr, CellAddr)> = Vec::new();
+    for (sheet_idx, sheet_marks) in marks.iter().enumerate() {
+        for (name, addr) in &sheet_marks.validations {
+            match refs
+                .iter_mut()
+                .find(|(n, idx, _, _)| n == name && *idx == sheet_idx)
+            {
+                Some((_, _, lo, hi)) => {
+                    lo.col = lo.col.min(addr.col);
+                    lo.row = lo.row.min(addr.row);
+                    hi.col = hi.col.max(addr.col);
+                    hi.row = hi.row.max(addr.row);
+                }
+                None => refs.push((name.clone(), sheet_idx, *addr, *addr)),
+            }
+        }
+    }
+    for el in validations.children_named("content-validation") {
+        let Some(name) = el.attr("name") else {
+            skipped += 1;
+            continue;
+        };
+        let Some((_, sheet_idx, lo, hi)) = refs.iter().find(|(n, _, _, _)| n == name) else {
+            skipped += 1;
+            continue;
+        };
+        let (sheet_idx, lo, hi) = (*sheet_idx, *lo, *hi);
+        let Some(kind) = el
+            .attr("condition")
+            .and_then(|c| parse_dv_condition(c, &sheets[sheet_idx].name.clone()))
+        else {
+            skipped += 1;
+            continue;
+        };
+        let mut rule = DvRule {
+            lo,
+            hi,
+            kind,
+            allow_blank: el.attr("allow-empty-cell") != Some("false"),
+            show_dropdown: !matches!(el.attr("display-list"), Some("no") | Some("none")),
+            ..Default::default()
+        };
+        if let Some(help) = el.child("help-message") {
+            rule.show_prompt = help.attr("display") != Some("false");
+            rule.prompt_title = help.attr("title").unwrap_or("").to_string();
+            rule.prompt_message = help.text_all().trim().to_string();
+        } else {
+            rule.show_prompt = false;
+        }
+        if let Some(error) = el.child("error-message") {
+            rule.show_error = error.attr("display") != Some("false");
+            rule.error_style = match error.attr("message-type") {
+                Some("warning") => DvErrorStyle::Warning,
+                Some("information") => DvErrorStyle::Information,
+                _ => DvErrorStyle::Stop,
+            };
+            rule.error_title = error.attr("title").unwrap_or("").to_string();
+            rule.error_message = error.text_all().trim().to_string();
+        } else {
+            rule.show_error = false;
+        }
+        if sheets[sheet_idx].add_dv_rule_quiet(rule) {
+            added += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    if skipped > 0 {
+        w.push(format!(
+            "{skipped} data validation rule(s) were not imported (unsupported condition, cross-sheet list, or no referencing cells)"
+        ));
+    }
+    added
 }
 
 fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
@@ -3640,6 +5245,7 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
         }
     }
     let mut sheets = Vec::new();
+    let mut all_marks: Vec<OdsSheetMarks> = Vec::new();
     let mut total_cells = 0usize;
     for table in body.children_named("table") {
         if sheets.len() >= MAX_SHEETS {
@@ -3649,6 +5255,7 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
         }
         let name = table.attr("name").unwrap_or("Sheet").to_string();
         let mut sheet = Sheet::new(name);
+        let mut marks = OdsSheetMarks::default();
         // Column widths from table:table-column styles
         // (style:column-width in cm/in/pt -> px at 96 dpi).
         fn collect_columns<'a>(el: &'a Xml, out: &mut Vec<&'a Xml>) {
@@ -3697,6 +5304,10 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
             // holds anything; empty repeated rows only advance
             // the cursor (ODF writers emit millions of them).
             let mut cells: Vec<(u32, Cell)> = Vec::new();
+            // Leap-24 marks for this row template:
+            // (col, validation name, style:map conditions).
+            let mut row_marks: Vec<(u32, Option<String>, Vec<(String, String, String)>)> =
+                Vec::new();
             let mut col_idx: u32 = 0;
             for cell_el in row_el.elements() {
                 if !matches!(cell_el.local(), "table-cell" | "covered-table-cell") {
@@ -3725,6 +5336,19 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                         ),
                     );
                 }
+                if cell_el.local() == "table-cell" {
+                    let validation = cell_el
+                        .attr("content-validation-name")
+                        .map(|v| v.to_string());
+                    let maps = styles.maps(cell_el.attr("style-name"));
+                    if validation.is_some() || !maps.is_empty() {
+                        for k in 0..cols_repeated {
+                            if col_idx + k <= 16_383 {
+                                row_marks.push((col_idx + k, validation.clone(), maps.clone()));
+                            }
+                        }
+                    }
+                }
                 let input = if cell_el.local() == "covered-table-cell" {
                     None
                 } else {
@@ -3743,6 +5367,31 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                 }
                 col_idx = col_idx.saturating_add(cols_repeated);
                 if col_idx > 16_384 {
+                    break;
+                }
+            }
+            // Expand marks over repeated rows (bounded; a
+            // hostile repeat count truncates with a warning
+            // rather than materialising millions of marks).
+            for r in 0..rows_repeated {
+                let row = row_idx.saturating_add(r);
+                if row > 1_048_575 {
+                    break;
+                }
+                for (col, validation, maps) in &row_marks {
+                    if marks.validations.len() + marks.maps.len() >= MAX_ODS_MARKS {
+                        marks.truncated = true;
+                        break;
+                    }
+                    let addr = CellAddr::new(*col, row);
+                    if let Some(name) = validation {
+                        marks.validations.push((name.clone(), addr));
+                    }
+                    for map in maps {
+                        marks.maps.push((map.clone(), addr));
+                    }
+                }
+                if marks.truncated {
                     break;
                 }
             }
@@ -3780,12 +5429,24 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
         sheet.recalc();
         sheet.dirty = false;
         sheets.push(sheet);
+        all_marks.push(marks);
     }
-    // AutoFilter database ranges (Leap-16): checkbox criteria
-    // as filter-and of per-column filter-or equality/empty
-    // conditions. Other operators are reported, not faked.
-    // (ODS freeze panes live in settings.xml view config and
-    // are not imported yet.)
+    // Leap-24: conditional formatting (calcext preferred,
+    // style:map fallback) and data validations.
+    if all_marks.iter().any(|m| m.truncated) {
+        w.push("conditional formatting / validation cell marks were truncated at the import cap");
+    }
+    import_ods_cf(body, &styles, &mut sheets, &all_marks, w);
+    import_ods_dv(body, &mut sheets, &all_marks, w);
+    for sheet in &mut sheets {
+        sheet.dirty = false;
+    }
+    // AutoFilter database ranges (Leap-16 checkbox, Leap-17
+    // comparison/custom): filter-and of per-column groups.
+    // A group of `=`/`empty` conditions is the checkbox form;
+    // comparison operators and match/not-match text tests
+    // become custom criteria joined by the group's and/or.
+    // Other operators are reported, not faked.
     if let Some(ranges) = body.child("database-ranges") {
         for range in ranges.children_named("database-range") {
             let Some(target) = range.attr("target-range-address") else {
@@ -3814,6 +5475,10 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                 criteria: std::collections::BTreeMap::new(),
             };
             let mut unsupported = false;
+            // (join-with-and, conditions) groups: children of a
+            // top filter-and are groups; a bare condition under
+            // it is its own AND group; a top filter-or is one
+            // OR group (single-column custom/checkbox form).
             fn collect_conditions<'a>(el: &'a Xml, out: &mut Vec<&'a Xml>) {
                 for child in el.elements() {
                     if child.local() == "filter-condition" {
@@ -3823,31 +5488,134 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                     }
                 }
             }
+            let mut groups: Vec<(bool, Vec<&Xml>)> = Vec::new();
             if let Some(f) = range.child("filter") {
-                let mut conds = Vec::new();
-                collect_conditions(f, &mut conds);
-                for cond in conds {
-                    let field = cond
-                        .attr("field-number")
-                        .and_then(|v| v.parse::<u32>().ok());
-                    let (Some(field), Some(op)) = (field, cond.attr("operator")) else {
-                        unsupported = true;
-                        continue;
-                    };
-                    let entry = filter
-                        .criteria
-                        .entry(lo.col + field)
-                        .or_insert_with(|| (Vec::new(), false));
-                    match op {
-                        "=" => {
-                            if let Some(v) = cond.attr("value") {
-                                if entry.0.len() < 10_000 {
-                                    entry.0.push(v.to_string());
+                for child in f.elements() {
+                    match child.local() {
+                        "filter-and" => {
+                            for sub in child.elements() {
+                                match sub.local() {
+                                    "filter-or" | "filter-and" => {
+                                        let mut conds = Vec::new();
+                                        collect_conditions(sub, &mut conds);
+                                        groups.push((sub.local() == "filter-and", conds));
+                                    }
+                                    "filter-condition" => {
+                                        groups.push((true, vec![sub]));
+                                    }
+                                    _ => unsupported = true,
                                 }
                             }
                         }
-                        "empty" => entry.1 = true,
+                        "filter-or" => {
+                            let mut conds = Vec::new();
+                            collect_conditions(child, &mut conds);
+                            groups.push((false, conds));
+                        }
+                        "filter-condition" => groups.push((true, vec![child])),
                         _ => unsupported = true,
+                    }
+                }
+            }
+            // Merge groups per column: checkbox groups union
+            // their values; custom groups append criteria.
+            for (and, conds) in groups {
+                // Group conditions by field first.
+                let mut by_field: std::collections::BTreeMap<u32, Vec<&Xml>> =
+                    std::collections::BTreeMap::new();
+                for cond in conds {
+                    match cond
+                        .attr("field-number")
+                        .and_then(|v| v.parse::<u32>().ok())
+                    {
+                        Some(field) => by_field.entry(field).or_default().push(cond),
+                        None => unsupported = true,
+                    }
+                }
+                for (field, conds) in by_field {
+                    let col = lo.col + field;
+                    // Top/bottom values/percent (Leap-18):
+                    // a lone such condition is the column's
+                    // whole criterion.
+                    if conds.len() == 1 {
+                        let top = match conds[0].attr("operator") {
+                            Some("top values") => Some((false, false)),
+                            Some("bottom values") => Some((true, false)),
+                            Some("top percent") => Some((false, true)),
+                            Some("bottom percent") => Some((true, true)),
+                            _ => None,
+                        };
+                        if let Some((bottom, percent)) = top {
+                            let count = conds[0]
+                                .attr("value")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite() && *v >= 1.0)
+                                .map(|v| v as u32);
+                            match count.and_then(|c| TopFilter::new(c, percent, bottom)) {
+                                Some(top) => {
+                                    if filter.criteria.contains_key(&col) {
+                                        unsupported = true;
+                                    } else {
+                                        filter.criteria.insert(col, ColumnFilter::top(top));
+                                    }
+                                }
+                                None => unsupported = true,
+                            }
+                            continue;
+                        }
+                    }
+                    let checkbox = conds
+                        .iter()
+                        .all(|c| matches!(c.attr("operator"), Some("=") | Some("empty")));
+                    if checkbox {
+                        let entry = filter
+                            .criteria
+                            .entry(col)
+                            .or_insert_with(|| ColumnFilter::values(Vec::new(), false));
+                        if entry.is_custom() {
+                            unsupported = true;
+                            continue;
+                        }
+                        for cond in conds {
+                            match cond.attr("operator") {
+                                Some("=") => {
+                                    if let Some(v) = cond.attr("value") {
+                                        if entry.allowed.len() < 10_000 {
+                                            entry.allowed.push(v.to_string());
+                                        }
+                                    }
+                                }
+                                Some("empty") => entry.include_blanks = true,
+                                _ => unsupported = true,
+                            }
+                        }
+                    } else {
+                        let mut criteria = Vec::new();
+                        for cond in conds {
+                            match ods_filter_criterion(cond) {
+                                Some(crit) => criteria.push(crit),
+                                None => unsupported = true,
+                            }
+                        }
+                        if criteria.is_empty() {
+                            continue;
+                        }
+                        match filter.criteria.get_mut(&col) {
+                            Some(entry) if entry.is_custom() => {
+                                if entry.custom.len() + criteria.len() <= 8 {
+                                    entry.custom.extend(criteria);
+                                    entry.custom_and = and;
+                                } else {
+                                    unsupported = true;
+                                }
+                            }
+                            Some(_) => unsupported = true,
+                            None => {
+                                filter
+                                    .criteria
+                                    .insert(col, ColumnFilter::custom(criteria, and));
+                            }
+                        }
                     }
                 }
             }
@@ -3858,11 +5626,72 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
             sheet.dirty = false;
         }
     }
+    // Frozen panes (Leap-17): settings.xml view config, the
+    // LibreOffice split form the exporter writes. Mode 2 is
+    // frozen; mode 1 (movable split) is not a freeze and is
+    // reported rather than approximated.
+    if let Ok(Some(settings)) = pkg.xml("settings.xml") {
+        fn find_tables<'a>(el: &'a Xml, out: &mut Vec<&'a Xml>) {
+            for child in el.elements() {
+                if child.local() == "config-item-map-named" && child.attr("name") == Some("Tables")
+                {
+                    out.push(child);
+                } else {
+                    find_tables(child, out);
+                }
+            }
+        }
+        let mut tables = Vec::new();
+        find_tables(&settings, &mut tables);
+        for tables in tables {
+            for entry in tables.children_named("config-item-map-entry") {
+                let Some(name) = entry.attr("name") else {
+                    continue;
+                };
+                let item = |key: &str| -> Option<i64> {
+                    entry
+                        .children_named("config-item")
+                        .find(|i| i.attr("name") == Some(key))
+                        .and_then(|i| i.text_all().trim().parse::<i64>().ok())
+                };
+                let h_mode = item("HorizontalSplitMode").unwrap_or(0);
+                let v_mode = item("VerticalSplitMode").unwrap_or(0);
+                if h_mode == 1 || v_mode == 1 {
+                    w.push("movable split panes were not imported as frozen panes");
+                    continue;
+                }
+                let fc = if h_mode == 2 {
+                    item("HorizontalSplitPosition").unwrap_or(0)
+                } else {
+                    0
+                };
+                let fr = if v_mode == 2 {
+                    item("VerticalSplitPosition").unwrap_or(0)
+                } else {
+                    0
+                };
+                if fc < 0 || fr < 0 || fc > 16_384 || fr > 1_048_576 {
+                    w.push("out-of-range frozen pane position was not imported");
+                    continue;
+                }
+                if fc > 0 || fr > 0 {
+                    if let Some(sheet) = sheets.iter_mut().find(|sh| sh.name == name) {
+                        sheet.set_freeze(fc as u32, fr as u32);
+                        sheet.dirty = false;
+                    }
+                }
+            }
+        }
+    }
     if sheets.is_empty() {
         return Err(ImportError::InvalidXml {
             part: "content.xml".into(),
             message: "spreadsheet declares no tables".into(),
         });
+    }
+    recalc_workbook(&mut sheets);
+    for sheet in &mut sheets {
+        sheet.dirty = false;
     }
     Ok(sheets)
 }
@@ -3942,7 +5771,7 @@ fn ods_cell_input(
             }
             _ => {
                 w.push(
-                    "formulas using external/cross-sheet references imported as \
+                    "formulas using external or unsupported references imported as \
                      their cached values",
                 );
             }
@@ -4549,7 +6378,40 @@ mod tests {
             Some("FORECAST.LINEAR(6,B1:B5,A1:A5)")
         );
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
-        assert_eq!(normalize_xlsx_formula("_xlfn.SORT(A1:A3)"), None);
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn._xlws.SORT(A1:A3)").as_deref(),
+            Some("SORT(A1:A3)")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.TEXTSPLIT(A1,\",\")").as_deref(),
+            Some("TEXTSPLIT(A1,\",\")")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.SORT([.A1:.A3])").as_deref(),
+            Some("SORT(A1:A3)")
+        );
+        // Array constants: OpenFormula `{1|2;3|4}` converts,
+        // argument `;` still becomes `,`, boolean constants
+        // normalise to bare TRUE/FALSE, and malformed arrays
+        // (nested, ref element, comma separator, unclosed)
+        // refuse so the caller keeps the cached value.
+        assert_eq!(
+            odf_formula_to_crabby("of:=SUM({1|2;3|4};[.A1])").as_deref(),
+            Some("SUM({1,2;3,4},A1)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=INDEX({TRUE()|FALSE};1)").as_deref(),
+            Some("INDEX({TRUE,FALSE},1)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=CONCAT({\"a|b;c\"};[.A1])").as_deref(),
+            Some("CONCAT({\"a|b;c\"},A1)")
+        );
+        assert_eq!(odf_formula_to_crabby("of:=SUM({{1|2}})"), None);
+        assert_eq!(odf_formula_to_crabby("of:=SUM({[.A1]|2})"), None);
+        assert_eq!(odf_formula_to_crabby("of:=SUM({1,2})"), None);
+        assert_eq!(odf_formula_to_crabby("of:=SUM({1|2)"), None);
+        assert_eq!(odf_formula_to_crabby("of:=SUM(A1|B1)"), None);
         assert_eq!(normalize_xlsx_formula("_xlfn.XLOOKUPX(A1)"), None);
         assert_eq!(normalize_xlsx_formula("_xlfn.MAXIFSX(A1)"), None);
         // LibreOffice ODS spelling maps back; the prefix text
@@ -4564,10 +6426,29 @@ mod tests {
             Some("CONCAT(\"COM.MICROSOFT.MAXIFS(\")")
         );
         assert_eq!(normalize_xlsx_formula("[Book1]Sheet1!A1"), None);
+        // Leap-23 cross-sheet refs pass through / convert.
         assert_eq!(
-            normalize_xlsx_formula("_xlfn.XLOOKUP(A1,B1:B3,C1:C3)+_xlfn.SORT(A1:A3)"),
-            None
+            normalize_xlsx_formula("SUM(Data!A1:A3)+'My Sheet'!B2").as_deref(),
+            Some("SUM(Data!A1:A3)+'My Sheet'!B2")
         );
+        assert_eq!(
+            odf_formula_to_crabby("of:=SUM([$Data.$A$1:$Data.$A$3])").as_deref(),
+            Some("SUM(Data!$A$1:$A$3)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=['My Sheet'.A1]+[.B1]").as_deref(),
+            Some("'My Sheet'!A1+B1")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=SUM([$Jan.A1:$Feb.A1])").as_deref(),
+            Some("SUM(Jan:Feb!A1)")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.XLOOKUP(A1,B1:B3,C1:C3)+_xlfn._xlws.SORT(A1:A3)")
+                .as_deref(),
+            Some("XLOOKUP(A1,B1:B3,C1:C3)+SORT(A1:A3)")
+        );
+        assert_eq!(normalize_xlsx_formula("_xlfn.RANDARRAY(3)"), None);
     }
 
     #[test]
@@ -4974,16 +6855,16 @@ mod tests {
             s.value(CellAddr::parse("B8").unwrap()),
             CellValue::Bool(true)
         );
-        // Cross-sheet formula keeps its cached value, with a warning.
+        // Leap-23: cross-sheet formula imports as a formula;
+        // the absent 'Other' sheet makes it an honest #REF!
+        // (adding a sheet named Other resolves it), rather
+        // than silently freezing the cached 9.
+        assert_eq!(s.input(CellAddr::parse("C8").unwrap()), "=Other!A1");
         assert_eq!(
             s.value(CellAddr::parse("C8").unwrap()),
-            CellValue::Number(9.0)
+            CellValue::Error("#REF!".into())
         );
-        assert!(
-            report.warnings.iter().any(|w| w.contains("cached")),
-            "{:?}",
-            report.warnings
-        );
+        let _ = &report;
     }
 
     #[test]

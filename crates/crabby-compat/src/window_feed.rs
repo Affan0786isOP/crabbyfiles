@@ -35,6 +35,7 @@
 
 use crate::guest_agent::{MAX_TITLE_BYTES, MAX_WINDOWS};
 use crate::guest_agent_daemon::GuestWindow;
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -258,7 +259,7 @@ fn parse_hex_u32(text: &str) -> Option<u32> {
     u32::from_str_radix(digits, 16).ok().filter(|id| *id != 0)
 }
 
-fn parse_hex_u64(text: &str) -> Option<u64> {
+pub(crate) fn parse_hex_u64(text: &str) -> Option<u64> {
     let digits = text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))?;
@@ -470,7 +471,7 @@ pub fn write_windows_feed(path: &Path, windows: &[GuestWindow]) -> Result<(), St
 // duplicate keys refused, strings bounded by the input cap.
 
 #[derive(Clone, Debug, PartialEq)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Number(String),
@@ -480,19 +481,19 @@ enum Json {
 }
 
 impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Self::Object(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s),
             _ => None,
         }
     }
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
@@ -512,7 +513,7 @@ struct Parser<'a> {
     nodes: usize,
 }
 
-fn parse_json(text: &str) -> Result<Json, String> {
+pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         pos: 0,
@@ -553,6 +554,9 @@ impl Parser<'_> {
             b'{' => {
                 self.pos += 1;
                 let mut pairs: Vec<(String, Json)> = Vec::new();
+                // Duplicate-key check via a set: scanning
+                // `pairs` per key is O(n^2) on wide objects.
+                let mut seen_keys: BTreeSet<String> = BTreeSet::new();
                 if self.peek()? == b'}' {
                     self.pos += 1;
                     return Ok(Json::Object(pairs));
@@ -562,7 +566,7 @@ impl Parser<'_> {
                         Json::String(s) => s,
                         _ => return Err("object key is not a string".into()),
                     };
-                    if pairs.iter().any(|(k, _)| *k == key) {
+                    if !seen_keys.insert(key.clone()) {
                         return Err(format!("duplicate object key {key:?}"));
                     }
                     if self.peek()? != b':' {
@@ -698,11 +702,30 @@ impl Parser<'_> {
                 }
                 0x00..=0x1f => return Err("raw control character in JSON string".into()),
                 _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid UTF-8 in JSON string")?;
-                    let c = rest.chars().next().ok_or("unterminated JSON string")?;
+                    // Decode one char from a bounded slice:
+                    // validating `&self.bytes[self.pos..]` per
+                    // char re-scans the rest of the input and
+                    // makes long strings O(n^2). The lead byte
+                    // gives the exact char length (the input is
+                    // a `&str`, so a well-formed char follows).
+                    let len = match byte {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        0xf0..=0xf7 => 4,
+                        _ => return Err("invalid UTF-8 in JSON string".into()),
+                    };
+                    let slice = self
+                        .bytes
+                        .get(self.pos..self.pos + len)
+                        .ok_or("unterminated JSON string")?;
+                    let c = std::str::from_utf8(slice)
+                        .map_err(|_| "invalid UTF-8 in JSON string")?
+                        .chars()
+                        .next()
+                        .ok_or("unterminated JSON string")?;
                     out.push(c);
-                    self.pos += c.len_utf8();
+                    self.pos += len;
                 }
             }
         }
@@ -844,6 +867,35 @@ mod tests {
         assert!(parse_json(r#"{"a":1} trailing"#).is_err());
         assert!(parse_json(r#""\ud800""#).is_err());
         assert!(parse_json("\"\u{0001}\"").is_err());
+    }
+
+    #[test]
+    fn json_long_strings_and_wide_objects_parse() {
+        // Regression for the O(n^2) string decode and
+        // duplicate-key scan: a long multibyte string and a
+        // wide object must parse exactly (and duplicates in
+        // a wide object still refuse).
+        let long = "é😀a".repeat(20_000);
+        let text = format!("{{\"title\":\"{long}\"}}");
+        let parsed = parse_json(&text).unwrap();
+        assert_eq!(
+            parsed.get("title").and_then(Json::as_str),
+            Some(long.as_str())
+        );
+        let mut wide = String::from("{");
+        for i in 0..5_000 {
+            if i > 0 {
+                wide.push(',');
+            }
+            wide.push_str(&format!("\"k{i}\":{i}"));
+        }
+        wide.push('}');
+        let parsed = parse_json(&wide).unwrap();
+        assert_eq!(parsed.get("k4999").and_then(Json::as_u64), Some(4999));
+        let dup = wide.replace("\"k4999\":4999", "\"k0\":4999");
+        assert!(parse_json(&dup)
+            .unwrap_err()
+            .contains("duplicate object key"));
     }
 
     #[test]

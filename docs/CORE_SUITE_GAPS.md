@@ -8,6 +8,21 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-18 (Mail/Calendar Leap-22, chief)
+
+- Calendar: Microsoft Graph delta sync (persisted
+  `@odata.deltaLink` bound to account/calendar/window,
+  tombstones via delta, expiry/window-roll/mismatch full
+  resync with in-window pruning), Graph GUI write wiring
+  via persisted coalescing pending-write queue (confirm
+  on delete, replay-before-read, create re-key, 404
+  already-gone, 429/401/403 honesty, never fake success),
+  and JSCalendar CLI import/export + agent verbs
+  (`calendar.import_jscalendar`/`export_jscalendar`, bus
+  catalog 285 -> 290). Still open: live Microsoft account
+  proof, JMAP transport/GUI account type, real-desktop
+  proof (TESTING_BACKLOG Calendar section).
+
 ## Closed 2026-12-17 (Browser whole-app run)
 
 - Browser: real downloads end to end (Content-Disposition
@@ -144,8 +159,8 @@ nothing here claims real-Windows/Mac proof.
   repeating at the first occurrence's offset; export round-trips
   `VALUE=DATE-TIME` in the imported UTC/TZID/floating form
   (seconds preserved), relative triggers still repeat per
-  occurrence. VALARM `REPEAT` remains unmodelled (warned on
-  import, fires once).
+  occurrence. (VALARM `REPEAT`/`DURATION` was unmodelled at
+  this point; it landed later — see the VALARM entry below.)
 - Explorer: FTP RMD folder delete, RNFR/RNTO rename, and
   recursive folder upload (MKD + STOR) in core and wired in the
   app (mock-server tested; empty folders only for delete, no
@@ -408,9 +423,20 @@ nothing here claims real-Windows/Mac proof.
   hint/validation against the same caps (1000 repeats,
   10 leap-year interval) and save refused on an invalid
   schedule; persistence + ICS export round-trip tested.
-  Limits: only the form's one relative reminder is editable
-  this way — an absolute reminder's repeat schedule is still
-  preserved untouched, not GUI-editable.
+  The absolute reminder's repeat schedule is GUI-editable
+  the same way (its own Repeat count / Repeat every rows,
+  preserved zone form; Light/Dark/Glass shots in
+  `screenshots/apps/calendar/calendar-valarm-repeat*.png`).
+  Hardening (worker, 2026-12-17): one interval-range
+  predicate now governs expansion, span, labels and ICS
+  export, so a programmatically-built over-cap interval
+  fires once everywhere (as `validate()` always claimed)
+  instead of still firing and exporting a pair re-import
+  would drop; `RELATED=END` + `REPEAT` composition and
+  week/combined `DURATION` forms (`P1W`, `P1DT2H30M`) are
+  test-covered. Limits: only the form's first relative and
+  first absolute reminder are editable this way — further
+  reminders are preserved untouched on save.
 - Browser: border-radius clip shaping: shorthand/longhands
   incl. logical, slash elliptical radii, percentages, spec
   corner-overlap scaling, rounded background/border ring, and
@@ -1821,3 +1847,38 @@ nothing here claims real-Windows/Mac proof.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
    CI (Linux/Windows/macOS/Nix) is the current ceiling.
+
+## Closed 2026-12-18 (Explorer archive worker + details columns, chief lane 1)
+
+Archive compress/extract no longer run synchronously on the
+UI thread: owned worker jobs with progress/cancel for every
+format (core `ExtractProgress`, typed
+`ArchiveError::Cancelled { written }`), modal progress
+dialog, password-prompt retry through the worker, cancelled
+compress writes nothing, cancelled extract reports written
+files remaining. Details columns landed whole: choose/
+resize/fit/reset, per-folder persistence, Extension sort
+key, Rating/Tags display columns, a11y sort stops following
+visible columns. Remaining Explorer debt is real-hardware
+proof only (see TESTING_BACKLOG).
+
+## Closed 2026-12-18 (Explorer network + archive-open workers, chief lane 1)
+
+Network locations and archive opening no longer run
+synchronously on the UI thread. Connect/browse/transfer/
+delete/rename/new-folder run as owned worker jobs (session
+moves to the worker and back, listing snapshot behind the
+modal progress dialog, per-item progress/cancel on tree
+walks incl. core FTP progress variants, cancel-discard for
+single transfers/listings/connects); connect outcomes are
+typed (unreachable / auth-refused / host-key unknown vs
+changed / cancelled / plain failure), host-key prompts stay
+modal on the UI thread, session passwords are scrubbed on
+failure/cancel and never logged or persisted, and remote
+delete is confirmation-gated. Archive open (incl. RAR
+volume-set load and nested archives) and single-entry open
+decode on the archive worker with password retry through
+the worker; cancel discards the result, and the
+single-entry/solid-7z limits are stated in the dialog.
+Remaining Explorer debt is real-hardware / real-server
+proof only (see TESTING_BACKLOG).

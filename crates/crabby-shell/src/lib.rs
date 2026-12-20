@@ -4,25 +4,40 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod a11y_input;
 pub mod agent;
 pub mod capture;
+pub mod config_watch;
 pub mod core;
 pub mod desktop;
 pub mod desktop_icon_layout;
+pub mod family_gate;
+pub mod family_session;
+pub mod family_usage;
+pub mod foreground_app;
+pub mod foreground_producer;
+pub mod idle_actuators;
+pub mod idle_watcher;
 pub mod layer_taskbar;
 pub mod lock_screen_policy;
 pub mod notification_center_model;
 pub mod notification_digest;
+pub mod policy_audit;
 pub mod quick;
 pub mod quick_settings_model;
 pub mod search_overlay_model;
 pub mod services;
 pub mod session_restore;
+pub mod session_services;
+pub mod session_services_loop;
+pub mod session_services_status;
 pub mod settings;
 pub mod settings_accessibility;
 pub mod settings_accounts;
 pub mod settings_applet_backends;
 pub mod settings_applet_consumers;
+pub mod settings_applet_plans;
+pub mod settings_applet_probes;
 pub mod settings_apply_engine;
 pub mod settings_apps;
 pub mod settings_backends;
@@ -34,6 +49,7 @@ pub mod settings_color;
 pub mod settings_config_editor;
 pub mod settings_control_applets;
 pub mod settings_core;
+pub mod settings_deeplink;
 pub mod settings_devices;
 pub mod settings_display;
 pub mod settings_env;
@@ -46,6 +62,7 @@ pub mod settings_input;
 pub mod settings_migration;
 pub mod settings_multitasking;
 pub mod settings_network;
+pub mod settings_network_backend;
 pub mod settings_notifications;
 pub mod settings_optimize;
 pub mod settings_personalization;
@@ -73,6 +90,7 @@ pub mod switcher;
 pub mod system_tray_model;
 pub mod taskbar_pins;
 pub mod taskbar_progress_model;
+pub mod tz_database;
 
 pub use suite::{
     desktop_entry, exe_dir, launcher_apps, merge_launcher_apps, pinned_defaults, program_name,

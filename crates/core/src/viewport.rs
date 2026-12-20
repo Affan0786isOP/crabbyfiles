@@ -158,9 +158,21 @@ impl Viewport {
             return None;
         }
         let content_y = self.clamp_scroll(scroll) + y;
-        let row = (content_y / self.row_height).floor() as usize;
+        let mut row = (content_y / self.row_height).floor() as usize;
         if row >= self.row_count() {
-            return None;
+            // At 1M rows the content height exceeds f32 integer
+            // precision, so max_scroll + viewport can round past
+            // the last row. A point inside the viewport of a
+            // scrolled-to-bottom huge folder still hits the last
+            // row, not nothing.
+            if y <= self.viewport_height
+                && self.total_height() > self.viewport_height
+                && self.clamp_scroll(scroll) >= self.max_scroll() - self.row_height
+            {
+                row = self.row_count() - 1;
+            } else {
+                return None;
+            }
         }
         let idx = row * self.columns.max(1) + col;
         (idx < self.item_count).then_some(idx)
@@ -358,6 +370,29 @@ mod tests {
         assert!((bottom + h - 840.0).abs() < 0.01);
         let small = vp(10, 1);
         assert_eq!(small.scrollbar_thumb(0.0, 840.0), (840.0, 0.0));
+    }
+
+    #[test]
+    fn paint_bound_independent_of_folder_size_to_1m() {
+        // The virtualization guarantee: max painted items depends
+        // only on viewport geometry, never on folder size.
+        for cols in [1usize, 6] {
+            let bound = vp(10, cols).max_painted_items();
+            assert_eq!(bound, vp(1_000_000, cols).max_painted_items());
+            let v = vp(1_000_000, cols);
+            for &scroll in &[0.0f32, 1_000.0, 1_000_000.0, f32::MAX] {
+                let w = v.visible_window(scroll);
+                assert!(w.items.len() <= bound, "{} > {bound}", w.items.len());
+                assert!(w.items.end <= 1_000_000);
+            }
+            let tail = v.visible_window(f32::MAX);
+            assert_eq!(tail.items.end, 1_000_000);
+            // Keyboard jump to the last item lands exactly at max scroll.
+            assert_eq!(v.ensure_visible(0.0, 999_999), v.max_scroll());
+            // Hit test at the very bottom row.
+            let y = 839.0;
+            assert!(v.index_at(v.max_scroll(), 10.0, y, 120.0).is_some());
+        }
     }
 
     #[test]

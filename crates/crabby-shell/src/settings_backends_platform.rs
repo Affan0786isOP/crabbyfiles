@@ -227,6 +227,12 @@ pub fn stored_reason(platform: Platform, id: &str) -> Option<&'static str> {
         (Platform::Linux, "bluetooth.discoverable") => {
             Some("needs bluetoothctl (BlueZ); preference stored")
         }
+        (Platform::Windows, "printers.default") => {
+            Some("no stock default-printer CLI on Windows; preference stored")
+        }
+        (Platform::Linux, "printers.default") | (Platform::MacOs, "printers.default") => {
+            Some("needs lpoptions (CUPS); preference stored")
+        }
         (Platform::Linux, "printers.duplex") | (Platform::Linux, "printers.color") => {
             Some("needs lpoptions (CUPS); preference stored")
         }
@@ -358,6 +364,25 @@ fn win_volume_script(mode: &str, pct: u8, muted: bool) -> String {
         .replace("%MUTE%", if muted { "true" } else { "false" })
 }
 
+/// Read-back argv for the Windows volume write: the same
+/// fixed template in `get` mode, so the apply engine can
+/// verify a `Set(...)` script without duplicating it.
+pub fn win_volume_get_argv() -> Vec<String> {
+    powershell_argv(&win_volume_script("get", 0, false))
+}
+
+/// Read-back argv for the Windows brightness write.
+pub fn win_brightness_get_argv() -> Vec<String> {
+    powershell_argv(
+        "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness).CurrentBrightness",
+    )
+}
+
+/// Read-back argv for the Windows `Set-Culture` write.
+pub fn win_culture_get_argv() -> Vec<String> {
+    powershell_argv("(Get-Culture).Name")
+}
+
 fn powershell_argv(script: &str) -> Vec<String> {
     argv(&[
         "powershell",
@@ -471,9 +496,7 @@ pub fn read_audio_state_for(
             })
         }
         Platform::Windows if caps.powershell => {
-            let out = runner
-                .run(&powershell_argv(&win_volume_script("get", 0, false)))
-                .ok()?;
+            let out = runner.run(&win_volume_get_argv()).ok()?;
             let (pct, muted) = out.success.then(|| parse_win_volume(&out.stdout))??;
             Some(AudioState {
                 pct,
@@ -544,11 +567,7 @@ pub fn read_brightness_for(
     if platform != Platform::Windows || !caps.powershell {
         return None;
     }
-    let out = runner
-        .run(&powershell_argv(
-            "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness).CurrentBrightness",
-        ))
-        .ok()?;
+    let out = runner.run(&win_brightness_get_argv()).ok()?;
     out.success.then(|| parse_win_brightness(&out.stdout))?
 }
 
@@ -1336,7 +1355,7 @@ pub fn read_time_locale_for(
                 }
             }
             if caps.powershell {
-                if let Ok(out) = runner.run(&powershell_argv("(Get-Culture).Name")) {
+                if let Ok(out) = runner.run(&win_culture_get_argv()) {
                     if out.success {
                         let v = out.stdout.trim();
                         if valid_locale_tag(v) {

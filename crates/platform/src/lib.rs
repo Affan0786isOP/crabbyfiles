@@ -185,16 +185,26 @@ pub enum Event {
         bytes: Vec<u8>,
     },
     /// Drag entered/hovering with file payload available.
+    /// `action` is the negotiated drop action so far (XDND
+    /// suggested action, Wayland offer action, NSDragOperation),
+    /// or `None` where the protocol has not negotiated one yet.
     DragOver {
         x: i32,
         y: i32,
+        action: Option<dnd::DropAction>,
     },
     DragLeave,
-    /// Files dropped on the window.
+    /// Files dropped on the window. `action` is the negotiated
+    /// performed action (`None` = protocol carries none, treat as
+    /// copy); `source_deletes` is true under XDND/Wayland Move,
+    /// where the source removes the originals after a successful
+    /// drop and the destination must execute a copy, not a move.
     DropFiles {
         paths: Vec<std::path::PathBuf>,
         x: i32,
         y: i32,
+        action: Option<dnd::DropAction>,
+        source_deletes: bool,
     },
     /// Pointer left the window surface. During an internal drag this is
     /// the cue to hand off to an external drag (`start_file_drag`).
@@ -471,8 +481,28 @@ pub trait Window {
     fn set_cursor(&mut self, _shape: CursorShape) {}
     /// Own the clipboard with `text` (served until another app takes it).
     fn set_clipboard_text(&mut self, _text: String) {}
+    /// Own the clipboard with a file copy/cut under every target
+    /// the platform offers (X11/Wayland GNOME copied-files +
+    /// uri-list + plain paths, Windows CF_HDROP + Preferred
+    /// DropEffect + unicode text, macOS NSFilenames/file-URL +
+    /// string), so other file managers paste files with the cut
+    /// effect where the platform carries one. The default falls
+    /// back to marker text (our own paste still works; other
+    /// apps see text) for backends without multi-target support.
+    fn set_clipboard_files(&mut self, paths: &[std::path::PathBuf], cut: bool) {
+        self.set_clipboard_text(clipboard::encode_marker(paths, cut));
+    }
     /// Ask for clipboard text; delivered as `Event::PasteText`.
     fn request_clipboard_text(&mut self) {}
+    /// Ask for clipboard *files*; delivered as `Event::PasteText`
+    /// carrying the best file payload the owner offers (GNOME
+    /// copied-files with cut, uri-list, CF_HDROP decoded to
+    /// marker text, Finder file URLs as paths), falling back to
+    /// plain text. File-manager paste uses this; text fields use
+    /// `request_clipboard_text` so copied files paste as paths.
+    fn request_clipboard_files(&mut self) {
+        self.request_clipboard_text();
+    }
     /// Ask for a clipboard image; delivered as `Event::PasteImage`
     /// (empty bytes when none). Backends without image support fall
     /// back to requesting text.
@@ -502,6 +532,17 @@ pub trait Window {
     /// Windows backends run the drag modally and only return after
     /// the drop/cancel (their `DragFinished` is already queued);
     /// Wayland returns immediately.
+    /// Confirm an external drop the app just processed
+    /// (`Event::DropFiles`): `accepted` is whether the drop plan
+    /// was legal and executed. XDND/Wayland backends hold
+    /// XdndFinished / wl_data_offer.finish until this arrives,
+    /// because reporting a performed Move makes the source
+    /// delete the originals — a rejected drop must report
+    /// failure so the source keeps its files. Backends whose
+    /// protocol already answered (OLE shell drop, NSDragging)
+    /// ignore it. Apps that never confirm get an automatic
+    /// accept after a short grace period (legacy behavior).
+    fn confirm_external_drop(&mut self, _accepted: bool) {}
     fn start_file_drag(&mut self, _paths: &[std::path::PathBuf]) -> dnd::DragStartOutcome {
         dnd::DragStartOutcome::Unsupported {
             reason: "no drag-out source on this platform/backend",

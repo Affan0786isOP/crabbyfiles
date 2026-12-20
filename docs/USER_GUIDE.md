@@ -3,8 +3,9 @@
 CrabbyFiles is a file explorer that looks and behaves the same on Windows,
 Linux, and Mac, so switching systems doesn't mean relearning your file manager.
 It is a single self-contained program: pure Rust on our own UI
-engine, with audited pure-Rust cryptography — no C, no frameworks,
-nothing else to install.
+engine, with audited pure-Rust cryptography — no C, no frameworks.
+On Linux it needs libX11, a running X11 session (or XWayland), and a
+system font (DejaVu/Noto).
 
 > Status: pre-release 0.2.0 in development; latest published
 > release is 0.1.3. Builds are unsigned. The Linux build is the
@@ -19,6 +20,14 @@ nothing else to install.
   Pictures, Music, Videos, and the system root/drive.
 - **Toolbar** — Back, Forward, Up, Refresh; an editable address bar; and a
   search box that filters the current folder as you type.
+- **Address bar paths** — type or paste a path and press Enter: `~`,
+  environment variables (`%USERPROFILE%`, `$HOME`), `file://` URLs,
+  quoted paths, and paths relative to the current folder all resolve.
+  A file path opens its folder with the file selected; a mistyped
+  path suggests the nearest matching folder. Press Tab to complete
+  the path (repeated Tab cycles through candidates and back to what
+  you typed, Shift+Tab cycles in reverse); with no matching entry,
+  Tab cycles folders from your address history instead.
 - **Breadcrumbs** — click any segment of the path to jump there.
 - **Tabs** — open folders in tabs, pin the ones you live in, reopen closed
   tabs, and pick up your session where you left off.
@@ -47,6 +56,22 @@ nothing else to install.
 - **Select** — click, Ctrl+click to toggle, Shift+click for a range,
   Ctrl+A for all. Arrow keys move the selection.
 - **Open** — double-click or Enter.
+- **Open with** — right-click a file → *Open with…* (or the command
+  palette) to pick which app opens it. Candidates are ranked: your
+  chosen default first, then the system default, recently used apps,
+  and other apps that declare the type (discovered from `.desktop`
+  files and `mimeapps.list` on Linux; on Windows/macOS the list is
+  your defaults plus the system default). Tick *Always use for …*
+  to make the choice the default for that type; defaults, recents,
+  and always-ask types persist in `associations.txt` in the data
+  dir. CrabbyFiles identifies files by both name and content:
+  a file whose contents are executable code under a document name
+  (say, `invoice.pdf` that is really a Windows program), a
+  double extension (`invoice.pdf.exe`), an unknown type, or a
+  type that runs code on double-click (`.exe`, `.bat`, `.ps1`,
+  `.sh`, installers, …) opens the chooser with a warning instead
+  of launching silently. The system default is always one row
+  away in the chooser, so nothing becomes unopenable.
 - **Copy / cut / paste** — Ctrl+C, Ctrl+X, Ctrl+V (also in the right-click
   menu). Paste, delete, and drag-and-drop run as background jobs in a
   queue with a progress dialog (overall + per-job bars, pause/resume/
@@ -59,6 +84,18 @@ nothing else to install.
 - **Rename** — F2 for one file; **Batch Rename** (right-click) for patterns
   like `{name}`, `{n:04}`, `{date}` with a live preview.
 - **Delete** — Del sends to the Trash/Recycle Bin, never straight to gone.
+- **Trash browser** — command palette → *Open Trash* lists what
+  is in the Trash (original location, deletion date, size),
+  newest first. Enter/R restores (beside the occupant when the
+  original spot is taken again), Del deletes forever and E
+  empties the Trash, each only after a second confirming
+  press. On Windows/macOS deletions go to the system Recycle
+  Bin/Trash, which the browser states instead of listing.
+- **This PC (drives)** — command palette → *This PC (drives)* lists
+  every mounted volume with filesystem and a capacity bar (red
+  under 10% free); Enter opens it, E ejects removable/optical
+  media or unmounts other non-system volumes after a second
+  confirming press. The system volume refuses.
 - **New folder** — Ctrl+Shift+N.
 - **Preview** — a details/preview pane for images, text, media metadata
   (EXIF/ID3/FLAC), PDFs, and hex; **Space** opens Quick Look.
@@ -77,9 +114,13 @@ nothing else to install.
   shown but never created. Archives are loaded into memory (512 MiB
   limit) and compress/extract run synchronously, so very large
   archives will pause the window. RAR5 and RAR4 archives browse and
-  extract stored (uncompressed) entries; compressed RAR entries
-  list but cannot be extracted yet, and encrypted archives are not
-  supported.
+  extract stored and compressed entries (solid, PPMd-block and
+  VM-filter RAR entries report an honest unsupported error).
+  Encrypted archives are supported: traditional ZipCrypto and
+  WinZip AES ZIP, 7z AES-256 (including encrypted headers), and
+  RAR5 AES-256 / RAR4 AES-128 entries prompt for the password in a
+  masked dialog; the password is used for that operation only and
+  is never persisted.
 - **Find duplicates** — size-then-hash duplicate finder (right-click menu).
 - **Disk usage** — treemap view of what's eating space.
 - **Tags, labels, ratings** — right-click → *Tags & Rating…* assigns a
@@ -147,8 +188,9 @@ nothing else to install.
   remove. A few defaults (Documents, Large files, Images) are seeded
   on first run. Collections persist in `library.toml` alongside tags.
 - **Network locations** — sidebar *NETWORK → Connect…* (or command
-  palette) browses SMB shares (`smb://server/share`), WebDAV, FTP, and
-  HTTP(S) directory listings in a virtual listing: Enter/double-click
+  palette) browses SMB shares (`smb://server/share`), WebDAV, FTP,
+  SFTP (`sftp://user@server/...`), and HTTP(S) directory listings
+  in a virtual listing: Enter/double-click
   opens (files download to a temp folder first), Backspace goes up,
   Delete removes, Ctrl+Shift+N creates a folder, Ctrl+V uploads pasted
   local files, Esc disconnects. HTTP listings are read-only. Saved
@@ -364,24 +406,36 @@ folder beside the executable instead — handy for a USB stick.
 ## Install
 
 Downloads are published on
-[GitHub Releases](https://github.com/crabbyfiles/crabbyfiles/releases)
-(Windows, Linux and macOS zips, plus `SHA256SUMS.txt`). Verify the
+[GitHub Releases](https://github.com/crabbyfiles/crabbyfiles/releases).
+The planned v0.2.0 assets (not yet published; latest published
+release is 0.1.3) are architecture-specific:
+`crabbyfiles-0.2.0-windows-x64.zip` (Windows x64),
+`crabbyfiles-linux-x86_64.zip` (Linux x86_64),
+`crabbyfiles-macos-arm64.zip` (macOS arm64 / Apple Silicon only),
+`crabbyfiles-0.2.0-setup.exe` (Windows x64 installer, only if the
+full-installer run succeeds), plus `SHA256SUMS.txt`. Verify the
 download before running it: its SHA-256 must match its line in
-`SHA256SUMS.txt` on the same release (`sha256sum -c SHA256SUMS.txt`
-on Linux, `shasum -a 256 -c SHA256SUMS.txt` on macOS,
+`SHA256SUMS.txt` on the same release (`sha256sum <asset>` on Linux,
+`shasum -a 256 <asset>` on macOS,
 `Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell). Builds
 are unsigned, so SmartScreen/Gatekeeper will warn; checksums prove
 the file is the one published, they are not code signing. A
 mismatch means re-download from the releases page, never run it.
 Or build/install from a checkout:
 
-- **Linux:** `cargo build --release && packaging/linux/install.sh`
+- **Linux (x86_64 release zip; building needs a stable Rust
+  toolchain plus the libX11 development files, and running needs an
+  X11/XWayland session and a system font):**
+  `cargo build --release && packaging/linux/install.sh`
   (installs to `~/.local`; `--uninstall` removes it;
   `--context-menus` also adds Nautilus/Dolphin/Nemo entries).
-- **Windows:** Inno Setup installer (`packaging/windows/crabbyfiles.iss`),
-  per-user and unsigned (SmartScreen will warn); silent install:
-  `crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
+- **Windows (x64):** Inno Setup installer
+  (`packaging/windows/crabbyfiles.iss`; the v0.2.0 release asset
+  `crabbyfiles-0.2.0-setup.exe` ships only if the full-installer run
+  succeeds), per-user and unsigned (SmartScreen will warn); silent
+  install:
+  `crabbyfiles-0.2.0-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
   Details: `packaging/windows/installer-notes.md`.
-- **macOS:** unsigned `.app` via `packaging/macos/make-app.sh`
+- **macOS (arm64):** unsigned `.app` via `packaging/macos/make-app.sh`
   (Gatekeeper will warn; real-Mac verification pending) — see
   `packaging/macos/INSTALL-MACOS.md`.

@@ -7,6 +7,879 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Chief 09:11 EST integrator landing: five resumed lanes (2026-12-19)
+- **All five chief lanes landed on main** (merge commits, one
+  push): Task Manager refuses reused-pid inspection and
+  end-tree signals (identity = name + start_ticks, verified
+  GUI/agent paths, 150 tests); Browser enforces CSP (header +
+  meta), sandbox, mixed content, CORS preflight/actual, SRI
+  and form-action end to end (577 tests); Notes gains Evernote
+  ENEX import/export with hostile-input caps (entity expansion
+  rejected, bounded XML/base64, safe links, 170 tests);
+  Backup/Office/Store symlink-TOCTOU hardening (unique
+  create-new staging temps, real-directory component checks,
+  atomic journal/save writes, 751 tests; union kept main's
+  legacy-bundle validation); Shell/Settings/Search/notifications
+  hostile-input bounds, bounded glob DP, honest import preview
+  (1,409 tests). Also on main since last chief check-in: Glint
+  verb-schema enforcement + audit-export streaming verify,
+  notifications docs + TOTP GUI, vault create/browse GUI and
+  idle auto-lock/reveal/edit/delete. Catalog **761 typed
+  actions**, gallery **2,163**, release-facts green. CI stays
+  disabled_manually; owed proof in `docs/TESTING_BACKLOG.md`.
+
+### Integrator union: chief lane 5 onto main bad4bee4 (2026-12-19)
+- **Lane 5 (Shell+Settings+Search) merged with
+  `origin/main` `bad4bee4`** (merge, not rebase): journal
+  undo/redo (GUI/Search/CLI), hostile-input hardening and
+  search caps unioned onto main's depth wiring. Main's
+  fold-in truth kept everywhere: catalog **761 typed
+  actions**, gallery **2,163 screenshots**; the lane's
+  stale 691 recount entries were dropped, not merged.
+  Main already carried the round-2 host-executor dispatch
+  (17 registry surfaces + 3 applet surfaces), the bounded
+  checked settings loader and colon-row deep links, so
+  those lane duplicates yielded to main's versions; lane
+  payload kept: change-journal wiring, case-insensitive
+  deep-link schemes, hostile bare-id refusal, core-key
+  batch mapping + double-apply guard, search/journal
+  hardening. No new agent verbs. Offline targeted
+  crabby-shell tests only; full suite + real-host proof
+  owed in `docs/TESTING_BACKLOG.md` (CI stays
+  disabled_manually).
+
+### Shell/Settings/Search: hostile-input hardening (2026-12-19, chief lane 5)
+- **Planted settings journal cannot rewrite history**:
+  lines with duplicate/reordered/zero sequence numbers, a
+  malformed redacted flag, a no-op transition, or a present
+  value that fails validation are now dropped whole —
+  previously an invalid value silently became "unset", so
+  undo could clear a key the entry never cleared. Journal
+  and search-history loads accept regular files only
+  (bounded), so a planted FIFO/oversized file cannot block
+  or slurp startup. `peek_undo`/`peek_redo` replace the
+  clone-probe in journal status, skipping redacted entries
+  exactly as undo/redo do.
+- **Search corpus honesty**: duplicate result ids collapse
+  to their best-ranked copy (score-separated duplicates
+  previously survived `dedup_by`, leaving two Enter
+  targets with one id) in both search and the empty-query
+  home; recent subtitles are cleaned like titles (control
+  characters/escapes degrade to a plain label); frecency
+  age saturates instead of overflowing on planted extreme
+  timestamps; keyword/subtitle/title folding and history
+  parsing are capped. A history query starting with `#`
+  now round-trips instead of being read back as a comment.
+- **Settings search bounds**: caller-supplied row scans cap
+  at 16,384 rows with per-field folding capped at 512
+  chars (tail matches past the cap are an honest limit),
+  and ranking tie-breaks are fully deterministic
+  (score/label/category/id). Ranked settings hits
+  materialized as Search overlay rows cap at 512 with
+  labels cleaned like every other title (a control-char
+  label drops its row). No new agent verbs; catalog
+  unchanged (761 typed actions, 2,163 screenshots).
+
+### Shell/Settings/Search: journal undo/redo affordances (2026-12-19)
+- **Undo/redo reachable**: the Settings change journal now
+  has user surfaces, not just library functions —
+  Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y in Settings (hint line
+  updated), "Undo last settings change" / "Redo settings
+  change" Search actions offered only when the live journal
+  can actually step, and `crabby-shell settings
+  undo|redo|journal` on the CLI. Every path shares
+  `settings_registry::undo_last_ext_write` /
+  `redo_last_ext_write`, so host pages re-apply through
+  their executor and backend rows still say stored-only;
+  the GUI refreshes settings/theme/density/snapshot and
+  Alt-Tab prefs after a restore. `journal_status` labels
+  skip redacted entries exactly as undo/redo do, so no
+  sensitive value can surface in a label. The builtin
+  (agent) Search corpus offers no journal action — a
+  labels-only corpus must not promise a host write.
+
+### Shell/Settings/Search depth: journal undo, deep-link hardening (2026-12-19)
+- **Settings change journal wired**: confirmed extension
+  writes and override clears now journal their old-to-new
+  transition to `settings-journal.txt` (sensitive values
+  dropped, owner-only atomic save, bounded load), and
+  `undo_last_ext_write` / `redo_last_ext_write` restore the
+  previous override — host-module pages re-apply through
+  their executor, applet-backend pages resync backend state
+  (plus host executor where one exists), and other
+  backend-write rows restore stored-only and say so. A planted journal naming a core key is
+  refused; undo can only touch extension overrides. The
+  journal model previously had no writer.
+- **Batch double-apply fixed**: a config key with a precise
+  core plan (`power.sleep_min`, `bluetooth.discoverable`,
+  `sound.system_sounds`, ...) no longer also triggers the
+  whole-page host executor in profile/bundle batches
+  (round-2 mapping had introduced the overlap; the failing
+  `config_change_batch_dry_run_and_journal` test caught it).
+- **Deep links unified and hardened**: registry
+  `deep_link` uses the canonical slug table
+  `--open-settings` resolves; both parsers accept
+  `settings://`, `crabby-settings://` and `settings:` in
+  any scheme case, and reject over-long, whitespace/control,
+  query/fragment/userinfo, extra-segment and
+  non-identifier row-id links instead of guessing.
+- **Bounded settings load**: the lenient config loader now
+  shares the checked loader's 2 MiB cap instead of slurping
+  an arbitrarily large planted file.
+
+### Settings round-2 host-executor registry wiring (2026-12-19)
+- **All twenty host surfaces wired end to end**: main's
+  depth wiring already dispatched the nine round-2 non-applet
+  pages through `settings_applet_backends::
+  non_applet_host_outcome` (fail-closed reconstruction) and
+  explorer options / speech / advanced through the
+  applet-backend dispatch after state sync; this lane's
+  duplicate registry builders were dropped at union in
+  favour of that single dispatch (no double-apply). What
+  the lane adds on top: core-key batch mapping for the
+  round-2 surfaces (power plan/timeouts, bluetooth/printer,
+  game mode/capture, auto-login, taskbar clock,
+  volume/mute/system sounds, update channel) with the
+  batch double-apply guard (a key with a precise core plan
+  does not also trigger the whole-page executor), stable
+  `host.<module>` step ids, and journal undo/redo resync
+  for applet-backend pages. MockRunner/fixture evidence
+  only; real-host proof owed.
+
+### Integrator landing: chief chunks 1-5 + Remy Leap-13 (2026-12-19)
+- **One push-at-last landing** onto `b1c42fc2`: Remy Leap-13
+  Paint/Text Editor/Terminal/Calculator/Clock/Clipboard
+  (#685-#690) and chief offline chunks 1-5 (Explorer
+  trash batch/sort/prune/health + cleanup fingerprint;
+  Browser PSL/CHIPS/image-button/scrolling; Viewer
+  PCX/XMP/hue-gray-sepia; Mail CardDAV dialog+sync, Calendar
+  scheduling dialog, Notes custom reminder; Archive TAR.BZ2,
+  PDF merge/split GUI, Media XSPF GUI, Store portability
+  GUI, Backup editor, Office TOC/stats/slides GUI; swoop
+  fold-in + Settings display gate). Glint had no open PRs
+  (local offline union still in progress, nothing pushed).
+- **`files.cleanup_plan` unioned to one implementation**:
+  kind-aware in-walk policy exclusion + broken-link grant
+  check (chunk 5) with categories filter, protected-root
+  refusal, and plan fingerprint (chunk 1); flattened
+  response carries scanned_at/depth_limited/complete.
+  Excluded entries are counted only, never named; nothing
+  is trashed by the verb.
+- **New verbs wired honestly, none faked**:
+  `task_manager.process_report` (redacted by default;
+  unredacted paths/cmdline need the cmdline grant, audited),
+  `image_viewer.write_metadata_copy` (XMP embed into a new
+  crabby-export copy, host-confirmation, undo deletes the
+  tagged copy), and office `writer_toc` / `writer_stats` /
+  `writer_insert_toc` / `slides_find` / `slides_replace_all`
+  / `slides_timing` (sensitive reads; writes confirm-gated,
+  not bus-undoable).
+- **Catalog re-measured 761** (739 fold-in + 6 office +
+  process_report + write_metadata_copy + 14 facade-action
+  descriptors auto-counted from main/Remy Leap-12/13 since
+  the chunk base); pin updated everywhere (apps.rs, bus/
+  host/ttev tests, README, architecture, checklist, draft
+  notes). Gallery recounted exact: header == disk == 2,163
+  PNGs, every disk path indexed, no drift.
+- Proof owed is recorded in `docs/TESTING_BACKLOG.md`
+  (chunk 1/2/4 test suites unrun at landing, GUI
+  Light/Dark/Glass renders, real-hardware proof). CI stays
+  off; nothing signed, published, or outreached.
+
+### Settings display advertised-mode gate (2026-12-18, chief chunk 5)
+- **Unadvertised resolutions no longer reach xrandr**: the
+  direct GUI apply paths (`apply_display_mode` and the
+  `display.resolution` backend suffix) now check
+  `display_mode_advertised` first. When the monitor advertises
+  a mode list, a stored resolution outside it stays stored
+  with an honest in-row suffix ("not an advertised mode for
+  this monitor") instead of a doomed/unsafe xrandr call; no
+  monitor detected is named too. An empty mode list (probe
+  learned nothing) keeps the previous validated-attempt
+  behavior. No new agent verbs; catalog stays 739.
+### Swoop agent fold-in: catalog recount 739 (2026-12-18)
+- **Thirteen swoop verbs wired into the agent bus**, none
+  faked: `notes.set_recurring_reminder` (exact undo incl.
+  recurrence anchor), `mail.carddav_sync_preview` (sensitive,
+  stateless), `archive.edit` (rename/delete/add/replace into
+  a new archive, undo deletes it), `backup.rotation_plan`
+  (plan only; execution stays CLI with the seed file),
+  `media.import_playlist` / `media.export_playlist` (export
+  sensitive: paths disclosed), `pdf.split_plan`,
+  `store.import_preview` (plan only; host store-home opt-in
+  via `P1Options.store_home`, refused without one), and
+  `files.cleanup_plan` (Explorer cleanup recommendations as
+  a read-only, policy-filtered plan; nothing trashed,
+  credential/denied/hidden excluded inside the walk and
+  counted only, escaping links excluded entirely) are newly
+  advertised (+9). `task_manager.process_inspector`
+  (sensitive), `task_manager.set_efficiency_mode`,
+  `task_manager.set_affinity`, and
+  `image_viewer.strip_metadata_copy` were already counted
+  unavailable and are now wired available (host-confirmation
+  for the writers; undo restores previous nice/mask or
+  deletes the stripped copy). Measured catalog 739 (the old 691 pin was stale by 39:
+  730 descriptors were actually registered at fold-in base,
+  +9 newly advertised here). Catalog pin 739 everywhere
+  (README, architecture, checklist, draft notes);
+  `packaging/check-release-facts.py` green. Gallery
+  recounted exact: header == refs == disk == 2,163; stale
+  2,154 claims in README/architecture/checklist/draft notes
+  fixed and duplicated count lines from merges removed.
+
+### Explorer network + archive-open worker jobs (2026-12-18)
+- **Network locations no longer block the window**: connect,
+  browse, download (single + recursive), paste-upload, delete,
+  rename, and new-folder run on a worker thread behind a modal
+  progress dialog (shared JobWorker machinery; listing snapshot
+  behind the dialog, Esc/Cancel between items on tree walks,
+  cancel-before/after with result discard for single
+  transfers/listings/connects). Core FTP recursive walks gained
+  progress variants with typed cancelled reports; the
+  protocol-neutral tree walker matches. Connect failures are
+  typed: unreachable, auth-refused, host-key unknown/changed
+  (prompt stays modal on the UI thread), and plain failures are
+  distinct; session passwords move with the job, are scrubbed
+  on failure/cancel, and never reach logs or disk. Remote
+  delete is now confirmation-gated (permanent, no trash).
+- **Archive open is asynchronous**: opening an archive (read +
+  listing decode, RAR volume-set load, nested archives) and
+  opening one entry run on the archive worker with the same
+  modal progress dialog, password prompt/retry through the
+  worker, and cancel discarding the decoded listing/entry.
+  A cheap magic sniff keeps the synchronous not-an-archive
+  fallback (handler policy) exact. Single-entry / solid-7z
+  decode limits are stated in the dialog.
+### Guest serve status freshness stamp (2026-12-18)
+- **Serve status snapshots are stamped, and stale live
+  snapshots no longer read as up**: `guest-agent serve
+  --status-file` (and `vm guest serve`) now publish v2
+  snapshots (`crabby-guest-serve-status 2`) stamped on
+  every publish with `writer-pid`, `updated-epoch-secs`,
+  and the bound socket's `socket-dev`/`socket-ino`
+  (0 = unknown/unbound; bind-error publish stamped with
+  no socket identity, initial publish after bind so its
+  identity is real). Legacy v1 snapshots still parse,
+  unstamped. `guest-agent status` and `vm guest status
+  --status-file PATH` print a freshness verdict (`live`,
+  `writer-gone`, `socket-mismatch`, or `legacy snapshot`
+  with freshness unknown, plus writer pid and snapshot
+  age) and exit 1 when a `listening`/`serving` snapshot's
+  stamp proves it stale — for `vm guest status` even when
+  a socket file is still present, so two stale artefacts
+  no longer agree into exit 0; legacy and terminal
+  snapshots keep exit 0. The stamp proves writer/socket
+  identity at publish and writer liveness now, still not
+  a heartbeat: counts stay last-reported, `live` means
+  "not proven gone" (a reused pid reads live), and no
+  guest attachment is proven. Fixture/socket CLI evidence
+  only; live QEMU guest and shell/UI consumer still owed.
+### Installer recovery hardening follow-ups (2026-12-18)
+- **Journal parent pin + serial-first recovery match**
+  (Remy cross-review follow-ups on #655/#657): preparing
+  the canonical journal parent now refuses a pre-existing
+  state directory with group/other permission bits or a
+  foreign owner (effective uid where knowable) instead of
+  accepting it as-is — refusal, never silent chmod/chown;
+  ancestors above the state directory are not pinned.
+  Recovery identity re-probe now matches the sealed disk
+  serial first, so sdX renumbering across a reboot still
+  finds the target; duplicate serial matches (or duplicate
+  device paths when no serial was sealed) classify as
+  `target-ambiguous` manual intervention rather than
+  first-wins, and a path match never overrides a sealed
+  serial. Fixture evidence only; execution remains
+  gate-refused, QEMU/hardware recovery proof still owed.
+
+### Installer recovery identity re-probe (2026-12-18)
+- **Recovery identity is re-probed, not trusted from the
+  journal**: `--recovery-notice PATH` and the installer GUI
+  launch now probe live disks read-only and classify the
+  journal against that re-probed identity, so the Welcome
+  banner / CLI notice can show a verified match or a
+  swapped-disk identity mismatch instead of always
+  reporting identity as not re-probed. New
+  `--recovery-manifest PATH` modifier (installer GUI and
+  `--recovery-notice` only; strict rc2 argument conflicts
+  mirroring `--recovery-journal`) presents the sealed
+  install manifest so its digest is checked against the
+  journal: the read is bounded (1 MiB, regular file only,
+  symlink/fifo refused) and an unreadable or unverifiable
+  manifest is refused — exit 1 with no notice on the CLI,
+  a corrupt-style refusal banner in the GUI — never
+  silently ignored. Resume execution remains gate-refused;
+  fixture evidence only, real-hardware/QEMU recovery proof
+  still owed.
+
+### Managed guest status seam consumer (2026-12-18)
+- **`vm guest status` can read the serve status seam**:
+  `crabby-compat vm guest <registry> <name> status
+  --status-file PATH` composes the existing no-connect
+  socket probe with strict parsing of the guest-agent
+  serve counts-only status snapshot (`read_serve_status`;
+  strict rc2 args validated before the registry is read —
+  `--status-file PATH` at most once, unknown/repeated/
+  value-less flags refused; without the flag the status
+  report is unchanged, and `plan` advertises the flag).
+  The socket verdict prints first, then the state/stopped
+  tokens and session/message/window-control counts with
+  the last-reported, not-proof-of-life note; a corrupt or
+  missing seam is refused (exit 1) with the socket verdict
+  still printed. Disagreeing pairs are flagged, not
+  reconciled (`listening`/`serving` with an absent socket
+  is inconsistent/stale; `ended`/`failed` with a present
+  socket may be a stale socket), and exit 0 requires the
+  socket present, the seam parsing, and a
+  `listening`/`serving` state — anything else exits 1.
+  Fixture/socket evidence only; a live QEMU guest and a
+  shell/UI consumer are still owed.
+### Canonical install-journal placement (2026-12-18)
+- **The recovery journal has a canonical home**:
+  `journal_placement` discovery is explicit flag, then
+  `CRABBY_INSTALL_JOURNAL`, then
+  `/var/lib/crabby-installer/install-journal.txt`
+  (relocatable via `CRABBY_INSTALL_STATE_DIR`, absolute
+  only; empty selected values refuse rather than fall
+  back and hide a recorded install). The wizard probes
+  the canonical journal by default on GUI launch
+  (missing shows no notice; screenshot renders never
+  probe it), and the helper journals there in sandbox
+  form via `--journal-state-dir PATH` (conflicts with
+  `--journal`, `--resume` allowed, strict rc2),
+  preparing the parent directory guarded (0700
+  creation, symlinked components refused). Honest
+  limit: on a live session the state directory may be
+  tmpfs, so the journal may not survive reboot/power
+  loss without live persistence — reported, not
+  claimed; real-execution journaling and QEMU/hardware
+  recovery proof stay owed.
+
+- **Recovery identity is re-probed, not trusted from the
+  journal**: `--recovery-notice PATH` and the installer GUI
+  launch now probe live disks read-only and classify the
+  journal against that re-probed identity, so the Welcome
+  banner / CLI notice can show a verified match or a
+  swapped-disk identity mismatch instead of always
+  reporting identity as not re-probed. New
+  `--recovery-manifest PATH` modifier (installer GUI and
+  `--recovery-notice` only; strict rc2 argument conflicts
+  mirroring `--recovery-journal`) presents the sealed
+  install manifest so its digest is checked against the
+  journal: the read is bounded (1 MiB, regular file only,
+  symlink/fifo refused) and an unreadable or unverifiable
+  manifest is refused — exit 1 with no notice on the CLI,
+  a corrupt-style refusal banner in the GUI — never
+  silently ignored. Resume execution remains gate-refused;
+  fixture evidence only, real-hardware/QEMU recovery proof
+  still owed.
+
+### Session input-device activity (2026-12-18)
+- **Opt-in, metadata-only input activity for
+  `crabby-shell session-services`**: new
+  `--activity-input-dir PATH` (e.g. `/dev/input`; strict
+  rc2 args — duplicate/missing/empty value, conflicts
+  with `--touch-activity`) lets the loop count an
+  advancing mtime on an `event<digits>` entry in that
+  directory as user activity, alongside or instead of
+  the `--activity-file` seam (`SysfsProbe::
+  with_input_activity_dir`). The scan is bounded and
+  metadata-only: input devices are never opened and no
+  input events are read, and a missing/unreadable
+  directory counts as no activity. The packaged unit
+  default is unchanged (seam-only, `--dry-run`; the
+  input dir is a drop-in opt-in). Fixture evidence only;
+  live-session proof against real `/dev/input` activity
+  still owed.
+### Snapshot subvolume conversion (2026-12-18)
+- **`/.snapshots` is created/converted as a btrfs
+  subvolume**: `crabby-snapshot-setup --apply` now creates
+  `/.snapshots` directly as a btrfs subvolume (0750) when the
+  `btrfs` binary is present, falling back to a plain
+  directory plus a conversion-owed note (apply still
+  succeeds) when creation fails or `btrfs` is absent. New
+  `--convert-subvolume` mode converts an empty plain
+  `/.snapshots` directory (an existing subvolume is reported
+  as such, exit 0) and refuses, writing nothing, a non-empty
+  plain directory (snapshot data is never moved; that
+  conversion stays manual), a symlink, a missing or
+  non-directory `/.snapshots`, no snapper config, absent
+  `btrfs`, a live/non-btrfs root, or a non-root caller; a
+  create failure after removing the empty directory restores
+  a plain 0750 directory. `--boot-apply` converts a staged
+  empty plain directory on an already-ready system and logs
+  the conversion still owed at exit 0 for a non-empty
+  directory or absent `btrfs`, never failing the boot; its
+  repair path creates a subvolume when `btrfs` is present.
+  `--status` names the state (subvolume, plain directory
+  with conversion owed, or non-empty plain directory needing
+  manual conversion) with ready/exit semantics unchanged,
+  and `--plan` is state-aware about subvolume
+  creation/conversion owed. Fixture evidence only (fake
+  `btrfs` in `validate-distro.sh`); a first real snapper run
+  and real snapshot/rollback proof on an installed system
+  remain owed.
+### Installer recovery surface (2026-12-18)
+- **Interrupted installs are surfaced in the wizard**: new
+  `recovery_surface` module probes an install journal
+  (`--recovery-journal PATH` or `CRABBY_INSTALL_JOURNAL`;
+  no default path is guessed) and shows a Welcome-step
+  banner with the classifier verdict (resume-available /
+  manual-intervention / identity-mismatch / not-started /
+  completed / corrupt-refused), jobs recorded done, target
+  and mode. A present-but-corrupt journal is reported,
+  never silently ignored; a missing one shows nothing.
+  Resume stays disabled until disk/manifest identity is
+  re-probed to a verified match, and execution remains
+  gate-refused. Read-only `--recovery-notice PATH` prints
+  the same notice (exit 1 only for a corrupt journal).
+  Light/Dark/Glass Welcome renders added (gallery 2139).
+### Settings host-executor GUI wiring (2026-12-18)
+- The eight shell-next8 host-executor surfaces (Input,
+  Accessibility, Time & Language, Multitasking, Privacy,
+  Search, Storage, Apps) are now operable end to end in
+  Settings: every confirmed write reconstructs the surface
+  model from persisted overrides plus core values and runs
+  the executor, reporting Applied/Partial/Refused per leg;
+  each page gains a localized "Apply to host now" button,
+  Storage a danger-gated cleanup, Apps default/startup apply
+  buttons and a Flatpak uninstall picker. Core Privacy/
+  Storage/Accessibility/Time rows apply their surface on
+  confirm, and profile/bundle batch apply gains one
+  confirmation-gated host step per changed surface. Host
+  legs remain mock-verified; real GNOME/Windows/macOS proof
+  is owed (docs/TESTING_BACKLOG.md).
+
+### Session-services status seam (2026-12-18)
+- **Counts-only loop status, publishable and readable**:
+  `crabby-shell session-services --status-file PATH` now
+  publishes a counts-only status seam (state
+  starting/running/finished, tick/executed/refusal/failure/
+  family-block/family-gate/audit/status-error counts, next
+  wake, dry-run and family-child flags, epoch stamps; no
+  names, paths, or command text) on start, each tick, and
+  finish. Publishing errors are counted (`status-errors=` on
+  the done line) and never fatal. New reader mode
+  `session-services --status --status-file PATH` prints one
+  summary line (strict rc2 args: conflicts with every loop
+  flag except `--status-file`; load/parse failure exits 1).
+  The packaged systemd user unit publishes to
+  `%t/crabby-session/status.txt` under its runtime directory,
+  still defaulting to `--dry-run`. Fixture/model evidence
+  only; a live UI consumer and live-session proof are owed.
+
+### Guest-agent serve status seam (2026-12-18)
+- **Host serve publishes a counts-only status snapshot**:
+  `guest-agent serve --status-file PATH` (and the managed
+  `vm guest serve` bridge, same strict flag parser) rewrites
+  a strict fixed-key snapshot atomically at 0600 on listen,
+  each session start/end, and at the end —
+  listening/serving/ended/failed plus cumulative
+  session/message/file/window-control counts, never titles,
+  file names, clipboard, or error strings — so a shell/UI
+  consumer no longer has to wait for the final stdout
+  report. An unwritable seam refuses the serve up front
+  (bind failures still publish `failed`/`bind-error`);
+  later publish failures warn and fail the exit code
+  without killing a live session. New
+  `guest-agent status <status-file>` strictly parses and
+  prints the snapshot (last-reported state, not proof of
+  life). Fixture/socket evidence only; no live QEMU guest
+  or shell consumer verified.
+### Mail/Calendar Leap-22: Graph delta sync, GUI writes, JSCalendar surface (2026-12-18)
+- **Microsoft Graph delta sync**: first round reads
+  `calendarView/delta` and persists the `@odata.deltaLink`
+  bound to account + Graph calendar + local calendar +
+  window; later rounds spend it host-pinned and apply only
+  changes and `@removed` tombstones. Expired token
+  (410/`syncStateNotFound`), rolled window, or binding
+  mismatch triggers an honest full resync whose merge
+  prunes vanished in-window Graph events (local-only and
+  out-of-window events untouched). 401/403/429 propagate
+  with the stored cursor kept; token never in errors.
+- **Graph GUI write wiring**: create/edit/delete in the
+  Microsoft-mapped calendar queues persisted pending writes
+  (coalesced; delete needs a confirming second click;
+  moving an event out queues a server delete). Sync rounds
+  replay the queue in order before reading, re-key created
+  events to `graph:<id>`, keep the queue intact on
+  transport/429/5xx/auth failure with `Retry-After`
+  surfaced, and drop already-gone 404 writes with a
+  warning. Status says "queued" until Graph accepts;
+  sync card shows the pending count (en/es/fr/de).
+- **JSCalendar surface**: `--jscalendar` import (bounded,
+  dedupe, losses printed; merge+persist with `--store`) and
+  `--export-jscalendar` Group export in Crabby Calendar,
+  plus gated agent verbs `calendar.import_jscalendar` /
+  `calendar.export_jscalendar` wired through the agent bus
+  (catalog pin 285 -> 290). Still no JMAP transport.
+- Screenshots: `apps/calendar/calendar-graph-queue-{light,
+  dark,glass}.png` (queued Microsoft writes state).
+  Mock/scripted-transport proof only; live Microsoft
+  account and real-desktop proof owed in
+  `docs/TESTING_BACKLOG.md`.
+### Explorer archive worker + details columns (2026-12-18)
+- **Archive compress/extract run on a worker thread** behind a
+  modal progress dialog (bytes/percent/elapsed/ETA, Esc/Cancel
+  between entries, input gating, typed worker failure, listing
+  reload): cancelled compress writes no archive, cancelled
+  extract leaves written files in place and reports the count,
+  and the encrypted-archive password prompt retries through
+  the worker with its attempt count intact. Core extractors
+  gained progress/cancellation variants for every format.
+- **Details columns**: choose visible columns (Name/Type/Size/
+  Modified/Extension/Rating/Tags) from the header menu, drag
+  separators to resize, size-to-fit, reset — remembered per
+  folder. Extension sorts; Rating/Tags are display-only.
+
+### Sandbox resume execution (2026-12-18)
+- **Interrupted journaled sandbox runs can resume**: new
+  `execute_sandbox_resume` and helper
+  `--execute-sandbox ... --journal <path> --resume`
+  (strict rc2 args: `--resume` requires `--execute-sandbox`
+  and `--journal`, no repeats, refused with
+  `--validate`/`--execute`; the `journal` event carries
+  `resume=true`). Resume runs only on a `Resume` verdict
+  identity-bound to the presented manifest (sealed digest,
+  device/serial, job sequence); missing, unreadable,
+  identity-mismatched and not-started/completed/
+  manual-intervention journals refuse
+  (`journal-missing`/`journal-unreadable`/
+  `journal-identity-mismatch`/`journal-not-resumable`)
+  with the journal untouched. `Done` jobs are skipped —
+  the GPT is not rewritten when `partition` is already
+  done — the partial target tree is accepted only under
+  `--resume`, and the journal transitions back to running,
+  saving per job start/done/failure to `Completed`.
+  Sandbox form only; real execution stays gate-refused,
+  and journal placement plus QEMU power-loss and
+  real-hardware recovery proof remain owed (gates 3/5).
+
+### Release-facts secondary-count pin (2026-12-18)
+- **Checker drift sweep on fresh main found no count drift**
+  (catalog 691, suite 40, screenshots 2127 exact
+  header==refs==disk==TOC, crates 51; release-facts,
+  doc-drift, suite-catalog, workspace, dependencies and
+  test-packaging green), so the unpinned restatements are now
+  pinned instead: `check-release-facts.py` verifies
+  ARCHITECTURE current-status counts, the draft-notes
+  re-measure line, and every stacked line-start gallery
+  header against source (inline historical gallery counts
+  stay exempt snapshots). Merging newer main then surfaced
+  real drift the pins caught: 6 explorer file-tools shots
+  landed unindexed (2127 to 2133 exact, TOC explorer-depth
+  30 to 36, all count restatements synced). Mutation
+  fixtures in the checker
+  self-test and `test-packaging.py`. Offline only; nothing
+  signed, submitted, or published.
+
+### Family-gate auto-publish (2026-12-18)
+- **Session loop publishes the family-gate seam**:
+  `crabby-shell session-services --family-child NAME` now
+  auto-publishes `applets/family-gate.txt` whenever the
+  verdict changes, so crabby-login/crabby-lock (via
+  `CRABBY_FAMILY_GATE_FILE`) see bedtime/screen-time/category
+  blocks without a manual `family-gate --publish`. Publishing
+  happens even under `--dry-run` (dry-run only stops the idle
+  actuators); `--no-family-gate-publish` (strict rc2 args)
+  opts out, and the loop summary reports
+  `family_gate_publishes`/`family_gate_errors`. Fixture/model
+  evidence only; live greeter/session enforcement still owed.
+
+### Journal-wired sandbox execution (2026-12-18)
+- **Recovery journal written during sandbox runs**: the
+  #639 journal/classifier had no writer. New
+  `InstallJournal::from_parsed` and
+  `execute_sandbox_journaled` (helper
+  `--execute-sandbox ... --journal <path>`, strict rc2,
+  sandbox-only) create the journal validated/dispatched
+  after preflight passes (a preflight refusal leaves no
+  journal), save it atomically at every job
+  start/done/failure, and mark it completed at the end.
+  A pre-existing journal is never overwritten — presence
+  refuses with the classifier verdict, corrupt refuses
+  untouched — and a mid-run save failure fails the run
+  rather than continuing unjournaled. Sandbox form only;
+  real execution stays gate-refused, journal placement
+  and resume/power-loss proof owed (gates 3/5).
+
+### Family-gate seam for login/lock (2026-12-18)
+- **Login/lock consult family decisions**: shell
+  `family_decision_now` verdicts were invisible outside
+  crabby-shell, so bedtime/screen-time/category blocks never
+  reached the login/lock models. New `crabby-shell family-gate
+  --child NAME [--category CAT] [--date D] [--hour H]
+  [--publish]` (strict rc2 args; report-only by default)
+  publishes a guarded strict-format `applets/family-gate.txt`
+  seam (atomic 0600, symlink refusal); crabby-auth gains the
+  shared bounded parser, guarded loader, and fail-closed
+  evaluation (a stale blocking verdict still blocks);
+  crabby-login/crabby-lock read `CRABBY_FAMILY_GATE_FILE` and
+  refuse the model auth attempt with the family reason before
+  lockout/authenticator, no lockout penalty. Both stay
+  previews; real greeter/session-lock enforcement and
+  live-session proof owed. Gallery drift repaired in-branch
+  (calendar CalDAV-auth trio indexed, 2124 to 2127 exact).
+### Interrupted-install recovery journal (2026-12-18)
+- **Journal + recovery classifier + read-only status CLI**:
+  new `install_journal` module records an install run's
+  sealed manifest digest, target device+serial binding,
+  mode, journal phase and per-job module/destructive-flag/
+  phase (no secrets), stored atomically at 0600 with
+  symlink/fifo/corrupt refusal on load. The classifier
+  judges an interrupted run from the journal plus freshly
+  probed identity facts — not-started, resume-from-job,
+  completed, manual intervention or identity mismatch —
+  under a never-guess rule: a started/failed
+  destructive-class or unknown job is manual intervention,
+  and a digest/serial mismatch refuses rather than letting
+  a swapped disk inherit the run. New `crabby-installer
+  --journal-status PATH` prints the recorded state and verdict read-only
+  (strict rc2 args; identity labelled not re-probed).
+  Fixture evidence only: the helper does not yet write
+  the journal during a real run, destructive execution
+  remains gate-refused, and QEMU/real-hardware recovery
+  proof (incl. power loss mid-destructive-job) is owed.
+
+### Session-services DST timezone database (2026-12-18)
+- **`--tz-file` for `crabby-shell session-services`**: the
+  loop's family date/hour can now resolve its UTC offset
+  per tick from a TZif timezone database
+  (`LoopOptions.tz_database`) instead of only the fixed
+  `--tz-offset-secs`, so DST transitions are followed
+  without a restart or a new offset. `--tz-file PATH`
+  conflicts with `--tz-offset-secs` and with
+  `--touch-activity` (strict rc2 args); the file is loaded
+  once at startup and an unreadable or invalid file exits
+  2 with a named error, never a silent fixed-offset
+  fallback. The database is never re-read and no system
+  zone is discovered. Synthetic TZif fixture evidence
+  (spring-forward flips the family bedtime decision);
+  live proof against real system tzdata owed.
+### Hyprland window-control apply (2026-12-18)
+- **Guest focus/close on Hyprland feeds, title-matched**:
+  feed ids are folded 64-bit addresses, so new
+  `crabby-guest-agent window-control --apply hyprland
+  --request focus:ID|close:ID --title TITLE
+  [--hyprctl-bin PATH] [--execute]` CLI (strict rc2 args,
+  dry-run plan default) re-reads `hyprctl clients -j` and
+  dispatches `focuswindow`/`closewindow` by address only
+  on a unique exact title match (zero/duplicate matches
+  refused, still rc0; hyprctl failure non-zero), and the
+  sync loop now resolves hyprland-feed ids to their exact
+  feed title and applies via the agent (absent id/empty
+  title counted unapplied, never guessed). Fixture
+  fake-hyprctl/fake-agent evidence; live Hyprland guest
+  proof owed.
+### Managed VM guest-agent channel (2026-12-18)
+- **`vm guest` registry bridge**: `crabby-compat vm guest
+  <registry.txt> <name> plan|status|serve [--execute]
+  [guest-agent serve flags...]` resolves a registered
+  spec's guest-agent socket like `vm control` resolves its
+  QMP socket. `plan` prints the channel, toggles, and the
+  spec-derived clipboard policy (raw `guest-agent serve`
+  has no spec and always allows shared clipboard; a
+  `--no-clipboard` spec is honoured here); `status` probes
+  the socket path without connecting; `serve` dry-runs by
+  default and on `--execute` runs the identical session
+  machinery under the spec policy. Specs without
+  `--guest-agent-socket` are refused with the re-register
+  remedy. Fixture/socket evidence; live QEMU guest proof
+  owed.
+
+### Native Wayland window-control apply (2026-12-18)
+- **Guest focus/close on Wayland feeds, title-matched**:
+  foreign-toplevel handle ids are connection-local, so new
+  `crabby-guest-agent window-control --apply wayland
+  --request focus:ID|close:ID --title TITLE [--execute]`
+  CLI (each `--request` immediately paired with its
+  `--title`, strict rc2 args, dry-run plan prints title
+  length only) activates/closes only a unique exact title
+  match on its own connection (zero/duplicate matches
+  refused, still rc0), and the sync loop now resolves
+  wayland-feed ids to their exact feed title and applies
+  natively (absent id/empty title counted unapplied;
+  Hyprland ids still counted unapplied). Fixture
+  fake-compositor/fake-agent evidence; live guest proof
+  owed.
+
+### Installer disk serial/WWN binding (2026-12-18)
+- **Sealed target identity in the privileged helper**: the
+  install manifest seals the target disk's serial/WWN
+  (`disk_serial`, empty when the probe exposed none) and
+  `validate_request` binds the helper's re-probe to it —
+  a different or absent probed serial refuses
+  (`target-serial-mismatch`, so a same-model disk swapped
+  onto the same device node cannot inherit the approval),
+  and a plan sealed without a serial the helper's probe can
+  see refuses (`target-serial-unbound`, re-approve with the
+  current probe; a probe downgrade cannot silently drop
+  the binding). Neither side having a serial (demo/
+  file-backed/virtual disks) keeps the existing
+  device+model+size+removable checks. Malformed serial
+  forms refuse at manifest parse; the audit log still
+  carries sanitised codes only. Fixture evidence;
+  real-hardware serial proof remains gate 5, destructive
+  execution still refused.
+### Session-services packaged unit + activity producer (2026-12-18)
+- **Packaged systemd user unit**
+  (`packaging/linux/systemd/crabby-session-services.service`)
+  for the session-services loop, defaulting to `--dry-run`
+  (plans/audits only; real blank/lock/suspend requires an
+  explicit drop-in, since Balanced idle defaults are
+  nonzero), plus a guarded `--touch-activity` producer mode
+  for the activity mtime seam (strict args, symlink/
+  non-regular refusal, 0600 create). Unit pins and mutation
+  fixtures in test-packaging. Fixture evidence only;
+  live-session proof owed.
+
+### Native X11 window-control apply (2026-12-18)
+- **Guest focus/close without wmctrl on X11 feeds**: new
+  `x11_window_control` module sends EWMH
+  `_NET_ACTIVE_WINDOW`/`_NET_CLOSE_WINDOW` client messages
+  to the root window over the existing pure-std X11 client
+  (local displays only, unknown ids refused never guessed,
+  GetInputFocus sync barrier before claiming applied), new
+  `crabby-guest-agent window-control --apply x11 --request
+  focus:ID|close:ID [--execute]` CLI (strict rc2 args,
+  dry-run plan default), and the sync loop now applies
+  x11-feed requests natively instead of shelling out to
+  wmctrl (wmctrl/sway feeds unchanged; Hyprland/native-
+  Wayland ids still counted unapplied). Fixture fake-X-
+  server/fake-agent evidence; live WM/guest proof owed.
+
+### Session-services loop runner (2026-12-18)
+- **`session_services_loop` + `crabby-shell
+  session-services` CLI**: the round-6 orchestrator now has
+  a caller — bounded sysfs power-supply AC probe
+  (fail-safe AC), activity seam-file mtime probe, civil
+  date/hour from epoch + fixed tz offset, wake-capped
+  runner with `--once`/`--max-ticks`/`--dry-run` and
+  strict rc2 args. Without `--dry-run`, idle deadlines
+  dispatch real systemctl/loginctl/xset argv; family
+  blocks are surfaced and audited, not enforced.
+  Input-device activity capture and live-session proof
+  stay owed.
+
+### Guest window-control requests (2026-12-18)
+- **Host focus/close for seamless guest windows**: protocol
+  kinds 19/20 (`WindowFocusRequest`/`WindowCloseRequest`)
+  under the negotiated `WINDOW_CONTROL` cap, known-open
+  validators on both sides, daemon `--window-control-file`
+  seam queue, host `guest-agent serve
+  --focus-window/--close-window`, and sync-loop apply via
+  wmctrl/swaymsg where the feed id maps directly
+  (Hyprland/native-Wayland counted unapplied). Fixture/
+  fake-tool evidence; live-guest proof owed.
+
+### App-manifest generated-metadata drift gate (2026-12-18)
+- **`app_manifest.py check-generated`**: regenerates all 19
+  apps' website/listing JSON in memory and byte-diffs the
+  committed `apps/<slug>/generated/` pairs (also part of
+  `check`, so the packaging integration gate runs it);
+  missing/stale/extra/symlinked generated entries and
+  manifest-less app directories fail. Claims audit pins each
+  manifest's crate to its suite-catalog binary/package row
+  (four documented naming-drift exceptions) and to a real
+  binary entry point. All 19 generated pairs were already
+  committed and regenerate byte-identically; no manifest
+  drift found. Store/website consumption still owed — no
+  consumer exists yet, nothing submitted or signed.
+### Leap-14 planners + agent catalog wiring (2026-12-18)
+- **Explorer transfer-queue planner**: dry-run copy plan
+  for a folder tree into a destination (batch conflict
+  pre-resolution block/skip/staged overwrite/rename-suffix/
+  keep-newer, duplicate destinations blocked, worker-lane
+  scheduling with bandwidth ETAs, checkpoint offsets,
+  per-entry verification plan; actionable entries
+  release only against the host confirmation gate, the
+  plan token itself is not exposed to agents);
+  read-only, nothing copied, sensitive/denied/hidden
+  excluded on both sides and counted.
+- **Browser site-data planner**: per-origin/per-site usage
+  rollups across six buckets, three-level quota write
+  planning, third-party partition accounting, and cleanup
+  planning (expiry, inactivity purge, clear-on-exit, quota
+  pressure) as counts and bytes only (origins never
+  returned, nothing deleted or written; browser 440
+  tests). Executing a per-site clear stays user-only:
+  `browser.clear_site_data` is catalogued unavailable,
+  never delegable.
+- **Mail outbox + calendar series-split planners**: SMTP
+  reply classification, per-recipient outcome folding,
+  deterministic backoff, and a bounded drain plan
+  (undo window, auth hold, batch/account/domain caps,
+  dead-letter reasons; nothing sent); this-and-following
+  recurring series split with a dry-run plan plus atomic
+  confirmation-gated apply (COUNT/UNTIL truncation,
+  EXDATE/RDATE/override migration, fresh id/UID;
+  mail 306+5, calendar 243+19+3 tests).
+- **Shell notification digest + search smart folders**:
+  scheduled digest release planning (weekday/minute
+  schedules, due window, per-app immediate/digest/exclude,
+  critical bypass, duplicate collapse, caps) and policy
+  validation; typed smart-folder criteria (kind/extension/
+  size/dates/path/tags/hidden/content excerpt) with
+  per-match explanation, presets, and validation over
+  caller-supplied entries (shell 617 tests with 1
+  pre-existing packaging-registry failure, search 114
+  tests; planners only, host presents/executes).
+- **Backup restore-drill, office lint, store offline
+  bundle planners**: drill cadence/rotation/checklist with
+  scratch and duration budgets (facade drill/verification/
+  location history honestly unknown); Writer/Sheets/Slides
+  accessibility and draft-quality lint with score;
+  dependency-closed pinned offline install bundle with
+  manifest freshness and volume packing over the last
+  verified manifest (none loaded = blocked, never
+  simulated; plan only, nothing restored, fixed,
+  downloaded, or installed).
+- **Paint imaging reads** (worker PR #524 audit):
+  `paint.image_stats` (entropy, percentiles, dominant
+  colours) and `paint.wand_probe` (magic-wand region
+  preview) wired read-only; the other worker PRs
+  #518-#523 added no facade verbs (Image Viewer #522 was
+  hardening only).
+- **Agent catalog**: all 16 Leap-14 facade verbs plus the
+  2 Paint verbs wired into the bus (645 to 663, then
+  the 4 Paint pro-tools reads seam-score/measure/
+  dither-preview/path-stats and the 7 Text Editor
+  body reads (unicode audit, conflict report, patch
+  check, column extract, breadcrumbs, guides,
+  large-file report) to **674**; the
+  p1 nine and shell/search five were auto-counted in
+  descriptors since the 645 pin -- p1 panicked on missing
+  verb-table rows, shell/search carried placeholder
+  mutates/schema -- now wired for real; files/office/paint
+  four are new manual descriptors). Fourteen are read-only
+  planners/reads; `calendar.split_series` is a
+  confirmation-gated atomic mutation,
+  `browser.clear_site_data` is unavailable/never
+  delegable, and the rest change nothing. Sensitive
+  classification for mail outbox drain, calendar
+  series-split plan, shell digest plan, search smart-folder
+  evaluation, backup restore-drill, and office lint, so
+  `readonly` excludes them; site-data verbs return counts
+  only and the asked-about origin is never echoed.
+- **Notifications catalog gate**: the already-counted
+  `notifications.list_schedules` / `upsert_schedule` /
+  `remove_schedule` facade verbs now dispatch with real
+  schemas, facade permission gates, undo, and sensitive
+  classification for the schedule listing (names/times
+  reveal routine); `notifications.list_redacted` is now
+  wired as a sensitive metadata-only read (ids/apps/
+  urgency/state, never titles or bodies; facade
+  `can_read` gate). Union recount against fresh `main`
+  (which had gained 6 facade verbs since the bundle base
+  and a browser `service_workers` clear-data field the
+  agent initializer had not caught up with, fixed here):
+  catalog pin **691** dispatchable verbs (674 bundle +
+  list_redacted + 16 main verbs since the bundle base,
+  incl. wiring the 7 facade verbs main had added without
+  adapter rows: browser service-worker list/unregister,
+  calendar presence day-brief/focus-audit/OOO-conflicts/
+  next-up, mail assess_message_safety — sensitive reads,
+  unregister destructive; gallery 2112).
+
 ### Installer Install step wired to helper bridge (2026-12-18)
 - **Rendered Install step consumes WizardRun**: Summary seals
   the plan, Install step renders the pure per-phase view
@@ -521,7 +1394,7 @@ version (currently 0.2.0, pre-release; packaging prep on
 - Inline embedded-filespec resolution, cross-run
   glyph-weighted search rectangles, en/fr/de/es chrome
   i18n (`--locale`), manifest copy/limits finalized.
-### Tasks Leap-1 finalization (2026-12-17)
+
 - **Task Manager i18n depth**: actions, confirmations, column
   headers, search prompts, startup enable/disable and short
   status labels now translated En/Fr/De/Es (was tabs/labels
@@ -531,7 +1404,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   confirmed, long copy hand-written in the crate README,
   honest Windows/macOS/i18n limits recorded.
 
-### Disk Management bundle (2026-12-17)
+
 - Read-only GPT/MBR/hybrid partition-table parser with CRC32
   verification (`--table`), `/etc/fstab` model (`--fstab`),
   persisted theme/locale/selected-disk prefs, En/Fr/De/Es label

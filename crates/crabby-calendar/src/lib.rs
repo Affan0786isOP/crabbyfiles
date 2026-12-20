@@ -18,8 +18,23 @@
 //! [`datetime::TimeZone`]). Reminder delivery state lives in
 //! [`reminders`]; CalDAV sync-session bookkeeping in
 //! [`sync_session`].
+//!
+//! Real-server proof is still owed and is not claimed here:
+//! CalDAV is exercised against scripted transports and
+//! fixtures, not a live server account, and scheduling mail
+//! is handed to Crabby Mail for review/queueing (Calendar
+//! itself sends nothing). Provider quirks remain unverified
+//! until a real CalDAV account and a real SMTP acceptance
+//! are run end to end.
 
 pub mod agent;
+pub mod alarm_ext;
+pub use alarm_ext::{
+    acknowledge_alarm, build_snooze_alarm, parse_extended_alarms, plan_alarm_delivery,
+    write_extended_alarm, AlarmDecision, AlarmDeliveryPlan, AlarmExtError, AlarmExtResult,
+    AlarmPlanEntry, AlarmRelation, ExtendedAlarm, LocationState, Proximity, MAX_ALARM_EXT_BYTES,
+    MAX_ALARM_FIELD_BYTES, MAX_EXTENDED_ALARMS, MAX_SNOOZE_DEPTH,
+};
 pub mod availability;
 pub use availability::{
     availability_events_from_store_assuming_utc, merge_time_spans, plan_availability,
@@ -30,6 +45,21 @@ pub use availability::{
     MAX_AVAILABILITY_SLOTS, MAX_DAILY_WINDOWS,
 };
 pub mod caldav;
+pub mod calendar_meta;
+pub mod dav_auth;
+pub use calendar_meta::{
+    normalize_color, normalize_source, parse_calendar_meta, parse_document_meta, plan_subscription,
+    uri_host, write_calendar_meta, write_conference, CalendarImage, CalendarMeta, Conference,
+    ConferenceFeature, ConferenceSafety, DocumentMeta, EventConferences, ImageDisplay, ImagePlan,
+    MetaError, MetaResult, SubscriptionPlan, MAX_CONFERENCES_PER_EVENT, MAX_INLINE_IMAGE_BYTES,
+    MAX_META_BYTES, MAX_REFRESH_SECS, MIN_REFRESH_SECS,
+};
+pub mod participant;
+pub use participant::{
+    normalize_address, parse_participants, plan_roster, write_participant, Participant,
+    ParticipantError, ParticipantResult, ParticipantType, RosterEntry, RosterEntryKind, RosterPlan,
+    MAX_PARTICIPANTS_PER_EVENT, MAX_PARTICIPANT_BYTES, MAX_PARTICIPANT_FIELD_BYTES,
+};
 pub mod caldav_sync;
 pub mod conflict_planner;
 pub use conflict_planner::{
@@ -41,14 +71,35 @@ pub use conflict_planner::{
 pub mod datetime;
 pub mod demo;
 pub mod exceptions;
+pub mod graph;
 pub mod i18n;
 pub mod ics;
+pub mod itip;
+pub mod keychain;
+pub use itip::{
+    accept_counter, apply_itip, apply_proposal, build_add, build_cancel, build_cancel_document,
+    build_counter, build_decline_counter, build_imip_body, build_invite_handoffs,
+    build_proposal_reply, build_publish, build_refresh, build_refresh_request, build_reply_handoff,
+    build_request, event_changes, extract_imip, extract_method, handoff_file_name, imip_subject,
+    outcome_status_line, parse_itip, plan_itip, plan_reply_transport, reply_handoff_file_name,
+    serialize_reply_handoff, ItipAction, ItipMessage, ItipMethod, ItipOutcome, ItipProposal,
+    ProposalKind as ItipProposalKind, ReplyTransportPlan, ReplyTransportState,
+    ITIP_HANDOFF_VERSION, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
+};
 pub mod journal;
+pub mod jscalendar;
 pub use journal::{
     journal_between, journal_category_counts, journal_on, journal_streak_days, parse_journal,
     search_journal, sorted_journal, write_journal_ics, JournalEntry, JournalStatus,
 };
+pub use jscalendar::{
+    event_from_jscalendar, event_to_jscalendar, export_jscalendar_group, format_duration,
+    format_local_datetime, import_jscalendar, parse_duration, parse_local_datetime,
+    parse_recurrence_rule, plan_event_patch, write_recurrence_rule, ImportReport, JVal, JsCalError,
+    JsCalResult, MAX_JSCAL_BYTES,
+};
 pub mod model;
+pub mod oauth_vault;
 pub mod persist;
 pub mod presence;
 pub use presence::{
@@ -77,8 +128,8 @@ pub use series_split::{
 pub mod sharing;
 pub use sharing::{
     apply_rsvp, attendees_of, build_rsvp_reply, find_conflicts, parse_attendee_line, redact_event,
-    rsvp_tally, write_freebusy, Attendee, AttendeeRole, Conflict, CutType, PartStat, RsvpTally,
-    ShareGrant, ShareList, SharePermission,
+    rsvp_tally, store_attendee_states, write_freebusy, Attendee, AttendeeRole, Conflict, CutType,
+    PartStat, RsvpTally, ShareGrant, ShareList, SharePermission,
 };
 pub mod sync_session;
 pub mod tasks;
@@ -99,14 +150,19 @@ pub use transition_planner::{
     MAX_TRANSITION_GAP_MINUTES, MAX_TRAVEL_MINUTES, MAX_TRAVEL_MODE_CHARS, MAX_TRAVEL_OVERRIDES,
 };
 pub mod tz;
+pub mod vavailability;
+pub use vavailability::{
+    combined_free_spans, parse_vavailability, write_vavailability_ics, AvailabilityDoc,
+    AvailablePeriod, BusyType, MAX_AVAILABILITY_DOCS, MAX_AVAILABLE_PERIODS,
+};
 pub mod vtimezone;
 pub use crabby_suite_ui::png;
 pub mod views;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    EventSummary, FreeBusySummary, Invitation, JournalSummary, TaskDependencySummary,
-    TaskOccurrenceSummary,
+    AvailabilitySummary, EventSummary, FreeBusySummary, Invitation, JournalSummary,
+    TaskDependencySummary, TaskOccurrenceSummary,
 };
 pub use caldav::{
     calendar_list_request, calendar_multiget_request, calendar_query_request,
@@ -116,25 +172,50 @@ pub use caldav::{
 };
 pub use caldav_sync::{
     event_content_hash, events_content_hash, parse_http_response, sync_once as caldav_sync_once,
-    CalDavResponse, CalDavTransport, HttpsTransport, SyncReport as CalDavSyncReport,
+    sync_once_with_credential as caldav_sync_once_with_credential, CalDavResponse, CalDavTransport,
+    HttpsTransport, SyncReport as CalDavSyncReport,
 };
 pub use datetime::{
     Date, DateTime, GapPolicy, OverlapPolicy, TimeOfDay, TimeZone, TzKind, Weekday,
 };
+pub use dav_auth::{AuthMode as DavAuthMode, DavCredential};
 pub use exceptions::{
     cancel_occurrence, detach_occurrence, excluded_occurrences, recurrence_summary,
     restore_occurrence, DetachedOccurrence, ExceptionError, OccurrenceEdit, RecurrenceSummary,
+};
+pub use graph::{
+    create_event as graph_create_event, delete_event as graph_delete_event,
+    fetch_calendar_delta as graph_fetch_calendar_delta,
+    fetch_calendar_view as graph_fetch_calendar_view, graph_error, is_delta_expired_response,
+    list_calendars as graph_list_calendars, local_event_to_graph_json, merge_graph_fetch,
+    merge_graph_fetch_full, replay_graph_writes, update_event as graph_update_event, GraphCalendar,
+    GraphDeltaFetch, GraphDeltaState, GraphEnqueueOutcome, GraphFetch, GraphMergeReport,
+    GraphPendingWrite, GraphReplayReport, GraphResponse, GraphTransport, GraphWriteError,
+    GraphWriteQueue, HttpsGraphTransport, GRAPH_BASE, GRAPH_CALENDAR_SCOPE,
+    MAX_GRAPH_PENDING_WRITES,
 };
 pub use i18n::LocaleNames;
 pub use ics::{
     merge_import, parse_ics, parse_vtimezone, write_ics, write_invitation_ics, write_vtimezone,
     IcsError, IcsImport, MergeReport, MAX_ICS_BYTES, MAX_ICS_EVENTS,
 };
+pub use keychain::{
+    KeychainError as CalendarKeychainError, MemorySecretStore as CalendarMemorySecretStore,
+    SecretStore as CalendarSecretStore, SystemSecretStore as CalendarSystemSecretStore,
+};
 pub use model::{
     format_interval_seconds, Calendar, CalendarStore, Event, EventStatus, Frequency, Occurrence,
     RecurrenceRule, Reminder, ReminderAction, ReminderDue, ReminderRepeat, ReminderTrigger,
     WeekdayRule, MAX_OCCURRENCES_PER_EVENT_QUERY, MAX_REMINDER_LEAD_MINUTES, MAX_REMINDER_REPEATS,
     MAX_REMINDER_REPEAT_INTERVAL_SECONDS,
+};
+pub use oauth_vault::{
+    client_id_from_env as calendar_oauth_client_id_from_env,
+    provider_for_account as calendar_oauth_provider_for_account, shared_refresh_key,
+    CalendarOAuthProvider, CalendarOAuthVault, CalendarSurface,
+    HttpsTokenEndpoint as CalendarHttpsTokenEndpoint, RefreshSource,
+    REFRESH_TOKEN_ENV as CALENDAR_OAUTH_REFRESH_TOKEN_ENV,
+    SHARED_KEYCHAIN_SERVICE as OAUTH_SHARED_KEYCHAIN_SERVICE,
 };
 pub use persist::{
     app_data_dir, default_store_path, deserialize_store, deserialize_store_with_meta, load_store,

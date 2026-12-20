@@ -16,10 +16,13 @@ markers, workflow, package list).
 
 - Debian trixie live-build profile shipping the full suite:
   `packaging/suite-apps.tsv` is the single catalog, 40 binaries,
-  staged by `stage-suite.sh` with generated desktop entries;
-  LightDM autologins the live user into the Crabby xsessions
-  entry, Openbox is the WM underneath, Crabby Shell is the
-  desktop. No xterm/Firefox in the image; Crabby Terminal and
+  staged by `stage-suite.sh` with generated desktop entries and
+  a suite manifest (`/usr/share/crabby/suite-manifest`) that
+  `crabby-boot-smoke` verifies in-guest; LightDM
+  (`lightdm-gtk-greeter` pinned) autologins the live user into
+  the Crabby xsessions entry, Openbox is the WM underneath,
+  Crabby Shell is the desktop, and `lxpolkit` runs as the
+  session polkit authentication agent. No xterm/Firefox in the image; Crabby Terminal and
   Browser are the defaults.
 - Installer: `crabby-installer`, a Calamares-style prototype,
   **dry-run only** — it never writes a disk
@@ -44,7 +47,13 @@ markers, workflow, package list).
   channel, no secure lock/greeter (login/lock/WM are NoDisplay
   previews), per-app suite icons where an SVG exists (shared
   icon fallback), GRUB theme rendering on
-  real UEFI firmware unverified.
+  real UEFI firmware unverified, snapshot rollback only staged
+  (`crabby-snapshot-setup` writes the snapper root config on an
+  installed btrfs root and creates/converts `/.snapshots` as a
+  btrfs subvolume when the `btrfs` binary is present, staged
+  automatically at boot by `crabby-snapshot-setup.service`;
+  first real snapper run and real snapshot/rollback proof
+  still owed).
 <!-- current-state:end -->
 
 ## Why a spin
@@ -82,13 +91,61 @@ session desktop; Openbox remains only the WM.)
   + `lb build`, prints ISO size/sha256.
 - `live-build/config/package-lists/crabby.list.chroot` — minimal
   packages: Xorg, Openbox, LightDM (autologin live user),
-  NetworkManager, fonts, `libx11-6`, `live-boot`. No xterm and
-  no Firefox: Crabby Terminal/Browser are the defaults.
+  NetworkManager, fonts, `libx11-6`, `live-boot`, firmware/
+  microcode plus Wi-Fi/Bluetooth/audio userspace, and the
+  runtime tools the suite/installer/update paths invoke by
+  name (`polkitd`/`pkexec` for the staged helper policy,
+  `cryptsetup`, `efibootmgr`, GRUB/systemd-boot packages for
+  the installer's bootloader choices, ESP/root filesystem
+  tools, `snapper`/`timeshift` for the update snapshot gate,
+  `pactl`/`udisksctl`/`upower`/`rfkill`/`brightnessctl`
+  userspace, locale/keyboard/tzdata). Validator-pinned for
+  presence only; a first real snapper run, a real polkit run
+  and hardware function remain owed. No xterm and no Firefox:
+  Crabby Terminal/Browser are the defaults.
 - `includes.chroot/` — suite binaries + generated `.desktop`
   entries, skel `mimeapps.list` defaults, Crabby xsessions
   entry, Openbox autostart launching Crabby Shell and the
-  first-boot hook, boot-smoke/persistence-setup wrappers,
-  branding (hostname `crabby`, os-release overlay hook).
+  first-boot hook, boot-smoke/persistence-setup/snapshot-setup/
+  update wrappers, the snapshot-setup systemd oneshot, branding
+  (hostname `crabby`, os-release
+  overlay hook). `crabby-snapshot-setup` (`--status`/`--plan`/
+  `--apply`/`--boot-apply`/`--convert-subvolume`) stages the
+  snapper `root` config and `/.snapshots` on an installed btrfs
+  root with snapper present, refusing (writing nothing) a live
+  session, a non-btrfs root, absent snapper, an existing
+  config, or symlinked paths; timeshift is reported only,
+  since configuring it needs a backup-device choice. When the
+  `btrfs` binary is present, `--apply` creates `/.snapshots`
+  directly as a btrfs subvolume (0750); if creation fails or
+  `btrfs` is absent it falls back to a plain directory, notes
+  the conversion still owed, and still succeeds.
+  `--convert-subvolume` converts an empty plain `/.snapshots`
+  directory to a subvolume (an existing subvolume is reported
+  as such, exit 0) and refuses a non-empty plain directory —
+  snapshot data is never moved, so that conversion stays
+  manual — as well as a symlink, a missing or non-directory
+  `/.snapshots`, no snapper config, or absent `btrfs`; a
+  create failure after removing the empty directory restores
+  a plain 0750 directory. `--status` names the state
+  (subvolume, plain directory with conversion owed, or
+  non-empty plain directory needing manual conversion)
+  without changing its ready/exit semantics, and `--plan` is
+  state-aware about subvolume creation/conversion owed.
+  `crabby-snapshot-setup.service` runs `--boot-apply` every
+  boot (gated off recovery/smoke boots): not-applicable
+  systems log a skip and exit 0, an installed btrfs root is
+  staged once, later boots are idempotent, an interrupted
+  staging (config present, `/.snapshots` missing) is completed
+  without touching the config (as a subvolume when `btrfs` is
+  present), and an already-ready system with an empty plain
+  `/.snapshots` has it converted; a non-empty directory or
+  absent `btrfs` logs the conversion still owed and exits 0,
+  never failing the boot. Staging, boot wiring and subvolume
+  creation/conversion are fixture-tested with a fake `btrfs`
+  binary; a first real snapper run and proving
+  snapshot/rollback on a real installed system are still
+  owed, and no real-hardware result is claimed.
 - Boot: BIOS + UEFI (live-build default), live user `crabby`
   autologin; isolinux splash + GRUB theme wired by the guarded
   0910 hook, which also derives the opt-in persistent entry
@@ -138,8 +195,15 @@ of this exact profile has not been observed yet.
 
 - Prototype ≠ distro. No own package repo and installer is
   dry-run only; the Debian base update channel is wired with a
-  gated plan/download/apply flow (`crabby-update`), but there is
-  no Crabby suite update channel inside the image yet.
+  gated plan/download/apply flow plus read-only status/rollback-plan
+  and a guarded apply journal (`crabby-update`), but there is
+  no Crabby suite update channel inside the image yet, and
+  update rollback is staged only (`crabby-snapshot-setup`
+  snapper config plus `/.snapshots` subvolume
+  creation/conversion on btrfs when the `btrfs` binary is
+  present, with non-empty plain-directory conversion left
+  manual; first real snapper run and real snapshot/rollback
+  proof owed, timeshift device choice not automated).
 - X11 session only; Wayland session waits on real-compositor proof.
 - Signing: ISO checksums published; Secure Boot shim signing is Debian's
   (inherited), our binary inside is unsigned like other downloads.

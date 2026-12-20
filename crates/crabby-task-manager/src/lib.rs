@@ -30,6 +30,8 @@ pub mod agent;
 pub mod bounded;
 pub mod history;
 pub mod insights;
+pub mod inspector;
+pub mod report;
 pub mod resource;
 pub mod startup;
 
@@ -77,6 +79,14 @@ pub use insights::{
     StateCounts, SubtreeSummary, MAX_FINDINGS_PER_KIND,
 };
 
+pub use inspector::{
+    classify_fd_target, decode_signal_mask, format_cpu_list, inspect_process,
+    inspect_process_verified, parse_cgroup, parse_cpu_list, parse_limits, parse_smaps_rollup,
+    parse_status_fields, parse_thread_stat, FdInfo, FdKind, LimitInfo, MemoryComposition,
+    ProcessInspection, SignalMasks, StatusFields, ThreadInfo, MAX_CGROUP_CHARS, MAX_FDS_LISTED,
+    MAX_INSPECT_DIR_ITEMS, MAX_PATH_CHARS, MAX_THREADS_LISTED,
+};
+
 pub use bounded::{
     read_capped, read_capped_text, redact_cmdline, truncate_chars, MAX_ARGS, MAX_ARG_CHARS,
     MAX_CMDLINE_BYTES, MAX_CMDLINE_CHARS, MAX_FD_COUNT, MAX_NAME_CHARS, MAX_PASSWD_BYTES,
@@ -85,9 +95,15 @@ pub use bounded::{
 };
 
 pub use agent::{
-    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    HistorySummary, PriorityChange, PriorityStep, ProcessSummary, ProcessTreeSummary,
-    ResourceSummary, StartupSummary, SystemSummary,
+    ActionInfo as AgentActionInfo, AffinityChange, AgentApi, AgentPermissions,
+    AuditEntry as AgentAuditEntry, EfficiencyChange, HistorySummary, InspectorSummary,
+    PriorityChange, PriorityStep, ProcessSummary, ProcessTreeSummary, ResourceSummary,
+    StartupSummary, SystemSummary,
+};
+
+pub use report::{
+    build_process_report, ProcessReport, ReportOptions, MAX_REPORT_CHARS, MAX_REPORT_FDS,
+    MAX_REPORT_THREADS,
 };
 
 pub use startup::{
@@ -1735,17 +1751,22 @@ impl EndTreeReport {
     }
 }
 
-/// Execute an end-tree plan through `kill` (the real
-/// [`kill_process`] in the app, a mock in tests — tests must
-/// never signal real processes). The plan is rebuilt from
-/// `rows` so the safety checks always run on the same
-/// snapshot the targets come from.
+/// Execute an end-tree plan through `kill`, which receives
+/// each target's full [`ProcessIdentity`] (the real
+/// [`kill_process_verified`] in the app, a mock in tests —
+/// tests must never signal real processes). Passing identity,
+/// not a bare pid, is the point: a descendant that exits and
+/// whose pid is reused between the snapshot and its turn in
+/// the walk must be refused by the verified path, never
+/// signalled as if it were the confirmed process. The plan
+/// is rebuilt from `rows` so the safety checks always run on
+/// the same snapshot the targets come from.
 pub fn end_process_tree_with(
     rows: &[ProcRow],
     root_pid: u32,
     self_pid: u32,
     signal: KillSignal,
-    kill: &mut dyn FnMut(u32, KillSignal) -> Result<String, String>,
+    kill: &mut dyn FnMut(&ProcessIdentity, KillSignal) -> Result<String, String>,
 ) -> Result<EndTreeReport, String> {
     let plan = end_tree_plan(rows, root_pid, self_pid)?;
     let mut report = EndTreeReport {
@@ -1755,8 +1776,9 @@ pub fn end_process_tree_with(
         ended: Vec::new(),
         failed: Vec::new(),
     };
-    for (pid, name) in &plan.targets {
-        match kill(*pid, signal) {
+    for ((pid, name), identity) in plan.targets.iter().zip(plan.identities.iter()) {
+        debug_assert_eq!(*pid, identity.pid);
+        match kill(identity, signal) {
             Ok(_) => report.ended.push(*pid),
             Err(e) => report.failed.push((*pid, name.clone(), e)),
         }
@@ -1774,18 +1796,12 @@ pub fn end_process_tree(
     // Verified per target: each descendant's identity is
     // re-checked immediately before its signal, so a pid
     // reused mid-walk is refused and reported, not killed.
-    let plan = end_tree_plan(rows, root_pid, std::process::id())?;
-    let by_pid: HashMap<u32, ProcessIdentity> =
-        plan.identities.iter().map(|i| (i.pid, i.clone())).collect();
     end_process_tree_with(
         rows,
         root_pid,
         std::process::id(),
         signal,
-        &mut |pid, sig| match by_pid.get(&pid) {
-            Some(identity) => kill_process_verified(identity, sig),
-            None => kill_process(pid, sig),
-        },
+        &mut |identity, sig| kill_process_verified(identity, sig),
     )
 }
 
@@ -2016,6 +2032,232 @@ pub fn step_process_priority(pid: u32, raise: bool) -> Result<String, String> {
             priority_label(target)
         ))
     }
+}
+
+// ---------- efficiency mode + CPU affinity ----------
+
+/// Efficiency mode state for one process, as far as it can be
+/// read back. Windows Task Manager's Efficiency mode is
+/// EcoQoS + Idle priority class; the portable, honest core of
+/// it is "run only when nothing else wants the CPU":
+///
+/// - Unix: nice 19 (the lowest priority) via `renice`, the
+///   same mechanism as [`set_priority`]. There is no EcoQoS
+///   equivalent to claim.
+/// - Windows: Idle priority class via `SetPriorityClass`
+///   (platform layer). True EcoQoS power throttling
+///   (`SetProcessInformation`) is not wired yet and is not
+///   claimed in the UI text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EfficiencyState {
+    /// At the efficiency floor (nice 19 / Idle class).
+    On,
+    /// Above the floor.
+    Off,
+    /// Priority unreadable on this platform/process.
+    Unknown,
+}
+
+impl EfficiencyState {
+    pub fn label(self) -> &'static str {
+        match self {
+            EfficiencyState::On => "Efficiency mode on",
+            EfficiencyState::Off => "Efficiency mode off",
+            EfficiencyState::Unknown => "Efficiency mode unknown",
+        }
+    }
+}
+
+/// Nice value efficiency mode applies on Unix.
+pub const EFFICIENCY_NICE: i32 = 19;
+
+/// Read the current efficiency state of `pid`.
+pub fn efficiency_state(pid: u32) -> EfficiencyState {
+    #[cfg(windows)]
+    {
+        match process_priority_class(pid) {
+            Some(PriorityClass::Idle) => EfficiencyState::On,
+            Some(_) => EfficiencyState::Off,
+            None => EfficiencyState::Unknown,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match process_nice(pid) {
+            Some(nice) if nice >= EFFICIENCY_NICE => EfficiencyState::On,
+            Some(_) => EfficiencyState::Off,
+            None => EfficiencyState::Unknown,
+        }
+    }
+}
+
+/// What toggling efficiency mode would do, for the confirmation
+/// prompt: `(current, target)` descriptions.
+pub fn efficiency_preview(pid: u32, enable: bool) -> Result<(String, String), String> {
+    let state = efficiency_state(pid);
+    if state == EfficiencyState::Unknown {
+        return Err(format!(
+            "Priority of pid {pid} is unavailable on this platform."
+        ));
+    }
+    if enable && state == EfficiencyState::On {
+        return Err(format!("pid {pid} is already in efficiency mode."));
+    }
+    if !enable && state == EfficiencyState::Off {
+        return Err(format!("pid {pid} is not in efficiency mode."));
+    }
+    #[cfg(windows)]
+    {
+        let current = process_priority_class(pid)
+            .map(|c| format!("{} class", c.label()))
+            .unwrap_or_else(|| "unknown class".into());
+        let target = if enable { "Idle class" } else { "Normal class" };
+        Ok((current, target.into()))
+    }
+    #[cfg(not(windows))]
+    {
+        let current = process_nice(pid)
+            .map(|n| format!("{} (nice {n})", priority_label(n)))
+            .unwrap_or_else(|| "unknown priority".into());
+        let target = if enable {
+            format!("Idle (nice {EFFICIENCY_NICE})")
+        } else {
+            "Normal (nice 0)".into()
+        };
+        Ok((current, target))
+    }
+}
+
+/// Enable/disable efficiency mode. Returns
+/// `(previous_nice, message)`; `previous_nice` is the undo
+/// value where readable (Windows: the class's representative
+/// nice). Disabling restores Normal (nice 0 / Normal class),
+/// not the pre-efficiency value, unless the caller restores
+/// `previous_nice` itself via [`set_priority`] — the agent
+/// facade reports it for exactly that.
+pub fn set_efficiency_mode(pid: u32, enable: bool) -> Result<(Option<i32>, String), String> {
+    kill_guard(pid, std::process::id())?;
+    let previous = process_nice(pid);
+    let target = if enable { EFFICIENCY_NICE } else { 0 };
+    set_priority(pid, target)?;
+    Ok((
+        previous,
+        if enable {
+            format!(
+                "Efficiency mode on for pid {pid} ({}); it will run only when the CPU is idle",
+                if cfg!(windows) {
+                    "Idle priority class".to_string()
+                } else {
+                    format!("nice {EFFICIENCY_NICE}")
+                }
+            )
+        } else {
+            format!("Efficiency mode off for pid {pid} (Normal priority)")
+        },
+    ))
+}
+
+/// Validate an affinity CPU set: non-empty, bounded, and every
+/// CPU below a sane ceiling. Returns the sorted/deduped set.
+pub fn validate_affinity(cpus: &[u32]) -> Result<Vec<u32>, String> {
+    const MAX_CPU_ID: u32 = 8192;
+    if cpus.is_empty() {
+        return Err("affinity must name at least one CPU".into());
+    }
+    if cpus.len() > 4096 {
+        return Err("affinity names too many CPUs".into());
+    }
+    if let Some(&bad) = cpus.iter().find(|&&c| c >= MAX_CPU_ID) {
+        return Err(format!("CPU {bad} is out of range"));
+    }
+    let mut out = cpus.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// Current affinity of `pid` where readable (Linux
+/// `Cpus_allowed_list` via the inspector).
+pub fn process_affinity(pid: u32) -> Option<Vec<u32>> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = bounded::read_capped_text(
+            std::path::Path::new(&format!("/proc/{pid}/status")),
+            bounded::MAX_PROC_ENTRY_BYTES,
+        )
+        .ok()?;
+        inspector::parse_status_fields(&text).affinity
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Set CPU affinity. Linux uses `taskset` (same external-tool
+/// pattern as `kill`/`renice`; argv only, never a shell) and
+/// reads the mask back to verify. Other platforms refuse
+/// honestly until their platform-layer setters land
+/// (`SetProcessAffinityMask` / `thread_policy_set`).
+pub fn set_affinity(pid: u32, cpus: &[u32]) -> Result<String, String> {
+    kill_guard(pid, std::process::id())?;
+    let cpus = validate_affinity(cpus)?;
+    #[cfg(target_os = "linux")]
+    {
+        let list = inspector::format_cpu_list(&cpus);
+        let out = std::process::Command::new("taskset")
+            .arg("-pc")
+            .arg(&list)
+            .arg(pid.to_string())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => match process_affinity(pid) {
+                Some(actual) if actual == cpus => {
+                    Ok(format!("Set pid {pid} affinity to CPUs {list}"))
+                }
+                Some(actual) => Err(format!(
+                    "pid {pid} affinity is {} after requesting {list}; \
+                         the kernel did not grant the full mask (cgroup/cpuset?)",
+                    inspector::format_cpu_list(&actual)
+                )),
+                None => Ok(format!(
+                    "Set pid {pid} affinity to CPUs {list} (read-back unavailable)"
+                )),
+            },
+            Ok(o) => {
+                let err = bounded::truncate_chars(String::from_utf8_lossy(&o.stderr).trim(), 512);
+                Err(if err.is_empty() {
+                    format!("Setting affinity of pid {pid} failed (permission?)")
+                } else {
+                    format!("Setting affinity of pid {pid} failed: {err}")
+                })
+            }
+            Err(e) => Err(format!("Could not run taskset for pid {pid}: {e}")),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cpus;
+        Err(
+            "set_affinity is not available on this platform in this app yet \
+             (Linux taskset path only)"
+                .into(),
+        )
+    }
+}
+
+/// Affinity presets for the GUI: all online CPUs, first half,
+/// or a single CPU. `online` is the machine's CPU count.
+pub fn affinity_presets(online: u32) -> Vec<(&'static str, Vec<u32>)> {
+    let online = online.max(1);
+    let all: Vec<u32> = (0..online).collect();
+    let half: Vec<u32> = (0..(online / 2).max(1)).collect();
+    vec![
+        ("All CPUs", all),
+        ("First half", half),
+        ("CPU 0 only", vec![0]),
+    ]
 }
 
 // ---------- formatting ----------
@@ -3180,6 +3422,28 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
             "Confirmer la reprise ?",
             "Fortsetzen bestätigen?",
             "¿Confirmar reanudación?",
+        ),
+        (
+            "efficiency",
+            "Efficiency mode",
+            "Mode efficacité",
+            "Effizienzmodus",
+            "Modo de eficiencia",
+        ),
+        (
+            "confirm_efficiency",
+            "Confirm efficiency?",
+            "Confirmer efficacité ?",
+            "Effizienz bestätigen?",
+            "¿Confirmar eficiencia?",
+        ),
+        ("affinity", "Affinity", "Affinité", "Affinität", "Afinidad"),
+        (
+            "confirm_affinity",
+            "Confirm affinity?",
+            "Confirmer affinité ?",
+            "Affinität bestätigen?",
+            "¿Confirmar afinidad?",
         ),
         (
             "priority_up",
@@ -4624,7 +4888,8 @@ mod tests {
         // the walk, report is honestly partial. No real process
         // is signalled.
         let mut calls: Vec<(u32, KillSignal)> = Vec::new();
-        let report = end_process_tree_with(&rows, 10, 99, KillSignal::Term, &mut |pid, sig| {
+        let report = end_process_tree_with(&rows, 10, 99, KillSignal::Term, &mut |identity, sig| {
+            let pid = identity.pid;
             calls.push((pid, sig));
             if pid == 11 {
                 Err("permission denied".into())
@@ -4649,8 +4914,8 @@ mod tests {
         assert!(summary.contains("partial: 3/4"), "{summary}");
         assert!(summary.contains("editor (pid 11)"), "{summary}");
         // All-success summary; leaf root is a 1-process tree.
-        let report = end_process_tree_with(&rows, 13, 99, KillSignal::Term, &mut |pid, _| {
-            Ok(format!("ok {pid}"))
+        let report = end_process_tree_with(&rows, 13, 99, KillSignal::Term, &mut |identity, _| {
+            Ok(format!("ok {}", identity.pid))
         })
         .unwrap();
         assert_eq!(report.ended, vec![13]);

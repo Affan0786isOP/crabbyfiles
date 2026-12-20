@@ -135,6 +135,10 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("network-connect", "cmd.network_connect", ""),
     ("network-disconnect", "cmd.network_disconnect", "Esc"),
     ("tags", "cmd.tags", ""),
+    ("open-with", "menu.open_with", ""),
+    ("trash-browser", "cmd.trash_browser", ""),
+    ("this-pc", "cmd.this_pc", ""),
+    ("cleanup", "cmd.cleanup", ""),
     ("toggle-shelf", "cmd.toggle_shelf", "Ctrl+Shift+D"),
     ("add-shelf", "cmd.add_shelf", ""),
     ("paste-file", "cmd.paste_file", "Ctrl+Alt+V"),
@@ -1328,6 +1332,9 @@ impl App {
         if self.settings_dlg.is_some() || self.confirm_delete.is_some() {
             return;
         }
+        if self.network.job.is_some() || self.network.confirm_delete.is_some() {
+            return;
+        }
         if self.properties_wheel(delta_y) {
             return;
         }
@@ -1523,6 +1530,10 @@ impl App {
                 self.set_sort_spec(crabby_core::SortSpec::single(SortKey::Modified, false));
             }
             "tags" => self.open_tag_dialog(),
+            "open-with" => self.open_with_selected(),
+            "trash-browser" => self.open_trash_browser(),
+            "this-pc" => self.open_volumes(),
+            "cleanup" => self.open_cleanup(),
             "toggle-shelf" => self.toggle_shelf(),
             "add-shelf" => self.add_selected_to_shelf(),
             "paste-file" => self.paste_as_file(window),
@@ -4230,6 +4241,10 @@ impl App {
         self.draw_connect_dialog(p, text, w, h);
         self.draw_hostkey_prompt(p, text, w, h);
         self.draw_tag_dialog(p, text, w, h);
+        self.draw_open_with(p, text, w, h);
+        self.draw_trash_browser(p, text, w, h);
+        self.draw_volumes(p, text, w, h);
+        self.draw_cleanup(p, text, w, h);
         self.draw_properties(p, text, w, h);
         self.draw_ops(p, text, w, h);
         self.draw_wizard(p, text, w, h);
@@ -4242,6 +4257,13 @@ impl App {
         // Archive password prompt is topmost: it is raised by
         // the operation it blocks and owns input until resolved.
         self.draw_archive_prompt(p, text, w, h);
+        // Archive compress/extract progress dialog: modal while
+        // its worker runs, above everything it blocks.
+        self.draw_archive_job(p, text, w, h);
+        // Network delete confirmation, then the network job
+        // progress dialog: modal while its worker runs.
+        self.draw_network_confirm_delete(p, text, w, h);
+        self.draw_network_job(p, text, w, h);
     }
 
     // ---- overlay input ---------------------------------------------------
@@ -4266,6 +4288,18 @@ impl App {
         mods: Modifiers,
         window: &mut dyn Window,
     ) -> Option<bool> {
+        if self.archive_job_key(key) {
+            return Some(false);
+        }
+        if self.network_job_key(key) {
+            return Some(false);
+        }
+        if self.network.confirm_delete.is_some() {
+            return self.network_key(key, mods);
+        }
+        if self.file_tools_key(key) {
+            return Some(false);
+        }
         if self.crumb_overflow_key(key) {
             return Some(false);
         }
@@ -4307,6 +4341,22 @@ impl App {
         }
         if self.confirm_delete.is_some() {
             self.confirm_delete_key(key);
+            return Some(false);
+        }
+        if self.open_with_dlg.is_some() {
+            self.open_with_key(key, mods);
+            return Some(false);
+        }
+        if self.trash_dlg.is_some() {
+            self.trash_key(key, mods);
+            return Some(false);
+        }
+        if self.volumes_dlg.is_some() {
+            self.volumes_key(key, mods);
+            return Some(false);
+        }
+        if self.cleanup_dlg.is_some() {
+            self.cleanup_key(key, mods);
             return Some(false);
         }
         if self.tag_dlg.is_some() {
@@ -4556,6 +4606,15 @@ impl App {
         None
     }
     pub(crate) fn overlay_text(&mut self, s: &str) -> bool {
+        if self.archive_job_text() {
+            return true;
+        }
+        if self.network_job_text() {
+            return true;
+        }
+        if self.network.confirm_delete.is_some() {
+            return true;
+        }
         if self.archive_prompt_text(s) {
             return true;
         }
@@ -4644,6 +4703,15 @@ impl App {
         h: f32,
         window: &mut dyn Window,
     ) -> bool {
+        if self.archive_job_click(x, y, w, h) {
+            return true;
+        }
+        if self.network_job_click(x, y, w, h) {
+            return true;
+        }
+        if self.network.confirm_delete.is_some() {
+            return self.network_click(x, y, w, h);
+        }
         if self.archive_prompt_click(x, y, w, h) {
             return true;
         }
@@ -4684,6 +4752,18 @@ impl App {
         }
         if self.confirm_delete.is_some() {
             return self.confirm_delete_click(x, y, w, h);
+        }
+        if self.open_with_dlg.is_some() {
+            return self.open_with_click(x, y, w, h);
+        }
+        if self.trash_dlg.is_some() {
+            return self.trash_click(x, y, w, h);
+        }
+        if self.volumes_dlg.is_some() {
+            return self.volumes_click(x, y, w, h);
+        }
+        if self.cleanup_dlg.is_some() {
+            return self.cleanup_click(x, y, w, h);
         }
         if self.tag_dlg.is_some() {
             return self.tag_dialog_click(x, y, w, h);

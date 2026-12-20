@@ -25,7 +25,7 @@ pub fn frecency_score(usage: &Usage, now_unix: i64) -> f64 {
     if usage.launches == 0 {
         return 0.0;
     }
-    let age_secs = (now_unix - usage.last_launched_unix).max(0) as f64;
+    let age_secs = now_unix.saturating_sub(usage.last_launched_unix).max(0) as f64;
     let decay = 0.5f64.powf(age_secs / FRECENCY_HALF_LIFE_SECS);
     // log2(1+n): 1 launch -> 1, 7 -> 3, 31 -> 5, 255 -> 8.
     let frequency = (1.0 + usage.launches as f64).log2();
@@ -202,6 +202,17 @@ mod tests {
         };
         assert_eq!(frecency_boost(&huge, now), 12);
         assert_eq!(frecency_boost(&Usage::default(), now), 0);
+        // Extreme timestamps saturate instead of overflowing.
+        let ancient = Usage {
+            launches: 7,
+            last_launched_unix: i64::MIN,
+        };
+        assert_eq!(frecency_score(&ancient, i64::MAX), 0.0);
+        let future = Usage {
+            launches: 7,
+            last_launched_unix: i64::MAX,
+        };
+        assert!((frecency_score(&future, i64::MIN) - 3.0).abs() < 1e-9);
     }
 
     #[test]

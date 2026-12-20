@@ -10,8 +10,12 @@
 //! Coalescing: a repost with the same app + group key + title
 //! within [`COALESCE_WINDOW_SECS`] replaces the live item in
 //! place instead of stacking duplicates (progress updates).
-//! Honest limit: the store file is last-writer-wins; concurrent
-//! posters can lose each other's post (no lock file yet).
+//! Cross-process posters serialize on the store lock file
+//! (see `persist::acquire_store_lock`) held across
+//! load-post-save, so concurrent posters cannot lose each
+//! other's post; a non-cooperating writer (old binary, hand
+//! edit) is still caught by the fingerprint re-check and
+//! merged on retry.
 
 use std::path::{Path, PathBuf};
 
@@ -21,22 +25,37 @@ use crate::persist;
 pub const COALESCE_WINDOW_SECS: i64 = 60;
 pub const STORE_ENV: &str = "CRABBY_NOTIFICATIONS_STORE";
 
-/// Default shared store: `$CRABBY_NOTIFICATIONS_STORE`, else
+/// Default shared store: `$CRABBY_NOTIFICATIONS_STORE` (an
+/// explicit path, honoured as given), else
 /// `$XDG_DATA_HOME/crabby/notifications.crabby`, else
-/// `~/.local/share/crabby/notifications.crabby`.
-pub fn default_store_path() -> PathBuf {
-    if let Ok(p) = std::env::var(STORE_ENV) {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
+/// `~/.local/share/crabby/notifications.crabby`. XDG/HOME
+/// bases must be absolute (relative XDG is invalid per
+/// freedesktop); there is deliberately no cwd fallback, so
+/// `None` means no usable base is known and callers must
+/// ask for `--store` instead of writing into the cwd.
+pub fn default_store_path() -> Option<PathBuf> {
+    default_store_path_from(
+        std::env::var_os(STORE_ENV).map(PathBuf::from),
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+}
+
+/// Pure core of [`default_store_path`].
+pub fn default_store_path_from(
+    store_env: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = store_env.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p);
     }
-    if let Ok(x) = std::env::var("XDG_DATA_HOME") {
-        if !x.trim().is_empty() {
-            return PathBuf::from(x).join("crabby/notifications.crabby");
-        }
+    let absolute = |p: &PathBuf| p.is_absolute();
+    if let Some(x) = xdg_data_home.filter(absolute) {
+        return Some(x.join("crabby/notifications.crabby"));
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".local/share/crabby/notifications.crabby")
+    home.filter(absolute)
+        .map(|h| h.join(".local/share/crabby/notifications.crabby"))
 }
 
 /// Apply coalescing, then post. Shared by both routes.
@@ -99,45 +118,41 @@ impl<'a> Poster<'a> {
 /// Cross-process post into the shared store (created if absent,
 /// parent directories created). Returns the delivery outcome so
 /// callers can tell banner/silent/suppressed apart.
-/// Bounded fingerprint of the current store bytes (FNV-1a over
-/// at most the store cap), for optimistic-concurrency retries.
-/// `None` = absent/unreadable (load decides which).
-fn store_fingerprint(store: &Path) -> Option<(u64, u64)> {
-    use std::io::Read;
-    let file = std::fs::File::open(store).ok()?;
-    let mut buf = Vec::new();
-    file.take(persist::MAX_STORE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in &buf {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    Some((buf.len() as u64, hash))
-}
-
 pub fn post_to_store(
     store: &Path,
     new: NewNotification,
     now_unix: i64,
 ) -> Result<PostOutcome, String> {
-    // Optimistic concurrency: if another poster/GUI rewrote the
-    // store between our load and save, reload and re-post on
-    // top of their state instead of clobbering it. Bounded
-    // retries; a tiny race window remains between the final
-    // fingerprint check and the atomic rename (no lock file
-    // yet — honest limit in the README).
+    post_to_store_with_offset(store, new, now_unix, crate::schedule::discover_offset_min())
+}
+
+/// Like [`post_to_store`] with an explicit local UTC offset
+/// (minutes) for quiet-hours/focus-schedule decisions.
+pub fn post_to_store_with_offset(
+    store: &Path,
+    new: NewNotification,
+    now_unix: i64,
+    offset_min: i32,
+) -> Result<PostOutcome, String> {
+    // Serialize load-post-save on the store lock: no
+    // cooperating poster/GUI/server can rename the store
+    // between our load and our save, so the old
+    // fingerprint-check-to-rename race window is closed. The
+    // fingerprint re-check + bounded retry remain as defence
+    // against non-cooperating writers (old binary, hand edit)
+    // that ignore the advisory lock.
+    let _lock = persist::acquire_store_lock(store)?;
     for _attempt in 0..3 {
-        let before = store_fingerprint(store);
-        // Corrupt/oversized store errors out (never clobbered);
-        // only a genuinely absent store starts empty.
+        // Corrupt/oversized/symlinked store errors out (never
+        // clobbered); only a genuinely absent store (no
+        // directory entry at all) starts empty.
+        let before = persist::store_fingerprint(store)?;
         let mut center = match persist::load(store) {
             Ok(center) => center,
-            Err(e) if store.exists() => return Err(e),
+            Err(e) if persist::store_entry_exists(store) => return Err(e),
             Err(_) => Center::default(),
         };
-        center.set_clock_from_unix(now_unix, 0);
+        center.set_clock_from_unix(now_unix, offset_min);
         let outcome = post_coalescing(&mut center, new.clone(), now_unix)?;
         if let Some(parent) = store.parent() {
             if !parent.as_os_str().is_empty() {
@@ -145,10 +160,10 @@ pub fn post_to_store(
                     .map_err(|e| format!("create {}: {e}", parent.display()))?;
             }
         }
-        if store_fingerprint(store) != before {
+        if persist::store_fingerprint(store)? != before {
             continue; // someone else wrote; merge on retry
         }
-        persist::save(&center, store)?;
+        persist::save_locked(&center, store)?;
         return Ok(outcome);
     }
     Err("notification store kept changing under concurrent posters; retry".into())
@@ -157,11 +172,21 @@ pub fn post_to_store(
 /// One-line machine-readable summary of a store, for `--summary`
 /// and other lanes' health checks. Counts only, no bodies.
 pub fn store_summary_line(store: &Path, now_unix: i64) -> Result<String, String> {
-    let center = match persist::load(store) {
+    store_summary_line_with_offset(store, now_unix, crate::schedule::discover_offset_min())
+}
+
+pub fn store_summary_line_with_offset(
+    store: &Path,
+    now_unix: i64,
+    offset_min: i32,
+) -> Result<String, String> {
+    let mut center = match persist::load(store) {
         Ok(center) => center,
-        Err(e) if store.exists() => return Err(e),
+        Err(e) if persist::store_entry_exists(store) => return Err(e),
         Err(_) => Center::default(),
     };
+    center.set_clock_from_unix(now_unix, offset_min);
+    center.expire_due(now_unix);
     Ok(format!(
         "live={} unread={} snoozed={} critical={} history={} focus={}",
         center.items().len(),
@@ -248,12 +273,39 @@ mod tests {
     }
 
     #[test]
-    fn default_store_path_honours_env() {
-        std::env::set_var(STORE_ENV, "/tmp/crabby-notify-env.crabby");
+    fn default_store_path_absolute_bases_only_no_cwd() {
         assert_eq!(
-            default_store_path(),
-            PathBuf::from("/tmp/crabby-notify-env.crabby")
+            default_store_path_from(
+                Some(PathBuf::from("/tmp/crabby-notify-env.crabby")),
+                None,
+                None
+            ),
+            Some(PathBuf::from("/tmp/crabby-notify-env.crabby"))
         );
-        std::env::remove_var(STORE_ENV);
+        assert_eq!(
+            default_store_path_from(None, Some(PathBuf::from("/xdg-data")), None),
+            Some(PathBuf::from("/xdg-data/crabby/notifications.crabby"))
+        );
+        // Relative XDG ignored; absolute HOME used.
+        assert_eq!(
+            default_store_path_from(
+                None,
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("/home/u"))
+            ),
+            Some(PathBuf::from(
+                "/home/u/.local/share/crabby/notifications.crabby"
+            ))
+        );
+        // No absolute base: None, never a cwd-relative path.
+        assert_eq!(
+            default_store_path_from(
+                None,
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("also-relative"))
+            ),
+            None
+        );
+        assert_eq!(default_store_path_from(None, None, None), None);
     }
 }

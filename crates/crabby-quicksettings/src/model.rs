@@ -5,10 +5,10 @@
 //! - System mutations (Wi-Fi, Bluetooth, airplane, brightness,
 //!   volume, power profile) never run directly. They produce a
 //!   [`MutationPlan`] that a human (or a confirmed agent call)
-//!   must approve, and even then the executor in this crate is a
-//!   labelled stub: it updates the model and records the exact
-//!   unprivileged command a real backend would run. Nothing here
-//!   invokes sudo or writes to /sys.
+//!   must approve; the backend executor then runs the exact
+//!   unprivileged argv chain with fallbacks and read-back
+//!   verification, and the model folds only on success. Nothing
+//!   here invokes sudo.
 //! - Local preferences (Do Not Disturb, night light, dark mode)
 //!   are Crabby-owned state and apply immediately, with undo.
 
@@ -231,7 +231,8 @@ pub fn fmt_minutes(m: u32) -> String {
 }
 
 /// One planned, confirmable change. `command` is shown to the
-/// user verbatim; this crate never executes it (stub executor).
+/// user verbatim; the backend executor runs the matching argv
+/// chain (`backend::argv_chain_for_change`) on confirm.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MutationPlan {
     pub title: String,
@@ -405,7 +406,7 @@ impl QuickState {
             }
             Change::Slider(s, v) => {
                 let v = s.clamp(*v as i32);
-                if self.slider(*s) == v {
+                if self.slider(*s) == v && !(*s == Slider::Volume && self.muted && v > 0) {
                     return None;
                 }
                 let (steps, command) = match s {
@@ -485,16 +486,18 @@ impl QuickState {
         })
     }
 
-    /// Apply a confirmed change to the model. This is the stub
-    /// executor: it records intent in state, it does not touch
-    /// hardware. Returns the inverse change for undo.
+    /// Fold a confirmed, backend-applied change into the model.
+    /// Hardware is the backend executor's job; this only records
+    /// the resulting state. Returns the inverse change for undo.
     pub fn apply(&mut self, change: &Change) -> Change {
         match change {
             Change::Toggle(t, on) => {
                 let prev = self.get(*t);
                 match (t, on) {
                     (Toggle::Airplane, true) => {
-                        self.saved_radios = Some((self.wifi, self.bluetooth));
+                        if !self.airplane {
+                            self.saved_radios = Some((self.wifi, self.bluetooth));
+                        }
                         self.wifi = false;
                         self.bluetooth = false;
                         self.airplane = true;
@@ -606,15 +609,14 @@ impl QuickState {
         self.airplane && matches!(t, Toggle::Wifi | Toggle::Bluetooth)
     }
 
-    /// Detail line for a toggle tile that reflects interdependencies
-    /// and is honest about the stub executor for system toggles.
+    /// Detail line for a toggle tile that reflects interdependencies.
     pub fn effective_detail(&self, t: Toggle) -> String {
         if self.radio_blocked(t) {
             return "Off (airplane mode)".into();
         }
         let base = t.detail(self.get(t));
         if t.is_system() {
-            format!("{base} (model only, stub backend)")
+            format!("{base} (system backend)")
         } else {
             base.to_string()
         }
@@ -671,11 +673,14 @@ impl QuickState {
         if self.dnd {
             parts.push("Do Not Disturb".to_string());
         }
-        parts.push(format!("Brightness {}%", self.brightness));
+        parts.push(format!(
+            "Brightness {}%",
+            Slider::Brightness.clamp(self.brightness as i32)
+        ));
         parts.push(if self.muted {
             "Muted".to_string()
         } else {
-            format!("Volume {}%", self.volume)
+            format!("Volume {}%", Slider::Volume.clamp(self.volume as i32))
         });
         if let Some(b) = &self.battery {
             parts.push(b.label());
@@ -725,11 +730,16 @@ pub fn days_in_month(y: i64, m: u32) -> u32 {
                 28
             }
         }
-        _ => 30,
+        _ => 0,
     }
 }
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    // Clamp to the civil_from_unix range so era products
+    // cannot overflow on hostile years.
+    let y = y.clamp(-100_000, 100_000);
+    let m = m.clamp(1, 12);
+    let d = d.clamp(1, 31);
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -841,7 +851,7 @@ pub fn month_grid(year: i64, month: u32) -> Vec<CalCell> {
     (0..42)
         .map(|i| {
             let days = start + i;
-            let c = civil_from_unix(days * 86_400, 0);
+            let c = civil_from_unix(days.saturating_mul(86_400), 0);
             CalCell {
                 year: c.year,
                 month: c.month,
@@ -1029,11 +1039,19 @@ impl DaySchedule {
         let min = min % MINUTES_PER_DAY;
         format!("{:02}:{:02}", min / 60, min % 60)
     }
+    fn normalized(&self) -> (u16, u16) {
+        (
+            self.start_min % MINUTES_PER_DAY,
+            self.end_min % MINUTES_PER_DAY,
+        )
+    }
     pub fn is_empty(&self) -> bool {
-        self.start_min == self.end_min
+        let (start, end) = self.normalized();
+        start == end
     }
     pub fn wraps_midnight(&self) -> bool {
-        self.start_min > self.end_min
+        let (start, end) = self.normalized();
+        start > end
     }
     /// Active at `minute` (normalized into the day). The start
     /// minute is active, the end minute is not, so adjacent
@@ -1043,20 +1061,22 @@ impl DaySchedule {
             return false;
         }
         let m = (minute % MINUTES_PER_DAY as u32) as u16;
+        let (start, end) = self.normalized();
         if self.wraps_midnight() {
-            m >= self.start_min || m < self.end_min
+            m >= start || m < end
         } else {
-            m >= self.start_min && m < self.end_min
+            m >= start && m < end
         }
     }
     /// Length of the active window in minutes (0 when empty).
     pub fn duration_min(&self) -> u16 {
-        if self.is_empty() {
+        let (start, end) = self.normalized();
+        if start == end {
             0
-        } else if self.wraps_midnight() {
-            MINUTES_PER_DAY - self.start_min + self.end_min
+        } else if start > end {
+            MINUTES_PER_DAY - start + end
         } else {
-            self.end_min - self.start_min
+            end - start
         }
     }
     /// Minutes from `minute` until the active state flips, and
@@ -1075,21 +1095,19 @@ impl DaySchedule {
                 d
             }
         };
+        let (start, end) = self.normalized();
         if self.is_active(m as u32) {
-            Some((until(self.end_min), false))
+            Some((until(end), false))
         } else {
-            Some((until(self.start_min), true))
+            Some((until(start), true))
         }
     }
     pub fn label(&self) -> String {
         if self.is_empty() {
             "Off".to_string()
         } else {
-            format!(
-                "{}-{}",
-                Self::fmt_hhmm(self.start_min),
-                Self::fmt_hhmm(self.end_min)
-            )
+            let (start, end) = self.normalized();
+            format!("{}-{}", Self::fmt_hhmm(start), Self::fmt_hhmm(end))
         }
     }
 }
@@ -1106,8 +1124,14 @@ pub struct ScheduleStatus {
 
 impl QuickState {
     pub fn schedule_status(&self, minute_of_day: u32) -> ScheduleStatus {
-        let night = self.night_schedule.map(|s| s.is_active(minute_of_day));
-        let dnd = self.dnd_schedule.map(|s| s.is_active(minute_of_day));
+        let night = self
+            .night_schedule
+            .filter(|s| !s.is_empty())
+            .map(|s| s.is_active(minute_of_day));
+        let dnd = self
+            .dnd_schedule
+            .filter(|s| !s.is_empty())
+            .map(|s| s.is_active(minute_of_day));
         let next = [self.night_schedule, self.dnd_schedule]
             .into_iter()
             .flatten()
@@ -1455,7 +1479,9 @@ mod tests {
         state.apply(&Change::Toggle(Toggle::Airplane, true));
         assert!(state.radio_blocked(Toggle::Wifi));
         assert_eq!(state.effective_detail(Toggle::Wifi), "Off (airplane mode)");
-        assert!(state.effective_detail(Toggle::Airplane).contains("stub"));
+        assert!(state
+            .effective_detail(Toggle::Airplane)
+            .contains("system backend"));
         assert_eq!(state.effective_detail(Toggle::NightLight), "Warm tint off");
         assert!(state.summary_line().contains("Airplane mode"));
 
@@ -1726,6 +1752,34 @@ mod tests {
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), tree.iter().filter(|n| n.focusable).count());
+    }
+
+    #[test]
+    fn depth_extreme_date_and_schedule_fields_do_not_panic() {
+        let _ = weekday(i64::MAX, 1, 1);
+        let _ = weekday(i64::MIN, 12, 31);
+        assert_eq!(month_grid(i64::MAX, u32::MAX).len(), 42);
+        assert_eq!(days_in_month(2026, 13), 0);
+        let sched = DaySchedule {
+            start_min: 5000,
+            end_min: 0,
+        };
+        assert!(sched.duration_min() <= MINUTES_PER_DAY);
+        let _ = sched.is_active(0);
+        let _ = sched.next_transition(0);
+        assert_eq!(sched.label(), DaySchedule::new(5000, 0).label());
+        // Empty schedule is no opinion, not forced off.
+        let mut state = QuickState::default();
+        state.night_light = true;
+        state.night_schedule = Some(DaySchedule::new(600, 600));
+        assert_eq!(state.schedule_status(700).night_light, None);
+        assert!(state.schedule_changes(700).is_empty());
+        // Re-applying airplane-on must not destroy saved radios.
+        let mut state = QuickState::default();
+        state.apply(&Change::Toggle(Toggle::Airplane, true));
+        let saved = state.saved_radios();
+        state.apply(&Change::Toggle(Toggle::Airplane, true));
+        assert_eq!(state.saved_radios(), saved);
     }
 
     #[test]

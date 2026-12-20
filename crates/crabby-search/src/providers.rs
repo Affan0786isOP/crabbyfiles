@@ -4,11 +4,12 @@
 //! - Files can be a **live scan** of a bounded home subset
 //!   (real names/sizes/mtimes) or a labelled demo fixture.
 //! - Suite apps/settings/actions are **catalogs**: the entries
-//!   are real Crabby suite destinations, but launching them
-//!   needs the shell integration that does not exist yet, so
-//!   executing explains that instead of pretending. OS
+//!   are real Crabby suite destinations; executing returns a
+//!   validated host plan the overlay spawns/opens (sibling or
+//!   PATH binary, crabby-shell settings page, system argv
+//!   chains), reporting honestly when nothing is installed. OS
 //!   installed apps are enumerated read-only beside the
-//!   catalog (`crate::installed_apps`).
+//!   catalog (`crate::installed_apps`) and launched by the host.
 //! - Calculator is fully real (own evaluator, copy works).
 //! - Clipboard reads the real Crabby Clipboard store when
 //!   one is supplied (`--clipboard-store`); without it, it is
@@ -22,6 +23,7 @@ use crate::calc;
 use crate::model::{
     human_size, relative_time, Category, ItemAction, Preview, Provider, SearchItem, SourceStatus,
 };
+use crate::unit_convert;
 
 fn item(
     id: String,
@@ -186,7 +188,7 @@ impl Provider for AppsProvider {
         SourceStatus::Catalog
     }
     fn note(&self) -> String {
-        "Crabby suite catalog; launching needs shell integration (OS installed apps are enumerated separately)".into()
+        "Crabby suite catalog; Enter launches the sibling/PATH crabby-<app> binary (OS installed apps are enumerated separately)".into()
     }
     fn items(&self, _query: &str) -> Vec<SearchItem> {
         APPS.iter()
@@ -202,7 +204,7 @@ impl Provider for AppsProvider {
                     ItemAction::LaunchApp(id.to_string()),
                     preview(
                         name,
-                        &[desc, "Launching from the overlay needs the Crabby Shell integration; this catalog entry does not start the app yet."],
+                        &[desc, "Enter launches this app (sibling binary next to crabby-search, else PATH); if it is not installed the overlay says so."],
                         &[("Category", "App".into()), ("Source", "Catalog only".into()), ("Binary", format!("crabby-{id}"))],
                     ),
                 )
@@ -294,6 +296,54 @@ const SETTINGS: &[(&str, &str, &str, &[&str])] = &[
         "Version and hardware",
         &["version", "system info"],
     ),
+    (
+        "power",
+        "Power and Battery",
+        "Sleep, battery saver, power plans",
+        &["battery", "sleep", "energy", "power plan"],
+    ),
+    (
+        "storage",
+        "Storage",
+        "Disks, cleanup, storage spaces",
+        &["disk", "space", "cleanup", "drive"],
+    ),
+    (
+        "printers",
+        "Printers and Scanners",
+        "Print queues and scanners",
+        &["print", "scanner"],
+    ),
+    (
+        "default-apps",
+        "Default Apps",
+        "Browser, mail and file-type defaults",
+        &["default browser", "file association", "open with"],
+    ),
+    (
+        "startup",
+        "Startup Apps",
+        "Apps that launch at sign-in",
+        &["autostart", "login items", "boot"],
+    ),
+    (
+        "gaming",
+        "Gaming",
+        "Game mode, captures, controller",
+        &["game mode", "controller", "xbox"],
+    ),
+    (
+        "time-language",
+        "Time and Language",
+        "Clock, region, keyboard language",
+        &["timezone", "clock", "region", "locale", "date"],
+    ),
+    (
+        "update",
+        "System Update",
+        "Updates and restart scheduling",
+        &["upgrade", "patch", "restart"],
+    ),
 ];
 
 impl Provider for SettingsProvider {
@@ -310,7 +360,7 @@ impl Provider for SettingsProvider {
         SourceStatus::Catalog
     }
     fn note(&self) -> String {
-        "Settings catalog; opening pages needs the shell settings app".into()
+        "Settings catalog with crabby-settings:// deep links; Enter spawns crabby-shell on that page".into()
     }
     fn items(&self, _query: &str) -> Vec<SearchItem> {
         SETTINGS.iter()
@@ -326,8 +376,8 @@ impl Provider for SettingsProvider {
                     ItemAction::OpenSetting(id.to_string()),
                     preview(
                         name,
-                        &[desc, "This is a catalog entry: the shell settings app does not expose deep links yet, so Enter explains instead of opening."],
-                        &[("Category", "Setting".into()), ("Source", "Catalog only".into())],
+                        &[desc, "Deep link: crabby-settings://PAGE (the shell resolves it to this settings page; see crabby-shell settings_deeplink). Enter spawns crabby-shell --open-settings=crabby-settings://PAGE."],
+                        &[("Category", "Setting".into()), ("Source", "Catalog only".into()), ("Deep link", format!("crabby-settings://{id}"))],
                     ),
                 )
             })
@@ -372,58 +422,58 @@ const ACTIONS: &[(&str, &str, &str, &[&str], bool)] = &[
     (
         "lock-screen",
         "Lock screen",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["lock", "sign out"],
-        false,
+        true,
     ),
     (
         "sleep",
         "Sleep",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["suspend", "power"],
-        false,
+        true,
     ),
     (
         "restart",
         "Restart",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["reboot", "power"],
-        false,
+        true,
     ),
     (
         "shut-down",
         "Shut down",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["power off"],
-        false,
+        true,
     ),
     (
         "empty-trash",
         "Empty trash",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["recycle bin", "delete"],
-        false,
+        true,
     ),
     (
         "screenshot",
         "Take a screenshot",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["capture", "snip"],
-        false,
+        true,
     ),
     (
         "new-folder",
         "New folder in CrabbyFiles",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["create", "directory"],
-        false,
+        true,
     ),
     (
         "open-terminal-here",
         "Open terminal in home folder",
-        "Action · needs shell integration",
+        "Action · host backend",
         &["shell", "console"],
-        false,
+        true,
     ),
 ];
 
@@ -441,7 +491,7 @@ impl Provider for ActionsProvider {
         SourceStatus::Catalog
     }
     fn note(&self) -> String {
-        "Theme and clear-recents work now; system actions need shell integration".into()
+        "Theme/clear-recents run in the overlay; system actions run via the host backend (loginctl/systemctl, confirmed when destructive)".into()
     }
     fn items(&self, _query: &str) -> Vec<SearchItem> {
         ACTIONS.iter()
@@ -449,7 +499,7 @@ impl Provider for ActionsProvider {
                 let body = if *wired {
                     "This action runs inside the overlay right away."
                 } else {
-                    "Catalog entry only: the shell/OS hookup for this action does not exist yet, so Enter explains instead of acting."
+                    "Enter runs this via the host backend (allowlisted argv chain); a missing tool is reported, never faked."
                 };
                 item(
                     format!("actions:{id}"),
@@ -526,6 +576,91 @@ pub fn calculator_item(query: &str) -> Option<SearchItem> {
 /// Rebuild a calculator item from its id (agent execute path).
 pub fn calculator_item_from_id(id: &str) -> Option<SearchItem> {
     id.strip_prefix("calculator:").and_then(calculator_item)
+}
+
+// ---------- unit conversion (real) ----------
+
+/// Quick-answer provider for `5 km in miles` style queries
+/// (see [`crate::unit_convert`]). Same Calculator category and
+/// copy-on-Enter contract as arithmetic; currency and
+/// cross-dimension queries never produce an item, so ordinary
+/// search is never hijacked by a fabricated rate.
+pub struct UnitConversionProvider;
+
+impl Provider for UnitConversionProvider {
+    fn id(&self) -> &'static str {
+        "unit-convert"
+    }
+    fn label(&self) -> &'static str {
+        "Unit Conversion"
+    }
+    fn category(&self) -> Category {
+        Category::Calculator
+    }
+    fn status(&self) -> SourceStatus {
+        SourceStatus::Live
+    }
+    fn note(&self) -> String {
+        "Real converter (no currency: rates need a live source); Enter copies the answer".into()
+    }
+    fn items(&self, query: &str) -> Vec<SearchItem> {
+        conversion_item(query).into_iter().collect()
+    }
+}
+
+pub fn conversion_item(query: &str) -> Option<SearchItem> {
+    let conv = unit_convert::parse_conversion(query)?;
+    let answer = conv.answer_line();
+    let copy = conv.copy_text();
+    let mut body = vec![conv.answer_long(), conv.factor_line()];
+    if let Some(inv) = conv.inverse() {
+        body.push(format!("Inverse: {}", inv.answer_line()));
+    }
+    let related = conv.related(4);
+    if !related.is_empty() {
+        body.push(format!(
+            "Also: {}",
+            related
+                .iter()
+                .map(|r| r.copy_text())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ));
+    }
+    body.push(
+        "Enter copies the answer with its unit. Open Crabby Calculator for the full converter."
+            .into(),
+    );
+    let body_refs: Vec<&str> = body.iter().map(|b| b.as_str()).collect();
+    let mut it = item(
+        format!("convert:{}", query.trim()),
+        &answer,
+        "Unit conversion · Enter copies the answer".into(),
+        Category::Calculator,
+        &["convert", "units", conv.from.name, conv.to.name],
+        "Unit Conversion",
+        SourceStatus::Live,
+        ItemAction::CopyText(copy.clone()),
+        preview(
+            &copy,
+            &body_refs,
+            &[
+                ("Category", "Calculator".into()),
+                ("Source", "Live".into()),
+                ("Dimension", conv.from.dimension.label().into()),
+            ],
+        ),
+    );
+    // A fully-parsed conversion is an exact quick answer: rank
+    // it with arithmetic, above fuzzy file/app matches. The
+    // engine clamps hints, so this cannot overflow scoring.
+    it.rank_hint = Some(2_900);
+    Some(it)
+}
+
+/// Rebuild a conversion item from its id (agent execute path).
+pub fn conversion_item_from_id(id: &str) -> Option<SearchItem> {
+    id.strip_prefix("convert:").and_then(conversion_item)
 }
 
 // ---------- clipboard (real store / demo / injected) ----------
@@ -1178,7 +1313,7 @@ impl Provider for FilesProvider {
                         &name,
                         &[
                             &e.path.display().to_string(),
-                            "Opening from the overlay needs Crabby Shell / CrabbyFiles integration; Enter explains instead of opening for now.",
+                            "Enter opens this (folders in CrabbyFiles; files in their default app).",
                         ],
                         &[
                             ("Category", "File".into()),
@@ -1206,6 +1341,7 @@ pub fn demo_providers(now_unix: i64) -> Vec<Box<dyn Provider>> {
         Box::new(SettingsProvider),
         Box::new(ActionsProvider),
         Box::new(CalculatorProvider),
+        Box::new(UnitConversionProvider),
         Box::new(ClipboardProvider::demo()),
     ]
 }
@@ -1266,6 +1402,7 @@ pub fn live_providers_with_clipboard(
         Box::new(SettingsProvider),
         Box::new(ActionsProvider),
         Box::new(CalculatorProvider),
+        Box::new(UnitConversionProvider),
         Box::new(clipboard_provider(clipboard_store, now_unix)),
     ]
 }
@@ -1309,6 +1446,7 @@ pub fn live_providers_indexed_with_clipboard(
         Box::new(SettingsProvider),
         Box::new(ActionsProvider),
         Box::new(CalculatorProvider),
+        Box::new(UnitConversionProvider),
         Box::new(clipboard_provider(clipboard_store, now_unix)),
     ])
 }
@@ -1750,5 +1888,35 @@ mod tests {
             .iter()
             .any(|e| e.path.ends_with("deep.txt")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn unit_conversion_is_a_live_quick_answer() {
+        let engine = Engine::new(demo_providers(NOW));
+        let results = engine.search("5 km in miles", None, 10, NOW);
+        assert_eq!(results[0].item.id, "convert:5 km in miles");
+        assert_eq!(results[0].item.category, Category::Calculator);
+        assert!(results[0].item.title.contains("3.10686 mi"));
+        assert!(matches!(
+            &results[0].item.action,
+            ItemAction::CopyText(t) if t == "3.10686 mi"
+        ));
+        // Scoped form and fraction form.
+        let results = engine.search("convert:1/2 inch in mm", None, 10, NOW);
+        assert!(results[0].item.title.contains("12.7 mm"));
+        // Currency / cross-dimension never fabricate an answer.
+        assert!(conversion_item("5 usd in eur").is_none());
+        assert!(conversion_item("5 km in kg").is_none());
+        // Agent execute rebuild path.
+        let rebuilt = conversion_item_from_id("convert:100 f to c").unwrap();
+        assert!(rebuilt.title.contains("37.777"));
+        // Settings catalog covers the shell categories with links.
+        let settings = SettingsProvider.items("");
+        assert!(settings.len() >= 21);
+        assert!(settings.iter().any(|i| i.id == "settings:power"));
+        assert!(settings.iter().all(|i| i
+            .preview
+            .meta
+            .iter()
+            .any(|(k, v)| k == "Deep link" && v.starts_with("crabby-settings://"))));
     }
 }

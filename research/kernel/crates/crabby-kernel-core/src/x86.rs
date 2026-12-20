@@ -40,6 +40,9 @@ pub const VEC_SYSCALL: u8 = 0x80;
 /// are mostly ignored for code/data, but we still encode the
 /// canonical flat values firmware and other kernels use.
 pub fn gdt_segment(base: u32, limit: u32, access: u8, flags: u8) -> u64 {
+    // Limit is 20 bits; a larger value truncated to a small limit
+    // instead of saturating at the encodable maximum.
+    let limit = limit.min(0xF_FFFF);
     let mut d: u64 = 0;
     d |= (limit as u64) & 0xFFFF;
     d |= ((base as u64) & 0x00FF_FFFF) << 16;
@@ -67,7 +70,15 @@ pub fn gdt_fixed_entries() -> [u64; 5] {
 /// Encode the 16-byte TSS descriptor (system segment, type 9 =
 /// available 64-bit TSS) as two u64 slots.
 pub fn gdt_tss_descriptor(base: u64, limit: u32) -> [u64; 2] {
-    let low = gdt_segment(base as u32, limit, 0x89, 0x0);
+    // The TSS is 104 bytes and its iomap_base (104) must lie
+    // outside the segment limit, or ring-3 port access is
+    // decided by bytes past the TSS. Never claim more. A null/
+    // non-canonical base or a limit below the TSS size encodes
+    // a missing descriptor, not a present-but-broken TSS.
+    if base == 0 || !matches!(base >> 47, 0 | 0x1_FFFF) || limit < 103 {
+        return [0, 0];
+    }
+    let low = gdt_segment(base as u32, limit.min(103), 0x89, 0x0);
     let high = base >> 32;
     [low, high]
 }
@@ -87,6 +98,14 @@ pub fn gdt_tss_descriptor(base: u64, limit: u32) -> [u64; 2] {
 #[repr(C)]
 pub struct Tss {
     bytes: [u8; 104],
+}
+
+/// A stack top the CPU can actually load: nonzero, canonical
+/// (bits 47..64 are a sign extension of bit 47), and 16-byte
+/// aligned — the entry path's frame layout assumes the SysV
+/// stack alignment the CPU does not itself enforce on RSP0/IST.
+fn is_canonical_stack_top(value: u64) -> bool {
+    value != 0 && value % 16 == 0 && matches!(value >> 47, 0 | 0x1_FFFF)
 }
 
 impl Tss {
@@ -110,18 +129,30 @@ impl Tss {
     }
 
     pub fn set_rsp0(&mut self, value: u64) {
-        self.write_u64(Self::RSP0_OFFSET, value);
+        // The CPU loads this on every ring transition: a null
+        // or non-canonical stack top faults there, so refuse
+        // it here and keep the previous value.
+        if is_canonical_stack_top(value) {
+            self.write_u64(Self::RSP0_OFFSET, value);
+        }
     }
     pub fn rsp0(&self) -> u64 {
         self.read_u64(Self::RSP0_OFFSET)
     }
     /// IST index is 1-based, matching the IDT gate encoding.
+    /// Out-of-range indices are ignored / read as 0 rather than
+    /// panicking on a slice index (index 0 underflowed usize).
     pub fn set_ist(&mut self, index: u8, value: u64) {
-        debug_assert!((1..=7).contains(&index));
-        self.write_u64(Self::IST1_OFFSET + (index as usize - 1) * 8, value);
+        if (1..=7).contains(&index) && is_canonical_stack_top(value) {
+            self.write_u64(Self::IST1_OFFSET + (index as usize - 1) * 8, value);
+        }
     }
     pub fn ist(&self, index: u8) -> u64 {
-        self.read_u64(Self::IST1_OFFSET + (index as usize - 1) * 8)
+        if (1..=7).contains(&index) {
+            self.read_u64(Self::IST1_OFFSET + (index as usize - 1) * 8)
+        } else {
+            0
+        }
     }
     pub fn iomap_base(&self) -> u16 {
         u16::from_le_bytes(
@@ -169,10 +200,23 @@ impl IdtGate {
     /// no nested interrupts until a scheduler exists to reason
     /// about them.
     pub fn interrupt(handler: u64, selector: u16, ist: u8) -> Self {
+        // A present gate to handler 0 or through the null
+        // selector triple-faults on its vector; encode missing
+        // instead of reporting a ready handler.
+        // Handler must be canonical and the selector the kernel
+        // code segment: a data/TSS/out-of-GDT selector faults on
+        // delivery, and the user code selector would deliver the
+        // handler at ring 3 (CPL becomes the descriptor's DPL),
+        // without the kernel stack switch.
+        if handler == 0 || !matches!(handler >> 47, 0 | 0x1_FFFF) || selector != SEL_KERNEL_CODE {
+            return IdtGate::missing();
+        }
         IdtGate {
             offset_low: handler as u16,
             selector,
-            ist: ist & 0x7,
+            // An out-of-range IST must not alias a real IST stack
+            // (9 & 7 == 1, the double-fault stack); 0 = normal stack.
+            ist: if ist <= 7 { ist } else { 0 },
             type_attr: 0x8E,
             offset_mid: (handler >> 16) as u16,
             offset_high: (handler >> 32) as u32,
@@ -186,7 +230,11 @@ impl IdtGate {
     /// or exception handlers directly.
     pub fn interrupt_user(handler: u64, selector: u16, ist: u8) -> Self {
         let mut gate = Self::interrupt(handler, selector, ist);
-        gate.type_attr = 0xEE;
+        // Do not resurrect a missing (handlerless) gate as a
+        // present ring-3-callable one.
+        if gate.is_present() {
+            gate.type_attr = 0xEE;
+        }
         gate
     }
 
@@ -200,8 +248,21 @@ impl IdtGate {
             | ((self.offset_high as u64) << 32)
     }
 
+    /// Present *and deliverable*: the fields are pub, so a
+    /// hand-built gate must satisfy the same rules
+    /// [`Self::interrupt`] encodes -- canonical non-zero
+    /// handler, kernel-code selector, in-range IST, an
+    /// interrupt-gate type_attr (DPL 0 or the syscall DPL 3),
+    /// zero reserved dword -- or its vector faults/misdelivers
+    /// instead of running a handler.
     pub fn is_present(&self) -> bool {
-        self.type_attr & 0x80 != 0
+        let handler = self.handler_addr();
+        handler != 0
+            && matches!(handler >> 47, 0 | 0x1_FFFF)
+            && self.selector == SEL_KERNEL_CODE
+            && self.ist <= 7
+            && matches!(self.type_attr, 0x8E | 0xEE)
+            && self.reserved == 0
     }
 }
 
@@ -217,9 +278,28 @@ pub struct DescriptorTablePointer {
 impl DescriptorTablePointer {
     pub fn new(base: u64, byte_len: usize) -> Self {
         DescriptorTablePointer {
-            limit: (byte_len - 1) as u16,
+            // byte_len 0 underflowed; >64 KiB truncated the limit
+            // to a small value. Saturate both ends instead.
+            limit: byte_len.saturating_sub(1).min(u16::MAX as usize) as u16,
             base,
         }
+    }
+
+    /// Validated form: canonical non-zero base, non-empty table
+    /// whose length is a whole number of `entry_size` entries
+    /// and fits the 16-bit limit. `None` instead of a pointer
+    /// the CPU would fault or truncate on load.
+    pub fn checked(base: u64, byte_len: usize, entry_size: usize) -> Option<Self> {
+        if base == 0
+            || !matches!(base >> 47, 0 | 0x1_FFFF)
+            || byte_len == 0
+            || entry_size == 0
+            || byte_len % entry_size != 0
+            || byte_len - 1 > u16::MAX as usize
+        {
+            return None;
+        }
+        Some(Self::new(base, byte_len))
     }
 }
 
@@ -252,6 +332,8 @@ pub fn exception_name(vector: u8) -> &'static str {
         19 => "SIMD floating point",
         20 => "virtualization",
         21 => "control protection",
+        29 => "virtualization communication",
+        30 => "security exception",
         _ => "reserved/unknown exception",
     }
 }
@@ -378,5 +460,150 @@ mod tests {
         assert_eq!(&tss.bytes[4..12], &0xFFFF_8000_0001_1000u64.to_le_bytes());
         assert_eq!(&tss.bytes[36..44], &0xFFFF_8000_0002_0000u64.to_le_bytes());
         assert_eq!(&tss.bytes[44..52], &0xFFFF_8000_0003_0000u64.to_le_bytes());
+    }
+
+    #[test]
+    fn hostile_indices_and_lengths_do_not_panic_or_alias() {
+        let mut tss = Tss::new();
+        tss.set_ist(0, 0xDEAD);
+        tss.set_ist(8, 0xDEAD);
+        tss.set_ist(255, 0xDEAD);
+        assert_eq!(tss.ist(0), 0);
+        assert_eq!(tss.ist(8), 0);
+        assert_eq!(tss.ist(IST_DOUBLE_FAULT), 0);
+        let limit = DescriptorTablePointer::new(0x1000, 0).limit;
+        assert_eq!(limit, 0);
+        let limit = DescriptorTablePointer::new(0x1000, 0x1_0000).limit;
+        assert_eq!(limit, u16::MAX);
+        let limit = DescriptorTablePointer::new(0x1000, usize::MAX).limit;
+        assert_eq!(limit, u16::MAX);
+        // IST 9 must not alias IST 1 (double-fault stack).
+        assert_eq!(IdtGate::interrupt(0x1000, SEL_KERNEL_CODE, 9).ist, 0);
+        assert_eq!(IdtGate::interrupt(0x1000, SEL_KERNEL_CODE, 7).ist, 7);
+    }
+}
+
+#[cfg(test)]
+mod hostile_round4_tests {
+    use super::*;
+
+    #[test]
+    fn tss_descriptor_limit_never_claims_past_the_tss() {
+        // A limit past 103 tells the CPU the I/O permission
+        // bitmap (iomap_base = 104) lives inside the segment,
+        // so ring-3 port access would be decided by whatever
+        // bytes follow the TSS in memory.
+        for limit in [104, 4096, 0xF_FFFF, u32::MAX] {
+            let [low, _] = gdt_tss_descriptor(0x10_0000, limit);
+            let encoded = (low & 0xFFFF) | (((low >> 48) & 0xF) << 16);
+            assert_eq!(encoded, 103, "limit {limit}");
+        }
+        let [low, _] = gdt_tss_descriptor(0x10_0000, 103);
+        assert_eq!(low & 0xFFFF, 103);
+    }
+
+    #[test]
+    fn present_idt_gate_needs_a_handler_and_selector() {
+        // A present gate to handler 0 (or through the null
+        // selector) is a triple fault waiting for its vector,
+        // reported as ready. It must encode as missing.
+        assert!(!IdtGate::interrupt(0, SEL_KERNEL_CODE, 0).is_present());
+        assert!(!IdtGate::interrupt(0x10_0000, SEL_NULL, 0).is_present());
+        assert!(!IdtGate::interrupt_user(0, SEL_KERNEL_CODE, 0).is_present());
+        assert!(IdtGate::interrupt(0x10_0000, SEL_KERNEL_CODE, 0).is_present());
+    }
+
+    #[test]
+    fn tss_stacks_reject_null_and_noncanonical() {
+        // RSP0/IST are loaded by the CPU on ring transitions and
+        // double fault: a null or non-canonical value written
+        // here faults there instead of being refused here.
+        let mut tss = Tss::new();
+        tss.set_rsp0(0xFFFF_8000_0001_1000);
+        tss.set_rsp0(0);
+        assert_eq!(tss.rsp0(), 0xFFFF_8000_0001_1000);
+        tss.set_rsp0(0x0000_8000_0000_0000); // non-canonical hole
+        assert_eq!(tss.rsp0(), 0xFFFF_8000_0001_1000);
+        tss.set_ist(IST_DOUBLE_FAULT, 0xFFFF_8000_0002_0000);
+        tss.set_ist(IST_DOUBLE_FAULT, 0);
+        assert_eq!(tss.ist(IST_DOUBLE_FAULT), 0xFFFF_8000_0002_0000);
+        // Canonical user-half and kernel-half tops still write.
+        tss.set_rsp0(0x0000_7FFF_FFFF_0000);
+        assert_eq!(tss.rsp0(), 0x0000_7FFF_FFFF_0000);
+    }
+
+    #[test]
+    fn error_code_vectors_have_names() {
+        for v in 0..32u8 {
+            if exception_has_error_code(v) {
+                assert_ne!(exception_name(v), "reserved/unknown exception", "v{v}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    #[test]
+    fn idt_gate_rejects_user_code_selector() {
+        // A gate naming the DPL-3 code descriptor would deliver the
+        // handler at ring 3; only the kernel code selector is valid.
+        assert!(!IdtGate::interrupt(0x1000, SEL_USER_CODE, 0).is_present());
+        assert!(!IdtGate::interrupt_user(0x1000, SEL_USER_CODE, 0).is_present());
+        assert!(IdtGate::interrupt(0x1000, SEL_KERNEL_CODE, 0).is_present());
+        assert!(IdtGate::interrupt_user(0x1000, SEL_KERNEL_CODE, 0).is_present());
+    }
+
+    #[test]
+    fn stack_tops_must_be_16_byte_aligned() {
+        let mut tss = Tss::new();
+        tss.set_rsp0(0xFFFF_8000_0001_1001);
+        assert_eq!(tss.rsp0(), 0);
+        tss.set_rsp0(0xFFFF_8000_0001_1008);
+        assert_eq!(tss.rsp0(), 0);
+        tss.set_rsp0(0xFFFF_8000_0001_1000);
+        assert_eq!(tss.rsp0(), 0xFFFF_8000_0001_1000);
+        tss.set_ist(IST_DOUBLE_FAULT, 0xFFFF_8000_0002_0004);
+        assert_eq!(tss.ist(IST_DOUBLE_FAULT), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn hand_built_gate_is_present_only_if_deliverable() {
+        // IdtGate fields are pub: is_present must not vouch for
+        // a gate interrupt() would have refused to encode --
+        // handler 0 / non-canonical, a non-kernel-code
+        // selector, an out-of-range IST, a reserved type_attr,
+        // or a nonzero reserved dword all fault or misdeliver
+        // on the vector instead of running a handler.
+        let good = IdtGate::interrupt(0x10_0000, SEL_KERNEL_CODE, 1);
+        assert!(good.is_present());
+        assert!(IdtGate::interrupt_user(0x10_0000, SEL_KERNEL_CODE, 0).is_present());
+        let mut g = good;
+        g.offset_low = 0;
+        g.offset_mid = 0;
+        g.offset_high = 0;
+        assert!(!g.is_present(), "handler 0");
+        let mut g = good;
+        g.offset_high = 0x0000_8000; // non-canonical handler
+        assert!(!g.is_present(), "non-canonical handler");
+        let mut g = good;
+        g.selector = SEL_USER_CODE;
+        assert!(!g.is_present(), "user selector");
+        let mut g = good;
+        g.ist = 9;
+        assert!(!g.is_present(), "IST out of range");
+        let mut g = good;
+        g.type_attr = 0x8F; // present trap gate, not interrupt
+        assert!(!g.is_present(), "trap gate type");
+        let mut g = good;
+        g.reserved = 1;
+        assert!(!g.is_present(), "reserved dword");
     }
 }

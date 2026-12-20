@@ -312,6 +312,98 @@ right; click an entry to reuse its result.
   `m` to `s`), and dB/dBm/pH log scales. Agent verbs gain
   read-gated `bond` / `convert_compound` / `cubic` /
   `checksum` / `date_add`.
+- `leap8` — Leap-8 depth: Black–Scholes option pricing
+  with Greeks, implied volatility (refusing prices outside
+  the no-arbitrage band), Cox–Ross–Rubinstein binomial
+  trees (European/American), weighted-graph algorithms
+  (Dijkstra/Bellman–Ford/Kruskal/Prim/topological/BFS/DFS/
+  components/Floyd–Warshall), computational geometry
+  (convex hull, point-in-polygon with boundary answer,
+  segment intersection, cubic Bézier, closest pair),
+  coding helpers (canonical Huffman, RLE, strict
+  LEB128/zigzag/base64, FNV/Adler/Fletcher), deterministic
+  u64 Miller–Rabin primality with prime-gap/twin/Goldbach
+  scans, a seeded SplitMix64/xoshiro256** RNG with Monte
+  Carlo estimators (standard error returned), boolean
+  truth tables, and GF(2^8) arithmetic. Agent verbs gain
+  read-gated `option_price` / `next_prime` /
+  `boolean_table` / `hull_area`.
+- `leap9` — Leap-9 depth: exact rational symbolic
+  polynomials (division/gcd/composition/Taylor shift/
+  rational-root factorisation/resultant), multivariate
+  optimisation (Nelder–Mead, gradient and coordinate
+  descent), ODE systems (RK4, adaptive Dormand–Prince RK45,
+  shooting boundary-value solver), signal processing
+  (window functions, Goertzel/magnitude spectrum/FIR and
+  biquad filters/Savitzky–Golay/resampling), information
+  theory (entropy/KL/JS/mutual information) and conjugate
+  Bayesian posteriors (Beta-Binomial with credible interval,
+  Normal-Normal, Gamma-Poisson), regression depth (ridge,
+  logistic, Huber-robust, k-NN, classification metrics,
+  ROC AUC), SI dimensional analysis with a dimension-checked
+  `Quantity`, and Kalman/alpha–beta trackers with PCA and
+  singular values. Agent verbs gain read-gated
+  `ratpoly_roots` / `spectral_peak` / `entropy` /
+  `units_compatible`.
+- `leap10`–`leap23` — further library depth, each module
+  header stating its scope, caps and honest limits: graph/
+  Markov/queueing/continued-fraction/amortisation depth (10);
+  survival, game theory, iterative linear algebra, control,
+  error-correcting codes, Chebyshev/Padé approximation (11);
+  arbitrary-precision integers, PDE finite differences, HMMs,
+  seeded global optimisation, time-series depth (12);
+  arbitrary-precision decimals, symbolic calculus, LU/SVD,
+  matrix exponential, stiff ODEs (13); binary big-floats,
+  reverse-mode autodiff, exact polynomial root isolation,
+  Pollard/ECM factorisation with Pratt certificates,
+  Gauss-Kronrod/tanh-sinh quadrature, yield curves and VaR
+  (14); affine arithmetic, elliptic curves, LLL lattices,
+  Walsh-Hadamard/NTT/Haar/DCT transforms, MCMC, proximal
+  convex optimisation (15); complex polynomial roots,
+  two-phase simplex LP, B-splines, particle filters, Gaussian
+  processes, quasi-Monte Carlo (16); multivariate Kalman/RTS,
+  MDPs, Gaussian-mixture EM and k-means, SAT/MaxSAT/DIMACS,
+  persistent homology (17); spectral methods, BFGS/L-BFGS/
+  Levenberg-Marquardt/Powell, Delaunay/Voronoi geometry,
+  copulas and extreme-value fits, SDE schemes (18); exact
+  network flows, A*/Johnson/Yen paths, Airy/Fresnel/elliptic/
+  Hurwitz special functions, interior-point LP and NNLS,
+  exact combinatorics and scheduling (19); orthogonal
+  polynomials and Gauss rules, Krylov/GMRES/QR eigenvalues,
+  stable matching and voting/apportionment, automata and a
+  regex engine, quantum statevectors, orbital mechanics
+  (20); Gröbner bases, GF(2^m)/BCH codes, MILP and knapsack
+  branch-and-bound, string algorithms, permutation groups,
+  SHA-256/HMAC/HKDF/PBKDF2/Shamir/Merkle (21); tree
+  ensembles, LQR/pole placement, exotic/rates/credit finance,
+  epidemic and inventory models, grayscale image processing,
+  IIR filter design and Welch PSD (22); structural/fluid/
+  heat/thermo/psychrometric/electrical/RF engineering,
+  naive Bayes/DBSCAN/hierarchical/LDA/QDA/MLP/SVM, and
+  PCHIP/IDW/RBF/kriging interpolation (23).
+- Agent/engine wiring for Leap-17..23: the agent facade has
+  read-gated, audited verbs for SAT solving/counting,
+  k-means, persistence Betti numbers, Clenshaw-Curtis
+  integration, bivariate normal CDF, polygon triangulation,
+  named special functions, NNLS, bin packing, regex
+  match/search, apportionment, Gauss-Legendre rules, Kepler,
+  SHA-256, suffix arrays, permutation sign/order, exact
+  knapsack, EOQ, newsvendor, SIR final size, Welch PSD peak,
+  PCHIP, Mohr's circle, dew point and Colebrook friction —
+  and `actions()` advertises every verb, including the older
+  `modular`/`string_metric`/`coin_change`. Typed-text inputs
+  are length-capped, non-finite entries and trailing
+  separators are refused, capped/inexact results say so
+  (`sat_count` exact flag, bin-packing exact optimum only
+  within its cap), and audit entries carry input lengths
+  only. The expression engine (typing/paste, graphing,
+  agent `evaluate`) also gains `airyai`/`airybi` (+primes),
+  `fresnelc`/`fresnels`, `expinte1`, `si`, `ci`, `dawson`,
+  `eta`, `ellipk`/`ellipe`, and multi-argument
+  `hurwitzzeta(s,a)`, `legendrep(n,x)`, `hermite(n,x)`,
+  `laguerre(n,x)`, `bvncdf(h,k,rho)`, `kepler(m,e)` — all
+  typed domain errors outside their documented domains,
+  never extrapolated or rounded-degree answers.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests

@@ -60,6 +60,41 @@ pub fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
     Ok(hasher.finalize())
 }
 
+/// Hash a file streaming with progress + cancellation, for
+/// worker-thread callers (dialogs) that must report bytes hashed
+/// and stop promptly. `progress(done, total)` is called after
+/// each 256 KiB chunk (`total` is the size at open, 0 when the
+/// metadata is unavailable; a file that grows mid-hash simply
+/// reports `done > total`). Returning `false` cancels: the result
+/// is `Ok(None)` and no digest is produced, so a cancelled stamp
+/// can never write a partial hash.
+pub fn hash_file_progress(
+    path: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> io::Result<Option<[u8; 32]>> {
+    let mut file = File::open(path)?;
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        done += n as u64;
+        if !progress(done, total) {
+            return Ok(None);
+        }
+    }
+    // One terminal call so empty files still report 0/0 -> done.
+    if !progress(done, total) {
+        return Ok(None);
+    }
+    Ok(Some(hasher.finalize()))
+}
+
 /// Hash a file streaming, refusing once more than `cap` bytes
 /// have been read (the file may grow between a size check and
 /// the hash). Returns the digest and the exact byte count
@@ -131,6 +166,48 @@ mod tests {
         let dir = TempDir::new("hash");
         let path = dir.write("data.bin", b"hello crabby");
         assert_eq!(hash_file(&path).unwrap(), sha256(b"hello crabby"));
+    }
+
+    #[test]
+    fn hash_file_progress_reports_and_cancels() {
+        let dir = TempDir::new("hash-progress");
+        let data = vec![7u8; 600 * 1024];
+        let path = dir.write("big.bin", &data);
+        let mut seen: Vec<(u64, u64)> = Vec::new();
+        let digest = hash_file_progress(&path, &mut |done, total| {
+            seen.push((done, total));
+            true
+        })
+        .unwrap()
+        .expect("not cancelled");
+        assert_eq!(digest, sha256(&data));
+        assert!(seen.len() >= 3, "chunked progress: {seen:?}");
+        assert_eq!(
+            *seen.last().unwrap(),
+            (data.len() as u64, data.len() as u64)
+        );
+        assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "monotonic");
+        // Cancel on the first chunk: no digest, promptly.
+        let mut calls = 0;
+        let cancelled = hash_file_progress(&path, &mut |_, _| {
+            calls += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!(cancelled, None);
+        assert_eq!(calls, 1);
+        // Empty file still gets a terminal progress call.
+        let empty = dir.write("empty.bin", b"");
+        let mut seen = Vec::new();
+        assert_eq!(
+            hash_file_progress(&empty, &mut |d, t| {
+                seen.push((d, t));
+                true
+            })
+            .unwrap(),
+            Some(sha256(b""))
+        );
+        assert_eq!(seen, [(0, 0)]);
     }
 
     #[test]

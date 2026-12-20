@@ -37,8 +37,8 @@ use std::path::PathBuf;
 
 use crate::dedup;
 use crate::{
-    hash_file, invalid, list_snapshots, verify_snapshot, BackupJob, ChunkRef, Result, SnapshotInfo,
-    SymlinkEntry,
+    create_unique_temp, ensure_real_dir, ensure_rel_dirs, hash_file, invalid, list_snapshots,
+    rename_replace, verify_snapshot, BackupJob, ChunkRef, Result, SnapshotInfo, SymlinkEntry,
 };
 
 // ---------------------------------------------------------------- chain
@@ -279,7 +279,7 @@ pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) 
     let mut size_by_hash: BTreeMap<&str, u64> = BTreeMap::new();
     for snap in snapshots {
         for f in &snap.manifest.files {
-            report.logical_bytes += f.size;
+            report.logical_bytes = report.logical_bytes.saturating_add(f.size);
             match size_by_hash.get(f.sha256_hex.as_str()) {
                 None => {
                     size_by_hash.insert(f.sha256_hex.as_str(), f.size);
@@ -300,7 +300,9 @@ pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) 
         }
     }
     report.distinct_contents = size_by_hash.len();
-    report.unique_content_bytes = size_by_hash.values().sum();
+    report.unique_content_bytes = size_by_hash
+        .values()
+        .fold(0u64, |a, v| a.saturating_add(*v));
     report
 }
 
@@ -532,12 +534,12 @@ impl RepairReport {
 
 fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // Refuse to write through a symlink at the target or any
-    // existing parent component below the snapshot files/ root
-    // is the caller's check; the final component is checked here.
+    // Parent components below the caller's root (chunk store
+    // fanout, snapshot files/) are component-checked by the
+    // caller via ensure_real_dir/ensure_rel_dirs before this
+    // runs; creating them here with create_dir_all would
+    // follow a planted symlink instead. The final component
+    // is checked here.
     if fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -547,13 +549,19 @@ fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
             path.display()
         ));
     }
-    let tmp = path.with_extension("crabrepair-tmp");
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let (tmp, mut f) = create_unique_temp(parent, "crabrepair")?;
     {
-        let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)?;
+    if let Err(e) = rename_replace(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -591,6 +599,9 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
         ..Default::default()
     };
     let store = job.chunk_store_dir();
+    // The files/ root itself must be real before any legacy
+    // rewrite / empty-dir / symlink recreation below it.
+    ensure_real_dir(&target.dir.join("files"))?;
     for action in &plan.actions {
         let Some(fresh_action) = fresh.actions.iter().find(|a| {
             a.rel_path == action.rel_path
@@ -602,15 +613,28 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
         };
         // Re-verify donor bytes at copy time (TOCTOU guard).
         let bytes: Vec<u8> = if fresh_action.donor_chunks.is_empty() {
-            match fs::read(&fresh_action.donor_path) {
-                Ok(b) => b,
+            // Bounded by the recorded size: a donor replaced by
+            // a huge file must not be read whole before the
+            // size/hash check below rejects it.
+            let mut buf = Vec::new();
+            let read = fs::File::open(&fresh_action.donor_path).and_then(|f| {
+                use std::io::Read as _;
+                f.take(fresh_action.size.saturating_add(1))
+                    .read_to_end(&mut buf)
+            });
+            match read {
+                Ok(_) => buf,
                 Err(_) => {
                     report.skipped_stale += 1;
                     continue;
                 }
             }
         } else {
-            let mut buf = Vec::with_capacity(fresh_action.size as usize);
+            // No with_capacity(size): size is manifest-claimed
+            // and a spliced u64::MAX would panic/abort on
+            // allocation before any byte is verified. The
+            // buffer grows only by verified chunk bytes.
+            let mut buf = Vec::new();
             match dedup::assemble_chunks(
                 &fresh_action.donor_path,
                 &fresh_action.donor_chunks,
@@ -642,8 +666,14 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
                 let mut restored = 0usize;
                 let mut bad = false;
                 for chunk in &e.chunks {
-                    let end = offset + chunk.len as usize;
-                    let slice = &bytes[offset..end];
+                    let Some(end) = offset.checked_add(chunk.len as usize) else {
+                        bad = true;
+                        break;
+                    };
+                    let Some(slice) = bytes.get(offset..end) else {
+                        bad = true;
+                        break;
+                    };
                     offset = end;
                     if crate::hex(&foundation::crypto::sha256(slice)) != chunk.sha256_hex {
                         bad = true;
@@ -661,6 +691,11 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
                             .map(|(_, h)| h == chunk.sha256_hex)
                             .unwrap_or(false);
                     if !healthy {
+                        let fanout = path.parent().expect("chunk path has a fanout parent");
+                        if let Some(store_parent) = fanout.parent() {
+                            ensure_real_dir(store_parent)?;
+                        }
+                        ensure_real_dir(fanout)?;
                         write_atomic_bytes(&path, slice)?;
                         restored += 1;
                     }
@@ -673,6 +708,9 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
                 }
             }
             Some(_) => {
+                if let Some((parent_rel, _)) = fresh_action.rel_path.rsplit_once('/') {
+                    ensure_rel_dirs(&target.dir.join("files"), parent_rel)?;
+                }
                 write_atomic_bytes(&fresh_action.target_path, &bytes)?;
                 report.files_repaired += 1;
             }
@@ -686,7 +724,9 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
         }
         let path = target.dir.join("files").join(dir);
         if fs::symlink_metadata(&path).is_err() {
-            fs::create_dir_all(&path)?;
+            // Component-checked: a planted symlink above the
+            // missing dir must not redirect its creation.
+            ensure_rel_dirs(&target.dir.join("files"), dir)?;
             report.empty_dirs_recreated += 1;
         }
     }
@@ -704,8 +744,8 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
             let path = target.dir.join("files").join(&link.rel_path);
             match fs::symlink_metadata(&path) {
                 Err(_) => {
-                    if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent)?;
+                    if let Some((parent_rel, _)) = link.rel_path.rsplit_once('/') {
+                        ensure_rel_dirs(&target.dir.join("files"), parent_rel)?;
                     }
                     std::os::unix::fs::symlink(&link.target, &path)?;
                     report.symlinks_recreated += 1;
@@ -1094,5 +1134,18 @@ mod tests {
         let report = execute_repair(&job, &plan).unwrap();
         assert_eq!(report.files_repaired, 0);
         assert_eq!(report.skipped_stale, 1);
+    }
+
+    #[test]
+    fn hostile_sizes_saturate_instead_of_overflowing() {
+        let snaps = vec![snap(
+            "s1",
+            100,
+            None,
+            vec![entry("0/a", u64::MAX, "aa"), entry("0/b", u64::MAX, "bb")],
+        )];
+        let r = analyze_chain(&snaps, Some("job"));
+        assert_eq!(r.logical_bytes, u64::MAX);
+        assert_eq!(r.unique_content_bytes, u64::MAX);
     }
 }

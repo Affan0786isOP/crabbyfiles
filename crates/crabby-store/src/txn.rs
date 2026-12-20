@@ -159,32 +159,101 @@ pub fn txn_path(home: &Path) -> PathBuf {
 /// silently dropped.
 pub fn pending_txn(home: &Path) -> Result<Option<InstallTxn>, String> {
     let path = txn_path(home);
-    if !path.is_file() {
-        return Ok(None);
+    // Same posture as the batch/uninstall journal readers: a
+    // symlinked or non-regular journal is refused, never
+    // followed, and the read is bounded.
+    let meta = match fs::symlink_metadata(&path) {
+        Err(_) => return Ok(None),
+        Ok(m) => m,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "install journal {} is not a regular file; refusing",
+            path.display()
+        ));
     }
-    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    fs::File::open(&path)
+        .and_then(|f| f.take(64 * 1024 + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 64 * 1024 {
+        return Err("install journal is oversized; refusing".into());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "install journal is not UTF-8")?;
     InstallTxn::decode(&text).map(Some)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Atomic replace shared by every store journal writer: stage
+/// in a uniquely named `create_new` temp beside the target, so
+/// a symlink planted at a predictable temp name is never
+/// followed or truncated, fsync, then rename (the rename
+/// replaces a symlink at the target itself, never its target;
+/// the remove-then-rename fallback is for Windows, whose
+/// rename does not replace an existing file). A failed write
+/// removes its temp.
+pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("txt.tmp");
-    {
-        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "journal".into());
+    let mut staged = None;
+    for _ in 0..100 {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{stem}.tmp-{}-{n}", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => {
+                staged = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
         }
     }
+    let Some((tmp, mut f)) = staged else {
+        return Err(format!(
+            "could not create a temp file next to {}",
+            path.display()
+        ));
+    };
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    match fs::rename(&tmp, path) {
+        Ok(()) => {}
+        Err(e) => {
+            let replaceable = fs::symlink_metadata(path)
+                .map(|m| m.is_file() || m.file_type().is_symlink())
+                .unwrap_or(false);
+            if !replaceable || fs::remove_file(path).is_err() {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+            if let Err(e2) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e2.to_string());
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_unique(path, bytes)
 }
 
 /// Begin a transaction. Refuses when one is already pending
@@ -215,6 +284,39 @@ pub fn commit_install(home: &Path, app_id: &str, to_version: &Version) -> Result
     match pending_txn(home)? {
         None => Ok(false),
         Some(txn) if txn.app_id == app_id && txn.to_version == *to_version => {
+            fs::remove_file(txn_path(home)).map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+        Some(txn) => Err(format!(
+            "pending install transaction is for {} v{}, not {app_id} v{to_version}",
+            txn.app_id, txn.to_version
+        )),
+    }
+}
+
+/// Abort a transaction whose install failed or was
+/// cancelled before anything recoverable landed (Leap-17
+/// GUI wiring): clears the journal only when it matches
+/// `app_id`/`to_version` *and* the to-version artifact does
+/// not verify against the journal pin. If verified bytes
+/// did land, abort refuses — the caller must run
+/// [`recover_installs`] so the install is rolled forward
+/// and recorded instead of silently forgotten.
+pub fn abort_install(home: &Path, app_id: &str, to_version: &Version) -> Result<bool, String> {
+    match pending_txn(home)? {
+        None => Ok(false),
+        Some(txn) if txn.app_id == app_id && txn.to_version == *to_version => {
+            let artifact = home
+                .join("install")
+                .join(&txn.app_id)
+                .join(&txn.to_version.raw)
+                .join("artifact.bin");
+            if artifact_verifies(&artifact, &txn.sha256_hex, txn.size_bytes) {
+                return Err(format!(
+                    "{} v{} artifact already landed and verifies; recover the install instead of aborting",
+                    txn.app_id, txn.to_version
+                ));
+            }
             fs::remove_file(txn_path(home)).map_err(|e| e.to_string())?;
             Ok(true)
         }
@@ -444,6 +546,25 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn planted_temp_symlink_is_never_followed_and_journal_symlink_refused() {
+        let tmp = TempDir::new("planted");
+        let home = &tmp.0;
+        let victim = home.join("victim.txt");
+        fs::write(&victim, "keep me").unwrap();
+        // The old predictable temp name, planted as a symlink.
+        std::os::unix::fs::symlink(&victim, home.join("install-txn.txt.tmp")).unwrap();
+        begin_install(home, &txn(b"artifact")).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(pending_txn(home).unwrap().is_some());
+        // A symlinked journal is refused, not followed.
+        fs::remove_file(txn_path(home)).unwrap();
+        std::os::unix::fs::symlink(&victim, txn_path(home)).unwrap();
+        assert!(pending_txn(home).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+    }
+
     fn txn(bytes: &[u8]) -> InstallTxn {
         InstallTxn {
             app_id: "com.crabbyfiles.files".into(),
@@ -584,5 +705,35 @@ mod tests {
         let (report, _) = recover_installs(&tmp.0, 1).unwrap();
         assert!(matches!(report.outcome, RecoveryOutcome::Refused(_)));
         assert!(txn_path(&tmp.0).exists(), "malformed journal kept");
+    }
+
+    #[test]
+    fn abort_only_when_nothing_recoverable_landed() {
+        let tmp = TempDir::new("abort");
+        let home = &tmp.0;
+        seed_state(home, "0.1.3");
+        let v14 = Version::parse("0.1.4").unwrap();
+        // No journal: abort is a no-op.
+        assert!(!abort_install(home, "com.crabbyfiles.files", &v14).unwrap());
+        begin_install(home, &txn(b"new-bytes")).unwrap();
+        // Mismatched abort refuses and keeps the journal.
+        assert!(abort_install(
+            home,
+            "com.crabbyfiles.files",
+            &Version::parse("9.9.9").unwrap()
+        )
+        .is_err());
+        assert!(pending_txn(home).unwrap().is_some());
+        // Nothing landed: abort clears.
+        assert!(abort_install(home, "com.crabbyfiles.files", &v14).unwrap());
+        assert!(pending_txn(home).unwrap().is_none());
+        // Verified bytes landed: abort refuses, recovery
+        // rolls forward instead.
+        begin_install(home, &txn(b"new-bytes")).unwrap();
+        write_artifact(home, "0.1.4", b"new-bytes");
+        assert!(abort_install(home, "com.crabbyfiles.files", &v14).is_err());
+        assert!(pending_txn(home).unwrap().is_some());
+        let (report, _) = recover_installs(home, 1).unwrap();
+        assert_eq!(report.outcome, RecoveryOutcome::RolledForward);
     }
 }

@@ -21,6 +21,10 @@ registration, controller, Cache Storage, fetch interception and messaging.</p>
 <tr><td class="k">Cache Storage</td><td class="v" id="r-caches">pending</td></tr>
 <tr><td class="k">fetch /offline.html (worker-served)</td><td class="v" id="r-fetch">pending</td></tr>
 <tr><td class="k">postMessage echo</td><td class="v" id="r-message">pending</td></tr>
+<tr><td class="k">MessageChannel port echo</td><td class="v" id="r-port">pending</td></tr>
+<tr><td class="k">structuredClone (cycle/Map/Date)</td><td class="v" id="r-clone">pending</td></tr>
+<tr><td class="k">BroadcastChannel worker reply</td><td class="v" id="r-broadcast">pending</td></tr>
+<tr><td class="k">worker identity / statechange</td><td class="v" id="r-state">pending</td></tr>
 <tr><td class="k">background sync tags</td><td class="v" id="r-sync">pending</td></tr>
 <tr><td class="k">navigation preload</td><td class="v" id="r-preload">pending</td></tr>
 <tr><td class="k">push (absent, feature-detected)</td><td class="v" id="r-push">pending</td></tr>
@@ -34,6 +38,14 @@ set('r-push', (typeof PushManager) + ' / pushManager in registration checked bel
 navigator.serviceWorker.addEventListener('message', function (e) {
   set('r-message', 'echo: ' + JSON.stringify(e.data));
 });
+var cloneSource = { map: new Map([['k', 1]]), date: new Date(1234), u: undefined };
+cloneSource.self = cloneSource;
+var cloned = structuredClone(cloneSource);
+set('r-clone', 'cycle=' + (cloned.self === cloned) +
+  ' map=' + cloned.map.get('k') + ' date=' + cloned.date.getTime() +
+  ' undef=' + ('u' in cloned));
+var bc = new BroadcastChannel('crabby-sw-demo');
+bc.onmessage = function (e) { set('r-broadcast', 'worker: ' + e.data); };
 navigator.serviceWorker.getRegistration().then(function (reg) {
   set('r-reg', reg.scope + ' active=' + (reg.active && reg.active.state) +
     ' pushManager=' + ('pushManager' in reg));
@@ -43,8 +55,21 @@ navigator.serviceWorker.getRegistration().then(function (reg) {
   reg.navigationPreload.getState().then(function (state) {
     set('r-preload', 'enabled=' + state.enabled + ' header=' + state.headerValue);
   });
+  set('r-state', 'active===controller: ' +
+    (reg.active === navigator.serviceWorker.controller) +
+    ' state=' + (reg.active && reg.active.state) +
+    ' statechange/updatefound listeners wired');
+  reg.addEventListener('updatefound', function () {});
+  if (reg.active) reg.active.addEventListener('statechange', function () {});
   if (navigator.serviceWorker.controller) {
     navigator.serviceWorker.controller.postMessage({ hello: 'crabby' });
+    var channel = new MessageChannel();
+    channel.port1.onmessage = function (e) {
+      set('r-port', 'port echo: ' + e.data);
+    };
+    navigator.serviceWorker.controller.postMessage(
+      { hello: 'port' }, [channel.port2]);
+    bc.postMessage('hello-worker');
   }
 });
 caches.keys().then(function (names) {

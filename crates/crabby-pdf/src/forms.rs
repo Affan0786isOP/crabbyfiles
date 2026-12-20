@@ -130,8 +130,23 @@ pub struct FormField {
     /// Editable combo box: free text allowed beyond `options`.
     pub editable_choice: bool,
     pub radio: bool,
+    /// `/DA` font size in points; `None` = absent or 0
+    /// (auto-size to the widget, per ISO 32000 §12.7.4.3).
+    pub font_size: Option<f32>,
+    /// `/DA` non-stroking colour as RGB (gray/CMYK converted);
+    /// `None` = no colour operator in `/DA` (black).
+    pub text_color: Option<[f32; 3]>,
+    /// `/Q` quadding: 0 left, 1 centred, 2 right.
+    pub alignment: u8,
     /// Widget rectangles with zero-based page, when resolvable.
     pub widgets: Vec<(usize, PageRect)>,
+    /// Widget annotations whose geometry could not be
+    /// resolved honestly: missing/non-numeric `/Rect`, no
+    /// page `/Annots` entry, or past the per-field cap.
+    /// They are counted here, never given fabricated
+    /// geometry in `widgets`; write-back refuses a field
+    /// whose widget `/Rect` is missing or non-numeric.
+    pub unresolved_widgets: usize,
 }
 
 impl FormField {
@@ -342,7 +357,21 @@ impl Form {
     pub fn import_xfdf(&mut self, xfdf: &str) -> (usize, Vec<String>) {
         let mut applied = 0;
         let mut skipped = Vec::new();
-        for (name, values) in parse_xfdf_fields(xfdf) {
+        let (fields, incomplete) = parse_xfdf_fields(xfdf);
+        if incomplete {
+            skipped.push(
+                "<xfdf incomplete (field cap or malformed markup); remainder not imported>"
+                    .to_string(),
+            );
+        }
+        for (name, values) in fields {
+            if values.is_empty() {
+                // No <value> element: not an instruction to
+                // clear the field (an explicit empty <value>
+                // is), so report it skipped, never applied.
+                skipped.push(name);
+                continue;
+            }
             let result = if values.len() > 1 {
                 let refs: Vec<&str> = values.iter().map(|v| v.as_str()).collect();
                 self.set_choice(&name, &refs)
@@ -380,57 +409,411 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn xml_unescape(s: &str) -> String {
-    s.replace("&#9;", "\t")
-        .replace("&#10;", "\n")
-        .replace("&#13;", "\r")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
+/// Longest fully-qualified field name `parse_form` can
+/// produce (33 levels of 512-char local names plus dots).
+/// XFDF names are decoded capped one char past this, so an
+/// overlong name matches nothing instead of truncating onto
+/// a different field that happens to be its prefix.
+const MAX_XFDF_NAME_CHARS: usize = 33 * 512 + 32;
 
-fn parse_xfdf_fields(xfdf: &str) -> Vec<(String, Vec<String>)> {
-    let mut out = Vec::new();
-    let mut rest = xfdf;
-    while out.len() < MAX_XFDF_FIELDS {
-        let Some(at) = rest.find("<field") else {
+/// Single-pass XML entity decoding (named + numeric/hex
+/// character references), output capped at `max_chars` so a
+/// hostile value is never materialised whole just to be
+/// truncated afterwards. Unknown/invalid entities stay
+/// literal; `&amp;lt;` decodes once, to `&lt;`.
+fn xml_unescape_capped(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut rest = s;
+    while chars < max_chars {
+        let Some(at) = rest.find('&') else {
+            let take = max_chars - chars;
+            out.extend(rest.chars().take(take));
             break;
         };
-        rest = &rest[at..];
-        let Some(name_at) = rest.find("name=\"") else {
+        let head: String = rest[..at].chars().take(max_chars - chars).collect();
+        chars += head.chars().count();
+        out.push_str(&head);
+        if chars >= max_chars {
             break;
-        };
-        let after = &rest[name_at + 6..];
-        let Some(name_end) = after.find('"') else {
-            break;
-        };
-        let name = xml_unescape(&after[..name_end]);
-        let Some(close) = rest.find("</field>") else {
-            break;
-        };
-        let body = &rest[..close];
-        let mut values = Vec::new();
-        let mut vrest = body;
-        while values.len() < MAX_CHOICE_VALUES {
-            let Some(vat) = vrest.find("<value>") else {
-                break;
-            };
-            vrest = &vrest[vat + 7..];
-            let Some(vend) = vrest.find("</value>") else {
-                break;
-            };
-            values.push(truncate_chars(
-                &xml_unescape(&vrest[..vend]),
-                MAX_FIELD_VALUE_CHARS,
-            ));
-            vrest = &vrest[vend + 8..];
         }
-        out.push((truncate_chars(&name, 1024), values));
-        rest = &rest[close + 8..];
+        let tail = &rest[at..];
+        let Some(end) = tail.find(';').filter(|&e| e <= 12) else {
+            out.push('&');
+            chars += 1;
+            rest = &tail[1..];
+            continue;
+        };
+        let ent = &tail[1..end];
+        let decoded = match ent {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => ent
+                .strip_prefix("#x")
+                .or_else(|| ent.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                chars += 1;
+            }
+            None => {
+                let literal: String = tail[..=end].chars().take(max_chars - chars).collect();
+                chars += literal.chars().count();
+                out.push_str(&literal);
+            }
+        }
+        rest = &tail[end + 1..];
     }
     out
+}
+
+/// End of the opening tag starting at `s[0] == '<'`
+/// (index just past `>`), respecting quoted attribute
+/// values that may contain `>`. `None` if unterminated.
+fn xml_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '>' => return Some(i + 1),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Attribute value from an opening tag's text, parsed as
+/// attributes: `name="x"`, `name='x'` and `name = "x"`
+/// spellings count, but `name=` inside another attribute's
+/// quoted value is not an attribute.
+fn xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    // Skip '<' and the tag name.
+    let mut rest = tag.strip_prefix('<').unwrap_or(tag);
+    let name_len = rest
+        .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+        .unwrap_or(rest.len());
+    rest = &rest[name_len..];
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('>') || rest.starts_with('/') {
+            return None;
+        }
+        let attr_len = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '=' | '/' | '>'))
+            .unwrap_or(rest.len());
+        if attr_len == 0 {
+            return None;
+        }
+        let (name, after) = rest.split_at(attr_len);
+        let after = after.trim_start();
+        let Some(after_eq) = after.strip_prefix('=') else {
+            rest = after;
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        let quote = after_eq
+            .chars()
+            .next()
+            .filter(|c| *c == '"' || *c == '\'')?;
+        let value = &after_eq[quote.len_utf8()..];
+        let end = value.find(quote)?;
+        if name == attr {
+            return Some(&value[..end]);
+        }
+        rest = &value[end + quote.len_utf8()..];
+    }
+}
+
+/// Local part of a possibly namespace-prefixed tag name.
+fn xml_local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+/// Skip an XML comment / CDATA section / processing
+/// instruction / declaration starting at `s[0] == '<'`,
+/// returning bytes consumed. `None` when unterminated.
+/// Field-looking text inside any of these is not markup:
+/// a `<field>` in a comment, PI, CDATA section or DOCTYPE
+/// internal subset must never import.
+fn xml_skip_non_element(s: &str) -> Option<Option<usize>> {
+    if let Some(rest) = s.strip_prefix("<!--") {
+        return Some(rest.find("-->").map(|i| 4 + i + 3));
+    }
+    if let Some(rest) = s.strip_prefix("<![CDATA[") {
+        return Some(rest.find("]]>").map(|i| 9 + i + 3));
+    }
+    if let Some(rest) = s.strip_prefix("<?") {
+        return Some(rest.find("?>").map(|i| 2 + i + 2));
+    }
+    if s.starts_with("<!") {
+        // DOCTYPE or other declaration: quoted strings and
+        // the [...] internal subset may contain '>' and
+        // whole field-looking entity values.
+        let mut quote: Option<char> = None;
+        let mut bracket_depth = 0usize;
+        for (i, c) in s.char_indices().skip(2) {
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None if c == '"' || c == '\'' => quote = Some(c),
+                None if c == '[' => bracket_depth += 1,
+                None if c == ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                None if c == '>' && bracket_depth == 0 => return Some(Some(i + 1)),
+                None => {}
+            }
+        }
+        return Some(None);
+    }
+    None
+}
+
+/// Decode a `<value>` element's inner XML: CDATA sections
+/// are literal, comments/PIs are dropped, other text is
+/// entity-decoded. Output capped one char past the field
+/// value cap so an oversize value is refused whole.
+fn xml_value_text(inner: &str) -> String {
+    let cap = MAX_FIELD_VALUE_CHARS + 1;
+    let mut out = String::new();
+    let mut rest = inner;
+    while !rest.is_empty() && out.chars().count() < cap {
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            match after.find("]]>") {
+                Some(end) => {
+                    let room = cap - out.chars().count();
+                    out.extend(after[..end].chars().take(room));
+                    rest = &after[end + 3..];
+                }
+                None => break,
+            }
+        } else if rest.starts_with("<!--") || rest.starts_with("<?") {
+            match xml_skip_non_element(rest) {
+                Some(Some(used)) => rest = &rest[used..],
+                _ => break,
+            }
+        } else {
+            let next = rest.find('<').unwrap_or(rest.len());
+            let (text, tail) = rest.split_at(next);
+            let room = cap - out.chars().count();
+            out.push_str(&xml_unescape_capped(text, room));
+            rest = tail;
+            if rest.starts_with('<')
+                && !rest.starts_with("<![CDATA[")
+                && !rest.starts_with("<!--")
+                && !rest.starts_with("<?")
+            {
+                // Nested markup inside a value is not text;
+                // keep it literal rather than guessing.
+                let room = cap - out.chars().count();
+                out.extend(rest.chars().take(1.min(room)));
+                rest = &rest[1..];
+            }
+        }
+    }
+    out
+}
+
+/// Find the `</value>` closing a value whose inner XML
+/// starts at `s`, skipping CDATA/comments/PIs (a
+/// `</value>` inside CDATA is literal text). Returns
+/// `(inner_len, total_len)` including the close tag.
+fn xml_value_close(s: &str) -> Option<(usize, usize)> {
+    let mut i = 0usize;
+    while let Some(rel) = s[i..].find('<') {
+        let at = i + rel;
+        if let Some(used) = xml_skip_non_element(&s[at..]) {
+            i = at + used?;
+            continue;
+        }
+        if let Some(rest) = s[at..].strip_prefix("</") {
+            let name_len = rest
+                .find(|c: char| c.is_whitespace() || c == '>')
+                .unwrap_or(rest.len());
+            if xml_local_name(&rest[..name_len]) == "value" {
+                let gt = s[at..].find('>')?;
+                return Some((at, at + gt + 1));
+            }
+        }
+        i = at + 1;
+    }
+    None
+}
+
+/// `(fields, incomplete)`: single-pass scan, so nested
+/// `<field>` elements qualify child names (`parent.child`)
+/// and hostile nesting cannot make the scan quadratic.
+/// `incomplete` is set when the field cap, the nesting cap
+/// or malformed markup (unclosed field/value, stray close)
+/// stopped a complete import, so the caller reports the
+/// remainder instead of silently importing a prefix.
+/// Oversize names or values are kept oversize (one char
+/// past the cap) so `set_value`/`set_choice` refuse them:
+/// truncating to the cap first would apply a shortened
+/// value and report it as imported whole. Value count past
+/// the choice cap likewise keeps one extra marker value
+/// so the set is refused whole. A field with no `<value>`
+/// element yields an empty value list, which the importer
+/// reports skipped rather than applying as a clear.
+fn parse_xfdf_fields(xfdf: &str) -> (Vec<(String, Vec<String>)>, bool) {
+    const MAX_FIELD_DEPTH: usize = 64;
+    struct Frame {
+        seq: usize,
+        name: Option<String>,
+        values: Vec<String>,
+    }
+    let mut emitted: Vec<(usize, String, Vec<String>)> = Vec::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut overflow_depth = 0usize;
+    let mut seq = 0usize;
+    let mut incomplete = false;
+    let mut rest = xfdf;
+    'scan: while let Some(at) = rest.find('<') {
+        rest = &rest[at..];
+        if let Some(used) = xml_skip_non_element(rest) {
+            match used {
+                Some(used) => {
+                    rest = &rest[used..];
+                    continue;
+                }
+                None => {
+                    incomplete = true;
+                    break;
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix("</") {
+            let name_len = after
+                .find(|c: char| c.is_whitespace() || c == '>')
+                .unwrap_or(after.len());
+            let name = xml_local_name(&after[..name_len]);
+            let Some(gt) = rest.find('>') else {
+                incomplete = true;
+                break;
+            };
+            if name == "field" {
+                if overflow_depth > 0 {
+                    overflow_depth -= 1;
+                } else if let Some(frame) = stack.pop() {
+                    match frame.name {
+                        Some(name) => emitted.push((frame.seq, name, frame.values)),
+                        None => emitted.push((
+                            frame.seq,
+                            "<xfdf field without name not imported>".to_string(),
+                            Vec::new(),
+                        )),
+                    }
+                } else {
+                    incomplete = true;
+                }
+            }
+            rest = &rest[gt + 1..];
+            continue;
+        }
+        // Opening tag: name must start with a letter or '_'.
+        let after = &rest[1..];
+        if !after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        {
+            rest = &rest[1..];
+            continue;
+        }
+        let name_len = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
+            .unwrap_or(after.len());
+        let name = xml_local_name(&after[..name_len]).to_string();
+        let Some(tag_len) = xml_tag_end(rest) else {
+            incomplete = true;
+            break;
+        };
+        let tag = &rest[..tag_len];
+        let self_closing = tag.trim_end_matches('>').trim_end().ends_with('/');
+        match name.as_str() {
+            "field" => {
+                if emitted.len() + stack.len() >= MAX_XFDF_FIELDS {
+                    incomplete = true;
+                    break 'scan;
+                }
+                seq += 1;
+                let local = xml_attr(tag, "name")
+                    .map(|raw| xml_unescape_capped(raw, MAX_XFDF_NAME_CHARS + 1));
+                let full = match (stack.last().and_then(|f| f.name.clone()), local) {
+                    (Some(parent), Some(local)) => Some(truncate_chars(
+                        &format!("{parent}.{local}"),
+                        MAX_XFDF_NAME_CHARS + 1,
+                    )),
+                    (None, local) => local,
+                    (Some(_), None) => None,
+                };
+                if overflow_depth > 0 || stack.len() >= MAX_FIELD_DEPTH {
+                    incomplete = true;
+                    if !self_closing {
+                        overflow_depth += 1;
+                    }
+                } else if self_closing {
+                    match full {
+                        Some(name) => emitted.push((seq, name, Vec::new())),
+                        None => emitted.push((
+                            seq,
+                            "<xfdf field without name not imported>".to_string(),
+                            Vec::new(),
+                        )),
+                    }
+                } else {
+                    stack.push(Frame {
+                        seq,
+                        name: full,
+                        values: Vec::new(),
+                    });
+                }
+                rest = &rest[tag_len..];
+            }
+            "value" if overflow_depth == 0 && !stack.is_empty() => {
+                if self_closing {
+                    let frame = stack.last_mut().expect("checked non-empty");
+                    if frame.values.len() <= MAX_CHOICE_VALUES {
+                        frame.values.push(String::new());
+                    }
+                    rest = &rest[tag_len..];
+                    continue;
+                }
+                let inner_start = &rest[tag_len..];
+                let Some((inner_len, total_len)) = xml_value_close(inner_start) else {
+                    incomplete = true;
+                    break 'scan;
+                };
+                let value = xml_value_text(&inner_start[..inner_len]);
+                let frame = stack.last_mut().expect("checked non-empty");
+                if frame.values.len() <= MAX_CHOICE_VALUES {
+                    frame.values.push(value);
+                }
+                rest = &inner_start[total_len..];
+            }
+            _ => {
+                rest = &rest[tag_len..];
+            }
+        }
+    }
+    if !stack.is_empty() || overflow_depth > 0 {
+        incomplete = true;
+    }
+    emitted.sort_by_key(|(seq, _, _)| *seq);
+    (
+        emitted
+            .into_iter()
+            .map(|(_, name, values)| (name, values))
+            .collect(),
+        incomplete,
+    )
 }
 
 fn pdf_string(s: &str) -> String {
@@ -512,23 +895,37 @@ fn dict_value<'a>(dict: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
+/// Refs retained from one array value. Kids/Annots/Fields
+/// arrays past this are a flood, not a form.
+const MAX_REFS_PER_ARRAY: usize = 100_000;
+
 fn parse_refs(value: &str) -> Vec<u32> {
     // Brackets stick to the first/last tokens: "[5 0 R 6 0 R]".
-    let tokens: Vec<&str> = value
+    // Streamed with a 3-token window: collecting every token
+    // of a hostile multi-megabyte array first is the alloc
+    // this cap exists to prevent.
+    let mut out = Vec::new();
+    let mut window: [&str; 3] = ["", "", ""];
+    let mut filled = 0usize;
+    for tok in value
         .split_whitespace()
         .map(|t| t.trim_matches(['[', ']', '<', '>']))
         .filter(|t| !t.is_empty())
-        .collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 2 < tokens.len() + 1 && i + 2 <= tokens.len().saturating_sub(1) {
-        if tokens.get(i + 2) == Some(&"R") {
-            if let Ok(n) = tokens[i].parse::<u32>() {
-                out.push(n);
-            }
-            i += 3;
+    {
+        if filled < 3 {
+            window[filled] = tok;
+            filled += 1;
         } else {
-            i += 1;
+            window = [window[1], window[2], tok];
+        }
+        if filled == 3 && window[2] == "R" {
+            if let Ok(n) = window[0].parse::<u32>() {
+                out.push(n);
+                if out.len() >= MAX_REFS_PER_ARRAY {
+                    break;
+                }
+            }
+            filled = 0;
         }
     }
     out
@@ -542,15 +939,25 @@ fn parse_pdf_string(raw: &str) -> Option<String> {
         let mut depth = 1i32;
         let mut i = 0;
         let mut out: Vec<u8> = Vec::new();
+        // Stored bytes are capped (callers truncate to at
+        // most MAX_FIELD_VALUE_CHARS, UTF-16BE is 2 bytes
+        // per char); scanning continues past the cap so the
+        // matching close paren is still honoured.
+        let store_cap = 2 * (MAX_FIELD_VALUE_CHARS + 1);
+        let push = |out: &mut Vec<u8>, b: u8| {
+            if out.len() < store_cap {
+                out.push(b);
+            }
+        };
         while i < bytes.len() {
             match bytes[i] {
                 b'\\' if i + 1 < bytes.len() => {
                     let next = bytes[i + 1];
                     match next {
-                        b'n' => out.push(b'\n'),
-                        b'r' => out.push(b'\r'),
-                        b't' => out.push(b'\t'),
-                        b'(' | b')' | b'\\' => out.push(next),
+                        b'n' => push(&mut out, b'\n'),
+                        b'r' => push(&mut out, b'\r'),
+                        b't' => push(&mut out, b'\t'),
+                        b'(' | b')' | b'\\' => push(&mut out, next),
                         b'0'..=b'7' => {
                             let mut val = (next - b'0') as u32;
                             let mut used = 1;
@@ -562,16 +969,16 @@ fn parse_pdf_string(raw: &str) -> Option<String> {
                                 val = val * 8 + (bytes[i + 1 + used] - b'0') as u32;
                                 used += 1;
                             }
-                            out.push(val as u8);
+                            push(&mut out, val as u8);
                             i += used;
                         }
-                        _ => out.push(next),
+                        _ => push(&mut out, next),
                     }
                     i += 2;
                 }
                 b'(' => {
                     depth += 1;
-                    out.push(b'(');
+                    push(&mut out, b'(');
                     i += 1;
                 }
                 b')' => {
@@ -579,11 +986,11 @@ fn parse_pdf_string(raw: &str) -> Option<String> {
                     if depth == 0 {
                         return Some(decode_pdf_string(&out));
                     }
-                    out.push(b')');
+                    push(&mut out, b')');
                     i += 1;
                 }
                 b => {
-                    out.push(b);
+                    push(&mut out, b);
                     i += 1;
                 }
             }
@@ -591,14 +998,19 @@ fn parse_pdf_string(raw: &str) -> Option<String> {
         None
     } else if raw.starts_with('<') && !raw.starts_with("<<") {
         let end = raw.find('>')?;
-        let hex: String = raw[1..end]
-            .chars()
-            .filter(|c| c.is_ascii_hexdigit())
-            .collect();
         let mut bytes = Vec::new();
-        let mut chars = hex.chars();
-        while let (Some(a), Some(b)) = (chars.next(), chars.next()) {
-            bytes.push(u8::from_str_radix(&format!("{a}{b}"), 16).ok()?);
+        let mut nibble: Option<u8> = None;
+        for c in raw[1..end].chars().filter(|c| c.is_ascii_hexdigit()) {
+            let v = c.to_digit(16)? as u8;
+            match nibble {
+                None => nibble = Some(v),
+                Some(hi) => {
+                    if bytes.len() < 2 * (MAX_FIELD_VALUE_CHARS + 1) {
+                        bytes.push((hi << 4) | v);
+                    }
+                    nibble = None;
+                }
+            }
         }
         Some(decode_pdf_string(&bytes))
     } else {
@@ -606,19 +1018,31 @@ fn parse_pdf_string(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_string_array(raw: &str) -> Vec<String> {
+/// Strings retained from one `/Opt` or choice `/V` array:
+/// materialising every string of a hostile array before
+/// the caller's cap is the alloc escape. Pair nesting is
+/// two levels in real files; deeper is refused, not
+/// recursed into.
+fn parse_string_array(raw: &str, max: usize) -> Vec<String> {
+    parse_string_array_depth(raw, max, 0)
+}
+
+fn parse_string_array_depth(raw: &str, max: usize, depth: usize) -> Vec<String> {
     // [(a) (b)] or [[(export) (display)] ...]: display wins.
     let mut out = Vec::new();
+    if depth > 4 {
+        return out;
+    }
     let mut rest = raw.trim();
     if let Some(inner) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
         rest = inner.trim();
     }
-    while !rest.is_empty() {
+    while !rest.is_empty() && out.len() < max {
         if rest.starts_with('[') {
             // Pair: take the last string in the pair.
             let Some(end) = rest.find(']') else { break };
             let pair = &rest[1..end];
-            let strings = parse_string_array(pair);
+            let strings = parse_string_array_depth(pair, 2, depth + 1);
             if let Some(last) = strings.last() {
                 out.push(last.clone());
             }
@@ -656,6 +1080,44 @@ fn parse_string_array(raw: &str) -> Vec<String> {
     out
 }
 
+fn signature_dict_looks_signed(raw: &str) -> bool {
+    let Some(range) = crate::scan::key_value_rest(raw, "ByteRange") else {
+        return false;
+    };
+    let range = range.trim_start();
+    let Some(array) = range.strip_prefix('[') else {
+        return false;
+    };
+    let Some(close) = array.find(']') else {
+        return false;
+    };
+    let numbers: Vec<&str> = array[..close].split_whitespace().collect();
+    if numbers.len() != 4
+        || !numbers
+            .iter()
+            .all(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let Some(contents) = crate::scan::key_value_rest(raw, "Contents") else {
+        return false;
+    };
+    let contents = contents.trim_start();
+    if contents.starts_with("<<") {
+        return false;
+    }
+    let Some(hex) = contents.strip_prefix('<') else {
+        return false;
+    };
+    let Some(close) = hex.find('>') else {
+        return false;
+    };
+    hex[..close].bytes().any(|b| b.is_ascii_hexdigit())
+        && hex[..close]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b.is_ascii_whitespace())
+}
+
 fn parse_value(raw: &str, kind: FieldKind) -> FieldValue {
     let raw = raw.trim();
     match kind {
@@ -683,14 +1145,24 @@ fn parse_value(raw: &str, kind: FieldKind) -> FieldValue {
         }
         FieldKind::Choice => {
             if raw.starts_with('[') {
-                FieldValue::Choice(parse_string_array(raw))
+                FieldValue::Choice(parse_string_array(raw, MAX_CHOICE_VALUES))
             } else if let Some(s) = parse_pdf_string(raw) {
                 FieldValue::Choice(vec![s])
             } else {
                 FieldValue::Empty
             }
         }
-        FieldKind::Signature => FieldValue::Signed(raw.contains("<<") || raw.contains(" R")),
+        // Presence of a dict/ref alone is not a signature: an
+        // empty `<<>>` or a dangling reference must not read
+        // as "(signed)". The caller resolves references and
+        // passes the signature dictionary text; signed means
+        // it carries a /ByteRange array of four non-negative
+        // integers and a non-empty /Contents hex string, as
+        // actual name tokens (any `#xx` spelling) -- mentions
+        // inside a string, an empty `<>`, or a non-array range
+        // are not a signature. Validity itself is
+        // crate::sign's verdict, not this flag's.
+        FieldKind::Signature => FieldValue::Signed(signature_dict_looks_signed(raw)),
         _ => match parse_pdf_string(raw) {
             Some(s) => FieldValue::Text(s),
             None => FieldValue::Empty,
@@ -726,15 +1198,17 @@ pub fn parse_form(data: &[u8]) -> Result<Form> {
     let catalog = set.root.and_then(|r| objects.get(&r)).or_else(|| {
         objects
             .values()
-            .find(|dict| dict.contains("/Type /Catalog") || dict.contains("/Type/Catalog"))
+            .find(|dict| crate::scan::has_type(dict, "Catalog"))
     });
     let mut acro: Option<String> = None;
     if let Some(dict) = catalog {
         if let Some(value) = dict_value(dict, "AcroForm") {
-            if let Some(r) = parse_refs(value).first() {
-                acro = objects.get(r).cloned();
-            } else if value.contains("<<") {
+            // Inline dict first: its /Fields refs are not a
+            // reference to the AcroForm object itself.
+            if value.trim_start().starts_with("<<") {
                 acro = Some(value.to_string());
+            } else if let Some(r) = parse_refs(value).first() {
+                acro = objects.get(r).cloned();
             }
         }
     }
@@ -766,6 +1240,10 @@ pub fn parse_form(data: &[u8]) -> Result<Form> {
             "",
             None,
             0,
+            dict_value(&acro, "DA")
+                .and_then(parse_pdf_string)
+                .as_deref(),
+            dict_value(&acro, "Q").and_then(|v| v.split_whitespace().next()?.parse().ok()),
             0,
             &mut visited,
             objects,
@@ -782,12 +1260,99 @@ pub fn parse_form(data: &[u8]) -> Result<Form> {
     Ok(form)
 }
 
+/// One strict PDF number token (ISO 32000 §7.3.3: optional
+/// sign, digits, optional fraction — no exponent). Rust's
+/// float parser also accepts `NaN`/`inf`/`1e2`, which are
+/// not PDF numbers and must not become geometry. Finite,
+/// page-space-bounded magnitudes only.
+fn parse_pdf_number(token: &str) -> Option<f32> {
+    let digits = token.strip_prefix(['+', '-']).unwrap_or(token);
+    let (int, frac) = match digits.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (digits, None),
+    };
+    if int.is_empty() && frac.is_none_or(|f| f.is_empty()) {
+        return None;
+    }
+    if !int.bytes().all(|b| b.is_ascii_digit())
+        || frac.is_some_and(|f| !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let value: f32 = token.parse().ok()?;
+    (value.is_finite() && value.abs() <= 100_000.0).then_some(value)
+}
+
+/// A widget `/Rect` value: exactly four PDF numbers in an
+/// array, or an indirect reference to such an array;
+/// individual elements may be indirect number objects.
+/// Anything else — a non-numeric token, a missing/extra
+/// element, a name/string element, an unterminated array —
+/// is `None`, never a rectangle assembled from whichever
+/// tokens happened to parse.
+fn parse_rect_value(raw: &str, objects: &BTreeMap<u32, String>, depth: usize) -> Option<PageRect> {
+    if depth > 4 {
+        return None;
+    }
+    let raw = raw.trim();
+    // Indirect array object: `7 0 R` -> `[72 700 300 722]`.
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.len() == 3 && tokens[2] == "R" {
+        let num: u32 = tokens[0].parse().ok()?;
+        let _: u32 = tokens[1].parse().ok()?;
+        return parse_rect_value(objects.get(&num)?, objects, depth + 1);
+    }
+    let inner = raw.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.contains(['[', ']']) {
+        return None;
+    }
+    let tokens: Vec<&str> = inner.split_whitespace().collect();
+    let mut nums: Vec<f32> = Vec::with_capacity(4);
+    let mut i = 0;
+    while i < tokens.len() {
+        // Indirect element: `10 0 R` -> number object body.
+        if i + 2 < tokens.len()
+            && tokens[i + 2] == "R"
+            && tokens[i].bytes().all(|b| b.is_ascii_digit())
+            && tokens[i + 1].bytes().all(|b| b.is_ascii_digit())
+        {
+            let num: u32 = tokens[i].parse().ok()?;
+            let body = objects.get(&num)?;
+            nums.push(parse_pdf_number(body.trim())?);
+            i += 3;
+        } else {
+            nums.push(parse_pdf_number(tokens[i])?);
+            i += 1;
+        }
+        if nums.len() > 4 {
+            return None;
+        }
+    }
+    if nums.len() != 4 {
+        return None;
+    }
+    Some(PageRect::new(
+        nums[0].min(nums[2]),
+        nums[1].min(nums[3]),
+        (nums[2] - nums[0]).abs(),
+        (nums[3] - nums[1]).abs(),
+    ))
+}
+
+/// The honest widget rectangle of a widget/field dict, if
+/// its `/Rect` is present and strictly numeric.
+fn widget_rect(dict: &str, objects: &BTreeMap<u32, String>) -> Option<PageRect> {
+    parse_rect_value(dict_value(dict, "Rect")?, objects, 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_field(
     obj: u32,
     parent_name: &str,
     inherited_kind: Option<FieldKind>,
     inherited_flags: i64,
+    inherited_da: Option<&str>,
+    inherited_q: Option<i64>,
     depth: usize,
     visited: &mut HashSet<u32>,
     objects: &BTreeMap<u32, String>,
@@ -814,7 +1379,13 @@ fn collect_field(
     let kind = dict_value(dict, "FT")
         .map(|v| {
             let v = v.trim().trim_start_matches('/');
-            match v.split_whitespace().next().unwrap_or("") {
+            let token = v
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')')
+                })
+                .next()
+                .unwrap_or("");
+            match crate::scan::unescape_name(token).as_str() {
                 "Tx" => FieldKind::Text,
                 "Btn" => FieldKind::Button,
                 "Ch" => FieldKind::Choice,
@@ -826,57 +1397,57 @@ fn collect_field(
     let flags: i64 = dict_value(dict, "Ff")
         .and_then(|v| v.split_whitespace().next()?.parse().ok())
         .unwrap_or(inherited_flags);
+    // /DA and /Q are inheritable field attributes
+    // (ISO 32000 Table 220): the field's own value wins,
+    // then ancestors', then the AcroForm default.
+    let own_da = dict_value(dict, "DA").and_then(parse_pdf_string);
+    let da: Option<&str> = own_da.as_deref().or(inherited_da);
+    let q: Option<i64> = dict_value(dict, "Q")
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .or(inherited_q);
     let kids = dict_value(dict, "Kids").map(parse_refs).unwrap_or_default();
     // Kids with their own /T are sub-fields; kids without are
     // widget annotations of this field.
     let mut widgets: Vec<(usize, PageRect)> = Vec::new();
+    let mut unresolved_widgets = 0usize;
+    let mut widget_kids = 0usize;
     let mut subfields: Vec<u32> = Vec::new();
     for kid in &kids {
         match objects.get(kid) {
-            Some(kdict) if dict_value(kdict, "T").is_some() => subfields.push(*kid),
-            Some(kdict) => {
-                if let (Some(page), Some(rect)) = (
-                    widget_page.get(kid),
-                    dict_value(kdict, "Rect").and_then(|r| {
-                        let nums: Vec<f32> = r
-                            .trim_matches(['[', ']'])
-                            .split_whitespace()
-                            .filter_map(|n| n.parse().ok())
-                            .collect();
-                        (nums.len() == 4).then(|| {
-                            PageRect::new(
-                                nums[0].min(nums[2]),
-                                nums[1].min(nums[3]),
-                                (nums[2] - nums[0]).abs(),
-                                (nums[3] - nums[1]).abs(),
-                            )
-                        })
-                    }),
-                ) {
-                    widgets.push((*page, rect));
+            Some(kdict) if dict_value(kdict, "T").is_some() => {
+                if subfields.len() < MAX_FORM_FIELDS {
+                    subfields.push(*kid);
                 }
             }
-            None => {}
+            Some(kdict) => {
+                widget_kids += 1;
+                match (widget_page.get(kid), widget_rect(kdict, objects)) {
+                    (Some(page), Some(rect)) if widgets.len() < MAX_WIDGETS_PER_FIELD => {
+                        widgets.push((*page, rect));
+                    }
+                    // Missing/non-numeric /Rect, no page, or
+                    // past the cap: counted, never fabricated.
+                    _ => unresolved_widgets += 1,
+                }
+            }
+            None => {
+                widget_kids += 1;
+                unresolved_widgets += 1;
+            }
         }
     }
     // This field itself may be its own widget (merged dict).
-    if widgets.is_empty() {
-        if let (Some(page), Some(rect_raw)) = (widget_page.get(&obj), dict_value(dict, "Rect")) {
-            let nums: Vec<f32> = rect_raw
-                .trim_matches(['[', ']'])
-                .split_whitespace()
-                .filter_map(|n| n.parse().ok())
-                .collect();
-            if nums.len() == 4 {
-                widgets.push((
-                    *page,
-                    PageRect::new(
-                        nums[0].min(nums[2]),
-                        nums[1].min(nums[3]),
-                        (nums[2] - nums[0]).abs(),
-                        (nums[3] - nums[1]).abs(),
-                    ),
-                ));
+    // Only when it has no widget kids: a field whose kids
+    // all failed to resolve must not fall through to its
+    // own (absent) /Rect and double-count.
+    if widget_kids == 0 {
+        let is_widget = dict_value(dict, "Subtype").is_some_and(|v| v.trim() == "/Widget")
+            || dict_value(dict, "Rect").is_some()
+            || widget_page.contains_key(&obj);
+        if is_widget {
+            match (widget_page.get(&obj), widget_rect(dict, objects)) {
+                (Some(page), Some(rect)) => widgets.push((*page, rect)),
+                _ => unresolved_widgets += 1,
             }
         }
     }
@@ -886,11 +1457,19 @@ fn collect_field(
             if kind == FieldKind::Button && flags & 65_536 != 0 {
                 kind = FieldKind::PushButton;
             }
-            let value = cap_field_value(
-                dict_value(dict, "V")
-                    .map(|v| parse_value(v, kind))
-                    .unwrap_or(FieldValue::Empty),
-            );
+            let value = cap_field_value(match dict_value(dict, "V") {
+                Some(v) if kind == FieldKind::Signature => {
+                    // /V is normally a reference to the signature
+                    // dictionary; resolve it so parse_value sees
+                    // /ByteRange + /Contents, not just "N 0 R".
+                    match parse_refs(v).first().and_then(|r| objects.get(r)) {
+                        Some(sig_dict) => parse_value(sig_dict, kind),
+                        None => parse_value(v, kind),
+                    }
+                }
+                Some(v) => parse_value(v, kind),
+                None => FieldValue::Empty,
+            });
             let default_value =
                 dict_value(dict, "DV").map(|v| cap_field_value(parse_value(v, kind)));
             widgets.truncate(MAX_WIDGETS_PER_FIELD);
@@ -911,16 +1490,23 @@ fn collect_field(
                     .and_then(|v| v.split_whitespace().next()?.parse().ok()),
                 options: dict_value(dict, "Opt")
                     .map(|v| {
-                        parse_string_array(v)
+                        parse_string_array(v, MAX_FIELD_OPTIONS)
                             .into_iter()
-                            .take(MAX_FIELD_OPTIONS)
                             .map(|o| truncate_chars(&o, 4096))
                             .collect()
                     })
                     .unwrap_or_default(),
                 editable_choice: flags & 262_144 != 0,
                 radio: flags & 32_768 != 0,
+                font_size: da.and_then(|d| parse_da(d).0),
+                text_color: da.and_then(|d| parse_da(d).1),
+                alignment: match q {
+                    Some(1) => 1,
+                    Some(2) => 2,
+                    _ => 0,
+                },
                 widgets,
+                unresolved_widgets,
             });
         }
     }
@@ -930,6 +1516,8 @@ fn collect_field(
             &name,
             kind,
             flags,
+            da,
+            q,
             depth + 1,
             visited,
             objects,
@@ -947,17 +1535,19 @@ fn collect_field(
 struct LocatedField {
     name: String,
     obj: u32,
-    widgets: Vec<(u32, f32, f32)>,
+    /// (widget object, honest /Rect size, widget /DA
+    /// override). A `None` size is a widget whose /Rect is
+    /// missing or non-numeric: write-back refuses it rather
+    /// than regenerating an appearance at a fabricated size.
+    widgets: Vec<(u32, Option<(f32, f32)>, Option<String>)>,
     self_rect: Option<(f32, f32)>,
+    /// The field dict is itself a widget (or carries a
+    /// /Rect) but its /Rect did not resolve honestly.
+    self_rect_invalid: bool,
 }
 
-fn rect_size(dict: &str) -> Option<(f32, f32)> {
-    let nums: Vec<f32> = dict_value(dict, "Rect")?
-        .trim_matches(['[', ']'])
-        .split_whitespace()
-        .filter_map(|n| n.parse().ok())
-        .collect();
-    (nums.len() == 4).then(|| ((nums[2] - nums[0]).abs(), (nums[3] - nums[1]).abs()))
+fn rect_size(dict: &str, objects: &BTreeMap<u32, String>) -> Option<(f32, f32)> {
+    widget_rect(dict, objects).map(|r| (r.w, r.h))
 }
 
 fn locate_fields(
@@ -985,19 +1575,36 @@ fn locate_fields(
     let mut subfields = Vec::new();
     for kid in &kids {
         match objects.get(kid) {
-            Some(kdict) if dict_value(kdict, "T").is_some() => subfields.push(*kid),
-            Some(kdict) => {
-                let (w, h) = rect_size(kdict).unwrap_or((0.0, 0.0));
-                widgets.push((*kid, w, h));
+            Some(kdict) if dict_value(kdict, "T").is_some() => {
+                if subfields.len() < MAX_FORM_FIELDS {
+                    subfields.push(*kid);
+                }
             }
-            None => {}
+            Some(kdict) => {
+                if widgets.len() < MAX_WIDGETS_PER_FIELD {
+                    let da = dict_value(kdict, "DA").and_then(parse_pdf_string);
+                    widgets.push((*kid, rect_size(kdict, objects), da));
+                }
+            }
+            // A widget kid that cannot be read at all is a
+            // widget with no honest geometry, not a field
+            // with no widget.
+            None => {
+                if widgets.len() < MAX_WIDGETS_PER_FIELD {
+                    widgets.push((*kid, None, None));
+                }
+            }
         }
     }
     if subfields.is_empty() && dict_value(dict, "FT").is_some() {
+        let self_rect = rect_size(dict, objects);
+        let self_is_widget = dict_value(dict, "Subtype").is_some_and(|v| v.trim() == "/Widget")
+            || dict_value(dict, "Rect").is_some();
         out.push(LocatedField {
             name: name.clone(),
             obj,
-            self_rect: rect_size(dict),
+            self_rect_invalid: widgets.is_empty() && self_is_widget && self_rect.is_none(),
+            self_rect,
             widgets,
         });
     }
@@ -1063,14 +1670,92 @@ fn pdf_name(name: &str) -> String {
     out
 }
 
+/// Parse a `/DA` default-appearance string (ISO 32000
+/// §12.7.4.3): the `Tf` font size (0 = auto, reported as
+/// `None`) and the non-stroking colour (`rg` RGB, `g` gray,
+/// `k` CMYK converted to RGB). The font *name* is not
+/// reproduced — appearances draw in Helvetica, stated in
+/// [`write_form_values`] — but size and colour are the
+/// document's own. Hostile numbers (NaN/inf/huge) are
+/// dropped or clamped, never emitted into a content stream.
+fn parse_da(da: &str) -> (Option<f32>, Option<[f32; 3]>) {
+    let tokens: Vec<&str> = da.split_whitespace().collect();
+    let num = |t: Option<&&str>| -> Option<f32> {
+        t.and_then(|t| t.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+    };
+    let mut size = None;
+    let mut color = None;
+    for (i, tok) in tokens.iter().enumerate() {
+        match *tok {
+            "Tf" => {
+                if let Some(v) = num(tokens.get(i.wrapping_sub(1))) {
+                    // Last Tf wins, including a later 0
+                    // (auto size) resetting an earlier size.
+                    size = (v > 0.0).then(|| v.clamp(1.0, 200.0));
+                    if v <= 0.0 {
+                        size = None;
+                    }
+                }
+            }
+            "rg" if i >= 3 => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    num(tokens.get(i - 3)),
+                    num(tokens.get(i - 2)),
+                    num(tokens.get(i - 1)),
+                ) {
+                    color = Some([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]);
+                }
+            }
+            "g" if i >= 1 => {
+                if let Some(v) = num(tokens.get(i - 1)) {
+                    let v = v.clamp(0.0, 1.0);
+                    color = Some([v, v, v]);
+                }
+            }
+            "k" if i >= 4 => {
+                if let (Some(c), Some(m), Some(y), Some(k)) = (
+                    num(tokens.get(i - 4)),
+                    num(tokens.get(i - 3)),
+                    num(tokens.get(i - 2)),
+                    num(tokens.get(i - 1)),
+                ) {
+                    let (c, m, y, k) = (
+                        c.clamp(0.0, 1.0),
+                        m.clamp(0.0, 1.0),
+                        y.clamp(0.0, 1.0),
+                        k.clamp(0.0, 1.0),
+                    );
+                    color = Some([
+                        (1.0 - c) * (1.0 - k),
+                        (1.0 - m) * (1.0 - k),
+                        (1.0 - y) * (1.0 - k),
+                    ]);
+                }
+            }
+            _ => {}
+        }
+    }
+    (size, color)
+}
+
 /// Appearance stream body for one widget of `field`, drawn in
 /// widget-local coordinates (`/BBox [0 0 w h]`): white ground,
 /// thin border, Helvetica text (masked for password fields,
-/// wrapped for multiline), or a check mark / radio dot for an
-/// on button. This is a faithful rendering of the value, not
-/// the document's own /DA styling — font size fits the widget
-/// height, capped at 12pt.
-fn widget_appearance(field: &FormField, w: f32, h: f32, on: bool) -> String {
+/// wrapped for multiline, one character per cell for comb
+/// fields), or a check mark / radio dot for an on button.
+/// Font size and colour come from the document's `/DA`
+/// (widget `/DA` wins over the field's, via `da_override`),
+/// alignment from `/Q`; absent/auto size fits the widget
+/// height, capped at 12pt. The `/DA` font name itself is not
+/// reproduced (Helvetica stands in).
+fn widget_appearance(
+    field: &FormField,
+    w: f32,
+    h: f32,
+    on: bool,
+    da_override: Option<&str>,
+) -> String {
     // Rect coordinates are producer floats: NaN/inf/huge values
     // must not reach the appearance stream as invalid numbers
     // or drive unbounded line generation.
@@ -1084,6 +1769,23 @@ fn widget_appearance(field: &FormField, w: f32, h: f32, on: bool) -> String {
     } else {
         1.0
     };
+    let (da_size, da_color) = match da_override {
+        Some(da) => parse_da(da),
+        None => (field.font_size, field.text_color),
+    };
+    let [cr, cg, cb] = da_color.unwrap_or([0.0, 0.0, 0.0]);
+    let color_rg = format!(
+        "{} {} {} rg",
+        crate::bake::fmt_num(cr),
+        crate::bake::fmt_num(cg),
+        crate::bake::fmt_num(cb)
+    );
+    let color_rg_stroke = format!(
+        "{} {} {} RG",
+        crate::bake::fmt_num(cr),
+        crate::bake::fmt_num(cg),
+        crate::bake::fmt_num(cb)
+    );
     let mut content = format!(
         "q 1 1 1 rg 0 0 {} {} re f 0.45 0.45 0.45 RG 0.75 w 0.5 0.5 {} {} re S\n",
         crate::bake::fmt_num(w),
@@ -1097,7 +1799,7 @@ fn widget_appearance(field: &FormField, w: f32, h: f32, on: bool) -> String {
                 if field.radio {
                     let r = (w.min(h) / 2.0 - 3.0).max(1.0);
                     content.push_str(&format!(
-                        "0 0 0 rg {} {} {} {} re f\n",
+                        "{color_rg} {} {} {} {} re f\n",
                         crate::bake::fmt_num(w / 2.0 - r * 0.7),
                         crate::bake::fmt_num(h / 2.0 - r * 0.7),
                         crate::bake::fmt_num(r * 1.4),
@@ -1105,7 +1807,7 @@ fn widget_appearance(field: &FormField, w: f32, h: f32, on: bool) -> String {
                     ));
                 } else {
                     content.push_str(&format!(
-                        "0 0 0 RG 1.8 w {} {} m {} {} l {} {} l S\n",
+                        "{color_rg_stroke} 1.8 w {} {} m {} {} l {} {} l S\n",
                         crate::bake::fmt_num(w * 0.22),
                         crate::bake::fmt_num(h * 0.5),
                         crate::bake::fmt_num(w * 0.42),
@@ -1126,29 +1828,85 @@ fn widget_appearance(field: &FormField, w: f32, h: f32, on: bool) -> String {
                 raw
             };
             if !shown.is_empty() {
-                let size = (h * 0.62).clamp(6.0, 12.0);
+                let size = da_size
+                    .map(|s| s.clamp(1.0, 200.0))
+                    .unwrap_or_else(|| (h * 0.62).clamp(6.0, 12.0));
+                // Comb fields (ISO 32000 §12.7.4.3): the value
+                // is laid out one character per cell across
+                // /MaxLen equal cells, with cell dividers.
+                // Only meaningful single-line with a MaxLen.
+                if field.comb && !field.multiline {
+                    // Past the cell cap, plain layout below
+                    // shows more of the value than a comb
+                    // truncated to the cap would.
+                    if let Some(cells) = field.max_len.filter(|&n| n > 0 && n <= 1024) {
+                        let cell_w = w / cells as f32;
+                        content.push_str("0.45 0.45 0.45 RG 0.5 w\n");
+                        for i in 1..cells {
+                            let x = cell_w * i as f32;
+                            content.push_str(&format!(
+                                "{} 0 m {} {} l S\n",
+                                crate::bake::fmt_num(x),
+                                crate::bake::fmt_num(x),
+                                crate::bake::fmt_num(h)
+                            ));
+                        }
+                        let baseline = (h - size) / 2.0 + size * 0.22;
+                        content.push_str(&format!(
+                            "BT /Helv {} Tf {color_rg}\n",
+                            crate::bake::fmt_num(size)
+                        ));
+                        for (i, ch) in shown.chars().take(cells).enumerate() {
+                            // Centre the glyph in its cell
+                            // (Helvetica average advance ~0.5em,
+                            // the same approximation wrapping
+                            // uses).
+                            let x = cell_w * i as f32 + (cell_w - size * 0.5).max(0.0) / 2.0;
+                            content.push_str(&format!(
+                                "1 0 0 1 {} {} Tm {} Tj\n",
+                                crate::bake::fmt_num(x),
+                                crate::bake::fmt_num(baseline),
+                                crate::bake::pdf_string(&ch.to_string())
+                            ));
+                        }
+                        content.push_str("ET\nQ\n");
+                        return content;
+                    }
+                }
                 let max_chars = (((w - 6.0) / (size * 0.5)) as usize).max(1);
+                // Line count is capped during generation and
+                // the running line length is tracked, not
+                // recounted per word: recounting made wrapping
+                // quadratic in the (capped but large) value.
+                const MAX_APPEARANCE_LINES: usize = 1000;
                 let mut lines: Vec<String> = Vec::new();
                 if field.multiline {
-                    for para in shown.lines() {
+                    'paras: for para in shown.lines() {
                         let mut line = String::new();
+                        let mut line_chars = 0usize;
                         for word in para.split_whitespace() {
-                            if !line.is_empty()
-                                && line.chars().count() + 1 + word.chars().count() > max_chars
-                            {
+                            let word_chars = word.chars().count();
+                            if line_chars > 0 && line_chars + 1 + word_chars > max_chars {
                                 lines.push(std::mem::take(&mut line));
+                                line_chars = 0;
+                                if lines.len() >= MAX_APPEARANCE_LINES {
+                                    break 'paras;
+                                }
                             }
-                            if !line.is_empty() {
+                            if line_chars > 0 {
                                 line.push(' ');
+                                line_chars += 1;
                             }
                             line.push_str(word);
+                            line_chars += word_chars;
                         }
-                        lines.push(line);
+                        if lines.len() < MAX_APPEARANCE_LINES {
+                            lines.push(line);
+                        }
                     }
                 } else {
                     lines.push(shown.chars().take(max_chars).collect());
                 }
-                lines.truncate(1000);
                 let leading = size * 1.25;
                 let first_baseline = if field.multiline {
                     h - size - 3.0
@@ -1156,16 +1914,27 @@ fn widget_appearance(field: &FormField, w: f32, h: f32, on: bool) -> String {
                     (h - size) / 2.0 + size * 0.22
                 };
                 content.push_str(&format!(
-                    "BT /Helv {} Tf 0 0 0 rg 3 {} Td {} TL\n",
+                    "BT /Helv {} Tf {color_rg} {} TL\n",
                     crate::bake::fmt_num(size),
-                    crate::bake::fmt_num(first_baseline),
                     crate::bake::fmt_num(leading)
                 ));
                 for (i, line) in lines.iter().enumerate() {
-                    if i > 0 {
-                        content.push_str("T*\n");
-                    }
-                    content.push_str(&format!("{} Tj\n", crate::bake::pdf_string(line)));
+                    // /Q quadding: left margin, centred, or
+                    // right margin, using the same 0.5em
+                    // average-advance approximation as wrapping.
+                    let text_w = line.chars().count() as f32 * size * 0.5;
+                    let x = match field.alignment {
+                        1 => ((w - text_w) / 2.0).max(3.0),
+                        2 => (w - 3.0 - text_w).max(3.0),
+                        _ => 3.0,
+                    };
+                    let y = first_baseline - leading * i as f32;
+                    content.push_str(&format!(
+                        "1 0 0 1 {} {} Tm {} Tj\n",
+                        crate::bake::fmt_num(x),
+                        crate::bake::fmt_num(y),
+                        crate::bake::pdf_string(line)
+                    ));
                 }
                 content.push_str("ET\n");
             }
@@ -1175,15 +1944,32 @@ fn widget_appearance(field: &FormField, w: f32, h: f32, on: bool) -> String {
     content
 }
 
-fn appearance_object(field: &FormField, w: f32, h: f32, on: bool) -> String {
-    let content = widget_appearance(field, w, h, on);
+fn appearance_object(
+    field: &FormField,
+    w: f32,
+    h: f32,
+    on: bool,
+    da_override: Option<&str>,
+) -> String {
+    let content = widget_appearance(field, w, h, on, da_override);
+    // BBox geometry matches the clamped content geometry:
+    // producer rects can be inf/huge, and fmt_num alone
+    // would emit a box far larger than the drawing.
+    let clamp_dim = |v: f32| {
+        if v.is_finite() {
+            v.clamp(1.0, 10_000.0)
+        } else {
+            1.0
+        }
+    };
+    let (w, h) = (clamp_dim(w), clamp_dim(h));
     format!(
         "<< /Type /XObject /Subtype /Form /BBox [0 0 {} {}] \
          /Resources << /Font << /Helv << /Type /Font /Subtype /Type1 \
          /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> \
          /Length {} >>\nstream\n{}\nendstream",
-        crate::bake::fmt_num(w.max(1.0)),
-        crate::bake::fmt_num(h.max(1.0)),
+        crate::bake::fmt_num(w),
+        crate::bake::fmt_num(h),
         content.len(),
         content.trim_end()
     )
@@ -1220,16 +2006,8 @@ pub fn write_form_values(data: &[u8], form: &Form) -> Result<Vec<u8>> {
     if crate::bake::trailer_value(data, "Encrypt").is_some() {
         return err("encrypted PDF: refusing to write form values");
     }
-    let text = String::from_utf8_lossy(data);
-    let prev_xref: u64 = text
-        .rfind("startxref")
-        .and_then(|at| {
-            text[at + "startxref".len()..]
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-        })
-        .ok_or_else(|| FormError("no startxref found".into()))?;
+    let prev_xref: u64 = crate::bake::prev_xref(data)
+        .ok_or_else(|| FormError("no usable startxref found".into()))?;
     let root = crate::bake::trailer_value(data, "Root")
         .and_then(|v| crate::bake::parse_ref(&v))
         .ok_or_else(|| FormError("no /Root in trailer".into()))?;
@@ -1241,15 +2019,23 @@ pub fn write_form_values(data: &[u8], form: &Form) -> Result<Vec<u8>> {
         .ok_or_else(|| FormError("catalog not readable".into()))?;
     let acro_value = dict_value(catalog, "AcroForm")
         .ok_or_else(|| FormError("document has no AcroForm".into()))?;
-    let (acro_obj, acro_dict) = match parse_refs(acro_value).first() {
-        Some(r) => (
-            Some(*r),
-            objects
-                .get(r)
-                .cloned()
-                .ok_or_else(|| FormError("AcroForm object not readable".into()))?,
-        ),
-        None => (None, acro_value.to_string()),
+    // Inline dict first: its /Fields refs are not a reference
+    // to the AcroForm object itself (same rule as parse_form;
+    // taking the first ref inside an inline dict located the
+    // first field as the "AcroForm" and write-back failed).
+    let (acro_obj, acro_dict) = if acro_value.trim_start().starts_with("<<") {
+        (None, acro_value.to_string())
+    } else {
+        match parse_refs(acro_value).first() {
+            Some(r) => (
+                Some(*r),
+                objects
+                    .get(r)
+                    .cloned()
+                    .ok_or_else(|| FormError("AcroForm object not readable".into()))?,
+            ),
+            None => (None, acro_value.to_string()),
+        }
     };
     let mut located = Vec::new();
     let mut visited = HashSet::new();
@@ -1277,7 +2063,11 @@ pub fn write_form_values(data: &[u8], form: &Form) -> Result<Vec<u8>> {
     let mut written: Vec<(u32, usize)> = Vec::new();
     let mut write_obj = |out: &mut Vec<u8>, num: u32, body: &str| {
         written.push((num, out.len()));
-        out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        // Dict text from object_set is latin-1; write it back
+        // byte-for-byte instead of UTF-8-expanding high bytes.
+        out.extend_from_slice(&crate::scan::latin1_bytes(body));
+        out.extend_from_slice(b"\nendobj\n");
     };
 
     let mut wrote_any = false;
@@ -1333,23 +2123,49 @@ pub fn write_form_values(data: &[u8], form: &Form) -> Result<Vec<u8>> {
         // /AP+/AS on each kid; a merged field-widget carries
         // them itself.
         let mut self_entries = value_entry;
-        let targets: Vec<(u32, f32, f32)> = if loc.widgets.is_empty() {
-            match loc.self_rect {
-                Some((w, h)) => vec![(loc.obj, w, h)],
-                None => Vec::new(),
+        // Appearance geometry must be the document's own:
+        // a widget with a missing/non-numeric /Rect refuses
+        // the whole write instead of gaining a fabricated
+        // 1x1 appearance under a /NeedAppearances false.
+        let mut targets: Vec<(u32, f32, f32, Option<String>)> = Vec::new();
+        if loc.widgets.is_empty() {
+            if loc.self_rect_invalid {
+                return err(format!(
+                    "field {:?} widget /Rect is missing or non-numeric;                      refusing to fabricate appearance geometry",
+                    field.name
+                ));
+            }
+            if let Some((w, h)) = loc.self_rect {
+                targets.push((loc.obj, w, h, None));
             }
         } else {
-            loc.widgets.clone()
-        };
-        for (target, w, h) in targets {
+            for (target, size, da) in &loc.widgets {
+                let Some((w, h)) = size else {
+                    return err(format!(
+                        "field {:?} widget /Rect is missing or non-numeric;                          refusing to fabricate appearance geometry",
+                        field.name
+                    ));
+                };
+                targets.push((*target, *w, *h, da.clone()));
+            }
+        }
+        for (target, w, h, widget_da) in targets {
             let ap_entry = if field.kind == FieldKind::Button {
                 let on_name = on_state.clone().unwrap_or_else(|| "Off".into());
                 let on_ap = next_obj;
                 next_obj += 1;
-                write_obj(&mut out, on_ap, &appearance_object(field, w, h, true));
+                write_obj(
+                    &mut out,
+                    on_ap,
+                    &appearance_object(field, w, h, true, widget_da.as_deref()),
+                );
                 let off_ap = next_obj;
                 next_obj += 1;
-                write_obj(&mut out, off_ap, &appearance_object(field, w, h, false));
+                write_obj(
+                    &mut out,
+                    off_ap,
+                    &appearance_object(field, w, h, false, widget_da.as_deref()),
+                );
                 // The on-state key must be the field's real
                 // on-state; when currently off we only know
                 // /Off, so key the checked appearance /Yes
@@ -1363,7 +2179,11 @@ pub fn write_form_values(data: &[u8], form: &Form) -> Result<Vec<u8>> {
             } else {
                 let ap = next_obj;
                 next_obj += 1;
-                write_obj(&mut out, ap, &appearance_object(field, w, h, false));
+                write_obj(
+                    &mut out,
+                    ap,
+                    &appearance_object(field, w, h, false, widget_da.as_deref()),
+                );
                 format!("/AP << /N {ap} 0 R >>")
             };
             if target == loc.obj {
@@ -1392,10 +2212,22 @@ pub fn write_form_values(data: &[u8], form: &Form) -> Result<Vec<u8>> {
     if !wrote_any {
         return err("no writable fields (only signature/push-button fields present)");
     }
-    if let Some(acro_obj) = acro_obj {
-        let stripped = strip_dict_key(&acro_dict, "NeedAppearances");
-        if let Some(new_dict) = dict_with(&stripped, "/NeedAppearances false") {
-            write_obj(&mut out, acro_obj, &new_dict);
+    // Appearances are now present, so /NeedAppearances goes
+    // false — in the referenced AcroForm dict, or in the
+    // inline one by rewriting the catalog object that carries
+    // it (an incremental update, like everything else here).
+    let stripped = strip_dict_key(&acro_dict, "NeedAppearances");
+    if let Some(new_acro) = dict_with(&stripped, "/NeedAppearances false") {
+        match acro_obj {
+            Some(acro_obj) => write_obj(&mut out, acro_obj, &new_acro),
+            None => {
+                let stripped_catalog = strip_dict_key(catalog, "AcroForm");
+                if let Some(new_catalog) =
+                    dict_with(&stripped_catalog, &format!("/AcroForm {new_acro}"))
+                {
+                    write_obj(&mut out, root, &new_catalog);
+                }
+            }
         }
     }
 
@@ -1469,6 +2301,210 @@ mod tests {
             "<< /Type /Annot /Subtype /Widget /Rect [72 660 90 678] /Parent 6 0 R >>",
             "<< /FT /Tx /T (city) /V (Bethlehem) /Ff 4096 >>",
         ])
+    }
+
+    #[test]
+    fn da_q_inheritance_comb_and_inline_acroform_writeback() {
+        // AcroForm-level /DA + /Q defaults, a field overriding
+        // both, a comb field, and an inline AcroForm dict.
+        let pdf = make_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm \
+             << /Fields [5 0 R 6 0 R] /NeedAppearances true \
+             /DA (/Helv 9 Tf 0 0 1 rg) /Q 1 >> >>",
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Annots [7 0 R 8 0 R] >>",
+            "<< /FT /Tx /T (code) /Ff 16777216 /MaxLen 4 /V (AB12) \
+             /Kids [7 0 R] >>",
+            "<< /FT /Tx /T (note) /V (hi) /Q 2 \
+             /DA (/Cour 14 Tf 1 0 0 rg) /Kids [8 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [72 700 272 722] \
+             /Parent 5 0 R >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [72 660 272 682] \
+             /Parent 6 0 R /DA (/Helv 20 Tf 0 0.5 0 rg) >>",
+        ]);
+        let form = parse_form(&pdf).unwrap();
+        let code = form.field("code").unwrap();
+        assert!(code.comb);
+        assert_eq!(code.font_size, Some(9.0)); // AcroForm default
+        assert_eq!(code.text_color, Some([0.0, 0.0, 1.0]));
+        assert_eq!(code.alignment, 1);
+        let note = form.field("note").unwrap();
+        assert_eq!(note.font_size, Some(14.0)); // field override
+        assert_eq!(note.text_color, Some([1.0, 0.0, 0.0]));
+        assert_eq!(note.alignment, 2);
+
+        let out = write_form_values(&pdf, &form).unwrap();
+        let text = String::from_utf8_lossy(&out).into_owned();
+        // Inline AcroForm: catalog rewritten, NeedAppearances
+        // false, original bytes still a strict prefix.
+        assert!(out.starts_with(&pdf[..pdf.len() - 1]) || out.starts_with(&pdf));
+        assert!(text.contains("/NeedAppearances false"), "{text}");
+        assert!(!text[pdf.len()..].contains("/NeedAppearances true"));
+        // Comb: 3 dividers for 4 cells, one Tj per character,
+        // blue DA colour, 9pt.
+        assert!(text.contains("/Helv 9 Tf 0 0 1 rg"), "{text}");
+        for ch in ["(A) Tj", "(B) Tj", "(1) Tj", "(2) Tj"] {
+            assert!(text.contains(ch), "missing {ch}");
+        }
+        // Widget /DA wins over the field's for `note`:
+        // 20pt green, right-aligned (x = 200 - 3 - 2*20*0.5).
+        assert!(text.contains("/Helv 20 Tf 0 0.5 0 rg"), "{text}");
+        assert!(text.contains("1 0 0 1 177 "), "{text}");
+        // Round-trip: the written file still parses, values
+        // intact, NeedAppearances now false.
+        let reparsed = parse_form(&out).unwrap();
+        assert!(!reparsed.need_appearances);
+        assert_eq!(
+            reparsed.field("code").unwrap().value,
+            FieldValue::Text("AB12".into())
+        );
+    }
+
+    #[test]
+    fn proof10_widget_rect_non_numeric_never_fabricates_geometry() {
+        // One field per Rect spelling. filter_map(parse) used
+        // to drop the non-numeric token and shift the rest
+        // into a fabricated rectangle; NaN/inf/exponent tokens
+        // parsed as floats. None of these may yield a widget.
+        let rects = [
+            "[72 /Foo 300 722 999]",
+            "[72 700 300 722 /Extra]",
+            "[72 700 300]",
+            "[72 700 300 722 5]",
+            "[NaN 700 300 722]",
+            "[72 700 inf 722]",
+            "[72 700 1e2 722]",
+            "[72 700 300 722",
+            "72 700 300 722",
+            "[(72) 700 300 722]",
+            "[72 700 300 999999999]",
+        ];
+        for rect in rects {
+            let pdf = make_pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>",
+                "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+                "<< /Fields [5 0 R] >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Annots [6 0 R] >>",
+                "<< /FT /Tx /T (f) /V (x) /Kids [6 0 R] >>",
+                &format!("<< /Type /Annot /Subtype /Widget /Rect {rect} /Parent 5 0 R >>"),
+            ]);
+            let form = parse_form(&pdf).unwrap();
+            let field = form.field("f").unwrap();
+            assert!(
+                field.widgets.is_empty(),
+                "Rect {rect} fabricated widget geometry {:?}",
+                field.widgets
+            );
+            assert_eq!(
+                field.unresolved_widgets, 1,
+                "Rect {rect} must be flagged unresolved"
+            );
+            // Write-back must refuse rather than regenerate a
+            // 1x1 appearance for geometry it does not have.
+            let err = write_form_values(&pdf, &form).unwrap_err();
+            assert!(
+                err.0.contains("Rect"),
+                "Rect {rect}: write-back refusal names Rect: {err}"
+            );
+        }
+        // Missing /Rect on a widget kid is the same refusal.
+        let pdf = make_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>",
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+            "<< /Fields [5 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Annots [6 0 R] >>",
+            "<< /FT /Tx /T (f) /V (x) /Kids [6 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /Parent 5 0 R >>",
+        ]);
+        let form = parse_form(&pdf).unwrap();
+        assert!(form.field("f").unwrap().widgets.is_empty());
+        assert_eq!(form.field("f").unwrap().unresolved_widgets, 1);
+        assert!(write_form_values(&pdf, &form).is_err());
+        // A legitimate indirect Rect (array object, and an
+        // indirect element) still resolves to real geometry.
+        let pdf = make_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>",
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+            "<< /Fields [5 0 R 8 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Annots [6 0 R 9 0 R] >>",
+            "<< /FT /Tx /T (f) /V (x) /Kids [6 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /Rect 7 0 R /Parent 5 0 R >>",
+            "[72 700 300 722]",
+            "<< /FT /Tx /T (g) /V (y) /Kids [9 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [72 660 300 10 0 R] \
+             /Parent 8 0 R >>",
+            "682",
+        ]);
+        let form = parse_form(&pdf).unwrap();
+        let f = form.field("f").unwrap();
+        assert_eq!(f.widgets.len(), 1, "indirect Rect array resolves");
+        assert_eq!(f.widgets[0].1.w, 228.0);
+        assert_eq!(f.widgets[0].1.h, 22.0);
+        let g = form.field("g").unwrap();
+        assert_eq!(g.widgets.len(), 1, "indirect Rect element resolves");
+        assert_eq!(g.widgets[0].1.h, 22.0);
+        assert_eq!(f.unresolved_widgets, 0);
+        assert_eq!(g.unresolved_widgets, 0);
+    }
+
+    #[test]
+    fn parse_da_hostile_numbers_are_dropped() {
+        assert_eq!(parse_da("/Helv 0 Tf 0 g"), (None, Some([0.0, 0.0, 0.0])));
+        assert_eq!(
+            parse_da("/Helv 12 Tf 0 1 0 0 k"),
+            (Some(12.0), Some([1.0, 0.0, 1.0]))
+        );
+        let (size, color) = parse_da("/Helv 1e9 Tf 2 -1 0.5 rg");
+        assert_eq!(size, Some(200.0));
+        assert_eq!(color, Some([1.0, 0.0, 0.5]));
+        assert_eq!(parse_da("garbage Tf rg"), (None, None));
+        assert_eq!(parse_da(""), (None, None));
+    }
+
+    #[test]
+    fn proof_da_last_tf_wins_and_appearance_bbox_clamped() {
+        // A later auto-size Tf resets an earlier size (DA is a
+        // content stream; the last Tf is the effective one).
+        assert_eq!(parse_da("/Helv 12 Tf /Helv 0 Tf").0, None);
+        assert_eq!(parse_da("/Helv 0 Tf /Helv 12 Tf").0, Some(12.0));
+        // Appearance BBox uses the same clamped geometry as
+        // the content, never inf/huge producer rect values.
+        let field = FormField {
+            name: "x".into(),
+            kind: FieldKind::Text,
+            value: FieldValue::Text("hi".into()),
+            default_value: None,
+            tooltip: None,
+            read_only: false,
+            required: false,
+            multiline: false,
+            password: false,
+            comb: true,
+            max_len: Some(5000),
+            options: Vec::new(),
+            editable_choice: false,
+            radio: false,
+            font_size: None,
+            text_color: None,
+            alignment: 0,
+            widgets: Vec::new(),
+            unresolved_widgets: 0,
+        };
+        let obj = appearance_object(&field, f32::INFINITY, 1.0e30, false, None);
+        assert!(obj.contains("/BBox [0 0 1 10000]"), "{obj}");
+        // Comb with MaxLen past the cell cap falls back to
+        // plain layout instead of silently truncating the
+        // value to the cap: a long value's tail stays visible
+        // in the appearance (single line, width permitting).
+        let mut long = field.clone();
+        long.value = FieldValue::Text("x".repeat(1500));
+        let content = widget_appearance(&long, 10_000.0, 20.0, false, None);
+        assert!(content.contains(&"x".repeat(1400)), "comb tail truncated");
     }
 
     #[test]
@@ -1666,7 +2702,11 @@ mod tests {
             options: Vec::new(),
             editable_choice: false,
             radio: false,
+            font_size: None,
+            text_color: None,
+            alignment: 0,
             widgets: Vec::new(),
+            unresolved_widgets: 0,
         });
         let e = write_form_values(&pdf, &form).unwrap_err();
         assert!(e.0.contains("ghost"), "{e}");
@@ -1712,5 +2752,187 @@ mod tests {
         let xfdf = form.export_xfdf();
         assert!(!xfdf.contains('\u{1}'), "{xfdf}");
         assert!(xfdf.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn xfdf_oversize_value_is_skipped_not_truncated() {
+        let mut form = Form {
+            fields: vec![FormField {
+                name: "note".into(),
+                kind: FieldKind::Text,
+                value: FieldValue::Empty,
+                default_value: None,
+                tooltip: None,
+                read_only: false,
+                required: false,
+                multiline: true,
+                password: false,
+                comb: false,
+                max_len: None,
+                options: Vec::new(),
+                editable_choice: false,
+                radio: false,
+                font_size: None,
+                text_color: None,
+                alignment: 0,
+                widgets: Vec::new(),
+                unresolved_widgets: 0,
+            }],
+            has_xfa: false,
+            need_appearances: false,
+        };
+        let big = "x".repeat(MAX_FIELD_VALUE_CHARS + 10);
+        let xfdf = format!(
+            "<xfdf><fields><field name=\"note\"><value>{big}</value></field></fields></xfdf>"
+        );
+        let (applied, skipped) = form.import_xfdf(&xfdf);
+        assert_eq!(applied, 0, "oversize value must not apply truncated");
+        assert_eq!(skipped, vec!["note".to_string()]);
+        assert!(form.fields[0].value.is_empty());
+        // A nameless field must not adopt the next field's name.
+        let xfdf = "<xfdf><fields><field><value>evil</value></field>\
+            <field name=\"note\"><value>ok</value></field></fields></xfdf>";
+        let (applied, _) = form.import_xfdf(xfdf);
+        assert_eq!(applied, 1);
+        assert_eq!(form.fields[0].value, FieldValue::Text("ok".into()));
+    }
+
+    #[test]
+    fn empty_signature_dict_is_not_signed() {
+        assert_eq!(
+            parse_value("<<>>", FieldKind::Signature),
+            FieldValue::Signed(false)
+        );
+        assert_eq!(
+            parse_value("7 0 R", FieldKind::Signature),
+            FieldValue::Signed(false)
+        );
+        assert_eq!(
+            parse_value(
+                "<< /Type /Sig /ByteRange [0 1 2 3] /Contents <00> >>",
+                FieldKind::Signature
+            ),
+            FieldValue::Signed(true)
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof8_tests {
+    use super::*;
+
+    fn text_field(name: &str) -> FormField {
+        FormField {
+            name: name.into(),
+            kind: FieldKind::Text,
+            value: FieldValue::Empty,
+            default_value: None,
+            tooltip: None,
+            read_only: false,
+            required: false,
+            multiline: true,
+            password: false,
+            comb: false,
+            max_len: None,
+            options: Vec::new(),
+            editable_choice: false,
+            radio: false,
+            font_size: None,
+            text_color: None,
+            alignment: 0,
+            widgets: Vec::new(),
+            unresolved_widgets: 0,
+        }
+    }
+
+    fn form(names: &[&str]) -> Form {
+        Form {
+            fields: names.iter().map(|n| text_field(n)).collect(),
+            has_xfa: false,
+            need_appearances: false,
+        }
+    }
+
+    fn value(form: &Form, name: &str) -> FieldValue {
+        form.fields
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap()
+            .value
+            .clone()
+    }
+
+    #[test]
+    fn proof8_xfdf_pi_cdata_doctype_cannot_spoof_fields() {
+        let mut form = form(&["note"]);
+        let xfdf =
+            "<!DOCTYPE xfdf [ <!ENTITY x \"<field name='note'><value>evil</value></field>\"> ]>\n\
+                    <?pi <field name=\"note\"><value>evil</value></field> ?>\n\
+                    <xfdf><fields>\
+                    <![CDATA[<field name=\"note\"><value>evil</value></field>]]>\
+                    <field name=\"note\"><value>real</value></field>\
+                    </fields></xfdf>";
+        let (applied, skipped) = form.import_xfdf(xfdf);
+        assert_eq!(applied, 1, "skipped: {skipped:?}");
+        assert_eq!(value(&form, "note"), FieldValue::Text("real".into()));
+    }
+
+    #[test]
+    fn proof8_xfdf_nested_fields_qualify_names() {
+        // XFDF nests <field> for hierarchy: the child's
+        // fully-qualified name is parent.child, and a value
+        // on the parent belongs to the parent alone.
+        let mut form = form(&["a", "a.b", "note"]);
+        let xfdf = "<xfdf><fields>\
+                    <field name=\"a\"><value>own</value>\
+                    <field name=\"b\"><value>kid</value></field></field>\
+                    <field name=\"parent\"><field name=\"note\"><value>nested</value></field></field>\
+                    </fields></xfdf>";
+        // parent.note is not a field here: only a and a.b apply.
+        let (applied, skipped) = form.import_xfdf(xfdf);
+        assert_eq!(applied, 2, "skipped: {skipped:?}");
+        assert_eq!(value(&form, "a"), FieldValue::Text("own".into()));
+        assert_eq!(value(&form, "a.b"), FieldValue::Text("kid".into()));
+        assert_eq!(value(&form, "note"), FieldValue::Empty);
+        assert!(
+            skipped.iter().any(|s| s == "parent.note"),
+            "skipped: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn proof8_xfdf_unclosed_and_spaced_close_reported() {
+        let mut form = form(&["note", "other"]);
+        // Whitespace before '>' in a close tag is valid XML.
+        let xfdf = "<xfdf><fields><field name=\"note\"><value>ok</value ></field >\
+                    </fields></xfdf>";
+        let (applied, skipped) = form.import_xfdf(xfdf);
+        assert_eq!(applied, 1, "skipped: {skipped:?}");
+        assert_eq!(value(&form, "note"), FieldValue::Text("ok".into()));
+
+        // An unclosed field must be reported, not silently
+        // swallow the remainder as a complete import.
+        let xfdf = "<xfdf><fields><field name=\"other\"><value>lost</value>\
+                    </fields></xfdf>";
+        let (applied, skipped) = form.import_xfdf(xfdf);
+        assert_eq!(applied, 0);
+        assert!(
+            skipped.iter().any(|s| s.contains("incomplete")),
+            "skipped: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn proof8_xfdf_attr_quote_spoof_and_cdata_value() {
+        let mut form = form(&["note"]);
+        // name= inside another attribute's quoted value is
+        // not the name attribute.
+        let xfdf = "<xfdf><fields>\
+                    <field data-x=\"name='evil'\" name=\"note\">\
+                    <value><![CDATA[a</value>b]]></value></field>\
+                    </fields></xfdf>";
+        let (applied, skipped) = form.import_xfdf(xfdf);
+        assert_eq!(applied, 1, "skipped: {skipped:?}");
+        assert_eq!(value(&form, "note"), FieldValue::Text("a</value>b".into()));
     }
 }

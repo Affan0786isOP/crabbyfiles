@@ -274,6 +274,91 @@ en/es/fr/de rows, selection, a11y labels); agent verbs
 catalog wiring owed outside this crate). Honest limits: no
 server contact (no CalDAV free-busy-query REPORT, no iTIP
 send), one daily working-hours window per attendee (no lunch
-breaks/per-day exceptions), holds are in-memory only (not yet
-in the store file), and no GUI dialog paints the assistant
-model yet (screenshots owed when it does).
+breaks/per-day exceptions), holds persist in the store file
+since the 2026-12-18 swoop (`meta-holds`, strict bounded
+format, agent load/save-to-meta, active count in the
+sidebar/header sync label), and since Chunk 3 (2026-12-18) the GUI dialog paints the
+assistant model: Find a time in the event form, ranked
+slots from local calendars + tentative holds, window and
+conflicting-slot controls, Apply writes the slot back into
+the form (attendees constrain working hours only until
+free/busy import is wired in; screenshots owed).
+
+## Leap-10: inbound iTIP processing (2026-12-18)
+
+`src/itip.rs`: incoming `METHOD:REQUEST/REPLY/CANCEL/ADD/
+PUBLISH` documents are planned against the local store
+instead of blindly imported — SEQUENCE comparison (stale and
+duplicate versions ignored, same-sequence-different-content
+flagged for review with a field-level change list), organizer
+authority checks (a sender who is not the organizer, or a
+reply claiming someone else answered, needs review), attendee
+reply recording, and occurrence cancellations. Proposals
+apply only on explicit user confirmation; nothing declines,
+accepts, or sends automatically. `COUNTER`/`DECLINECOUNTER`
+are reported unsupported, not approximated. Outbound
+`METHOD:CANCEL` (SEQUENCE bumped) and `METHOD:REFRESH`
+documents can be built as review drafts. Honest limits: no
+transport (mail/CalDAV scheduling delivery owed), attendee
+PARTSTAT is recorded on the proposal but the store still
+persists addresses only, no GUI review surface yet.
+
+## Leap-15: VAVAILABILITY (2026-12-18)
+
+`src/vavailability.rs`: RFC 7953 availability documents.
+Bounded parse/write of `VAVAILABILITY` with nested
+`AVAILABLE` periods (`BUSYTYPE`, `PRIORITY`, organizer,
+categories, TZID preserved as written, unknown properties
+verbatim in `extra`), recurrence on periods through the
+same RRULE text/expansion as events (EXDATE/RDATE applied),
+merged free-span expansion clipped to the document window,
+busy complement, `is_available_at` / next-available, and
+validation diagnostics (inverted/overlapping/out-of-window
+periods). A document with no periods means available for
+its whole window; with neither, expansion is empty, never
+invented. `parse_ics` surfaces documents on
+`IcsImport::availability` instead of skipping them, the
+`--ics` import persists them in the store file
+(`meta-availability` record, dedupe by UID), and agent verb
+`preview_availability` previews ICS text statelessly (bus
+catalog wiring owed outside this crate). Honest limits:
+wall-clock frame as written (TZID not converted, like
+tasks/journal), no GUI surface, no CalDAV
+availability-collection wiring, no real-server proof.
+
+## Calendar metadata + conference links (2026-12-18)
+
+`src/calendar_meta.rs`: RFC 7986 properties Crabby Calendar
+used to drop. Bounded parse/write of the VCALENDAR metadata
+block (`NAME`/`DESCRIPTION` with LANGUAGE, `UID`,
+`LAST-MODIFIED`, `URL`, `SOURCE`, `REFRESH-INTERVAL`,
+`COLOR`, `CATEGORIES`, `IMAGE`; `X-WR-CALNAME`/`X-WR-CALDESC`
+read fallbacks, never written; unknown properties verbatim),
+COLOR normalisation (hex + common CSS-name subset) with
+apply-to-local-calendar, subscription planning from
+SOURCE + REFRESH-INTERVAL (webcal -> https, credential and
+non-web sources refused, interval clamped 5m..7d with
+failure backoff; a plan, never a fetch), IMAGE display plans
+(remote never fetched here, inline data: size-capped), and
+per-event `CONFERENCE` entries with FEATURE/LABEL, URI safety
+(script/data/file refused, credentials/plaintext cautioned)
+and a join planner (safest, then video-first; display labels
+never leak the raw URI). Honest limits: library model only -
+no GUI join button, subscription fetcher or image loading;
+CSS colour table is a subset; LAST-MODIFIED kept as written.
+
+## PARTICIPANT components (2026-12-18)
+
+`src/participant.rs`: bounded RFC 9073 `PARTICIPANT` parse/write
+(UID required, PARTICIPANT-TYPE incl. unknown types preserved,
+CALENDAR-ADDRESS/EMAIL/NAME/DESCRIPTION/LOCATION/GEO/COLOR/
+IMAGE/CONTACT/URL/STATUS/timestamps/SEQUENCE, unknown properties
+verbatim, escaped + 75-octet-folded output) and a roster planner
+reconciling participants with classic `ATTENDEE` addresses into
+one de-duplicated list (matched / participant-only / attendee-only,
+duplicate UID/address warnings, contacts/sponsors marked as not
+expecting RSVP, display labels never leak raw calendar-address
+URIs). Honest limits: library/planner only, no GUI roster or
+invitation sending, no CalDAV server proof for RFC 9073.
+
+RFC 9074 VALARM extensions (ACKNOWLEDGED/PROXIMITY/snooze RELATED-TO) parse/write/planning live in `src/alarm_ext.rs`; library/planner only, no location source or OS notifications yet.

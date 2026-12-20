@@ -209,6 +209,10 @@ struct App {
     plan_demo: bool,
     /// Last library integrity audit (Library view panel), if run.
     library_audit: Option<LibraryAudit>,
+    /// Portability panel (Library view): last export/import
+    /// note, and whether an import preview is armed for apply.
+    portability_note: Option<String>,
+    import_armed: bool,
     /// Reclaim is two-step: first click arms, second executes.
     reclaim_armed: bool,
     /// Explicit `--view audit` demo fixture: in-memory audit
@@ -311,6 +315,65 @@ impl App {
     fn with_home(theme: Theme, home: PathBuf) -> Self {
         let catalog = builtin_catalog();
         let mut store = Store::new();
+        // Crash recovery first (Leap-17 GUI wiring, Leap-25
+        // batch journals): a journal left by an interrupted
+        // verified install / install batch / uninstall batch
+        // is reconciled before state is read, so the GUI never
+        // shows the pre-crash version while verified bytes sit
+        // installed (or claims bytes that never landed).
+        // Executors refuse while any other journal is pending,
+        // so more than one pending journal means something
+        // outside the executors wrote them: recover none, keep
+        // all, and say so. Refusals keep the journal and block
+        // new installs at begin time.
+        let mut recovery_note: Option<String> = None;
+        let pending: Vec<&str> = [
+            ("install", txn_path(&home).is_file()),
+            ("install batch", install_batch_txn_path(&home).is_file()),
+            ("uninstall", uninstall_txn_path(&home).is_file()),
+        ]
+        .into_iter()
+        .filter(|(_, present)| *present)
+        .map(|(name, _)| name)
+        .collect();
+        match pending.as_slice() {
+            [] => {}
+            ["install"] => match recover_installs(&home, now_unix()) {
+                Ok((report, _)) => recovery_note = Some(report.summary()),
+                Err(e) => {
+                    recovery_note = Some(format!(
+                        "install recovery failed: {e}; journal kept, new installs will refuse until it is resolved"
+                    ));
+                }
+            },
+            ["install batch"] => match recover_install_batch(&home, now_unix()) {
+                Ok(report) => {
+                    recovery_note = Some(format!("install batch recovery: {}", report.summary()))
+                }
+                Err(e) => {
+                    recovery_note = Some(format!(
+                        "install batch recovery failed: {e}; journal kept, new installs will refuse until it is resolved"
+                    ));
+                }
+            },
+            ["uninstall"] => match recover_uninstalls(&home, now_unix()) {
+                Ok(report) => {
+                    recovery_note = Some(format!("uninstall recovery: {}", report.summary()))
+                }
+                Err(e) => {
+                    recovery_note = Some(format!(
+                        "uninstall recovery failed: {e}; journal kept, new installs will refuse until it is resolved"
+                    ));
+                }
+            },
+            many => {
+                recovery_note = Some(format!(
+                    "multiple pending journals ({}); none recovered automatically, journals kept for a human decision, new installs will refuse until resolved",
+                    many.join(", ")
+                ));
+            }
+        }
+        let recovered = recovery_note.is_some();
         let (state, persisted, state_blocked, state_note) = match load_state(&home) {
             Ok(Some(state)) => {
                 for (id, version) in &state.installed {
@@ -321,6 +384,12 @@ impl App {
                     state_path(&home).display()
                 );
                 (state, true, false, Some(note))
+            }
+            Ok(None) if recovered => {
+                // Recovery ran but no state file exists (e.g.
+                // rolled back a first install): show the real
+                // empty state, never the preview seed.
+                (StoreState::default(), true, false, recovery_note.clone())
             }
             Ok(None) => {
                 // Preview seed state so every lifecycle chip is
@@ -378,6 +447,12 @@ impl App {
             None => "Local catalog · simulated downloads (no remote store configured) · no purchases, no telemetry".into(),
             },
         };
+        let status = match &recovery_note {
+            Some(note) if !status.contains(note.as_str()) => {
+                format!("{note} - {status}")
+            }
+            _ => status,
+        };
         Self {
             theme,
             locale: Locale::from_env(),
@@ -404,6 +479,8 @@ impl App {
             rollback_demo: false,
             plan_demo: false,
             library_audit: None,
+            portability_note: None,
+            import_armed: false,
             reclaim_armed: false,
             audit_demo: false,
             policy_demo: false,
@@ -955,19 +1032,20 @@ impl App {
                             .role(ui::Role::Label)
                             .disabled(true),
                     );
-                    let facts = Rect::new(cx + cw - 252.0, header.bottom() + 16.0, 252.0, 330.0);
+                    let facts = Rect::new(cx + cw - 252.0, header.bottom() + 16.0, 252.0, 430.0);
                     if facts.bottom() < h - status_h() {
                         self.hits.push_semantic(
                             facts,
                             "detail-facts",
                             HitMeta::button(format!(
-                                "Version {}, download size {}, license {}, platforms {}, app ID {}, offline bundle: {}",
+                                "Version {}, download size {}, license {}, platforms {}, app ID {}, offline bundle: {}, signed relations: {}",
                                 entry.version_label(),
                                 entry.size_label(),
                                 entry.license,
                                 entry.platforms.join(", "),
                                 entry.id,
-                                offline_bundle_detail(self, &entry.id)
+                                offline_bundle_detail(self, &entry.id),
+                                signed_relations_detail(self, &entry.id)
                             ))
                             .role(ui::Role::Label)
                             .disabled(true),
@@ -1021,7 +1099,26 @@ impl App {
                     self.hits
                         .push_semantic(btn, "reclaim-library", HitMeta::button(label));
                 }
+                for (id, btn) in &lay.portability_btns {
+                    let label = match *id {
+                        "portability-export" => "Export store state bundle".to_string(),
+                        "portability-import" => "Preview state bundle import".to_string(),
+                        _ if self.import_armed => "Apply previewed import".to_string(),
+                        _ => "Apply import (preview first)".to_string(),
+                    };
+                    self.hits.push_semantic(*btn, *id, HitMeta::button(label));
+                }
                 if self.view == View::Library {
+                    if let Some(note) = &self.portability_note {
+                        let panel = portability_panel_rect(self, cx, cw);
+                        self.hits.push_semantic(
+                            Rect::new(panel.origin.x, panel.origin.y, panel.size.width, 40.0),
+                            "portability-note",
+                            HitMeta::button(format!("State portability: {note}"))
+                                .role(ui::Role::Label)
+                                .disabled(true),
+                        );
+                    }
                     if let Some(audit) = &self.library_audit {
                         self.hits.push_semantic(
                             Rect::new(cx, top_h() + 58.0, cw, audit_panel_h(self) - 14.0),
@@ -1190,6 +1287,9 @@ impl App {
             "policy-clear" => self.clear_policy(),
             "verify-library" => self.verify_library(),
             "reclaim-library" => self.reclaim_library_gui(),
+            "portability-export" => self.export_state_gui(),
+            "portability-import" => self.preview_import_gui(),
+            "portability-apply" => self.apply_import_gui(),
             "rollback-confirm" => self.toggle_rollback_consent(false),
             "rollback-data" => self.toggle_rollback_consent(true),
             "rollback-execute" => {
@@ -1593,6 +1693,32 @@ impl App {
         }
         let app_id = manifest_entry.app_id.clone();
         let target = manifest_entry.version.clone();
+        if self.state_blocked {
+            self.status =
+                "Store state file is malformed; refusing to install until it is fixed.".into();
+            return false;
+        }
+        // Transaction journal first (Leap-17): pin the signed
+        // entry's hash/size before any byte moves, so a crash
+        // mid-download/install is recoverable on next launch.
+        // A pending journal (unresolved earlier crash) refuses
+        // the new install instead of overwriting the evidence.
+        let journal_from = self.state.installed.get(&app_id).cloned();
+        let journaled = journal_from.as_ref() != Some(&target);
+        if journaled {
+            let txn = InstallTxn {
+                app_id: app_id.clone(),
+                from_version: journal_from,
+                to_version: target.clone(),
+                sha256_hex: manifest_entry.sha256_hex.to_ascii_lowercase(),
+                size_bytes: manifest_entry.size_bytes,
+                started_unix: now_unix(),
+            };
+            if let Err(e) = begin_install(&self.home, &txn) {
+                self.status = format!("Refusing to start install for {app_id} v{target}: {e}");
+                return false;
+            }
+        }
         let installed_version = self.store.state(&app_id).installed_version().cloned();
         let request = match &kind {
             DownloadKind::Install => StoreEvent::RequestInstall {
@@ -1605,6 +1731,9 @@ impl App {
             },
         };
         if let Err(e) = self.store.apply(&app_id, request) {
+            if journaled {
+                let _ = abort_install(&self.home, &app_id, &target);
+            }
             self.status = format!("Refusing to start download for {app_id} v{target}: {e}");
             return false;
         }
@@ -1977,6 +2106,7 @@ impl App {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
@@ -2038,6 +2168,7 @@ impl App {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
@@ -2088,6 +2219,7 @@ impl App {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }
         };
         let manifest = Manifest {
@@ -2150,6 +2282,7 @@ impl App {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }
         };
         let manifest = Manifest {
@@ -2214,6 +2347,7 @@ impl App {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }
         };
         let manifest = Manifest {
@@ -2316,6 +2450,114 @@ impl App {
         self.status = format!("Library reclaim: {}", report.summary());
     }
 
+    fn bundle_path(&self) -> PathBuf {
+        self.home.join("store-state-bundle.txt")
+    }
+
+    /// Portability export (Library panel): write the state
+    /// bundle next to the store home, never overwriting an
+    /// earlier bundle. Device id is not exported (portability.rs).
+    fn export_state_gui(&mut self) {
+        if self.state_blocked {
+            self.status = "Store state file is malformed; refusing to export it".into();
+            return;
+        }
+        let mut out = self.bundle_path();
+        let mut n = 1;
+        while out.exists() {
+            out = self.home.join(format!("store-state-bundle-{n}.txt"));
+            n += 1;
+        }
+        let result = std::fs::create_dir_all(&self.home)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                std::fs::write(&out, export_state(&self.state, now_unix()))
+                    .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(()) => {
+                let note = format!(
+                    "Exported store state to {} ({} installed, channel {}; device id not exported)",
+                    out.display(),
+                    self.state.installed.len(),
+                    self.channel.name()
+                );
+                self.portability_note = Some(note.clone());
+                self.status = note;
+            }
+            Err(e) => self.status = format!("State export failed: {e}"),
+        }
+    }
+
+    /// Portability import preview: read the bundle at the
+    /// well-known path and preview the merge-newer import.
+    /// Nothing persists until Apply import is pressed.
+    fn preview_import_gui(&mut self) {
+        let path = self.bundle_path();
+        let result = std::fs::read_to_string(&path)
+            .map_err(|e| format!("reading {}: {e} (place a bundle there, or Export state first)", path.display()))
+            .and_then(|text| parse_bundle(&text));
+        match result {
+            Ok(bundle) => {
+                let preview = preview_import(&self.state, &bundle, ImportPolicy::MergeNewer);
+                self.import_armed = !preview.is_noop();
+                let note = format!(
+                    "Import preview (merge-newer): {}{}",
+                    preview.summary(),
+                    if self.import_armed {
+                        " - press Apply import to persist"
+                    } else {
+                        " - nothing to change"
+                    }
+                );
+                self.portability_note = Some(note.clone());
+                self.status = note;
+            }
+            Err(e) => {
+                self.import_armed = false;
+                self.status = format!("Import preview failed: {e}");
+            }
+        }
+    }
+
+    /// Apply the previewed import: re-reads and re-previews
+    /// fresh, then persists through save_state. Refuses when
+    /// no preview is armed or the state file is malformed.
+    fn apply_import_gui(&mut self) {
+        if !self.import_armed {
+            self.status = "Preview an import first; nothing was applied".into();
+            return;
+        }
+        if self.state_blocked {
+            self.status = "Store state file is malformed; refusing to overwrite it".into();
+            return;
+        }
+        self.import_armed = false;
+        let path = self.bundle_path();
+        let result = std::fs::read_to_string(&path)
+            .map_err(|e| format!("reading {}: {e}", path.display()))
+            .and_then(|text| parse_bundle(&text))
+            .and_then(|bundle| {
+                let merged = apply_import(&self.state, &bundle, ImportPolicy::MergeNewer);
+                save_state(&self.home, &merged).map(|_| merged)
+            });
+        match result {
+            Ok(merged) => {
+                self.channel = merged.channel.clone();
+                self.state = merged;
+                self.persisted = true;
+                let note = format!(
+                    "Import applied and saved ({} installed, channel {})",
+                    self.state.installed.len(),
+                    self.channel.name()
+                );
+                self.portability_note = Some(note.clone());
+                self.status = note;
+            }
+            Err(e) => self.status = format!("Import apply failed: {e}"),
+        }
+    }
+
     /// Explicit demo fixture (`--view audit`, for screenshot QA):
     /// in-memory audit findings covering current-verified,
     /// superseded-reclaimable, unusable-stage, and missing-current.
@@ -2398,6 +2640,42 @@ impl App {
     }
 
     fn uninstall(&mut self, app_id: &str) {
+        // Leap-22: with a verified manifest, never strand an
+        // installed dependent that requires this app. The
+        // refusal names the dependents; removing the set is
+        // the batch surface (agent/CLI plan), not a silent
+        // cascade from one button.
+        if let Some(manifest) = &self.remote_manifest {
+            let installed: Vec<(String, Version)> = self
+                .state
+                .installed
+                .iter()
+                .map(|(id, v)| (id.clone(), v.clone()))
+                .collect();
+            let plan = plan_uninstall(
+                &[app_id.to_string()],
+                &installed,
+                &relations_from_manifest(manifest),
+                &ranged_relations_from_manifest(manifest),
+                &UninstallPolicy::default(),
+            );
+            let blockers: Vec<&String> = plan
+                .blockers
+                .iter()
+                .filter(|b| b.contains("requires"))
+                .collect();
+            if !blockers.is_empty() {
+                self.status = format!(
+                    "Uninstall refused: {}",
+                    blockers
+                        .iter()
+                        .map(|b| b.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
+                return;
+            }
+        }
         self.library_audit = None;
         self.reclaim_armed = false;
         let version = self.store.state(app_id).installed_version().cloned();
@@ -2651,6 +2929,34 @@ impl App {
         });
     }
 
+    /// Close out the install journal after a failed/cancelled
+    /// verified download (Leap-17): abort when nothing
+    /// recoverable landed; if verified bytes did land, run
+    /// recovery so the install is recorded, and sync the GUI
+    /// state with the recovered record. Returns a status
+    /// suffix (empty when the journal simply cleared).
+    fn abort_or_recover(&mut self, app_id: &str, target: Option<&Version>) -> String {
+        let Some(target) = target else {
+            return " Install journal kept (target version unknown); recovery will reconcile on next launch."
+                .into();
+        };
+        match abort_install(&self.home, app_id, target) {
+            Ok(_) => String::new(),
+            Err(abort_err) => match recover_installs(&self.home, now_unix()) {
+                Ok((report, Some(state))) => {
+                    if let Some(installed) = state.installed.get(app_id).cloned() {
+                        self.store.set_installed(app_id, installed);
+                    }
+                    self.state = state;
+                    self.persisted = true;
+                    format!(" {}", report.summary())
+                }
+                Ok((report, None)) => format!(" {}", report.summary()),
+                Err(e) => format!(" Install journal kept ({abort_err}); recovery failed: {e}"),
+            },
+        }
+    }
+
     fn poll_remote(&mut self) {
         // Drain first: handling a message mutates self (persist).
         let msgs: Vec<RemoteMsg> = match &self.remote_rx {
@@ -2736,6 +3042,19 @@ impl App {
                             | InstallState::Verifying { .. }
                             | InstallState::Installing { .. }
                     );
+                    // The journal's to-version, for commit/abort
+                    // below (Leap-17): state machine target, or
+                    // the signed manifest entry as fallback.
+                    let txn_target = match self.store.state(&id) {
+                        InstallState::Downloading { target, .. }
+                        | InstallState::Verifying { target, .. }
+                        | InstallState::Installing { target, .. } => Some(target.clone()),
+                        _ => self
+                            .remote_manifest
+                            .as_ref()
+                            .and_then(|m| m.entry(&id))
+                            .map(|e| e.version.clone()),
+                    };
                     match result {
                         Ok(path) => {
                             // Bytes were SHA-256 verified before
@@ -2759,40 +3078,66 @@ impl App {
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs() as i64)
                                 .unwrap_or(0);
+                            // Commit the journal only once state
+                            // recording the to-version is saved;
+                            // if saving failed the journal stays
+                            // and next launch rolls forward.
+                            let mut journal_note = String::new();
                             match (&kind, target) {
                                 (DownloadKind::Rollback { from }, Some(version)) => {
                                     self.state.record_rollback(&id, version.clone(), now);
                                     if self.persist() {
+                                        if let Err(e) = commit_install(&self.home, &id, &version) {
+                                            journal_note = format!(
+                                                " Install journal not cleared ({e}); recovery will reconcile on next launch."
+                                            );
+                                        }
                                         self.status = format!(
                                             "Rolled back {id} v{from} -> v{version}: verified artifact at {path}; recorded in version history"
                                         );
                                     } else {
+                                        journal_note =
+                                            " Install journal kept; recovery on next launch will record it."
+                                                .into();
                                         self.status = format!(
                                             "Rolled back {id} v{from} -> v{version} at {path}, but saving store state failed; history may not survive restart"
                                         );
                                     }
                                 }
                                 (_, Some(version)) => {
-                                    self.state.record_install(&id, version, now);
+                                    self.state.record_install(&id, version.clone(), now);
                                     if self.persist() {
+                                        if let Err(e) = commit_install(&self.home, &id, &version) {
+                                            journal_note = format!(
+                                                " Install journal not cleared ({e}); recovery will reconcile on next launch."
+                                            );
+                                        }
                                         self.status = if was_cancelled {
                                             format!("Cancel arrived after install; verified artifact installed at {path}")
                                         } else {
                                             format!("Installed verified artifact at {path}")
                                         };
                                     } else {
+                                        journal_note =
+                                            " Install journal kept; recovery on next launch will record it."
+                                                .into();
                                         self.status = format!(
                                             "Installed verified artifact at {path}, but saving store state failed; it may not survive restart"
                                         );
                                     }
                                 }
                                 (_, None) => {
+                                    journal_note =
+                                        " Install journal kept (target version unknown); recovery will reconcile on next launch."
+                                            .into();
                                     self.status = format!("Installed verified artifact at {path}");
                                 }
                             }
+                            self.status.push_str(&journal_note);
                         }
                         Err(e) if was_cancelled && e.contains("cancelled") => {
-                            self.status = format!("Cancelled {id}; nothing was installed.");
+                            let note = self.abort_or_recover(&id, txn_target.as_ref());
+                            self.status = format!("Cancelled {id}; nothing was installed.{note}");
                         }
                         Err(e) => {
                             let stage = if e.contains("hash mismatch") || e.contains("signature") {
@@ -2810,11 +3155,14 @@ impl App {
                             );
                             // Nothing was recorded: the version
                             // that was installed stays installed.
+                            let note = self.abort_or_recover(&id, txn_target.as_ref());
                             self.status = match &kind {
                                 DownloadKind::Rollback { from } => format!(
-                                    "Rollback failed: {e}; v{from} remains installed and history is unchanged"
+                                    "Rollback failed: {e}; v{from} remains installed and history is unchanged{note}"
                                 ),
-                                DownloadKind::Install => format!("Download failed: {e}"),
+                                DownloadKind::Install => {
+                                    format!("Download failed: {e}{note}")
+                                }
                             };
                         }
                     }
@@ -2963,6 +3311,7 @@ struct Layout {
     channel_btn: Option<Rect>,
     verify_btn: Option<Rect>,
     reclaim_btn: Option<Rect>,
+    portability_btns: Vec<(&'static str, Rect)>,
 }
 
 /// Height of the Library audit panel when an audit has run
@@ -2973,6 +3322,20 @@ fn audit_panel_h(app: &App) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Portability panel height in the Library view (export /
+/// import preview / apply), below the audit panel.
+fn portability_panel_h(app: &App) -> f32 {
+    if app.view == View::Library {
+        104.0
+    } else {
+        0.0
+    }
+}
+
+fn portability_panel_rect(app: &App, cx: f32, cw: f32) -> Rect {
+    Rect::new(cx, top_h() + 58.0 + audit_panel_h(app), cw, portability_panel_h(app) - 14.0)
 }
 
 fn layout(app: &App, w: f32, h: f32) -> Layout {
@@ -3006,6 +3369,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut channel_btn = None;
     let mut verify_btn = None;
     let mut reclaim_btn = None;
+    let mut portability_btns: Vec<(&'static str, Rect)> = Vec::new();
     let mut scroll_up = None;
     let mut scroll_down = None;
     let mut scroll_range = (0usize, 0usize, 0usize);
@@ -3051,8 +3415,18 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         if app.view == View::Library {
             verify_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
             reclaim_btn = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
+            let panel = portability_panel_rect(app, cx, cw);
+            for (i, id) in ["portability-export", "portability-import", "portability-apply"]
+                .into_iter()
+                .enumerate()
+            {
+                portability_btns.push((
+                    id,
+                    Rect::new(panel.origin.x + 16.0 + i as f32 * 164.0, panel.origin.y + 46.0, 152.0, 32.0),
+                ));
+            }
         }
-        let top = top_h() + 14.0 + 44.0 + audit_panel_h(app);
+        let top = top_h() + 14.0 + 44.0 + audit_panel_h(app) + portability_panel_h(app);
         let visible = app.visible();
         let total = visible.len();
         let rows_fit = (((h - status_h() - top + 12.0) / 78.0).floor() as usize).max(1);
@@ -3087,6 +3461,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         channel_btn,
         verify_btn,
         reclaim_btn,
+        portability_btns,
     }
 }
 
@@ -3785,6 +4160,27 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
         draw_button(p, text, app, btn, &label, app.reclaim_armed);
     }
     if app.view == View::Library {
+        let panel = portability_panel_rect(app, cx, cw);
+        p.rounded_rect(panel, 12.0, theme.dialog_card());
+        p.border(panel, 12.0, 1.0, theme.border);
+        text.draw(p, "STATE PORTABILITY", cx + 16.0, panel.origin.y + 20.0, 10.5, theme.text_faint);
+        let note = app.portability_note.clone().unwrap_or_else(|| {
+            format!(
+                "Bundle file: {} (export writes it, import previews it; device id never exported)",
+                app.bundle_path().display()
+            )
+        });
+        for (i, line) in text.wrap(&note, 12.5, cw - 32.0, 1).iter().enumerate() {
+            text.draw(p, line, cx + 16.0, panel.origin.y + 38.0 + i as f32 * 16.0, 12.5, theme.text);
+        }
+        for (id, btn) in &lay.portability_btns {
+            let (label, primary) = match *id {
+                "portability-export" => ("Export state", false),
+                "portability-import" => ("Import preview", false),
+                _ => ("Apply import", app.import_armed),
+            };
+            draw_button(p, text, app, *btn, label, primary);
+        }
         if let Some(audit) = &app.library_audit {
             let panel = Rect::new(cx, top_h() + 58.0, cw, audit_panel_h(app) - 14.0);
             p.rounded_rect(panel, 12.0, theme.dialog_card());
@@ -3948,6 +4344,50 @@ fn offline_bundle_detail(app: &App, app_id: &str) -> String {
             None => format!("blocked: {}", plan.summary()),
         },
         Err(e) => format!("bundle plan refused: {e}"),
+    }
+}
+
+/// Leap-19 GUI wiring: signed relations for one app in the
+/// detail facts panel — Leap-8 depends/conflicts plus signed
+/// ranged relations with kind and range, and whether the
+/// single-app install gate currently blocks. Only a
+/// signature-verified manifest can state these; without one
+/// this says so instead of inventing relations from the
+/// local catalog.
+fn signed_relations_detail(app: &App, app_id: &str) -> String {
+    let Some(manifest) = &app.remote_manifest else {
+        return "needs a signature-verified manifest (run Check for updates first)".into();
+    };
+    let Some(entry) = manifest.entry(app_id) else {
+        return "not offered by the verified manifest".into();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for dep in &entry.depends_on {
+        parts.push(match &dep.min_version {
+            Some(min) => format!("requires {} v{min}+", dep.app_id),
+            None => format!("requires {}", dep.app_id),
+        });
+    }
+    for rel in &entry.range_relations {
+        parts.push(rel.label());
+    }
+    for conflict in &entry.conflicts_with {
+        parts.push(format!("conflicts with {conflict}"));
+    }
+    if parts.is_empty() {
+        return "none signed by the publisher".into();
+    }
+    let installed: Vec<(String, Version)> = app
+        .state
+        .installed
+        .iter()
+        .map(|(id, v)| (id.clone(), v.clone()))
+        .collect();
+    let blockers = signed_install_blockers(entry, &installed);
+    if blockers.is_empty() {
+        format!("{}; install gate clear", parts.join("; "))
+    } else {
+        format!("{}; blocked: {}", parts.join("; "), blockers[0])
     }
 }
 
@@ -4145,7 +4585,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         cx + cw - 252.0,
         header.origin.y + header.size.height + 16.0,
         252.0,
-        330.0,
+        430.0,
     );
     if facts.origin.y + facts.size.height < h - status_h() {
         p.rounded_rect(facts, 10.0, theme.dialog_card());
@@ -4177,6 +4617,22 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
             theme.text_faint,
         );
         for line in text.wrap(&offline_bundle_detail(app, &entry.id), 12.5, 220.0, 4) {
+            fy += 16.0;
+            text.draw(p, &line, facts.origin.x + 16.0, fy, 12.5, theme.text);
+        }
+        // Leap-19: signed relations row (depends/conflicts/
+        // ranged, verified-manifest pinned or honestly
+        // unavailable; required ranges gate install).
+        fy += 24.0;
+        text.draw(
+            p,
+            "Signed relations",
+            facts.origin.x + 16.0,
+            fy,
+            11.5,
+            theme.text_faint,
+        );
+        for line in text.wrap(&signed_relations_detail(app, &entry.id), 12.5, 220.0, 5) {
             fy += 16.0;
             text.draw(p, &line, facts.origin.x + 16.0, fy, 12.5, theme.text);
         }
@@ -4217,6 +4673,9 @@ Usage:
   crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
+  crabby-store --export-state --out <file> [--home <dir>]
+  crabby-store --import-state <file> [--policy replace|merge-newer|policy-only]
+               [--apply] [--home <dir>]  (preview unless --apply)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -4250,6 +4709,9 @@ Usage:
   crabby-store --resolve-install --request <app-id> ...
                [--depends <app>:<dependency>[@<min-version>] ...]
                [--conflicts <app>:<other-app> ...]
+               [--range-depends <app>:<dependency>:<required|recommended|optional>:<range> ...]
+               [--opt-in <app-id> ...] [--no-recommended]
+               [--budget-bytes <n>]
                [--manifest-file <signed manifest> --pubkey <64 hex>]
                [--installed <app-id>=<version> ...]
                [--free-disk-bytes <n>]
@@ -4258,14 +4720,66 @@ Usage:
                signed depends/conflicts lines only from the
                signature-verified manifest (Leap-8),
                --depends/--conflicts may add or tighten but
-               never weaken signed relations; plan only,
-               exits nonzero when blocked)
+               never weaken signed relations; Leap-20 signed
+               ranged relations also apply: required ranges
+               pull/block, recommended included when clean
+               (skipped named), optional only with --opt-in,
+               --budget-bytes drops optional then
+               recommended; plan only, exits nonzero when
+               blocked)
+  crabby-store --uninstall-plan --request <app-id> ...
+               [--cascade-dependents] [--remove-orphans]
+               [--depends <app>:<dependency>[@<min-version>] ...]
+               [--range-depends <app>:<dependency>:<kind>:<range> ...]
+               [--manifest-file <signed manifest> --pubkey <64 hex>]
+               [--installed <app-id>=<version> ...]
+               (Leap-22 dependency-aware removal plan,
+               dependents first; installed dependents block
+               unless --cascade-dependents, orphaned
+               dependencies are named and only removed with
+               --remove-orphans, recommended/optional losses
+               warn; signed relations from the verified
+               manifest always apply; plan only, exits
+               nonzero when blocked)
+  crabby-store --uninstall-execute --request <app-id> ...
+               [--cascade-dependents] [--remove-orphans]
+               [--depends ...] [--range-depends ...]
+               [--manifest-file <signed manifest> --pubkey <64 hex>]
+               [--home <dir>]
+               (Leap-23: execute the batch on disk —
+               journaled, dependents first, artifacts +
+               records removed, state saved once; unknown
+               files/symlinks refuse the whole batch;
+               superseded/staged copies kept for library
+               reclaim)
+  crabby-store --recover-uninstalls [--home <dir>]
+               (roll a pending uninstall journal forward;
+               refuses, journal kept, on version drift)
+  crabby-store --install-batch-execute --request <app-id> ...
+               --manifest-file <signed manifest> --pubkey <64 hex>
+               --artifact <app-id>=<local-file> ...
+               [--depends ...] [--range-depends ...]
+               [--opt-in <app-id> ...] [--no-recommended]
+               [--budget-bytes <n>] [--home <dir>]
+               (Leap-24: execute the unified resolution batch
+               on disk from local artifact files — whole batch
+               preflighted against the signed entries, journaled,
+               dependencies first, state saved once; a bad or
+               missing artifact refuses everything)
+  crabby-store --recover-install-batch [--home <dir>]
+               (roll a pending install batch journal forward
+               when every artifact landed verified, otherwise
+               roll the unrecorded items back; refuses, journal
+               kept, on version drift)
   crabby-store --offline-bundle --request <app-id> ...
                --manifest-file <signed manifest> --pubkey <64 hex>
                [--depends <app>:<dependency>[@<min-version>] ...]
                [--conflicts <app>:<other-app> ...]
                [--installed <app-id>=<version> ...]
                [--purpose fresh|update] [--volume-bytes <n>]
+               [--range-depends <app>:<dependency>:<kind>:<range> ...]
+               [--opt-in <app-id> ...] [--no-recommended]
+               [--budget-bytes <n>]
                [--max-manifest-age-days <n>]
                [--target-free-bytes <n>] [--now <epoch>]
                [--present <app>:<version>:<bytes>:<sha256hex> ...]
@@ -4340,6 +4854,7 @@ fn demo_manifest() -> Manifest {
             revoked: Vec::new(),
             depends_on: Vec::new(),
             conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
         }],
     }
 }
@@ -4680,6 +5195,82 @@ fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
     Ok(rows)
 }
 
+/// Leap-20 `--range-depends app:dep:kind:range` specs plus
+/// the optional-inclusion policy flags shared by
+/// `--resolve-install` and `--offline-bundle`. The range is
+/// the rest of the spec (it may carry spaces/`||`, never a
+/// leading `:`); it is validated by parsing here so a typo
+/// fails before any planning.
+fn parse_ranged_specs(args: &[String]) -> Result<(Vec<RangedRelation>, OptionalPolicy), String> {
+    fn id_ok(id: &str) -> bool {
+        !id.is_empty() && id.chars().count() <= 128 && !id.chars().any(char::is_control)
+    }
+    let mut ranged: Vec<RangedRelation> = Vec::new();
+    let mut policy = OptionalPolicy::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--range-depends" => {
+                let spec = args
+                    .get(i + 1)
+                    .ok_or("--range-depends needs <app>:<dependency>:<kind>:<range>")?;
+                let mut parts = spec.splitn(4, ':');
+                let (app, dep, kind, range) = (
+                    parts.next().unwrap_or_default(),
+                    parts.next().unwrap_or_default(),
+                    parts.next().unwrap_or_default(),
+                    parts.next().unwrap_or_default(),
+                );
+                let kind = RelationKind::from_token(kind).ok_or_else(|| {
+                    format!(
+                        "bad kind in --range-depends {spec:?} (want required|recommended|optional)"
+                    )
+                })?;
+                if !id_ok(app) || !id_ok(dep) || VersionRange::parse(range).is_none() {
+                    return Err(format!(
+                        "bad --range-depends {spec:?} (want app:dependency:kind:range, e.g. app:lib:required:^1.0.0)"
+                    ));
+                }
+                ranged.push(RangedRelation {
+                    app_id: app.to_string(),
+                    dependency: dep.to_string(),
+                    kind,
+                    range: range.to_string(),
+                });
+                i += 1;
+            }
+            "--opt-in" => {
+                let id = args.get(i + 1).ok_or("--opt-in needs an app id")?;
+                if !id_ok(id) {
+                    return Err(format!("bad --opt-in app id {id:?}"));
+                }
+                policy.opt_in.insert(id.clone());
+                i += 1;
+            }
+            "--no-recommended" => policy.include_recommended = false,
+            "--budget-bytes" => {
+                let v = args.get(i + 1).ok_or("--budget-bytes needs a byte count")?;
+                policy.max_download_bytes = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("--budget-bytes needs a byte count, got {v:?}"))?,
+                );
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok((ranged, policy))
+}
+
+/// Skipped recommended/optional lines for a full plan.
+fn format_skipped(skipped: &[SkippedApp]) -> Vec<String> {
+    skipped
+        .iter()
+        .map(|s| format!("skipped: {} {} ({})", s.kind.label(), s.app_id, s.reason))
+        .collect()
+}
+
 /// Human lines for a `--resolve-install` plan.
 fn format_resolution_plan(plan: &ResolutionPlan, free_disk_bytes: Option<u64>) -> Vec<String> {
     let mut lines = Vec::new();
@@ -4810,6 +5401,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
             "--purpose",
             "--max-manifest-age-days",
             "--target-free-bytes",
+            "--budget-bytes",
         ] {
             if args.iter().filter(|a| *a == flag).count() > 1 {
                 return Err(format!("{flag} given more than once"));
@@ -4882,6 +5474,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
             cli_channel_gate(args, &manifest)?;
             let caller_relations = parse_relation_specs(args)?;
             let relations = merge_relations(&relations_from_manifest(&manifest), &caller_relations);
+            let (caller_ranged, optional_policy) = parse_ranged_specs(args)?;
+            let ranged =
+                merge_ranged_relations(&ranged_relations_from_manifest(&manifest), &caller_ranged);
             let parse_u64 = |flag: &str| -> Result<Option<u64>, String> {
                 match arg_value(args, flag) {
                     Some(v) => v
@@ -4914,13 +5509,15 @@ fn run_cli(args: &[String]) -> Option<i32> {
             };
             let generated_unix =
                 generated_at_epoch(&manifest.generated_at).and_then(|t| u64::try_from(t).ok());
-            let plan = plan_offline_bundle(
+            let plan = plan_offline_bundle_ranged(
                 &requested,
                 &relations,
+                &ranged,
                 &manifest.entries,
                 &installed_set(args)?,
                 generated_unix,
                 &policy,
+                &optional_policy,
                 now.max(0) as u64,
             )?;
             for line in format_offline_bundle(&plan) {
@@ -4947,6 +5544,195 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 if !report.complete {
                     return Err("bundle contents do not exactly match the plan".into());
                 }
+            }
+            return Ok(());
+        }
+        if has("--uninstall-plan") || has("--uninstall-execute") {
+            // Leap-22: dependency-aware removal plan. Signed
+            // relations from the verified manifest (when
+            // given) always apply; caller --depends/
+            // --range-depends may add/tighten. Plan only:
+            // removes nothing, exits nonzero when blocked.
+            let mut requested: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                if args[i] == "--request" {
+                    let id = args.get(i + 1).ok_or("--request needs an app id")?;
+                    if id.is_empty() || id.chars().count() > 128 {
+                        return Err(format!("bad --request app id {id:?}"));
+                    }
+                    requested.push(id.clone());
+                    i += 1;
+                }
+                i += 1;
+            }
+            if requested.is_empty() {
+                return Err("--uninstall-plan needs at least one --request <app-id>".into());
+            }
+            let caller_relations = parse_relation_specs(args)?;
+            let manifest = match arg_value(args, "--manifest-file") {
+                Some(path) => Some(
+                    load_signed_manifest_file(std::path::Path::new(path), &cli_pubkey(args)?)
+                        .map_err(|e| e.to_string())?,
+                ),
+                None => None,
+            };
+            if manifest.is_none() {
+                println!(
+                    "no signed manifest given: signed relations are unknown, only caller --depends/--range-depends apply"
+                );
+            }
+            let relations = merge_relations(
+                &manifest
+                    .as_ref()
+                    .map(relations_from_manifest)
+                    .unwrap_or_default(),
+                &caller_relations,
+            );
+            let (caller_ranged, _) = parse_ranged_specs(args)?;
+            let ranged = merge_ranged_relations(
+                &manifest
+                    .as_ref()
+                    .map(ranged_relations_from_manifest)
+                    .unwrap_or_default(),
+                &caller_ranged,
+            );
+            let policy = UninstallPolicy {
+                cascade_dependents: has("--cascade-dependents"),
+                remove_orphans: has("--remove-orphans"),
+            };
+            if has("--uninstall-execute") {
+                // Leap-23 on-disk execution: the executor
+                // re-plans from the persisted state at --home,
+                // journals, removes dependents-first, saves
+                // state once. Caller --installed overrides are
+                // refused: execution acts on real records only.
+                if has("--installed") {
+                    return Err(
+                        "--uninstall-execute acts on persisted state; --installed overrides are plan-only"
+                            .into(),
+                    );
+                }
+                let home = arg_value(args, "--home")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(store_home);
+                let report = execute_uninstall_batch(
+                    &home,
+                    &requested,
+                    &relations,
+                    &ranged,
+                    &policy,
+                    now_unix(),
+                )?;
+                print!("{}", report.report_text());
+                return Ok(());
+            }
+            let plan = plan_uninstall(
+                &requested,
+                &installed_set(args)?,
+                &relations,
+                &ranged,
+                &policy,
+            );
+            print!("{}", plan.report_text());
+            println!("plan only: nothing was removed");
+            if !plan.can_proceed() {
+                return Err(format!("uninstall blocked: {}", plan.summary()));
+            }
+            return Ok(());
+        }
+        if has("--recover-uninstalls") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let report = recover_uninstalls(&home, now_unix())?;
+            if report.removed.is_empty() {
+                println!("uninstall recovery: no pending journal");
+            } else {
+                print!("{}", report.report_text());
+            }
+            return Ok(());
+        }
+        if has("--install-batch-execute") {
+            // Leap-24 on-disk batch install: signed manifest
+            // required (artifacts pinned from it), local
+            // artifact files only, persisted state is the
+            // installed set. Caller --installed refused.
+            if has("--installed") {
+                return Err(
+                    "--install-batch-execute acts on persisted state; --installed overrides are plan-only"
+                        .into(),
+                );
+            }
+            let mut requested: Vec<String> = Vec::new();
+            let mut artifacts: Vec<(String, std::path::PathBuf)> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--request" => {
+                        let id = args.get(i + 1).ok_or("--request needs an app id")?;
+                        if id.is_empty() || id.chars().count() > 128 {
+                            return Err(format!("bad --request app id {id:?}"));
+                        }
+                        requested.push(id.clone());
+                        i += 1;
+                    }
+                    "--artifact" => {
+                        let spec = args.get(i + 1).ok_or("--artifact needs <app-id>=<path>")?;
+                        let (app, path) = spec
+                            .split_once('=')
+                            .ok_or_else(|| format!("bad --artifact {spec:?} (want app-id=path)"))?;
+                        if app.is_empty() || path.is_empty() {
+                            return Err(format!("bad --artifact {spec:?} (want app-id=path)"));
+                        }
+                        artifacts.push((app.to_string(), std::path::PathBuf::from(path)));
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if requested.is_empty() {
+                return Err("--install-batch-execute needs at least one --request <app-id>".into());
+            }
+            let manifest_path = arg_value(args, "--manifest-file").ok_or(
+                "--install-batch-execute needs --manifest-file <signed manifest> --pubkey <64 hex>",
+            )?;
+            let manifest =
+                load_signed_manifest_file(std::path::Path::new(manifest_path), &cli_pubkey(args)?)
+                    .map_err(|e| e.to_string())?;
+            cli_manifest_freshness(&manifest)?;
+            cli_channel_gate(args, &manifest)?;
+            let caller_relations = parse_relation_specs(args)?;
+            let relations = merge_relations(&relations_from_manifest(&manifest), &caller_relations);
+            let (caller_ranged, optional_policy) = parse_ranged_specs(args)?;
+            let ranged =
+                merge_ranged_relations(&ranged_relations_from_manifest(&manifest), &caller_ranged);
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let report = execute_install_batch(
+                &home,
+                &requested,
+                &manifest,
+                &relations,
+                &ranged,
+                &optional_policy,
+                &artifacts,
+                now_unix(),
+            )?;
+            print!("{}", report.report_text());
+            return Ok(());
+        }
+        if has("--recover-install-batch") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let report = recover_install_batch(&home, now_unix())?;
+            if !report.recovered {
+                println!("install batch recovery: no pending journal");
+            } else {
+                print!("{}", report.report_text());
             }
             return Ok(());
         }
@@ -5002,6 +5788,18 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 );
             }
             let relations = merge_relations(&signed_relations, &caller_relations);
+            let (caller_ranged, optional_policy) = parse_ranged_specs(args)?;
+            let signed_ranged = manifest
+                .as_ref()
+                .map(ranged_relations_from_manifest)
+                .unwrap_or_default();
+            if !signed_ranged.is_empty() {
+                println!(
+                    "signed ranged relations from verified manifest: {}",
+                    signed_ranged.len()
+                );
+            }
+            let ranged = merge_ranged_relations(&signed_ranged, &caller_ranged);
             let offered: Vec<ManifestEntry> = manifest
                 .as_ref()
                 .map(|m| m.entries.clone())
@@ -5014,8 +5812,19 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 ),
                 None => None,
             };
-            let plan = resolve_install(&requested, &relations, &offered, &installed);
-            for line in format_resolution_plan(&plan, free_disk) {
+            let full = resolve_install_full(
+                &requested,
+                &relations,
+                &ranged,
+                &offered,
+                &installed,
+                &optional_policy,
+            );
+            let plan = &full.plan;
+            for line in format_resolution_plan(plan, free_disk) {
+                println!("{line}");
+            }
+            for line in format_skipped(&full.skipped) {
                 println!("{line}");
             }
             if !plan.can_proceed() {
@@ -5108,6 +5917,62 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let plan = policy.plan_queue(&pending, &conditions, now, offset as i32, throughput);
             for line in format_queue_plan(&policy, &plan) {
                 println!("{line}");
+            }
+            return Ok(());
+        }
+
+        if has("--export-state") || has("--import-state") {
+            // Portability bundle (portability.rs): export is
+            // read-only; import previews by default and only
+            // persists with an explicit --apply.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let state = load_state(&home)?.unwrap_or_default();
+            if has("--export-state") {
+                let out = arg_value(args, "--out").ok_or("--export-state needs --out <file>")?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                std::fs::write(out, export_state(&state, now))
+                    .map_err(|e| format!("writing {out}: {e}"))?;
+                println!(
+                    "exported store state to {out} ({} installed, channel {}; device id not exported)",
+                    state.installed.len(),
+                    state.channel.name()
+                );
+                return Ok(());
+            }
+            let file =
+                arg_value(args, "--import-state").ok_or("--import-state needs a bundle file")?;
+            let text = std::fs::read_to_string(file).map_err(|e| format!("reading {file}: {e}"))?;
+            let bundle = parse_bundle(&text)?;
+            let policy = match arg_value(args, "--policy") {
+                Some(name) => ImportPolicy::parse(name)
+                    .ok_or("--policy must be replace|merge-newer|policy-only")?,
+                None => ImportPolicy::MergeNewer,
+            };
+            let preview = preview_import(&state, &bundle, policy);
+            println!("import preview ({}): {}", policy.name(), preview.summary());
+            for (id, v) in &preview.installed_added {
+                println!("  add installed {id} {}", v.raw);
+            }
+            for (id, from, to) in &preview.installed_changed {
+                println!("  change installed {id} {} -> {}", from.raw, to.raw);
+            }
+            for id in &preview.installed_removed {
+                println!("  remove installed record {id}");
+            }
+            for warning in &preview.warnings {
+                println!("  note: {warning}");
+            }
+            if has("--apply") {
+                let merged = apply_import(&state, &bundle, policy);
+                save_state(&home, &merged)?;
+                println!("import applied and saved");
+            } else {
+                println!("preview only; re-run with --apply to persist");
             }
             return Ok(());
         }
@@ -5211,7 +6076,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let installed = installed_set(args)?;
-            let (manifest, offers, freshness) = check_remote_updates_gated(
+            let report = check_remote_updates_gated_report(
                 &client,
                 &config,
                 &installed,
@@ -5221,6 +6086,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 now,
             )
             .map_err(|e| e.to_string())?;
+            println!("source: {}", report.source_label());
+            let (manifest, offers, freshness) = (report.manifest, report.offers, report.freshness);
             if manifest.effective_rollout_percent() < 100 {
                 // Stable bucket for the wave; persisted with the
                 // accepted-manifest clock below, never transmitted.
@@ -5656,7 +6523,14 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--apply-delta",
         "--audit-library",
         "--recover-installs",
+        "--uninstall-plan",
+        "--uninstall-execute",
+        "--recover-uninstalls",
+        "--install-batch-execute",
+        "--recover-install-batch",
         "--history",
+        "--export-state",
+        "--import-state",
         "--plan-updates",
         "--resolve-install",
         "--offline-bundle",
@@ -6065,6 +6939,87 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn leap25_gui_recovers_batch_journals_at_startup() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-gui-batch-recovery-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = |s: &str| Version::parse(s).unwrap();
+        // Interrupted uninstall batch: record + artifact still
+        // present, journal pending. Startup finishes it.
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        save_state(&dir, &state).unwrap();
+        let artifact_dir = dir.join("install/com.crabbyfiles.files/0.1.3");
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        std::fs::write(artifact_dir.join("artifact.bin"), b"bytes").unwrap();
+        let txn = UninstallTxn {
+            started_unix: 200,
+            removals: vec![("com.crabbyfiles.files".into(), v("0.1.3"))],
+        };
+        std::fs::write(uninstall_txn_path(&dir), txn.encode()).unwrap();
+        let app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        assert!(app.status.contains("uninstall recovery"), "{}", app.status);
+        assert!(app.persisted);
+        assert_eq!(
+            app.store.state("com.crabbyfiles.files"),
+            InstallState::NotInstalled
+        );
+        assert!(!uninstall_txn_path(&dir).exists());
+        assert!(load_state(&dir).unwrap().unwrap().installed.is_empty());
+
+        // Interrupted install batch, item already recorded:
+        // startup rolls forward (journal cleared, state kept).
+        let bytes: &[u8] = b"files-bytes";
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.4"), 300);
+        save_state(&dir, &state).unwrap();
+        let artifact_dir = dir.join("install/com.crabbyfiles.files/0.1.4");
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        std::fs::write(artifact_dir.join("artifact.bin"), bytes).unwrap();
+        let txn = InstallBatchTxn {
+            started_unix: 400,
+            items: vec![BatchInstallItem {
+                app_id: "com.crabbyfiles.files".into(),
+                from_version: None,
+                to_version: v("0.1.4"),
+                sha256_hex: hex_encode(&foundation::crypto::sha256(bytes)),
+                size_bytes: bytes.len() as u64,
+            }],
+        };
+        std::fs::write(install_batch_txn_path(&dir), txn.encode()).unwrap();
+        let app = App::with_home(suite::theme_for(ThemeKind::Dark), dir.clone());
+        assert!(
+            app.status.contains("install batch recovery"),
+            "{}",
+            app.status
+        );
+        assert_eq!(
+            app.store
+                .state("com.crabbyfiles.files")
+                .installed_version()
+                .map(|x| x.raw.as_str()),
+            Some("0.1.4")
+        );
+        assert!(!install_batch_txn_path(&dir).exists());
+
+        // Two pending journals: recover none, keep both, say so.
+        std::fs::write(install_batch_txn_path(&dir), txn.encode()).unwrap();
+        std::fs::write(uninstall_txn_path(&dir), "pending\n").unwrap();
+        let app = App::with_home(suite::theme_for(ThemeKind::Glass), dir.clone());
+        assert!(
+            app.status.contains("multiple pending journals"),
+            "{}",
+            app.status
+        );
+        assert!(install_batch_txn_path(&dir).exists());
+        assert!(uninstall_txn_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn update_policy_actions_persist_and_gate_offers() {
         let dir = std::env::temp_dir().join(format!("crabby-store-policy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6380,6 +7335,7 @@ mod gui_wiring_tests {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
         });
         app
@@ -6691,6 +7647,7 @@ mod gui_wiring_tests {
             revoked: Vec::new(),
             depends_on: Vec::new(),
             conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
         };
         for (version, bytes) in [("0.1.3", &b"old"[..]), ("0.1.4", &b"new!"[..])] {
             let e = mk(version, bytes);
@@ -7071,6 +8028,49 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn library_portability_export_preview_apply_gui() {
+        let (mut app, dir) = a11y_app("portability");
+        app.view = View::Library;
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        for id in ["portability-export", "portability-import", "portability-apply"] {
+            assert!(ids.contains(&id), "{id} in {ids:?}");
+        }
+        // Apply without a preview refuses.
+        app.activate("portability-apply");
+        assert!(app.status.contains("Preview an import first"), "{}", app.status);
+        // Export writes the bundle; a second export never overwrites.
+        app.activate("portability-export");
+        assert!(app.bundle_path().exists(), "{}", app.status);
+        app.activate("portability-export");
+        assert!(dir.join("store-state-bundle-1.txt").exists(), "{}", app.status);
+        // Preview of our own bundle is a no-op and does not arm apply.
+        app.activate("portability-import");
+        assert!(!app.import_armed, "{}", app.status);
+        assert!(app.status.contains("nothing to change"), "{}", app.status);
+        // A bundle naming an installed app previews, arms, applies.
+        let mut other = app.state.clone();
+        other.installed.insert(
+            "com.crabbyfiles.files".into(),
+            Version::parse("9.9.9").unwrap(),
+        );
+        std::fs::write(app.bundle_path(), export_state(&other, now_unix())).unwrap();
+        app.activate("portability-import");
+        assert!(app.import_armed, "{}", app.status);
+        app.activate("portability-apply");
+        assert!(!app.import_armed);
+        assert_eq!(
+            app.state.installed.get("com.crabbyfiles.files").map(|v| v.raw.as_str()),
+            Some("9.9.9"),
+            "{}",
+            app.status
+        );
+        let saved = load_state(&dir).unwrap().expect("state saved");
+        assert!(saved.installed.contains_key("com.crabbyfiles.files"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn catalog_scrolls_and_category_filters() {
         let (mut app, _home) = a11y_app("scroll");
         // Whole catalog does not fit one screen; layout windows it
@@ -7140,6 +8140,30 @@ mod gui_wiring_tests {
         assert!(lines.iter().any(|l| l.starts_with("blocked:")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("plan only")), "{lines:?}");
         assert!(HELP.contains("--resolve-install"));
+        assert!(HELP.contains("--range-depends"));
+        let args: Vec<String> = [
+            "--range-depends",
+            "app:lib:required:^1.0.0",
+            "--opt-in",
+            "themes",
+            "--budget-bytes",
+            "1000",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (ranged, policy) = parse_ranged_specs(&args).unwrap();
+        assert_eq!(ranged.len(), 1);
+        assert_eq!(ranged[0].kind, RelationKind::Required);
+        assert!(policy.opt_in.contains("themes"));
+        assert_eq!(policy.max_download_bytes, Some(1000));
+        assert!(
+            parse_ranged_specs(&["--range-depends".into(), "app:lib:wanted:*".into()]).is_err()
+        );
+        assert!(
+            parse_ranged_specs(&["--range-depends".into(), "app:lib:required:bogus!!".into()])
+                .is_err()
+        );
     }
 
     #[test]
@@ -7173,6 +8197,7 @@ mod gui_wiring_tests {
                 revoked: Vec::new(),
                 depends_on: Vec::new(),
                 conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
             }],
             &[],
             Some(1_800_000_000 - 86_400),
@@ -7204,5 +8229,91 @@ mod gui_wiring_tests {
             "{}",
             offline_bundle_detail(&app, "com.example.app")
         );
+    }
+
+    #[test]
+    fn gui_recovers_interrupted_install_and_refuses_pending_journal() {
+        let dir = std::env::temp_dir().join(format!("crabby-store-gui-txn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = |s: &str| Version::parse(s).unwrap();
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        save_state(&dir, &state).unwrap();
+        // Crash after the verified artifact landed, before the
+        // state save: journal + artifact, state still 0.1.3.
+        let bytes = b"new-bytes";
+        begin_install(
+            &dir,
+            &InstallTxn {
+                app_id: "com.crabbyfiles.files".into(),
+                from_version: Some(v("0.1.3")),
+                to_version: v("0.1.4"),
+                sha256_hex: hex_encode(&foundation::crypto::sha256(bytes)),
+                size_bytes: bytes.len() as u64,
+                started_unix: 200,
+            },
+        )
+        .unwrap();
+        let artifact_dir = dir.join("install/com.crabbyfiles.files/0.1.4");
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        std::fs::write(artifact_dir.join("artifact.bin"), bytes).unwrap();
+        // GUI load recovers: rolls forward, records, clears.
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        assert!(
+            app.status.contains("recovered interrupted install"),
+            "{}",
+            app.status
+        );
+        assert_eq!(
+            app.store
+                .state("com.crabbyfiles.files")
+                .installed_version()
+                .map(|x| x.raw.as_str()),
+            Some("0.1.4")
+        );
+        assert_eq!(
+            load_state(&dir).unwrap().unwrap().installed["com.crabbyfiles.files"],
+            v("0.1.4")
+        );
+        assert!(pending_txn(&dir).unwrap().is_none());
+        // A pending (unresolved) journal refuses a new verified
+        // install at begin time; nothing downloads.
+        begin_install(
+            &dir,
+            &InstallTxn {
+                app_id: "com.crabbyfiles.files".into(),
+                from_version: Some(v("0.1.4")),
+                to_version: v("0.1.5"),
+                sha256_hex: hex_encode(&foundation::crypto::sha256(b"next")),
+                size_bytes: 4,
+                started_unix: 300,
+            },
+        )
+        .unwrap();
+        let entry = ManifestEntry {
+            app_id: "com.crabbyfiles.files".into(),
+            version: v("0.1.6"),
+            size_bytes: 4,
+            sha256_hex: hex_encode(&foundation::crypto::sha256(b"next")),
+            url: "https://example.invalid/files.bin".into(),
+            release_notes: String::new(),
+            deltas: Vec::new(),
+            security_floor: None,
+            revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
+        };
+        assert!(!app.start_verified_download(entry, DownloadKind::Install));
+        assert!(app.status.contains("already pending"), "{}", app.status);
+        assert!(app.real_downloading.is_empty());
+        assert!(pending_txn(&dir).unwrap().is_some(), "journal preserved");
+        // Abort path used on failure/cancel clears it (nothing
+        // landed for 0.1.5).
+        let note = app.abort_or_recover("com.crabbyfiles.files", Some(&v("0.1.5")));
+        assert!(note.is_empty(), "{note}");
+        assert!(pending_txn(&dir).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

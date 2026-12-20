@@ -740,7 +740,10 @@ struct CalDavForm {
     server_url: String,
     username: String,
     password: String,
-    /// 0 = server, 1 = username, 2 = password.
+    /// Leap-19 HTTP auth mode (Auto/Basic/Digest/Bearer).
+    auth_mode: DavAuthMode,
+    /// 0 = server, 1 = username, 3 = password/token
+    /// (2 = auth mode and 4 = local calendar are cyclers).
     field: usize,
     local_calendar_idx: usize,
 }
@@ -758,8 +761,18 @@ struct CalendarForm {
     confirm_delete: bool,
 }
 
+/// Scheduling-assistant dialog state: the tested
+/// `SchedulingAssistantModel` plus the event form to return
+/// to (Apply writes the chosen slot back into it).
+struct SchedulingForm {
+    model: SchedulingAssistantModel,
+    return_form: Box<NewEventForm>,
+    window_days: i64,
+}
+
 enum Dialog {
     New(Box<NewEventForm>),
+    Scheduling(Box<SchedulingForm>),
     Calendar(Box<CalendarForm>),
     Detail {
         event_id: String,
@@ -788,16 +801,26 @@ struct App {
     /// Reminders currently shown in the banner (first is live).
     due_reminders: Vec<ReminderDue>,
     caldav_session: SyncSession,
-    /// Session-only CalDAV password (never persisted).
+    /// Session-only CalDAV password / pasted Bearer token
+    /// (never persisted). Empty in Bearer mode means mint
+    /// from the shared OAuth vault instead.
     caldav_password: String,
+    /// Shared OAuth vault for CalDAV Bearer minting
+    /// (Leap-20); travels to the sync worker and back so
+    /// the cached token and rotation state survive.
+    caldav_oauth_vault: Option<CalendarOAuthVault>,
     sync_rx: Option<
         std::sync::mpsc::Receiver<(
             CalendarStore,
             StoreMeta,
             SyncSession,
+            Option<CalendarOAuthVault>,
             Result<String, String>,
         )>,
     >,
+    /// Leap-22: event id whose Microsoft delete is armed
+    /// (first Delete click); the second click confirms.
+    graph_delete_armed: Option<String>,
     /// Semantic hit registry rebuilt each draw: the single
     /// source for pointer, keyboard and AT (issue #9).
     hits: suite::Hits,
@@ -900,6 +923,23 @@ impl App {
     }
 
     fn sync_label(&self) -> String {
+        let base = self.sync_label_base();
+        // Persisted tentative holds stay visible in the
+        // sidebar/header status instead of silently blocking
+        // scheduling searches.
+        let active = self.meta.holds.active_count() + self.meta.holds.confirmed_count();
+        if active == 0 {
+            base
+        } else {
+            format!(
+                "{base} · {}",
+                self.locale
+                    .fill(self.locale.tentative_holds_template, &[&active.to_string()])
+            )
+        }
+    }
+
+    fn sync_label_base(&self) -> String {
         if self.is_syncing() {
             return self.locale.caldav_syncing.into();
         }
@@ -910,7 +950,11 @@ impl App {
                 .fill(self.locale.caldav_error_template, &[&c.last_error]),
             Some(c) => match c.last_sync_unix {
                 Some(t) => self.locale.fill(
-                    self.locale.caldav_synced_template,
+                    if self.is_graph_account() {
+                        self.locale.graph_synced_template
+                    } else {
+                        self.locale.caldav_synced_template
+                    },
                     &[
                         if c.calendar_name.is_empty() {
                             self.locale.calendar_lower
@@ -920,7 +964,13 @@ impl App {
                         &DateTime::from_epoch_seconds_utc(t).time.hhmm(),
                     ],
                 ),
-                None => self.locale.caldav_not_synced.into(),
+                None => {
+                    if self.is_graph_account() {
+                        self.locale.graph_not_synced.into()
+                    } else {
+                        self.locale.caldav_not_synced.into()
+                    }
+                }
             },
         }
     }
@@ -1157,22 +1207,24 @@ impl App {
     }
 
     fn open_caldav(&mut self) {
-        let (server_url, username, local_calendar_idx) = match &self.meta.caldav {
+        let (server_url, username, auth_mode, local_calendar_idx) = match &self.meta.caldav {
             Some(c) => (
                 c.server_url.clone(),
                 c.username.clone(),
+                DavAuthMode::parse(&c.auth_mode),
                 self.store
                     .calendars
                     .iter()
                     .position(|cal| cal.id == c.local_calendar_id)
                     .unwrap_or(0),
             ),
-            None => (String::new(), String::new(), 0),
+            None => (String::new(), String::new(), DavAuthMode::Auto, 0),
         };
         self.dialog = Some(Dialog::CalDav(CalDavForm {
             server_url,
             username,
             password: self.caldav_password.clone(),
+            auth_mode,
             field: 0,
             local_calendar_idx,
         }));
@@ -1231,6 +1283,46 @@ impl App {
             } else {
                 String::new()
             },
+            auth_mode: form.auth_mode.as_str().to_string(),
+            // Graph delta cursor + pending writes survive a
+            // config re-save for the same account; changing
+            // account drops both (they name the old account's
+            // calendar and events).
+            graph_account: if same_account {
+                previous.graph_account
+            } else {
+                String::new()
+            },
+            graph_calendar_id: if same_account {
+                previous.graph_calendar_id
+            } else {
+                String::new()
+            },
+            graph_local_calendar_id: if same_account {
+                previous.graph_local_calendar_id
+            } else {
+                String::new()
+            },
+            graph_delta_link: if same_account {
+                previous.graph_delta_link
+            } else {
+                String::new()
+            },
+            graph_window_start_unix: if same_account {
+                previous.graph_window_start_unix
+            } else {
+                0
+            },
+            graph_window_end_unix: if same_account {
+                previous.graph_window_end_unix
+            } else {
+                0
+            },
+            graph_pending_writes: if same_account {
+                previous.graph_pending_writes
+            } else {
+                String::new()
+            },
         });
         if !same_account {
             self.caldav_session = SyncSession::new();
@@ -1238,6 +1330,152 @@ impl App {
         self.status = self.locale.caldav_saved_status.into();
         self.persist();
         true
+    }
+
+    /// True when the configured account syncs over
+    /// Microsoft Graph (Bearer + Microsoft surface), never
+    /// CalDAV. Shared by the sync round and GUI writes.
+    fn is_graph_account(&self) -> bool {
+        self.meta.caldav.as_ref().is_some_and(|c| {
+            DavAuthMode::parse(&c.auth_mode).secret_is_token()
+                && (c.server_url.contains("graph.microsoft.com")
+                    || calendar_oauth_provider_for_account(&c.username, &c.server_url)
+                        .is_some_and(|p| p.surface() == CalendarSurface::MicrosoftGraph))
+        })
+    }
+
+    fn graph_mapped_calendar_id(&self) -> Option<String> {
+        if !self.is_graph_account() {
+            return None;
+        }
+        self.meta
+            .caldav
+            .as_ref()
+            .map(|c| c.local_calendar_id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.store.calendars.first().map(|c| c.id.clone()))
+    }
+
+    fn graph_pending_count(&self) -> usize {
+        self.meta
+            .caldav
+            .as_ref()
+            .map(|c| {
+                GraphWriteQueue::deserialize(&c.graph_pending_writes)
+                    .0
+                    .len()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Enqueue one GUI write for Microsoft and persist the
+    /// queue. Returns the honest status suffix: queued
+    /// (with count) or queue-full local-only. The write is
+    /// never reported sent here; only a sync round that
+    /// Graph accepts can say that.
+    fn enqueue_graph_write(&mut self, write: GraphPendingWrite) -> String {
+        let Some(caldav) = &mut self.meta.caldav else {
+            return String::new();
+        };
+        let (mut queue, _skipped) = GraphWriteQueue::deserialize(&caldav.graph_pending_writes);
+        let outcome = queue.enqueue(write);
+        caldav.graph_pending_writes = queue.serialize();
+        match outcome {
+            GraphEnqueueOutcome::QueueFull => {
+                format!(" {}", self.locale.graph_queue_full)
+            }
+            GraphEnqueueOutcome::CancelledCreate => String::new(),
+            _ => format!(
+                " {}",
+                self.locale.fill(
+                    self.locale.graph_queued_template,
+                    &[&queue.len().to_string()]
+                )
+            ),
+        }
+    }
+
+    /// After a local save, mirror the edit into the
+    /// Microsoft pending-write queue when the event lives
+    /// in (or just left) the Graph-mapped calendar, then
+    /// attempt a sync round immediately when a token is
+    /// already in hand. Without credentials the edit stays
+    /// honestly queued for the next sync.
+    fn after_event_saved_graph(&mut self, event_id: &str, was_mapped: bool) {
+        let Some(mapped) = self.graph_mapped_calendar_id() else {
+            return;
+        };
+        let Some(event) = self.store.event(event_id).cloned() else {
+            return;
+        };
+        let graph_calendar_id = self
+            .meta
+            .caldav
+            .as_ref()
+            .map(|c| c.graph_calendar_id.clone())
+            .unwrap_or_default();
+        let body = local_event_to_graph_json(&event);
+        let suffix = if let Some(graph_id) = event.id.strip_prefix("graph:") {
+            if event.calendar_id == mapped {
+                self.enqueue_graph_write(GraphPendingWrite::Update {
+                    local_event_id: event.id.clone(),
+                    graph_event_id: graph_id.to_string(),
+                    title: event.title.clone(),
+                    body_json: body,
+                })
+            } else if was_mapped {
+                // Moved out of the Microsoft calendar: delete
+                // it there, keep the local copy under a fresh
+                // local id so delta pruning cannot touch it.
+                let suffix = self.enqueue_graph_write(GraphPendingWrite::Delete {
+                    local_event_id: event.id.clone(),
+                    graph_event_id: graph_id.to_string(),
+                    title: event.title.clone(),
+                });
+                self.next_id += 1;
+                let new_id = format!("crabby-{}@crabby-calendar", self.next_id);
+                if let Some(stored) = self.store.events.iter_mut().find(|e| e.id == event.id) {
+                    stored.id = new_id;
+                }
+                suffix
+            } else {
+                String::new()
+            }
+        } else if event.calendar_id == mapped {
+            let pending_create = self.meta.caldav.as_ref().is_some_and(|c| {
+                GraphWriteQueue::deserialize(&c.graph_pending_writes)
+                    .0
+                    .writes
+                    .iter()
+                    .any(|w| {
+                        matches!(w, GraphPendingWrite::Create { local_event_id, .. } if local_event_id == &event.id)
+                    })
+            });
+            if pending_create {
+                self.enqueue_graph_write(GraphPendingWrite::Update {
+                    local_event_id: event.id.clone(),
+                    graph_event_id: String::new(),
+                    title: event.title.clone(),
+                    body_json: body,
+                })
+            } else {
+                self.enqueue_graph_write(GraphPendingWrite::Create {
+                    local_event_id: event.id.clone(),
+                    graph_calendar_id,
+                    title: event.title.clone(),
+                    body_json: body,
+                })
+            }
+        } else {
+            String::new()
+        };
+        if !suffix.is_empty() {
+            self.status.push_str(&suffix);
+            self.persist();
+            if !self.caldav_password.is_empty() || self.caldav_oauth_vault.is_some() {
+                self.start_caldav_sync();
+            }
+        }
     }
 
     fn start_caldav_sync(&mut self) {
@@ -1250,7 +1488,48 @@ impl App {
             self.status = self.locale.configure_caldav_first.into();
             return;
         }
-        if self.caldav_password.is_empty() {
+        // Bearer with no pasted token: mint from the shared
+        // OAuth vault (Leap-20). The vault is built lazily
+        // from the environment / shared addressing; when
+        // minting is not configured the dialog explains the
+        // two honest options instead of failing mid-sync.
+        let bearer = self
+            .meta
+            .caldav
+            .as_ref()
+            .map(|c| DavAuthMode::parse(&c.auth_mode).secret_is_token())
+            .unwrap_or(false);
+        if bearer && self.caldav_password.is_empty() && self.caldav_oauth_vault.is_none() {
+            let (username, server_url) = self
+                .meta
+                .caldav
+                .as_ref()
+                .map(|c| (c.username.clone(), c.server_url.clone()))
+                .unwrap_or_default();
+            match CalendarOAuthVault::from_shared_for(
+                &CalendarSystemSecretStore::new(),
+                &username,
+                &server_url,
+            ) {
+                Ok(Some(vault)) => self.caldav_oauth_vault = Some(vault),
+                Ok(None) => {
+                    self.open_caldav();
+                    self.status = "Paste an OAuth access token, or sign in in Crabby Mail \
+                                   (mail + calendar, Remember in keychain) so Calendar can \
+                                   mint from the shared OS-keychain sign-in. Env fallback: \
+                                   CRABBY_OAUTH_CLIENT_ID_<PROVIDER> + \
+                                   CRABBY_CALENDAR_OAUTH_REFRESH_TOKEN."
+                        .into();
+                    return;
+                }
+                Err(e) => {
+                    self.open_caldav();
+                    self.status = e;
+                    return;
+                }
+            }
+        }
+        if self.caldav_password.is_empty() && self.caldav_oauth_vault.is_none() {
             self.open_caldav();
             self.status = self.locale.enter_caldav_password.into();
             return;
@@ -1259,6 +1538,15 @@ impl App {
         let mut meta = self.meta.clone();
         let mut session = self.caldav_session.clone();
         let password = self.caldav_password.clone();
+        let mut vault = self.caldav_oauth_vault.take();
+        // Microsoft accounts sync over Graph, never CalDAV
+        // (Microsoft 365 has no CalDAV endpoint).
+        let is_graph = bearer
+            && meta.caldav.as_ref().is_some_and(|c| {
+                c.server_url.contains("graph.microsoft.com")
+                    || calendar_oauth_provider_for_account(&c.username, &c.server_url)
+                        .is_some_and(|p| p.surface() == CalendarSurface::MicrosoftGraph)
+            });
         let locale = self.locale;
         let (tx, rx) = std::sync::mpsc::channel();
         self.sync_rx = Some(rx);
@@ -1268,25 +1556,63 @@ impl App {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let result = match meta.caldav.as_mut() {
-                Some(caldav_meta) => caldav_sync_once(
-                    &HttpsTransport,
-                    &mut store,
-                    caldav_meta,
-                    &mut session,
-                    &password,
-                    now,
-                )
-                .map(|report| {
-                    let mut summary = report.summary();
-                    if !report.warnings.is_empty() {
-                        summary.push_str(&format!("; {}", report.warnings.join("; ")));
-                    }
-                    summary
-                }),
-                None => Err(locale.caldav_not_configured.into()),
+            // Mint before sync when Bearer has no pasted
+            // token; a pasted token still wins (explicit).
+            let mut mint_warning: Option<String> = None;
+            let secret = if password.is_empty() {
+                match vault.as_mut() {
+                    Some(vault) => match vault.mint_persisting(
+                        &CalendarHttpsTokenEndpoint,
+                        &CalendarSystemSecretStore::new(),
+                        now,
+                    ) {
+                        Ok((token, warning)) => {
+                            mint_warning = warning;
+                            Ok(token)
+                        }
+                        Err(e) => Err(e),
+                    },
+                    None => Ok(password.clone()),
+                }
+            } else {
+                Ok(password.clone())
             };
-            let _ = tx.send((store, meta, session, result));
+            let result = if is_graph {
+                match secret {
+                    Err(e) => Err(e),
+                    Ok(token) => {
+                        graph_sync_once(&mut store, &mut meta, &token, now).map(|mut summary| {
+                            if let Some(warning) = &mint_warning {
+                                summary.push_str(&format!("; {warning}"));
+                            }
+                            summary
+                        })
+                    }
+                }
+            } else {
+                match secret {
+                    Err(e) => Err(e),
+                    Ok(secret) => match meta.caldav.as_mut() {
+                        Some(caldav_meta) => caldav_sync_once(
+                            &HttpsTransport,
+                            &mut store,
+                            caldav_meta,
+                            &mut session,
+                            &secret,
+                            now,
+                        )
+                        .map(|report| {
+                            let mut summary = report.summary();
+                            if !report.warnings.is_empty() {
+                                summary.push_str(&format!("; {}", report.warnings.join("; ")));
+                            }
+                            summary
+                        }),
+                        None => Err(locale.caldav_not_configured.into()),
+                    },
+                }
+            };
+            let _ = tx.send((store, meta, session, vault, result));
         });
     }
 
@@ -1295,16 +1621,30 @@ impl App {
             return false;
         };
         match rx.try_recv() {
-            Ok((store, meta, session, result)) => {
+            Ok((store, meta, session, vault, result)) => {
                 self.sync_rx = None;
                 self.store = store;
                 self.meta = meta;
                 self.caldav_session = session;
+                self.caldav_oauth_vault = vault;
+                let mut keychain_note = String::new();
+                if let Some(vault) = self.caldav_oauth_vault.as_mut() {
+                    let keychain = CalendarSystemSecretStore::new();
+                    if vault.grant_revoked() {
+                        if let Ok(true) = vault.forget_in_keychain(&keychain) {
+                            keychain_note = " Shared sign-in removed from the OS keychain.".into();
+                        }
+                    } else if let Err(e) = vault.persist_rotation(&keychain) {
+                        keychain_note = format!(" {e}");
+                    }
+                }
                 self.status = match result {
-                    Ok(summary) => summary,
-                    Err(e) => self
-                        .locale
-                        .fill(self.locale.caldav_sync_failed_template, &[&e]),
+                    Ok(summary) => format!("{summary}{keychain_note}"),
+                    Err(e) => format!(
+                        "{}{keychain_note}",
+                        self.locale
+                            .fill(self.locale.caldav_sync_failed_template, &[&e])
+                    ),
                 };
                 self.persist();
                 true
@@ -1471,6 +1811,16 @@ impl App {
         };
         let date = form.date;
         let editing_id = form.editing_id.clone();
+        // Leap-22: remember whether the edited event lived
+        // in the Microsoft-mapped calendar before this save
+        // (moving it out queues a Graph delete).
+        let was_graph_mapped = editing_id.as_ref().is_some_and(|id| {
+            self.graph_mapped_calendar_id().is_some_and(|mapped| {
+                self.store
+                    .event(id)
+                    .is_some_and(|e| e.calendar_id == mapped)
+            })
+        });
         // Validate the repeat schedule before touching the
         // store; an invalid one keeps the dialog open with the
         // reason in its hint line instead of saving a guess.
@@ -1623,6 +1973,10 @@ impl App {
                 .fill(self.locale.saved_warnings_template, &[&problems.join(", ")])
         };
         self.persist();
+        let saved_id = editing_id
+            .clone()
+            .unwrap_or_else(|| format!("crabby-{}@crabby-calendar", self.next_id));
+        self.after_event_saved_graph(&saved_id, was_graph_mapped);
     }
 
     fn cancel_occurrence_action(&mut self, event_id: &str, occurrence_start: DateTime) {
@@ -1781,7 +2135,7 @@ impl App {
             }
             "caldav:password" => {
                 if let Some(Dialog::CalDav(form)) = &mut self.dialog {
-                    form.field = 2;
+                    form.field = 3;
                 }
                 true
             }
@@ -2112,7 +2466,7 @@ impl App {
             "caldav:password" => {
                 if let Some(Dialog::CalDav(form)) = &mut self.dialog {
                     form.password = text.chars().filter(|c| !c.is_control()).collect();
-                    form.field = 2;
+                    form.field = 3;
                     self.editing = true;
                 }
             }
@@ -2120,7 +2474,95 @@ impl App {
         }
     }
 
+    /// Open the scheduling assistant from the event form:
+    /// organizer busy time comes from the local store plus
+    /// tentative holds; named attendees carry no imported
+    /// free/busy here, so they read as free inside working
+    /// hours — the dialog says so, never invents their time.
+    fn open_scheduling(&mut self) {
+        let Some(Dialog::New(form)) = std::mem::replace(&mut self.dialog, None) else {
+            return;
+        };
+        let window_days = 7;
+        let model = self.build_scheduling_model(
+            form.date,
+            form.duration_minutes,
+            &form.attendees,
+            window_days,
+            false,
+        );
+        self.dialog = Some(Dialog::Scheduling(Box::new(SchedulingForm {
+            model,
+            return_form: form,
+            window_days,
+        })));
+        self.editing = false;
+        self.pending_focus = Some("scheduling:apply".into());
+    }
+
+    fn build_scheduling_model(
+        &self,
+        date: Date,
+        duration_minutes: i64,
+        attendees_text: &str,
+        window_days: i64,
+        include_conflicting: bool,
+    ) -> SchedulingAssistantModel {
+        let start = DateTime::midnight(date);
+        let end = DateTime::midnight(date.add_days(window_days));
+        let mut organizer = availability_from_store_assuming_utc(
+            &self.store,
+            "you (local calendars)",
+            TimeZone::utc(),
+            WorkingHours::default(),
+            true,
+            start,
+            end,
+        );
+        for hold in self.meta.holds.active_between(start, end) {
+            if let Some(period) = BusyPeriod::new(hold.start, hold.end, FbType::BusyTentative) {
+                organizer.busy.push(period);
+            }
+        }
+        let mut attendees = vec![organizer];
+        for name in attendees_text
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .take(MAX_ATTENDEES - 1)
+        {
+            attendees.push(AttendeeAvailability::new(name, TimeZone::utc()));
+        }
+        let duration = duration_minutes.clamp(15, 24 * 60) as u32;
+        let mut request = SchedulingRequest::new(start, end, duration);
+        request.include_conflicting = include_conflicting;
+        request.max_results = 24;
+        let mut model = SchedulingAssistantModel::new(attendees, request);
+        model.refresh();
+        model
+    }
+
+    fn refresh_scheduling(&mut self) {
+        // Rebuild from the return form so window/conflicting
+        // changes and any hold edits are honoured.
+        let Some(Dialog::Scheduling(sf)) = &self.dialog else {
+            return;
+        };
+        let include = sf.model.request.include_conflicting;
+        let days = sf.window_days;
+        let (date, dur, att) = (
+            sf.return_form.date,
+            sf.return_form.duration_minutes,
+            sf.return_form.attendees.clone(),
+        );
+        let model = self.build_scheduling_model(date, dur, &att, days, include);
+        if let Some(Dialog::Scheduling(sf)) = &mut self.dialog {
+            sf.model = model;
+        }
+    }
+
     fn close_dialog(&mut self) {
+        self.graph_delete_armed = None;
         self.dialog = None;
         self.editing = true;
         self.pending_focus = Some(self.day_focus_id());
@@ -2241,6 +2683,16 @@ impl App {
                 return;
             }
         }
+        if let Some(n) = id.strip_prefix("scheduling:slot:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if let Some(Dialog::Scheduling(sf)) = &mut self.dialog {
+                    if i < sf.model.candidates.len() {
+                        sf.model.selected = Some(i);
+                    }
+                }
+            }
+            return;
+        }
         match id {
             "search" => self.editing = true,
             "today" if self.dialog.is_none() => self.focus = self.today,
@@ -2317,6 +2769,65 @@ impl App {
                     };
                 }
             }
+            "form:find-time" => {
+                if matches!(self.dialog, Some(Dialog::New(_))) {
+                    self.open_scheduling();
+                }
+            }
+            "scheduling:back" => {
+                if let Some(Dialog::Scheduling(sf)) = std::mem::replace(&mut self.dialog, None) {
+                    self.dialog = Some(Dialog::New(sf.return_form));
+                    self.editing = true;
+                    self.pending_focus = Some("form:find-time".into());
+                }
+            }
+            "scheduling:apply" => {
+                let chosen = match &self.dialog {
+                    Some(Dialog::Scheduling(sf)) => {
+                        sf.model.selected_candidate().map(|c| (c.start, c.end))
+                    }
+                    _ => None,
+                };
+                if let Some((start, end)) = chosen {
+                    if let Some(Dialog::Scheduling(mut sf)) =
+                        std::mem::replace(&mut self.dialog, None)
+                    {
+                        sf.return_form.date = start.date;
+                        sf.return_form.start_hour = start.time.hour;
+                        sf.return_form.start_minute = start.time.minute;
+                        sf.return_form.duration_minutes = (start.seconds_until(end) / 60).max(15);
+                        sf.return_form.all_day = false;
+                        self.status = format!(
+                            "Start set to {} {} UTC from the scheduling assistant.",
+                            start.date.pretty(),
+                            start.time.hhmm()
+                        );
+                        self.dialog = Some(Dialog::New(sf.return_form));
+                        self.editing = true;
+                        self.pending_focus = Some("form:save".into());
+                    }
+                } else {
+                    self.status = "No slot selected: pick a candidate first.".into();
+                }
+            }
+            "scheduling:window" => {
+                if let Some(Dialog::Scheduling(sf)) = &mut self.dialog {
+                    sf.window_days = match sf.window_days {
+                        1 => 3,
+                        3 => 7,
+                        7 => 14,
+                        _ => 1,
+                    };
+                }
+                self.refresh_scheduling();
+            }
+            "scheduling:conflicting" => {
+                if let Some(Dialog::Scheduling(sf)) = &mut self.dialog {
+                    sf.model.request.include_conflicting = !sf.model.request.include_conflicting;
+                }
+                self.refresh_scheduling();
+            }
+            "scheduling:refresh" => self.refresh_scheduling(),
             "form:page-event" => {
                 if let Some(Dialog::New(form)) = &mut self.dialog {
                     form.page = 0;
@@ -2520,7 +3031,29 @@ impl App {
             "detail:delete" => {
                 if let Some(Dialog::Detail { event_id, .. }) = &self.dialog {
                     let event_id = event_id.clone();
-                    let removed = match self.store.event(&event_id).cloned() {
+                    let event = self.store.event(&event_id).cloned();
+                    let graph_id = event
+                        .as_ref()
+                        .and_then(|e| e.id.strip_prefix("graph:").map(str::to_string));
+                    let graph_mapped = self.graph_mapped_calendar_id().is_some_and(|mapped| {
+                        event.as_ref().is_some_and(|e| e.calendar_id == mapped)
+                    });
+                    // Destructive Microsoft delete needs an
+                    // explicit second click; the first only
+                    // arms it and says what will happen.
+                    if graph_id.is_some()
+                        && graph_mapped
+                        && self.graph_delete_armed.as_deref() != Some(event_id.as_str())
+                    {
+                        self.graph_delete_armed = Some(event_id.clone());
+                        self.status = self.locale.fill(
+                            self.locale.graph_delete_confirm_template,
+                            &[event.as_ref().map(|e| e.title.as_str()).unwrap_or("")],
+                        );
+                        return;
+                    }
+                    self.graph_delete_armed = None;
+                    let removed = match &event {
                         Some(event) if !event.is_override() => {
                             self.store.remove_series(event.uid())
                         }
@@ -2529,7 +3062,34 @@ impl App {
                     if removed > 0 {
                         self.reminder_engine.dismiss_event(&event_id);
                         self.status = self.locale.event_series_deleted.into();
+                        // Mirror into the Microsoft queue: a
+                        // Graph event queues a server delete;
+                        // a local event with a pending create
+                        // just cancels that create.
+                        if graph_mapped {
+                            if let (Some(event), Some(graph_id)) = (&event, &graph_id) {
+                                let suffix = self.enqueue_graph_write(GraphPendingWrite::Delete {
+                                    local_event_id: event.id.clone(),
+                                    graph_event_id: graph_id.clone(),
+                                    title: event.title.clone(),
+                                });
+                                self.status.push_str(&suffix);
+                            } else if let Some(event) = &event {
+                                let suffix = self.enqueue_graph_write(GraphPendingWrite::Delete {
+                                    local_event_id: event.id.clone(),
+                                    graph_event_id: String::new(),
+                                    title: event.title.clone(),
+                                });
+                                self.status.push_str(&suffix);
+                            }
+                        }
                         self.persist();
+                        if graph_mapped
+                            && (!self.caldav_password.is_empty()
+                                || self.caldav_oauth_vault.is_some())
+                        {
+                            self.start_caldav_sync();
+                        }
                     }
                     self.close_dialog();
                 }
@@ -2560,6 +3120,12 @@ impl App {
                         self.editing = true;
                         self.pending_focus = Some("form:title".into());
                     }
+                }
+            }
+            "detail:mail-invite" => {
+                if let Some(Dialog::Detail { event_id, .. }) = &self.dialog {
+                    let event_id = event_id.clone();
+                    self.invite_via_mail_action(&event_id);
                 }
             }
             "detail:restore" => {
@@ -2632,6 +3198,12 @@ impl App {
             }
             // ---- CalDAV ----
             "caldav:server" | "caldav:username" | "caldav:password" => self.sync_edit_focus(id),
+            "caldav:auth-mode" => {
+                if let Some(Dialog::CalDav(form)) = &mut self.dialog {
+                    form.auth_mode = form.auth_mode.next();
+                }
+                self.editing = false;
+            }
             "caldav:local-calendar" => {
                 let n = self.store.calendars.len().max(1);
                 if let Some(Dialog::CalDav(form)) = &mut self.dialog {
@@ -2783,7 +3355,8 @@ fn search_results_rect(l: &Layout, count: usize) -> Rect {
 fn dialog_rect(w: f32, h: f32, app: &App) -> Rect {
     let (dw, dh) = match app.dialog {
         Some(Dialog::New(_)) => (560.0, 740.0),
-        Some(Dialog::CalDav(_)) => (560.0, 540.0),
+        Some(Dialog::CalDav(_)) => (560.0, 584.0),
+        Some(Dialog::Scheduling(_)) => (640.0, 660.0),
         Some(Dialog::Calendar(_)) => (480.0, 440.0),
         _ => (520.0, 500.0),
     };
@@ -2813,6 +3386,7 @@ fn detail_button_rects(
     r: Rect,
     recurring: bool,
     has_excluded: bool,
+    has_attendees: bool,
     locale: LocaleNames,
 ) -> Vec<(Rect, &'static str, String)> {
     let y = r.bottom() - 58.0;
@@ -2837,8 +3411,16 @@ fn detail_button_rects(
             locale.close.to_string(),
         ),
     ];
+    if has_attendees {
+        // Leap-18: invite attendees through Crabby Mail.
+        out.push((
+            Rect::new(r.x() + 24.0, y - 48.0, 230.0, 38.0),
+            "mail-invite",
+            "Invite via Crabby Mail".to_string(),
+        ));
+    }
     if recurring || has_excluded {
-        let y2 = y - 48.0;
+        let y2 = y - if has_attendees { 96.0 } else { 48.0 };
         let mut x = r.x() + 24.0;
         if recurring {
             out.push((
@@ -2865,17 +3447,19 @@ fn detail_button_rects(
     out
 }
 
-/// CalDAV dialog geometry: fields (server, username,
-/// password, local calendar) + buttons (cancel, save, sync)
-/// + conflict buttons (keep mine, keep server, keep both).
-fn caldav_rects(r: Rect) -> ([Rect; 4], [Rect; 3], [Rect; 3]) {
+/// CalDAV dialog geometry: fields (server, username, auth
+/// mode, password/token, local calendar) + buttons (cancel,
+/// save, sync) + conflict buttons (keep mine, keep server,
+/// keep both).
+fn caldav_rects(r: Rect) -> ([Rect; 5], [Rect; 3], [Rect; 3]) {
     let x = r.x() + 28.0;
     let w = r.width() - 56.0;
     let fields = [
-        Rect::new(x, r.y() + 96.0, w, 40.0),
-        Rect::new(x, r.y() + 160.0, w, 40.0),
-        Rect::new(x, r.y() + 224.0, w, 40.0),
-        Rect::new(x, r.y() + 288.0, w, 40.0),
+        Rect::new(x, r.y() + 92.0, w, 40.0),
+        Rect::new(x, r.y() + 148.0, w, 40.0),
+        Rect::new(x, r.y() + 204.0, w, 40.0),
+        Rect::new(x, r.y() + 260.0, w, 40.0),
+        Rect::new(x, r.y() + 316.0, w, 40.0),
     ];
     let y = r.bottom() - 58.0;
     let buttons = [
@@ -2883,7 +3467,7 @@ fn caldav_rects(r: Rect) -> ([Rect; 4], [Rect; 3], [Rect; 3]) {
         Rect::new(r.right() - 28.0 - 150.0 - 12.0 - 104.0, y, 104.0, 38.0),
         Rect::new(r.right() - 28.0 - 150.0, y, 150.0, 38.0),
     ];
-    let cy = r.y() + 404.0;
+    let cy = r.y() + 428.0;
     let bw = (w - 20.0) / 3.0;
     let conflicts = [
         Rect::new(x, cy, bw, 36.0),
@@ -3906,9 +4490,16 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             12.0,
             fg,
         );
+        let pending_line;
         text.draw(
             p,
-            if app.incremental_sync() {
+            if app.graph_pending_count() > 0 {
+                pending_line = app.locale.fill(
+                    app.locale.graph_pending_template,
+                    &[&app.graph_pending_count().to_string()],
+                );
+                &pending_line
+            } else if app.incremental_sync() {
                 app.locale.incremental_configure
             } else {
                 app.locale.click_configure_caldav
@@ -4934,6 +5525,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             Some(Dialog::New(_)) => app.locale.new_event_dialog,
             Some(Dialog::Detail { .. }) => app.locale.event_details_dialog,
             Some(Dialog::CalDav(_)) => app.locale.caldav_sync_dialog,
+            Some(Dialog::Scheduling(_)) => "Scheduling assistant dialog",
             Some(Dialog::Calendar(_)) => app.locale.calendar_dialog,
             None => app.locale.dialog_word,
         })
@@ -5456,6 +6048,19 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     t.text_muted
                 },
             );
+            if form.page == 0 {
+                let find = Rect::new(r.x() + 24.0, cancel.y(), 150.0, 38.0);
+                app.hits.push_semantic(
+                    find,
+                    "form:find-time",
+                    HitMeta::button(
+                        "Find a time: scheduling assistant over local calendars and holds",
+                    )
+                    .group(app.locale.event_actions)
+                    .disabled(blocked),
+                );
+                button(app, text, p, find, "Find a time", false);
+            }
             button(app, text, p, cancel, app.locale.cancel, false);
             button(
                 app,
@@ -5618,6 +6223,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 r,
                 event.recurrence.is_some(),
                 !event.exdates.is_empty(),
+                !event.attendees.is_empty(),
                 app.locale,
             ) {
                 let mut meta = HitMeta::button(label.clone())
@@ -5805,6 +6411,166 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             button(app, text, p, cancel, app.locale.cancel, false);
             button(app, text, p, primary, app.locale.save, true);
         }
+        Some(Dialog::Scheduling(sf)) => {
+            // Scheduling assistant (Chunk 3): paints the tested
+            // SchedulingAssistantModel. Organizer busy time is
+            // local calendars + tentative holds; attendees have
+            // no imported free/busy in this dialog and the
+            // subtitle says so instead of inventing their time.
+            text.draw(p, "Find a time", r.x() + 28.0, r.y() + 44.0, 20.0, t.text);
+            text.draw(
+                p,
+                &text.fit(
+                    "Ranked slots from your local calendars and tentative holds (UTC, working hours 09:00-17:00 Mon-Fri). Attendees have no imported free/busy here, so they only constrain working hours.",
+                    12.5,
+                    r.width() - 56.0,
+                ),
+                r.x() + 28.0,
+                r.y() + 68.0,
+                12.5,
+                t.text_muted,
+            );
+            let controls_y = r.y() + 84.0;
+            let controls: [(&str, String, f32); 3] = [
+                (
+                    "scheduling:window",
+                    format!("Window: {} day(s)", sf.window_days),
+                    150.0,
+                ),
+                (
+                    "scheduling:conflicting",
+                    if sf.model.request.include_conflicting {
+                        "Conflicting: shown".into()
+                    } else {
+                        "Conflicting: hidden".into()
+                    },
+                    170.0,
+                ),
+                ("scheduling:refresh", "Refresh".into(), 104.0),
+            ];
+            let mut cx = r.x() + 28.0;
+            for (id, label, wdt) in &controls {
+                let rect = Rect::new(cx, controls_y, *wdt, 36.0);
+                app.hits.push_semantic(
+                    rect,
+                    *id,
+                    HitMeta::button(label.clone())
+                        .group("Scheduling assistant controls")
+                        .disabled(blocked),
+                );
+                button(app, text, p, rect, label, false);
+                cx += wdt + 10.0;
+            }
+            let rows = sf.model.rows(app.locale);
+            let list_top = controls_y + 52.0;
+            let row_h = 52.0;
+            let visible = (((r.bottom() - 76.0) - list_top) / row_h).floor().max(1.0) as usize;
+            let selected = sf.model.selected.unwrap_or(0);
+            let start_idx = selected.saturating_sub(visible.saturating_sub(1));
+            for (offset, row) in rows.iter().skip(start_idx).take(visible).enumerate() {
+                let i = start_idx + offset;
+                let rect = Rect::new(
+                    r.x() + 28.0,
+                    list_top + offset as f32 * row_h,
+                    r.width() - 56.0,
+                    row_h - 8.0,
+                );
+                let is_selected = sf.model.selected == Some(i);
+                p.rounded_rect(
+                    rect,
+                    10.0,
+                    if is_selected {
+                        t.control
+                    } else {
+                        t.dialog_card()
+                    },
+                );
+                p.border(
+                    rect,
+                    10.0,
+                    if is_selected { 1.6 } else { 1.0 },
+                    if is_selected { BRAND } else { t.border },
+                );
+                text.draw(
+                    p,
+                    &text.fit(&row.label, 14.0, rect.width() - 150.0),
+                    rect.x() + 14.0,
+                    rect.y() + 20.0,
+                    14.0,
+                    t.text,
+                );
+                if !row.score_label.is_empty() {
+                    text.draw_right(
+                        p,
+                        &row.score_label,
+                        rect.right() - 14.0,
+                        rect.y() + 20.0,
+                        12.5,
+                        if row.everyone_free {
+                            BRAND
+                        } else {
+                            t.text_muted
+                        },
+                    );
+                }
+                if !row.detail.is_empty() {
+                    text.draw(
+                        p,
+                        &text.fit(&row.detail, 12.0, rect.width() - 28.0),
+                        rect.x() + 14.0,
+                        rect.y() + 38.0,
+                        12.0,
+                        t.text_muted,
+                    );
+                }
+                if !sf.model.candidates.is_empty() {
+                    app.hits.push_semantic(
+                        rect,
+                        format!("scheduling:slot:{i}"),
+                        HitMeta::button(row.a11y_label.clone())
+                            .role(ui::Role::RadioButton)
+                            .group("Candidate slots")
+                            .checked(is_selected)
+                            .selected(is_selected)
+                            .disabled(blocked),
+                    );
+                }
+            }
+            if rows.len() > visible {
+                text.draw(
+                    p,
+                    &format!(
+                        "Showing {}-{} of {} slots; select a slot, then Apply.",
+                        start_idx + 1,
+                        (start_idx + visible).min(rows.len()),
+                        rows.len()
+                    ),
+                    r.x() + 28.0,
+                    r.bottom() - 76.0,
+                    12.0,
+                    t.text_muted,
+                );
+            }
+            let back = Rect::new(r.x() + 28.0, r.bottom() - 58.0, 130.0, 38.0);
+            let apply = Rect::new(r.right() - 28.0 - 150.0, r.bottom() - 58.0, 150.0, 38.0);
+            app.hits.push_semantic(
+                back,
+                "scheduling:back",
+                HitMeta::button("Back to event form")
+                    .group("Scheduling assistant actions")
+                    .disabled(blocked),
+            );
+            app.hits.push_semantic(
+                apply,
+                "scheduling:apply",
+                HitMeta::button("Use selected slot as the event start")
+                    .group("Scheduling assistant actions")
+                    .shortcut("Enter")
+                    .disabled(blocked || sf.model.selected_candidate().is_none()),
+            );
+            button(app, text, p, back, "Back", false);
+            button(app, text, p, apply, "Use this time", true);
+        }
         Some(Dialog::CalDav(form)) => {
             text.draw(
                 p,
@@ -5816,7 +6582,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             text.draw(
                 p,
-                app.locale.caldav_https_hint,
+                if form.auth_mode.secret_is_token() {
+                    "HTTPS only. Blank token mints from shared sign-in (CalDAV / Graph)."
+                } else {
+                    app.locale.caldav_https_hint
+                },
                 r.x() + 28.0,
                 r.y() + 66.0,
                 12.5,
@@ -5829,6 +6599,16 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 .get(form.local_calendar_idx % app.store.calendars.len().max(1))
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| app.locale.none_paren.into());
+            let secret_label = if form.auth_mode.secret_is_token() {
+                "OAuth access token (optional)"
+            } else {
+                app.locale.password_label
+            };
+            let secret_hint = if form.auth_mode.secret_is_token() {
+                "blank = mint via shared keychain sign-in"
+            } else {
+                app.locale.app_password_hint
+            };
             let rows: Vec<(&str, String, &str)> = vec![
                 (
                     app.locale.server_label,
@@ -5840,10 +6620,11 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     form.username.clone(),
                     "you@example.com",
                 ),
+                ("Authentication", form.auth_mode.label().to_string(), ""),
                 (
-                    app.locale.password_label,
+                    secret_label,
                     "\u{2022}".repeat(form.password.chars().count()),
-                    app.locale.app_password_hint,
+                    secret_hint,
                 ),
                 (app.locale.local_calendar_label, cal_name, ""),
             ];
@@ -5875,7 +6656,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         t.text,
                     );
                 }
-                if i == 3 {
+                if i == 2 || i == 4 {
                     chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
                 }
             }
@@ -5893,7 +6674,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 p,
                 &text.fit(&state_line, 12.5, r.width() - 56.0),
                 r.x() + 28.0,
-                r.y() + 356.0,
+                r.y() + 376.0,
                 12.5,
                 t.text_muted,
             );
@@ -5907,7 +6688,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         r.width() - 56.0,
                     ),
                     r.x() + 28.0,
-                    r.y() + 384.0,
+                    r.y() + 404.0,
                     12.5,
                     t.danger,
                 );
@@ -5923,7 +6704,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     p,
                     app.locale.discovery_hint,
                     r.x() + 28.0,
-                    r.y() + 384.0,
+                    r.y() + 404.0,
                     12.0,
                     t.text_muted,
                 );
@@ -5931,7 +6712,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     p,
                     app.locale.conflicts_hint,
                     r.x() + 28.0,
-                    r.y() + 404.0,
+                    r.y() + 424.0,
                     12.0,
                     t.text_muted,
                 );
@@ -5963,9 +6744,19 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     "caldav:username",
                     field_meta(format!("{}: {}", app.locale.username_label, form.username)),
                 );
-                // Never put the password itself in the tree.
                 app.hits.push_semantic(
                     fields[2],
+                    "caldav:auth-mode",
+                    HitMeta::button(app.locale.fill(
+                        app.locale.activate_to_change_template,
+                        &[&format!("Authentication: {}", form.auth_mode.label())],
+                    ))
+                    .group(app.locale.caldav_fields)
+                    .disabled(blocked),
+                );
+                // Never put the password itself in the tree.
+                app.hits.push_semantic(
+                    fields[3],
                     "caldav:password",
                     field_meta(app.locale.fill(
                         app.locale.password_entered_template,
@@ -5973,13 +6764,13 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     )),
                 );
                 app.hits.push_semantic(
-                    fields[3],
+                    fields[4],
                     "caldav:local-calendar",
                     HitMeta::button(app.locale.fill(
                         app.locale.activate_to_change_template,
                         &[&format!(
                             "{}: {}",
-                            app.locale.local_calendar_label, rows[3].1
+                            app.locale.local_calendar_label, rows[4].1
                         )],
                     ))
                     .group(app.locale.caldav_fields)
@@ -6088,6 +6879,263 @@ fn click(app: &mut App, x: f32, y: f32, _w: f32, _h: f32) {
     app.activate(&id);
 }
 
+// ---------- Calendar -> Mail handoff inbox (Leap-18) ----------
+
+/// Shared handoff inbox: `CRABBY_ITIP_HANDOFF_DIR` when
+/// set, else a `crabby-handoff` sibling of this app's data
+/// dir (Crabby Mail computes the same sibling from its own
+/// data dir). One deterministically named file per
+/// reply/invitation, so a second handoff never overwrites
+/// a pending first one.
+fn itip_handoff_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("CRABBY_ITIP_HANDOFF_DIR") {
+        if !dir.is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    let data = crabby_calendar::persist::app_data_dir();
+    match data.parent() {
+        Some(parent) => parent.join("crabby-handoff"),
+        None => data.join("crabby-handoff"),
+    }
+}
+
+/// Write one handoff file into the inbox atomically.
+/// Writing sends nothing; Mail reviews and queues it.
+fn write_handoff_file(file_name: &str, document: &str) -> Result<std::path::PathBuf, String> {
+    let dir = itip_handoff_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(file_name);
+    let tmp = dir.join(format!("{file_name}.tmp"));
+    std::fs::write(&tmp, document).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+impl App {
+    /// Leap-18 in-app Calendar -> Mail: hand one invitation
+    /// per attendee to Mail's Scheduling replies inbox from
+    /// the event detail dialog. Nothing is sent here.
+    fn invite_via_mail_action(&mut self, event_id: &str) {
+        let Some(event) = self.store.event(event_id).cloned() else {
+            self.status = self.locale.event_no_longer_exists.into();
+            return;
+        };
+        let calendar = self
+            .store
+            .calendar(&event.calendar_id)
+            .cloned()
+            .unwrap_or_else(|| Calendar::new(&event.calendar_id, "Calendar", "#F06423"));
+        let organizer = if event.organizer.contains('@') {
+            event.organizer.clone()
+        } else {
+            std::env::var("CRABBY_CAL_EMAIL").unwrap_or_default()
+        };
+        let (handoffs, notes) = build_invite_handoffs(&calendar, &event, &organizer, now_utc());
+        if handoffs.is_empty() {
+            self.status = notes.join(" ");
+            return;
+        }
+        if self.demo {
+            self.status = format!(
+                "Demo data: {} invitation(s) would be handed to Crabby Mail's Scheduling replies for review. Nothing was written or sent.",
+                handoffs.len()
+            );
+            return;
+        }
+        let mut written = 0usize;
+        let mut errors = Vec::new();
+        for (name, document) in &handoffs {
+            match write_handoff_file(name, document) {
+                Ok(_) => written += 1,
+                Err(e) => errors.push(e),
+            }
+        }
+        self.status = if errors.is_empty() {
+            format!(
+                "{written} invitation(s) handed to Crabby Mail - open Mail, Scheduling replies, to review and queue. Nothing has been sent.{}",
+                if notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", notes.join(" "))
+                }
+            )
+        } else {
+            format!(
+                "{written} invitation(s) handed to Crabby Mail; {} failed: {}",
+                errors.len(),
+                errors.join("; ")
+            )
+        };
+    }
+}
+
+/// One Microsoft Graph sync round (Leap-21/22): replay
+/// queued GUI writes first (so the read that follows sees
+/// them), then delta-sync the default (or first editable)
+/// calendar into the configured local calendar, persisting
+/// the new delta cursor bound to account/calendar/window.
+/// A replay failure stops the round honestly with the
+/// queue intact; a full resync merges with pruning.
+fn graph_sync_once(
+    store: &mut CalendarStore,
+    meta: &mut StoreMeta,
+    access_token: &str,
+    now_unix: i64,
+) -> Result<String, String> {
+    graph_sync_with_transport(&HttpsGraphTransport, store, meta, access_token, now_unix)
+}
+
+fn graph_sync_with_transport(
+    transport: &dyn GraphTransport,
+    store: &mut CalendarStore,
+    meta: &mut StoreMeta,
+    access_token: &str,
+    now_unix: i64,
+) -> Result<String, String> {
+    let local_calendar_id = meta
+        .caldav
+        .as_ref()
+        .map(|c| c.local_calendar_id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| store.calendars.first().map(|c| c.id.clone()))
+        .ok_or_else(|| "no local calendar to sync Graph events into".to_string())?;
+    let account = meta
+        .caldav
+        .as_ref()
+        .map(|c| c.username.clone())
+        .unwrap_or_default();
+    let calendars = graph_list_calendars(transport, access_token)?;
+    // Prefer the calendar the delta cursor / queued writes
+    // already name; otherwise default, then first editable.
+    let bound_calendar_id = meta
+        .caldav
+        .as_ref()
+        .map(|c| c.graph_calendar_id.clone())
+        .unwrap_or_default();
+    let calendar = calendars
+        .iter()
+        .find(|c| !bound_calendar_id.is_empty() && c.id == bound_calendar_id)
+        .or_else(|| calendars.iter().find(|c| c.is_default))
+        .or_else(|| calendars.iter().find(|c| c.can_edit))
+        .or_else(|| calendars.first())
+        .ok_or_else(|| "Microsoft Graph returned no calendars for this account".to_string())?
+        .clone();
+
+    // 1. Replay queued GUI writes in order.
+    let mut notes: Vec<String> = Vec::new();
+    let (mut queue, skipped) = meta
+        .caldav
+        .as_ref()
+        .map(|c| GraphWriteQueue::deserialize(&c.graph_pending_writes))
+        .unwrap_or_default();
+    if skipped > 0 {
+        notes.push(format!(
+            "{skipped} unreadable queued Microsoft change(s) dropped"
+        ));
+    }
+    if !queue.is_empty() {
+        // Creates queued before the first sync do not know
+        // the Graph calendar id yet; bind them now.
+        for write in &mut queue.writes {
+            if let GraphPendingWrite::Create {
+                graph_calendar_id, ..
+            } = write
+            {
+                if graph_calendar_id.is_empty() {
+                    *graph_calendar_id = calendar.id.clone();
+                }
+            }
+        }
+        let replay = replay_graph_writes(transport, access_token, store, &mut queue);
+        notes.push(replay.summary());
+        notes.extend(replay.warnings.iter().cloned());
+        if let Some(caldav) = &mut meta.caldav {
+            caldav.graph_pending_writes = queue.serialize();
+            caldav.graph_calendar_id = calendar.id.clone();
+        }
+        if let Some(error) = replay.error {
+            // Queue (minus sent writes) is persisted by the
+            // caller through meta; local edits stay queued,
+            // never reported as sent.
+            return Err(format!("{}; {}", error, notes.join("; ")));
+        }
+    }
+
+    // 2. Delta-aware read.
+    let start = DateTime::from_epoch_seconds_utc(now_unix - 30 * 86_400);
+    let end = DateTime::from_epoch_seconds_utc(now_unix + 90 * 86_400);
+    let saved = meta.caldav.as_ref().and_then(|c| {
+        if c.graph_delta_link.is_empty() {
+            None
+        } else {
+            Some(GraphDeltaState {
+                account: c.graph_account.clone(),
+                graph_calendar_id: c.graph_calendar_id.clone(),
+                local_calendar_id: c.graph_local_calendar_id.clone(),
+                delta_link: c.graph_delta_link.clone(),
+                window_start_unix: c.graph_window_start_unix,
+                window_end_unix: c.graph_window_end_unix,
+            })
+        }
+    });
+    let round = graph_fetch_calendar_delta(
+        transport,
+        access_token,
+        &calendar.id,
+        &local_calendar_id,
+        start,
+        end,
+        saved.as_ref(),
+        &account,
+        now_unix,
+    )?;
+    if let Some(reason) = &round.resync_reason {
+        notes.push(reason.clone());
+    }
+    let new_delta_link = round.fetch.delta_link.clone();
+    let report = if round.full_resync {
+        // Prune against the window the initial delta query
+        // actually read.
+        merge_graph_fetch_full(store, round.fetch, &local_calendar_id, start, end)
+    } else {
+        merge_graph_fetch(store, round.fetch)
+    };
+    if let Some(caldav) = &mut meta.caldav {
+        caldav.graph_account = account;
+        caldav.graph_calendar_id = calendar.id.clone();
+        caldav.graph_local_calendar_id = local_calendar_id.clone();
+        caldav.calendar_name = calendar.name.clone();
+        caldav.last_sync_unix = Some(now_unix);
+        caldav.last_error = String::new();
+        match new_delta_link {
+            Some(link) => {
+                caldav.graph_delta_link = link;
+                if round.full_resync {
+                    caldav.graph_window_start_unix = now_unix - 30 * 86_400;
+                    caldav.graph_window_end_unix = now_unix + 90 * 86_400;
+                }
+            }
+            None => {
+                // No cursor returned: next round is an
+                // honest full read, not a stale-token spend.
+                caldav.graph_delta_link = String::new();
+                notes.push(
+                    "Microsoft returned no delta token; next sync re-reads the window".into(),
+                );
+            }
+        }
+    }
+    let mode = if round.used_delta { "delta" } else { "full" };
+    let mut summary = format!("{} ({}, {mode})", report.summary(), calendar.name);
+    let mut warnings = report.warnings.clone();
+    warnings.extend(notes);
+    if !warnings.is_empty() {
+        summary.push_str(&format!("; {}", warnings.join("; ")));
+    }
+    Ok(summary)
+}
+
 // ---------- CLI ----------
 const HELP: &str = "\
 Crabby Calendar — month/week/day/agenda/year calendar on the Crabby UI engine
@@ -6099,6 +7147,10 @@ USAGE:
   crabby-calendar --render out.png     headless screenshot, then exit
   crabby-calendar --once               print the next 14 days, then exit
   crabby-calendar --export-ics out.ics export calendars to ICS, then exit
+  crabby-calendar --jscalendar in.json import JSCalendar (RFC 8984);
+                  with --store it merges and persists, alone in memory
+  crabby-calendar --export-jscalendar out.json
+                  export calendars as JSCalendar Groups, then exit
   crabby-calendar --version            print version and exit (-V too)
   --locale <tag>  UI language en|es|fr|de (a tag like es-ES
                   works; unsupported tags are an error).
@@ -6113,13 +7165,19 @@ so screenshots never show your events). With --ics alone it
 imports that calendar in memory; with --ics and --store (or
 the default store via --store) the import merges into the
 store, de-duplicated by UID, and persists. CalDAV sync is
-configured in the window (Sync card); the password is held
-for the session only, or read from CRABBY_CALDAV_PASSWORD.
+configured in the window (Sync card; auth Auto/Basic/Digest/
+Bearer); the password/token is held for the session only, or
+read from CRABBY_CALDAV_PASSWORD.
 Multiple calendars export as out-<calendar-id>.ics files.
 Env: CRABBY_CAL_THEME, CRABBY_CAL_RENDER, CRABBY_CAL_VIEW,
 CRABBY_LOCALE (UI language, --locale overrides it).
-CRABBY_CAL_RENDER_STATE=a11y-focus renders keyboard focus
-for screenshots.
+CRABBY_CAL_RENDER_STATE=a11y-focus renders keyboard focus;
+caldav-auth renders the CalDAV auth-mode dialog;
+graph-queue renders a Microsoft account with queued writes;
+detail-invite renders an event with attendees (Invite via
+Crabby Mail) for screenshots. Scheduling replies and
+invitations are handed to Crabby Mail (Scheduling replies
+dialog) for review; Calendar itself sends nothing.
 Keys: Tab/Shift+Tab move focus through every control,
 arrows move within roving groups (theme/view, day grids,
 calendars, events, dialog fields) and otherwise move the
@@ -6139,6 +7197,8 @@ struct Args {
     week_start: Option<Weekday>,
     render: Option<String>,
     export_ics: Option<String>,
+    jscalendar: Option<String>,
+    export_jscalendar: Option<String>,
     once: bool,
     help: bool,
     version: bool,
@@ -6185,6 +7245,8 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
         week_start: None,
         render: None,
         export_ics: None,
+        jscalendar: None,
+        export_jscalendar: None,
         once: false,
         help: false,
         version: false,
@@ -6245,6 +7307,10 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
             "--search" => out.search = Some(value("--search", inline)?),
             "--render" => out.render = Some(value("--render", inline)?),
             "--export-ics" => out.export_ics = Some(value("--export-ics", inline)?),
+            "--jscalendar" => out.jscalendar = Some(value("--jscalendar", inline)?),
+            "--export-jscalendar" => {
+                out.export_jscalendar = Some(value("--export-jscalendar", inline)?)
+            }
             other => return Err(format!("unknown argument {other:?} (see --help)")),
         }
     }
@@ -6257,17 +7323,20 @@ fn build_app(args: &Args) -> Result<App, String> {
     // --render is deterministic demo data unless the caller
     // explicitly names a store/import, so screenshots never
     // show the user's real events.
-    let render_demo = args.render.is_some() && args.store.is_none() && args.ics.is_none();
+    let render_demo = args.render.is_some()
+        && args.store.is_none()
+        && args.ics.is_none()
+        && args.jscalendar.is_none();
     let use_demo = args.demo || render_demo;
-    if use_demo && (args.store.is_some() || args.ics.is_some()) {
-        return Err("--demo cannot combine with --store/--ics".into());
+    if use_demo && (args.store.is_some() || args.ics.is_some() || args.jscalendar.is_some()) {
+        return Err("--demo cannot combine with --store/--ics/--jscalendar".into());
     }
     let store_path: Option<std::path::PathBuf> = if use_demo {
         None
     } else if let Some(path) = &args.store {
         Some(std::path::PathBuf::from(path))
-    } else if args.ics.is_some() {
-        None // ICS-only session stays in memory, labelled below.
+    } else if args.ics.is_some() || args.jscalendar.is_some() {
+        None // Import-only session stays in memory, labelled below.
     } else {
         Some(default_store_path())
     };
@@ -6325,40 +7394,172 @@ fn build_app(args: &Args) -> Result<App, String> {
             ));
         }
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-        let imp = parse_ics(&text, "imported", "Imported", "#2563EB")
-            .map_err(|e| format!("{path}: {e}"))?;
-        if store_path.is_some() {
-            let report = merge_import(&mut store, imp);
-            for warning in &report.warnings {
-                eprintln!("crabby-calendar: {warning}");
+        // Leap-15: scheduling messages (METHOD:...) go through
+        // the iTIP inbox — SEQUENCE ordering, organizer checks,
+        // RSVP recording — instead of plain import.
+        if crabby_calendar::extract_method(&text).is_some() {
+            if store.calendar("imported").is_none() {
+                store.add_calendar(Calendar::new("imported", "Imported", "#2563EB"));
             }
-            status = locale.fill(
-                locale.imported_store_template,
-                &[
-                    &report.added.to_string(),
-                    &report.updated.to_string(),
-                    &if report.warnings.is_empty() {
-                        String::new()
+            let my_address = std::env::var("CRABBY_CAL_EMAIL").unwrap_or_default();
+            let outcomes =
+                crabby_calendar::apply_itip(&mut store, &text, "imported", &my_address, now_utc())
+                    .map_err(|e| format!("{path}: {e}"))?;
+            // Leap-16: a built reply document is not a sent
+            // reply. Calendar has no mail transport, so the
+            // status carries the transport gate explicitly
+            // instead of silently dropping reply_ics.
+            status = outcomes
+                .iter()
+                .map(|o| {
+                    let plan =
+                        crabby_calendar::plan_reply_transport(o, &my_address, false, false, 0);
+                    crabby_calendar::outcome_status_line(o, &plan)
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            // Leap-17/18: write the reply handoff for Crabby
+            // Mail to consume into its Outbox (review +
+            // confirm there). Leap-18 writes one
+            // deterministically named file per reply into
+            // the shared handoff inbox, so a second reply
+            // never overwrites a pending first one;
+            // CRABBY_ITIP_HANDOFF still pins a single file.
+            // Writing the handoff sends nothing.
+            for outcome in &outcomes {
+                if let Some(handoff) = crabby_calendar::build_reply_handoff(outcome, &my_address, 0)
+                {
+                    let written = if let Ok(path) = std::env::var("CRABBY_ITIP_HANDOFF") {
+                        let path = std::path::PathBuf::from(path);
+                        std::fs::write(&path, &handoff)
+                            .map(|()| path)
+                            .map_err(|e| e.to_string())
                     } else {
-                        format!("; {}", report.warnings.join("; "))
-                    },
-                ],
-            );
+                        // Name from the payload identity, the
+                        // same FNV Mail dedupes on.
+                        let method = crabby_calendar::extract_method(
+                            outcome.reply_ics.as_deref().unwrap_or(""),
+                        )
+                        .map(|m| m.ics_name())
+                        .unwrap_or("REPLY");
+                        let name = crabby_calendar::handoff_file_name(
+                            method,
+                            &outcome.uid,
+                            outcome.reply_to.as_deref().unwrap_or(""),
+                            outcome.reply_ics.as_deref().unwrap_or(""),
+                        );
+                        write_handoff_file(&name, &handoff)
+                    };
+                    match written {
+                        Ok(path) => {
+                            status = format!(
+                                "{status}; reply handoff written to {} - open Crabby Mail, Scheduling replies, to review and queue (nothing sent)",
+                                path.display()
+                            );
+                        }
+                        Err(e) => {
+                            status = format!("{status}; could not write reply handoff: {e}");
+                        }
+                    }
+                }
+            }
             if let Some(path) = &store_path {
                 save_store_with_meta(&store, &meta, path)
                     .map_err(|e| format!("cannot save store {}: {e}", path.display()))?;
             }
         } else {
-            for warning in &imp.warnings {
-                eprintln!("crabby-calendar: {warning}");
+            let mut imp = parse_ics(&text, "imported", "Imported", "#2563EB")
+                .map_err(|e| format!("{path}: {e}"))?;
+            // VAVAILABILITY documents persist in store meta
+            // (dedupe by UID, imported copy wins).
+            if !imp.availability.is_empty() {
+                let mut docs = parse_vavailability(&meta.availability_ics);
+                for doc in imp.availability.drain(..) {
+                    if let Some(existing) = docs.iter_mut().find(|d| d.uid == doc.uid) {
+                        *existing = doc;
+                    } else {
+                        docs.push(doc);
+                    }
+                }
+                meta.availability_ics = write_vavailability_ics(&docs, DateTime::midnight(today));
             }
-            let name = imp.calendar.name.clone();
-            let n = imp.events.len();
-            store.add_calendar(imp.calendar);
-            for event in imp.events {
-                store.add_event(event);
+            if store_path.is_some() {
+                let report = merge_import(&mut store, imp);
+                for warning in &report.warnings {
+                    eprintln!("crabby-calendar: {warning}");
+                }
+                status = locale.fill(
+                    locale.imported_store_template,
+                    &[
+                        &report.added.to_string(),
+                        &report.updated.to_string(),
+                        &if report.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; {}", report.warnings.join("; "))
+                        },
+                    ],
+                );
+                if let Some(path) = &store_path {
+                    save_store_with_meta(&store, &meta, path)
+                        .map_err(|e| format!("cannot save store {}: {e}", path.display()))?;
+                }
+            } else {
+                for warning in &imp.warnings {
+                    eprintln!("crabby-calendar: {warning}");
+                }
+                let name = imp.calendar.name.clone();
+                let n = imp.events.len();
+                store.add_calendar(imp.calendar);
+                for event in imp.events {
+                    store.add_event(event);
+                }
+                status = locale.fill(locale.imported_memory_template, &[&n.to_string(), &name]);
             }
-            status = locale.fill(locale.imported_memory_template, &[&n.to_string(), &name]);
+        }
+    }
+
+    if let Some(path) = &args.jscalendar {
+        // Leap-22 JSCalendar (RFC 8984) import surface:
+        // bounded read, dedupe by event id, conversion
+        // losses reported instead of silently dropped.
+        let size = std::fs::metadata(path)
+            .map_err(|e| format!("cannot read {path}: {e}"))?
+            .len();
+        if size > MAX_JSCAL_BYTES as u64 {
+            return Err(format!(
+                "{path}: JSCalendar file is {size} bytes, over the {MAX_JSCAL_BYTES}-byte import limit"
+            ));
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        if store.calendar("imported").is_none() {
+            store.add_calendar(Calendar::new("imported", "Imported", "#2563EB"));
+        }
+        let report = import_jscalendar(&text, "imported").map_err(|e| format!("{path}: {e}"))?;
+        for loss in &report.losses {
+            eprintln!("crabby-calendar: JSCalendar loss: {loss}");
+        }
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        for event in report.events {
+            if event.id.is_empty() || store.event(&event.id).is_some() {
+                skipped += 1;
+                continue;
+            }
+            store.add_event(event);
+            added += 1;
+        }
+        status = format!(
+            "Imported {added} JSCalendar event(s) ({skipped} duplicate(s) skipped{})",
+            if report.losses.is_empty() {
+                String::new()
+            } else {
+                format!("; losses: {}", report.losses.join("; "))
+            }
+        );
+        if let Some(path) = &store_path {
+            save_store_with_meta(&store, &meta, path)
+                .map_err(|e| format!("cannot save store {}: {e}", path.display()))?;
         }
     }
 
@@ -6426,7 +7627,9 @@ fn build_app(args: &Args) -> Result<App, String> {
         due_reminders: Vec::new(),
         caldav_session,
         caldav_password,
+        caldav_oauth_vault: None,
         sync_rx: None,
+        graph_delete_armed: None,
         hits: suite::Hits::default(),
         a11y,
         a11y_shared: ui::A11yShared::new(),
@@ -6700,9 +7903,113 @@ fn export_ics(app: &App, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Leap-22: export each calendar as a JSCalendar Group
+/// document (RFC 8984), mirroring `--export-ics` file
+/// naming when more than one calendar exists.
+fn export_jscalendar(app: &App, path: &str) -> Result<(), String> {
+    if app.store.calendars.len() == 1 {
+        let cal = &app.store.calendars[0];
+        let events: Vec<Event> = app
+            .store
+            .events
+            .iter()
+            .filter(|e| e.calendar_id == cal.id)
+            .cloned()
+            .collect();
+        write_file_atomic(path, &export_jscalendar_group(&events, &cal.name))?;
+        println!("exported {} ({} events) to {path}", cal.name, events.len());
+        return Ok(());
+    }
+    let (stem, ext) = match path.rsplit_once('.') {
+        Some((s, e)) => (s.to_string(), format!(".{e}")),
+        None => (path.to_string(), ".json".to_string()),
+    };
+    for cal in &app.store.calendars {
+        let events: Vec<Event> = app
+            .store
+            .events
+            .iter()
+            .filter(|e| e.calendar_id == cal.id)
+            .cloned()
+            .collect();
+        let file = format!("{stem}-{}{ext}", cal.id);
+        write_file_atomic(&file, &export_jscalendar_group(&events, &cal.name))?;
+        println!("exported {} ({} events) to {file}", cal.name, events.len());
+    }
+    Ok(())
+}
+
 fn render_png(app: &mut App, text: &Text, path: &str) {
     let (w, h) = (1280u32, 800u32);
     let mut fb = Framebuffer::new(w, h);
+    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("detail-invite") {
+        // Open the demo event with attendees so the Invite
+        // via Crabby Mail action renders. Demo data only.
+        if let Some(event) = app
+            .store
+            .events
+            .iter()
+            .find(|e| !e.attendees.is_empty())
+            .cloned()
+        {
+            app.dialog = Some(Dialog::Detail {
+                event_id: event.id.clone(),
+                occurrence_start: event.start,
+            });
+            app.status =
+                "Invite attendees via Crabby Mail (screenshot demo, nothing is sent).".into();
+        }
+    }
+    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("caldav-auth") {
+        // CalDAV dialog in Bearer mode: blank token mints
+        // from the shared OAuth vault (Leap-20).
+        // Demo values only; nothing is contacted.
+        app.dialog = Some(Dialog::CalDav(CalDavForm {
+            server_url: "https://apidata.googleusercontent.com/caldav/v2/".into(),
+            username: "ada@gmail.com".into(),
+            password: String::new(),
+            auth_mode: DavAuthMode::Bearer,
+            field: 0,
+            local_calendar_idx: 0,
+        }));
+        app.status = "Bearer: blank token mints from shared keychain sign-in (demo)".into();
+    }
+    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("graph-queue") {
+        // Microsoft account with queued GUI writes waiting
+        // for the next sync round. Demo values only;
+        // nothing is contacted and no token exists here.
+        let mut queue = GraphWriteQueue::default();
+        queue.enqueue(GraphPendingWrite::Create {
+            local_event_id: "demo-local".into(),
+            graph_calendar_id: "demo-calendar".into(),
+            title: "Planning sync".into(),
+            body_json: "{}".into(),
+        });
+        queue.enqueue(GraphPendingWrite::Delete {
+            local_event_id: "graph:demo".into(),
+            graph_event_id: "demo".into(),
+            title: "Old review".into(),
+        });
+        app.meta.caldav = Some(CalDavMeta {
+            server_url: "https://graph.microsoft.com/v1.0".into(),
+            username: "ada@outlook.com".into(),
+            calendar_name: "Calendar".into(),
+            local_calendar_id: app
+                .store
+                .calendars
+                .first()
+                .map(|c| c.id.clone())
+                .unwrap_or_default(),
+            auth_mode: "bearer".into(),
+            graph_account: "ada@outlook.com".into(),
+            graph_pending_writes: queue.serialize(),
+            ..CalDavMeta::default()
+        });
+        app.status = app.locale.fill(
+            app.locale.graph_queued_template,
+            &[&app.graph_pending_count().to_string()],
+        );
+    }
     if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("a11y-focus") {
         app.status = "Focus: New event (Tab moves)".into();
         // Warm draw registers the controls; Tab through to
@@ -6750,6 +8057,13 @@ fn main() {
     }
     if let Some(path) = &args.export_ics {
         if let Err(e) = export_ics(&app, path) {
+            eprintln!("crabby-calendar: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(path) = &args.export_jscalendar {
+        if let Err(e) = export_jscalendar(&app, path) {
             eprintln!("crabby-calendar: {e}");
             std::process::exit(1);
         }
@@ -6886,6 +8200,8 @@ fn main() {
                         _ => form.password.push_str(&filtered),
                     }
                 }
+                // Scheduling dialog has no text fields.
+                Some(Dialog::Scheduling(_)) => {}
                 None => app.query.push_str(&s),
             },
             Some(WindowEvent::Key {
@@ -6955,6 +8271,7 @@ fn main() {
                             form.password.pop();
                         }
                     },
+                    Some(Dialog::Scheduling(_)) => {}
                     None => {
                         app.query.pop();
                     }
@@ -6964,7 +8281,14 @@ fn main() {
                         form.field = (form.field + 1) % 9;
                     }
                     Some(Dialog::CalDav(form)) => {
-                        form.field = (form.field + 1) % 3;
+                        // Text fields only: server -> username
+                        // -> password/token (auth mode and
+                        // local calendar are click/AT cyclers).
+                        form.field = match form.field {
+                            0 => 1,
+                            1 => 3,
+                            _ => 0,
+                        };
                     }
                     _ => dirty = false,
                 },
@@ -7534,6 +8858,8 @@ mod a11y_tests {
             week_start: None,
             render: None,
             export_ics: None,
+            jscalendar: None,
+            export_jscalendar: None,
             once: false,
             help: false,
             version: false,
@@ -7940,5 +9266,193 @@ mod a11y_tests {
             .hits
             .entries()
             .any(|(_, id, _)| id == "year-day:2026-12-17"));
+    }
+    #[test]
+    fn scheduling_dialog_opens_applies_and_back_preserves_form() {
+        let mut app = drawn_app(ViewKind::Month);
+        app.open_new_event();
+        if let Some(Dialog::New(form)) = &mut app.dialog {
+            form.title = "Planning".into();
+            form.attendees = "ada@example.com, grace@example.com".into();
+            form.duration_minutes = 60;
+        }
+        app.activate("form:find-time");
+        let Some(Dialog::Scheduling(sf)) = &app.dialog else {
+            panic!("scheduling dialog should open");
+        };
+        assert_eq!(sf.model.attendees.len(), 3, "organizer + 2 attendees");
+        assert!(!sf.model.candidates.is_empty(), "weekday slots exist");
+        assert!(sf.model.selected_candidate().is_some());
+        // Window cycler rebuilds the model.
+        app.activate("scheduling:window");
+        let Some(Dialog::Scheduling(sf)) = &app.dialog else {
+            panic!()
+        };
+        assert_eq!(sf.window_days, 14);
+        // Back returns the untouched form.
+        app.activate("scheduling:back");
+        let Some(Dialog::New(form)) = &app.dialog else {
+            panic!()
+        };
+        assert_eq!(form.title, "Planning");
+        // Reopen, pick the second slot, apply writes it back.
+        app.activate("form:find-time");
+        app.activate("scheduling:slot:1");
+        let chosen = match &app.dialog {
+            Some(Dialog::Scheduling(sf)) => sf.model.selected_candidate().map(|c| c.start),
+            _ => None,
+        }
+        .expect("second slot selected");
+        app.activate("scheduling:apply");
+        let Some(Dialog::New(form)) = &app.dialog else {
+            panic!()
+        };
+        assert_eq!(form.date, chosen.date);
+        assert_eq!(form.start_hour, chosen.time.hour);
+        assert_eq!(form.start_minute, chosen.time.minute);
+        assert_eq!(form.duration_minutes, 60);
+        assert!(!form.all_day);
+    }
+
+    fn graph_demo_app() -> App {
+        let mut app = drawn_app(ViewKind::Month);
+        let local_id = app.store.calendars[0].id.clone();
+        app.meta.caldav = Some(CalDavMeta {
+            server_url: "https://graph.microsoft.com/v1.0".into(),
+            username: "ada@outlook.com".into(),
+            local_calendar_id: local_id,
+            auth_mode: "bearer".into(),
+            graph_calendar_id: "c1".into(),
+            ..CalDavMeta::default()
+        });
+        app
+    }
+
+    #[test]
+    fn graph_gui_save_queues_create_and_delete_needs_confirm() {
+        let mut app = graph_demo_app();
+        let local_id = app.store.calendars[0].id.clone();
+        // New event in the Microsoft-mapped calendar queues
+        // a create; status says queued, never sent.
+        app.open_new_event();
+        if let Some(Dialog::New(form)) = &mut app.dialog {
+            form.title = "Queued planning".into();
+            form.calendar_idx = 0;
+        }
+        app.save_new_event();
+        assert_eq!(app.graph_pending_count(), 1, "status: {}", app.status);
+        assert!(app.status.contains("queued"), "{}", app.status);
+        let (queue, _) =
+            GraphWriteQueue::deserialize(&app.meta.caldav.as_ref().unwrap().graph_pending_writes);
+        assert!(matches!(
+            &queue.writes[0],
+            GraphPendingWrite::Create { title, graph_calendar_id, .. }
+                if title == "Queued planning" && graph_calendar_id == "c1"
+        ));
+
+        // Deleting a Graph event: first click only arms.
+        let start = DateTime::at(Date::new(2026, 12, 20).unwrap(), 9, 0);
+        app.store.add_event(Event::new(
+            "graph:srv-9",
+            &local_id,
+            "Server event",
+            start,
+            start.add_minutes(60),
+        ));
+        app.dialog = Some(Dialog::Detail {
+            event_id: "graph:srv-9".into(),
+            occurrence_start: start,
+        });
+        app.activate("detail:delete");
+        assert!(app.store.event("graph:srv-9").is_some(), "armed only");
+        assert!(app.status.contains("Microsoft too"), "{}", app.status);
+        assert_eq!(app.graph_pending_count(), 1);
+        app.activate("detail:delete");
+        assert!(app.store.event("graph:srv-9").is_none());
+        assert_eq!(app.graph_pending_count(), 2);
+        let (queue, _) =
+            GraphWriteQueue::deserialize(&app.meta.caldav.as_ref().unwrap().graph_pending_writes);
+        assert!(matches!(
+            &queue.writes[1],
+            GraphPendingWrite::Delete { graph_event_id, .. } if graph_event_id == "srv-9"
+        ));
+    }
+
+    struct ScriptedGraph {
+        responses: std::sync::Mutex<Vec<GraphResponse>>,
+        requests: std::sync::Mutex<Vec<(String, String)>>,
+    }
+    impl GraphTransport for ScriptedGraph {
+        fn request(
+            &self,
+            method: &str,
+            url: &str,
+            _token: &str,
+            _body: Option<&str>,
+        ) -> Result<GraphResponse, String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((method.into(), url.into()));
+            let mut responses = self.responses.lock().unwrap();
+            if responses.is_empty() {
+                return Err("no scripted response".into());
+            }
+            Ok(responses.remove(0))
+        }
+    }
+
+    #[test]
+    fn graph_sync_round_replays_then_delta_and_persists_cursor() {
+        let now = 1_800_000_000i64;
+        let mut app = graph_demo_app();
+        let local_id = app.store.calendars[0].id.clone();
+        let start = DateTime::from_epoch_seconds_utc(now + 86_400);
+        app.store.add_event(Event::new(
+            "local-new",
+            &local_id,
+            "Offline edit",
+            start,
+            start.add_minutes(30),
+        ));
+        let mut queue = GraphWriteQueue::default();
+        queue.enqueue(GraphPendingWrite::Create {
+            local_event_id: "local-new".into(),
+            graph_calendar_id: String::new(),
+            title: "Offline edit".into(),
+            body_json: "{}".into(),
+        });
+        app.meta.caldav.as_mut().unwrap().graph_pending_writes = queue.serialize();
+        let ok = |body: &str| GraphResponse {
+            status: 200,
+            body: body.into(),
+            retry_after_secs: None,
+        };
+        let transport = ScriptedGraph {
+            responses: std::sync::Mutex::new(vec![
+                ok(
+                    r#"{"value":[{"id":"c1","name":"Calendar","isDefaultCalendar":true,"canEdit":true}]}"#,
+                ),
+                ok(r#"{"id":"srv-new"}"#),
+                ok(
+                    r#"{"value":[{"id":"srv-new","subject":"Offline edit","start":{"dateTime":"2027-01-16T08:00:00","timeZone":"UTC"},"end":{"dateTime":"2027-01-16T08:30:00","timeZone":"UTC"}}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/calendars/c1/calendarView/delta?$deltatoken=t1"}"#,
+                ),
+            ]),
+            requests: std::sync::Mutex::new(Vec::new()),
+        };
+        let summary =
+            graph_sync_with_transport(&transport, &mut app.store, &mut app.meta, "tok", now)
+                .unwrap();
+        assert!(summary.contains("1 Microsoft change(s) sent"), "{summary}");
+        assert!(summary.contains("full"), "{summary}");
+        assert!(app.store.event("graph:srv-new").is_some());
+        let caldav = app.meta.caldav.as_ref().unwrap();
+        assert!(caldav.graph_delta_link.contains("t1"));
+        assert_eq!(caldav.graph_account, "ada@outlook.com");
+        assert!(caldav.graph_pending_writes.is_empty());
+        assert_eq!(caldav.last_sync_unix, Some(now));
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests[1].0, "POST");
+        assert!(requests[2].1.contains("/calendarView/delta?"));
     }
 }

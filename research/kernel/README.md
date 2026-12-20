@@ -1,11 +1,9 @@
 # Crabby kernel research prototype (UEFI boot + CPU + PCI probe + sched/heap + userspace subsets)
 
-**Status: research prototype on an isolated branch
-(`research/kernel-userspace-elf-syscall-preempt`, stacked on
-`research/kernel-pci-virtio-nvme-sched-heap` →
-`research/kernel-cpu-irq`, building on the merged
-`research/kernel-uefi-prototype` hello). Not shipped, not in CI,
-not an operating system yet.** This is the P1 bare-metal bring-up
+**Status: research prototype, merged to `main` and quarantined in
+`research/kernel/` (own Cargo workspace, root `Cargo.toml`
+`exclude`). Not shipped, not in CI, not an operating system
+yet.** This is the P1 bare-metal bring-up
 from the dual-personality OS research: prove the UEFI boot path in
 Rust, own the CPU state firmware used to lend us (GDT/IDT, paging,
 stack, interrupt routing), enumerate the PCI bus and probe
@@ -80,7 +78,77 @@ probe decode against a synthetic config space, the boundary-tag
 heap allocator, scheduler policy (RR/priority/aging/sleep/
 preemption contract), ELF64 parsing + load planning, syscall
 dispatch + user-pointer validation, and TSS field offsets.
-**83 unit tests, all passing** (`cargo test` in this directory).
+**246 unit tests, all passing** (`cargo test` in this directory;
+count re-verified 2026-12-19 — it drifts as core models land, so
+trust `cargo test` over this number).
+
+Hostile-input round 3 (2026-12-19, host/script evidence only; no
+new QEMU, UEFI-target, or real-hardware claim) tightened the
+firmware/device/user boundaries: zero ACPI table addresses and
+physically overlapping MCFG windows are rejected/skipped;
+duplicate MADT IOAPIC/override entries, forged `BootInfo`
+reserved/flag/map-shape fields, and truncated or wrapping UEFI
+memory-map decodes fail closed; design-only drivers now report a
+distinct non-bound state and duplicate device registration is
+rejected; PCI vendor 0 is absent, BAR probing clears bus-master
+and never writes back W1C status bits, and probe windows must lie
+inside a sized memory BAR; ELF entry/`AT_PHDR` and segment file
+ranges must name mapped file bytes, images may not claim the user
+stack/guard or APIC MMIO pages, and forged brk state cannot drive
+mapping sync; heap alignment is payload-address alignment; paging
+rejects duplicate table frames and reserved bits in an existing
+path before mutation; personality spawn cannot alias a registered
+PID and its undo table is an explicit bounded window (oldest
+unspent record evicted, never a silent missing token); PS/2 error
+bytes cancel a pending extended prefix. The QEMU smoke verdict
+now requires each marker exactly once in emission order and does
+not grep an oversize/unmeasurable serial log. Boot-shell wiring
+for these rules still needs a fresh QEMU/UEFI boot to be called
+boot-verified.
+
+Hostile-input round 4 (2026-12-19, host evidence only) audited
+the remaining core modules with seeded corpus/model tests:
+MADT capacity truncation, duplicate LAPIC/IOAPIC ids, a second
+LAPIC address override, non-ISA/reserved override encodings, and
+exception vectors programmed as IRQs are refused; misaligned
+`BootInfo` map/RSDP/runtime pointers fail validation; a
+design-only or capability-denied driver no longer shadows a
+bindable lower-scoring driver, and duplicate named drivers /
+log-injecting descriptor strings are rejected; forged
+kind-mismatched VMAs vouch for nothing, brk cannot grow over an
+existing VMA or invent a heap for an imageless space, and exit
+codes saturate instead of truncating to success; the scheduler
+requires a live excepted task for "all exited", sleepers do not
+wake at tick saturation, and re-picks/yields are accounted
+honestly; TSS descriptor limits never claim past the TSS,
+handlerless IDT gates encode as missing, and null/non-canonical
+TSS stack tops are refused; `align_up` hostile alignments and a
+zero-capacity ring log no longer panic or under-report drops.
+
+Single-pass completion round (2026-12-19, host evidence only;
+no new QEMU, UEFI-target, or real-hardware claim) closed the
+remaining offline-completable core surface: ACPI GAS decoder,
+FADT ("FACP") and HPET table/capabilities parsing, RSDT entry
+API, MSI/MSI-X capability decode + LAPIC message encode,
+NVMe CC decode and queue/page-size helpers, x2APIC MSR and
+IOAPIC version/pin helpers — all host-tested models, **none
+wired into the boot path yet** (no MSI is enabled, no FADT/HPET
+register is touched; that needs the IOMMU/UC-MMIO rungs and a
+fresh QEMU boot). The same round fixed audit findings across
+the core: enumeration counts dropped bridge subtrees, header
+anomalies, BAR overlaps, and restore mismatches instead of
+reporting a false-complete inventory; capability walks report
+truncation/breakage; MADT cross-entry aliasing (LAPIC/IOAPIC
+page, overlapping GSI ranges, ownerless overrides, empty CPU
+inventory, duplicate UIDs, truncated known entries) is
+rejected and x2APIC processors are inventoried explicitly;
+probe-only drivers bind with their stage in the result and
+tied drivers report Ambiguous instead of first-registered
+wins; directory capabilities scope file/image names to their
+directory; address encoders refuse aliasing inputs instead of
+masking them. Boot-shell callers were updated for the changed
+core APIs, but the shell itself still needs a UEFI-target
+build + QEMU smoke to be called boot-verified.
 
 The hardware-touching shell (`crates/crabby-boot-uefi`) contains
 hand-written raw UEFI structs and the only `unsafe` in the
@@ -89,10 +157,10 @@ prototype. It is verified by booting, not by unit tests:
 QEMU/OVMF with virtio-blk + virtio-net + NVMe devices attached,
 injects a key press through the QEMU monitor after the kernel
 prints `CRABBY-KERNEL-IRQ-READY`, and passes only if the serial
-log reaches every marker: `PCI-OK`, `VIRTIO-PROBE-OK`,
-`NVME-PROBE-OK`, `HEAP-OK`, `SCHED-OK`, `USER-OK`, `ELF-OK`,
-`SYSCALL-OK`, `PREEMPT-OK`, `CPU-IRQ-OK`, `HELLO-OK`
-(all prefixed `CRABBY-KERNEL-`). The earlier hello rung was **verified
+log reaches every marker exactly once and in emission order:
+`PCI-OK`, `VIRTIO-PROBE-OK`, `NVME-PROBE-OK`, `HEAP-OK`,
+`SCHED-OK`, `USER-OK`, `ELF-OK`, `SYSCALL-OK`, `PREEMPT-OK`,
+`CPU-IRQ-OK`, `HELLO-OK` (all prefixed `CRABBY-KERNEL-`). The earlier hello rung was **verified
 2026-12-16** (QEMU 8.2.2, OVMF 2024.02, q35, 256 MiB): GOP
 1280x800 BGRX, `ExitBootServices` succeeded, ~205 MiB usable,
 hello reached, framebuffer console confirmed by screendump.
@@ -151,10 +219,12 @@ a regression test. Real hardware remains untested.
 | Memory-map sanitize + bump frame allocator | Implemented, host-tested |
 | Buddy frame allocator + reclaim policy | Implemented in core, host-tested; **not yet wired into boot path** (bump allocator still runs at boot) — see `docs/FRAME_ALLOC.md` |
 | ACPI RSDP discovery + MADT walk | Implemented in boot path (RSDP → XSDT/RSDT → MADT, checksum-verified; defaults + log if absent) |
-| ACPI table parsing (RSDP/XSDT/MADT/MCFG, checksums) | Implemented in core, host-tested, wired to real tables |
+| ACPI table parsing (RSDP/XSDT/RSDT/MADT/MCFG, checksums) | Implemented in core, host-tested, wired to real tables |
+| ACPI FADT/HPET + GAS parsing | Implemented in core, host-tested; FADT/HPET parsed + logged at boot (log-only, no PM/reset/HPET operation, fresh QEMU boot evidence owed) |
+| MSI/MSI-X decode + message encode | Implemented in core, host-tested; **not enabled on any device** (needs IOMMU/remapping + QEMU evidence) |
 | PCI decode (IDs, BARs, match rules) | Implemented in core, host-tested |
 | PCI enumeration (ECAM + CF8/CFC) | Implemented + QEMU-verified (bridge recursion, multi-function, BAR sizing/restore, capability walk) |
-| Driver registry (match + capability policy) | Implemented; enumerated devices bound under probe policy (DMA drivers Denied until IOMMU) |
+| Driver registry (match + capability policy) | Implemented; enumerated devices bound under probe policy (DMA drivers Denied until IOMMU; design-only matches report `DesignOnly`, never Bound) |
 | Own GDT/TSS/IDT, exception handling | Implemented (all 256 vectors, IST stacks for DF/NMI, int3 + guard-fault self-tests) |
 | Own paging / page tables | Implemented (identity 2 MiB map + high guarded stacks + UC MMIO pages; identity is RW supervisor — **not W^X** — while user pages are W^X per-process) |
 | Own stack | Implemented (64 KiB kernel stack, guard page, firmware stack abandoned) |
@@ -199,11 +269,25 @@ decision point, not a silent drift.
 
 ```sh
 cd research/kernel
-cargo test                                   # 94 host tests
+cargo test                                   # host tests (count above)
+./scripts/test-scripts.sh                    # offline script/verdict tests (stubbed QEMU; boots nothing)
 rustup target add x86_64-unknown-uefi        # one-time
 cargo build --release -p crabby-boot-uefi --target x86_64-unknown-uefi
 ./scripts/qemu-smoke.sh                      # needs qemu-system-x86_64 + OVMF + python3
 ```
+
+`qemu-smoke.sh` exit 2 means a requirement is missing or an
+input is unusable (no qemu/OVMF/UEFI target, oversize or
+comma-bearing firmware path) and **nothing was tested** — it is
+not a pass and not a boot failure. Exit 1 is a real verdict
+failure: a required marker missing, duplicated, or out of order
+as an exact serial line, an oversize/unmeasurable serial log, or a
+FAIL/PANIC/EXCEPTION/NO-KEY marker present even alongside every
+OK marker. On a host without qemu/OVMF/the UEFI target, QEMU
+boot evidence is owed, not implied by `cargo test` or
+`test-scripts.sh` passing; the dated 2026-12-16 QEMU results
+above are the last boot evidence recorded here, and real
+hardware remains untested.
 
 Tested with rustc 1.100.1 (stable) on x86_64 Linux. The boot crate
 also compiles on the host as a stub that prints build instructions,
@@ -219,7 +303,7 @@ so `cargo test` for the whole research workspace works anywhere.
    Remaining: MSI/MSI-X, UC MMIO mapping under our page tables,
    IOMMU (VT-d/AMD-Vi) policy grant, then first *operating*
    drivers (virtio-blk/net, NVMe admin+IO queues).
-3. **ACPI depth**: FADT in the boot path (MADT/MCFG done); AML
+3. **ACPI depth**: FADT/HPET + GAS parsing done in core, FADT/HPET boot log wired (operating PM/reset/HPET still owed, QEMU evidence owed); AML
    interpreter decision (port an existing one vs. write) is a
    major fork — see `docs/DRIVERS.md`.
 4. ~~**Heap + kernel threads/scheduler subsets**~~ and

@@ -776,6 +776,112 @@ pub fn lint_sheets(sheets: &[Sheet], policy: &LintPolicy) -> Result<LintReport, 
                 }
             }
         }
+        // Conditional formatting (Leap-20): a rule whose fill
+        // and ink are too close to read, and a rule matching
+        // nothing at all (stale range/operand), are facts the
+        // model proves; both are reported, never auto-fixed.
+        for rule in &sheet.cf_rules {
+            if matches!(
+                rule.kind,
+                crate::sheet::CfKind::TimePeriod {
+                    reference_serial: None,
+                    ..
+                }
+            ) {
+                finding(
+                    &mut out,
+                    LintKind::EmptySheet,
+                    LintSeverity::Info,
+                    format!("sheet {:?} {}", sheet.name, rule.reference()),
+                    format!(
+                        "conditional rule {} has no date anchor (imported); re-anchor to evaluate it",
+                        rule.label()
+                    ),
+                );
+                continue;
+            }
+            if let (Some(fill), Some(ink)) = (rule.style.fill, rule.style.ink) {
+                let a = contrast_vs_white_x100(fill).max(1);
+                let b = contrast_vs_white_x100(ink).max(1);
+                let ratio_x100 = a.max(b) * 100 / a.min(b);
+                if ratio_x100 < policy.min_contrast_x100 {
+                    finding(
+                        &mut out,
+                        LintKind::LowContrastColor,
+                        LintSeverity::Warning,
+                        format!("sheet {:?} {}", sheet.name, rule.reference()),
+                        format!(
+                            "conditional rule {} ink #{ink:06x} on fill #{fill:06x} contrast {}.{:02}:1 is below {}.{:02}:1",
+                            rule.label(),
+                            ratio_x100 / 100,
+                            ratio_x100 % 100,
+                            policy.min_contrast_x100 / 100,
+                            policy.min_contrast_x100 % 100
+                        ),
+                    );
+                }
+            }
+            if sheet.cf_match_count(rule) == 0 {
+                finding(
+                    &mut out,
+                    LintKind::EmptySheet,
+                    LintSeverity::Info,
+                    format!("sheet {:?} {}", sheet.name, rule.reference()),
+                    format!(
+                        "conditional rule {} matches no cells right now (stale range or operand?)",
+                        rule.label()
+                    ),
+                );
+            }
+        }
+        // Data validation (Leap-22): cells breaking a rule
+        // (circled in the grid) and list rules whose source
+        // range is entirely blank (nothing can ever pass).
+        if !sheet.dv_rules.is_empty() {
+            let (invalid, total) = sheet.dv_invalid_cells(5);
+            if total > 0 {
+                finding(
+                    &mut out,
+                    LintKind::FormulaErrorCell,
+                    LintSeverity::Warning,
+                    format!("sheet {:?}", sheet.name),
+                    format!(
+                        "{total} cell(s) break data validation, first at {}",
+                        invalid
+                            .iter()
+                            .map(|a| a.name())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
+            }
+            for rule in &sheet.dv_rules {
+                if let crate::sheet::DvKind::ListRange { lo, hi } = &rule.kind {
+                    let any = (lo.row..=hi.row).any(|row| {
+                        (lo.col..=hi.col).any(|col| {
+                            !matches!(
+                                sheet.value(crate::sheet::CellAddr::new(col, row)),
+                                CellValue::Empty
+                            )
+                        })
+                    });
+                    if !any {
+                        finding(
+                            &mut out,
+                            LintKind::EmptySheet,
+                            LintSeverity::Warning,
+                            format!("sheet {:?} {}", sheet.name, rule.reference()),
+                            format!(
+                                "validation rule {} lists from {}:{} which is entirely blank; no value can pass",
+                                rule.label(),
+                                lo.name(),
+                                hi.name()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         if errors > 0 {
             finding(
                 &mut out,

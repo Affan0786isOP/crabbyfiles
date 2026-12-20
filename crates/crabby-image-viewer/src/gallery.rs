@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// promise in the filmstrip.
 pub const IMAGE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ppm", "pgm", "pbm", "tif", "tiff", "svg", "qoi",
-    "tga", "icb", "vda", "vst", "ico", "cur", "pam", "pfm", "ff",
+    "tga", "icb", "vda", "vst", "ico", "cur", "pam", "pfm", "ff", "pcx",
 ];
 
 pub fn is_image_path(path: &Path) -> bool {

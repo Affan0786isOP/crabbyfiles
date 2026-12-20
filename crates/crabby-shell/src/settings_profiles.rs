@@ -21,7 +21,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::settings_bundle::is_sensitive_key;
+use foundation::{Config, ConfigValue};
+
+use crate::settings_bundle::{self, is_sensitive_key};
 
 pub const MAX_PROFILES: usize = 32;
 pub const MAX_KEYS_PER_PROFILE: usize = 1024;
@@ -385,6 +387,87 @@ impl ProfileStore {
             .map(|t| ProfileStore::deserialize(&t))
             .unwrap_or_default()
     }
+}
+
+/// Flatten a config document to the scalar string map a
+/// profile stores. Arrays/tables cannot live in a profile;
+/// they are reported in the second return value instead of
+/// being silently dropped. Sensitive keys stay in the map
+/// here so `capture` can refuse them by name.
+pub fn flatten_scalars(cfg: &Config) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut out = BTreeMap::new();
+    let mut skipped = Vec::new();
+    for (key, value) in cfg.flatten() {
+        match value {
+            ConfigValue::String(v) => {
+                out.insert(key, v);
+            }
+            ConfigValue::Bool(v) => {
+                out.insert(key, v.to_string());
+            }
+            ConfigValue::Integer(v) => {
+                out.insert(key, v.to_string());
+            }
+            ConfigValue::Float(v) => {
+                out.insert(key, v.to_string());
+            }
+            ConfigValue::Array(_) | ConfigValue::Table(_) => {
+                skipped.push(format!("{key} (not a scalar setting)"));
+            }
+        }
+    }
+    (out, skipped)
+}
+
+/// Merge an apply plan (changed key/value strings) into the
+/// current document, restoring each value's type from the
+/// current document when the key exists there (bool/int/
+/// float stay typed; new keys infer bool/int, else string).
+/// The merged document is validated through the bundle
+/// import checker, so a profile can never store a value the
+/// import path would refuse; on error nothing is returned
+/// and the caller writes nothing.
+pub fn merged_config_for_plan(
+    current: &Config,
+    plan: &[(String, String)],
+) -> Result<Config, String> {
+    let mut merged = current.clone();
+    for (key, value) in plan {
+        validate_entry(key, value)?;
+        let typed = match current.get(key) {
+            Some(ConfigValue::Bool(_)) => match value.as_str() {
+                "true" => ConfigValue::Bool(true),
+                "false" => ConfigValue::Bool(false),
+                _ => return Err(format!("invalid boolean for {key}: {value:?}")),
+            },
+            Some(ConfigValue::Integer(_)) => value
+                .parse::<i64>()
+                .map(ConfigValue::Integer)
+                .map_err(|_| format!("invalid integer for {key}: {value:?}"))?,
+            Some(ConfigValue::Float(_)) => value
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .map(ConfigValue::Float)
+                .ok_or_else(|| format!("invalid number for {key}: {value:?}"))?,
+            Some(ConfigValue::String(_)) => ConfigValue::String(value.clone()),
+            Some(ConfigValue::Array(_)) | Some(ConfigValue::Table(_)) => {
+                return Err(format!("{key} is not a scalar setting"));
+            }
+            None => match value.as_str() {
+                "true" => ConfigValue::Bool(true),
+                "false" => ConfigValue::Bool(false),
+                _ => match value.parse::<i64>() {
+                    Ok(n) => ConfigValue::Integer(n),
+                    Err(_) => ConfigValue::String(value.clone()),
+                },
+            },
+        };
+        merged.set(key, typed);
+    }
+    // Whole-document validation, same gate as bundle import.
+    settings_bundle::import_preview(current, &merged.serialize())?;
+    Ok(merged)
 }
 
 pub fn profiles_path(data_dir: &Path) -> PathBuf {
@@ -761,5 +844,42 @@ mod tests {
         let back = DisplayRecallStore::deserialize(&store.serialize());
         assert_eq!(back, store);
         assert!(store.forget(&["eDP-1"]));
+    }
+    #[test]
+    fn flatten_and_merge_round_trip_typed() {
+        let mut cfg = Config::new();
+        cfg.set("display.night_light", ConfigValue::Bool(false));
+        cfg.set("power.sleep_min", ConfigValue::Integer(30));
+        cfg.set("personalization.theme", ConfigValue::String("dark".into()));
+        cfg.set(
+            "ext.list",
+            ConfigValue::Array(vec![ConfigValue::String("a".into())]),
+        );
+        let (flat, skipped) = flatten_scalars(&cfg);
+        assert_eq!(flat["display.night_light"], "false");
+        assert_eq!(flat["power.sleep_min"], "30");
+        assert_eq!(skipped.len(), 1);
+        let mut store = ProfileStore::new();
+        let refused = store.capture("Work", &flat, 7).unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let mut live = cfg.clone();
+        live.set("display.night_light", ConfigValue::Bool(true));
+        live.set("power.sleep_min", ConfigValue::Integer(10));
+        let (live_flat, _) = flatten_scalars(&live);
+        let plan = store.apply_plan("Work", &live_flat).unwrap();
+        assert_eq!(plan.len(), 2);
+        let merged = merged_config_for_plan(&live, &plan).unwrap();
+        assert_eq!(
+            merged.get("display.night_light"),
+            Some(&ConfigValue::Bool(false))
+        );
+        assert_eq!(
+            merged.get("power.sleep_min"),
+            Some(&ConfigValue::Integer(30))
+        );
+        let bad = vec![("personalization.theme".to_string(), "evil".to_string())];
+        assert!(merged_config_for_plan(&live, &bad).is_err());
+        let bad_bool = vec![("display.night_light".to_string(), "yes".to_string())];
+        assert!(merged_config_for_plan(&live, &bad_bool).is_err());
     }
 }

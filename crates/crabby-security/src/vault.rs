@@ -45,8 +45,42 @@
 //! - A wrong password and a corrupted/tampered file are
 //!   indistinguishable by design (single AEAD failure), so the
 //!   error says exactly that instead of guessing.
+//! - KDF floors are enforced on create, on unlock (stored
+//!   header parameters) and on save: Argon2id below 19 MiB /
+//!   t=2 / p=1, PBKDF2 below 600,000 iterations, or a salt that
+//!   is not 128-bit is refused with an explicit below-policy
+//!   error before any derivation — never silently derived at
+//!   the weaker strength, and never re-sealed weaker. The
+//!   honest cost: a vault file written below these floors
+//!   (only test fixtures and tampered files should exist;
+//!   production defaults have always been at/above them)
+//!   cannot be unlocked or migrated by this build. Legacy
+//!   PBKDF2 vaults at/above the floor still unlock and migrate
+//!   to Argon2id; they are flagged by `needs_rehash` until
+//!   then.
+//! - Inter-process locking ([`VaultLock`]) is advisory: it
+//!   serializes cooperating CrabbyFiles processes across the
+//!   unlock-load → edit → save read-modify-write sequence so
+//!   two windows cannot silently overwrite each other's
+//!   entries. It is an OS file lock (`flock`/`LockFileEx` via
+//!   `File::try_lock`) on `<vault>.lock`, released by the
+//!   kernel when the holder's handle closes, including on
+//!   process death — a leftover lock *file* is therefore not
+//!   a stale lock and is never deleted (deleting it under a
+//!   holder would split the lock domain). A hostile process
+//!   running as the same user can ignore or unlink it; this
+//!   lock prevents accidental lost updates between our own
+//!   processes, it is not a security boundary against
+//!   same-uid malware. While a session lock is held, a second
+//!   process's unlock-for-edit/save fails closed after a
+//!   bounded wait; read-only [`load_sealed`] snapshots remain
+//!   possible because saves rename atomically. Vault paths
+//!   whose parent chain contains a symlink, whose parent
+//!   directory is other-writable, or whose vault file
+//!   is group/other-accessible are refused rather than
+//!   silently trusted (see the file I/O section).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use foundation::crypto::{chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, hmac_sha256};
 
@@ -73,6 +107,19 @@ pub const DEFAULT_ARGON2_P_COST: u32 = 1;
 pub const MAX_ARGON2_M_COST_KIB: u32 = 256 * 1024;
 pub const MAX_ARGON2_T_COST: u32 = 10;
 pub const MAX_ARGON2_P_COST: u32 = 8;
+/// KDF policy floors, enforced on create, on unlock (against
+/// the stored header, so a downgraded file is refused before
+/// derivation) and on save. These are the OWASP Password
+/// Storage Cheat Sheet minimums this vault has always used as
+/// defaults; anything weaker is not a vault this build will
+/// create, open, or persist.
+pub const MIN_PBKDF2_ITERATIONS: u32 = DEFAULT_ITERATIONS;
+pub const MIN_ARGON2_M_COST_KIB: u32 = DEFAULT_ARGON2_M_COST_KIB;
+pub const MIN_ARGON2_T_COST: u32 = DEFAULT_ARGON2_T_COST;
+pub const MIN_ARGON2_P_COST: u32 = DEFAULT_ARGON2_P_COST;
+/// Minimum salt length for any KDF use in this crate (the
+/// vault header salt is exactly this, 128-bit).
+pub const MIN_SALT_LEN: usize = 16;
 
 /// Argon2id work parameters as stored in the v2 header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +146,26 @@ impl Argon2Params {
             return Err(VaultError::Malformed(format!(
                 "implausible Argon2id parameters m={} KiB t={} p={}",
                 self.m_cost_kib, self.t_cost, self.p_cost
+            )));
+        }
+        Ok(())
+    }
+    /// Policy floor check (distinct from the structural
+    /// sanity caps in `validate`): below-floor parameters are
+    /// refused honestly instead of derived at weak strength.
+    pub fn validate_policy(&self) -> VaultResult<()> {
+        if self.m_cost_kib < MIN_ARGON2_M_COST_KIB
+            || self.t_cost < MIN_ARGON2_T_COST
+            || self.p_cost < MIN_ARGON2_P_COST
+        {
+            return Err(VaultError::Malformed(format!(
+                "Argon2id parameters m={} KiB t={} p={} are below the minimum KDF policy (m>={} KiB, t>={}, p>={}); refusing to derive at weakened strength",
+                self.m_cost_kib,
+                self.t_cost,
+                self.p_cost,
+                MIN_ARGON2_M_COST_KIB,
+                MIN_ARGON2_T_COST,
+                MIN_ARGON2_P_COST
             )));
         }
         Ok(())
@@ -130,6 +197,21 @@ impl KdfParams {
             KdfParams::Argon2id(_) => KDF_ARGON2ID,
         }
     }
+    /// KDF policy floor check for create/unlock/save. See
+    /// [`MIN_PBKDF2_ITERATIONS`] / [`MIN_ARGON2_M_COST_KIB`].
+    pub fn validate_policy(&self) -> VaultResult<()> {
+        match self {
+            KdfParams::Pbkdf2 { iterations } => {
+                if *iterations < MIN_PBKDF2_ITERATIONS {
+                    return Err(VaultError::Malformed(format!(
+                        "PBKDF2 iteration count {iterations} is below the minimum KDF policy ({MIN_PBKDF2_ITERATIONS}); refusing to derive at weakened strength"
+                    )));
+                }
+                Ok(())
+            }
+            KdfParams::Argon2id(p) => p.validate_policy(),
+        }
+    }
     pub fn needs_rehash(&self) -> bool {
         match self {
             // Every PBKDF2 vault should migrate to Argon2id.
@@ -143,15 +225,13 @@ impl KdfParams {
                 format!("PBKDF2-HMAC-SHA256, {iterations} iterations (legacy, migrates to Argon2id on unlock)")
             }
             KdfParams::Argon2id(p) => format!(
-                "Argon2id, {} MiB memory, t={}, p={}",
-                p.m_cost_kib / 1024,
-                p.t_cost,
-                p.p_cost
+                "Argon2id, {} KiB memory, t={}, p={}",
+                p.m_cost_kib, p.t_cost, p.p_cost
             ),
         }
     }
 }
-pub const SALT_LEN: usize = 16;
+pub const SALT_LEN: usize = MIN_SALT_LEN;
 pub const NONCE_LEN: usize = 12;
 pub const KEY_LEN: usize = 32;
 /// Sanity caps for the decrypted payload parser.
@@ -165,7 +245,19 @@ pub const DEFAULT_AUTO_LOCK_SECS: u64 = 300;
 const HEADER_LEN_V1: usize = 9 + 1 + 1 + 4 + 1 + SALT_LEN + NONCE_LEN;
 /// v2 (Argon2id): magic, ver, kdf, m/t/p u32 each, salt-len, salt, nonce.
 const HEADER_LEN_V2: usize = 9 + 1 + 1 + 12 + 1 + SALT_LEN + NONCE_LEN;
+/// Payload v1: TOTP secret only; parameters are the otpauth
+/// defaults ([`TotpParams::DEFAULT`]) by definition.
+/// Payload v2: written only when an entry carries non-default
+/// TOTP parameters, so vaults that do not use them stay
+/// byte-compatible with v1 readers, and a v1 reader meeting a
+/// v2 payload fails closed (`Unsupported`) instead of silently
+/// verifying with the wrong parameters.
 const PLAINTEXT_VERSION: u8 = 1;
+const PLAINTEXT_VERSION_TOTP_PARAMS: u8 = 2;
+/// Version of the per-entry TOTP parameter block in payload v2.
+const TOTP_PARAMS_SCHEMA_VERSION: u8 = 1;
+/// schema-version + algorithm-id + digits + period-secs (u32 BE).
+const TOTP_PARAMS_BLOCK_LEN: usize = 7;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VaultError {
@@ -259,16 +351,33 @@ fn validate_master_password(password: &[u8]) -> VaultResult<()> {
 /// PBKDF2-HMAC-SHA256 (RFC 8018 §5.2) over the audited HMAC.
 /// Verified against the published test vectors in this module's
 /// tests (password/salt at 1, 2 and 4096 iterations).
+///
+/// This is the raw primitive (the published vectors use a
+/// 4-byte salt and 1 iteration); the *vault* KDF policy floors
+/// ([`KdfParams::validate_policy`], 128-bit salt) are enforced
+/// by the vault create/unlock/save paths, not here. Hostile
+/// parameters are refused, never silently clamped/truncated:
+/// a caller asking for 0 iterations or a 10,000-byte output
+/// gets an error, not a weaker/shorter key than it asked for.
 pub fn pbkdf2_hmac_sha256(
     password: &[u8],
     salt: &[u8],
     iterations: u32,
     out_len: usize,
-) -> Vec<u8> {
-    // Bounded, panic-free even for hostile direct callers: the
-    // header parser enforces tighter limits before derivation.
-    let iterations = iterations.clamp(1, MAX_ITERATIONS);
-    let out_len = out_len.min(1024);
+) -> VaultResult<Vec<u8>> {
+    if password.is_empty()
+        || password.len() > MAX_MASTER_PASSWORD_LEN
+        || salt.is_empty()
+        || salt.len() > 1024
+        || iterations == 0
+        || iterations > MAX_ITERATIONS
+        || out_len == 0
+        || out_len > 1024
+    {
+        return Err(VaultError::Validation(
+            "PBKDF2 password/salt/iterations/output length out of range".into(),
+        ));
+    }
     let mut out = Vec::with_capacity(out_len);
     let mut block_index: u32 = 1;
     while out.len() < out_len {
@@ -289,7 +398,7 @@ pub fn pbkdf2_hmac_sha256(
         wipe(&mut t);
         block_index = block_index.saturating_add(1);
     }
-    out
+    Ok(out)
 }
 
 /// Constant-time equality for secret comparisons (migration
@@ -299,11 +408,11 @@ pub fn pbkdf2_hmac_sha256(
 /// acceptable here (lengths are not the secret), unlike an
 /// early-exit `==` which leaks the matching prefix.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff: u32 = (a.len() ^ b.len()) as u32;
+    let mut diff: usize = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {
         let x = a.get(i).copied().unwrap_or(0);
         let y = b.get(i).copied().unwrap_or(0);
-        diff |= u32::from(x ^ y);
+        diff |= usize::from(x ^ y);
     }
     diff == 0
 }
@@ -319,8 +428,9 @@ pub fn argon2id_derive(
     out: &mut [u8],
 ) -> VaultResult<()> {
     params.validate()?;
-    if password.len() > MAX_MASTER_PASSWORD_LEN
-        || !(8..=64).contains(&salt.len())
+    if password.is_empty()
+        || password.len() > MAX_MASTER_PASSWORD_LEN
+        || !(MIN_SALT_LEN..=64).contains(&salt.len())
         || out.is_empty()
         || out.len() > 1024
     {
@@ -358,10 +468,21 @@ fn fill_nonzero(rng: &mut dyn RandomSource, buf: &mut [u8]) -> VaultResult<()> {
 }
 
 fn derive_key(password: &[u8], salt: &[u8], kdf: KdfParams) -> VaultResult<[u8; KEY_LEN]> {
+    // Vault derivation always uses the exact 128-bit header
+    // salt; anything else is a programming/tampering error,
+    // not a weaker derivation to proceed with. (KDF *strength*
+    // floors are enforced by the create/unlock/save callers;
+    // this helper is also used for the constant-time password
+    // check during migration of an already-unlocked vault.)
+    if salt.len() != SALT_LEN {
+        return Err(VaultError::Validation(
+            "vault salt must be exactly 128 bits".into(),
+        ));
+    }
     let mut key = [0u8; KEY_LEN];
     match kdf {
         KdfParams::Pbkdf2 { iterations } => {
-            let mut derived = pbkdf2_hmac_sha256(password, salt, iterations, KEY_LEN);
+            let mut derived = pbkdf2_hmac_sha256(password, salt, iterations, KEY_LEN)?;
             key.copy_from_slice(&derived);
             wipe(&mut derived);
         }
@@ -407,6 +528,66 @@ impl EntryKind {
     }
 }
 
+/// Explicit TOTP parameters for a vault entry (RFC 6238):
+/// HMAC algorithm, code digits and period. Stored in payload
+/// v2 as a versioned, fixed-size block (schema version,
+/// algorithm id, digits, period as u32 BE) parsed strictly:
+/// unknown schema versions, algorithm ids or out-of-range
+/// digits/periods fail closed at unlock, never defaulted.
+/// Payload v1 entries (secret only, the format the headless
+/// `--totp-enroll`/`--totp-verify` path was landed over) mean
+/// [`TotpParams::DEFAULT`] — the otpauth defaults that path
+/// has always verified with — so existing vaults and their
+/// MAC-bound replay/throttle state keep working unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TotpParams {
+    pub algorithm: crate::totp::TotpAlgorithm,
+    pub digits: u32,
+    pub period_secs: u64,
+}
+
+impl TotpParams {
+    /// otpauth defaults: SHA-1, 6 digits, 30s period.
+    pub const DEFAULT: Self = Self {
+        algorithm: crate::totp::TotpAlgorithm::Sha1,
+        digits: 6,
+        period_secs: 30,
+    };
+
+    /// Same ranges `crate::totp::TotpAccount::new` enforces, so
+    /// a stored parameter set can never be one the verifier
+    /// would reject (or silently clamp) at verify time.
+    pub fn validate(&self) -> VaultResult<()> {
+        if !(6..=8).contains(&self.digits) {
+            return Err(VaultError::Validation(format!(
+                "TOTP digits must be 6..=8, got {}",
+                self.digits
+            )));
+        }
+        if self.period_secs == 0 || self.period_secs > 3600 {
+            return Err(VaultError::Validation(format!(
+                "TOTP period must be 1..=3600 seconds, got {}",
+                self.period_secs
+            )));
+        }
+        Ok(())
+    }
+
+    fn algorithm_id(self) -> u8 {
+        match self.algorithm {
+            crate::totp::TotpAlgorithm::Sha1 => 1,
+            crate::totp::TotpAlgorithm::Sha256 => 2,
+            crate::totp::TotpAlgorithm::Sha512 => 3,
+        }
+    }
+}
+
+impl Default for TotpParams {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// One vault entry. `secret` is the password for logins, the note
 /// body for secure notes, and empty for passkey references.
 #[derive(Clone, PartialEq, Eq)]
@@ -420,6 +601,13 @@ pub struct VaultEntry {
     pub notes: String,
     /// Base32 TOTP secret (see [`crate::totp`]), if enrolled.
     pub totp_secret_base32: Option<String>,
+    /// TOTP parameters for `totp_secret_base32`. `None` with a
+    /// secret present means the legacy/otpauth defaults
+    /// ([`TotpParams::DEFAULT`]); payload parsing normalizes
+    /// that to `Some(DEFAULT)`. Parameters without a secret are
+    /// rejected by validation — they would be dead state a
+    /// future secret could silently inherit.
+    pub totp_params: Option<TotpParams>,
     pub favorite: bool,
     pub created_unix: u64,
     pub modified_unix: u64,
@@ -436,10 +624,19 @@ impl VaultEntry {
             url: String::new(),
             notes: String::new(),
             totp_secret_base32: None,
+            totp_params: None,
             favorite: false,
             created_unix: now_unix,
             modified_unix: now_unix,
         }
+    }
+    /// Parameters verification must use for this entry: the
+    /// stored set, or the otpauth defaults for a legacy
+    /// secret-only entry. `None` when no TOTP secret is stored.
+    pub fn effective_totp_params(&self) -> Option<TotpParams> {
+        self.totp_secret_base32
+            .as_ref()
+            .map(|_| self.totp_params.unwrap_or(TotpParams::DEFAULT))
     }
     fn validate(&self) -> VaultResult<()> {
         if self.title.trim().is_empty() {
@@ -496,13 +693,22 @@ impl VaultEntry {
         if let Some(totp) = &self.totp_secret_base32 {
             if totp.len() > 512
                 || crate::totp::base32_decode(totp)
-                    .map(|s| s.len() < 10)
+                    .map(|s| !(10..=crate::totp::MAX_SECRET_LEN).contains(&s.len()))
                     .unwrap_or(true)
             {
                 return Err(VaultError::Validation(
                     "TOTP secret is not valid base32 of at least 80 bits".into(),
                 ));
             }
+        }
+        match (&self.totp_secret_base32, &self.totp_params) {
+            (None, Some(_)) => {
+                return Err(VaultError::Validation(
+                    "TOTP parameters stored without a TOTP secret".into(),
+                ));
+            }
+            (_, Some(params)) => params.validate()?,
+            _ => {}
         }
         if self.modified_unix != 0
             && self.created_unix != 0
@@ -541,6 +747,7 @@ impl std::fmt::Debug for VaultEntry {
                 "totp_secret_base32",
                 &self.totp_secret_base32.as_ref().map(|_| "<redacted>"),
             )
+            .field("totp_params", &self.totp_params)
             .field("favorite", &self.favorite)
             .finish()
     }
@@ -700,8 +907,20 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 }
 
 fn serialize_entries(entries: &[VaultEntry], next_id: u64) -> Vec<u8> {
+    // Payload v2 only when a non-default parameter set must be
+    // represented; otherwise the exact v1 layout, so existing
+    // readers (and vaults) are unaffected. Callers validate
+    // entries before sealing, so params here are in range.
+    let version = if entries
+        .iter()
+        .any(|e| matches!(e.effective_totp_params(), Some(p) if p != TotpParams::DEFAULT))
+    {
+        PLAINTEXT_VERSION_TOTP_PARAMS
+    } else {
+        PLAINTEXT_VERSION
+    };
     let mut out = Vec::new();
-    out.push(PLAINTEXT_VERSION);
+    out.push(version);
     out.extend_from_slice(&next_id.to_be_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
     for e in entries {
@@ -719,6 +938,16 @@ fn serialize_entries(entries: &[VaultEntry], next_id: u64) -> Vec<u8> {
             Some(secret) => {
                 out.push(1);
                 put_str(&mut out, secret);
+                if version == PLAINTEXT_VERSION_TOTP_PARAMS {
+                    // Every TOTP entry in a v2 payload carries the
+                    // full parameter block (defaults included):
+                    // a missing block is corruption, not a default.
+                    let params = e.effective_totp_params().unwrap_or(TotpParams::DEFAULT);
+                    out.push(TOTP_PARAMS_SCHEMA_VERSION);
+                    out.push(params.algorithm_id());
+                    out.push(params.digits as u8);
+                    out.extend_from_slice(&(params.period_secs as u32).to_be_bytes());
+                }
             }
             None => out.push(0),
         }
@@ -732,7 +961,11 @@ struct Reader<'a> {
 }
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> VaultResult<&'a [u8]> {
-        if self.pos + n > self.bytes.len() {
+        if self
+            .pos
+            .checked_add(n)
+            .map_or(true, |end| end > self.bytes.len())
+        {
             return Err(VaultError::Malformed("truncated vault payload".into()));
         }
         let slice = &self.bytes[self.pos..self.pos + n];
@@ -764,7 +997,7 @@ impl<'a> Reader<'a> {
 fn deserialize_entries(bytes: &[u8]) -> VaultResult<(Vec<VaultEntry>, u64)> {
     let mut r = Reader { bytes, pos: 0 };
     let version = r.u8()?;
-    if version != PLAINTEXT_VERSION {
+    if version != PLAINTEXT_VERSION && version != PLAINTEXT_VERSION_TOTP_PARAMS {
         return Err(VaultError::Unsupported(format!(
             "vault payload version {version}"
         )));
@@ -802,9 +1035,49 @@ fn deserialize_entries(bytes: &[u8]) -> VaultResult<(Vec<VaultEntry>, u64)> {
         let secret = r.string()?;
         let url = r.string()?;
         let notes = r.string()?;
-        let totp_secret_base32 = match r.u8()? {
-            0 => None,
-            1 => Some(r.string()?),
+        let (totp_secret_base32, totp_params) = match r.u8()? {
+            0 => (None, None),
+            1 => {
+                let secret = r.string()?;
+                let params = if version == PLAINTEXT_VERSION_TOTP_PARAMS {
+                    // Strict v2 block: every field required, no
+                    // unknown versions/ids, no out-of-range
+                    // values, and no defaulting on any of it.
+                    let schema = r.u8()?;
+                    if schema != TOTP_PARAMS_SCHEMA_VERSION {
+                        return Err(VaultError::Malformed(format!(
+                            "unknown TOTP params schema version {schema}"
+                        )));
+                    }
+                    let algorithm = match r.u8()? {
+                        1 => crate::totp::TotpAlgorithm::Sha1,
+                        2 => crate::totp::TotpAlgorithm::Sha256,
+                        3 => crate::totp::TotpAlgorithm::Sha512,
+                        other => {
+                            return Err(VaultError::Malformed(format!(
+                                "unknown TOTP algorithm id {other}"
+                            )))
+                        }
+                    };
+                    let digits = r.u8()? as u32;
+                    let period_secs = r.u32()? as u64;
+                    let params = TotpParams {
+                        algorithm,
+                        digits,
+                        period_secs,
+                    };
+                    params.validate().map_err(|e| match e {
+                        VaultError::Validation(m) => VaultError::Malformed(m),
+                        other => other,
+                    })?;
+                    params
+                } else {
+                    // v1 secret-only entry: the otpauth defaults
+                    // the landed headless verifier always used.
+                    TotpParams::DEFAULT
+                };
+                (Some(secret), Some(params))
+            }
             other => {
                 return Err(VaultError::Malformed(format!(
                     "bad TOTP presence flag {other}"
@@ -820,6 +1093,7 @@ fn deserialize_entries(bytes: &[u8]) -> VaultResult<(Vec<VaultEntry>, u64)> {
             url,
             notes,
             totp_secret_base32,
+            totp_params,
             favorite,
             created_unix,
             modified_unix,
@@ -859,7 +1133,7 @@ pub struct UnlockedVault {
     kdf: KdfParams,
     last_activity_unix: u64,
     pub auto_lock_secs: u64,
-    last_nonce: Option<[u8; NONCE_LEN]>,
+    used_nonces: Vec<[u8; NONCE_LEN]>,
 }
 
 impl std::fmt::Debug for UnlockedVault {
@@ -892,35 +1166,48 @@ impl UnlockedVault {
         )
     }
 
-    /// Create a legacy PBKDF2 vault. Exists for migration tests
-    /// and reading old fixtures; production callers should use
-    /// [`UnlockedVault::create`] (Argon2id).
+    /// Create a legacy PBKDF2 vault at or above the KDF policy
+    /// floor. Exists for migration fixtures; production callers
+    /// should use [`UnlockedVault::create`] (Argon2id).
+    /// Below-floor iteration counts are refused, not clamped.
     pub fn create_with_iterations(
         password: &[u8],
         iterations: u32,
         rng: &mut dyn RandomSource,
         now_unix: u64,
     ) -> VaultResult<Self> {
-        if iterations == 0 || iterations > MAX_ITERATIONS {
+        if !(MIN_PBKDF2_ITERATIONS..=MAX_ITERATIONS).contains(&iterations) {
             return Err(VaultError::Validation(format!(
-                "iterations must be 1..={MAX_ITERATIONS}"
+                "iterations must be {MIN_PBKDF2_ITERATIONS}..={MAX_ITERATIONS}                  (KDF policy floor)"
             )));
         }
         Self::create_with_kdf(password, KdfParams::Pbkdf2 { iterations }, rng, now_unix)
     }
 
-    /// Create with explicit Argon2id parameters (tests use small
-    /// memory; production callers should use
-    /// [`UnlockedVault::create`]).
+    /// Create with explicit Argon2id parameters, at or above
+    /// the KDF policy floor (production callers should use
+    /// [`UnlockedVault::create`]). Below-floor or implausible
+    /// parameters are refused, not raised silently.
     pub fn create_with_argon2_params(
         password: &[u8],
         params: Argon2Params,
         rng: &mut dyn RandomSource,
         now_unix: u64,
     ) -> VaultResult<Self> {
+        params
+            .validate()
+            .and_then(|()| params.validate_policy())
+            .map_err(|e| match e {
+                VaultError::Malformed(m) => VaultError::Validation(m),
+                other => other,
+            })?;
         Self::create_with_kdf(password, KdfParams::Argon2id(params), rng, now_unix)
     }
 
+    /// Private constructor. Public create paths enforce the
+    /// KDF policy floors before calling this; only this
+    /// module's tests use it directly, for fast below-floor
+    /// fixtures that the public paths must refuse.
     fn create_with_kdf(
         password: &[u8],
         kdf: KdfParams,
@@ -938,7 +1225,7 @@ impl UnlockedVault {
             kdf,
             last_activity_unix: now_unix,
             auto_lock_secs: DEFAULT_AUTO_LOCK_SECS,
-            last_nonce: None,
+            used_nonces: Vec::new(),
         })
     }
 
@@ -946,10 +1233,29 @@ impl UnlockedVault {
     /// is reported as [`VaultError::WrongPasswordOrCorrupt`] —
     /// never as a definite "wrong password".
     pub fn unlock(bytes: &[u8], password: &[u8], now_unix: u64) -> VaultResult<Self> {
+        Self::unlock_inner(bytes, password, now_unix, true)
+    }
+
+    /// `enforce_kdf_policy` is true for every production
+    /// unlock; only this module's tests pass false, to exercise
+    /// decryption of fast below-floor fixtures. Stored
+    /// parameters below the floor are refused before any
+    /// derivation work, so a downgraded/tampered header cannot
+    /// make unlock derive a weak key (and a genuinely weak
+    /// legacy file fails honestly instead of opening).
+    fn unlock_inner(
+        bytes: &[u8],
+        password: &[u8],
+        now_unix: u64,
+        enforce_kdf_policy: bool,
+    ) -> VaultResult<Self> {
         if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_LEN {
             return Err(VaultError::WrongPasswordOrCorrupt);
         }
         let header = parse_header(bytes)?;
+        if enforce_kdf_policy {
+            header.kdf_params().validate_policy()?;
+        }
         let mut key = derive_key(password, &header.salt, header.kdf_params())?;
         let aad = &bytes[..header.header_len];
         let plaintext =
@@ -975,20 +1281,52 @@ impl UnlockedVault {
             kdf: header.kdf_params(),
             last_activity_unix: now_unix,
             auto_lock_secs: DEFAULT_AUTO_LOCK_SECS,
-            last_nonce: None,
+            // The unlocked file's nonce was used under this key;
+            // re-sealing with it would reuse the AEAD nonce.
+            used_nonces: vec![header.nonce],
         })
     }
 
     /// Seal to bytes with a fresh nonce. The header (including KDF
     /// parameters) is authenticated as AEAD additional data.
     pub fn seal(&mut self, rng: &mut dyn RandomSource) -> VaultResult<Vec<u8>> {
+        // Never seal a payload our own unlock parser would reject
+        // (public entry fields can be mutated between add/update
+        // and seal through a cloned entry reinserted by update,
+        // and timestamps can move backwards).
+        if self.entries.len() > MAX_ENTRIES
+            || self.next_id == 0
+            || self.next_id == u64::MAX
+            || self
+                .entries
+                .iter()
+                .any(|e| e.id == 0 || e.id >= self.next_id)
+        {
+            return Err(VaultError::Validation(
+                "vault entry ids are inconsistent; refusing to seal".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for entry in &self.entries {
+            entry.validate()?;
+            if !seen.insert(entry.id) {
+                return Err(VaultError::Validation(
+                    "duplicate vault entry id; refusing to seal".into(),
+                ));
+            }
+        }
         let mut nonce = [0u8; NONCE_LEN];
         // AEAD nonce reuse under one key is catastrophic: refuse
         // a repeated nonce from a broken RNG instead of sealing.
+        if self.used_nonces.len() >= 4096 {
+            return Err(VaultError::Validation(
+                "nonce history bound reached; change the master password to rekey".into(),
+            ));
+        }
         let mut attempts = 0;
         loop {
             fill_nonzero(rng, &mut nonce)?;
-            if self.last_nonce != Some(nonce) {
+            if !self.used_nonces.contains(&nonce) {
                 break;
             }
             attempts += 1;
@@ -996,7 +1334,7 @@ impl UnlockedVault {
                 return Err(VaultError::NoRandomness);
             }
         }
-        self.last_nonce = Some(nonce);
+        self.used_nonces.push(nonce);
         let (format_version, iterations, m_cost_kib, p_cost, header_len) = match self.kdf {
             KdfParams::Pbkdf2 { iterations } => {
                 (VAULT_FORMAT_VERSION_PBKDF2, iterations, 0, 0, HEADER_LEN_V1)
@@ -1021,6 +1359,36 @@ impl UnlockedVault {
             file_len: 0,
         };
         let header_bytes = header.to_bytes();
+        // Precompute serialized size with checked arithmetic so
+        // an oversized vault errors before allocating plaintext.
+        let mut plain_len: usize = 1 + 8 + 4;
+        for e in &self.entries {
+            plain_len = plain_len
+                .checked_add(8 + 1 + 1 + 8 + 8 + 1)
+                .and_then(|n| {
+                    [&e.title, &e.username, &e.secret, &e.url, &e.notes]
+                        .iter()
+                        .try_fold(n, |acc, f| acc.checked_add(4 + f.len()))
+                })
+                .and_then(|n| match &e.totp_secret_base32 {
+                    // + parameter block when any entry forces a
+                    // v2 payload (see serialize_entries); the
+                    // precompute only bounds allocation, so
+                    // counting it for every TOTP entry is safe.
+                    Some(t) => n.checked_add(4 + t.len() + TOTP_PARAMS_BLOCK_LEN),
+                    None => Some(n),
+                })
+                .ok_or_else(|| {
+                    VaultError::Validation(
+                        "vault contents exceed the maximum sealed file size".into(),
+                    )
+                })?;
+        }
+        if plain_len + header_bytes.len() + 16 > MAX_VAULT_FILE_LEN {
+            return Err(VaultError::Validation(
+                "vault contents exceed the maximum sealed file size".into(),
+            ));
+        }
         let mut plaintext = serialize_entries(&self.entries, self.next_id);
         if plaintext.len() + header_bytes.len() + 16 > MAX_VAULT_FILE_LEN {
             wipe(&mut plaintext);
@@ -1070,6 +1438,9 @@ impl UnlockedVault {
         if !self.needs_rehash() {
             return Ok(false);
         }
+        if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_LEN {
+            return Err(VaultError::WrongPasswordOrCorrupt);
+        }
         let mut candidate = derive_key(password, &self.salt, self.kdf)?;
         let matches = ct_eq(&candidate, &self.key);
         wipe(&mut candidate);
@@ -1099,6 +1470,7 @@ impl UnlockedVault {
         let new_key = derive_key(password, &salt, kdf)?;
         wipe(&mut self.key);
         self.key = new_key;
+        self.used_nonces.clear();
         self.salt = salt;
         self.kdf = kdf;
         self.touch(now_unix);
@@ -1176,7 +1548,10 @@ impl UnlockedVault {
         if entry.created_unix == 0 {
             entry.created_unix = now_unix;
         }
-        entry.modified_unix = now_unix;
+        // Clock rollback / future created time must not mint an
+        // entry the payload parser itself rejects on unlock
+        // (modified < created), which would brick the vault.
+        entry.modified_unix = now_unix.max(entry.created_unix);
         let id = entry.id;
         self.entries.push(entry);
         self.touch(now_unix);
@@ -1193,7 +1568,7 @@ impl UnlockedVault {
         slot.wipe_secrets();
         *slot = entry;
         slot.created_unix = created;
-        slot.modified_unix = now_unix;
+        slot.modified_unix = now_unix.max(created);
         self.touch(now_unix);
         Ok(())
     }
@@ -1310,26 +1685,700 @@ pub struct VaultHealth {
 }
 
 // ------------------------------------------------------------ file I/O
+//
+// Inter-process locking + hardened save/load.
+//
+// The lost-update hazard: process A unlocks (loads), process B
+// unlocks (loads the same bytes), A adds an entry and saves,
+// B adds an entry and saves over A's vault — A's entry is
+// silently gone even though every individual rename was
+// atomic. The fix is an advisory OS file lock held across the
+// whole read-modify-write sequence, mirroring the
+// notifications store lock (`crabby-notifications` persist):
+// `<vault>.lock` beside the vault, created 0600, opened
+// no-follow/non-blocking so a planted symlink/FIFO is refused
+// instead of followed or blocked on, inode re-verified after
+// locking so a swapped lock path cannot split the lock
+// domain, bounded wait then fail closed. The kernel releases
+// the lock when the holder's handle closes (including on
+// process death), so there is no stale-lock breaking and the
+// lock file is never deleted by us.
+//
+// Entry points:
+// - [`unlock_vault_file`] / [`create_vault_file`] acquire the
+//   session lock and return it with the unlocked vault; hold
+//   it until lock/drop of the vault, and persist edits with
+//   [`UnlockedVault::add_entry_and_save_locked`] /
+//   [`UnlockedVault::save_to_file_locked`] /
+//   [`save_sealed_locked`].
+// - [`save_sealed`] acquires the lock itself for the duration
+//   of the write, so even a caller that never took a session
+//   lock cannot clobber a session another process holds — it
+//   waits boundedly, then errors. (Calling plain `save_sealed`
+//   for a vault whose session lock *this* process already
+//   holds therefore times out: use the `_locked` form.)
+// - [`load_sealed`] takes no lock: it is a read-only snapshot,
+//   and atomic-rename saves mean it always sees a complete
+//   old or new vault. It must not be used as the load half of
+//   a read-modify-write without holding [`VaultLock`].
 
-/// Atomically write sealed vault bytes: unique `create_new`
-/// temp file in the same directory (`0600` at creation on
-/// Unix), fsync, rename over the target, parent-directory
-/// fsync. A crash mid-write leaves the previous vault intact,
-/// and a symlink planted at a guessed temp path is never
-/// followed (the temp name is unpredictable and `create_new`
-/// refuses pre-existing paths).
-pub fn save_sealed(path: &Path, sealed: &[u8]) -> VaultResult<()> {
-    crate::write_atomic_private(path, sealed).map_err(VaultError::Io)
+/// How long a writer waits for the vault lock before failing
+/// closed (no read-for-edit, no write) instead of clobbering.
+/// A session holder may keep the lock while its vault is
+/// unlocked, so this is not "the holder is wedged" detection;
+/// it bounds how long a second window waits before telling
+/// the user the vault is open elsewhere.
+pub const VAULT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The advisory lock file beside a vault: `<vault>.lock`.
+/// Never read, written, renamed, or deleted by us.
+pub fn vault_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
 }
 
+/// RAII guard for the vault session lock; dropping it (closing
+/// the handle) releases the OS lock. Hold it from
+/// unlock-load/create until the vault is locked/dropped.
+pub struct VaultLock {
+    _file: std::fs::File,
+    vault_path: PathBuf,
+}
+
+impl std::fmt::Debug for VaultLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultLock")
+            .field("vault_path", &self.vault_path)
+            .finish()
+    }
+}
+
+impl VaultLock {
+    /// The vault path this lock was acquired for.
+    pub fn vault_path(&self) -> &Path {
+        &self.vault_path
+    }
+    fn check_path(&self, path: &Path) -> VaultResult<()> {
+        // Exact-path comparison, fail closed: a lock taken for
+        // one spelling of a path does not prove exclusion for
+        // another spelling (relative vs absolute, `..`, …), so
+        // `_locked` saves must use the path the lock names.
+        if self.vault_path != path {
+            return Err(VaultError::Io(format!(
+                "vault lock was acquired for {}, not {}; refusing to save under the wrong lock",
+                self.vault_path.display(),
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Every existing component of `parent` must be a plain
+/// directory (macOS canonical /tmp, /var, /etc links exempt),
+/// so lock/temp/rename cannot be redirected through a symlink
+/// planted in the vault's directory chain. Mirrors the
+/// notifications store check. Honest cost: a vault under a
+/// legitimately symlinked home/state directory is refused
+/// with this error rather than followed; point the state
+/// directory at the real path.
+fn check_parent_components(parent: &Path) -> VaultResult<()> {
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp.as_os_str());
+        let Ok(md) = std::fs::symlink_metadata(&cur) else {
+            continue; // does not exist yet; creation is checked after
+        };
+        if md.file_type().is_symlink() {
+            let exempt = matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc"))
+                && std::fs::read_link(&cur)
+                    .map(|t| {
+                        matches!(
+                            t.to_str(),
+                            Some("private/tmp" | "private/var" | "private/etc")
+                        )
+                    })
+                    .unwrap_or(false);
+            if exempt {
+                continue;
+            }
+            return Err(VaultError::Io(format!(
+                "vault directory component is a symlink: {}; refusing to follow it",
+                cur.display()
+            )));
+        }
+        if !md.is_dir() {
+            return Err(VaultError::Io(format!(
+                "vault directory component is not a directory: {}",
+                cur.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The directory a vault path lives in (`.` for a bare file
+/// name), with the component and writability checks applied.
+/// An other-writable parent lets any local user swap the
+/// vault/lock/temp entries between our checks and the rename,
+/// so it is refused. Group-writable is *not* refused: umask
+/// 002 with a user-private group is a standard setup (and the
+/// directories we create ourselves are 0700 anyway), so
+/// refusing it would break ordinary installs; the residual
+/// risk in a genuinely shared group, and in ancestors above
+/// the parent (not mode-checked), is documented rather than
+/// silently claimed away.
+fn checked_parent_dir(path: &Path) -> VaultResult<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    check_parent_components(&parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(md) = std::fs::symlink_metadata(&parent) {
+            if md.is_dir() && md.permissions().mode() & 0o002 != 0 {
+                return Err(VaultError::Io(format!(
+                    "vault directory {} is other-writable; refusing to trust it (chmod 700 it)",
+                    parent.display()
+                )));
+            }
+        }
+    }
+    Ok(parent)
+}
+
+/// Acquire the exclusive vault lock with [`VAULT_LOCK_TIMEOUT`].
+pub fn acquire_vault_lock(path: &Path) -> VaultResult<VaultLock> {
+    acquire_vault_lock_with_timeout(path, VAULT_LOCK_TIMEOUT)
+}
+
+/// Acquire the exclusive vault lock, waiting at most `timeout`
+/// for a current holder. Fail-closed: on timeout, a symlinked
+/// or non-regular lock file, a hardlinked or
+/// group/other-accessible lock file that cannot be tightened
+/// to 0600, or a symlinked/writable vault parent, this errors
+/// and the caller must not read-for-edit or write. A zero
+/// timeout is a single non-blocking attempt.
+pub fn acquire_vault_lock_with_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> VaultResult<VaultLock> {
+    checked_parent_dir(path)?;
+    // Create the parent (0700 for directories we create) the
+    // same way the atomic writer does, then re-check: creation
+    // must not have followed a component swapped in meanwhile.
+    crate::ensure_parent_dir(path).map_err(VaultError::Io)?;
+    checked_parent_dir(path)?;
+    let lock_path = vault_lock_path(path);
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(std::time::Instant::now);
+    loop {
+        // Pre-checks give precise errors; the no-follow open
+        // below closes the race for the final component.
+        match std::fs::symlink_metadata(&lock_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(VaultError::Io(format!(
+                    "vault lock {} is a symlink; refusing to follow it",
+                    lock_path.display()
+                )));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(VaultError::Io(format!(
+                    "vault lock {} is not a regular file; refusing",
+                    lock_path.display()
+                )));
+            }
+            _ => {}
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            // O_NOFOLLOW | O_NONBLOCK (same flag values as the
+            // notifications store lock): never follow a planted
+            // symlink, never block opening a planted FIFO.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let flags = 0o400000 | 0o4000;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let flags = 0x0100 | 0x0004;
+            opts.custom_flags(flags);
+        }
+        let file = opts
+            .open(&lock_path)
+            .map_err(|e| VaultError::Io(format!("open vault lock {}: {e}", lock_path.display())))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| VaultError::Io(format!("stat vault lock {}: {e}", lock_path.display())))?;
+        if !meta.is_file() {
+            return Err(VaultError::Io(format!(
+                "vault lock {} is not a regular file; refusing",
+                lock_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if meta.nlink() > 1 {
+                return Err(VaultError::Io(format!(
+                    "vault lock {} has multiple hard links; refusing",
+                    lock_path.display()
+                )));
+            }
+            if meta.permissions().mode() & 0o777 != 0o600 {
+                // A pre-existing lock file with wider (or
+                // owner-locked-out) permissions: tighten via the
+                // open handle, or fail closed. If it is owned by
+                // another user this fails, as it should — we do
+                // not lock through someone else's file.
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        VaultError::Io(format!(
+                            "vault lock {} is not owner-only (0600) and cannot be tightened: {e}; refusing",
+                            lock_path.display()
+                        ))
+                    })?;
+                let mode = file
+                    .metadata()
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0);
+                if mode != 0o600 {
+                    return Err(VaultError::Io(format!(
+                        "vault lock {} could not be made owner-only (0600); refusing",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+        match file.try_lock() {
+            Ok(()) => {
+                // The path must still name the inode we locked.
+                // If it was unlinked/replaced while we waited, a
+                // writer opening the new path would lock a
+                // different inode and neither of us would exclude
+                // the other; drop and retry on the current path.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let still_ours = std::fs::symlink_metadata(&lock_path)
+                        .map(|m| {
+                            !m.file_type().is_symlink()
+                                && m.dev() == meta.dev()
+                                && m.ino() == meta.ino()
+                        })
+                        .unwrap_or(false);
+                    if !still_ours {
+                        drop(file);
+                        if std::time::Instant::now() >= deadline {
+                            return Err(VaultError::Io(format!(
+                                "vault lock {} kept being replaced; retry",
+                                lock_path.display()
+                            )));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                }
+                return Ok(VaultLock {
+                    _file: file,
+                    vault_path: path.to_path_buf(),
+                });
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                drop(file);
+                if std::time::Instant::now() >= deadline {
+                    return Err(VaultError::Io(format!(
+                        "vault {} is locked by another process (it is open in another CrabbyFiles window); not reading or modifying it — lock or close it there, then retry",
+                        path.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(VaultError::Io(format!("lock {}: {e}", lock_path.display())));
+            }
+        }
+    }
+}
+
+/// Structural minimum for sealed bytes: header + smallest
+/// possible payload (version + next_id + count = 13 bytes) +
+/// AEAD tag. Anything shorter cannot be a vault this build
+/// sealed, whatever its header claims.
+fn validate_sealed_structure(sealed: &[u8]) -> VaultResult<VaultHeader> {
+    if sealed.len() > MAX_VAULT_FILE_LEN {
+        return Err(VaultError::Validation(
+            "sealed vault exceeds the maximum file size; refusing".into(),
+        ));
+    }
+    let header = parse_header(sealed)?;
+    if sealed.len() < header.header_len + 13 + 16 {
+        return Err(VaultError::Malformed(
+            "sealed vault is too short to contain a payload; refusing".into(),
+        ));
+    }
+    Ok(header)
+}
+
+/// Full pre-save validation: structure plus KDF policy floor.
+/// Never atomically replace a good vault with bytes this build
+/// could not load back or would refuse to unlock. (AEAD
+/// validity cannot be checked without the key; callers that
+/// seal in-process should use
+/// [`UnlockedVault::save_to_file_locked`] so hand-carried
+/// bytes never enter the picture.)
+fn validate_sealed_for_save(sealed: &[u8]) -> VaultResult<()> {
+    let header = validate_sealed_structure(sealed)?;
+    header.kdf_params().validate_policy()
+}
+
+/// Refuse to save over a target that is not exactly the kind
+/// of file a vault should be. Rename would safely replace a
+/// symlink itself (never write through it), but a vault path
+/// that has become a symlink/FIFO/directory/hardlink or
+/// group/other-accessible since unlock is evidence of
+/// tampering or a bad restore; silently replacing it would
+/// hide that. Fail closed and say so.
+fn check_existing_vault_target(path: &Path) -> VaultResult<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(VaultError::Io(format!(
+                "cannot stat {}: {e}",
+                path.display()
+            )))
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(VaultError::Io(format!(
+            "{} is not a regular file; refusing to replace it with the vault",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.nlink() > 1 {
+            return Err(VaultError::Io(format!(
+                "{} has multiple hard links; refusing to replace it as the vault",
+                path.display()
+            )));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(VaultError::Io(format!(
+                "{} is group/other-accessible; refusing to save over it (chmod 600 it first)",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The write itself, lock already held: unique `create_new`
+/// temp in the same directory (0600 at creation on Unix,
+/// verified/tightened before rename so a hostile umask cannot
+/// produce a saved-but-unreadable or group-readable vault),
+/// fsync, rename over the target, parent-directory fsync. A
+/// crash mid-write leaves the previous vault intact; a
+/// symlink planted at a guessed temp path is never followed.
+/// The one unavoidable ambiguity is named in the error: if
+/// the rename succeeded but the directory sync failed, the
+/// new vault *is* in place and only its crash-durability is
+/// unconfirmed — callers must not report "not saved".
+fn save_sealed_locked_inner(path: &Path, sealed: &[u8]) -> VaultResult<()> {
+    checked_parent_dir(path)?;
+    check_existing_vault_target(path)?;
+    let tmp = crate::stage_private_temp(path, sealed).map_err(VaultError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let staged_ok = std::fs::symlink_metadata(&tmp)
+            .map(|m| {
+                m.is_file()
+                    && !m.file_type().is_symlink()
+                    && m.permissions().mode() & 0o777 == 0o600
+            })
+            .unwrap_or(false);
+        if !staged_ok {
+            // Tighten our own unique temp (never the target
+            // path) and re-verify; anything else is refused
+            // with the temp removed and the old vault intact.
+            let tightened = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .is_ok()
+                && std::fs::symlink_metadata(&tmp)
+                    .map(|m| {
+                        m.is_file()
+                            && !m.file_type().is_symlink()
+                            && m.permissions().mode() & 0o777 == 0o600
+                    })
+                    .unwrap_or(false);
+            if !tightened {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(VaultError::Io(format!(
+                    "staged vault temp {} is not owner-only (0600); not saving",
+                    tmp.display()
+                )));
+            }
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(VaultError::Io(format!(
+            "cannot replace {}: {e}",
+            path.display()
+        )));
+    }
+    crate::sync_parent_dir(path).map_err(|e| {
+        VaultError::Io(format!(
+            "vault {} was replaced, but syncing its directory failed ({e}); the new vault is saved, only its crash-durability is unconfirmed — re-unlock to verify",
+            path.display()
+        ))
+    })
+}
+
+/// Atomically write sealed vault bytes under the vault lock,
+/// acquired here for the write. See the section docs: if
+/// another process holds a session lock this waits
+/// [`VAULT_LOCK_TIMEOUT`] and then fails closed without
+/// touching the vault.
+pub fn save_sealed(path: &Path, sealed: &[u8]) -> VaultResult<()> {
+    validate_sealed_for_save(sealed)?;
+    let _lock = acquire_vault_lock(path)?;
+    save_sealed_locked_inner(path, sealed)
+}
+
+/// [`save_sealed`] with the session lock already held by the
+/// caller (the unlock-load → edit → save sequence). The lock
+/// must have been acquired for exactly `path`.
+pub fn save_sealed_locked(path: &Path, sealed: &[u8], lock: &VaultLock) -> VaultResult<()> {
+    validate_sealed_for_save(sealed)?;
+    lock.check_path(path)?;
+    save_sealed_locked_inner(path, sealed)
+}
+
+/// Create-exclusive write of a brand-new sealed vault, lock
+/// already held: refuses if anything at all (including a
+/// dangling symlink) already exists at `path`, writes 0600,
+/// fsyncs file and parent directory. On any failure the
+/// partial file we created is removed (inode-verified on
+/// Unix, so a path swapped in meanwhile is never deleted) and
+/// no success is claimed.
+pub fn create_new_sealed_locked(path: &Path, sealed: &[u8], lock: &VaultLock) -> VaultResult<()> {
+    validate_sealed_for_save(sealed)?;
+    lock.check_path(path)?;
+    checked_parent_dir(path)?;
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(VaultError::Io(format!(
+            "vault file {} already exists; refusing to overwrite it",
+            path.display()
+        )));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            VaultError::Io(format!(
+                "vault file {} already exists; refusing to overwrite it",
+                path.display()
+            ))
+        } else {
+            VaultError::Io(format!("could not create {}: {e}", path.display()))
+        }
+    })?;
+    use std::io::Write;
+    let result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Exact 0600 regardless of umask, via the handle.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(sealed)?;
+        file.sync_all()?;
+        crate::sync_parent_dir(path).map_err(std::io::Error::other)
+    })();
+    if let Err(e) = result {
+        // Remove only the file we created: if the path no
+        // longer names our inode, leave whatever is there.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ours = match (file.metadata(), std::fs::symlink_metadata(path)) {
+                (Ok(open), Ok(at_path)) => {
+                    !at_path.file_type().is_symlink()
+                        && open.dev() == at_path.dev()
+                        && open.ino() == at_path.ino()
+                }
+                _ => false,
+            };
+            drop(file);
+            if ours {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(VaultError::Io(format!(
+            "could not write the new vault file {}: {e}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Read sealed vault bytes: bounded (64 MiB cap enforced on
+/// stat and again while reading), regular-file-only,
+/// no-symlink, single-hardlink, not group/other-writable (all
+/// via `crate::read_bounded`), plus vault-specific refusals:
+/// a group/other-*readable* vault (sealed bytes and KDF
+/// parameters exposed to other local users for offline attack
+/// is never silently accepted), a symlinked/writable parent
+/// chain, and bytes that are not even a structurally valid
+/// sealed vault. Read-only snapshot; see the section docs for
+/// why this takes no lock and must not anchor a
+/// read-modify-write by itself.
 pub fn load_sealed(path: &Path) -> VaultResult<Vec<u8>> {
-    // Same bounded, regular-file-only, no-symlink read as durable
-    // state: a planted symlink/FIFO at the vault path must not be
-    // followed or hang the unlock path.
-    match crate::read_bounded(path, MAX_VAULT_FILE_LEN as u64) {
-        Ok(Some(bytes)) => Ok(bytes),
-        Ok(None) => Err(VaultError::Io("vault file does not exist".into())),
-        Err(e) => Err(VaultError::Io(e)),
+    checked_parent_dir(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+                return Err(VaultError::Io(format!(
+                    "{} is group/other-accessible; refusing to unlock it (chmod 600 it first)",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let bytes = match crate::read_bounded(path, MAX_VAULT_FILE_LEN as u64) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(VaultError::Io("vault file does not exist".into())),
+        Err(e) => return Err(VaultError::Io(e)),
+    };
+    validate_sealed_structure(&bytes)?;
+    Ok(bytes)
+}
+
+/// Unlock a vault file for editing: acquire the session lock
+/// first, then load and decrypt under it, returning the lock
+/// with the vault. Hold the lock until the vault is
+/// locked/dropped and save edits via the `_locked` paths; a
+/// second process attempting the same fails closed after
+/// [`VAULT_LOCK_TIMEOUT`] instead of racing the first.
+pub fn unlock_vault_file(
+    path: &Path,
+    password: &[u8],
+    now_unix: u64,
+) -> VaultResult<(UnlockedVault, VaultLock)> {
+    unlock_vault_file_with_timeout(path, password, now_unix, VAULT_LOCK_TIMEOUT)
+}
+
+pub(crate) fn unlock_vault_file_with_timeout(
+    path: &Path,
+    password: &[u8],
+    now_unix: u64,
+    timeout: std::time::Duration,
+) -> VaultResult<(UnlockedVault, VaultLock)> {
+    let lock = acquire_vault_lock_with_timeout(path, timeout)?;
+    let sealed = load_sealed(path)?;
+    let vault = UnlockedVault::unlock(&sealed, password, now_unix)?;
+    Ok((vault, lock))
+}
+
+/// Create a brand-new vault file: session lock first, refuse
+/// if anything already exists at `path`, create + seal +
+/// create-exclusive write under the lock, returning the lock
+/// with the unlocked vault. On failure nothing is claimed
+/// created and no partial vault is left behind.
+pub fn create_vault_file(
+    path: &Path,
+    password: &[u8],
+    rng: &mut dyn RandomSource,
+    now_unix: u64,
+) -> VaultResult<(UnlockedVault, VaultLock)> {
+    create_vault_file_with_timeout(path, password, rng, now_unix, VAULT_LOCK_TIMEOUT)
+}
+
+/// [`create_vault_file`] with a caller-chosen lock wait, so
+/// the GUI form's tests can exercise contention without
+/// waiting out [`VAULT_LOCK_TIMEOUT`]. Production callers use
+/// [`create_vault_file`].
+pub(crate) fn create_vault_file_with_timeout(
+    path: &Path,
+    password: &[u8],
+    rng: &mut dyn RandomSource,
+    now_unix: u64,
+    timeout: std::time::Duration,
+) -> VaultResult<(UnlockedVault, VaultLock)> {
+    // Refuse a bad password before creating the parent
+    // directory or lock file as a side effect.
+    validate_master_password(password)?;
+    let lock = acquire_vault_lock_with_timeout(path, timeout)?;
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(VaultError::Io(format!(
+            "vault file {} already exists; refusing to overwrite it",
+            path.display()
+        )));
+    }
+    let mut vault = UnlockedVault::create(password, rng, now_unix)?;
+    let sealed = vault.seal(rng)?;
+    create_new_sealed_locked(path, &sealed, &lock)?;
+    Ok((vault, lock))
+}
+
+impl UnlockedVault {
+    /// Seal and persist under the held session lock. This is
+    /// the save half of every edit path (add/update/remove,
+    /// password change, migration): the lock the caller holds
+    /// from [`unlock_vault_file`]/[`create_vault_file`] is what
+    /// makes the read-modify-write sequence exclusive.
+    pub fn save_to_file_locked(
+        &mut self,
+        path: &Path,
+        lock: &VaultLock,
+        rng: &mut dyn RandomSource,
+    ) -> VaultResult<()> {
+        let sealed = self.seal(rng)?;
+        save_sealed_locked(path, &sealed, lock)
+    }
+
+    /// Add an entry and persist it under the held session lock
+    /// before claiming success. If sealing/saving fails, the
+    /// entry is rolled back out of memory so memory matches
+    /// the vault on disk (with the one named ambiguity: a
+    /// post-rename directory-sync failure reports that the new
+    /// vault *is* saved; the rollback then leaves memory
+    /// behind disk and the caller should re-unlock).
+    pub fn add_entry_and_save_locked(
+        &mut self,
+        entry: VaultEntry,
+        now_unix: u64,
+        path: &Path,
+        lock: &VaultLock,
+        rng: &mut dyn RandomSource,
+    ) -> VaultResult<u64> {
+        let id = self.add(entry, now_unix)?;
+        if let Err(e) = self.save_to_file_locked(path, lock, rng) {
+            self.remove(id, now_unix);
+            return Err(e);
+        }
+        Ok(id)
     }
 }
 
@@ -1418,10 +2467,13 @@ pub fn generate_password(
             "select at least one character class".into(),
         ));
     }
-    if opts.length < classes.len() || opts.length > 256 {
+    // A generator that happily emits a 4-character "password"
+    // is false-ready; 8 is the floor (entropy is still labeled
+    // approximate, and the default remains 20).
+    if opts.length < classes.len().max(8) || opts.length > 256 {
         return Err(VaultError::Validation(format!(
             "length must be {}..=256",
-            classes.len()
+            classes.len().max(8)
         )));
     }
     let alphabet: Vec<u8> = classes.concat();
@@ -1444,8 +2496,9 @@ pub fn generate_password(
 /// `length * log2(alphabet size)`. Slightly optimistic because of
 /// the per-class guarantee; labeled approximate wherever shown.
 pub fn generator_entropy_bits(opts: &GeneratorOptions) -> f64 {
-    let alphabet_len: usize = classes(opts).iter().map(|c| c.len()).sum();
-    if alphabet_len <= 1 || opts.length > 256 {
+    let cls = classes(opts);
+    let alphabet_len: usize = cls.iter().map(|c| c.len()).sum();
+    if alphabet_len <= 1 || opts.length > 256 || opts.length < cls.len() {
         return 0.0;
     }
     opts.length as f64 * (alphabet_len as f64).log2()
@@ -1499,7 +2552,7 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     let mut lower = password.to_lowercase();
     // Leet-normalized copy for common-password matching
     // (p@ssw0rd is still "password").
-    let leet: String = lower
+    let mut leet: String = lower
         .chars()
         .map(|c| match c {
             '@' | '4' => 'a',
@@ -1516,6 +2569,7 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
         .any(|c| lower == *c || lower.starts_with(c) || leet == *c || leet.starts_with(c))
     {
         wipe_string(&mut lower);
+        wipe_string(&mut leet);
         return StrengthEstimate {
             score: 0,
             label: "Very weak (common password)",
@@ -1548,17 +2602,30 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
         points += 1;
     }
     // Repetition / sequence penalties.
-    let chars: Vec<char> = password.chars().collect();
+    let mut chars: Vec<char> = password.chars().collect();
     wipe_string(&mut lower);
+    wipe_string(&mut leet);
     let repeated = chars.windows(3).any(|w| w[0] == w[1] && w[1] == w[2]);
     let sequential = chars.windows(4).any(|w| {
-        let v: Vec<i32> = w.iter().map(|c| *c as i32).collect();
+        let v = [w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32];
         (v[1] == v[0] + 1 && v[2] == v[1] + 1 && v[3] == v[2] + 1)
             || (v[1] == v[0] - 1 && v[2] == v[1] - 1 && v[3] == v[2] - 1)
     });
+    // A short pattern repeated to length is not strong:
+    // "abcabcabcabc" has length points but ~3 chars of entropy.
+    let repeated_pattern = (1..=8).any(|period| {
+        chars.len() >= period * 3
+            && chars
+                .iter()
+                .enumerate()
+                .all(|(i, c)| *c == chars[i % period])
+    });
     // A long string of one repeated character is not "fair".
     let unique: std::collections::HashSet<char> = chars.iter().copied().collect();
-    if len >= 8 && unique.len() <= 2 {
+    if len >= 8 && (unique.len() <= 2 || repeated_pattern) {
+        for c in chars.iter_mut() {
+            *c = '\0';
+        }
         return StrengthEstimate {
             score: 0,
             label: "Very weak (repeated characters)",
@@ -1574,6 +2641,9 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     }
     if classes_present < 3 {
         suggestions.push("Mix cases, digits and symbols, or use a longer passphrase.");
+    }
+    for c in chars.iter_mut() {
+        *c = '\0';
     }
     let score = points.clamp(0, 4) as u8;
     let label = match score {
@@ -1684,6 +2754,57 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
             ));
         }
     }
+    // Alias duplicates (password+secret, name+title, ...) are
+    // ambiguous: silently taking the first imports the wrong
+    // credential. Reject any logical field claimed twice.
+    for aliases in [
+        &["name", "title", "account"][..],
+        &["password", "pass", "secret"][..],
+        &["username", "user", "login", "email"][..],
+        &["url", "website", "site", "web site"][..],
+        &["notes", "note", "comments"][..],
+    ] {
+        if columns
+            .iter()
+            .filter(|c| aliases.contains(&c.as_str()))
+            .count()
+            > 1
+        {
+            return Err(VaultError::Validation(
+                "CSV header maps multiple columns to the same field".into(),
+            ));
+        }
+    }
+    // A quoted field spanning lines cannot be parsed line-wise
+    // without risking a continuation line importing as its own
+    // entry; refuse the file rather than guess. Single
+    // streaming pass (collecting every line slice first would
+    // let a newline-stuffed file force a huge allocation): an
+    // unterminated quote on the final line is just a malformed
+    // row (skipped below), but one followed by a non-empty line
+    // means a continuation could import as its own entry.
+    let mut unterminated_pending = false;
+    for l in text.lines() {
+        if unterminated_pending && !l.trim().is_empty() {
+            return Err(VaultError::Validation(
+                "CSV contains a multiline quoted field; refusing line-based import".into(),
+            ));
+        }
+        let mut in_q = false;
+        let mut chars = l.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if in_q && chars.peek() == Some(&'"') {
+                    chars.next();
+                } else {
+                    in_q = !in_q;
+                }
+            }
+        }
+        if in_q {
+            unterminated_pending = true;
+        }
+    }
     let find = |names: &[&str]| columns.iter().position(|c| names.contains(&c.as_str()));
     let title_col = find(&["name", "title", "account"])
         .ok_or_else(|| VaultError::Validation("CSV has no name/title column".into()))?;
@@ -1704,16 +2825,28 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
                 "CSV import exceeds the vault entry cap".into(),
             ));
         }
-        let Some(fields) = split_csv_line(line) else {
+        let Some(mut fields) = split_csv_line(line) else {
             report.skipped_rows += 1;
             continue;
         };
+        if fields.len() != columns.len() {
+            // Extra/missing fields shift which value is the
+            // password; never import a truncated guess.
+            for f in fields.iter_mut() {
+                wipe_string(f);
+            }
+            report.skipped_rows += 1;
+            continue;
+        }
         let title = get(&fields, Some(title_col));
         // Passwords are never trimmed: leading/trailing spaces
         // can be part of the secret, and silently altering it
         // locks the user out of the imported account.
         let secret = fields.get(password_col).cloned().unwrap_or_default();
         if title.is_empty() || secret.is_empty() {
+            for f in fields.iter_mut() {
+                wipe_string(f);
+            }
             report.skipped_rows += 1;
             continue;
         }
@@ -1721,7 +2854,14 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
             VaultEntry::new_login(&title, &get(&fields, username_col), &secret, now_unix);
         entry.url = get(&fields, url_col);
         entry.notes = get(&fields, notes_col);
+        // The entry holds its own copies; wipe the parsed
+        // field strings (which include the password) instead
+        // of dropping them into freed heap unwiped.
+        for f in fields.iter_mut() {
+            wipe_string(f);
+        }
         if entry.validate().is_err() {
+            entry.wipe_secrets();
             report.skipped_rows += 1;
             continue;
         }
@@ -1732,6 +2872,38 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn csv_alias_duplicates_extra_fields_and_multiline_rejected() {
+        assert!(import_csv("name,password,secret\nsite,pw1,pw2\n", 1000).is_err());
+        let report = import_csv("name,password\nsite,p@ss,word\n", 1000).unwrap();
+        assert_eq!(report.entries.len(), 0);
+        assert_eq!(report.skipped_rows, 1);
+        assert!(import_csv(
+            "name,password,notes\nsite,pw,\"line1\nname,password\n\"\n",
+            1000
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn save_sealed_refuses_garbage_and_strength_caps_repeats() {
+        let dir = std::env::temp_dir().join(format!("crabby-vault-save-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("v.bin");
+        std::fs::write(&path, b"original").unwrap();
+        assert!(save_sealed(&path, b"garbage").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(estimate_strength("abcabcabcabcabcabc").score <= 1);
+        assert_eq!(
+            generator_entropy_bits(&GeneratorOptions {
+                length: 3,
+                ..GeneratorOptions::default()
+            }),
+            0.0
+        );
+    }
+
     use super::*;
 
     /// Deterministic RNG for reproducible seals (tests only).
@@ -1746,15 +2918,28 @@ mod tests {
         }
     }
 
+    /// Unlock a fast below-floor test fixture. Production
+    /// `unlock` refuses these; that refusal is tested
+    /// separately in `kdf_policy_floors_enforced_everywhere`.
+    fn unlock_fixture(bytes: &[u8], password: &[u8], now: u64) -> VaultResult<UnlockedVault> {
+        UnlockedVault::unlock_inner(bytes, password, now, false)
+    }
+
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     fn sample_vault() -> UnlockedVault {
         let mut rng = SeqRandom(7);
-        let mut vault =
-            UnlockedVault::create_with_iterations(b"correct horse battery", 1_000, &mut rng, 100)
-                .unwrap();
+        // Below-floor fixture via the private constructor:
+        // public create/unlock/save must refuse this strength.
+        let mut vault = UnlockedVault::create_with_kdf(
+            b"correct horse battery",
+            KdfParams::Pbkdf2 { iterations: 1_000 },
+            &mut rng,
+            100,
+        )
+        .unwrap();
         let mut e = VaultEntry::new_login("Example Bank", "roshan", "s3cret!bank", 100);
         e.url = "https://bank.example".into();
         e.totp_secret_base32 = Some("GEZDGNBVGY3TQOJQ".into());
@@ -1775,22 +2960,22 @@ mod tests {
         // (password / salt), cross-checked against an independent
         // implementation during development.
         assert_eq!(
-            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 1, 32)),
+            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 1, 32).unwrap()),
             "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
         );
         assert_eq!(
-            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 2, 32)),
+            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 2, 32).unwrap()),
             "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
         );
         assert_eq!(
-            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 4096, 32)),
+            hex(&pbkdf2_hmac_sha256(b"password", b"salt", 4096, 32).unwrap()),
             "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
         );
         // Multi-block output extends, never repeats block 1.
-        let dk64 = pbkdf2_hmac_sha256(b"password", b"salt", 1, 64);
+        let dk64 = pbkdf2_hmac_sha256(b"password", b"salt", 1, 64).unwrap();
         assert_eq!(
             &dk64[..32],
-            &pbkdf2_hmac_sha256(b"password", b"salt", 1, 32)[..]
+            &pbkdf2_hmac_sha256(b"password", b"salt", 1, 32).unwrap()[..]
         );
         assert_ne!(&dk64[..32], &dk64[32..]);
     }
@@ -1813,7 +2998,7 @@ mod tests {
         let header = parse_header(&sealed).unwrap();
         assert_eq!(header.iterations, 1_000);
         assert!(header.needs_rehash(), "below default must flag rehash");
-        let unlocked = UnlockedVault::unlock(&sealed, b"correct horse battery", 200).unwrap();
+        let unlocked = unlock_fixture(&sealed, b"correct horse battery", 200).unwrap();
         assert_eq!(unlocked.entries().len(), 2);
         let bank = &unlocked.entries()[0];
         assert_eq!(bank.title, "Example Bank");
@@ -1826,12 +3011,30 @@ mod tests {
     }
 
     #[test]
+    fn clock_rollback_entry_still_round_trips() {
+        let mut vault = sample_vault();
+        // Created in the future, added/updated after a rollback:
+        // modified must not precede created or unlock rejects
+        // the vault the app itself sealed.
+        let mut e = VaultEntry::new_login("Future", "u", "s3cret!x", 10_000);
+        e.modified_unix = 10_000;
+        let id = vault.add(e, 100).unwrap();
+        let mut updated = vault.get(id).unwrap().clone();
+        updated.title = "Future 2".into();
+        vault.update(updated, 50).unwrap();
+        let mut rng = SeqRandom(42);
+        let sealed = vault.seal(&mut rng).unwrap();
+        let unlocked = unlock_fixture(&sealed, b"correct horse battery", 60).unwrap();
+        assert_eq!(unlocked.get(id).unwrap().title, "Future 2");
+    }
+
+    #[test]
     fn wrong_password_and_tampering_fail_identically() {
         let mut vault = sample_vault();
         let mut rng = SeqRandom(3);
         let sealed = vault.seal(&mut rng).unwrap();
         assert_eq!(
-            UnlockedVault::unlock(&sealed, b"wrong", 0).unwrap_err(),
+            unlock_fixture(&sealed, b"wrong", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
         // Tamper ciphertext.
@@ -1839,7 +3042,7 @@ mod tests {
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         assert_eq!(
-            UnlockedVault::unlock(&tampered, b"correct horse battery", 0).unwrap_err(),
+            unlock_fixture(&tampered, b"correct horse battery", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
         // Tamper KDF iterations in the header: AAD binding must
@@ -1847,7 +3050,7 @@ mod tests {
         let mut weakened = sealed.clone();
         weakened[14] = 1; // iterations 1000 -> 769-ish low byte change
         assert_eq!(
-            UnlockedVault::unlock(&weakened, b"correct horse battery", 0).unwrap_err(),
+            unlock_fixture(&weakened, b"correct horse battery", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
         // Structural damage is reported as malformed, not guessed.
@@ -1966,7 +3169,8 @@ mod tests {
         };
         let mut rng = SeqRandom(5);
         let mut vault =
-            UnlockedVault::create_with_argon2_params(b"master pw", small, &mut rng, 100).unwrap();
+            UnlockedVault::create_with_kdf(b"master pw", KdfParams::Argon2id(small), &mut rng, 100)
+                .unwrap();
         vault
             .add(
                 VaultEntry::new_login("Mail", "u@example.com", "hunter2!", 100),
@@ -1979,17 +3183,17 @@ mod tests {
         assert_eq!(header.kdf_id, KDF_ARGON2ID);
         assert_eq!(header.header_len, HEADER_LEN_V2);
         assert!(header.kdf_label().contains("Argon2id"));
-        let unlocked = UnlockedVault::unlock(&sealed, b"master pw", 0).unwrap();
+        let unlocked = unlock_fixture(&sealed, b"master pw", 0).unwrap();
         assert_eq!(unlocked.entries()[0].secret, "hunter2!");
         assert_eq!(
-            UnlockedVault::unlock(&sealed, b"wrong", 0).unwrap_err(),
+            unlock_fixture(&sealed, b"wrong", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
         // Tamper m_cost within caps: different key + AAD mismatch.
         let mut weakened = sealed.clone();
         weakened[14] ^= 1;
         assert_eq!(
-            UnlockedVault::unlock(&weakened, b"master pw", 0).unwrap_err(),
+            unlock_fixture(&weakened, b"master pw", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
         // Tamper m_cost beyond the cap: refused as malformed
@@ -2005,7 +3209,7 @@ mod tests {
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         assert_eq!(
-            UnlockedVault::unlock(&tampered, b"master pw", 0).unwrap_err(),
+            unlock_fixture(&tampered, b"master pw", 0).unwrap_err(),
             VaultError::WrongPasswordOrCorrupt
         );
     }
@@ -2019,7 +3223,7 @@ mod tests {
             parse_header(&sealed).unwrap().kdf_id,
             KDF_PBKDF2_HMAC_SHA256
         );
-        let mut unlocked = UnlockedVault::unlock(&sealed, b"correct horse battery", 0).unwrap();
+        let mut unlocked = unlock_fixture(&sealed, b"correct horse battery", 0).unwrap();
         assert!(unlocked.needs_rehash());
         // Wrong password: migration refuses and changes nothing.
         assert_eq!(
@@ -2121,6 +3325,7 @@ mod tests {
             .chars()
             .all(|c| c.is_ascii_digit() && c != '0' && c != '1'));
         assert!(generate_password(&GeneratorOptions { length: 2, ..opts }, &mut rng).is_err());
+        assert!(generate_password(&GeneratorOptions { length: 7, ..opts }, &mut rng).is_err());
         // OS RNG path also works end to end.
         let real = generate_password(&opts, &mut OsRandom).unwrap();
         assert_eq!(real.len(), 20);
@@ -2186,24 +3391,30 @@ mod tests {
         let mut rng = SeqRandom(21);
         let sealed = vault.seal(&mut rng).unwrap();
         for cut in 0..sealed.len() {
-            assert!(UnlockedVault::unlock(&sealed[..cut], b"correct horse battery", 0).is_err());
+            assert!(unlock_fixture(&sealed[..cut], b"correct horse battery", 0).is_err());
         }
         for i in (0..sealed.len()).step_by(7) {
             let mut mutated = sealed.clone();
             mutated[i] ^= 0xff;
             assert!(
-                UnlockedVault::unlock(&mutated, b"correct horse battery", 0).is_err(),
+                unlock_fixture(&mutated, b"correct horse battery", 0).is_err(),
                 "byte {i}"
             );
         }
-        // PBKDF2 direct call with hostile params does not panic.
-        assert_eq!(pbkdf2_hmac_sha256(b"pw", b"salt", 0, 32).len(), 32);
-        assert_eq!(pbkdf2_hmac_sha256(b"pw", b"salt", 2, 10_000).len(), 1024);
+        // PBKDF2 direct call with hostile params is refused,
+        // never silently clamped/truncated into a weaker key.
+        assert!(pbkdf2_hmac_sha256(b"pw", b"salt", 0, 32).is_err());
+        assert!(pbkdf2_hmac_sha256(b"pw", b"salt", MAX_ITERATIONS + 1, 32).is_err());
+        assert!(pbkdf2_hmac_sha256(b"pw", b"salt", 2, 10_000).is_err());
+        assert!(pbkdf2_hmac_sha256(b"pw", b"salt", 2, 0).is_err());
+        assert!(pbkdf2_hmac_sha256(b"", b"salt", 2, 32).is_err());
+        assert!(pbkdf2_hmac_sha256(b"pw", b"", 2, 32).is_err());
     }
 
     #[test]
     fn save_and_load_sealed_file() {
-        let mut vault = sample_vault();
+        let mut setup_rng = SeqRandom(5);
+        let mut vault = UnlockedVault::create(b"master pw", &mut setup_rng, 100).unwrap();
         let mut rng = SeqRandom(5);
         let sealed = vault.seal(&mut rng).unwrap();
         let dir = std::env::temp_dir().join(format!("crabby-vault-test-{}", std::process::id()));
@@ -2223,7 +3434,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn save_sealed_planted_temp_symlink_not_followed() {
-        let mut vault = sample_vault();
+        let mut setup_rng = SeqRandom(7);
+        let mut vault = UnlockedVault::create(b"master pw", &mut setup_rng, 100).unwrap();
         let mut rng = SeqRandom(7);
         let sealed = vault.seal(&mut rng).unwrap();
         let dir =
@@ -2241,6 +3453,530 @@ mod tests {
         let md = std::fs::symlink_metadata(&path).unwrap();
         assert!(md.is_file() && !md.file_type().is_symlink());
         assert_eq!(load_sealed(&path).unwrap(), sealed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn kdf_policy_floors_enforced_on_create_unlock_and_save() {
+        let mut rng = SeqRandom(13);
+        // Create: below-floor PBKDF2 / Argon2id refused, not clamped.
+        assert!(matches!(
+            UnlockedVault::create_with_iterations(
+                b"master pw",
+                MIN_PBKDF2_ITERATIONS - 1,
+                &mut rng,
+                0
+            ),
+            Err(VaultError::Validation(_))
+        ));
+        assert!(UnlockedVault::create_with_iterations(b"master pw", 1, &mut rng, 0).is_err());
+        for weak in [
+            Argon2Params {
+                m_cost_kib: 8,
+                t_cost: 2,
+                p_cost: 1,
+            },
+            Argon2Params {
+                m_cost_kib: MIN_ARGON2_M_COST_KIB - 1,
+                t_cost: 2,
+                p_cost: 1,
+            },
+            Argon2Params {
+                m_cost_kib: MIN_ARGON2_M_COST_KIB,
+                t_cost: 1,
+                p_cost: 1,
+            },
+            Argon2Params {
+                m_cost_kib: u32::MAX,
+                t_cost: 2,
+                p_cost: 1,
+            },
+        ] {
+            assert!(
+                UnlockedVault::create_with_argon2_params(b"master pw", weak, &mut rng, 0).is_err(),
+                "weak params {weak:?} must be refused at create"
+            );
+        }
+        // Stored downgrade: a below-floor sealed fixture parses
+        // (so the UI can say why) but public unlock refuses it
+        // before derivation, with the policy named.
+        let mut weak_vault = sample_vault(); // PBKDF2, 1_000 iterations
+        let weak_sealed = weak_vault.seal(&mut rng).unwrap();
+        let header = parse_header(&weak_sealed).unwrap();
+        assert!(header.needs_rehash());
+        match UnlockedVault::unlock(&weak_sealed, b"correct horse battery", 0) {
+            Err(VaultError::Malformed(m)) => {
+                assert!(m.contains("below the minimum KDF policy"), "{m}")
+            }
+            other => panic!("below-floor unlock must be refused, got {other:?}"),
+        }
+        // Tampering a stored header down to 1 iteration is the
+        // same refusal (not a weak derivation, not a guess).
+        let mut downgraded = weak_sealed.clone();
+        downgraded[11..15].copy_from_slice(&1u32.to_be_bytes());
+        assert!(matches!(
+            UnlockedVault::unlock(&downgraded, b"correct horse battery", 0),
+            Err(VaultError::Malformed(_))
+        ));
+        // Save: below-floor sealed bytes never replace a file.
+        let dir = std::env::temp_dir().join(format!("crabby-vault-policy-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("v.bin");
+        std::fs::write(&path, b"original").unwrap();
+        assert!(save_sealed(&path, &weak_sealed).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Argon2id stored below floor (small-memory fixture):
+        // unlock and save both refuse.
+        let small = Argon2Params {
+            m_cost_kib: 4096,
+            t_cost: 3,
+            p_cost: 1,
+        };
+        let mut small_vault =
+            UnlockedVault::create_with_kdf(b"master pw", KdfParams::Argon2id(small), &mut rng, 0)
+                .unwrap();
+        let small_sealed = small_vault.seal(&mut rng).unwrap();
+        assert!(matches!(
+            UnlockedVault::unlock(&small_sealed, b"master pw", 0),
+            Err(VaultError::Malformed(_))
+        ));
+        // At-floor legacy PBKDF2 still unlocks (and migrates):
+        // the floor is a floor, not a format break.
+        let mut legacy =
+            UnlockedVault::create_with_iterations(b"master pw", MIN_PBKDF2_ITERATIONS, &mut rng, 0)
+                .unwrap();
+        legacy
+            .add(VaultEntry::new_login("Mail", "u", "hunter2!", 0), 0)
+            .unwrap();
+        let legacy_sealed = legacy.seal(&mut rng).unwrap();
+        let mut reopened = UnlockedVault::unlock(&legacy_sealed, b"master pw", 0).unwrap();
+        assert!(reopened.needs_rehash());
+        assert!(reopened
+            .migrate_to_argon2id(b"master pw", &mut rng, 0)
+            .unwrap());
+        assert!(!reopened.needs_rehash());
+        // Salt policy: short salt / empty password refused by
+        // the Argon2id entry point; a tampered salt-length byte
+        // is malformed.
+        let mut out = [0u8; 32];
+        assert!(argon2id_derive(b"password", b"short", Argon2Params::DEFAULT, &mut out).is_err());
+        assert!(
+            argon2id_derive(b"", b"somesalt12345678", Argon2Params::DEFAULT, &mut out).is_err()
+        );
+        let mut bad_salt = legacy_sealed.clone();
+        bad_salt[15] = 8; // v1 salt-length byte
+        assert!(matches!(
+            parse_header(&bad_salt),
+            Err(VaultError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn csv_newline_stuffed_input_does_not_allocate_per_line() {
+        // 4 MiB of newlines: the multiline-quote scan must be
+        // streaming; this returns the ordinary empty/header
+        // error quickly instead of collecting millions of line
+        // slices. (Behavioral assertion; the allocation bound
+        // is by construction in import_csv.)
+        let stuffed = "\n".repeat(4 * 1024 * 1024);
+        assert!(import_csv(&stuffed, 0).is_err());
+        let mut with_header = String::from("name,password\n");
+        with_header.push_str(&"\n".repeat(1024 * 1024));
+        with_header.push_str("site,hunter2\n");
+        let report = import_csv(&with_header, 0).unwrap();
+        assert_eq!(report.entries.len(), 1);
+    }
+
+    #[test]
+    fn totp_params_schema_v1_compat_and_v2_strict() {
+        // Legacy secret-only entry (the landed headless format):
+        // serializes as payload v1, byte-for-byte the old layout,
+        // and parses back with explicit default parameters.
+        let mut legacy = VaultEntry::new_login("Bank", "user", "pw", 100);
+        legacy.id = 1;
+        legacy.totp_secret_base32 = Some("GEZDGNBVGY3TQOJQ".into());
+        let v1 = serialize_entries(std::slice::from_ref(&legacy), 2);
+        assert_eq!(v1[0], PLAINTEXT_VERSION);
+        let (parsed, _) = deserialize_entries(&v1).unwrap();
+        assert_eq!(parsed[0].totp_params, Some(TotpParams::DEFAULT));
+        assert_eq!(parsed[0].effective_totp_params(), Some(TotpParams::DEFAULT));
+        // Re-sealing the parsed entry stays v1 (no format churn
+        // for vaults that do not use non-default parameters).
+        assert_eq!(serialize_entries(&parsed, 2), v1);
+
+        // Non-default parameters force payload v2 with the
+        // versioned block and round-trip exactly.
+        let params = TotpParams {
+            algorithm: crate::totp::TotpAlgorithm::Sha256,
+            digits: 8,
+            period_secs: 60,
+        };
+        let mut entry = legacy.clone();
+        entry.totp_params = Some(params);
+        let v2 = serialize_entries(std::slice::from_ref(&entry), 2);
+        assert_eq!(v2[0], PLAINTEXT_VERSION_TOTP_PARAMS);
+        // Block is the last 7 bytes: schema, algorithm, digits,
+        // period (u32 BE).
+        assert_eq!(
+            &v2[v2.len() - TOTP_PARAMS_BLOCK_LEN..],
+            &[1, 2, 8, 0, 0, 0, 60]
+        );
+        let (parsed, _) = deserialize_entries(&v2).unwrap();
+        assert_eq!(parsed[0].totp_params, Some(params));
+
+        // Strict parsing: unknown schema version / algorithm id,
+        // out-of-range digits/period, a truncated block, and
+        // trailing bytes all fail closed — never defaulted.
+        let block = v2.len() - TOTP_PARAMS_BLOCK_LEN;
+        for (offset, value) in [
+            (block, 2u8),   // schema version
+            (block + 1, 9), // algorithm id
+            (block + 2, 5), // digits below range
+            (block + 2, 9), // digits above range
+            (block + 6, 0), // period 60 -> 0 via low byte... see below
+        ] {
+            let mut bad = v2.clone();
+            bad[offset] = value;
+            if offset == block + 6 {
+                bad[block + 3..block + 7].copy_from_slice(&0u32.to_be_bytes());
+            }
+            assert!(
+                deserialize_entries(&bad).is_err(),
+                "offset {offset} value {value} must fail closed"
+            );
+        }
+        let mut bad_period = v2.clone();
+        bad_period[block + 3..block + 7].copy_from_slice(&3601u32.to_be_bytes());
+        assert!(deserialize_entries(&bad_period).is_err());
+        assert!(deserialize_entries(&v2[..v2.len() - 1]).is_err());
+        let mut trailing = v2.clone();
+        trailing.push(0);
+        assert!(deserialize_entries(&trailing).is_err());
+        // Unknown payload version is Unsupported, not guessed.
+        let mut future = v2.clone();
+        future[0] = 3;
+        assert!(matches!(
+            deserialize_entries(&future),
+            Err(VaultError::Unsupported(_))
+        ));
+
+        // Validation: parameters without a secret, and
+        // out-of-range parameters, are refused at add/seal time.
+        let mut orphan = VaultEntry::new_login("Bank", "user", "pw", 100);
+        orphan.totp_params = Some(params);
+        assert!(orphan.validate().is_err());
+        let mut bad = legacy.clone();
+        bad.totp_params = Some(TotpParams {
+            digits: 5,
+            ..TotpParams::DEFAULT
+        });
+        assert!(bad.validate().is_err());
+        bad.totp_params = Some(TotpParams {
+            period_secs: 0,
+            ..TotpParams::DEFAULT
+        });
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn totp_params_survive_seal_unlock_and_legacy_vault_migrates() {
+        // Non-default params through the real seal/unlock path.
+        let mut vault = sample_vault();
+        let mut e = VaultEntry::new_login("Issuer", "user", "pw", 100);
+        e.totp_secret_base32 = Some("GEZDGNBVGY3TQOJQ".into());
+        e.totp_params = Some(TotpParams {
+            algorithm: crate::totp::TotpAlgorithm::Sha512,
+            digits: 7,
+            period_secs: 45,
+        });
+        let id = vault.add(e, 100).unwrap();
+        let mut rng = SeqRandom(11);
+        let sealed = vault.seal(&mut rng).unwrap();
+        let unlocked = unlock_fixture(&sealed, b"correct horse battery", 200).unwrap();
+        assert_eq!(
+            unlocked.get(id).unwrap().totp_params,
+            Some(TotpParams {
+                algorithm: crate::totp::TotpAlgorithm::Sha512,
+                digits: 7,
+                period_secs: 45,
+            })
+        );
+        // The pre-existing secret-only entry reads as defaults.
+        assert_eq!(unlocked.entries()[0].totp_params, Some(TotpParams::DEFAULT));
+    }
+
+    // ---- inter-process lock + hostile save/load regressions ----
+
+    /// Unique test dir under the workspace (not /tmp).
+    fn vault_test_dir(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target-lock/vault-test-tmp")
+            .join(format!("{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sealed_fixture() -> Vec<u8> {
+        let mut rng = SeqRandom(5);
+        let mut vault = UnlockedVault::create(b"master pw", &mut rng, 100).unwrap();
+        vault
+            .add(VaultEntry::new_login("Mail", "u", "hunter2!", 100), 100)
+            .unwrap();
+        vault.seal(&mut rng).unwrap()
+    }
+
+    #[test]
+    fn vault_lock_contention_release_and_save_under_lock() {
+        let dir = vault_test_dir("lock-contention");
+        let path = dir.join("vault.crabvault");
+        let sealed = sealed_fixture();
+        let lock = acquire_vault_lock(&path).unwrap();
+        assert_eq!(lock.vault_path(), path.as_path());
+        // Second acquisition (as another process would attempt)
+        // is refused while held, with a clear error.
+        let err = acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("locked by another process"), "{err}");
+        // Plain save_sealed (no session lock of its own) must
+        // not clobber while the session lock is held: it waits,
+        // then succeeds once the holder releases.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let save_path = path.clone();
+        let save_sealed_bytes = sealed.clone();
+        let saver = std::thread::spawn(move || {
+            let r = save_sealed(&save_path, &save_sealed_bytes);
+            let _ = tx.send(r.map_err(|e| e.to_string()));
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "save_sealed must wait for the session lock, not write through it"
+        );
+        // Save under the held lock works and roundtrips.
+        save_sealed_locked(&path, &sealed, &lock).unwrap();
+        assert_eq!(load_sealed(&path).unwrap(), sealed);
+        // A lock for a different path proves nothing here.
+        let other = dir.join("other.crabvault");
+        assert!(save_sealed_locked(&other, &sealed, &lock).is_err());
+        drop(lock);
+        // The waiting saver now completes; lock file remains
+        // (never deleted) but is immediately re-acquirable —
+        // a leftover lock file is not a stale lock.
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        saver.join().unwrap();
+        assert!(vault_lock_path(&path).exists());
+        let lock2 = acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO).unwrap();
+        drop(lock2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_lock_refuses_symlink_fifo_dir_and_hardlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = vault_test_dir("lock-hostile");
+        let path = dir.join("vault.crabvault");
+        let lock_path = vault_lock_path(&path);
+        // Symlink lock -> victim: refused, victim untouched.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"important").unwrap();
+        std::os::unix::fs::symlink(&victim, &lock_path).unwrap();
+        assert!(acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"important");
+        std::fs::remove_file(&lock_path).unwrap();
+        // FIFO lock: refused without blocking.
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&lock_path)
+            .status()
+            .unwrap()
+            .success());
+        assert!(acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO).is_err());
+        std::fs::remove_file(&lock_path).unwrap();
+        // Directory at the lock path: refused.
+        std::fs::create_dir(&lock_path).unwrap();
+        assert!(acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO).is_err());
+        std::fs::remove_dir(&lock_path).unwrap();
+        // Hardlinked lock file: refused.
+        std::fs::write(&lock_path, b"").unwrap();
+        std::fs::hard_link(&lock_path, dir.join("alias")).unwrap();
+        assert!(acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO).is_err());
+        std::fs::remove_file(dir.join("alias")).unwrap();
+        // Pre-existing group/other-readable lock file is
+        // tightened to 0600, not silently used as-is.
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let lock = acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO).unwrap();
+        assert_eq!(
+            std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_unlock_session_lock_excludes_second_process() {
+        let dir = vault_test_dir("session");
+        let path = dir.join("vault.crabvault");
+        let mut rng = SeqRandom(9);
+        let (mut vault, lock) = create_vault_file(&path, b"master pw", &mut rng, 100).unwrap();
+        // Add-entry save under the session lock.
+        let id = vault
+            .add_entry_and_save_locked(
+                VaultEntry::new_login("Mail", "u", "hunter2!", 100),
+                100,
+                &path,
+                &lock,
+                &mut rng,
+            )
+            .unwrap();
+        // A second unlock-for-edit while the session is held
+        // fails closed instead of racing the first.
+        let err =
+            unlock_vault_file_with_timeout(&path, b"master pw", 100, std::time::Duration::ZERO)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("locked by another process"), "{err}");
+        // Read-only snapshot still works under the session lock.
+        assert!(load_sealed(&path).is_ok());
+        // Create over an existing vault is refused.
+        assert!(create_vault_file(&path, b"master pw", &mut rng, 100).is_err());
+        drop(lock);
+        vault.lock();
+        // After release, unlock sees the saved entry.
+        let (reopened, lock2) = unlock_vault_file(&path, b"master pw", 200).unwrap();
+        assert_eq!(reopened.entries().len(), 1);
+        assert_eq!(reopened.entries()[0].id, id);
+        drop(lock2);
+        // Wrong password: error, and the lock is released with
+        // the failed attempt (next unlock is not blocked).
+        assert!(unlock_vault_file(&path, b"wrong password", 200).is_err());
+        let (_v, lock3) =
+            unlock_vault_file_with_timeout(&path, b"master pw", 200, std::time::Duration::ZERO)
+                .unwrap();
+        drop(lock3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_and_load_refuse_hostile_targets_and_parents() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = vault_test_dir("hostile-targets");
+        let sealed = sealed_fixture();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"important").unwrap();
+        // Symlink target: save refuses (does not silently
+        // replace the link), victim untouched; load refuses.
+        let path = dir.join("vault.crabvault");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        assert!(save_sealed(&path, &sealed).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"important");
+        assert!(load_sealed(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        // Group/other-readable vault: load and save both refuse
+        // until chmod 600.
+        save_sealed(&path, &sealed).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = load_sealed(&path).unwrap_err().to_string();
+        assert!(err.contains("group/other-accessible"), "{err}");
+        assert!(save_sealed(&path, &sealed).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_sealed(&path).unwrap(), sealed);
+        // Hardlinked vault: load and save refuse.
+        std::fs::hard_link(&path, dir.join("alias")).unwrap();
+        assert!(load_sealed(&path).is_err());
+        assert!(save_sealed(&path, &sealed).is_err());
+        std::fs::remove_file(dir.join("alias")).unwrap();
+        // FIFO vault: load refuses without hanging.
+        let fifo = dir.join("fifo.crabvault");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(load_sealed(&fifo).is_err());
+        // Symlinked parent component: refused, nothing written
+        // through it.
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(save_sealed(&link.join("vault.crabvault"), &sealed).is_err());
+        assert!(!real.join("vault.crabvault").exists());
+        assert!(load_sealed(&link.join("vault.crabvault")).is_err());
+        // Other-writable parent: refused. (Group-writable is
+        // allowed: umask 002 + user-private group is standard.)
+        let open_dir = dir.join("open");
+        std::fs::create_dir(&open_dir).unwrap();
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(save_sealed(&open_dir.join("vault.crabvault"), &sealed).is_err());
+        assert!(!open_dir.join("vault.crabvault").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_and_load_refuse_truncated_or_garbage_sealed_bytes() {
+        let dir = vault_test_dir("truncated");
+        let path = dir.join("vault.crabvault");
+        let sealed = sealed_fixture();
+        save_sealed(&path, &sealed).unwrap();
+        // Header-valid but payload-truncated bytes (header +
+        // tag only) must not replace the good vault.
+        let header = parse_header(&sealed).unwrap();
+        let truncated = &sealed[..header.header_len + 16];
+        assert!(save_sealed(&path, truncated).is_err());
+        assert_eq!(load_sealed(&path).unwrap(), sealed);
+        // Garbage at the vault path: load refuses structurally
+        // instead of handing callers bytes that look sealed.
+        let garbage = dir.join("garbage.crabvault");
+        std::fs::write(&garbage, b"not a vault at all, honestly").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&garbage, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(load_sealed(&garbage).is_err());
+        // No temp files left behind by refused saves.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_entry_and_save_locked_rolls_back_on_save_failure() {
+        let dir = vault_test_dir("rollback");
+        // Vault path is a directory: the save must refuse, and
+        // the in-memory entry must be rolled back so memory
+        // matches disk.
+        let path = dir.join("vault.crabvault");
+        std::fs::create_dir(&path).unwrap();
+        let lock = acquire_vault_lock(&path).unwrap();
+        let mut rng = SeqRandom(3);
+        let mut vault = UnlockedVault::create(b"master pw", &mut rng, 100).unwrap();
+        let err = vault
+            .add_entry_and_save_locked(
+                VaultEntry::new_login("Mail", "u", "hunter2!", 100),
+                100,
+                &path,
+                &lock,
+                &mut rng,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(vault.entries().is_empty());
+        drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

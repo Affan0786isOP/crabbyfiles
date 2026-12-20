@@ -43,13 +43,28 @@
 //! - Cuba (Havana): second Sunday of March 00:00 standard
 //!   to first Sunday of November 01:00 daylight, modelled
 //!   from 2024 (2022-23 stayed on daylight time by decree).
+//! - Ukraine (Kyiv): last Sunday of March 03:00 standard to
+//!   last Sunday of October 04:00 daylight (both 01:00 UTC,
+//!   the EU instants) since 1997; the 2024 abolition law was
+//!   never signed, so DST still observes. Kept as its own
+//!   family because Kyiv can diverge from the EU by decree.
+//! - Paraguay (Asuncion): first Sunday of October 00:00
+//!   standard (-04) to fourth Sunday of March 00:00 daylight
+//!   (-03) for seasons starting 2016..=2023; from the
+//!   October 2024 transition -03 is the permanent standard
+//!   offset (no further transitions, DST flag off).
+//! - Greenland (Nuuk): standard time moved -03 -> -02 on
+//!   2023-03-26, and DST (-01) observes on the EU instants
+//!   (last Sundays of March/October, 01:00 UTC) from 2024;
+//!   coverage starts at the 2023 standard-offset change.
 //! - Every other listed city uses no DST rule: either its
 //!   jurisdiction does not observe DST (Phoenix, Regina,
 //!   Brisbane, Perth, Honolulu, Johannesburg, Dubai,
 //!   Mumbai, Singapore, Tokyo, Seoul, ...) or abolished it
 //!   before the catalogue era (Montevideo, Suva, Apia).
-//!   Zones whose rules are decree-driven or in flux
-//!   (Casablanca, Nuuk, Asuncion, Kyiv) are not listed.
+//!   Morocco (Casablanca) is not listed: its Ramadan
+//!   negative-DST transitions are set by annual decree, so
+//!   any encoded date would be a guess dressed as a rule.
 //!
 //! Instants before a family's modelled era (see
 //! [`is_dst_checked`]) are outside coverage: the legacy
@@ -76,6 +91,9 @@ pub enum DstRule {
     Israel,
     Chile,
     Cuba,
+    Ukraine,
+    Paraguay,
+    Greenland,
 }
 
 /// The rule family for a world-clock city, by name.
@@ -93,6 +111,9 @@ pub fn rule_for_city(city: &WorldCity) -> DstRule {
         "Jerusalem" => DstRule::Israel,
         "Santiago" => DstRule::Chile,
         "Havana" => DstRule::Cuba,
+        "Kyiv" => DstRule::Ukraine,
+        "Asuncion" => DstRule::Paraguay,
+        "Nuuk" => DstRule::Greenland,
         _ => DstRule::None,
     }
 }
@@ -142,8 +163,13 @@ fn season(rule: DstRule, std_min: i32, year: i64) -> Option<(i64, i64)> {
                 None
             }
         }
-        DstRule::Eu => {
-            if year >= 1996 {
+        DstRule::Eu | DstRule::Ukraine | DstRule::Greenland => {
+            let era_start = match rule {
+                DstRule::Eu => 1996,
+                DstRule::Ukraine => 1997,
+                _ => 2024,
+            };
+            if year >= era_start {
                 Some((
                     local_unix(year, 3, last_weekday(year, 3, 0), 1, 0),
                     local_unix(year, 10, last_weekday(year, 10, 0), 1, 0),
@@ -261,6 +287,27 @@ fn season(rule: DstRule, std_min: i32, year: i64) -> Option<(i64, i64)> {
                 None
             }
         }
+        DstRule::Paraguay => {
+            if (2016..=2023).contains(&year) {
+                Some((
+                    local_unix(year, 10, nth_weekday(year, 10, 0, 1), 0, std_min),
+                    local_unix(year + 1, 3, nth_weekday(year + 1, 3, 0, 4), 0, dst_min),
+                ))
+            } else if year == 2024 {
+                // Final spring-forward; -03 then became the
+                // permanent standard offset (see
+                // `permanent_std_from`), so this season has no
+                // end transition. The far-future end keeps
+                // `next_transition` from inventing one (it
+                // filters ends beyond year 9999).
+                Some((
+                    local_unix(year, 10, nth_weekday(year, 10, 0, 1), 0, std_min),
+                    i64::MAX,
+                ))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -303,6 +350,25 @@ fn coverage_start(rule: DstRule, std_min: i32) -> i64 {
         DstRule::Chile => season(rule, std_min, 2020)
             .map(|(start, _)| start)
             .unwrap_or(i64::MAX),
+        DstRule::Ukraine => jan1(1997),
+        DstRule::Paraguay => season(rule, std_min, 2016)
+            .map(|(start, _)| start)
+            .unwrap_or(i64::MAX),
+        // 2023-03-26 01:00 UTC: standard time -03 -> -02.
+        DstRule::Greenland => local_unix(2023, 3, 26, 1, 0),
+    }
+}
+
+/// A jurisdiction that adopted its daylight offset as the new
+/// permanent standard offset: `(from_instant, new_std_min)`.
+/// After `from_instant` the offset is `new_std_min` year-round
+/// and the DST flag is off (the tz database reclassifies it
+/// the same way), so a world clock must not badge it as DST
+/// forever.
+fn permanent_std_from(rule: DstRule, std_min: i32) -> Option<(i64, i32)> {
+    match rule {
+        DstRule::Paraguay => season(rule, std_min, 2024).map(|(start, _)| (start, std_min + 60)),
+        _ => None,
     }
 }
 
@@ -310,6 +376,11 @@ fn coverage_start(rule: DstRule, std_min: i32) -> i64 {
 pub fn is_dst(rule: DstRule, std_min: i32, unix: i64) -> bool {
     if rule == DstRule::None || !in_range(unix) {
         return false;
+    }
+    if let Some((from, _)) = permanent_std_from(rule, std_min) {
+        if unix >= from {
+            return false;
+        }
     }
     // Check seasons starting this year and last year (the latter
     // covers southern-hemisphere seasons spanning New Year).
@@ -341,15 +412,23 @@ pub fn is_dst_checked(rule: DstRule, std_min: i32, unix: i64) -> Option<bool> {
 /// standard time; use [`effective_offset_checked`] to tell
 /// that apart from a genuinely standard-time instant.
 pub fn effective_offset(city: &WorldCity, unix: i64) -> (i32, bool) {
-    let dst = is_dst(rule_for_city(city), city.offset_min, unix);
+    let rule = rule_for_city(city);
+    if in_range(unix) {
+        if let Some((from, new_std)) = permanent_std_from(rule, city.offset_min) {
+            if unix >= from {
+                return (new_std, false);
+            }
+        }
+    }
+    let dst = is_dst(rule, city.offset_min, unix);
     (city.offset_min + if dst { 60 } else { 0 }, dst)
 }
 
 /// [`effective_offset`] with coverage honesty: None before
 /// the city's modelled era or beyond year 9999.
 pub fn effective_offset_checked(city: &WorldCity, unix: i64) -> Option<(i32, bool)> {
-    let dst = is_dst_checked(rule_for_city(city), city.offset_min, unix)?;
-    Some((city.offset_min + if dst { 60 } else { 0 }, dst))
+    is_dst_checked(rule_for_city(city), city.offset_min, unix)?;
+    Some(effective_offset(city, unix))
 }
 
 /// Next DST transition after `unix`: (instant, dst_after).
@@ -368,6 +447,13 @@ pub fn next_transition(city: &WorldCity, unix: i64) -> Option<(i64, bool)> {
     for y in year - 1..=year + 12 {
         if let Some((start, end)) = season(rule, city.offset_min, y) {
             for (instant, after) in [(start, true), (end, false)] {
+                // The permanent-standard adoption (Paraguay
+                // 2024) raises the offset but is not DST
+                // starting; report the flag that will hold.
+                let after = after
+                    && permanent_std_from(rule, city.offset_min)
+                        .map(|(from, _)| from != instant)
+                        .unwrap_or(true);
                 if instant > unix
                     && instant <= MAX_UNIX
                     && best.map(|(b, _)| instant < b).unwrap_or(true)
@@ -580,6 +666,90 @@ pub fn transitions_between(city: &WorldCity, from_unix: i64, to_unix: i64) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kyiv_asuncion_nuuk_against_tzdata() {
+        // Transition instants cross-checked against the IANA
+        // tz database (zdump, tzdata 2026e).
+        let kyiv = city("Kyiv");
+        assert_eq!(effective_offset(kyiv, utc(2026, 1, 15, 12)), (120, false));
+        assert_eq!(effective_offset(kyiv, utc(2026, 7, 15, 12)), (180, true));
+        // 2026: Sun 29 Mar 01:00 UTC on, Sun 25 Oct 01:00 UTC off.
+        assert_eq!(effective_offset(kyiv, utc(2026, 3, 29, 0)).1, false);
+        assert_eq!(effective_offset(kyiv, utc(2026, 3, 29, 1)).1, true);
+        assert_eq!(effective_offset(kyiv, utc(2026, 10, 25, 0)).1, true);
+        assert_eq!(effective_offset(kyiv, utc(2026, 10, 25, 1)).1, false);
+        // 1996 start was 00:00 UTC (pre-era); checked refuses.
+        assert_eq!(effective_offset_checked(kyiv, utc(1996, 6, 1, 12)), None);
+        assert!(effective_offset_checked(kyiv, utc(1997, 6, 1, 12)).is_some());
+
+        let asuncion = city("Asuncion");
+        // Southern summer DST -03, winter -04, until 2024.
+        assert_eq!(
+            effective_offset(asuncion, utc(2023, 1, 15, 12)),
+            (-180, true)
+        );
+        assert_eq!(
+            effective_offset(asuncion, utc(2023, 7, 15, 12)),
+            (-240, false)
+        );
+        // Final season: on Sun 1 Oct 2023 04:00 UTC, off
+        // Sun 24 Mar 2024 03:00 UTC (fourth Sunday).
+        assert_eq!(effective_offset(asuncion, utc(2023, 10, 1, 3)).1, false);
+        assert_eq!(effective_offset(asuncion, utc(2023, 10, 1, 4)).1, true);
+        assert_eq!(effective_offset(asuncion, utc(2024, 3, 24, 2)).1, true);
+        assert_eq!(effective_offset(asuncion, utc(2024, 3, 24, 3)).1, false);
+        // Permanent -03 from Sun 6 Oct 2024 04:00 UTC: offset
+        // stays -180 in every later season, DST flag off, and
+        // no further transition is invented.
+        assert_eq!(
+            effective_offset(asuncion, utc(2024, 10, 6, 3)),
+            (-240, false)
+        );
+        assert_eq!(
+            effective_offset(asuncion, utc(2024, 10, 6, 4)),
+            (-180, false)
+        );
+        assert_eq!(
+            effective_offset(asuncion, utc(2030, 7, 15, 12)),
+            (-180, false)
+        );
+        assert_eq!(next_transition(asuncion, utc(2024, 10, 6, 4)), None);
+        assert_eq!(
+            next_transition(asuncion, utc(2024, 6, 1, 0)),
+            Some((utc(2024, 10, 6, 4), false))
+        );
+        // The 2024 spring-forward gap (00:00-01:00 local on
+        // 6 Oct) is nonexistent; a post-permanent wall time
+        // resolves uniquely at -03.
+        assert!(matches!(
+            resolve_local(asuncion, 2024, 10, 6, 0, 30, 0),
+            Some(LocalResolution::Nonexistent(_))
+        ));
+        assert_eq!(
+            resolve_local(asuncion, 2030, 7, 15, 12, 0, 0),
+            Some(LocalResolution::Unique(utc(2030, 7, 15, 15)))
+        );
+        // Pre-era (before the 2016 season) checked refuses.
+        assert_eq!(
+            effective_offset_checked(asuncion, utc(2015, 1, 15, 12)),
+            None
+        );
+
+        let nuuk = city("Nuuk");
+        // Standard -02 since 2023-03-26, DST -01 on EU
+        // instants from 2024.
+        assert_eq!(effective_offset(nuuk, utc(2023, 7, 15, 12)), (-120, false));
+        assert_eq!(effective_offset(nuuk, utc(2026, 1, 15, 12)), (-120, false));
+        assert_eq!(effective_offset(nuuk, utc(2026, 7, 15, 12)), (-60, true));
+        assert_eq!(effective_offset(nuuk, utc(2026, 3, 29, 0)).1, false);
+        assert_eq!(effective_offset(nuuk, utc(2026, 3, 29, 1)).1, true);
+        assert_eq!(effective_offset(nuuk, utc(2026, 10, 25, 1)).1, false);
+        // Before the 2023 standard-offset change the -03/-02
+        // regime is outside coverage.
+        assert_eq!(effective_offset_checked(nuuk, utc(2022, 7, 15, 12)), None);
+        assert!(effective_offset_checked(nuuk, utc(2023, 7, 15, 12)).is_some());
+    }
 
     #[test]
     fn transition_lists() {
@@ -1266,7 +1436,7 @@ pub fn offset_difference_label(a: &WorldCity, b: &WorldCity, unix: i64) -> Strin
     if diff == 0 {
         return format!("{} and {} show the same time", a.name, b.name);
     }
-    let abs = diff.abs();
+    let abs = diff.unsigned_abs();
     let span = if abs % 60 == 0 {
         format!("{}h", abs / 60)
     } else if abs < 60 {

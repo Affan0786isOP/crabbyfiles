@@ -326,12 +326,16 @@ pub fn load_embedded_cues(media_path: &Path, track: &SubtitleTrack) -> Option<Cu
     if crate::matroska::looks_like_ebml(&data) {
         let extraction = crate::matroska::extract_subtitle_cues(&data).ok()?;
         let cues = extraction.track(track_number)?;
-        return Some(CueSheet::from_matroska(cues, extraction.duration_secs));
+        let mut sheet = CueSheet::from_matroska(cues, extraction.duration_secs);
+        sheet.truncated |= extraction.truncated;
+        return Some(sheet);
     }
     if crate::mp4::looks_like_isobmff(&data) || crate::track::is_isobmff_path(media_path) {
         let extraction = crate::mp4::extract_subtitle_cues(&data).ok()?;
         let cues = extraction.track(track_number as u32)?;
-        return Some(CueSheet::from_mp4(cues, extraction.duration_secs));
+        let mut sheet = CueSheet::from_mp4(cues, extraction.duration_secs);
+        sheet.truncated |= extraction.truncated || extraction.cues_truncated;
+        return Some(sheet);
     }
     None
 }
@@ -345,32 +349,100 @@ pub struct Cue {
 
 /// Hard cap on cues kept from one track (sidecar text is
 /// already byte-capped; embedded extraction is bounded by
-/// container size). Excess cues are dropped, first wins.
+/// container size). Excess cues are dropped, first wins,
+/// and [`CueSheet::truncated`] is set so the retained
+/// prefix is never presented as the complete track.
 pub const MAX_CUES: usize = 100_000;
 /// Caps for sidecar discovery in one directory: entries
 /// scanned and tracks returned, so a flooded/hostile folder
 /// cannot stall library scan or flood the track menu.
 pub const MAX_SIDECAR_SCAN_ENTRIES: usize = 8192;
 pub const MAX_SIDECAR_TRACKS: usize = 64;
+/// Cue display text cap (chars); longer cue bodies are
+/// truncated, not kept whole.
+pub const MAX_CUE_TEXT_CHARS: usize = 8192;
+/// ASS Format field cap: real files declare ~10 fields; a
+/// flood of fields would make per-dialogue field scans
+/// quadratic.
+const MAX_ASS_FIELDS: usize = 32;
+
+/// `(text, truncated)`: `truncated` when the display cap
+/// cut the cue body, so sheets can signal it.
+fn cap_cue_text(text: String) -> (String, bool) {
+    if text.chars().count() <= MAX_CUE_TEXT_CHARS {
+        (text, false)
+    } else {
+        (text.chars().take(MAX_CUE_TEXT_CHARS).collect(), true)
+    }
+}
 
 /// Parsed cues for one subtitle track, sorted by start time.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CueSheet {
     pub cues: Vec<Cue>,
+    /// A cap dropped cues (cue-count cap, sidecar byte cap,
+    /// or a truncated/cue-capped embedded extraction), or
+    /// malformed cues were dropped as unusable: the
+    /// retained cues are not the complete track. Exactly
+    /// [`MAX_CUES`] cues is not truncation.
+    pub truncated: bool,
+    /// Cues dropped by this sheet's own cue-count cap
+    /// (exact). Zero when truncation came from a cap with
+    /// no exact per-track count (sidecar byte cap, cue-text
+    /// cap, or an upstream embedded extraction, whose
+    /// `dropped_cues` is an aggregate across tracks and is
+    /// not attributed to this track).
+    pub dropped_cues: usize,
 }
 
 impl CueSheet {
+    /// Honest UI/status notice when the retained cues are
+    /// not the complete track; `None` for a complete sheet.
+    pub fn truncation_notice(&self) -> Option<String> {
+        if self.dropped_cues > 0 {
+            Some(format!(
+                "subtitles truncated at cap ({} cue(s) dropped; incomplete)",
+                self.dropped_cues
+            ))
+        } else if self.truncated {
+            Some(
+                "subtitles truncated (incomplete; retained cues are not the complete track)"
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    }
+
     pub fn parse(format: SubtitleFormat, text: &str) -> Self {
-        let mut cues = match format {
-            SubtitleFormat::Srt | SubtitleFormat::WebVtt => parse_timed_blocks(text),
+        // Sidecar reads are byte-capped by the loader; cap
+        // here too so direct callers cannot feed unbounded
+        // text into the block/line scanners.
+        let byte_capped = text.len() > crate::bounded::MAX_SUBTITLE_FILE_BYTES as usize;
+        let text = if byte_capped {
+            let mut end = crate::bounded::MAX_SUBTITLE_FILE_BYTES as usize;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &text[..end]
+        } else {
+            text
+        };
+        let (mut cues, cue_capped, dropped_cues) = match format {
+            SubtitleFormat::Srt => parse_timed_blocks(text, false),
+            SubtitleFormat::WebVtt => parse_timed_blocks(text, true),
             SubtitleFormat::Ass => parse_ass(text),
             // Embedded cues come from cluster extraction
             // (from_matroska), not from text parsing.
-            SubtitleFormat::Embedded => Vec::new(),
+            SubtitleFormat::Embedded => (Vec::new(), false, 0),
         };
         cues.truncate(MAX_CUES);
         cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
-        Self { cues }
+        Self {
+            cues,
+            truncated: byte_capped || cue_capped,
+            dropped_cues,
+        }
     }
 
     /// Build a display cue sheet from extracted Matroska cues:
@@ -385,38 +457,52 @@ impl CueSheet {
         container_duration_secs: Option<f64>,
     ) -> Self {
         let is_ass = track.codec_id != "S_TEXT/UTF8";
+        let starts: Vec<f64> = track
+            .cues
+            .iter()
+            .take(MAX_CUES)
+            .map(|c| c.start_secs)
+            .collect();
+        let next_starts = next_greater_starts(&starts);
         let mut cues = Vec::new();
+        let dropped_cues = track.cues.len().saturating_sub(MAX_CUES);
+        let mut truncated = dropped_cues > 0;
         for (i, cue) in track.cues.iter().take(MAX_CUES).enumerate() {
             let text = if is_ass {
                 clean_ass_text(&cue.text)
             } else {
                 strip_markup(&cue.text)
             };
-            if text.is_empty() || !cue.start_secs.is_finite() || cue.start_secs < 0.0 {
+            if text.is_empty() {
+                continue; // gap cue, not dropped content
+            }
+            if !cue.start_secs.is_finite() || cue.start_secs < 0.0 || cue.start_secs > MAX_CUE_SECS
+            {
+                truncated = true;
                 continue;
             }
             let end_secs = cue
                 .end_secs
-                .filter(|end| end.is_finite())
+                .filter(|end| end.is_finite() && *end <= MAX_CUE_SECS)
                 .or_else(|| {
                     track
                         .default_duration_ns
-                        .filter(|ns| *ns > 0)
+                        .filter(|ns| *ns > 0 && *ns as f64 <= MAX_CUE_SECS * 1_000_000_000.0)
                         .map(|ns| cue.start_secs + ns as f64 / 1_000_000_000.0)
                 })
-                .or_else(|| {
-                    track.cues[i + 1..]
-                        .iter()
-                        .map(|next| next.start_secs)
-                        .find(|start| start.is_finite() && *start > cue.start_secs)
-                })
+                .or(next_starts[i])
                 .or_else(|| {
                     container_duration_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
                 });
-            let Some(end_secs) = end_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
+            let Some(end_secs) = end_secs
+                .map(|end| end.min(MAX_CUE_SECS))
+                .filter(|end| end.is_finite() && *end > cue.start_secs)
             else {
+                truncated = true;
                 continue;
             };
+            let (text, text_capped) = cap_cue_text(text);
+            truncated |= text_capped;
             cues.push(Cue {
                 start_secs: cue.start_secs,
                 end_secs,
@@ -424,7 +510,11 @@ impl CueSheet {
             });
         }
         cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
-        Self { cues }
+        Self {
+            cues,
+            truncated,
+            dropped_cues,
+        }
     }
 
     /// Build a display cue sheet from extracted MP4 cues:
@@ -437,28 +527,42 @@ impl CueSheet {
         track: &crate::mp4::Mp4SubtitleCues,
         container_duration_secs: Option<f64>,
     ) -> Self {
+        let starts: Vec<f64> = track
+            .cues
+            .iter()
+            .take(MAX_CUES)
+            .map(|c| c.start_secs)
+            .collect();
+        let next_starts = next_greater_starts(&starts);
         let mut cues = Vec::new();
+        let dropped_cues = track.cues.len().saturating_sub(MAX_CUES);
+        let mut truncated = dropped_cues > 0;
         for (i, cue) in track.cues.iter().take(MAX_CUES).enumerate() {
             let text = strip_markup(&cue.text);
-            if text.is_empty() || !cue.start_secs.is_finite() || cue.start_secs < 0.0 {
+            if text.is_empty() {
+                continue; // gap cue, not dropped content
+            }
+            if !cue.start_secs.is_finite() || cue.start_secs < 0.0 || cue.start_secs > MAX_CUE_SECS
+            {
+                truncated = true;
                 continue;
             }
             let end_secs = cue
                 .end_secs
-                .filter(|end| end.is_finite())
-                .or_else(|| {
-                    track.cues[i + 1..]
-                        .iter()
-                        .map(|next| next.start_secs)
-                        .find(|start| start.is_finite() && *start > cue.start_secs)
-                })
+                .filter(|end| end.is_finite() && *end <= MAX_CUE_SECS)
+                .or(next_starts[i])
                 .or_else(|| {
                     container_duration_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
                 });
-            let Some(end_secs) = end_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
+            let Some(end_secs) = end_secs
+                .map(|end| end.min(MAX_CUE_SECS))
+                .filter(|end| end.is_finite() && *end > cue.start_secs)
             else {
+                truncated = true;
                 continue;
             };
+            let (text, text_capped) = cap_cue_text(text);
+            truncated |= text_capped;
             cues.push(Cue {
                 start_secs: cue.start_secs,
                 end_secs,
@@ -466,7 +570,11 @@ impl CueSheet {
             });
         }
         cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
-        Self { cues }
+        Self {
+            cues,
+            truncated,
+            dropped_cues,
+        }
     }
 
     pub fn load(track: &SubtitleTrack) -> Option<Self> {
@@ -490,46 +598,136 @@ impl CueSheet {
             .get(idx)
             .filter(|c| t >= c.start_secs && t < c.end_secs)
             .or_else(|| {
-                // Overlapping cues: an earlier cue may still be active.
+                // Overlapping cues: an earlier cue may still
+                // be active (a long cue under many short
+                // ones). The sheet is cue-capped, so the
+                // backward scan is bounded; stopping after a
+                // handful silently lost the long cue.
                 self.cues[..idx]
                     .iter()
                     .rev()
-                    .take(4)
                     .find(|c| t >= c.start_secs && t < c.end_secs)
             })
     }
 }
 
+/// Cue timestamps past a week are forged, not a cue.
+const MAX_CUE_SECS: f64 = 7.0 * 24.0 * 3600.0;
+
 fn parse_timestamp(s: &str) -> Option<f64> {
     // "00:01:23,456" (SRT) or "01:23.456" / "00:01:23.456" (VTT)
-    // Every component must be finite and non-negative: Rust's
-    // f64 parser accepts "NaN"/"inf"/"-1", and a NaN cue
-    // would slip past the end<=start guards (comparisons
-    // with NaN are false) and poison sorting/lookup.
-    // is_sign_negative also rejects "-0", whose value would
-    // otherwise cancel into a positive total ("-0:01:00").
-    let component = |part: &str| -> Option<f64> {
-        let v: f64 = part.trim().parse().ok()?;
-        (v.is_finite() && !v.is_sign_negative()).then_some(v)
+    // Strict digit components only: Rust's f64 parser also
+    // accepts "NaN"/"inf"/"1e2"/"-0", which would poison
+    // sorting/lookup or silently misread the stamp.
+    // Fraction belongs on the seconds component only, with
+    // digits on both sides of the dot: "1.5:30" (fractional
+    // minute) and "00:00:.500" (bare fraction) are not stamps,
+    // matching the lyrics parser's strictness.
+    let component = |part: &str, allow_fraction: bool| -> Option<f64> {
+        let part = part.trim();
+        let (int, frac) = match part.split_once('.') {
+            Some((i, f)) if allow_fraction => (i, Some(f)),
+            Some(_) => return None,
+            None => (part, None),
+        };
+        if int.is_empty() || !int.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if let Some(frac) = frac {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        let v: f64 = part.parse().ok()?;
+        v.is_finite().then_some(v)
     };
     let s = s.trim().replace(',', ".");
     let mut parts = s.split(':');
-    let first = component(parts.next()?)?;
+    let first = component(parts.next()?, false)?;
     let total = match (parts.next(), parts.next(), parts.next()) {
-        (Some(m), Some(sec), None) => first * 3600.0 + component(m)? * 60.0 + component(sec)?,
-        (Some(sec), None, None) => first * 60.0 + component(sec)?,
+        (Some(m), Some(sec), None) => {
+            let (m, sec) = (component(m, false)?, component(sec, true)?);
+            if m >= 60.0 || sec >= 60.0 {
+                return None;
+            }
+            first * 3600.0 + m * 60.0 + sec
+        }
+        (Some(sec), None, None) => {
+            let sec = component(sec, true)?;
+            if sec >= 60.0 {
+                return None;
+            }
+            first * 60.0 + sec
+        }
         _ => return None,
     };
-    (total.is_finite() && total >= 0.0).then_some(total)
+    (total.is_finite() && (0.0..=MAX_CUE_SECS).contains(&total)).then_some(total)
 }
 
-fn parse_timed_blocks(text: &str) -> Vec<Cue> {
+/// For each cue, the first later cue start strictly greater
+/// than its own (the end bound for cues stored without one).
+/// Next-greater-element with a monotonic stack: O(n). The
+/// naive forward scan per cue is quadratic on a flood of
+/// same-start cues (100k cues -> 10^10 comparisons).
+fn next_greater_starts(starts: &[f64]) -> Vec<Option<f64>> {
+    let mut out = vec![None; starts.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    // A forged start past the plausibility bound is not a
+    // usable end bound for its neighbour either.
+    let usable = |t: f64| t.is_finite() && (0.0..=MAX_CUE_SECS).contains(&t);
+    for i in (0..starts.len()).rev() {
+        while let Some(&j) = stack.last() {
+            if usable(starts[j]) && starts[j] > starts[i] {
+                break;
+            }
+            stack.pop();
+        }
+        out[i] = stack.last().map(|&j| starts[j]);
+        if usable(starts[i]) {
+            stack.push(i);
+        }
+    }
+    out
+}
+
+fn parse_timed_blocks(text: &str, is_vtt: bool) -> (Vec<Cue>, bool, usize) {
     let mut cues = Vec::new();
-    let normalized = text.replace("\r\n", "\n");
-    for block in normalized.split("\n\n") {
-        let mut lines = block.lines().map(str::trim).filter(|l| !l.is_empty());
+    let mut truncated = false;
+    let mut dropped_cues = 0usize;
+    // Lone-CR endings and separator lines carrying spaces
+    // still separate cues; splitting only on "\n\n" merged
+    // such cues and turned the next timing line into text.
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in normalized.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+    for block in &blocks {
+        let mut lines = block.iter().map(|l| l.trim()).filter(|l| !l.is_empty());
         let Some(first) = lines.next() else { continue };
-        if first.starts_with("WEBVTT") || first.starts_with("NOTE") {
+        let first = first.trim_start_matches('\u{feff}');
+        // WebVTT non-cue blocks: header, NOTE, STYLE, REGION.
+        // Anything else without a usable timing line is a
+        // malformed cue, dropped and signalled, never a
+        // silently complete sheet.
+        if is_vtt
+            && (first.starts_with("WEBVTT")
+                || first == "NOTE"
+                || first.starts_with("NOTE ")
+                || first.starts_with("NOTE\t")
+                || first == "STYLE"
+                || first == "REGION")
+        {
             continue;
         }
         // SRT: numeric index line, then timing. VTT: optional cue id.
@@ -538,46 +736,96 @@ fn parse_timed_blocks(text: &str) -> Vec<Cue> {
         } else {
             match lines.next() {
                 Some(l) if l.contains("-->") => l,
-                _ => continue,
+                _ => {
+                    truncated = true;
+                    continue;
+                }
             }
         };
         let Some((start, rest)) = timing.split_once("-->") else {
+            truncated = true;
             continue;
         };
         let end_token = rest.split_whitespace().next().unwrap_or("");
         let (Some(start_secs), Some(end_secs)) =
             (parse_timestamp(start), parse_timestamp(end_token))
         else {
+            truncated = true;
             continue;
         };
-        let text: Vec<&str> = lines.collect();
+        // Accumulate only a bounded prefix: display text is
+        // capped at MAX_CUE_TEXT_CHARS anyway, and joining a
+        // multi-MB cue body several times is wasted work.
+        let mut text = String::new();
+        for line in lines {
+            if text.len() > 65_536 {
+                break;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line);
+        }
+        let text = strip_markup(&text);
         if text.is_empty()
             || !start_secs.is_finite()
             || !end_secs.is_finite()
             || start_secs < 0.0
             || end_secs <= start_secs
         {
+            truncated = true;
             continue;
         }
+        if cues.len() >= MAX_CUES {
+            // Valid cue past the cap: first wins, counted.
+            // Scanning continues (input is byte-capped) so
+            // the dropped count is exact, not "at least one".
+            truncated = true;
+            dropped_cues += 1;
+            continue;
+        }
+        let (text, text_capped) = cap_cue_text(text);
+        truncated |= text_capped;
         cues.push(Cue {
             start_secs,
             end_secs,
-            text: strip_markup(&text.join("\n")),
+            text,
         });
     }
-    cues
+    (cues, truncated, dropped_cues)
 }
 
-/// Drop simple `<i>...</i>` / `<font ...>` style tags for display.
+/// Drop simple `<i>...</i>` / `<font ...>` style tags for
+/// display. A `<` that does not open a plausible tag (no
+/// closing `>`, or not followed by a tag name / timestamp)
+/// is literal cue text: "a < b" and "<3" survive.
 fn strip_markup(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut out = String::with_capacity(s.len().min(65_536));
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < s.len() {
+        if bytes[i] == b'<' {
+            let rest = &s[i + 1..];
+            let name_start = rest.strip_prefix('/').unwrap_or(rest);
+            let plausible = name_start
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c.is_ascii_digit());
+            if plausible {
+                if let Some(gt) = rest.find('>') {
+                    let inner = &rest[..gt];
+                    if !inner.contains('<') && inner.len() <= 512 {
+                        i += 1 + gt + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push('<');
+            i += 1;
+        } else {
+            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&s[i..i + ch_len]);
+            i += ch_len;
         }
     }
     out.trim().to_string()
@@ -588,8 +836,10 @@ fn strip_markup(s: &str) -> String {
 /// lines become cues, Comment lines are skipped, override tags
 /// `{...}` are stripped, `\N`/`\n` become line breaks and
 /// `\h` a space. Styling/positioning is not rendered.
-fn parse_ass(text: &str) -> Vec<Cue> {
+fn parse_ass(text: &str) -> (Vec<Cue>, bool, usize) {
     let mut cues = Vec::new();
+    let mut truncated = false;
+    let mut dropped_cues = 0usize;
     let mut in_events = false;
     // Default SSA field order when no Format line precedes.
     let mut fields: Vec<String> = [
@@ -610,8 +860,12 @@ fn parse_ass(text: &str) -> Vec<Cue> {
         if let Some(rest) = strip_prefix_ci(line, "format:") {
             fields = rest
                 .split(',')
+                .take(MAX_ASS_FIELDS)
                 .map(|f| f.trim().to_ascii_lowercase())
                 .collect();
+            if fields.is_empty() {
+                fields.push("text".to_string());
+            }
             continue;
         }
         let Some(rest) = strip_prefix_ci(line, "dialogue:") else {
@@ -648,29 +902,43 @@ fn parse_ass(text: &str) -> Vec<Cue> {
                 .and_then(|i| parts.get(i).copied())
         };
         let (Some(start), Some(end), Some(text)) = (get("start"), get("end"), get("text")) else {
+            truncated = true;
             continue;
         };
         let (Some(start_secs), Some(end_secs)) =
             (parse_ass_timestamp(start), parse_ass_timestamp(end))
         else {
+            truncated = true;
             continue;
         };
         let text = clean_ass_text(text);
-        if text.is_empty()
-            || !start_secs.is_finite()
+        if text.is_empty() {
+            // Blank Dialogue is a clear-screen event, not
+            // dropped content.
+            continue;
+        }
+        if !start_secs.is_finite()
             || !end_secs.is_finite()
             || start_secs < 0.0
             || end_secs <= start_secs
         {
+            truncated = true;
             continue;
         }
+        if cues.len() >= MAX_CUES {
+            truncated = true;
+            dropped_cues += 1;
+            continue;
+        }
+        let (text, text_capped) = cap_cue_text(text);
+        truncated |= text_capped;
         cues.push(Cue {
             start_secs,
             end_secs,
             text,
         });
     }
-    cues
+    (cues, truncated, dropped_cues)
 }
 
 fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
@@ -690,28 +958,46 @@ fn parse_ass_timestamp(s: &str) -> Option<f64> {
 }
 
 fn clean_ass_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
+    let mut out = String::with_capacity(s.len().min(65_536));
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
             '{' => {
-                // Override block: skip to closing brace.
-                for c in chars.by_ref() {
-                    if c == '}' {
-                        break;
+                // Override block: skip to closing brace. An
+                // unclosed block is literal text, not a
+                // licence to swallow the cue tail.
+                match chars[i + 1..].iter().position(|&c| c == '}') {
+                    Some(rel) => i += rel + 2,
+                    None => {
+                        out.push('{');
+                        i += 1;
                     }
                 }
             }
-            '\\' => match chars.next() {
-                Some('N') | Some('n') => out.push('\n'),
-                Some('h') => out.push(' '),
+            '\\' => match chars.get(i + 1) {
+                Some('N') | Some('n') => {
+                    out.push('\n');
+                    i += 2;
+                }
+                Some('h') => {
+                    out.push(' ');
+                    i += 2;
+                }
                 Some(other) => {
                     out.push('\\');
-                    out.push(other);
+                    out.push(*other);
+                    i += 2;
                 }
-                None => out.push('\\'),
+                None => {
+                    out.push('\\');
+                    i += 1;
+                }
             },
-            _ => out.push(ch),
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
         }
     }
     out.trim().to_string()
@@ -734,6 +1020,20 @@ impl SubtitleSelection {
     /// are only auto-picked when they match the preferred language
     /// and nothing else does.
     pub fn auto(tracks: &[SubtitleTrack], preferred_lang: &str) -> Self {
+        Self::auto_with_prefs(tracks, preferred_lang, false, false)
+    }
+
+    /// [`Self::auto`] honouring the forced-only and
+    /// prefer-hearing-impaired settings: forced-only picks
+    /// only a forced track (preferred language first, else
+    /// off); prefer-HI ranks hearing-impaired tracks ahead
+    /// of plain ones within the same language tier.
+    pub fn auto_with_prefs(
+        tracks: &[SubtitleTrack],
+        preferred_lang: &str,
+        forced_only: bool,
+        prefer_hi: bool,
+    ) -> Self {
         let pref = preferred_lang.to_ascii_lowercase();
         let matches_pref = |t: &SubtitleTrack| {
             !pref.is_empty()
@@ -743,11 +1043,28 @@ impl SubtitleSelection {
                     .map(|p| p.eq_ignore_ascii_case(&pref))
                     .unwrap_or(false)
         };
+        if forced_only {
+            let pick = tracks
+                .iter()
+                .position(|t| t.forced && matches_pref(t))
+                .or_else(|| tracks.iter().position(|t| t.forced));
+            return Self { active: pick };
+        }
+        // Rank: language tier first, then HI preference,
+        // then non-forced, then original order.
+        let rank = |t: &SubtitleTrack| {
+            (
+                !matches_pref(t),
+                prefer_hi && !t.hearing_impaired,
+                t.forced,
+            )
+        };
         let pick = tracks
             .iter()
-            .position(|t| !t.forced && matches_pref(t))
-            .or_else(|| tracks.iter().position(|t| !t.forced))
-            .or_else(|| tracks.iter().position(|t| matches_pref(t)));
+            .enumerate()
+            .filter(|(_, t)| !t.forced || matches_pref(t))
+            .min_by_key(|(i, t)| (rank(t), *i))
+            .map(|(i, _)| i);
         Self { active: pick }
     }
 
@@ -837,6 +1154,21 @@ mod tests {
     }
 
     #[test]
+    fn proof_vtt_blank_line_with_spaces_separates_cues() {
+        // A separator line carrying spaces/tabs (and lone-CR
+        // line endings) still separates cues; otherwise the
+        // second timing line becomes cue text and the cue is
+        // lost.
+        let vtt = "WEBVTT\n\n00:01.000 --> 00:03.000\nHi\n  \t \n00:04.000 --> 00:06.000\nSecond\n";
+        let sheet = CueSheet::parse(SubtitleFormat::WebVtt, vtt);
+        assert_eq!(sheet.cues.len(), 2, "{:?}", sheet.cues);
+        assert_eq!(sheet.cue_at(5.0).unwrap().text, "Second");
+        let cr = "WEBVTT\r\r00:01.000 --> 00:03.000\rHi\r\r00:04.000 --> 00:06.000\rSecond\r";
+        let sheet = CueSheet::parse(SubtitleFormat::WebVtt, cr);
+        assert_eq!(sheet.cues.len(), 2, "{:?}", sheet.cues);
+    }
+
+    #[test]
     fn ass_dialogue_parses_with_format_and_overrides() {
         let ass = "[Script Info]\nTitle: Demo\n\n[Events]\n\
                    Format: Layer, Start, End, Style, Text\n\
@@ -848,6 +1180,37 @@ mod tests {
         assert_eq!(sheet.cue_at(2.0).unwrap().text, "Hello,\nworld !");
         assert_eq!(sheet.cue_at(7.0).unwrap().text, "Second line");
         assert!(sheet.cue_at(4.5).is_none());
+    }
+
+    #[test]
+    fn auto_with_prefs_forced_only_and_prefer_hi() {
+        let tracks = vec![
+            SubtitleTrack::sidecar(PathBuf::from("/v/m.en.srt")).unwrap(),
+            SubtitleTrack::sidecar(PathBuf::from("/v/m.en.sdh.srt")).unwrap(),
+            SubtitleTrack::sidecar(PathBuf::from("/v/m.fr.forced.srt")).unwrap(),
+            SubtitleTrack::sidecar(PathBuf::from("/v/m.en.forced.srt")).unwrap(),
+        ];
+        assert!(tracks[1].hearing_impaired);
+        // Default: first preferred-language non-forced.
+        assert_eq!(
+            SubtitleSelection::auto_with_prefs(&tracks, "en", false, false).active,
+            Some(0)
+        );
+        // Prefer HI: SDH track in the same language wins.
+        assert_eq!(
+            SubtitleSelection::auto_with_prefs(&tracks, "en", false, true).active,
+            Some(1)
+        );
+        // Forced only: preferred-language forced track.
+        assert_eq!(
+            SubtitleSelection::auto_with_prefs(&tracks, "en", true, false).active,
+            Some(3)
+        );
+        // Forced only with no forced track: off.
+        assert_eq!(
+            SubtitleSelection::auto_with_prefs(&tracks[..2], "en", true, false).active,
+            None
+        );
     }
 
     #[test]
@@ -1216,5 +1579,287 @@ mod tests {
         std::fs::write(&movie, &file).unwrap();
         assert!(load_embedded_cues(&movie, &tracks[0]).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    fn srt_cues(n: usize) -> String {
+        let mut out = String::new();
+        for i in 0..n {
+            out.push_str(&format!(
+                "{}\n00:00:{:02},000 --> 00:00:{:02},500\ncue {i}\n\n",
+                i + 1,
+                i % 60,
+                i % 60
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn proof3_cue_cap_truncation_is_signalled_exact_boundary() {
+        // Exactly at the cap: complete, not truncated.
+        let sheet = CueSheet::parse(SubtitleFormat::Srt, &srt_cues(MAX_CUES));
+        assert_eq!(sheet.cues.len(), MAX_CUES);
+        assert!(!sheet.truncated, "exact cap is not truncation");
+        // One past: first wins, truncation signalled.
+        let sheet = CueSheet::parse(SubtitleFormat::Srt, &srt_cues(MAX_CUES + 1));
+        assert_eq!(sheet.cues.len(), MAX_CUES);
+        assert!(sheet.truncated);
+    }
+
+    #[test]
+    fn proof3_ass_cue_cap_truncation_is_signalled() {
+        let mut ass = String::from("[Events]\nFormat: Layer, Start, End, Text\n");
+        for i in 0..=MAX_CUES {
+            ass.push_str(&format!("Dialogue: 0,0:00:01.00,0:00:02.00,cue {i}\n"));
+        }
+        let sheet = CueSheet::parse(SubtitleFormat::Ass, &ass);
+        assert_eq!(sheet.cues.len(), MAX_CUES);
+        assert!(sheet.truncated);
+    }
+
+    #[test]
+    fn proof3_embedded_cue_cap_truncation_is_signalled() {
+        let track = crate::mp4::Mp4SubtitleCues {
+            track_id: 1,
+            sample_entry: "tx3g".to_string(),
+            cues: (0..=MAX_CUES)
+                .map(|i| crate::mp4::Mp4SubtitleCue {
+                    start_secs: i as f64,
+                    end_secs: Some(i as f64 + 0.5),
+                    text: "x".to_string(),
+                })
+                .collect(),
+        };
+        let sheet = CueSheet::from_mp4(&track, None);
+        assert_eq!(sheet.cues.len(), MAX_CUES);
+        assert!(sheet.truncated);
+        let track = crate::matroska::MatroskaSubtitleCues {
+            track_number: 1,
+            codec_id: "S_TEXT/UTF8".to_string(),
+            default_duration_ns: None,
+            cues: (0..MAX_CUES)
+                .map(|i| crate::matroska::MatroskaSubtitleCue {
+                    start_secs: i as f64,
+                    end_secs: Some(i as f64 + 0.5),
+                    text: "x".to_string(),
+                })
+                .collect(),
+        };
+        let sheet = CueSheet::from_matroska(&track, None);
+        assert_eq!(sheet.cues.len(), MAX_CUES);
+        assert!(!sheet.truncated, "exact cap is not truncation");
+    }
+
+    #[test]
+    fn proof3_cue_text_cap_is_signalled_truncated() {
+        let srt = format!(
+            "1\n00:00:01,000 --> 00:00:02,000\n{}\n",
+            "x".repeat(MAX_CUE_TEXT_CHARS + 1)
+        );
+        let sheet = CueSheet::parse(SubtitleFormat::Srt, &srt);
+        assert_eq!(sheet.cues[0].text.chars().count(), MAX_CUE_TEXT_CHARS);
+        assert!(sheet.truncated, "capped cue text must say so");
+    }
+
+    #[test]
+    fn proof3_oversize_sidecar_text_is_signalled_truncated() {
+        let mut text = srt_cues(1);
+        text.push_str(&"x".repeat(crate::bounded::MAX_SUBTITLE_FILE_BYTES as usize));
+        let sheet = CueSheet::parse(SubtitleFormat::Srt, &text);
+        assert!(sheet.truncated, "byte-capped sidecar must say so");
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn proof4_dropped_cues_counted_and_notice_honest() {
+        // Three cues past the cap: exact dropped count, and
+        // the GUI notice names it instead of presenting the
+        // retained prefix as the complete track.
+        let mut srt = String::new();
+        for i in 0..MAX_CUES + 3 {
+            srt.push_str(&format!(
+                "{}\n00:00:01,000 --> 00:00:02,000\ncue {i}\n\n",
+                i + 1
+            ));
+        }
+        let sheet = CueSheet::parse(SubtitleFormat::Srt, &srt);
+        assert_eq!(sheet.cues.len(), MAX_CUES);
+        assert!(sheet.truncated);
+        assert_eq!(sheet.dropped_cues, 3);
+        let notice = sheet.truncation_notice().expect("notice");
+        assert!(notice.contains("3 cue(s) dropped"), "{notice}");
+        assert!(notice.contains("incomplete"), "{notice}");
+        // Complete sheet: no notice, nothing dropped.
+        let sheet = CueSheet::parse(
+            SubtitleFormat::Srt,
+            "1\n00:00:01,000 --> 00:00:02,000\nhi\n",
+        );
+        assert_eq!(sheet.dropped_cues, 0);
+        assert_eq!(sheet.truncation_notice(), None);
+        // Truncation without an exact dropped count (cue
+        // text cap) still notices, without inventing a count.
+        let srt = format!(
+            "1\n00:00:01,000 --> 00:00:02,000\n{}\n",
+            "x".repeat(MAX_CUE_TEXT_CHARS + 1)
+        );
+        let sheet = CueSheet::parse(SubtitleFormat::Srt, &srt);
+        assert_eq!(sheet.dropped_cues, 0);
+        let notice = sheet.truncation_notice().expect("notice");
+        assert!(notice.contains("incomplete"), "{notice}");
+        assert!(!notice.contains("dropped"), "{notice}");
+    }
+
+    #[test]
+    fn proof4_embedded_dropped_cues_counted() {
+        let track = crate::mp4::Mp4SubtitleCues {
+            track_id: 1,
+            sample_entry: "tx3g".to_string(),
+            cues: (0..MAX_CUES + 2)
+                .map(|i| crate::mp4::Mp4SubtitleCue {
+                    start_secs: i as f64,
+                    end_secs: Some(i as f64 + 0.5),
+                    text: "x".to_string(),
+                })
+                .collect(),
+        };
+        let sheet = CueSheet::from_mp4(&track, None);
+        assert_eq!(sheet.dropped_cues, 2);
+        let track = crate::matroska::MatroskaSubtitleCues {
+            track_number: 1,
+            codec_id: "S_TEXT/UTF8".to_string(),
+            default_duration_ns: None,
+            cues: (0..MAX_CUES + 1)
+                .map(|i| crate::matroska::MatroskaSubtitleCue {
+                    start_secs: i as f64,
+                    end_secs: Some(i as f64 + 0.5),
+                    text: "x".to_string(),
+                })
+                .collect(),
+        };
+        let sheet = CueSheet::from_matroska(&track, None);
+        assert_eq!(sheet.dropped_cues, 1);
+    }
+}
+
+#[cfg(test)]
+mod proof8_tests {
+    use super::*;
+
+    #[test]
+    fn proof8_invalid_timed_cues_are_signalled_not_silent() {
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\ngood\n\n\
+                   2\n00:00:99,000 --> 00:00:03,000\nbad stamp\n\n\
+                   3\n00:00:05,000 --> 00:00:04,000\nbackwards\n\n\
+                   4\n00:00:06,000 --> 00:00:07,000\n<i></i>\n";
+        let sheet = CueSheet::parse(SubtitleFormat::Srt, srt);
+        assert_eq!(sheet.cues.len(), 1);
+        assert!(
+            sheet.truncated,
+            "dropped invalid cues must not present as a complete sheet"
+        );
+        // Legitimate WebVTT non-cue blocks are not truncation.
+        let vtt = "WEBVTT\n\nNOTE a comment\nspanning lines\n\n\
+                   STYLE\n::cue { color: lime }\n\n\
+                   00:01.000 --> 00:02.000\ngood\n";
+        let sheet = CueSheet::parse(SubtitleFormat::WebVtt, vtt);
+        assert_eq!(sheet.cues.len(), 1);
+        assert!(!sheet.truncated, "NOTE/STYLE blocks are not dropped cues");
+    }
+
+    #[test]
+    fn proof8_ass_invalid_dialogue_and_unclosed_override() {
+        let ass = "[Events]\n\
+                   Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                   Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,a {unclosed\n\
+                   Dialogue: 0,bogus,0:00:03.00,Default,,0,0,0,,lost\n";
+        let sheet = CueSheet::parse(SubtitleFormat::Ass, ass);
+        assert_eq!(sheet.cues.len(), 1);
+        assert_eq!(
+            sheet.cues[0].text, "a {unclosed",
+            "an unclosed override block must not swallow the cue tail"
+        );
+        assert!(sheet.truncated, "invalid Dialogue line dropped silently");
+    }
+
+    #[test]
+    fn proof8_markup_literal_less_than_kept() {
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\na < b and <i>hi</i> <3\n";
+        let sheet = CueSheet::parse(SubtitleFormat::Srt, srt);
+        assert_eq!(sheet.cues.len(), 1);
+        assert_eq!(sheet.cues[0].text, "a < b and hi <3");
+    }
+
+    #[test]
+    fn proof8_embedded_dropped_cues_are_signalled() {
+        let track = crate::mp4::Mp4SubtitleCues {
+            track_id: 1,
+            sample_entry: "tx3g".to_string(),
+            cues: vec![
+                crate::mp4::Mp4SubtitleCue {
+                    start_secs: 1.0,
+                    end_secs: Some(2.0),
+                    text: "good".to_string(),
+                },
+                crate::mp4::Mp4SubtitleCue {
+                    start_secs: 3.0,
+                    end_secs: Some(3.0),
+                    text: "zero span".to_string(),
+                },
+                crate::mp4::Mp4SubtitleCue {
+                    start_secs: f64::NAN,
+                    end_secs: Some(4.0),
+                    text: "nan start".to_string(),
+                },
+            ],
+        };
+        let sheet = CueSheet::from_mp4(&track, None);
+        assert_eq!(sheet.cues.len(), 1);
+        assert!(sheet.truncated, "embedded cues dropped silently");
+        assert_eq!(sheet.dropped_cues, 0, "not a cue-count-cap drop");
+
+        let track = crate::matroska::MatroskaSubtitleCues {
+            track_number: 1,
+            codec_id: "S_TEXT/UTF8".to_string(),
+            default_duration_ns: None,
+            cues: vec![crate::matroska::MatroskaSubtitleCue {
+                start_secs: 1.0,
+                end_secs: None,
+                text: "no end bound".to_string(),
+            }],
+        };
+        let sheet = CueSheet::from_matroska(&track, None);
+        assert!(sheet.cues.is_empty());
+        assert!(sheet.truncated, "unbounded cue dropped silently");
+    }
+
+    #[test]
+    fn proof8_cue_at_deep_overlap() {
+        let mut cues = vec![Cue {
+            start_secs: 0.0,
+            end_secs: 100.0,
+            text: "long".to_string(),
+        }];
+        for i in 0..10 {
+            cues.push(Cue {
+                start_secs: 1.0 + i as f64,
+                end_secs: 2.0 + i as f64,
+                text: format!("short {i}"),
+            });
+        }
+        let sheet = CueSheet {
+            cues,
+            truncated: false,
+            dropped_cues: 0,
+        };
+        assert_eq!(sheet.cue_at(50.0).map(|c| c.text.as_str()), Some("long"));
     }
 }

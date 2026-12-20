@@ -379,7 +379,7 @@ fn session_readonly_excludes_sensitive_and_unavailable_never_grantable() {
             }
         }
     }
-    assert_eq!(descriptors.len(), 652); // 645 + 7 post-Leap-13 facade verbs
+    assert_eq!(descriptors.len(), 761); // measured 2026-12-19 integrator recount (739 fold-in + 22)
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -773,7 +773,7 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
         Some(120)
     );
     let counts = view.get("counts").unwrap();
-    assert_eq!(counts.get("total").and_then(Json::as_u64), Some(652));
+    assert_eq!(counts.get("total").and_then(Json::as_u64), Some(761));
     assert_eq!(
         counts.get("allowed_mutating").and_then(Json::as_u64),
         Some(0)
@@ -828,7 +828,7 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
             .unwrap()
             .get("total")
             .and_then(Json::as_u64),
-        Some(652)
+        Some(761)
     );
 
     // Pending counts are per-session and carry no token.
@@ -905,5 +905,53 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
         .session_introspection(&readonly, true, 11_009)
         .unwrap_err();
     assert_eq!(err.code(), "session_revoked");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn host_bus_session_and_audit_wrong_typed_options_fail_closed() {
+    // Host intercept parity with the registry path: a
+    // wrong-typed optional arg is refused, never defaulted
+    // (include_actions "no" used to mean true; limit "5"
+    // used to mean 100).
+    let base = temp_workspace("wrong-typed-host-bus");
+    let (mut host, session) = host_with(&base, &["*"]);
+    let err = host
+        .request(
+            &session,
+            "bus.session",
+            &Json::obj(vec![("include_actions", Json::s("no"))]),
+            false,
+            20_001,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_input");
+    let err = host
+        .request(
+            &session,
+            "bus.audit",
+            &Json::obj(vec![("limit", Json::s("5"))]),
+            false,
+            20_002,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_input");
+    // Correct types and absent/null defaults still work.
+    let view = completed(
+        &mut host,
+        &session,
+        "bus.session",
+        Json::obj(vec![("include_actions", Json::Bool(false))]),
+        20_003,
+    );
+    assert!(allowed_ids(&view).is_empty());
+    let entries = completed(
+        &mut host,
+        &session,
+        "bus.audit",
+        Json::obj(vec![("limit", Json::Num(5.0))]),
+        20_004,
+    );
+    assert!(entries.get("entries").unwrap().as_arr().unwrap().len() <= 5);
     let _ = std::fs::remove_dir_all(&base);
 }

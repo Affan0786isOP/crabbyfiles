@@ -93,7 +93,10 @@ impl AgentApi {
         self.audit.push(AuditEntry {
             at_unix: now,
             action: shell::sanitize_display_text(action, 64),
-            detail,
+            // Detail is capped too: it can embed caller text,
+            // and 512 unbounded details would defeat the
+            // audit bound (and invite log injection).
+            detail: shell::sanitize_display_text(&detail, 192),
             ok,
         });
     }
@@ -129,7 +132,7 @@ impl AgentApi {
                 .unwrap_or(false),
             battery_percent: match battery.state {
                 BatteryState::NoBattery => None,
-                _ => Some(battery.percent.min(100)),
+                _ => battery.percent.map(|p| p.min(100)),
             },
             battery_charging: battery.state == BatteryState::Charging,
             network: match network.kind {
@@ -284,19 +287,22 @@ impl AgentApi {
             action,
             "lock_snapshot" | "accessibility_tree" | "diagnostics"
         );
+        // The verb name is caller-controlled: sanitise and cap
+        // it before it reaches the audit detail or the error,
+        // never embed it raw.
+        let action_clean = shell::sanitize_display_text(action, 64);
         let detail = if known_read {
-            format!("refused: {action} is a read verb; use its dedicated method")
+            format!("refused: {action_clean} is a read verb; use its dedicated method")
         } else if confirmed {
             format!(
-                "refused: {action} is never allowed for agents, confirmation does not change that"
+                "refused: {action_clean} is never allowed for agents, confirmation does not change that"
             )
         } else {
-            format!("refused: {action} is never allowed for agents")
+            format!("refused: {action_clean} is never allowed for agents")
         };
         self.log(now_unix, action, detail, false);
         Err(format!(
-            "refused: the agent API cannot perform {action}",
-            action = shell::sanitize_display_text(action, 64)
+            "refused: the agent API cannot perform {action_clean}"
         ))
     }
 
@@ -328,9 +334,10 @@ mod tests {
             state: PlaybackState::Playing,
             position_secs: 10,
             duration_secs: 200,
-            volume: 50,
+            volume: Some(50),
             can_next: true,
             can_previous: true,
+            can_play_pause: true,
         };
         let battery = BatteryStatus::new(82, BatteryState::Discharging, Some(215));
         let network = NetworkStatus {
@@ -454,6 +461,22 @@ mod shell_depth_tests {
         assert!(blind
             .diagnostics(&controller, None, &battery, &network, &policy, 1_000)
             .is_err());
+    }
+
+    #[test]
+    fn hostile_action_name_cannot_bloat_or_inject_audit() {
+        let mut api = AgentApi::new(AgentPermissions::default());
+        let hostile = format!("evil\n\u{202e}{}", "x".repeat(100_000));
+        let err = api.attempt_action(&hostile, true, 1_000).unwrap_err();
+        assert!(err.chars().count() <= 128, "error bounded: {}", err.len());
+        let entry = api.audit().last().unwrap();
+        assert!(entry.action.chars().count() <= 64);
+        assert!(
+            entry.detail.chars().count() <= 192,
+            "audit detail bounded: {}",
+            entry.detail.len()
+        );
+        assert!(!entry.detail.contains('\n') && !entry.detail.contains('\u{202e}'));
     }
 
     #[test]

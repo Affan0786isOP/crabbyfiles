@@ -94,8 +94,40 @@ impl TailWatcher {
                 rotated,
             });
         }
-        let mut f = std::fs::File::open(&self.path)
+        // Open nonblocking + fstat: a FIFO swapped in after the
+        // metadata check must not block the poll.
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(0o4000); // O_NONBLOCK
+        }
+        let mut f = opts
+            .open(&self.path)
             .map_err(|e| format!("cannot open {}: {e}", self.path.display()))?;
+        match f.metadata() {
+            Ok(m) if m.is_file() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if self.inode.is_some() && Some(m.ino()) != self.inode {
+                        // Swapped between stat and open: treat as
+                        // rotation and re-read from the start.
+                        self.offset = 0;
+                        self.partial.clear();
+                        rotated = true;
+                        self.inode = Some(m.ino());
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "cannot follow {}: not a regular file",
+                    self.path.display()
+                ))
+            }
+        }
         f.seek(SeekFrom::Start(self.offset))
             .map_err(|e| format!("cannot seek {}: {e}", self.path.display()))?;
         // Bounded per poll: a burst/rotation to a huge file is
@@ -108,20 +140,25 @@ impl TailWatcher {
             .map_err(|e| format!("cannot read {}: {e}", self.path.display()))?;
         self.offset += buf.len() as u64;
         let text = format!("{}{}", self.partial, String::from_utf8_lossy(&buf));
-        let (complete, rest) = match text.rfind('\n') {
+        let (mut complete, mut rest) = match text.rfind('\n') {
             Some(i) => (text[..=i].to_string(), text[i + 1..].to_string()),
-            // A never-terminated line must not grow without bound:
-            // flush it as one (truncated) event past the cap.
-            None if text.len() > MAX_PARTIAL => {
-                let cut = text
-                    .char_indices()
-                    .nth(MAX_PARTIAL)
-                    .map(|(i, _)| i)
-                    .unwrap_or(text.len());
-                (format!("{}\n", &text[..cut]), text[cut..].to_string())
-            }
             None => (String::new(), text),
         };
+        // A never-terminated line must not grow without bound across
+        // polls: flush MAX_PARTIAL-sized chunks as events and retain
+        // at most MAX_PARTIAL bytes of partial line.
+        while rest.len() > MAX_PARTIAL {
+            let mut cut = MAX_PARTIAL;
+            while cut > 0 && !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if cut == 0 {
+                break;
+            }
+            complete.push_str(&rest[..cut]);
+            complete.push('\n');
+            rest = rest[cut..].to_string();
+        }
         self.partial = rest;
         let mut events = parse_log_text(&complete, &self.source_id);
         for e in &mut events {
@@ -182,8 +219,9 @@ mod tests {
         std::fs::write(&p, "x".repeat(200_000)).unwrap();
         let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
         let b = w.poll().unwrap();
-        assert_eq!(b.events.len(), 1, "oversized partial flushed, not held");
-        assert!(b.events[0].message.len() <= 64 * 1024 + 64);
+        assert!(!b.events.is_empty(), "oversized partial flushed, not held");
+        assert!(b.events.iter().all(|e| e.message.len() <= 64 * 1024 + 64));
+        assert!(w.partial.len() <= 64 * 1024);
         let _ = std::fs::remove_file(&p);
     }
 
@@ -211,5 +249,28 @@ mod tests {
         assert_eq!(w.poll().unwrap().events.len(), 1);
         std::fs::remove_file(&p).unwrap();
         assert!(w.poll().unwrap().events.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chunk3_tail_tests {
+    use super::*;
+    use std::io::Write as _;
+    #[test]
+    fn partial_line_never_grows_across_polls() {
+        let p = std::env::temp_dir().join(format!("crabby-ev-tail-partial-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        std::fs::write(&p, "x".repeat(200_000)).unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
+        let b = w.poll().unwrap();
+        assert!(w.partial.len() <= 64 * 1024, "partial {}", w.partial.len());
+        assert!(!b.events.is_empty());
+        // Append another huge unterminated chunk; still bounded.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all("y".repeat(200_000).as_bytes()).unwrap();
+        drop(f);
+        let _ = w.poll().unwrap();
+        assert!(w.partial.len() <= 64 * 1024, "partial {}", w.partial.len());
+        let _ = std::fs::remove_file(&p);
     }
 }

@@ -89,6 +89,12 @@ fn format_name(format: ExportFormat) -> &'static str {
         ExportFormat::Ppm => "ppm",
         ExportFormat::Bmp => "bmp",
         ExportFormat::Qoi => "qoi",
+        ExportFormat::Gif => "gif",
+        ExportFormat::Tga => "tga",
+        ExportFormat::Pcx => "pcx",
+        ExportFormat::Farbfeld => "ff",
+        ExportFormat::Pam => "pam",
+        ExportFormat::Tiff => "tiff",
     }
 }
 
@@ -99,6 +105,12 @@ fn parse_format(v: &str) -> Option<ExportFormat> {
         "ppm" => Some(ExportFormat::Ppm),
         "bmp" => Some(ExportFormat::Bmp),
         "qoi" => Some(ExportFormat::Qoi),
+        "gif" => Some(ExportFormat::Gif),
+        "tga" => Some(ExportFormat::Tga),
+        "pcx" => Some(ExportFormat::Pcx),
+        "ff" | "farbfeld" => Some(ExportFormat::Farbfeld),
+        "pam" => Some(ExportFormat::Pam),
+        "tiff" | "tif" => Some(ExportFormat::Tiff),
         _ => None,
     }
 }

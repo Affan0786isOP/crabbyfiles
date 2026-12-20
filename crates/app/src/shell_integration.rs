@@ -48,7 +48,7 @@ pub(crate) fn usage() -> String {
 
 fn status_text(status: &shell::ShellStatus) -> String {
     let yn = |b: bool| i18n::t(if b { "cli.yes" } else { "cli.no" });
-    i18n::tf(
+    let mut text = i18n::tf(
         "cli.status",
         &[
             ("default", &yn(status.default_file_manager)),
@@ -56,7 +56,19 @@ fn status_text(status: &shell::ShellStatus) -> String {
             ("handlers", &yn(status.thumbnail_preview_handlers)),
             ("detail", &status.detail),
         ],
-    )
+    );
+    // Honest extension matrix (core): outbound registration vs
+    // third-party native handlers we never load.
+    text.push_str(&crabby_core::format_shell_extension_matrix(
+        crabby_core::ShellOs::current(),
+    ));
+    #[cfg(target_os = "macos")]
+    text.push_str(
+        &crabby_core::shell_extensions::format_finder_sync_readiness(
+            &crabby_core::shell_extensions::FinderSyncReadiness::current(),
+        ),
+    );
+    text
 }
 
 fn apply_cli(options: ShellOptions) -> Cli {

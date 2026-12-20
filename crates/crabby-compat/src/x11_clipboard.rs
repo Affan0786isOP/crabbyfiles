@@ -333,7 +333,6 @@ fn read_property_sliced(
 ) -> Result<(u8, u32, Vec<u8>), String> {
     const SLICE: u32 = 256 * 1024;
     let mut out: Vec<u8> = Vec::new();
-    let mut seen: Option<(u8, u32)> = None;
     loop {
         let want = SLICE.min((cap + 1 - out.len().min(cap + 1)) as u32);
         let (f, t, bytes_after, slice) =
@@ -341,7 +340,6 @@ fn read_property_sliced(
         if f == 0 {
             return Ok((0, 0, Vec::new()));
         }
-        seen = Some((f, t));
         out.extend_from_slice(&slice);
         if out.len() > cap {
             return Err(format!(
@@ -349,8 +347,7 @@ fn read_property_sliced(
             ));
         }
         if bytes_after == 0 {
-            let (format, ty) = seen.expect("a slice was read");
-            return Ok((format, ty, out));
+            return Ok((f, t, out));
         }
         if slice.is_empty() {
             return Err("clipboard owner made no progress on a sliced read".into());
@@ -737,13 +734,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn png_bytes() -> Vec<u8> {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        png.extend_from_slice(&13u32.to_be_bytes());
-        png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&2u32.to_be_bytes());
-        png.extend_from_slice(&3u32.to_be_bytes());
-        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        png
+        crate::guest_agent::test_png(2, 3)
     }
 
     /// Canned selection owner answered by the fixture server

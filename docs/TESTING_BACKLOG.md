@@ -238,6 +238,16 @@ app, the testing still owed before the app can be called done.
 
 ### Calendar (chief)
 
+- [ ] Mail/Calendar Leap-22 live proof: real Microsoft
+      account delta sync (initial + incremental +
+      tombstone + expired-token resync), GUI
+      create/edit/delete replay incl. offline queue across
+      restart, 429 throttling behavior; JSCalendar
+      import/export against a real JMAP-for-Calendars
+      server file. VM proof: scripted-transport tests
+      only (crabby-calendar 333 lib + 21 bin + 3
+      integration), graph-queue screenshots
+      Light/Dark/Glass.
 - [ ] Standard end gate for the completed app (whole-app run
       2026-12-17: gate evidence in its PR; this box checks
       only when CI + cross-review land)
@@ -452,7 +462,19 @@ app, the testing still owed before the app can be called done.
       7-Zip binary not yet)
 - [ ] Crabby-written ZIP/TAR/7z extracted by third-party tools
       (7-Zip, WinRAR, libarchive, py7zr) with exact contents
-- [ ] Password-path mutation/truncation sweeps (KDF cost noted)
+- [x] Password-path mutation/truncation sweeps (KDF cost noted)
+      (2026-12-18: `password_sweep` tests sweep ZipCrypto,
+      WinZip AES AE-1/AE-2, 7z AES folder/header, RAR5
+      entry/headers and RAR4 entry/headers through the app
+      model — every truncation/offset for the cheap-KDF
+      formats, strided for RAR (fixed 262144-round RAR4 KDF,
+      RAR5 kdf_count-12 fixture), cycles=19 7z fixtures
+      excluded for KDF cost; structural salt/IV/check-value/
+      KDF-parameter mutations pin wrong-password vs corrupt
+      and the NumCyclesPower/kdf_count <= 24 caps refuse
+      before hashing. Still owed above: real WinRAR/7-Zip
+      binary interop; a hostile header can still force one
+      bounded 2^24 derivation at the cap)
 - [x] ZIP64 read/write: python zipfile + Info-ZIP unzip interop,
       saturated-field and extra-field edge cases (2026-12-17:
       python force_zip64 archive opens/tests clean; Crabby
@@ -756,12 +778,24 @@ app, the testing still owed before the app can be called done.
 - [ ] Screen-reader pass; wire i18n label model into GUI chrome
 ## Standalone app.toml manifests (2026-12-17, PR #232)
 
-- [ ] Validator/generator drift check wired into CI or the
-      integration gate (generated listing/website metadata
-      regenerated and diffed, not just produced once)
-- [ ] Manifest claims audited per app against shipped
-      binaries (status/URL vocabulary, entry points exist,
-      no capability claimed that the app does not have)
+- [x] Validator/generator drift check wired into the
+      integration gate: `app_manifest.py check-generated`
+      (also part of `check`, run by packaging.yml and
+      packaging/test-packaging.py) regenerates all 19 apps'
+      listing/website JSON in memory and byte-diffs the
+      committed pairs; missing/stale/extra/symlinked entries
+      fail, with fixture cases in test-packaging.py
+      (2026-12-18, glint/app-manifest-drift-gate)
+- [x] Manifest claims audited per app against shipped
+      binaries, as far as offline proof goes: status/URL
+      vocabulary, icon/crate existence, and association
+      format pinned by the schema; crate_name pinned to the
+      suite-catalog binary/package row (four documented
+      naming-drift exceptions, stale-exception check);
+      entry point exists ([[bin]] name/path or implicit
+      src/main.rs). Capability claims (pitch/associations
+      vs a running binary) are not offline-provable and
+      stay review + honest-limits; see APP_MANIFEST.md
 - [ ] Store/website consumption of generated metadata
       verified end to end once a consumer exists; until
       then manifests are schema proof, not a live listing
@@ -873,9 +907,21 @@ app, the testing still owed before the app can be called done.
 ## Settings core LEAP 3 (2026-12-17, chief/leap3-settings-core)
 - [ ] End gate at integration: fmt, crabby-shell + crabby-agent
       tests (catalog 414 unchanged), workspace check once
-- [ ] Light/Dark/Glass screenshot trio: Settings search with core
-      page hits (bundle + backend status), dispatched ext row
+- [x] Light/Dark/Glass screenshot trio: Settings search with core
+      page hits (bundle + backend status) (2026-12-18, glint;
+      settings/core-search-{light,dark,glass}.png seeded
+      CRABBY_SETTINGS_QUERY=system via
+      tools/render-settings-screenshots.sh, six System-bundle
+      page hits with backend status, glass visually checked;
+      gallery 2102 -> 2105 exact)
+- [x] Light/Dark/Glass screenshot trio: dispatched ext row
       confirmation copy, es bundle labels; gallery recount once
+      (2026-12-18, glint; settings/ext-confirm-{light,dark,glass}.png
+      seeded CRABBY_SETTINGS_CONFIRM=ext.display.night_light.enabled
+      and settings/es-labels-{light,dark,glass}.png seeded
+      time.language="es" via tools/render-settings-screenshots.sh,
+      ext-confirm-glass + es-labels-dark visually checked;
+      gallery 2105 -> 2111 exact)
 - [ ] Real hardware: dispatched ext writes (bluetooth, night
       light, reduce motion, storage sense) apply via core
       backends on Linux/Windows/macOS; sibling page launches
@@ -1014,11 +1060,168 @@ app, the testing still owed before the app can be called done.
       installer 139 tests, install-step shots refreshed
 - [ ] Real polkit daemon run in live session (helper
       invocation through an actual auth_admin prompt)
+- [x] Live-image runtime dependency completeness
+      (2026-12-18, glint): package list now ships the tools
+      invoked/staged by name (polkitd/pkexec, cryptsetup,
+      efibootmgr, GRUB/systemd-boot, ESP/root fs tools,
+      snapper/timeshift, pactl/udisksctl/upower/rfkill/
+      brightnessctl userspace, locales/keyboard/tzdata),
+      validator presence-pinned in validate-distro
+- [x] Snapshot tool configuration wired into first boot
+      (2026-12-18, glint): crabby-snapshot-setup.service runs
+      --boot-apply every boot (gated off recovery/smoke);
+      installed btrfs root staged once, live/ext4/absent-snapper
+      log a skip at rc0, idempotent already-ready, interrupted
+      staging repaired config-untouched; fixture-tested in
+      validate-distro.sh. Timeshift still needs the user's
+      backup-device choice; subvolume conversion landed
+      below, real snapshot/rollback proof stays owed below
+- [x] `/.snapshots` btrfs subvolume creation/conversion
+      (2026-12-18, glint): --apply creates .snapshots as a
+      subvolume (0750) when the btrfs binary is present and
+      falls back to a plain dir + owed note (still rc0) on
+      create failure or absent btrfs; --convert-subvolume
+      converts an empty plain dir, reports an existing
+      subvolume at rc0, and refuses non-empty (snapshot data
+      never moved; manual conversion), absent btrfs, no
+      snapper config, symlink, missing/non-directory and
+      non-root, with create failure restoring a plain 0750
+      dir; --boot-apply converts a staged empty plain dir,
+      logs conversion still owed at rc0 for non-empty/absent
+      btrfs, and its repair path creates a subvolume;
+      --status names subvolume/plain/non-empty-plain.
+      Fixture evidence only (fake btrfs in
+      validate-distro.sh); first real snapper run + real
+      snapshot/rollback proof stay owed below
 - [x] Helper security review (2026-12-18, glint): validation
       core, sandbox executor, GUI client and wizard bridge
       reviewed; findings fixed with regression tests (see
       docs/DISTRO_HELPER.md "Security review" — residual
       TOCTOU/disk-identity items recorded there)
+- [x] Disk serial/WWN identity binding (2026-12-18, glint):
+      sealed `disk_serial` checked against the helper's
+      re-probe (`target-serial-mismatch` for a different or
+      absent probed serial, `target-serial-unbound` for a
+      plan sealed without a serial the helper can see,
+      empty+none passes); malformed serial forms refuse at
+      parse; audit log carries codes only. Fixture evidence
+      in `helper::tests::serial_binding_matrix` +
+      `malformed_disk_serial_forms_refuse_at_parse`
+- [ ] Real-hardware serial/WWN proof (gate 5): probed
+      serials on real SATA/NVMe/USB disks match the sealed
+      binding end to end, incl. a same-model disk swap
+      refusing; devices exposing neither serial nor WWN
+      characterised (current evidence is fixtures only)
+- [x] Interrupted-install recovery journal + classifier
+      (2026-12-18, glint): journal records sealed manifest
+      digest, device+serial binding, mode, journal phase
+      and per-job module/destructive/phase (no secrets);
+      guarded storage (atomic 0600 writes, symlink/fifo/
+      corrupt refusal on load); classifier verdicts
+      (not-started / resume-from-job / completed / manual
+      intervention / identity mismatch) with the
+      never-guess rule (started/failed destructive-class
+      or unknown job is manual intervention, identity
+      mismatch refuses);
+      read-only `crabby-installer --journal-status PATH`
+      (strict rc2 args, identity labelled not re-probed);
+      installer 206 lib + 17 bin tests, offline.
+      Fixture evidence only; see docs/DISTRO_HELPER.md
+      "Interrupted-install recovery journal"
+- [x] Journal-wired sandbox execution (2026-12-18,
+      glint): `execute_sandbox_journaled` + helper
+      `--journal PATH` (sandbox-only, strict rc2) create
+      the journal validated/dispatched after preflight
+      (preflight refusal leaves none), save per job
+      start/done/failure, complete at end; pre-existing
+      journal refused with classifier verdict, corrupt
+      refused untouched, mid-run failure records the
+      failed job with partition still pending; installer
+      210 lib + 17 bin tests, offline. Fixture evidence
+      only; real-execution journaling below stays owed
+- [x] Sandbox resume execution (2026-12-18, glint):
+      `execute_sandbox_resume` + helper `--journal PATH
+      --resume` (sandbox-only, strict rc2: `--resume`
+      requires `--execute-sandbox` and `--journal`, no
+      repeats, refused with `--validate`/`--execute`)
+      continue an interrupted journaled sandbox run only
+      on a `Resume` verdict identity-bound to the
+      presented manifest (digest, device/serial, job
+      sequence); missing (`journal-missing`), unreadable
+      (`journal-unreadable`), identity-mismatched
+      (`journal-identity-mismatch`) and not-started /
+      completed / manual-intervention
+      (`journal-not-resumable`) journals refuse untouched;
+      `Done` jobs skipped (GPT not rewritten when
+      `partition` is done), partial target tree accepted
+      only under `--resume`, journal transitions back to
+      running and saves per job start/done/failure to
+      `Completed`. Fixture evidence only, offline; the
+      real-execution item below stays owed
+- [x] Installer recovery surface (2026-12-18, glint):
+      `recovery_surface` probes a journal path seam
+      (`--recovery-journal` / `CRABBY_INSTALL_JOURNAL`, no
+      guessed default) and surfaces the classifier verdict
+      as a Welcome-step banner + read-only
+      `--recovery-notice PATH` (strict rc2 args, exit 1
+      only for corrupt); corrupt journals reported never
+      ignored, missing shows nothing, resume disabled
+      until identity re-probed verified, execution stays
+      gate-refused; Light/Dark/Glass renders (gallery
+      2139); installer lib + bin tests, offline.
+      Identity re-probe wiring landed 2026-12-18 (glint):
+      `--recovery-notice` and the GUI launch probe live
+      disks (`probe_live_system`) and classify against the
+      re-probed identity, and the new `--recovery-manifest
+      PATH` modifier (GUI + `--recovery-notice` only,
+      strict rc2 conflicts mirroring `--recovery-journal`)
+      presents a sealed manifest whose digest is checked
+      against the journal — bounded 1 MiB regular-file
+      read, symlink/fifo/non-regular refused, unreadable
+      or unverifiable manifest exits 1 with no notice on
+      the CLI and shows a corrupt-style refusal banner in
+      the GUI, never a silent unverified fallback; strict
+      arg-parser + manifest-read fixture tests, offline.
+      Fixture evidence only; real-execution item below
+      (QEMU gate 3 / real-hardware gate 5, incl. swapped-
+      disk identity refusal) stays owed
+      2139); installer 235 lib + 17 bin tests, offline.
+      Fixture evidence only; identity re-probe wiring and
+      real-execution item below stay owed
+- [x] Canonical install-journal placement (2026-12-18,
+      glint): `journal_placement` discovery explicit >
+      `CRABBY_INSTALL_JOURNAL` > canonical
+      `/var/lib/crabby-installer/install-journal.txt`
+      (`CRABBY_INSTALL_STATE_DIR` relocation, absolute
+      only, empty selected values refuse with no fallback),
+      guarded 0700 parent preparation (symlinked
+      components refused, victim intact), live-tmpfs
+      persistence warning; helper `--journal-state-dir`
+      sandbox journaling/resume (conflicts `--journal`,
+      strict rc2) and wizard canonical probing by default
+      on GUI launch (missing = no notice, renders never
+      probe); installer 245 lib + 19 bin tests, offline.
+      Fixture evidence only; real-execution item below
+      stays owed
+- [ ] Helper writes the recovery journal during real
+      execution + real recovery resume proof: canonical
+      placement above proven to persist across reboot/
+      power loss on real live media (tmpfs state dir
+      without persistence does not), resume
+      after interruption proven on QEMU (gate 3) and real
+      hardware (gate 5), incl. power loss mid-destructive-
+      job classifying as manual intervention and a swapped
+      disk refusing on identity mismatch (sandbox-form
+      resume above is fixture evidence only; real
+      execution still gate-refused)
+- [x] Helper implementation + security review landed
+      (#559-#593): validation/IPC/audit/polkit staging,
+      sandbox execution backend, GUI polkit client,
+      wizard-to-helper bridge, LUKS passphrase field, and
+      the security review above are in tree with offline
+      tests. Still owed and kept unchecked below: the real
+      execution backend, a real polkit daemon run, and
+      gates 3 (QEMU install harness) / 5 (real hardware)
 - [ ] Helper real execution backend; `execute_real` stays
       refused until gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
@@ -1027,6 +1230,19 @@ app, the testing still owed before the app can be called done.
       PCI hardware (current evidence is VM + fixtures only)
 - [ ] Update channel design + proof (gate 6): Debian +
       Crabby repo; signing/spending need Roshan
+- [ ] Real snapper snapshot + rollback proof on an installed
+      btrfs root: `crabby-snapshot-setup` staging and
+      `/.snapshots` subvolume creation/conversion
+      (status/plan/apply/boot-apply/convert-subvolume,
+      live/non-btrfs/absent-snapper/existing-config/symlink
+      refusals, non-empty plain dir left to manual
+      conversion) are fixture-tested with a fake `btrfs` in
+      `validate-distro.sh` only; on a real installed system,
+      run snapper for the first time against the converted
+      subvolume, take a snapshot, roll back, and boot the
+      rolled-back system before claiming update rollback
+      works (timeshift backup-device-choice flow likewise
+      unproven)
 - [x] Screen-reader/keyboard model over installer wizard
       steps with probed (non-demo) data states (2026-12-18,
       glint): `a11y.rs` per-step roles/labels/focus order/
@@ -1446,9 +1662,13 @@ app, the testing still owed before the app can be called done.
       glass + remote light visually checked; gallery
       2003 -> 2054 exact); backend wiring proof per
       module stays owed above
-- [ ] Applet native rows: rendered Light/Dark/Glass pass
-      over the 17 applet pages with native rows; backend
-      wiring proof per module stays owed above
+- [x] Core settings categories: rendered Light/Dark/Glass
+      pass over the 16 core categories (2026-12-18, glint;
+      48 shots via tools/render-settings-screenshots.sh, all
+      distinct, display-glass + network-light visually
+      checked; gallery 2054 -> 2102 exact). Duplicate
+      unchecked applet-rendered item from the #596 union
+      removed (checked item above is the record)
 - [x] Applet file backends round 1 (2026-12-18, glint):
       `settings_applet_backends` guarded per-module state
       files for the 16 text-form applet modules (graphics_diag
@@ -1477,15 +1697,158 @@ app, the testing still owed before the app can be called done.
       remote/speech/phone/storage/optimize explicitly
       state-only in the apply status. Fixture tests incl.
       symlink victim-intact
+- [x] Complete-OS applet consumers round 5 (2026-12-18,
+      glint): `idle_actuators` per-session argv plans +
+      batch coalescing (lock-before-suspend fail-closed,
+      Wayland display-off refused) + timeout-bounded
+      executor seam (fake/true/false/missing/sleep tests,
+      no real systemctl/loginctl/xset run); `family_session`
+      watcher (whole-minute accrual cadence, warn/block
+      transitions, corrupt-state accrual retained,
+      symlink victim-intact); `policy_audit` guarded
+      bounded 0600 decision log (rotation, corrupt/symlink
+      refusal, sanitization). crabby-shell 834 lib + 16 bin
+      offline; model/fixture evidence only
+- [x] Complete-OS applet consumers round 6 (2026-12-18,
+      glint): `session_services` orchestrator — one
+      injected-input tick drives idle_watcher -> actuator
+      batch via executor seam, family_session events, and
+      policy_audit recording of family-block and idle
+      lock/sleep/hibernate dispatch/refusal decisions
+      (audit failure surfaced, never fatal), next-wake =
+      min(idle deadline, family cadence, caller cap).
+      crabby-shell 892 lib + 16 bin offline (14 new,
+      fake executor); model/seam evidence only
+- [x] Complete-OS applet consumers round 7 (2026-12-18,
+      glint): `session_services_loop` runner — bounded
+      sysfs Mains/online AC probe (fail-safe AC),
+      activity seam-file mtime probe (metadata only),
+      civil date/hour from epoch + fixed tz offset
+      (leap/negative tested), wake-capped loop with
+      max-ticks and dry-run executor, `crabby-shell
+      session-services` CLI (strict rc2 args,
+      --once/--max-ticks/--dry-run/--family-child).
+      crabby-shell 925 lib + 18 bin offline (14 new loop
+      tests); fixture/seam evidence only, CLI smoke
+      --once --dry-run in isolated env
+- [x] Complete-OS applet consumers round 8 (2026-12-18,
+      glint): packaged systemd user unit
+      `packaging/linux/systemd/crabby-session-services.service`
+      defaults to `--dry-run` (real blank/lock/suspend only
+      via explicit drop-in; Balanced defaults are nonzero),
+      activity seam `%t/crabby-session/activity.seam` with
+      guarded `--touch-activity` producer mode in the CLI
+      (strict conflicts, symlink/non-regular refusal,
+      0600 create); unit pins + mutation fixtures in
+      test-packaging. Fixture/seam evidence only, no systemd
+      user session run
+- [x] Complete-OS applet consumers round 9 (2026-12-18,
+      glint): family-gate seam — `crabby-shell family-gate
+      --child NAME [--publish]` publishes the
+      `family_decision_now` verdict to guarded strict-format
+      `applets/family-gate.txt` (atomic 0600, symlink refusal,
+      strict rc2 CLI, report-only default); crabby-auth shared
+      bounded parser + guarded loader + fail-closed stale
+      evaluation; crabby-login/crabby-lock consult
+      `CRABBY_FAMILY_GATE_FILE` and refuse the model auth
+      attempt with the family reason before lockout/
+      authenticator (no lockout penalty, preview honesty
+      kept). Fixture/model evidence only
+- [x] Family-gate auto-publish wiring (2026-12-18, glint):
+      `session_services` tick publishes `applets/family-gate.txt`
+      on verdict change when a family child is configured
+      (`publish_family_gate` config, default on; CLI
+      `--no-family-gate-publish` strict rc2 opt-out, conflicts
+      with `--touch-activity`; publishing happens even under
+      `--dry-run`, which only stops idle actuators; summary
+      line gains `family_gate_publishes`/`family_gate_errors`);
+      packaged unit comment + test-packaging pins document the
+      drop-in behavior and the `CRABBY_FAMILY_GATE_FILE`
+      pointer login/lock need. Fixture/model evidence only —
+      live greeter/session enforcement stays owed in the
+      live-session item below
+- [x] Session-services DST timezone database (2026-12-18,
+      glint): `LoopOptions.tz_database` resolves the family
+      date/hour offset per tick via `TzDatabase::offset_at`
+      (fixed `tz_offset_secs` remains the fallback), CLI
+      `--tz-file PATH` opt-in (conflicts with
+      `--tz-offset-secs`/`--touch-activity`, duplicate/
+      value-less rc2, unreadable/invalid file rc2 at
+      startup, never re-read, no system-zone discovery).
+      Synthetic TZif v1 fixture: spring-forward tick flips
+      local 18:59 to 20:00 and the family decision to
+      Bedtime, fixed-offset control stays allowed.
+      Fixture evidence only; live real-tzdata proof stays
+      in the applet-backends live-session item below
+- [x] Session input-device activity, metadata-only opt-in
+      (2026-12-18, glint): `SysfsProbe::with_input_activity_dir`
+      builder + CLI `--activity-input-dir PATH` (e.g.
+      `/dev/input`, strict rc2: duplicate/missing/empty value,
+      conflicts with `--touch-activity` producer mode).
+      Activity is seam-file mtime OR input-dir activity:
+      bounded scan of `event<digits>` entries' mtime metadata
+      only — input devices are never opened and no input
+      events are read; a missing/unreadable directory counts
+      as no activity. Packaged unit default unchanged
+      (seam-only, `--dry-run`; input dir is a drop-in opt-in,
+      documented in unit comments). Fixture-only evidence;
+      live-session proof (real `/dev/input` mtimes advancing
+      on actual keyboard/mouse use) stays owed in the
+- [x] Session-services status seam round 11 (2026-12-18,
+      glint): counts-only `session_services_status` seam
+      published by the loop on start/each tick/finish when
+      `--status-file PATH` is given (state, tick/action/
+      family/audit/status-error counts, next wake, dry-run
+      and family-child flags, epoch stamps; no names, paths,
+      or command text), publishing errors counted in
+      `status_errors` (loop summary + done line) and never
+      fatal; CLI reader `--status --status-file PATH` prints
+      one summary line (conflicts with every loop flag except
+      `--status-file`, `--status-file` conflicts with
+      `--touch-activity`, repeated/empty/value-less rc2,
+      load/parse failure exit 1); packaged unit publishes
+      `%t/crabby-session/status.txt` under its
+      `RuntimeDirectory` (still `--dry-run` by default) with
+      test-packaging pins + mutation fixtures (dropping
+      `--status-file`/`RuntimeDirectory` or desyncing the
+      seam path caught). crabby-shell 1010 lib + 35 bin tests pass offline.
+      Fixture/model evidence only — a live UI consumer and
+      live-session proof (real systemd user session
+      publishing and being read back) stay owed in the
+      live-session item below
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade
-      consulting `policy_gate`, login/lock consulting
-      `family_decision` with real usage tracking, shell
-      file views consuming `explorer_view_defaults`, idle
-      watcher consuming `effective_timeouts_now`,
+      consulting `policy_gate`, a real greeter/session-lock
+      consuming the round-9 family-gate seam (login/lock
+      previews consult it; enforcement in a real session
+      owed), shell file views consuming
+      `explorer_view_defaults`, session loop driving
+      `session_services` with real input-device activity
+      and blank/lock/suspend on a live session (runner +
+      CLI landed round 7, packaged dry-run unit + touch
+      producer round 8, activity is the seam file and/or
+      the opt-in `--activity-input-dir` `event<digits>`
+      mtime metadata (devices never opened, no events read;
+      missing/unreadable dir = no activity) with fixture
+      evidence only — real `/dev/input` mtimes advancing on
+      actual keyboard/mouse use in a live session is still
+      owed; `--tz-file` DST offset resolution is synthetic-TZif
+      fixture evidence only — a real system tzdata file
+      across a live DST transition, incl. tzdata-update/
+      zone-change restart behavior, is still owed), family session
+      watcher observing a real login, policy audit written
+      by the real agent facade,
       per-module rendered proof that backend state shows
       in the page
+- [x] Applet backends round 4 planning/probe models
+      (2026-12-18, glint): `settings_applet_plans` (storage
+      pool plan, optimize eligibility, color assignment
+      plan) + `settings_applet_probes` (remote host/session
+      validation, modem inventory + dial plan, voice
+      inventory + calibration plan); bounded hostile-input
+      parsers, refusal-collecting validators, fixture tests.
+      Planning only; execution/enablement stays owed above
 
 ## Compat guest-agent binary (2026-12-18, glint)
 - [x] `crabby-guest-agent` session loop vs fixture host over
@@ -1493,12 +1856,163 @@ app, the testing still owed before the app can be called done.
       clipboard both ways with echo suppression, feed diff,
       host shutdown) + end-to-end against host-side
       `guest-agent serve`; compat 198 lib tests
+- [x] Host serve status seam (`guest-agent serve
+      --status-file PATH`, also via `vm guest serve`;
+      2026-12-18, glint): counts-only strict snapshot
+      (atomic 0600, symlink refusal) tracking
+      listening/serving/ended/failed + cumulative counts
+      across sessions, `guest-agent status` strict reader,
+      unwritable-seam/bind-failure/corrupt refusals;
+      fixture/socket CLI evidence. Shell/UI consumer and
+      live guest item below still owed
+- [x] Managed `vm guest status` seam consumer
+      (`vm guest <registry> <name> status
+      --status-file PATH`, 2026-12-18, glint): composes
+      the no-connect socket probe with strict
+      `read_serve_status` parsing of the counts-only
+      snapshot (strict rc2 args before the registry read:
+      `--status-file PATH` once only, unknown/repeat/
+      missing value refused; no flag = unchanged report;
+      `plan` advertises the flag); socket verdict first,
+      then state/stopped + session/message/window-control
+      counts with the last-reported-not-proof-of-life
+      note, corrupt/missing seam refused rc1 with the
+      socket verdict still printed, inconsistent pairs
+      flagged (`listening`/`serving` + absent socket =
+      inconsistent/stale; `ended`/`failed` + present
+      socket = possibly stale socket), exit 0 only for
+      socket present + seam parses + `listening`/`serving`
+      (else 1); fixture/socket CLI evidence. Shell/UI
+      consumer and the live guest item below still owed —
+      the snapshot stays last-reported state, not proof
+      of life
+- [x] Guest serve status freshness (v2 writer stamp,
+      2026-12-18, glint): every serve publish (initial
+      post-bind, session start/end, terminal; bind-error
+      stamped socket-unbound) stamps `writer-pid` /
+      `updated-epoch-secs` / `socket-dev` / `socket-ino`
+      (0 = unknown/unbound), legacy v1 snapshots still
+      parse as unstamped; `guest-agent status` and
+      `vm guest status --status-file` print a freshness
+      verdict (`live` / `writer-gone` /
+      `socket-mismatch` / `legacy snapshot`, writer pid +
+      snapshot age) and exit 1 for a live state whose
+      stamp proves it stale — including `vm guest status`
+      with a socket file still present — while legacy and
+      terminal snapshots keep exit 0; fixture/socket CLI
+      evidence (dead writer pid, pid-1 live writer, legacy
+      v1, stamped listening-to-ended across a real client
+      session). Still not a heartbeat: `live` is "not
+      proven gone" (pid reuse reads live) and proves no
+      guest attached. Shell/UI consumer and the live guest
+      item below still owed
 - [ ] Live guest verification: agent inside a real QEMU guest
       over the virtio-serial chardev (windows/clipboard seams
       fed by a real enumerator/bridge), reconnect across VM
       snapshot revert; native clipboard replacing the
       remaining seam (X11 + Wayland enumerators landed, see
       below)
+- [x] Host multi-session serve (`guest-agent serve
+      --max-sessions N [--accept-timeout-secs N]`,
+      2026-12-18, glint): default stays one session;
+      sequential fresh sessions on one listener, a session
+      error does not stop later sessions, accept wait
+      bounded per connection (default the io timeout),
+      `--send-file` re-offered until the guest confirms
+      storage so an interrupted transfer can resume on the
+      next connection; fixture/socket evidence. Live guest
+      reconnect across snapshot revert still owed (item
+      above)
+- [x] Managed guest channel bridge (`vm guest
+      <registry> <name> plan|status|serve`, 2026-12-18,
+      glint): resolves the saved spec's guest-agent socket
+      and clipboard policy (`--no-clipboard` honoured, raw
+      serve cannot), status probes without connecting
+      (absent/present/regular-file/symlink, victims
+      intact), serve dry-run default and executed serve
+      against the real `guest-agent client` over the saved
+      socket; strict rc2 args, no-socket spec refused with
+      remedy. Fixture/socket evidence; live guest item
+      above still owed
+
+## Chief Leap-14 bundles + integration catalog wiring (2026-12-18, catalog 674 bundle -> 691 union)
+- [ ] Explorer Leap-14 transfer planner: transfer dialog
+      Light/Dark/Glass screenshots (conflict rows,
+      worker lanes, ETAs, verification plan, blocked/
+      skipped reasons); host-executor wiring proof
+      (confirmed plan executed through the journal with
+      undo, re-validation against changed source and
+      destination trees, resume from validated checkpoints
+      only, no copy released from a blocked plan); real
+      large-tree transfer on real Windows and macOS
+- [ ] Browser Leap-14 site-data planner: site-data panel
+      Light/Dark/Glass screenshots (usage rollups, quota
+      verdicts, cleanup preview, protected/persistence
+      exemptions); host wiring proof (real store inventory
+      feeding entries/policy, confirmed clear_data as the
+      only execution path, clear_site_data stays
+      unavailable under every grant incl. `*`); real
+      profile with partitioned third-party data on Win/Mac
+- [ ] Mail Leap-14 outbox + calendar Leap-14 series split:
+      outbox surface Light/Dark/Glass screenshots (release/
+      hold/defer/dead-letter rows, backoff and wake times);
+      host-executor wiring proof on a real mailbox (drain
+      plan drives the real sender, accepted recipients
+      never re-sent, auth hold respected); series-split
+      surface Light/Dark/Glass (kept/migrated counts,
+      truncation, override migration) with real timezone
+      input and confirmation flow on Win/Mac
+- [ ] Shell Leap-14 digest + search Leap-14 smart folders:
+      digest surface Light/Dark/Glass screenshots (due
+      sections, held items, bypass/exclusion counts);
+      host wiring proof (real local clock/timezone feeding
+      weekday/minute, due digest presented once, timer
+      armed for next release, bodies never shown);
+      smart-folder surface Light/Dark/Glass (criteria
+      editor, presets, match explanations, caps) with host
+      wiring proof (real index/filesystem entries feeding
+      evaluation, no directory created by evaluating)
+- [ ] Backup Leap-14 drill / office lint / store offline
+      bundle planners: drill panel Light/Dark/Glass
+      (due state, selected point, checklist, budgets) with
+      host wiring proof (real drill/verification/location
+      history feeding the planner, rehearsal restore into
+      scratch on real hardware); lint surface
+      Light/Dark/Glass (findings by kind/location, score)
+      with host wiring proof (fixes are confirmed edits
+      with undo, lint itself fixes nothing); offline-bundle
+      surface Light/Dark/Glass (items, volumes, blockers,
+      fingerprint) with real signed-manifest bundle
+      carried to an offline machine and contents verified
+      exact-match on Win/Mac
+- [ ] Paint Leap-5 imaging reads: image-stats/wand-probe
+      surfaces Light/Dark/Glass screenshots (dominant
+      colours, percentiles, wand bounds/perimeter); host
+      wiring proof on a real canvas (probe preview matches
+      the confirmed fill region exactly, stats match the
+      histogram surface)
+- [ ] Integration catalog wiring (691 union): agent-host GUI/MCP
+      discovery of the 18 Leap-14/Paint verbs plus the
+      4 Paint pro-tools and 7 Text Editor body reads with real
+      grants (readonly excludes sensitive outbox/series-
+      split-plan/digest/smart-folder/drill/lint reads;
+      split_series confirmation flow; clear_site_data
+      unavailable under `*`); real Windows/Mac/hardware/
+      network/mailbox proof for every planner surface
+      above (VM/headless evidence only so far)
+- [ ] Notifications catalog gate: host wiring proof for
+      list/upsert/remove focus schedules against the live
+      notification center (adapter state only so far;
+      readonly excludes list_schedules and the now-wired
+      sensitive metadata-only notifications.list_redacted);
+      host proof that list_redacted never returns titles/
+      bodies against the live center
+- [ ] Pre-existing failure on the Leap-14 base (not
+      introduced by catalog wiring):
+      suite::packaged_desktop_files_match_registry
+      (shell run: 617 tests, this 1 failure); fix the
+      packaging registry drift and re-run
+
 - [x] Native X11/EWMH enumerator (`x11_enum.rs` +
       `crabby-guest-agent feed --from x11 [--display DISPLAY]`,
       2026-12-18, glint): pure-std wire protocol over the
@@ -1582,7 +2096,362 @@ app, the testing still owed before the app can be called done.
       0600 to inbox and never materialized; producer/
       consumer CLI strict args, dry-run default; compat
       223 lib tests incl. fake-host session
+- [x] Drag-drop service-unit sync loop (2026-12-18, glint):
+      watched drop directory bridge (`drag_drop.rs`
+      scan/sync + `drag-drop --sync-drop`, sync script
+      `--drag-drop watch|none` default watch, agent unit
+      `--drag-drop-dir`, checker + test-packaging pins);
+      sorted regular file/dir base names offered, dotfile/
+      symlink/other skipped+counted, hostile/over-64/
+      over-256 listings refuse whole, torn seam untouched,
+      inbox mirrored to `received.names`, names only;
+      fixture/fake-agent evidence
+- [x] Guest window-control requests (2026-12-18, glint):
+      protocol kinds 19/20 + `WINDOW_CONTROL` cap
+      (host-originated focus/close, known-open-window
+      validators both sides, id 0 refused), daemon
+      `--window-control-file` seam queue (session header,
+      seq lines, 0600, symlink refusal, unknown-id
+      counted not queued), host `guest-agent serve
+      --focus-window/--close-window` queue (sent once
+      after announcement, unsent counted, no resend
+      across sessions), sync-loop apply via native X11/
+      wmctrl/swaymsg with whole-seam validation +
+      applied-seq state (hyprland/native-Wayland counted
+      unapplied), unit wiring + checker/test-packaging
+      pins; fixture/fake-tool/socket evidence
+- [x] Native X11 window-control apply (2026-12-18,
+      glint): `crabby-guest-agent window-control --apply
+      x11 --request focus:ID|close:ID --execute` (EWMH
+      client messages, unknown id refused still rc0,
+      dry-run plan without `--execute`), sync loop x11
+      feed applies natively with no wmctrl needed
+      (wmctrl feed still wmctrl, sway still swaymsg),
+      checker pins + test-packaging fake-agent argv/
+      failure-count fixtures; fixture evidence only,
+      live WM/guest proof still owed below
+- [x] Native Wayland window-control apply (2026-12-18,
+      glint): `crabby-guest-agent window-control --apply
+      wayland --request focus:ID|close:ID --title TITLE
+      --execute` (foreign-toplevel activate/close matched
+      by exact unique title, since handle ids are
+      connection-local; zero/duplicate title matches
+      refused still rc0, dry-run plan prints title length
+      only), sync loop wayland feed resolves id -> exact
+      feed title (absent/empty counted unapplied, agent
+      not called; hyprland still unapplied), checker pins
+      + test-packaging fake-agent argv/unapplied fixtures;
+      fixture evidence only, live guest proof still owed
+      below
+- [x] Hyprland window-control apply (2026-12-18,
+      glint): `crabby-guest-agent window-control --apply
+      hyprland --request focus:ID|close:ID --title TITLE
+      [--hyprctl-bin PATH] --execute` (re-reads `hyprctl
+      clients -j`, dispatches focuswindow/closewindow by
+      address matched by exact unique title, since feed
+      ids are folded 64-bit addresses; zero/duplicate
+      title matches refused still rc0, dry-run plan
+      default, hyprctl failure non-zero), sync loop
+      hyprland feed resolves id -> exact feed title
+      (absent/empty counted unapplied, agent not called),
+      checker pins + test-packaging fake-agent argv/
+      unapplied fixtures (wmctrl/swaymsg not called);
+      fixture evidence only, live Hyprland guest proof
+      still owed below
+- [ ] Window control against a live guest session (real
+      native-X11/wmctrl/swaymsg focus+close against a
+      real window manager, title-matched Wayland
+      foreign-toplevel activate/close against a real
+      compositor, and title-matched Hyprland hyprctl
+      focuswindow/closewindow dispatch in a live
+      Hyprland guest, host confirmation via
+      announcements)
 - [ ] Drag-drop seam against a real guest file manager /
       host drop target inside a live guest (fixture hosts
-      only so far); service-unit loop bridging real drag
-      start/drop events to the seam
+      only so far); real drag start/drop event capture
+      (the watched directory is an operator bridge, not a
+      display-protocol drag source)
+- [x] Guest-agent file transfer (2026-12-18, glint):
+      protocol kinds 12-17 + `FILE_TRANSFER` cap
+      (offer = base name/size/SHA-256, accept before
+      chunks, in-order chunks, digest+size verify before
+      `FileStored`), sender/receiver endpoints (existing
+      plain inbox dir, `.part` O_EXCL 0600, no-overwrite
+      final name, symlink-refused sender), host
+      `guest-agent serve --file-inbox/--send-file/
+      --file-max-mib`, client `--caps file` +
+      `--send-file/--file-inbox/--file-max-mib` (dry-run
+      plan), daemon `--file-inbox/--file-outbox/
+      --file-max-mib` with `.sent` rename on host
+      confirmation, packaged unit file dirs + checker
+      pins; fixture-file and socket-host evidence,
+      strict-arg unit tests. No live guest channel yet
+- [ ] Live guest channel file transfer: host <-> agent
+      inside a real QEMU guest, both directions, incl.
+      abort/overwrite-refusal against a real inbox
+- [ ] Virtio-serial wiring proof for the guest-agent
+      channel (chardev + virtserialport fragments are
+      plan-level; no QEMU run has carried the protocol)
+- [ ] Windows guest agent (daemon is Linux/Unix only;
+      Windows seamless guests have no Crabby agent)
+- [x] Large-file soak at the 512 MiB protocol ceiling
+      over a socket host (2026-12-18, glint): ignored
+      `soak_512mib` test, run explicitly, full
+      `MAX_FILE_BYTES` transfer guest client -> host serve
+      over a local Unix socket, deterministic streaming
+      content (never held whole in RAM), 2048 chunks of
+      256 KiB, stored size + SHA-256 verified streaming,
+      pre-existing inbox file untouched, no
+      partial/sidecar left; stays ignored in normal suites
+- [ ] Large-file soak at the 512 MiB protocol ceiling
+      over a live guest channel (chunk/message caps,
+      timeouts, memory on the real virtio-serial path)
+- [ ] File resume over a live guest channel: interrupted
+      transfer inside a real QEMU guest resumed in both
+      directions (retained partial/sidecar in the real
+      inbox, suffix-only resend, stale/active-state
+      operator clearing); socket/socketpair evidence only
+      so far
+- [x] Guest protocol malformed-frame + hostile-sequence
+      audit (2026-12-18, glint): deterministic mutation corpus
+      over the frame codec (~68k cases: every truncation,
+      byte flips, length lies incl. oversize refused from the
+      header, unknown kinds 0/19-255, inner field lies,
+      stream cap boundary 65536/65537; canonical re-encode
+      invariant) + session-validator hostile sequences and
+      48k-step seeded fuzz (caps escalation, transfer verb
+      abuse both directions, concurrency/window caps,
+      post-shutdown refusals). Holes fixed: `accept` re-runs
+      codec structural validation for constructed messages,
+      empty drag-drop offer refused on the wire,
+      `note_file_offer_sent` requires Ready,
+      double `note_file_complete_sent` refused; compat 281
+      lib + 12 + 12 audit tests. Fixture evidence only; live
+      guest proof stays owed above
+
+## Explorer Trash service + browser (2026-12-18, chief lane 1)
+- [x] Core trash_service unit tests (offline): deletion-date
+      parsing (offsets/fraction/leap/invalid), enriched
+      entries/stats/sort/search, restore policies
+      (fail/unique/replace-file-only) + restore-to + batch
+      reports, retention prune plans (age/count/size) with
+      fingerprint-bound execution, orphan health/purge,
+      directorysizes round-trip + refresh, per-volume trash
+      choice, Windows $I v1/v2 parse + $Recycle.Bin scan,
+      macOS .Trash scan, symlink-safe bounded sizing
+- [ ] Trash browser Light/Dark/Glass screenshots (headless
+      `trash` scene seeded; not yet captured) and real-input
+      restore/delete/empty confirmation pass
+- [ ] Real GNOME/KDE trash interop (items trashed by each
+      appearing in the other), per-volume .Trash-<uid> on a
+      real removable mount, Windows/macOS bin listing proof
+      on real hardware (parsers are fixture-proven only)
+
+## Explorer archive worker + details columns (2026-12-18, chief lane 1)
+- [x] Offline unit/e2e tests: core extract-progress cancel
+      (ZIP/TAR/7z/single-file), detail-columns model, app
+      worker compress/extract + password retry + columns
+      menu/drag/persist; Light/Dark/Glass renders
+      (`archive-job`, `details-columns`) visually verified
+- [ ] Real-Windows/macOS proof: archive progress dialog and
+      column drag-resize under real pointer input, high-DPI
+      header geometry, RTL column mirroring on a real RTL
+      locale session
+- [ ] Very-large-archive cancel latency on real hardware
+      (single huge entry / solid 7z folder / LZMA finalize
+      are entry-boundary cancellable only, by design)
+## Settings host-executor GUI wiring (2026-12-18, chief/shell-next9)
+- [x] Registry host wiring unit tests (offline): apply button
+      + confirmation on all 8 host pages, danger gates for
+      cleanup/uninstall, nested-override flattening, model
+      reconstruction from overrides + core values reaching the
+      executor, unknown-OS refusal (never fake applied),
+      localized apply label; core host-surface rows
+      apply/confirm; batch host steps dry-run/unconfirmed/
+      confirmed-stored-only; Flatpak discovery safe-id filter
+- [ ] Real-host proof: GNOME gsettings write + read-back from
+      the Settings GUI for each surface, Windows
+      HKCU/ConsentStore/Run-key legs, macOS defaults/duti
+      legs, flatpak --user uninstall of a real app, winget
+      uninstall on Windows
+- [ ] Visual pass on a real display: apply-button rows,
+      confirmation dialogs, and Partial/Refused status lines
+      in Light/Dark/Glass (headless gallery captures seeded
+      from the registry pages)
+
+## Explorer network + archive-open workers (2026-12-18, chief lane 1)
+- [x] Offline tests: FTP recursive-walk cancel (core mock),
+      tree-walk cancel between items, connect-error typed
+      classification, unreachable connect job, mock-FTP
+      session browse + delete confirmation flow, archive
+      open/entry worker e2e (nested archive), open-cancel
+      discard; Light/Dark/Glass renders (`network-job`,
+      `network-delete-confirm`, `archive-opening`) visually
+      verified
+- [ ] Real-server proof: SMB/WebDAV/SFTP/FTP connect,
+      browse, recursive transfer/delete cancel latency and
+      host-key prompt against real servers (mock/loopback
+      only so far)
+- [ ] Real-Windows/macOS proof: network/archive progress
+      dialogs and delete confirmation under real pointer
+      input, high-DPI geometry
+- [ ] Slow-server cancel latency: single transfer/listing/
+      connect cancel lands only when the server answers or
+      the core timeout fires, by design
+
+## Swoop agent fold-in (2026-12-18, chief chunk 5, catalog 691 -> 739)
+- [ ] GUI/gallery proof for the wired verbs' surfaces in
+      Light/Dark/Glass where a GUI surface exists (Notes
+      recurring reminder, Archive edit dialog, Media playlist
+      import/export, PDF split, Store portability preview,
+      Task Manager inspector/efficiency/affinity, Image
+      Viewer strip-copy, Explorer cleanup dialog): headless
+      renders owed, gallery recount after
+- [ ] Real-host proof: task_manager efficiency/affinity on
+      real Linux/Windows processes (taskset/NtSetInformation
+      paths), process inspector against real /proc + Windows
+      process handles, strip-copy on real JPEG/PNG/WebP
+      photos, CardDAV preview against a real server listing,
+      backup rotation plan against a real signed job +
+      CLI execute round-trip, store import preview against a
+      real persisted store home
+- [ ] Agent-host/MCP live proof of the 13 verbs through the
+      host confirmation flow (offline registry dispatch
+      covered; host prompt rendering owed)
+
+## Settings display advertised-mode gate (2026-12-18, chief chunk 5)
+- [ ] Real-display proof: advertised resolution applies via
+      xrandr on a real X11 session, unadvertised stored value
+      shows the stored/not-advertised suffix and leaves the
+      mode untouched, orientation-only apply keeps the
+      preferred mode (offline unit tests cover the gate)
+- [ ] Route GUI display apply through `plan_display_mode`
+      runner/read-back chain (gate landed; read-back
+      verification still owed)
+
+## Integrator landing chunks 1-5 + Remy Leap-13 (2026-12-19, catalog 739 -> 761)
+- [ ] Chunk 1/2/4 test suites were NOT completed before
+      landing (load/OOM): run Explorer trash/cleanup +
+      Task Manager report, Browser PSL/CHIPS/forms +
+      Viewer PCX/XMP/metadata, Archive TAR.BZ2 + PDF/Media/
+      Store/Backup/Office GUI-adjacent suites offline and
+      record results; chunk 3 (3 crates check + 3 targeted
+      tests) and chunk 5 (agent check, bus/host/ttev subsets,
+      catalog pin, release-facts) had partial proof, with
+      pre-existing failures distinguished (calculator typo,
+      live undo env, gated facade verbs set-equality)
+- [ ] Integrator union proof: files.cleanup_plan categories/
+      fingerprint/protected-root + kind-aware exclusion
+      targeted tests, office 6-verb bus dispatch,
+      write_metadata_copy bus call/undo, process_report
+      redaction through the bus (offline registry covered
+      only by catalog pin + check at landing)
+- [ ] GUI Light/Dark/Glass renders + gallery indexing for
+      new surfaces (trash batch/health, CardDAV/scheduling/
+      reminder dialogs, PDF merge/split, XSPF, Store
+      portability, Backup editor, Office TOC/stats/slides,
+      cleanup dialog); gallery stays 2,163 until rendered
+- [ ] Real-hardware proof: Windows/macOS trash + cleanup
+      scan on a large profile, process_report on real
+      Linux/Windows processes, XMP embed on real
+      JPEG/PNG/WebP photos, CardDAV against a real server
+
+## Integrator union: lane 5 onto main bad4bee4 (2026-12-19)
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      on the union tree (targeted journal/search/registry/
+      deeplink/apply-engine subsets run offline at union;
+      CI stays disabled_manually)
+- [ ] Real-host proof: journal undo/redo on applet-backend
+      pages (advanced / explorer_options / speech) resyncs
+      backend state and re-runs the host executor on
+      GNOME/Windows/macOS; host-page undo re-applies;
+      backend-write undo stored-only copy in the GUI
+- [ ] Remy Leap-12 surfaces (Paint/Text Editor/Terminal/
+      Calculator/Clock/Clipboard): full offline suites per
+      crate at end gate, Light/Dark/Glass renders for new
+      UI states, real-input proof on Windows/macOS
+- [ ] Compat union status bridges (VM/prefix/profile/
+      gaming/learn/image): live QEMU guest + real
+      Proton/Wine prefix proof; fixture/status-seam
+      evidence only so far
+- [ ] Agent catalog bus dispatch for every verb counted in
+      the 761 pin (facade-only verbs still owed dispatch
+      tests where noted in `crates/crabby-agent/src/apps.rs`)
+- [ ] Light/Dark/Glass captures owed for Leap-14 and Glint
+      depth-superset surfaces landed on main without
+      renders (gallery still 2,163); #695 Clock landed in
+      bad4bee4, its surfaces included
+
+## Settings round-2 registry wiring (2026-12-19, chief lane 5)
+- [ ] Real-host proof for the twelve round-2 surfaces:
+      GNOME gsettings/dbus writes + read-back from the
+      Settings GUI, Windows HKCU/ConsentStore legs, macOS
+      defaults legs (MockRunner/fixture only so far)
+- [ ] Visual pass on a real display: round-2 apply-button
+      rows + confirmation dialogs + Partial/Refused status
+      lines in Light/Dark/Glass; headless gallery captures
+      for the new host pages
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      (targeted settings_registry/settings_apply_engine
+      subsets run offline this cycle)
+
+## Shell/Settings/Search depth: journal + deep links (2026-12-19, chief lane 5)
+- [ ] Undo/redo GUI affordances (Ctrl+Z / Ctrl+Shift+Z /
+      Ctrl+Y, Search actions, CLI) real-input proof with
+      Light/Dark/Glass status lines (see affordances
+      section below)
+- [ ] Real-host proof: undo on a host-module page re-applies
+      through the executor on GNOME/Windows/macOS;
+      backend-write row undo stored-only copy verified in
+      the GUI
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      (targeted settings subsets run offline this cycle;
+      one pre-existing failure in
+      `config_change_batch_dry_run_and_journal` from the
+      round-2 batch mapping was fixed this cycle)
+
+## Settings journal undo/redo affordances (2026-12-19, chief lane 5)
+- [x] Offline unit tests: journal status labels skip
+      redacted entries and track the cursor (no secret text
+      in labels); Search journal actions offered only when
+      the host corpus reports undo/redo available (builtin
+      agent corpus offers none)
+- [ ] Real-input proof: Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y in
+      Settings and Search "Undo last settings change"
+      activation on a real display, Light/Dark/Glass status
+      lines; CLI `settings undo|redo|journal` against a
+      seeded journal on GNOME/Windows/macOS
+
+## Shell/Settings/Search hostile-input hardening (2026-12-19, chief lane 5)
+- [ ] Real-input proof: Search overlay with a host corpus
+      containing duplicate installed-app/recent ids and
+      control-char subtitles renders one cleaned row per
+      id in Light/Dark/Glass; Settings journal status
+      labels match the entry undo/redo actually restores
+      when redacted entries sit at the cursor
+- [ ] Planted-file proof on a real profile: oversized /
+      FIFO / corrupt `settings-journal.txt` and
+      `search-history.txt` read as empty-or-valid-prefix
+      without blocking Settings/Search startup
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      (targeted journal/search/registry subsets run
+      offline this cycle; see commit message for results)
+
+## Chief 09:11 EST five-lane landing (2026-12-19)
+- [ ] Task Manager: real Windows/macOS identity verification
+      (Linux /proc real; non-Linux no-op documented), GUI
+      Light/Dark/Glass screenshot of reused-pid refusal state
+- [ ] Browser: CSP violation reporting client, strict-dynamic,
+      frame-ancestors with a real iframe model, CORS redirect
+      chains + preflight cache, worker-script CSP capture
+- [ ] Notes ENEX: real Evernote-export file from a live
+      account, Library export button Light/Dark/Glass render
+- [ ] Backup/Office/Store: real Windows rename-fallback and
+      macOS runs; residual check-then-act TOCTOU vs live
+      attacker (no O_NOFOLLOW/openat2 equivalent in use)
+- [ ] Shell/Search/notifications: real-input + live D-Bus
+      toast/snooze proof on a real session
+- [ ] Security vault/TOTP (Glint landings): live GUI session
+      proof, screenshot verification Light/Dark/Glass
+- [ ] Full workspace test suite + CI re-enable only at
+      completion for GitHub-only checks (Roshan 2026-12-18)
