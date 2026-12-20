@@ -3175,6 +3175,35 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "emits fixtures for manual extraction with Python zipfile and tarfile"]
+    fn emit_zip_tar_interop_fixtures() {
+        let large: Vec<u8> = (0..=u8::MAX).cycle().take((1 << 20) + 257).collect();
+        let files = [
+            (
+                "nested/fixtures/café-雪.txt",
+                b"Hello from Crabby!\n".as_slice(),
+            ),
+            ("nested/fixtures/empty.txt", b"".as_slice()),
+            ("nested/fixtures/large.bin", large.as_slice()),
+        ];
+        let mut zip = ZipWriter::new();
+        let mut tar = crate::tar::TarWriter::new();
+        for name in ["nested", "nested/fixtures", "nested/fixtures/empty-dir"] {
+            zip.add_dir(name);
+            tar.add_dir(name, 0o755, 0);
+        }
+        for (name, bytes) in files {
+            zip.add_file(name, bytes, true);
+            tar.add_file(name, bytes, 0o644, 0);
+        }
+
+        let dir = tempdir("zip-tar-interop");
+        fs::write(dir.join("interop.zip"), zip.finish()).unwrap();
+        fs::write(dir.join("interop.tar"), tar.finish()).unwrap();
+        println!("ZIP/TAR fixtures: {}", dir.display());
+    }
+
+    #[test]
     fn zip64_forced_write_read_extract() {
         let mut w = ZipWriter::new();
         w.set_force_zip64(true);
