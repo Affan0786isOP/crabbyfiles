@@ -23,7 +23,7 @@
 //! startup. Regional tags (`fr_FR.UTF-8`, `pt-BR`) reduce
 //! to the primary language.
 
-use crate::time::Civil;
+use crate::time::{format_year, is_valid_date, weekday_of_civil, Civil};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Locale {
@@ -83,8 +83,15 @@ impl Locale {
             return None;
         }
         // Suffix, when present, must carry something after
-        // its separator (`fr-` is malformed, not French).
-        if !rest.is_empty() && rest[1..].trim_matches(['-', '_', '.', '@']).is_empty() {
+        // its separator (`fr-` is malformed, not French) and
+        // consist only of tag characters (`fr-!!!`, `fr- `
+        // are malformed too, not French with decoration).
+        if !rest.is_empty()
+            && (rest[1..].trim_matches(['-', '_', '.', '@']).is_empty()
+                || !rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@')))
+        {
             return None;
         }
         Locale::parse(primary)
@@ -101,7 +108,11 @@ impl Locale {
         if v.is_empty() {
             return None;
         }
-        if v.eq_ignore_ascii_case("c") || v.eq_ignore_ascii_case("posix") {
+        // C/POSIX with any suffix (C.UTF-8 is the common
+        // modern spelling) still mean English explicitly;
+        // a longer primary (cs_CZ) is a different language.
+        let primary = v.split(['-', '_', '.', '@']).next().unwrap_or("");
+        if primary.eq_ignore_ascii_case("c") || primary.eq_ignore_ascii_case("posix") {
             return Some(Locale::En);
         }
         Locale::parse(v)
@@ -187,15 +198,40 @@ impl Locale {
     /// December 15, 2026", ES "martes, 15 de diciembre de
     /// 2026", DE "Dienstag, 15. Dezember 2026".
     pub fn format_date_long(self, civil: &Civil) -> String {
+        // Refuse a hand-built civil whose date is invalid or
+        // whose weekday disagrees with the date, instead of
+        // clamping the month/weekday into a plausible-looking
+        // wrong date (matching `time::format_date_long`).
+        if !is_valid_date(civil.year, civil.month, civil.day)
+            || civil.weekday != weekday_of_civil(civil.year, civil.month, civil.day)
+        {
+            return "Invalid date".to_string();
+        }
         let weekday = self.weekday_name(civil.weekday);
         let month = self.month_name(civil.month);
         match self {
-            Locale::En => format!("{weekday}, {month} {}, {}", civil.day, civil.year),
+            Locale::En => format!(
+                "{weekday}, {month} {}, {}",
+                civil.day,
+                format_year(civil.year)
+            ),
             Locale::Es | Locale::Pt => {
-                format!("{weekday}, {} de {month} de {}", civil.day, civil.year)
+                format!(
+                    "{weekday}, {} de {month} de {}",
+                    civil.day,
+                    format_year(civil.year)
+                )
             }
-            Locale::De => format!("{weekday}, {}. {month} {}", civil.day, civil.year),
-            Locale::Fr => format!("{weekday} {} {month} {}", civil.day, civil.year),
+            Locale::De => format!(
+                "{weekday}, {}. {month} {}",
+                civil.day,
+                format_year(civil.year)
+            ),
+            Locale::Fr => format!(
+                "{weekday} {} {month} {}",
+                civil.day,
+                format_year(civil.year)
+            ),
         }
     }
 }

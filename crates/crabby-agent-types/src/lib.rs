@@ -29,10 +29,10 @@ use std::path::PathBuf;
 
 pub mod security;
 pub use security::{
-    classify_file_name, constant_time_eq, grant_pattern_matches, is_sensitive_path, redact_secrets,
-    truncate_labelled, validate_action_id, validate_actor_id, validate_bounded_text,
-    validate_grant_pattern, ConfirmationRecord, NameClass, QuotaCounter, RateWindow, ScopedGrant,
-    TokenError, TokenState,
+    classify_file_name, constant_time_eq, grant_pattern_matches, is_invisible_format_char,
+    is_sensitive_path, redact_secrets, truncate_labelled, validate_action_id, validate_actor_id,
+    validate_bounded_text, validate_grant_pattern, ConfirmationRecord, NameClass, QuotaCounter,
+    RateWindow, ScopedGrant, TokenError, TokenState,
 };
 
 /// Ordered grant strength. `Deny` is an explicit carve-out: a nested
@@ -683,18 +683,87 @@ impl SessionQuota {
 }
 
 /// Credential/secret file names that a plain read grant must not
-/// expose. Matched case-insensitively on the bare file name. This is
+/// expose. Matched case-insensitively; a non-bare name is judged
+/// component by component (both separator spellings), and
+/// Windows aliasing (ADS, trailing dot/space) and invisible
+/// format characters are normalized before matching. This is
 /// a denylist, not a proof: hosts handling real secrets should also
 /// use `Deny` roots. Hosts may override per policy
 /// (`allow_sensitive_read` in the file facade).
 pub fn is_sensitive_file_name(name: &str) -> bool {
-    // Normalize Windows aliasing first: an alternate-data-stream
-    // suffix (`id_rsa:stream`) and trailing dots/spaces (stripped
-    // by Windows, so `id_rsa.` opens `id_rsa`) must not bypass
-    // the check.
-    let base = name.split(':').next().unwrap_or(name);
+    // A non-bare name is judged component by component, with
+    // both separator spellings on every platform: a caller that
+    // hands this a path fragment (`dir\credentials`) must not
+    // get a benign verdict just because the leaf is not at the
+    // start of the string.
+    if name.contains(['/', '\\']) {
+        return name
+            .split(['/', '\\'])
+            .any(|component| !component.is_empty() && is_sensitive_file_name(component));
+    }
+    // Alternate data streams: judge every colon segment, so
+    // both `.env:stream` and a sensitive stream name hung off a
+    // benign file (`notes.txt:.env`) fail closed.
+    if name.contains(':') {
+        return name
+            .split(':')
+            .any(|segment| !segment.is_empty() && is_sensitive_file_name(segment));
+    }
+    // Invisible/format/control characters and Unicode spaces
+    // must not split or pad a sensitive name past the lists
+    // below (`.e\u{200b}nv`, `.env\u{a0}`): judge the cleaned
+    // spelling. Benign names stay benign — cleaning only
+    // removes characters that render as nothing (or as a plain
+    // space) to a human approver.
+    if name
+        .chars()
+        .any(|c| c.is_control() || security::is_invisible_format_char(c) || c.is_whitespace())
+    {
+        let cleaned: String = name
+            .chars()
+            .filter(|c| !c.is_control() && !security::is_invisible_format_char(*c))
+            .map(|c| if c.is_whitespace() { ' ' } else { c })
+            .collect();
+        if cleaned != name {
+            return is_sensitive_file_name(&cleaned);
+        }
+    }
+    // Trailing dots/spaces are stripped by Windows, so `id_rsa.`
+    // opens `id_rsa` and must not bypass the check.
+    let base = name;
     let base = base.trim_start_matches(' ').trim_end_matches(['.', ' ']);
-    let lower = base.to_ascii_lowercase();
+    // Emacs autosave/lock spellings carry the same secrets:
+    // `#.env#`, `.#id_rsa`.
+    let base = base
+        .strip_prefix(".#")
+        .or_else(|| base.strip_prefix('#'))
+        .unwrap_or(base);
+    let base = base.strip_suffix('#').unwrap_or(base);
+    let mut lower = base.to_ascii_lowercase();
+    // Backup copies carry the same secrets as the original:
+    // `server.pem.bak`, `.npmrc.old`, `.envrc~` must judge as
+    // the file they copy, not slip past the suffix/exact lists.
+    loop {
+        // Archive containers and numbered rotations copy the
+        // secret too: `id_rsa.tar.gz`, `server.pem.1`.
+        let numbered = lower
+            .rsplit_once('.')
+            .filter(|(stem, digits)| {
+                !stem.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+            .map(|(stem, _)| stem);
+        let stripped = [
+            ".bak", ".old", ".orig", ".save", ".swp", ".backup", "~", ".zip", ".tar", ".gz",
+            ".tgz", ".bz2", ".xz", ".7z", ".rar", ".zst",
+        ]
+        .iter()
+        .find_map(|suffix| lower.strip_suffix(suffix))
+        .or(numbered);
+        match stripped {
+            Some(stem) if !stem.is_empty() => lower = stem.to_string(),
+            _ => break,
+        }
+    }
     if lower == ".env"
         || lower.starts_with(".env.")
         || lower.starts_with(".env-")
@@ -775,6 +844,14 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
         "key4.db",
         "login data",
         "cookies",
+        "api_key",
+        "secret_key",
+        "private_key",
+        "access_token",
+        "auth_token",
+        "session_token",
+        "master_key",
+        ".git",
         "web data",
         ".bash_history",
         ".zsh_history",
@@ -797,12 +874,17 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
             "id_ed25519_sk",
         ]
         .contains(&stem)
-            || stem.ends_with("_key")
-            || stem.ends_with("-key")
         {
             return false;
         }
-        // credentials.json.pub is not a public key.
+        // Any other `.pub` is judged by its stem:
+        // `credentials.pub`, `server.pem.pub`, and
+        // `secret_key.pub` are not SSH public halves, and a
+        // `_key`/`-key` stem alone never proved one either.
+        // A benign stem (`my_key.pub`) stays readable.
+        if is_sensitive_file_name(stem) {
+            return true;
+        }
     }
     const PREFIXES: &[&str] = &[
         "id_rsa",
@@ -813,9 +895,25 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
         "service-account",
         "firebase-adminsdk",
         "terraform.tfstate",
+        "api_key",
+        "secret_key",
+        "private_key",
+        "access_token",
+        "auth_token",
     ];
     if PREFIXES.iter().any(|p| lower.starts_with(p)) {
         return true;
+    }
+    if let Some((stem, rest)) = lower.split_once('~') {
+        if !rest.is_empty()
+            && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && (EXACT.contains(&stem)
+                || PREFIXES
+                    .iter()
+                    .any(|p| stem.starts_with(p) || p.starts_with(stem) && stem.len() >= 6))
+        {
+            return true;
+        }
     }
     const SUFFIXES: &[&str] = &[
         ".pem",
@@ -848,6 +946,9 @@ pub fn windows_unsafe_name_reason(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return Some("empty name");
     }
+    if matches!(name, "." | "..") {
+        return Some("dot component, not a bare name");
+    }
     if name.contains(':') {
         return Some("colon (alternate data stream / drive syntax)");
     }
@@ -863,7 +964,14 @@ pub fn windows_unsafe_name_reason(name: &str) -> Option<&'static str> {
         return Some("leading space (trimmed by Windows shells)");
     }
     if name.chars().any(|c| {
-        matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20 || c as u32 == 0x7f
+        matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+            || c.is_control()
+            // The one canonical invisible/format list, not a
+            // hand-copied subset that drifts from it.
+            || security::is_invisible_format_char(c)
+            // Unicode spaces impersonate the ASCII space Windows
+            // trims (`CON\u{a0}.txt`, trailing `file.txt\u{2003}`).
+            || (c.is_whitespace() && c != ' ')
     }) {
         return Some("character illegal on Windows");
     }
@@ -878,7 +986,8 @@ pub fn windows_unsafe_name_reason(name: &str) -> Option<&'static str> {
         .unwrap_or(name)
         .trim_end_matches([' ', '.']);
     // Windows also treats superscript digits as device-number
-    // aliases (COM¹ == COM1) and reserves CONIN$/CONOUT$.
+    // aliases (COM¹ == COM1) and reserves the $-suffixed device
+    // names CONIN$, CONOUT$, and CLOCK$.
     let upper: String = stem
         .to_ascii_uppercase()
         .chars()
@@ -890,9 +999,9 @@ pub fn windows_unsafe_name_reason(name: &str) -> Option<&'static str> {
         })
         .collect();
     const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4",
-        "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
-        "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$", "COM0", "COM1", "COM2", "COM3",
+        "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4",
+        "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if RESERVED.contains(&upper.as_str()) {
         return Some("reserved Windows device name");
@@ -1032,6 +1141,115 @@ mod tests {
         assert!(SessionQuota::unlimited()
             .check(u64::MAX, u64::MAX, true, i64::MAX)
             .is_ok());
+    }
+
+    #[test]
+    fn proof47_sensitive_archive_and_numbered_copies() {
+        for n in [
+            "credentials.json.zip",
+            "id_rsa.tar.gz",
+            ".env.7z",
+            "server.pem.1",
+            "credentials.json.2",
+            "#.env#",
+            ".#id_rsa",
+            ".env#",
+        ] {
+            assert!(is_sensitive_file_name(n), "{n}");
+        }
+        assert!(!is_sensitive_file_name("id_rsa.pub.zip"));
+        assert!(!is_sensitive_file_name("notes.zip"));
+        assert!(!is_sensitive_file_name("report.1"));
+    }
+
+    #[test]
+    fn proof66_sensitive_windows_alias_pub_invisible_and_non_bare() {
+        for n in [
+            // Windows trailing dot/space and ADS spellings.
+            ".env.",
+            ".env ",
+            "id_rsa.",
+            "server.pem.",
+            ".env:stream",
+            ".env::$DATA",
+            "notes.txt:.env",
+            // `.pub` must not launder a sensitive stem; only the
+            // documented SSH public halves stay readable.
+            "credentials.pub",
+            "credentials.json.pub",
+            "server.pem.pub",
+            "secret_key.pub",
+            "private_key.pub",
+            ".npmrc.pub",
+            "secrets.pub",
+            "auth.json.pub",
+            // Invisible/format/control characters must not split
+            // or pad a sensitive name past the lists.
+            ".e\u{200b}nv",
+            "id\u{200b}_rsa",
+            "credentials\u{feff}",
+            "\u{202e}.env",
+            "server.pem\u{00ad}",
+            ".env\u{00a0}",
+            "\t.env",
+            "login\u{00a0}data",
+            // Non-bare names: judge every component, both
+            // separator spellings, on every platform.
+            "dir/id_rsa",
+            "dir\\credentials",
+            "../.ssh/config",
+            "notes\\.aws\\credentials",
+            "a/b/.env.",
+        ] {
+            assert!(is_sensitive_file_name(n), "{n:?}");
+        }
+        for n in [
+            "id_rsa.pub",
+            "id_ed25519.pub",
+            "id_rsa.pub.",
+            "id_rsa.pub:stream",
+            "notes.md",
+            "a/b/notes.txt",
+            "dir\\notes.txt",
+            "my_key.pub",
+            "environment.txt",
+        ] {
+            assert!(!is_sensitive_file_name(n), "{n:?}");
+        }
+    }
+
+    #[test]
+    fn proof66_windows_reserved_dot_and_format_depth() {
+        for n in [
+            "CON .txt",
+            "CONIN$",
+            "CONOUT$.txt",
+            "CLOCK$",
+            "clock$.txt",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            // The full canonical invisible/format set, not a
+            // drifted subset, plus Unicode space impersonators.
+            "a\u{115f}b",
+            "a\u{17b4}b",
+            "a\u{2800}b",
+            "a\u{3164}b",
+            "a\u{ffa0}b",
+            "a\u{fff9}b",
+            "a\u{fffc}b",
+            "a\u{1bca0}b",
+            "a\u{1d173}b",
+            "a\u{202e}b",
+            "CON\u{00a0}.txt",
+            "file.txt\u{2003}",
+        ] {
+            assert!(windows_unsafe_name_reason(n).is_some(), "{n:?}");
+        }
+        for n in ["console.txt", "clock.txt", "normal file.txt", ".env"] {
+            assert!(windows_unsafe_name_reason(n).is_none(), "{n:?}");
+        }
     }
 
     #[test]

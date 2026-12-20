@@ -56,7 +56,12 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut chars = 0usize;
     let mut pending_space = false;
-    for c in text.chars() {
+    // Bounded scan: a megabyte of hostile/space characters
+    // past the cap is not walked to find printable text.
+    for c in text
+        .chars()
+        .take(max_chars.saturating_mul(4).saturating_add(64))
+    {
         let hostile = c.is_control()
             || matches!(
                 c,
@@ -68,8 +73,15 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     // Zero-width space/joiners, word joiner,
                     // soft hyphen, Mongolian vowel separator, BOM.
                     | '\u{200B}'..='\u{200D}'
-                    | '\u{2060}' | '\u{00AD}' | '\u{180E}' | '\u{FEFF}'
+                    | '\u{2060}'..='\u{2064}' | '\u{00AD}' | '\u{034F}'
+                    | '\u{180E}' | '\u{FEFF}'
+                    // Variation selectors, interlinear anchors,
+                    // object replacement, Hangul fillers and
                     // Unicode tag characters (invisible payload).
+                    | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'
+                    | '\u{FFF9}'..='\u{FFFB}' | '\u{FFFC}'
+                    | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'
+                    | '\u{17B4}' | '\u{17B5}'
                     | '\u{E0000}'..='\u{E007F}'
             );
         if c.is_whitespace() {

@@ -103,8 +103,13 @@ impl FieldValue {
     pub fn is_empty(&self) -> bool {
         match self {
             FieldValue::Empty | FieldValue::Signed(false) | FieldValue::Button(None) => true,
+            // A forged/planted Some("Off") (or empty state)
+            // is the off state, not a filled required field.
+            FieldValue::Button(Some(state)) => {
+                state.is_empty() || state.eq_ignore_ascii_case("off")
+            }
             FieldValue::Text(t) => t.is_empty(),
-            FieldValue::Choice(v) => v.is_empty(),
+            FieldValue::Choice(v) => v.iter().all(|s| s.is_empty()),
             _ => false,
         }
     }
@@ -276,7 +281,13 @@ impl Form {
         if field.read_only {
             return err(format!("field {name:?} is read-only"));
         }
-        for v in values {
+        for (i, v) in values.iter().enumerate() {
+            // Duplicate selections write duplicate /I
+            // indices and export duplicated values; refuse
+            // instead of reporting a clean fill.
+            if values[..i].contains(v) {
+                return err(format!("duplicate choice {v:?} for {name:?}"));
+            }
             if !field.editable_choice && !field.options.iter().any(|o| o == v) {
                 return err(format!("{v:?} is not an option for {name:?}"));
             }
@@ -837,62 +848,171 @@ fn pdf_string(s: &str) -> String {
 // ------------------------------------------------------------- parsing
 
 /// Value text after `/Key` in a dict (up to the next `/Key` at the
-/// same nesting, or `>>`). Deliberately small: field dicts are
-/// shallow, and nested dicts only appear in /DA-adjacent keys we
-/// do not read.
+/// same nesting, or `>>`). Only a top-level key token counts:
+/// a `/T` spelled inside an earlier literal string, comment,
+/// hex string or nested dictionary is content, not the field
+/// name (a planted `/TU (x /T (evil))` spoofed `/T`).
 fn dict_value<'a>(dict: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("/{key}");
-    let mut search = 0;
-    loop {
-        let at = dict[search..].find(&needle)? + search;
-        let after = &dict[at + needle.len()..];
-        if after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-        {
-            search = at + needle.len();
-            continue;
-        }
-        // Cut at the next top-level key or dict end, tracking
-        // bracket/paren depth so arrays of strings survive.
-        let bytes = after.as_bytes();
-        let mut depth = 0i32;
-        let mut in_string = false;
-        let mut i = 0;
+    let (_, start, end) = dict_entry_span(dict, key)?;
+    Some(dict[start..end].trim())
+}
+
+/// (key start, value start, value end) for a top-level entry.
+fn dict_entry_span(dict: &str, key: &str) -> Option<(usize, usize, usize)> {
+    let bytes = dict.as_bytes();
+    // Skip a literal string starting at `i` (the '('),
+    // honouring escapes and balanced nested parens.
+    let skip_literal = |mut i: usize| -> usize {
+        let mut depth = 0usize;
         while i < bytes.len() {
             match bytes[i] {
-                b'\\' if in_string => i += 1,
-                b'(' => {
-                    if !in_string {
-                        depth += 1;
-                    }
-                    in_string = true;
-                }
+                b'\\' => i += 1,
+                b'(' => depth += 1,
                 b')' => {
-                    in_string = false;
-                    depth -= 1;
-                }
-                b'[' | b'<' if !in_string => depth += 1,
-                b']' | b'>' if !in_string => {
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        break;
+                        return i + 1;
                     }
-                    depth -= 1;
-                }
-                b'/' if !in_string
-                    && depth == 0
-                    && !after[..i].trim().is_empty()
-                    && bytes[i - 1].is_ascii_whitespace() =>
-                {
-                    break
                 }
                 _ => {}
             }
             i += 1;
         }
-        return Some(after[..i].trim());
+        i
+    };
+    let skip_comment = |mut i: usize| -> usize {
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        i
+    };
+    // Find the top-level key: depth 1 is inside the outer
+    // << >> and outside any array.
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut array_depth = 0i32;
+    let mut key_at = 0usize;
+    let value_start = loop {
+        if i >= bytes.len() {
+            return None;
+        }
+        match bytes[i] {
+            b'(' => i = skip_literal(i),
+            b'%' => i = skip_comment(i),
+            b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                depth += 1;
+                i += 2;
+            }
+            b'>' if bytes.get(i + 1) == Some(&b'>') => {
+                depth -= 1;
+                i += 2;
+            }
+            b'<' => {
+                // Hex string: skip to its closing '>'.
+                while i < bytes.len() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'[' => {
+                array_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                array_depth = (array_depth - 1).max(0);
+                i += 1;
+            }
+            b'/' if depth == 1 && array_depth == 0 => {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && !bytes[end].is_ascii_whitespace()
+                    && !matches!(
+                        bytes[end],
+                        b'/' | b'<' | b'>' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'%'
+                    )
+                {
+                    end += 1;
+                }
+                if crate::scan::unescape_name(&dict[start..end]) == key {
+                    key_at = i;
+                    break end;
+                }
+                i = end.max(i + 1);
+            }
+            _ => i += 1,
+        }
+    };
+    // Cut the value at the next top-level key, the outer
+    // dict's >>, or a stray closer, tracking nesting and
+    // skipping strings/comments whole.
+    let after = &dict[value_start..];
+    let bytes = after.as_bytes();
+    let skip_literal = |mut i: usize| -> usize {
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 1,
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        i
+    };
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => i = skip_literal(i),
+            b'%' if depth == 0 => break,
+            b'%' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                depth += 1;
+                i += 2;
+            }
+            b'>' if bytes.get(i + 1) == Some(&b'>') => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                i += 2;
+            }
+            b'<' => {
+                while i < bytes.len() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' | b'}' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                i += 1;
+            }
+            // A name token at top level after a non-empty
+            // value starts the next key (PDF delimiters
+            // need no whitespace: `/Tx/FT /Btn`).
+            b'/' if depth == 0 && !after[..i].trim().is_empty() => break,
+            _ => i += 1,
+        }
     }
+    Some((key_at, value_start, value_start + i))
 }
 
 /// Refs retained from one array value. Kids/Annots/Fields
@@ -1618,31 +1738,9 @@ fn locate_fields(
 /// so strings/arrays/nested dicts are removed whole. Only the
 /// first (top-level in practice) occurrence is removed.
 fn strip_dict_key(dict: &str, key: &str) -> String {
-    let needle = format!("/{key}");
-    let mut search = 0;
-    loop {
-        let Some(at) = dict[search..].find(&needle).map(|i| i + search) else {
-            return dict.to_string();
-        };
-        let after = &dict[at + needle.len()..];
-        if after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-        {
-            search = at + needle.len();
-            continue;
-        }
-        let Some(value) = dict_value(&dict[at..], key) else {
-            return dict.to_string();
-        };
-        // dict_value returns the trimmed value; locate its end.
-        let value_start = dict[at + needle.len()..]
-            .find(value)
-            .map(|i| at + needle.len() + i)
-            .unwrap_or(at + needle.len());
-        let value_end = value_start + value.len();
-        return format!("{}{}", &dict[..at], &dict[value_end..]);
+    match dict_entry_span(dict, key) {
+        Some((at, _, value_end)) => format!("{}{}", &dict[..at], &dict[value_end..]),
+        None => dict.to_string(),
     }
 }
 
@@ -2934,5 +3032,51 @@ mod proof8_tests {
         let (applied, skipped) = form.import_xfdf(xfdf);
         assert_eq!(applied, 1, "skipped: {skipped:?}");
         assert_eq!(value(&form, "note"), FieldValue::Text("a</value>b".into()));
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    #[test]
+    fn proof17_off_and_empty_choice_are_empty() {
+        assert!(FieldValue::Button(Some("Off".into())).is_empty());
+        assert!(FieldValue::Button(Some("off".into())).is_empty());
+        assert!(FieldValue::Button(Some(String::new())).is_empty());
+        assert!(FieldValue::Choice(vec![String::new()]).is_empty());
+        assert!(!FieldValue::Choice(vec![String::new(), "red".into()]).is_empty());
+        assert!(!FieldValue::Button(Some("Yes".into())).is_empty());
+    }
+    #[test]
+    fn proof17_set_choice_rejects_duplicates() {
+        let base = parse_form(&crate::sample::compressed_sample_pdf()).unwrap();
+        let mut field = base.fields[0].clone();
+        field.name = "color".into();
+        field.kind = FieldKind::Choice;
+        field.options = vec!["red".into(), "green".into()];
+        field.editable_choice = false;
+        field.read_only = false;
+        field.value = FieldValue::Empty;
+        let mut form = Form {
+            fields: vec![field],
+            has_xfa: false,
+            need_appearances: false,
+        };
+        assert!(form.set_choice("color", &["red", "red"]).is_err());
+        assert_eq!(form.field("color").unwrap().value, FieldValue::Empty);
+        assert!(form.set_choice("color", &["red", "green"]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_dict_value_not_spoofed_by_string() {
+        let dict = "<< /TU (x /T (evil)) /T (real) /FT /Tx >>";
+        assert_eq!(dict_value(dict, "T"), Some("(real)"));
+        assert_eq!(dict_value(dict, "FT"), Some("/Tx"));
+        let dict2 = "<< /TU (x /FT /Btn) /FT /Tx >>";
+        assert_eq!(dict_value(dict2, "FT"), Some("/Tx"));
     }
 }

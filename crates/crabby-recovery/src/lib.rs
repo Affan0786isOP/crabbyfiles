@@ -526,6 +526,18 @@ pub fn now_unix() -> i64 {
 /// data (labels, root= values, provider details) must not be
 /// able to inject terminal escape sequences or fake lines into
 /// a report a human or agent reads.
+pub(crate) fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 pub fn sanitize_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -533,12 +545,7 @@ pub fn sanitize_text(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control()
-                || matches!(c,
-                    '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
-            {
+            c if c.is_control() || is_format_char(c) => {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32))
             }
             c => out.push(c),
@@ -667,7 +674,36 @@ fn read_kernel_text(path: &Path, cap: u64) -> std::io::Result<String> {
 /// top-level string. A `"comments"` buried in a nested object, a
 /// string value, or a malformed document proves nothing about a
 /// snapshot, so it must not verify one.
+/// Presence-aware field state: a present-but-non-string field
+/// is not the same evidence as an absent one (a `created`
+/// number/null/object cannot agree with a directory date).
+enum JsonField {
+    Malformed,
+    Absent,
+    NonString,
+    Str(String),
+}
+
 pub fn json_string_field(json: &str, key: &str) -> Option<String> {
+    match json_field(json, key) {
+        JsonField::Str(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn json_field(json: &str, key: &str) -> JsonField {
+    match json_field_inner(json, key) {
+        None => JsonField::Malformed,
+        Some(None) => JsonField::Absent,
+        Some(Some(None)) => JsonField::NonString,
+        Some(Some(Some(v))) => JsonField::Str(v),
+    }
+}
+
+/// `None` = malformed document, `Some(None)` = key absent,
+/// `Some(Some(None))` = present but not a string,
+/// `Some(Some(Some(v)))` = present string value.
+fn json_field_inner(json: &str, key: &str) -> Option<Option<Option<String>>> {
     struct P<'a> {
         b: &'a [u8],
         i: usize,
@@ -891,7 +927,7 @@ pub fn json_string_field(json: &str, key: &str) -> Option<String> {
     };
     p.eat(b'{')?;
     let mut seen: Vec<String> = Vec::new();
-    let mut found: Option<String> = None;
+    let mut found: Option<Option<String>> = None;
     if p.eat(b'}').is_none() {
         loop {
             let k = p.string()?;
@@ -902,11 +938,9 @@ pub fn json_string_field(json: &str, key: &str) -> Option<String> {
             p.eat(b':')?;
             let v = p.value(0)?;
             if k == key {
-                found = v;
-                if found.is_none() {
-                    // Present but not a string: not a string field.
-                    // Still validate the rest of the document.
-                }
+                // Present (string or not): record which, and
+                // still validate the rest of the document.
+                found = Some(v);
             }
             if p.eat(b',').is_some() {
                 continue;
@@ -919,7 +953,7 @@ pub fn json_string_field(json: &str, key: &str) -> Option<String> {
     if p.i != p.b.len() {
         return None;
     }
-    found
+    Some(found)
 }
 
 /// Strict-enough XML field extraction for snapper `info.xml`:
@@ -1348,22 +1382,29 @@ fn timeshift_point(name: &str, info: &str, now: i64) -> Option<RestorePoint> {
     // json_string_field validates the whole document; a present
     // `created` must also agree with the directory date, so
     // metadata copied from another snapshot verifies nothing.
-    let created_field = json_string_field(info, "created");
+    let created_field = json_field(info, "created");
     let created_agrees = match &created_field {
-        None => true,
-        Some(c) => {
+        // Absent is the only non-string state that can agree:
+        // a present number/null/object/array/bool (or a
+        // malformed document) proves nothing about this
+        // snapshot's date.
+        JsonField::Absent => true,
+        JsonField::Str(c) => {
             let c = c.trim();
             c == name.replace('_', " ")
                 || (c.len() <= 19
+                    && !c.is_empty()
+                    && !(c.len() > 1 && c.starts_with('0'))
                     && c.bytes().all(|b| b.is_ascii_digit())
                     && c.parse::<i64>().map(|t| t == created).unwrap_or(false))
         }
+        JsonField::NonString | JsonField::Malformed => false,
     };
     // Present-but-empty fields prove nothing: {"comments":""}
     // is a planted shell, not metadata.
     let nonempty = |k: &str| json_string_field(info, k).is_some_and(|v| !v.trim().is_empty());
-    let metadata_ok =
-        created_agrees && (nonempty("comments") || nonempty("tags") || created_field.is_some());
+    let metadata_ok = created_agrees
+        && (nonempty("comments") || nonempty("tags") || matches!(created_field, JsonField::Str(_)));
     let verified = metadata_ok && sane_point_time(created, now);
     Some(RestorePoint {
         id: format!("timeshift:{name}"),
@@ -1428,13 +1469,27 @@ fn snapper_point(num: &str, info: &str, now: i64) -> Option<RestorePoint> {
         "pre" | "post" => SnapshotKind::PreUpdate,
         _ => SnapshotKind::Unknown,
     };
+    // A present <num> must name this directory: metadata
+    // copied from another snapshot (or a duplicate/empty/
+    // non-canonical num) verifies nothing. Absent keeps the
+    // historical behaviour.
+    let num_agrees = match xml_direct_child_field(inner, "num") {
+        Some(v) => v == num,
+        None => !inner.match_indices("<num").any(|(i, _)| {
+            matches!(
+                inner.as_bytes().get(i + 4),
+                Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+            )
+        }),
+    };
     let created = parse_snapper_date(&date_label);
     let info_t = info.trim();
     let info_t = info_t
         .strip_prefix("<?xml")
         .and_then(|r| r.split_once("?>").map(|(_, rest)| rest.trim()))
         .unwrap_or(info_t);
-    let verified = info_t.starts_with("<snapshot>")
+    let verified = num_agrees
+        && info_t.starts_with("<snapshot>")
         && info_t.ends_with("</snapshot>")
         && matches!(typ.as_str(), "single" | "pre" | "post")
         && created.map(|t| sane_point_time(t, now)).unwrap_or(false);
@@ -2014,6 +2069,14 @@ impl CreatePlan {
     }
 }
 
+/// Control or invisible format characters (bidi controls,
+/// zero-width, soft hyphen, word joiner, BOM, ...): the same
+/// set `sanitize_text` escapes. A label carrying them does not
+/// display as the identity it claims.
+fn has_format_or_control(c: char) -> bool {
+    c.is_control() || is_format_char(c)
+}
+
 pub fn validate_label(label: &str) -> Result<String, String> {
     let label = label.trim();
     if label.is_empty() {
@@ -2022,11 +2085,7 @@ pub fn validate_label(label: &str) -> Result<String, String> {
     if label.chars().count() > 80 {
         return Err("Label must be 80 characters or fewer.".into());
     }
-    if label.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2028}' | '\u{2029}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-    }) {
+    if label.chars().any(has_format_or_control) {
         return Err("Label must not contain control characters.".into());
     }
     // The label lands in a command preview a user may paste into
@@ -2249,9 +2308,9 @@ pub fn plan_recovery_drive(candidate: &DriveCandidate) -> RecoveryDrivePlan {
         blockers
             .push("Target has no label; refusing to plan against an unidentified device.".into());
     }
-    if candidate.label.chars().count() > 128 || candidate.label.chars().any(|c| c.is_control()) {
+    if candidate.label.chars().count() > 128 || candidate.label.chars().any(has_format_or_control) {
         blockers.push(
-            "Target label is oversized or contains control characters; refusing to plan against an unidentified device."
+            "Target label is oversized or contains control/format characters; refusing to plan against an unidentified device."
                 .into(),
         );
     }
@@ -4503,5 +4562,104 @@ mod hostile_audit_tests {
         assert!(v.to_string().starts_with("[[["));
         // Avoid recursive drop of the deep value in the test.
         std::mem::forget(v);
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_snapper_num_must_agree_with_directory() {
+        let now = 1_800_000_000;
+        let mk = |num_field: &str| {
+            format!(
+                "<snapshot>{num_field}<type>single</type><date>2026-12-14 09:30:00</date></snapshot>"
+            )
+        };
+        // Matching or absent <num> keeps existing behaviour.
+        assert!(
+            snapper_point("3", &mk("<num>3</num>"), now)
+                .unwrap()
+                .verified
+        );
+        assert!(snapper_point("3", &mk(""), now).unwrap().verified);
+        // Metadata copied from another snapshot, a duplicate or
+        // non-canonical/empty num: identity unproven.
+        for bad in [
+            "<num>4</num>",
+            "<num>3</num><num>3</num>",
+            "<num>03</num>",
+            "<num></num>",
+            "<num/>",
+            "<num>three</num>",
+        ] {
+            assert!(
+                !snapper_point("3", &mk(bad), now).unwrap().verified,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof49_timeshift_created_present_non_string_unverified() {
+        let now = 1_800_000_000;
+        let name = "2026-12-14_09-30-00";
+        let epoch = parse_timeshift_dir_name(name).unwrap();
+        // Agreeing string forms verify.
+        for good in [
+            format!("{{\"comments\":\"x\",\"created\":\"2026-12-14 09-30-00\"}}"),
+            format!("{{\"comments\":\"x\",\"created\":\"{epoch}\"}}"),
+        ] {
+            assert!(
+                timeshift_point(name, &good, now).unwrap().verified,
+                "{good}"
+            );
+        }
+        // A present-but-non-string created is not "absent": it
+        // cannot agree with the directory date, so a comments
+        // field alone must not verify the point. A leading-zero
+        // epoch is non-canonical evidence too.
+        for bad in [
+            "{\"comments\":\"x\",\"created\":123}".to_string(),
+            "{\"comments\":\"x\",\"created\":null}".to_string(),
+            "{\"comments\":\"x\",\"created\":{}}".to_string(),
+            "{\"comments\":\"x\",\"created\":[]}".to_string(),
+            "{\"comments\":\"x\",\"created\":true}".to_string(),
+            format!("{{\"comments\":\"x\",\"created\":\"0{epoch}\"}}"),
+        ] {
+            assert!(!timeshift_point(name, &bad, now).unwrap().verified, "{bad}");
+        }
+    }
+
+    #[test]
+    fn proof49_label_and_drive_format_chars_refused() {
+        for bad in [
+            "a\u{ad}b",
+            "a\u{34f}b",
+            "a\u{61c}b",
+            "a\u{180e}b",
+            "a\u{2060}b",
+            "a\u{206a}b",
+        ] {
+            assert!(validate_label(bad).is_err(), "{bad:?}");
+            let plan = plan_recovery_drive(&DriveCandidate {
+                label: bad.to_string(),
+                size_bytes: RECOVERY_DRIVE_MIN_BYTES,
+                removable: true,
+                is_system_disk: false,
+                filesystem: "FAT32".into(),
+            });
+            assert!(!plan.ready, "{bad:?}");
+        }
+        // Bidi override in a drive label is not a plain identity.
+        let plan = plan_recovery_drive(&DriveCandidate {
+            label: "USB\u{202e}gpj".into(),
+            size_bytes: RECOVERY_DRIVE_MIN_BYTES,
+            removable: true,
+            is_system_disk: false,
+            filesystem: "FAT32".into(),
+        });
+        assert!(!plan.ready);
     }
 }

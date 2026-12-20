@@ -2168,7 +2168,10 @@ mod tests {
         assert!(report.text.contains("crabbyfiles (pid 4242)"));
         assert!(!report.text.contains("secret-token-xyz"));
         assert!(!report.text.contains("command line:"));
-        assert!(api.audit().is_empty(), "redacted report is an ordinary read");
+        assert!(
+            api.audit().is_empty(),
+            "redacted report is an ordinary read"
+        );
         // Unredacted without the cmdline grant: refused, audited.
         assert!(api.process_report(4242, true, now).is_err());
         assert_eq!(api.audit().len(), 1);

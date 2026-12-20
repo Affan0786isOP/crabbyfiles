@@ -30,15 +30,16 @@ pub struct NetshProfile {
     pub default_outbound: Option<Action>,
 }
 
-fn policy_action(word: &str) -> Option<Action> {
-    let w = word.trim().to_ascii_lowercase();
-    if w.starts_with("block") {
-        Some(Action::Block)
-    } else if w.starts_with("allow") {
-        Some(Action::Allow)
-    } else {
-        None
-    }
+/// Exact netsh policy token -> (is_inbound, action). Lookalikes
+/// (`AllowInboundEvil`) are not policy tokens.
+fn policy_token(word: &str) -> Option<(bool, Action)> {
+    Some(match word.trim() {
+        "BlockInbound" | "BlockInboundAlways" => (true, Action::Block),
+        "AllowInbound" => (true, Action::Allow),
+        "BlockOutbound" => (false, Action::Block),
+        "AllowOutbound" => (false, Action::Allow),
+        _ => return None,
+    })
 }
 
 /// Parse `netsh advfirewall show allprofiles`:
@@ -59,6 +60,14 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
         return Vec::new();
     }
     let mut out: Vec<NetshProfile> = Vec::new();
+    let mut seen_headings: Vec<String> = Vec::new();
+    // Inside a duplicated section: its fields are ignored whole, so
+    // a repeated Public section cannot flip the real OFF to ON.
+    let mut in_duplicate = false;
+    // First State/Policy line per profile wins even when malformed
+    // or conflicting (value stays unknown, later lines are spoofs).
+    let mut state_seen: Vec<usize> = Vec::new();
+    let mut policy_seen: Vec<usize> = Vec::new();
     for line in text.lines() {
         if line.len() > MAX_BACKEND_LINE_BYTES {
             continue;
@@ -66,15 +75,25 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
         let line = line.trim();
         let lower = line.to_ascii_lowercase();
         if lower.ends_with("profile settings:") {
-            let profile = if lower.starts_with("public") {
-                Profile::Public
-            } else if lower.starts_with("private") || lower.starts_with("domain") {
+            // Exact headings only: a lookalike ("PublicEvil ...") or
+            // unknown section must not mint a profile verdict.
+            let profile = match lower.as_str() {
+                "public profile settings:" => Profile::Public,
                 // Domain is the managed variant of Private for our model.
-                Profile::Home
-            } else {
-                Profile::All
+                "private profile settings:" | "domain profile settings:" => Profile::Home,
+                _ => {
+                    in_duplicate = true;
+                    continue;
+                }
             };
+            if seen_headings.iter().any(|h| h == &lower) {
+                in_duplicate = true;
+                continue;
+            }
+            seen_headings.push(lower.clone());
+            in_duplicate = false;
             if out.len() >= 64 {
+                in_duplicate = true;
                 continue;
             }
             out.push(NetshProfile {
@@ -85,34 +104,70 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
             });
             continue;
         }
-        let Some(cur) = out.last_mut() else { continue };
-        if let Some(rest) = line.strip_prefix("State") {
-            // First State wins: a duplicated section tail must not
-            // flip OFF to ON after the real line.
-            if cur.state_on.is_some() {
+        if in_duplicate || out.is_empty() {
+            continue;
+        }
+        let idx = out.len() - 1;
+        let cur = &mut out[idx];
+        // Exact label: `StateON`/`StateEvil ON` are not the field.
+        if let Some(rest) = line
+            .strip_prefix("State")
+            .filter(|r| r.starts_with(|c: char| c.is_whitespace()))
+        {
+            if state_seen.contains(&idx) {
                 continue;
             }
+            state_seen.push(idx);
             let v = rest.trim();
             if v.eq_ignore_ascii_case("ON") {
                 cur.state_on = Some(true);
             } else if v.eq_ignore_ascii_case("OFF") {
                 cur.state_on = Some(false);
             }
-        } else if let Some(rest) = line.strip_prefix("Firewall Policy") {
-            if cur.default_inbound.is_some() || cur.default_outbound.is_some() {
+        } else if let Some(rest) = line
+            .strip_prefix("Firewall Policy")
+            .filter(|r| r.starts_with(|c: char| c.is_whitespace()))
+        {
+            if policy_seen.contains(&idx) {
                 continue;
             }
-            // "BlockInbound,AllowOutbound"
+            policy_seen.push(idx);
+            // "BlockInbound,AllowOutbound": exact tokens only, and a
+            // direction named twice with different actions is
+            // conflicting evidence (unknown), never last-wins.
+            let (mut inbound, mut outbound) = (None, None);
+            let (mut inbound_conflict, mut outbound_conflict) = (false, false);
+            let mut unknown_token = false;
             for part in rest.trim().split(',') {
-                let part = part.trim();
-                if part.to_ascii_lowercase().ends_with("inbound")
-                    || part.eq_ignore_ascii_case("BlockInboundAlways")
-                {
-                    cur.default_inbound = policy_action(part);
-                } else if part.to_ascii_lowercase().ends_with("outbound") {
-                    cur.default_outbound = policy_action(part);
+                match policy_token(part) {
+                    Some((true, a)) => {
+                        if inbound.is_some_and(|x| x != a) {
+                            inbound_conflict = true;
+                        }
+                        inbound = Some(a);
+                    }
+                    Some((false, a)) => {
+                        if outbound.is_some_and(|x| x != a) {
+                            outbound_conflict = true;
+                        }
+                        outbound = Some(a);
+                    }
+                    // An unknown/empty token is conflicting
+                    // evidence; the recognised half must not
+                    // survive as a clean policy verdict.
+                    None => unknown_token = true,
                 }
             }
+            cur.default_inbound = if inbound_conflict || unknown_token {
+                None
+            } else {
+                inbound
+            };
+            cur.default_outbound = if outbound_conflict || unknown_token {
+                None
+            } else {
+                outbound
+            };
         }
     }
     out
@@ -167,7 +222,7 @@ pub fn parse_netsh_rules(text: &str) -> Vec<Rule> {
 /// Build a snapshot from netsh profile + rule text. Pure.
 pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Snapshot {
     let profiles = parse_netsh_profiles(profiles_text);
-    let rules = rules_text.map(parse_netsh_rules).unwrap_or_default();
+    let mut rules = rules_text.map(parse_netsh_rules).unwrap_or_default();
     let any_on = profiles.iter().any(|p| p.state_on == Some(true));
     let all_known_off = !profiles.is_empty() && profiles.iter().all(|p| p.state_on == Some(false));
     let enabled = if any_on {
@@ -177,6 +232,13 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
     } else {
         None
     };
+    // Rules in a firewall that is off (or whose state is
+    // unknown) are configured, not in effect.
+    if enabled != Some(true) {
+        for r in &mut rules {
+            r.enabled = false;
+        }
+    }
     let current = profiles
         .iter()
         .find(|p| p.state_on == Some(true))
@@ -244,24 +306,66 @@ pub fn parse_socketfilterfw_state(text: &str) -> Option<bool> {
         return None;
     }
     let lower = text.to_ascii_lowercase();
-    // Exact state token: substring matching reads "State = 10" as
-    // state 1 (enabled). An unrecognised state is unknown, never
-    // guessed from the prose around it.
-    if let Some(rest) = lower.split("state =").nth(1) {
-        let token: String = rest
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        return match token.as_str() {
-            "1" | "2" => Some(true),
-            "0" => Some(false),
-            _ => None,
-        };
+    // Prose verdict, word-bounded (`enabledx` is not enabled).
+    let prose = |phrase: &str| {
+        lower.match_indices(phrase).any(|(i, _)| {
+            // Word-bounded on both sides: "xfirewall is enabled"
+            // is not the tool's verdict line.
+            lower[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphabetic())
+                && lower[i + phrase.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphabetic())
+        })
+    };
+    let prose_on = prose("firewall is enabled");
+    let prose_off = prose("firewall is disabled");
+    if prose_on && prose_off {
+        return None; // conflicting evidence
     }
-    if lower.contains("firewall is enabled") {
+    // Exact state tokens: substring matching reads "State = 10" as
+    // state 1, and "State = 1abc" is not state 1 either. Every
+    // occurrence must agree; an unrecognised state is unknown,
+    // never guessed from the prose around it.
+    let mut state: Option<Option<bool>> = None;
+    for (at, _) in lower.match_indices("state =") {
+        let rest = lower[at + "state =".len()..].trim_start();
+        let token: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        // Strict terminator: "State = 1.5" / "1,000" are not
+        // state 1; only whitespace, ')' or end may follow.
+        let boundary_ok = rest[token.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == ')');
+        let value = if !boundary_ok {
+            None
+        } else {
+            match token.as_str() {
+                "1" | "2" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            }
+        };
+        match state {
+            None => state = Some(value),
+            Some(prev) if prev != value => return None,
+            _ => {}
+        }
+    }
+    if let Some(value) = state {
+        // Prose contradicting the state token is conflicting
+        // evidence: unknown, not whichever we read first.
+        if (prose_on && value == Some(false)) || (prose_off && value == Some(true)) {
+            return None;
+        }
+        return value;
+    }
+    if prose_on {
         Some(true)
-    } else if lower.contains("firewall is disabled") {
+    } else if prose_off {
         Some(false)
     } else {
         None
@@ -292,21 +396,41 @@ pub fn parse_socketfilterfw_apps(text: &str) -> Vec<Rule> {
         }
         let line = line.trim();
         if let Some((num, rest)) = line.split_once(':') {
-            if num.trim().parse::<u32>().is_ok() && rest.trim().starts_with('/') {
-                pending_app = Some(rest.trim().to_string());
+            // Strict numbering: "+2" / "03" are not list rows.
+            let num = num.trim();
+            let strict_num = !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && !(num.len() > 1 && num.starts_with('0'))
+                && num.parse::<u32>().is_ok_and(|n| n > 0);
+            if strict_num && rest.trim().starts_with('/') {
+                let app = rest.trim();
+                // Control/format chars in a path can disguise
+                // which app a rule belongs to; such a row is
+                // skipped, as is a path with no app name.
+                let name = app.rsplit('/').next().unwrap_or("");
+                pending_app = if name.is_empty()
+                    || app.chars().any(|c| c.is_control())
+                    || crate::has_identity_format_char(app)
+                {
+                    None
+                } else {
+                    Some(app.to_string())
+                };
                 continue;
             }
         }
         let lower = line.to_ascii_lowercase();
         if lower.contains("incoming connections") {
             if let Some(app) = pending_app.take() {
-                // Unknown verdicts are skipped, never defaulted to Allow.
-                let action = if lower.contains("block") {
-                    Action::Block
-                } else if lower.contains("allow") {
-                    Action::Allow
-                } else {
-                    continue;
+                // Exact verdict phrase only: substring matching
+                // read `Disallow`/`Not allowed` as Allow. Unknown
+                // or negated verdicts are skipped, never guessed.
+                // Exact parenthesised verdict only: doubled or
+                // missing parens are not the tool's verdict line.
+                let action = match lower.trim() {
+                    "( block incoming connections )" => Action::Block,
+                    "( allow incoming connections )" => Action::Allow,
+                    _ => continue,
                 };
                 let name = app.rsplit('/').next().unwrap_or(&app).to_string();
                 let dup = app_counts.get(&app).copied().unwrap_or(0);
@@ -343,25 +467,38 @@ pub fn parse_pfctl_info(text: &str) -> Option<bool> {
     if text.len() > MAX_BACKEND_TEXT_BYTES {
         return None;
     }
+    let mut verdict: Option<Option<bool>> = None;
     for line in text.lines() {
         if line.len() > MAX_BACKEND_LINE_BYTES {
             continue;
         }
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("Status:") {
-            // First Status line decides; a later spoofed line must
-            // not override a disabled/garbage first verdict.
+            // Word-bounded verdict (`EnabledEvil` is unknown), and
+            // a second Status line must agree with the first: a
+            // spoofed tail cannot flip a disabled verdict, and
+            // conflicting lines are unknown rather than first-wins.
             let rest = rest.trim().to_ascii_lowercase();
-            if rest.starts_with("enabled") {
-                return Some(true);
+            let word = |w: &str| {
+                rest.strip_prefix(w).is_some_and(|tail| {
+                    tail.chars().next().is_none_or(|c| !c.is_ascii_alphabetic())
+                })
+            };
+            let value = if word("enabled") {
+                Some(true)
+            } else if word("disabled") {
+                Some(false)
+            } else {
+                None
+            };
+            match verdict {
+                None => verdict = Some(value),
+                Some(prev) if prev != value => return None,
+                _ => {}
             }
-            if rest.starts_with("disabled") {
-                return Some(false);
-            }
-            return None;
         }
     }
-    None
+    verdict.flatten()
 }
 
 /// Build a macOS snapshot from whatever could be read. Pure; the
@@ -381,13 +518,35 @@ pub fn snapshot_from_macos(
         (None, Some(p)) => Some(p),
         (None, None) => None,
     };
+    let mut pf_available = false;
     let mut rules = listapps.map(parse_socketfilterfw_apps).unwrap_or_default();
-    if let Some(text) = pf_rules {
-        rules.extend(parse_pf_rules(text).rules);
+    // Rules from a layer that is off (or whose state is unknown)
+    // are configured, not in effect — same rule as inactive ufw.
+    if app_fw != Some(true) {
+        for r in &mut rules {
+            r.enabled = false;
+        }
     }
-    let available = global_state.is_some() || pf_info.is_some() || pf_rules.is_some();
+    if let Some(text) = pf_rules {
+        let pf = parse_pf_rules(text);
+        // pf parser warnings (partial/oversized/not-represented)
+        // are part of the verdict; dropping them presented a
+        // partial pf ruleset as complete.
+        pf_available = pf.status.available;
+        warnings.extend(pf.warnings);
+        let mut pf_rules_parsed = pf.rules;
+        if pf_on != Some(true) {
+            for r in &mut pf_rules_parsed {
+                r.enabled = false;
+            }
+        }
+        rules.extend(pf_rules_parsed);
+    }
+    // Available only on parsed evidence: supplied-but-ununderstood
+    // text is unavailable, not a readable-looking snapshot.
+    let available = app_fw.is_some() || pf_on.is_some() || pf_available;
     if !available && warnings.is_empty() {
-        warnings.push("Neither socketfilterfw nor pfctl could be read".into());
+        warnings.push("Neither socketfilterfw nor pfctl could be understood".into());
     }
     let detail = format!(
         "macOS Application Firewall {} / pf {} via socketfilterfw+pfctl (unverified on hardware)",
@@ -753,5 +912,184 @@ ALF: total number of apps = 2
         assert_eq!(parse_socketfilterfw_state("(State = 10)"), None);
         assert_eq!(parse_socketfilterfw_state("(State = 20)"), None);
         assert_eq!(parse_socketfilterfw_state("(State = 01)"), None);
+    }
+    #[test]
+    fn proof16_netsh_duplicate_profile_and_exact_labels() {
+        // A repeated Public section must not flip OFF to ON.
+        let dup = "Public Profile Settings:\nState OFF\nFirewall Policy BlockInbound,AllowOutbound\nPublic Profile Settings:\nState ON\nFirewall Policy AllowInbound,AllowOutbound\n";
+        let profiles = parse_netsh_profiles(dup);
+        assert_eq!(profiles.len(), 1, "{profiles:?}");
+        assert_eq!(profiles[0].state_on, Some(false));
+        assert_eq!(snapshot_from_netsh(dup, None).status.enabled, Some(false));
+        // Lookalike labels / policy tokens are not the real fields.
+        let evil = "Public Profile Settings:\nStateON\nStateEvil ON\nFirewall PolicyEvil AllowInbound,AllowOutbound\nFirewall Policy AllowInboundEvil,BlockOutboundEvil\n";
+        let p = parse_netsh_profiles(evil);
+        assert_eq!(p[0].state_on, None, "{p:?}");
+        assert_eq!(p[0].default_inbound, None);
+        assert_eq!(p[0].default_outbound, None);
+        // Conflicting directions in one policy line: unknown, not last-wins.
+        let conflict = "Public Profile Settings:\nState ON\nFirewall Policy BlockInbound,AllowInbound,AllowOutbound,BlockOutbound\n";
+        let p = parse_netsh_profiles(conflict);
+        assert_eq!(p[0].default_inbound, None, "{p:?}");
+        assert_eq!(p[0].default_outbound, None);
+    }
+
+    #[test]
+    fn proof16_macos_conflicting_state_evidence_is_unknown() {
+        assert_eq!(
+            parse_socketfilterfw_state("Firewall is enabled. Firewall is disabled."),
+            None
+        );
+        assert_eq!(
+            parse_socketfilterfw_state("Firewall is disabled. (State = 1)"),
+            None
+        );
+        assert_eq!(
+            parse_socketfilterfw_state("Firewall is enabled. (State = 0)"),
+            None
+        );
+        assert_eq!(parse_socketfilterfw_state("(State = 1) (State = 0)"), None);
+        assert_eq!(parse_socketfilterfw_state("(State = 1abc)"), None);
+        assert_eq!(parse_socketfilterfw_state("Firewall is enabledx"), None);
+        assert_eq!(parse_pfctl_info("Status: EnabledEvil"), None);
+        assert_eq!(parse_pfctl_info("Status: DisabledEvil"), None);
+        assert_eq!(parse_pfctl_info("Status: Disabled\nStatus: Enabled"), None);
+        // A verdict naming both actions, and a bidi/control app path, are skipped.
+        let apps = "1 :  /Applications/A.app\n     ( Allow and Block incoming connections )\n2 :  /Applications/B\u{202e}gpj.app\n     ( Allow incoming connections )\n3 :  /Applications/C.app\n     ( Block incoming connections )\n";
+        let rules = parse_socketfilterfw_apps(apps);
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        assert_eq!(rules[0].name, "C.app");
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_socketfilterfw_disallow_is_never_allow() {
+        let apps = "1 :  /Applications/A.app\n     ( Disallow incoming connections )\n2 :  /Applications/B.app\n     ( Not allowed incoming connections )\n3 :  /Applications/C.app\n     ( Allow incoming connections )\n";
+        let rules = parse_socketfilterfw_apps(apps);
+        assert!(
+            rules.iter().all(|r| r.name == "C.app"),
+            "negated verdicts must not become Allow rules: {rules:?}"
+        );
+        assert_eq!(rules.len(), 1);
+    }
+
+    #[test]
+    fn proof29_macos_snapshot_keeps_pf_warnings_and_disabled_layer_rules_off() {
+        let long = "x".repeat(crate::MAX_BACKEND_LINE_BYTES + 10);
+        let pf = format!("pass in proto tcp from any to any port 22\n{long}\n");
+        let snap = snapshot_from_macos(
+            Some("Firewall is disabled. (State = 0)"),
+            Some("1 :  /Applications/A.app\n     ( Allow incoming connections )\n"),
+            Some(&pf),
+            Some("Status: Disabled"),
+            vec![],
+        );
+        assert_eq!(snap.status.enabled, Some(false));
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("pf")),
+            "pf parser warnings must survive: {:?}",
+            snap.warnings
+        );
+        assert!(
+            snap.rules.iter().all(|r| !r.enabled),
+            "rules from disabled layers are not in effect: {:?}",
+            snap.rules
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof58_tests {
+    use super::*;
+
+    #[test]
+    fn proof58_netsh_lookalike_profile_heading_not_a_profile() {
+        // Only the exact Domain/Private/Public headings are netsh
+        // profiles; a lookalike heading must not mint an ON verdict.
+        for text in [
+            "PublicEvil Profile Settings:\nState ON\n",
+            "Foo Profile Settings:\nState ON\n",
+            "Privatex Profile Settings:\nState ON\n",
+        ] {
+            assert!(parse_netsh_profiles(text).is_empty(), "{text:?}");
+            assert!(!snapshot_from_netsh(text, None).status.available);
+        }
+    }
+
+    #[test]
+    fn proof58_macos_garbage_sources_not_available() {
+        // Sources that were supplied but understood by no parser are
+        // unavailable, never a readable-looking snapshot.
+        let snap = snapshot_from_macos(
+            Some("total garbage"),
+            None,
+            Some("also garbage\n"),
+            Some("nonsense"),
+            vec![],
+        );
+        assert!(!snap.status.available, "{:?}", snap.status);
+        assert_eq!(snap.status.enabled, None);
+        assert!(!snap.warnings.is_empty(), "{:?}", snap.warnings);
+    }
+}
+
+#[cfg(test)]
+mod proof74_tests {
+    use super::*;
+
+    #[test]
+    fn proof74_netsh_policy_unknown_token_and_duplicate_heading() {
+        // An unknown policy token is conflicting evidence: the
+        // recognised half must not survive as a clean verdict.
+        let p = parse_netsh_profiles(
+            "Public Profile Settings:\nState ON\nFirewall Policy BlockInbound,Evil,AllowOutbound\n",
+        );
+        assert_eq!(p[0].default_inbound, None, "{p:?}");
+        assert_eq!(p[0].default_outbound, None, "{p:?}");
+        // A repeated heading still cannot flip the first verdict.
+        let dup = "Private Profile Settings:\nState OFF\nPrivate Profile Settings:\nState ON\n";
+        let profiles = parse_netsh_profiles(dup);
+        assert_eq!(profiles.len(), 1, "{profiles:?}");
+        assert_eq!(profiles[0].state_on, Some(false));
+    }
+
+    #[test]
+    fn proof74_netsh_rules_not_enabled_when_profiles_off() {
+        let snap = snapshot_from_netsh(
+            "Public Profile Settings:\nState OFF\nPrivate Profile Settings:\nState OFF\n",
+            Some(
+                "Rule Name: Web\nEnabled: Yes\nDirection: In\nProfiles: Public\nAction: Allow\nProtocol: TCP\nLocalPort: 80\n",
+            ),
+        );
+        assert_eq!(snap.status.enabled, Some(false));
+        assert_eq!(snap.rules.len(), 1);
+        assert!(
+            !snap.rules[0].enabled,
+            "rule in an OFF firewall listed as in effect: {:?}",
+            snap.rules[0]
+        );
+    }
+
+    #[test]
+    fn proof74_socketfilterfw_state_boundaries_and_app_identity() {
+        // "State = 1.5" is not state 1, and a phrase glued to a
+        // preceding word is not the tool's verdict line.
+        assert_eq!(parse_socketfilterfw_state("(State = 1.5)"), None);
+        assert_eq!(parse_socketfilterfw_state("(State = 1,000)"), None);
+        assert_eq!(parse_socketfilterfw_state("xfirewall is enabled."), None);
+        assert_eq!(
+            parse_socketfilterfw_state("Firewall is enabled. (State = 1)"),
+            Some(true)
+        );
+        // Full identity-format set, strict numbering, exact
+        // parenthesised verdict, and a real app name.
+        let apps = "1 :  /Applications/A\u{200b}.app\n     ( Allow incoming connections )\n+2 :  /Applications/B.app\n     ( Allow incoming connections )\n03 :  /Applications/C.app\n     ( Allow incoming connections )\n4 :  /Applications/D.app\n     Allow incoming connections\n5 :  /\n     ( Allow incoming connections )\n6 :  /Applications/E.app\n     ( Block incoming connections )\n";
+        let rules = parse_socketfilterfw_apps(apps);
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        assert_eq!(rules[0].name, "E.app");
     }
 }

@@ -405,6 +405,12 @@ pub fn decode_qoi(bytes: &[u8]) -> Result<Canvas, String> {
     if i != body.len() {
         return Err("QOI stream has trailing ops after the last pixel".into());
     }
+    // A 3-channel stream promises opaque pixels; an RGBA op
+    // (or an index entry it seeded) smuggling alpha into it
+    // is a self-contradictory file, not a 4-channel one.
+    if channels_byte == 3 && pixels.iter().any(|px| px >> 24 != 0xff) {
+        return Err("QOI 3-channel stream contains non-opaque pixels".into());
+    }
     Canvas::from_pixels(width, height, pixels)
         .ok_or_else(|| "decoded QOI geometry is inconsistent".into())
 }
@@ -442,6 +448,13 @@ pub fn encode_tga(canvas: &Canvas) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// A TGA 2.0 footer is exactly 26 bytes ending in the
+/// `TRUEVISION-XFILE.\0` signature; 26 arbitrary trailing
+/// bytes are junk, not a footer.
+fn is_tga_footer(trailing: &[u8]) -> bool {
+    trailing.len() == 26 && &trailing[8..] == b"TRUEVISION-XFILE.\0"
+}
+
 /// Decode TGA types 2/3 (uncompressed) and 10/11 (RLE),
 /// 24/32bpp true-colour and 8bpp greyscale, honouring all
 /// four origin corners. Colour-mapped (1/9) and 16bpp
@@ -474,6 +487,24 @@ pub fn decode_tga(bytes: &[u8]) -> Result<Canvas, String> {
             ))
         }
     };
+    // Descriptor low nibble is the alpha-bit count and bits
+    // 6-7 are interleaving (unsupported): a 32bpp file
+    // claiming 0 alpha bits (or a 24bpp file claiming 8)
+    // would otherwise be silently reinterpreted.
+    let alpha_bits = descriptor & 0x0f;
+    let want_alpha_bits = if bpp == 32 { 8 } else { 0 };
+    if alpha_bits != want_alpha_bits || descriptor & 0xc0 != 0 {
+        return Err(format!(
+            "TGA descriptor {descriptor:#04x} disagrees with {bpp}bpp"
+        ));
+    }
+    // Colour-map spec must be zero when there is no colour
+    // map; nonzero values mean fields we would silently
+    // ignore. (x/y origin is placement metadata and is
+    // legitimately nonzero; it does not affect pixels.)
+    if bytes[3..8].iter().any(|&b| b != 0) {
+        return Err("TGA colour-map spec is nonzero without a colour map".into());
+    }
     let count = check_dims(width, height)?;
     let start = 18usize
         .checked_add(id_len)
@@ -495,9 +526,12 @@ pub fn decode_tga(bytes: &[u8]) -> Result<Canvas, String> {
         }
         // A TGA 2.0 footer (26 bytes) may follow; anything
         // else trailing is refused.
-        let trailing = data.len() - want;
-        if trailing != 0 && trailing != 26 {
-            return Err(format!("TGA has {trailing} unexpected trailing bytes"));
+        let trailing = &data[want..];
+        if !trailing.is_empty() && !is_tga_footer(trailing) {
+            return Err(format!(
+                "TGA has {} unexpected trailing bytes",
+                trailing.len()
+            ));
         }
         for chunk in data[..want].chunks_exact(bytes_per_px) {
             raw.push(read_px(chunk));
@@ -531,9 +565,12 @@ pub fn decode_tga(bytes: &[u8]) -> Result<Canvas, String> {
                 i += want;
             }
         }
-        let trailing = data.len() - i;
-        if trailing != 0 && trailing != 26 {
-            return Err(format!("TGA RLE stream has {trailing} trailing bytes"));
+        let trailing = &data[i..];
+        if !trailing.is_empty() && !is_tga_footer(trailing) {
+            return Err(format!(
+                "TGA RLE stream has {} trailing bytes",
+                trailing.len()
+            ));
         }
     }
     // Origin: bit 5 = top, bit 4 = right. Normalise to
@@ -555,26 +592,30 @@ pub fn decode_tga(bytes: &[u8]) -> Result<Canvas, String> {
 
 // ------------------------------------------------------------- Netpbm
 
-/// Encode as binary PPM (P6, maxval 255). Alpha is dropped
-/// (PPM has none); callers flatten first if that matters.
+/// Encode as binary PPM (P6, maxval 255). PPM has no
+/// alpha, so pixels are composited over white first: a
+/// fully transparent pixel (whose stored RGB is not a
+/// colour) exports white, never its hidden RGB, and a
+/// half-transparent red exports pink, not opaque red.
 pub fn encode_ppm(canvas: &Canvas) -> Result<Vec<u8>, String> {
     check_canvas(canvas)?;
     let mut out = format!("P6\n{} {}\n255\n", canvas.width, canvas.height).into_bytes();
     out.reserve(canvas.pixels.len() * 3);
     for &px in &canvas.pixels {
-        let (_, r, g, b) = channels(px);
+        let (_, r, g, b) = channels(crate::canvas::blend_over(0xffff_ffff, px));
         out.extend_from_slice(&[r, g, b]);
     }
     Ok(out)
 }
 
-/// Encode as binary PGM (P5) from Rec.601 luma.
+/// Encode as binary PGM (P5) from Rec.601 luma of the
+/// pixel composited over white (see [`encode_ppm`]).
 pub fn encode_pgm(canvas: &Canvas) -> Result<Vec<u8>, String> {
     check_canvas(canvas)?;
     let mut out = format!("P5\n{} {}\n255\n", canvas.width, canvas.height).into_bytes();
     out.reserve(canvas.pixels.len());
     for &px in &canvas.pixels {
-        let (_, r, g, b) = channels(px);
+        let (_, r, g, b) = channels(crate::canvas::blend_over(0xffff_ffff, px));
         out.push(((r as u32 * 299 + g as u32 * 587 + b as u32 * 114 + 500) / 1000) as u8);
     }
     Ok(out)
@@ -630,6 +671,14 @@ fn parse_netpbm_header(bytes: &[u8]) -> Result<NetpbmHeader<'_>, String> {
         return Err("not a Netpbm file (expected P1-P6)".into());
     }
     let kind = bytes[1];
+    // The magic number is a token of its own: `P612 1 ...`
+    // is not a P6 with width 12.
+    if bytes
+        .get(2)
+        .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'#')
+    {
+        return Err("Netpbm magic number is not followed by whitespace".into());
+    }
     let mut pos = 2usize;
     let (w_tok, p) = next_token(bytes, pos).ok_or("Netpbm header is missing width")?;
     pos = p;
@@ -698,6 +747,9 @@ pub fn decode_netpbm(bytes: &[u8]) -> Result<Canvas, String> {
             if header.rest.len() < want {
                 return Err("PBM raster is truncated".into());
             }
+            if header.rest.len() > want {
+                return Err("PBM raster has trailing bytes".into());
+            }
             for row in 0..header.height as usize {
                 for col in 0..header.width as usize {
                     let byte = header.rest[row * row_bytes + col / 8];
@@ -713,6 +765,9 @@ pub fn decode_netpbm(bytes: &[u8]) -> Result<Canvas, String> {
                 .ok_or("Netpbm size overflow")?;
             if header.rest.len() < want {
                 return Err("Netpbm binary raster is truncated".into());
+            }
+            if header.rest.len() > want {
+                return Err("Netpbm binary raster has trailing bytes".into());
             }
             if sample_bytes == 1 {
                 for &v in &header.rest[..want] {
@@ -751,6 +806,12 @@ pub fn decode_netpbm(bytes: &[u8]) -> Result<Canvas, String> {
                 } else {
                     scale_sample(v, header.maxval)
                 });
+            }
+            // Only whitespace/comments may follow the raster;
+            // extra samples or junk are a corrupt file, not
+            // a longer image we silently crop.
+            if next_token(header.rest, pos).is_some() {
+                return Err("Netpbm ASCII raster has trailing data".into());
             }
         }
     }
@@ -862,6 +923,10 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
     let mut meta = PngMetadata::default();
     let mut pos = 8usize;
     let mut seen_ihdr = false;
+    // Singleton chunks: a second pHYs/gAMA/... would
+    // silently overwrite the first, so the report could
+    // describe a different file than a strict reader sees.
+    let mut seen_singletons: Vec<&[u8]> = Vec::new();
     for _ in 0..MAX_PNG_CHUNKS {
         if pos + 8 > bytes.len() {
             return Err("PNG chunk header is truncated".into());
@@ -889,6 +954,18 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
         }
         let name = String::from_utf8_lossy(kind).into_owned();
         meta.chunks.push(name.clone());
+        if !seen_ihdr && kind != b"IHDR" {
+            return Err("PNG first chunk is not IHDR".into());
+        }
+        if matches!(
+            kind,
+            b"pHYs" | b"gAMA" | b"sRGB" | b"cHRM" | b"tIME" | b"iCCP" | b"eXIf" | b"PLTE"
+        ) {
+            if seen_singletons.contains(&kind) {
+                return Err(format!("PNG has a duplicate {name} chunk"));
+            }
+            seen_singletons.push(kind);
+        }
         match kind {
             b"IHDR" => {
                 if seen_ihdr || len != 13 {
@@ -899,20 +976,52 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 meta.height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
                 meta.bit_depth = data[8];
                 meta.color_type = data[9];
+                // IHDR field validity (PNG spec table 11.1):
+                // zero dimensions, illegal depth/type pairs,
+                // and nonzero compression/filter bytes are a
+                // corrupt file, not metadata to report.
+                let depth_ok = match meta.color_type {
+                    0 => matches!(meta.bit_depth, 1 | 2 | 4 | 8 | 16),
+                    2 | 4 | 6 => matches!(meta.bit_depth, 8 | 16),
+                    3 => matches!(meta.bit_depth, 1 | 2 | 4 | 8),
+                    _ => false,
+                };
+                if meta.width == 0
+                    || meta.height == 0
+                    || meta.width > 0x7fff_ffff
+                    || meta.height > 0x7fff_ffff
+                    || !depth_ok
+                    || data[10] != 0
+                    || data[11] != 0
+                    || data[12] > 1
+                {
+                    return Err("PNG IHDR fields are invalid".into());
+                }
                 meta.interlaced = data[12] == 1;
             }
             b"pHYs" if len == 9 => {
                 let ppux = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
                 let ppuy = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                if data[8] > 1 {
+                    return Err("PNG pHYs unit is not 0 or 1".into());
+                }
                 if data[8] == 1 && ppux > 0 && ppuy > 0 {
                     meta.dpi = Some((ppux as f32 * 0.0254, ppuy as f32 * 0.0254));
                 }
             }
             b"gAMA" if len == 4 => {
                 let raw = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                if raw == 0 {
+                    return Err("PNG gAMA gamma is zero".into());
+                }
                 meta.gamma = Some(raw as f32 / 100_000.0);
             }
-            b"sRGB" if len == 1 => meta.srgb_intent = Some(data[0]),
+            b"sRGB" if len == 1 => {
+                if data[0] > 3 {
+                    return Err("PNG sRGB rendering intent is outside 0..=3".into());
+                }
+                meta.srgb_intent = Some(data[0]);
+            }
             b"cHRM" if len == 32 => {
                 let mut pts = [(0f32, 0f32); 4];
                 for (i, pt) in pts.iter_mut().enumerate() {
@@ -933,6 +1042,14 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 meta.chromaticities = Some(pts);
             }
             b"tIME" if len == 7 => {
+                if !(1..=12).contains(&data[2])
+                    || !(1..=31).contains(&data[3])
+                    || data[4] > 23
+                    || data[5] > 59
+                    || data[6] > 60
+                {
+                    return Err("PNG tIME fields are out of range".into());
+                }
                 meta.modified = Some((
                     u16::from_be_bytes([data[0], data[1]]),
                     data[2],
@@ -992,7 +1109,16 @@ pub fn parse_png_metadata(bytes: &[u8]) -> Result<PngMetadata, String> {
                 if !seen_ihdr {
                     return Err("PNG has no IHDR".into());
                 }
+                if len != 0 {
+                    return Err("PNG IEND chunk is not empty".into());
+                }
+                if data_end + 4 != bytes.len() {
+                    return Err("PNG has trailing bytes after IEND".into());
+                }
                 return Ok(meta);
+            }
+            b"pHYs" | b"gAMA" | b"sRGB" | b"cHRM" | b"tIME" => {
+                return Err(format!("PNG {name} chunk has the wrong length"));
             }
             _ => {}
         }

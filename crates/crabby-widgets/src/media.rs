@@ -42,6 +42,25 @@ const MAX_TRACK_MICROS: i64 = 7 * 86_400 * 1_000_000;
 /// Strip control/bidi characters, collapse whitespace, cap.
 /// (Same rules as weather text; duplicated so each provider
 /// module stands alone.)
+/// Invisible/format characters that can split, pad or
+/// reorder displayed metadata without changing its look.
+pub(crate) fn is_format_spoof(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{034f}'
+                | '\u{180e}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
+                | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{fffc}'
+                | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{2028}' | '\u{2029}'
+                | '\u{206a}'..='\u{206f}' | '\u{2800}'
+                | '\u{180b}'..='\u{180d}' | '\u{180f}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        )
+}
+
 pub fn sanitize_media_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut out_chars = 0usize;
@@ -53,16 +72,12 @@ pub fn sanitize_media_text(text: &str, max_chars: usize) -> String {
         .chars()
         .take(max_chars.saturating_mul(4).saturating_add(64))
     {
-        let bidi = matches!(
-            c,
-            '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{061c}'
-                | '\u{feff}'
-        );
-        if c.is_control() || bidi || c.is_whitespace() {
+        if is_format_spoof(c) && !c.is_control() {
+            // Invisible format payload is stripped, not turned
+            // into a word break: "So\u{200b}ng" is "Song".
+            continue;
+        }
+        if is_format_spoof(c) || c.is_whitespace() {
             if !last_space && out_chars < max_chars {
                 out.push(' ');
                 out_chars += 1;
@@ -168,6 +183,20 @@ pub fn valid_track_id(path: &str) -> bool {
 
 impl MediaSession {
     pub fn validate(&self) -> Result<(), String> {
+        // A directly-constructed/forged session must not carry
+        // control/bidi/zero-width payload past the gate that
+        // controls_enabled/select_session rely on: extraction
+        // sanitizes, validation refuses.
+        for (name, field) in [
+            ("title", &self.title),
+            ("artist", &self.artist),
+            ("album", &self.album),
+            ("source", &self.source),
+        ] {
+            if field.chars().any(is_format_spoof) {
+                return Err(format!("media {name} contains control/format characters"));
+            }
+        }
         if self.title.trim().is_empty() || self.title.chars().count() > MAX_TITLE_CHARS {
             return Err("media session has no (bounded) title".into());
         }
@@ -297,7 +326,18 @@ impl MediaCommand {
             // whenever a controllable session is not stopped.
             MediaCommand::Stop => session.state != PlaybackState::Stopped,
             MediaCommand::SeekBy(secs) => {
-                session.can_seek && secs.is_finite() && secs.abs() <= 3600.0
+                session.can_seek
+                    && secs.is_finite()
+                    && secs.abs() <= 3600.0
+                    // A seek that lands outside the known track
+                    // is not the command the UI offered.
+                    && session
+                        .position_secs
+                        .is_none_or(|pos| pos + secs >= -1.0)
+                    && match (session.position_secs, session.duration_secs) {
+                        (Some(pos), Some(dur)) => pos + secs <= dur + 1.0,
+                        _ => true,
+                    }
             }
             MediaCommand::SetPosition(secs) => {
                 session.can_seek
@@ -464,6 +504,18 @@ fn prop_bool(entries: &[(&str, &Value)], key: &str) -> bool {
     matches!(prop(entries, key), Some(Value::Bool(true)))
 }
 
+/// CanControl: absent means true (MPRIS default), an explicit
+/// bool is honoured, and a present wrong-typed value
+/// (Int32(0), "false") fails closed instead of reading as
+/// the default.
+fn can_control_prop(entries: &[(&str, &Value)]) -> bool {
+    match prop(entries, "CanControl") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => false,
+    }
+}
+
 /// Microseconds from an Int64/UInt64 property, range-checked.
 fn prop_micros(entries: &[(&str, &Value)], key: &str) -> Option<i64> {
     let micros = match prop(entries, key) {
@@ -569,9 +621,7 @@ pub fn session_from_properties(
                 cleaned
             }
         });
-    // CanControl defaults to true in MPRIS when absent; an
-    // explicit false disables every transport capability.
-    let can_control = !matches!(prop(&props, "CanControl"), Some(Value::Bool(false)));
+    let can_control = can_control_prop(&props);
     let session = MediaSession {
         title,
         artist: metadata_artist(&metadata),
@@ -579,7 +629,18 @@ pub fn session_from_properties(
         state,
         position_secs,
         duration_secs,
-        source: format!("{identity} (MPRIS)"),
+        // Identity is self-claimed: any player can call itself
+        // "Spotify". Attribution therefore always carries the
+        // bus-name suffix it actually came from.
+        source: {
+            let suffix = &bus_name[MPRIS_PREFIX.len()..];
+            let first = suffix.split('.').next().unwrap_or(suffix);
+            if identity.eq_ignore_ascii_case(first) {
+                format!("{identity} (MPRIS)")
+            } else {
+                format!("{identity} ({first} via MPRIS)")
+            }
+        },
         bus_name: bus_name.to_string(),
         track_id,
         can_play: can_control && prop_bool(&props, "CanPlay"),
@@ -596,8 +657,10 @@ pub fn session_from_properties(
 /// Pick the session to show: Playing > Paused > Stopped,
 /// bus name ascending as the deterministic tie-break.
 pub fn select_session(mut sessions: Vec<MediaSession>) -> Option<MediaSession> {
-    // Invalid/forged sessions never win over a real one, and a
-    // duplicated player collapses to its best-ranked entry.
+    // Bounded work on a forged/hostile list, then invalid
+    // sessions never win over a real one and a duplicated
+    // player collapses to its best-ranked entry.
+    sessions.truncate(64);
     sessions.retain(|s| s.validate().is_ok());
     sessions.sort_by(|a, b| {
         a.state
@@ -913,9 +976,7 @@ fn clean_media_text(raw: &str) -> String {
     let mut out = String::new();
     let mut out_chars = 0usize;
     for c in raw.chars().take(MAX_MEDIA_TEXT * 4 + 64) {
-        if c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        {
+        if is_format_spoof(c) {
             continue;
         }
         if out_chars >= MAX_MEDIA_TEXT {
@@ -931,17 +992,11 @@ fn clean_media_text(raw: &str) -> String {
 /// `org.mpris.MediaPlayer2.*` names only, sorted, capped. A
 /// hostile bus peer cannot make us query arbitrary destinations.
 pub fn mpris_player_names(names: &[String]) -> Vec<String> {
+    // Same strict shape as valid_mpris_bus_name: suffix
+    // elements may not start with a digit or '-'.
     let mut out: Vec<String> = names
         .iter()
-        .filter(|n| {
-            n.starts_with(MPRIS_PREFIX)
-                && n.len() > MPRIS_PREFIX.len()
-                && n.len() <= 255
-                && n.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-                && !n.ends_with('.')
-                && !n.contains("..")
-        })
+        .filter(|n| valid_mpris_bus_name(n))
         .cloned()
         .collect();
     out.sort();
@@ -1052,7 +1107,11 @@ pub fn session_from_mpris_properties(
         (Some(p), Some(d)) if p > d + 1.0 => None,
         (p, _) => p,
     };
-    let can_control = !matches!(variant(props, "CanControl"), Some(V::Bool(false)));
+    let can_control = match variant(props, "CanControl") {
+        None => true,
+        Some(V::Bool(b)) => *b,
+        Some(_) => false,
+    };
     let cap = |key: &str| can_control && matches!(variant(props, key), Some(V::Bool(true)));
     let session = MediaSession {
         title,
@@ -1143,7 +1202,25 @@ fn mpris_current() -> Option<MediaState> {
                 .take(MAX_PROPERTIES)
                 .filter_map(|i| match i {
                     V::DictEntry(k, v) => match k.as_ref() {
-                        V::String(key) if key.len() <= 128 => Some((key.clone(), (**v).clone())),
+                        // Only keys the extractor reads are cloned;
+                        // a hostile player cannot make us clone
+                        // megabytes of junk property values.
+                        V::String(key)
+                            if matches!(
+                                key.as_str(),
+                                "PlaybackStatus"
+                                    | "Metadata"
+                                    | "Position"
+                                    | "CanControl"
+                                    | "CanPlay"
+                                    | "CanPause"
+                                    | "CanGoNext"
+                                    | "CanGoPrevious"
+                                    | "CanSeek"
+                            ) =>
+                        {
+                            Some((key.clone(), (**v).clone()))
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -1166,10 +1243,19 @@ fn mpris_current() -> Option<MediaState> {
     best.map(MediaState::Session)
 }
 
-/// Send a transport action to the session's player. The bus
-/// name is re-validated against the MPRIS shape before use as a
-/// call destination.
-pub fn send_transport(bus_name: &str, action: TransportAction) -> Result<(), String> {
+/// Send a transport action to the session's player. The
+/// session itself is required: a bare bus name carries no
+/// capability evidence, so commanding by name alone would
+/// bypass CanControl/Can* gating entirely.
+pub fn send_transport(session: &MediaSession, action: TransportAction) -> Result<(), String> {
+    let bus_name = session.bus_name.as_str();
+    if !MediaCommand::from(action).allowed_on(session) {
+        return Err(format!(
+            "{} is not advertised by {}; nothing sent",
+            action.method(),
+            session.source
+        ));
+    }
     if mpris_player_names(&[bus_name.to_string()]).is_empty() {
         return Err("not an MPRIS player name; nothing sent".into());
     }
@@ -1365,7 +1451,8 @@ mod tests {
         .unwrap();
         assert!(!s.title.contains('\u{202e}'));
         assert!(s.title.chars().count() <= MAX_TITLE_CHARS);
-        assert_eq!(s.source, "Evil Player (MPRIS)");
+        // Format payload strips silently; bus suffix remains.
+        assert_eq!(s.source, "EvilPlayer (mpv via MPRIS)");
         // Invalid status / non-MPRIS name: not a session.
         assert!(session_from_properties(
             "org.mpris.MediaPlayer2.mpv",
@@ -1562,7 +1649,11 @@ mod tests {
             ]),
             vec!["org.mpris.MediaPlayer2.vlc".to_string()]
         );
-        assert!(send_transport("org.freedesktop.DBus", TransportAction::PlayPause).is_err());
+        // Transport needs a session with advertised capability:
+        // this session cannot pause while playing.
+        let mut no_pause = s.clone();
+        no_pause.can_pause = false;
+        assert!(send_transport(&no_pause, TransportAction::PlayPause).is_err());
     }
 }
 
@@ -1824,5 +1915,133 @@ mod proof_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+
+    fn dict(entries: Vec<(&str, Value)>) -> Value {
+        Value::dict(
+            "s",
+            "v",
+            entries
+                .into_iter()
+                .map(|(k, v)| (Value::String(k.to_string()), Value::variant(v).unwrap()))
+                .collect(),
+        )
+    }
+
+    fn props_with_can_control(can_control: Value) -> Value {
+        dict(vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            (
+                "Metadata",
+                dict(vec![("xesam:title", Value::String("Song".into()))]),
+            ),
+            ("CanControl", can_control),
+            ("CanPause", Value::Bool(true)),
+            ("CanGoNext", Value::Bool(true)),
+        ])
+    }
+
+    #[test]
+    fn wrong_typed_can_control_fails_closed() {
+        for bad in [Value::Int32(0), Value::String("false".into())] {
+            let s = session_from_properties(
+                "org.mpris.MediaPlayer2.player",
+                &props_with_can_control(bad),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(!s.can_control);
+            assert!(!s.can_play_pause() && !s.can_go_next);
+            assert!(!MediaCommand::Next.allowed_on(&s));
+            assert!(send_transport(&s, TransportAction::Next).is_err());
+        }
+    }
+
+    #[test]
+    fn identity_spoof_carries_bus_suffix() {
+        let root = dict(vec![("Identity", Value::String("Spotify".into()))]);
+        let s = session_from_properties(
+            "org.mpris.MediaPlayer2.evil",
+            &props_with_can_control(Value::Bool(true)),
+            Some(&root),
+            None,
+        )
+        .unwrap();
+        assert_eq!(s.source, "Spotify (evil via MPRIS)");
+    }
+
+    #[test]
+    fn validate_rejects_format_payload_and_sanitize_strips_it() {
+        let mut s = session_from_properties(
+            "org.mpris.MediaPlayer2.player",
+            &props_with_can_control(Value::Bool(true)),
+            None,
+            None,
+        )
+        .unwrap();
+        s.title = "So\u{200b}ng\u{202e}".into();
+        assert!(s.validate().is_err());
+        assert_eq!(select_session(vec![s]), None);
+        assert_eq!(
+            sanitize_media_text("So\u{200b}ng\u{2060}\u{00ad}\u{fe0f}", 200),
+            "Song"
+        );
+    }
+
+    #[test]
+    fn seek_outside_known_track_refused() {
+        let mut s = session_from_properties(
+            "org.mpris.MediaPlayer2.player",
+            &props_with_can_control(Value::Bool(true)),
+            None,
+            None,
+        )
+        .unwrap();
+        s.can_seek = true;
+        s.position_secs = Some(10.0);
+        s.duration_secs = Some(60.0);
+        assert!(MediaCommand::SeekBy(30.0).allowed_on(&s));
+        assert!(!MediaCommand::SeekBy(120.0).allowed_on(&s));
+        assert!(!MediaCommand::SeekBy(-30.0).allowed_on(&s));
+    }
+
+    #[test]
+    fn proof75_media_format_spoof_extended_set() {
+        for c in [
+            '\u{2028}',
+            '\u{2029}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{2800}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{1bca0}',
+            '\u{1d173}',
+        ] {
+            assert_eq!(
+                sanitize_media_text(&format!("So{c}ng"), 200),
+                "Song",
+                "{c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn player_names_strict_suffix_shape() {
+        assert_eq!(
+            mpris_player_names(&[
+                "org.mpris.MediaPlayer2.vlc".into(),
+                "org.mpris.MediaPlayer2.9evil".into(),
+                "org.mpris.MediaPlayer2.-evil".into(),
+                "org.mpris.MediaPlayer2.evil..x".into(),
+            ]),
+            vec!["org.mpris.MediaPlayer2.vlc".to_string()]
+        );
     }
 }

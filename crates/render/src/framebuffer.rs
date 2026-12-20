@@ -82,7 +82,12 @@ impl Framebuffer {
 
     /// Return the glass snapshot buffer for reuse next panel/frame.
     pub fn put_glass_scratch(&mut self, scratch: Vec<Color>) {
-        if scratch.capacity() > self.glass_scratch.capacity() {
+        // Retention is bounded by the canvas: a scratch grown
+        // for an oversized/offscreen region must not pin that
+        // allocation for the framebuffer's whole lifetime.
+        let cap =
+            (u64::from(self.width) * u64::from(self.height)).min(MAX_FRAMEBUFFER_PIXELS) as usize;
+        if scratch.capacity() <= cap && scratch.capacity() > self.glass_scratch.capacity() {
             self.glass_scratch = scratch;
         }
     }
@@ -113,6 +118,10 @@ impl Framebuffer {
         self.width = width;
         self.height = height;
         self.pixels = alloc_pixels(width, height);
+        let cap = (u64::from(width) * u64::from(height)).min(MAX_FRAMEBUFFER_PIXELS) as usize;
+        if self.glass_scratch.capacity() > cap {
+            self.glass_scratch = Vec::new();
+        }
     }
 
     /// Fill every pixel with a color (no blending).
@@ -327,5 +336,22 @@ mod tests {
         fb.blit_from(&src, -1, -1);
         assert_eq!(fb.get_pixel(0, 0), Color::rgb(0, 255, 0));
         assert_eq!(fb.byte_len(), 6 * 4 * 4);
+    }
+    #[test]
+    fn proof63_glass_scratch_retention_bounded_by_canvas() {
+        let mut fb = Framebuffer::new(4, 3);
+        let mut big = Vec::with_capacity(100_000);
+        big.resize(100_000, Color::BLACK);
+        fb.put_glass_scratch(big);
+        assert!(
+            fb.glass_scratch_capacity() <= 12,
+            "cap {}",
+            fb.glass_scratch_capacity()
+        );
+        // A scratch that fits the canvas is still retained for reuse.
+        let mut fits = Vec::with_capacity(12);
+        fits.resize(12, Color::BLACK);
+        fb.put_glass_scratch(fits);
+        assert_eq!(fb.glass_scratch_capacity(), 12);
     }
 }
