@@ -1042,7 +1042,7 @@ impl Registry {
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                c if (c as u32) < 0x20 || (c as u32) == 0x7f || (c as u32 & 0xffff) >= 0xfffe => {
                     out.push_str(&format!("\\u{{{:04x}}}", c as u32));
                 }
                 // Bidi/zero-width controls reorder what an
@@ -1069,7 +1069,10 @@ impl Registry {
                 | '\u{1bca0}'..='\u{1bca3}'
                 | '\u{1d173}'..='\u{1d17a}'
                 | '\u{e0000}'..='\u{e007f}'
-                | '\u{e0100}'..='\u{e01ef}' => {
+                | '\u{e0100}'..='\u{e01ef}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{fdd0}'..='\u{fdef}'
+                | '\u{fff0}'..='\u{fff8}' => {
                     out.push_str(&format!("\\u{{{:04x}}}", c as u32));
                 }
                 c => out.push(c),
@@ -2686,6 +2689,33 @@ mod tests {
                 out.contains(&format!("\\u{{{:04x}}}", c as u32)),
                 "U+{:04X} not escaped in {out:?}",
                 c as u32
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof110_tests {
+    use super::*;
+    #[test]
+    fn proof110_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            let out = Registry::audit_field(&format!("a{c}b"), 128);
+            assert!(!out.contains(c), "{c:?} kept: {out}");
+            assert!(
+                out.contains(&format!("\\u{{{:04x}}}", c as u32)),
+                "{c:?} not escaped: {out}"
             );
         }
     }

@@ -949,6 +949,7 @@ fn csv_cell(raw: &str) -> String {
     // stripped by some spreadsheet importers too.
     let trimmed = raw.trim_start_matches(|c: char| {
         c.is_whitespace()
+            || (c as u32 & 0xffff) >= 0xfffe
             || matches!(
                 c,
                 '\u{00ad}'
@@ -971,7 +972,7 @@ fn csv_cell(raw: &str) -> String {
                     | '\u{1bca0}'..='\u{1bca3}'
                     | '\u{1d173}'..='\u{1d17a}'
                     | '\u{e0000}'..='\u{e007f}'
-                    | '\u{e0100}'..='\u{e01ef}'
+                    | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
             )
     });
     let guarded = if trimmed.starts_with(['=', '+', '-', '@', '|', '%']) {
@@ -1783,6 +1784,31 @@ mod tests {
             let cell = format!("{c}=2+2");
             let out = csv_cell(&cell);
             assert!(out.starts_with('\''), "U+{:04X}: {out:?}", c as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof110_tests {
+    use super::*;
+    #[test]
+    fn proof110_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(
+                csv_cell(&format!("{c}=1")).starts_with('\''),
+                "{c:?} formula guard bypassed"
+            );
         }
     }
 }
