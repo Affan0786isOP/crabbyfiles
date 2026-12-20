@@ -184,6 +184,7 @@ pub const MAX_TRAY_ITEMS: usize = 256;
 pub(crate) fn is_format_spoof(c: char) -> bool {
     // Canonical extended format set (parity with other Crabby parsers).
     c.is_control()
+        || (c as u32 & 0xffff) >= 0xfffe
         || matches!(
             c,
             '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
@@ -193,7 +194,7 @@ pub(crate) fn is_format_spoof(c: char) -> bool {
             | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
             | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-            | '\u{e0100}'..='\u{e01ef}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
         )
 }
 
@@ -1171,5 +1172,32 @@ mod proof82_tests {
         ] {
             assert!(is_format_spoof(c), "U+{:04X}", c as u32);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof106_tests {
+    use super::*;
+    #[test]
+    fn proof106_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must not
+        // split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_spoof(c), "{c:?} must be format-spoof");
+        }
+        assert!(!(is_format_spoof('a')));
     }
 }
