@@ -807,12 +807,19 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Refuse when any existing component of `<root>/<app>/<version>`
-/// below the root is a symlink: staging/installing/uninstalling
-/// must never write or delete through a planted link into another
-/// directory. The root itself is the caller's chosen home.
+/// Refuse when the root itself or any existing component of
+/// `<root>/<app>/<version>` is a symlink: staging/installing/
+/// uninstalling must never write or delete through a planted
+/// link into another directory. Callers pass `<home>/stage` or
+/// `<home>/install` as the root, so the root is an ancestor
+/// component inside the store home, not the chosen home itself
+/// (the library audit refuses a symlinked root the same way).
 fn ensure_no_symlink_components(root: &Path, app_id: &str, version: &Version) -> Result<()> {
-    for dir in [root.join(app_id), root.join(app_id).join(&version.raw)] {
+    for dir in [
+        root.to_path_buf(),
+        root.join(app_id),
+        root.join(app_id).join(&version.raw),
+    ] {
         if let Ok(meta) = fs::symlink_metadata(&dir) {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return invalid(format!(
@@ -2744,5 +2751,34 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.mirror_urls.len(), 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof56_ancestor_root_symlink_refused() {
+        // The stage/install root itself (home/stage, home/install)
+        // is an ancestor component inside the store home: a
+        // planted symlink there must not redirect writes,
+        // reads, discards, or uninstalls outside.
+        let root = temp_dir("ancestor56");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let stage_link = root.join("stage");
+        std::os::unix::fs::symlink(&outside, &stage_link).unwrap();
+        let entry = entry_for("artifacts/a.bin".into(), b"artifact");
+        assert!(stage_artifact_bytes(&entry, b"artifact", &stage_link, "test").is_err());
+        assert!(pending_staged(&stage_link, &entry.app_id, &entry.version).is_err());
+        assert!(discard_staged(&stage_link, &entry.app_id, &entry.version).is_err());
+        assert!(!outside.join(&entry.app_id).exists());
+
+        let victim = outside.join(&entry.app_id).join(&entry.version.raw);
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("artifact.bin"), "outside").unwrap();
+        fs::write(victim.join("installed.txt"), "marker").unwrap();
+        let install_link = root.join("install");
+        std::os::unix::fs::symlink(&outside, &install_link).unwrap();
+        assert!(uninstall_artifact(&install_link, &entry.app_id, &entry.version).is_err());
+        assert!(victim.join("artifact.bin").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }
