@@ -1149,27 +1149,29 @@ mod tests {
         let listed = call(&mut r, "widgets.list_widgets", Json::obj(vec![]));
         assert!(!listed.to_string_compact().contains("clock"), "{listed:?}");
         // Quick settings: token restores the captured value even
-        // after a later change to a different toggle.
+        // after a later change to a different toggle. Use the
+        // local-preference toggles (dnd/dark-mode): wifi and
+        // bluetooth go through host backends (nmcli/rfkill/
+        // bluetoothctl) that a CI runner may not have installed,
+        // and this test must not depend on host tools or touch
+        // real radios.
         let toggled = call(
             &mut r,
             "quicksettings.set_toggle",
-            Json::obj(vec![("id", Json::s("wifi")), ("on", Json::Bool(false))]),
+            Json::obj(vec![("id", Json::s("dnd")), ("on", Json::Bool(true))]),
         );
         call(
             &mut r,
             "quicksettings.set_toggle",
-            Json::obj(vec![
-                ("id", Json::s("bluetooth")),
-                ("on", Json::Bool(false)),
-            ]),
+            Json::obj(vec![("id", Json::s("dark-mode")), ("on", Json::Bool(true))]),
         );
         undo(&mut r, &toggled);
         let state = call(&mut r, "quicksettings.get_state", Json::obj(vec![]));
-        assert_eq!(state.get("wifi").and_then(Json::as_bool), Some(true));
+        assert_eq!(state.get("dnd").and_then(Json::as_bool), Some(false));
         assert_eq!(
-            state.get("bluetooth").and_then(Json::as_bool),
-            Some(false),
-            "undo must not revert the later bluetooth change"
+            state.get("dark_mode").and_then(Json::as_bool),
+            Some(true),
+            "undo must not revert the later dark_mode change"
         );
         // Launcher pin toggle restores previous state.
         let pinned = call(

@@ -5774,18 +5774,24 @@ mod tests {
         // from next_event. Stash a DropFiles if it arrives meanwhile
         // (the fake sends the drop right after the primary selection).
         let stashed_drop: Arc<Mutex<Option<(Vec<PathBuf>, i32, i32)>>> = Arc::new(Mutex::new(None));
+        // Deadline-based, not iteration-counted: 100 pumps of
+        // 20 ms is exactly the client's 2 s pending-drop-finish
+        // fallback, so an iteration budget raced that timer
+        // (and a starved mock-compositor thread under CI load
+        // could burn the budget before reading the finish).
         let wait_until = |win: &mut WaylandWindow, what: &str, check: &dyn Fn(&DdState) -> bool| {
-            for _ in 0..100 {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
                 if check(&state.lock().unwrap()) {
                     return;
                 }
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
                 if let Some(Event::DropFiles { paths, x, y, .. }) =
                     win.next_event(Duration::from_millis(20))
                 {
                     *stashed_drop.lock().unwrap() = Some((paths, x, y));
                 }
             }
-            panic!("timed out waiting for {what}");
         };
 
         // Receive selection + primary from compositor offers.
@@ -5828,6 +5834,10 @@ mod tests {
         let (paths, x, y) = dropped.expect("drop delivered");
         assert_eq!(paths, vec![PathBuf::from("/tmp/dropped file.txt")]);
         assert_eq!((x, y), (30, 40));
+        // Finish is held until the app confirms its drop plan;
+        // confirm like a real app instead of relying on the
+        // client's 2 s unconfirmed-drop fallback timer.
+        win.confirm_external_drop(true);
         wait_until(&mut win, "offer accept+finish", &|st| {
             st.accepted_mime.as_deref() == Some("text/uri-list") && st.finished_offers == 1
         });
