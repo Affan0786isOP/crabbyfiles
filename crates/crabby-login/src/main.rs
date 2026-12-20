@@ -37,7 +37,7 @@ use crabby_login::discover::{discover_sessions, discover_users};
 use crabby_login::encode_png_argb;
 use crabby_login::live::{
     apply_keyboard, build_session_env, logind_power, parse_exec_argv, resolve_program,
-    A11yLauncher, A11yTool, GreetdSession, GreetdStep,
+    A11yLauncher, A11yTool, GreetdSession, GreetdStep, GreetdStream,
 };
 use crabby_login::model::{
     caps_lock_hint, load_family_gate, sample_sessions, sample_users, shake_offset_ms,
@@ -140,7 +140,9 @@ struct App {
     /// Real greeter mode (`--greetd`): PAM via greetd, session
     /// start, logind power. Never combined with demo/render.
     greetd: bool,
-    greetd_session: Option<GreetdSession<std::os::unix::net::UnixStream>>,
+    // UnixStream on Unix; on non-Unix a stub stream whose
+    // connect_env always refuses (greetd is Unix-only).
+    greetd_session: Option<GreetdSession<GreetdStream>>,
     /// Outstanding PAM prompt kind awaiting an answer.
     prompt: Option<AuthMessageKind>,
     a11y_launcher: A11yLauncher,
@@ -257,6 +259,10 @@ impl App {
                 .set_family_gate_load_error(Some(error), offset_min),
             None => app.controller.set_family_gate(family_gate, offset_min),
         }
+        // Lockout backoff + configured methods from the shell
+        // lock policy file (fail-closed defaults when absent).
+        // This never signs anyone in: no auth backend is wired.
+        app.controller.policy = crabby_auth::lock_policy::load_enforced().lockout_policy();
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
             app.controller.announcement = format!("{reason}");
@@ -642,6 +648,21 @@ impl App {
                     }
                 }
                 GreetdStep::Authenticated => {
+                    // Re-check family limits with a fresh
+                    // timestamp before starting the session:
+                    // the PAM prompt may have stayed open
+                    // across a bedtime/screen-time boundary
+                    // that began after the pre-auth check.
+                    if let Some(reason) =
+                        self.controller.greetd_blocked_reason(self.time.now_unix())
+                    {
+                        self.cancel_greetd("family limits at session start");
+                        self.controller.entry_clear();
+                        self.prompt = None;
+                        self.status = format!("Family limits: {reason}");
+                        self.controller.announcement = reason.into();
+                        return;
+                    }
                     let username = self
                         .controller
                         .current_user()

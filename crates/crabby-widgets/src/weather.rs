@@ -45,16 +45,37 @@ pub fn sanitize_weather_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut last_space = true; // also trims leading space
     for c in text.chars() {
-        let bidi = matches!(
+        let invisible = matches!(
             c,
-            '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{200e}'
-                | '\u{200f}'
+            '\u{00ad}'
+                | '\u{034f}'
                 | '\u{061c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{fffc}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
         );
-        if c.is_control() || bidi || c.is_whitespace() {
+        // Directional/line-separator controls separate words
+        // ("Evil\u{202e}Town" -> "Evil Town"); other invisible
+        // format characters join ("Os\u{200b}lo" -> "Oslo").
+        let separator = matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if invisible && !separator {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() || separator {
             if !last_space {
                 out.push(' ');
                 last_space = true;
@@ -90,13 +111,16 @@ pub struct WeatherReading {
 
 impl WeatherReading {
     pub fn validate(&self) -> Result<(), String> {
-        if self.location.trim().is_empty() {
+        // Invisible/format-only text is no text: a location
+        // of zero-width joiners would render as a blank card
+        // that still claims a place and a source.
+        if sanitize_weather_text(&self.location, MAX_PLACE_CHARS).is_empty() {
             return Err("weather reading has no location".into());
         }
-        if self.source.trim().is_empty() {
+        if sanitize_weather_text(&self.source, MAX_PLACE_CHARS).is_empty() {
             return Err("weather reading has no source attribution".into());
         }
-        if self.condition.trim().is_empty() {
+        if sanitize_weather_text(&self.condition, MAX_PLACE_CHARS).is_empty() {
             return Err("weather reading has no condition".into());
         }
         if !self.temp_c.is_finite() || !(-90.0..=60.0).contains(&self.temp_c) {
@@ -123,7 +147,10 @@ impl WeatherReading {
     /// Readings older than an hour are stale and must be
     /// labelled as such.
     pub fn is_stale(&self, now_unix: i64) -> bool {
-        now_unix.saturating_sub(self.fetched_unix) > 3600
+        // A timestamp far in the future (clock skew beyond a
+        // few minutes, or a forged cache) is not fresh data.
+        self.fetched_unix > now_unix.saturating_add(300)
+            || now_unix.saturating_sub(self.fetched_unix) > 3600
     }
 
     pub fn age_secs(&self, now_unix: i64) -> i64 {
@@ -132,6 +159,9 @@ impl WeatherReading {
 
     /// "Updated 12m ago" / "Stale · updated 3h ago".
     pub fn freshness_label(&self, now_unix: i64) -> String {
+        if self.fetched_unix > now_unix.saturating_add(300) {
+            return "Stale \u{b7} timestamp in future".into();
+        }
         let age = self.age_secs(now_unix);
         let ago = if age < 60 {
             format!("{age}s ago")
@@ -155,7 +185,7 @@ impl WeatherReading {
 }
 
 pub fn format_temp(temp_c: f32, celsius: bool) -> String {
-    if !temp_c.is_finite() {
+    if !temp_c.is_finite() || !(-90.0..=60.0).contains(&temp_c) {
         return if celsius {
             "--°C".into()
         } else {
@@ -426,7 +456,7 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
     }
     let status: u16 = match parts.next().and_then(|s| {
         if s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()) {
-            s.parse().ok()
+            s.parse::<u16>().ok().filter(|v| (100..=599).contains(v))
         } else {
             None
         }
@@ -445,6 +475,11 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         let Some((name, value)) = line.split_once(':') else {
             return invalid("malformed HTTP header line");
         };
+        // No whitespace before the colon (`Name : value` is a
+        // smuggling shape, not a header this client sent for).
+        if name != name.trim() {
+            return invalid("malformed HTTP header name");
+        }
         let name = name.trim();
         if name.is_empty()
             || !name
@@ -508,7 +543,14 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         let mut len: Option<usize> = None;
         for v in &lengths {
             for piece in v.split(',') {
-                let parsed: usize = match piece.trim().parse() {
+                let piece = piece.trim();
+                if piece.is_empty()
+                    || !piece.bytes().all(|b| b.is_ascii_digit())
+                    || (piece.len() > 1 && piece.starts_with('0'))
+                {
+                    return invalid("malformed Content-Length");
+                }
+                let parsed: usize = match piece.parse() {
                     Ok(n) => n,
                     Err(_) => return invalid("malformed Content-Length"),
                 };
@@ -589,6 +631,9 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
         let line = std::str::from_utf8(&bytes[pos..pos + nl])
             .map_err(|_| "chunk-size line is not UTF-8".to_string())?
             .trim_end_matches('\r');
+        if line.chars().any(|c| c.is_control()) {
+            return Err("control character in chunk-size line".into());
+        }
         let size_text = line.split(';').next().unwrap_or("").trim();
         if size_text.is_empty()
             || size_text.len() > 8
@@ -611,6 +656,24 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
                 };
                 let trailer = &bytes[pos..pos + nl];
                 pos += nl + 1;
+                if trailer != b"\r" && !trailer.is_empty() {
+                    // Trailers are headers: same shape rules.
+                    let text = std::str::from_utf8(trailer)
+                        .map_err(|_| "chunked trailer is not UTF-8".to_string())?;
+                    let text = text.trim_end_matches('\r');
+                    let Some((tname, tvalue)) = text.split_once(':') else {
+                        return Err("malformed chunked trailer".into());
+                    };
+                    if tname.is_empty()
+                        || tname != tname.trim()
+                        || !tname
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                        || tvalue.chars().any(|c| c.is_control())
+                    {
+                        return Err("malformed chunked trailer".into());
+                    }
+                }
                 if trailer == b"\r" || trailer.is_empty() {
                     if pos != bytes.len() {
                         return Err("trailing bytes after chunked body".into());
@@ -656,7 +719,19 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
 pub fn redirect_path(host: &str, location: &str) -> Result<String, String> {
     let location = location.trim();
     if location.is_empty()
-        || location.chars().any(|c| c.is_control() || c == ' ')
+        || location.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || c == '\\'
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+                    | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+        })
         || location.len() > 2048
     {
         return Err("refusing malformed redirect".into());
@@ -1190,7 +1265,7 @@ fn https_get_once(host: &str, path: &str, timeout: Duration) -> Result<HttpRespo
         if remaining.is_zero() {
             return Err(format!("timed out reading from {host}"));
         }
-        let _ = stream.set_read_timeout(Some(remaining));
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
         match stream.read(&mut chunk) {
             Ok(0) => {
                 return match parse_http_inner(&raw, true) {
@@ -1713,7 +1788,83 @@ mod tests {
         r.fetched_unix = i64::MIN;
         assert!(r.is_stale(i64::MAX));
         r.fetched_unix = i64::MAX;
-        assert!(!r.is_stale(i64::MIN));
+        assert!(r.is_stale(i64::MIN), "far-future fetch is not fresh");
         assert_eq!(r.age_secs(i64::MIN), 0);
+    }
+
+    #[test]
+    fn proof53_http_and_redirect_strict() {
+        for bad in [
+            &b"HTTP/1.1 099 Weird\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 999 Weird\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length : 0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: +0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 00\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\njunk-trailer\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;\x01x\r\na\r\n0\r\n\r\n"[..],
+        ] {
+            assert!(
+                parse_http_response(bad).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-T: 1\r\n\r\n"
+        )
+        .is_ok());
+        for bad in [
+            "/\\evil.example/x",
+            "/v1/\u{200b}x",
+            "/v1/\u{a0}x",
+            "https://api.open-meteo.com/\\x",
+        ] {
+            assert!(redirect_path(FORECAST_HOST, bad).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn proof63_weather_invisible_future_and_implausible() {
+        assert_eq!(
+            sanitize_weather_text("Os\u{200b}lo\u{2060} \u{2800}Norway\u{fe0f}", 80),
+            "Oslo Norway"
+        );
+        assert_eq!(sanitize_weather_text("\u{115f}\u{3164}\u{00ad}", 80), "");
+        let mut r = WeatherReading {
+            location: "\u{200b}\u{2060}".into(),
+            temp_c: 10.0,
+            condition: "Clear".into(),
+            weather_code: Some(0),
+            humidity_percent: None,
+            wind_kmh: None,
+            source: "Open-Meteo".into(),
+            fetched_unix: 1_000,
+        };
+        assert!(r.validate().is_err(), "invisible-only location");
+        r.location = "Oslo".into();
+        r.condition = "\u{2800}".into();
+        assert!(r.validate().is_err(), "invisible-only condition");
+        r.condition = "Clear".into();
+        assert!(r.validate().is_ok());
+        // A reading timestamped far in the future is not fresh.
+        assert!(r.is_stale(0), "future fetched");
+        assert!(!r.is_stale(1_000));
+        assert!(
+            r.freshness_label(0).starts_with("Stale"),
+            "{}",
+            r.freshness_label(0)
+        );
+        assert_eq!(format_temp(1.0e30, true), "--\u{b0}C");
+        assert_eq!(format_temp(-500.0, false), "--\u{b0}F");
+    }
+    #[test]
+    fn proof93_redirect_extended_format_refused() {
+        for bad in [
+            "/path\u{61c}",
+            "/path\u{180b}",
+            "https://example.com/a\u{e0041}b",
+            "/a\u{3164}b",
+        ] {
+            assert!(redirect_path("example.com", bad).is_err(), "{bad:?}");
+        }
     }
 }

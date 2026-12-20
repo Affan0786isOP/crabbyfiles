@@ -94,25 +94,25 @@ impl Category {
 
     /// Map one freedesktop category token onto a launcher category.
     pub fn from_desktop_token(token: &str) -> Option<Category> {
-        Some(match token.trim() {
-            "Office" | "Calendar" | "ContactManagement" | "Email" | "Finance"
-            | "ProjectManagement" | "Presentation" | "Spreadsheet" | "WordProcessor"
-            | "TextEditor" | "Documentation" | "PDA" => Category::Productivity,
-            "Network" | "WebBrowser" | "Chat" | "InstantMessaging" | "News" | "Feed"
-            | "RemoteAccess" | "Telephony" => Category::Internet,
-            "AudioVideo" | "Audio" | "Video" | "Player" | "Recorder" | "Music" => Category::Media,
-            "Graphics" | "Photography" | "RasterGraphics" | "VectorGraphics" | "2DGraphics"
-            | "3DGraphics" | "Scanning" | "OCR" => Category::Graphics,
-            "FileManager" | "FileTools" | "Archiving" | "Compression" | "Filesystem" => {
+        Some(match token.trim().to_ascii_lowercase().as_str() {
+            "office" | "calendar" | "contactmanagement" | "email" | "finance"
+            | "projectmanagement" | "presentation" | "spreadsheet" | "wordprocessor"
+            | "texteditor" | "documentation" | "pda" => Category::Productivity,
+            "network" | "webbrowser" | "chat" | "instantmessaging" | "news" | "feed"
+            | "remoteaccess" | "telephony" => Category::Internet,
+            "audiovideo" | "audio" | "video" | "player" | "recorder" | "music" => Category::Media,
+            "graphics" | "photography" | "rastergraphics" | "vectorgraphics" | "2dgraphics"
+            | "3dgraphics" | "scanning" | "ocr" => Category::Graphics,
+            "filemanager" | "filetools" | "archiving" | "compression" | "filesystem" => {
                 Category::Files
             }
-            "System" | "Settings" | "HardwareSettings" | "PackageManager" | "Monitor"
-            | "TerminalEmulator" | "Shell" => Category::System,
-            "Security" | "Firewall" | "Antivirus" => Category::Security,
-            "Utility" | "Accessories" | "Calculator" | "Clock" | "TextTools" | "Viewer"
-            | "Accessibility" | "Amusement" | "Game" => Category::Utilities,
-            "Development" | "IDE" | "Debugger" | "RevisionControl" | "Database"
-            | "WebDevelopment" => Category::Development,
+            "system" | "settings" | "hardwaresettings" | "packagemanager" | "monitor"
+            | "terminalemulator" | "shell" => Category::System,
+            "security" | "firewall" | "antivirus" => Category::Security,
+            "utility" | "accessories" | "calculator" | "clock" | "texttools" | "viewer"
+            | "accessibility" | "amusement" | "game" => Category::Utilities,
+            "development" | "ide" | "debugger" | "revisioncontrol" | "database"
+            | "webdevelopment" => Category::Development,
             _ => return None,
         })
     }
@@ -169,17 +169,14 @@ impl AppEntry {
         self.argv.first().map(String::as_str)
     }
 
-    /// argv rendered for display only (never re-parsed for launch).
+    /// argv rendered for display only (never re-parsed for
+    /// launch). Empty arguments stay visible and control or
+    /// bidi-format characters are escaped, so the detail strip
+    /// cannot be spoofed into showing a different command.
     pub fn command_line(&self) -> String {
         self.argv
             .iter()
-            .map(|a| {
-                if a.chars().any(|c| c.is_whitespace() || c == '"') {
-                    format!("\"{}\"", a.replace('"', "\\\""))
-                } else {
-                    a.clone()
-                }
-            })
+            .map(|a| crate::launch::quote(a))
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -615,18 +612,46 @@ impl Registry {
     /// desktop file should not shadow the suite entry). Returns
     /// how many were added.
     pub fn add_discovered(&mut self, entries: Vec<AppEntry>) -> usize {
+        // Name comparison for suite shadowing ignores padding
+        // and format characters, so " CrabbyFiles\u{200b}" cannot
+        // pose as the suite app next to the real one.
+        fn shadow_key(name: &str) -> String {
+            name.trim()
+                .chars()
+                .filter(|c| !crate::is_format_spoof(*c))
+                .collect::<String>()
+                .to_lowercase()
+        }
         let mut added = 0;
-        for e in entries {
+        for mut e in entries {
+            // A discovered entry may not claim suite provenance,
+            // carry an unusable id, or display an empty or
+            // control/format-spoofed name.
+            if e.source == AppSource::Suite
+                || crate::persist::clean_app_id(&e.id).is_none()
+                || e.name.trim().is_empty()
+                || e.name
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_format_spoof(c))
+            {
+                continue;
+            }
             if self.apps.iter().any(|a| a.id == e.id) {
                 continue;
             }
-            if e.source != AppSource::Suite
-                && self
-                    .apps
-                    .iter()
-                    .any(|a| a.source == AppSource::Suite && a.name.eq_ignore_ascii_case(&e.name))
+            let key = shadow_key(&e.name);
+            if self
+                .apps
+                .iter()
+                .any(|a| a.source == AppSource::Suite && shadow_key(&a.name) == key)
             {
                 continue;
+            }
+            if e.launchable && e.argv.is_empty() {
+                e.launchable = false;
+                if e.note.is_empty() {
+                    e.note = "No program to launch.".into();
+                }
             }
             self.apps.push(e);
             added += 1;
@@ -644,8 +669,10 @@ impl Registry {
         if self.get(id).is_none() {
             return false;
         }
-        if let Some(pos) = self.pinned.iter().position(|p| p == id) {
-            self.pinned.remove(pos);
+        if self.is_pinned(id) {
+            // Remove every copy: duplicate pin rows must not
+            // leave the app pinned after an "unpin".
+            self.pinned.retain(|p| p != id);
             false
         } else {
             self.pinned.push(id.to_string());
@@ -655,7 +682,12 @@ impl Registry {
 
     /// Pinned entries in pin order (stale ids skipped).
     pub fn pinned_apps(&self) -> Vec<&AppEntry> {
-        self.pinned.iter().filter_map(|id| self.get(id)).collect()
+        let mut seen = std::collections::HashSet::new();
+        self.pinned
+            .iter()
+            .filter(|id| seen.insert(id.as_str()))
+            .filter_map(|id| self.get(id))
+            .collect()
     }
 
     /// Record a launch for Recent/Frequent. Unknown ids ignored.
@@ -665,7 +697,8 @@ impl Registry {
         }
         let u = self.usage.entry(id.to_string()).or_default();
         u.launches = u.launches.saturating_add(1);
-        u.last_launched_unix = now_unix;
+        // Clock skew must not move "last launched" backwards.
+        u.last_launched_unix = u.last_launched_unix.max(now_unix);
     }
 
     /// Most recently launched first (ties: more launches, then name).
@@ -673,7 +706,7 @@ impl Registry {
         let mut rows: Vec<(&AppEntry, Usage)> = self
             .usage
             .iter()
-            .filter(|(_, u)| u.launches > 0)
+            .filter(|(_, u)| u.launches > 0 && u.last_launched_unix > 0)
             .filter_map(|(id, u)| self.get(id).map(|a| (a, *u)))
             .collect();
         rows.sort_by(|a, b| {
@@ -731,7 +764,9 @@ impl Registry {
         let Some(pos) = self.pinned.iter().position(|p| p == id) else {
             return false;
         };
-        let target = (pos as i32 + delta).clamp(0, self.pinned.len() as i32 - 1) as usize;
+        let target = (pos as i32)
+            .saturating_add(delta)
+            .clamp(0, self.pinned.len() as i32 - 1) as usize;
         if target == pos {
             return false;
         }
@@ -745,6 +780,7 @@ impl Registry {
     /// file and the Suggested section from accumulating apps the
     /// user stopped opening long ago. Pinned apps keep their usage.
     pub fn prune_usage(&mut self, now_unix: i64, max_age_secs: i64) -> usize {
+        let max_age_secs = max_age_secs.max(0);
         let before = self.usage.len();
         let pinned = self.pinned.clone();
         self.usage.retain(|id, u| {
@@ -811,7 +847,15 @@ impl Registry {
         category: Option<Category>,
         now_unix: i64,
     ) -> Vec<&AppEntry> {
-        let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
+        // Duplicate tokens must not inflate scores; cap the
+        // token count so a hostile query stays cheap.
+        let mut tokens: Vec<String> = Vec::new();
+        for t in query.split_whitespace().take(32) {
+            let t = t.to_lowercase();
+            if !tokens.contains(&t) {
+                tokens.push(t);
+            }
+        }
         let mut scored: Vec<(i32, &AppEntry)> = Vec::new();
         for app in &self.apps {
             if let Some(c) = category {
@@ -831,33 +875,47 @@ impl Registry {
             let mut score = 0i32;
             let mut matched_all = true;
             for tok in &tokens {
-                let s = if name == *tok {
-                    100
-                } else if name.starts_with(tok.as_str()) {
-                    80
-                } else if name.split_whitespace().any(|w| w.starts_with(tok.as_str())) {
-                    60
-                } else if name.contains(tok.as_str()) {
-                    45
-                } else if keys.split_whitespace().any(|w| w.starts_with(tok.as_str())) {
-                    35
-                } else if keys.contains(tok.as_str()) || prog.contains(tok.as_str()) {
-                    25
-                } else if acronym(&app.name).starts_with(tok.as_str()) && tok.len() >= 2 {
-                    55
-                } else if desc.contains(tok.as_str()) || cat.contains(tok.as_str()) {
-                    15
-                } else if let Some(f) = fuzzy_subsequence_score(tok, &name) {
-                    // Fuzzy fallback tier: capped below every real
-                    // text tier above (min 15) so sloppy matches
-                    // fill an otherwise-empty grid, never hijack it.
-                    (f / 4).clamp(2, 12)
-                } else if name.split_whitespace().any(|w| within_one_edit(tok, w)) {
-                    10
-                } else {
+                // Best applicable tier wins: an acronym match
+                // (55) must not be masked by a weaker keyword
+                // substring hit (25) on the same app.
+                let mut s = 0i32;
+                if name == *tok {
+                    s = s.max(100);
+                }
+                if name.starts_with(tok.as_str()) {
+                    s = s.max(80);
+                }
+                if name.split_whitespace().any(|w| w.starts_with(tok.as_str())) {
+                    s = s.max(60);
+                }
+                if acronym(&app.name).starts_with(tok.as_str()) && tok.chars().count() >= 2 {
+                    s = s.max(55);
+                }
+                if name.contains(tok.as_str()) {
+                    s = s.max(45);
+                }
+                if keys.split_whitespace().any(|w| w.starts_with(tok.as_str())) {
+                    s = s.max(35);
+                }
+                if keys.contains(tok.as_str()) || prog.contains(tok.as_str()) {
+                    s = s.max(25);
+                }
+                if desc.contains(tok.as_str()) || cat.contains(tok.as_str()) {
+                    s = s.max(15);
+                }
+                if s == 0 {
+                    if let Some(f) = fuzzy_subsequence_score(tok, &name) {
+                        // Fuzzy fallback tier: capped below every
+                        // real text tier above (min 15).
+                        s = (f / 4).clamp(2, 12);
+                    } else if name.split_whitespace().any(|w| within_one_edit(tok, w)) {
+                        s = 10;
+                    }
+                }
+                if s == 0 {
                     matched_all = false;
                     break;
-                };
+                }
                 score += s;
             }
             if matched_all {
@@ -887,8 +945,11 @@ pub fn slugify(name: &str) -> String {
     let mut out = String::new();
     let mut last_dash = true; // suppress leading dash
     for c in name.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
+        // Invisible fillers (Hangul/braille) are alphanumeric
+        // by Unicode category; retaining them would mint an id
+        // that displays as a different app.
+        if c.is_alphanumeric() && !crate::is_format_spoof(c) {
+            out.extend(c.to_lowercase());
             last_dash = false;
         } else if !last_dash {
             out.push('-');
@@ -1177,5 +1238,87 @@ mod tests {
         assert_eq!(pruned, 1, "only the stale unpinned row goes");
         assert!(reg.usage.contains_key("suite:notes"));
         assert!(reg.usage.contains_key(&pinned_id), "pinned usage kept");
+    }
+}
+
+#[cfg(test)]
+mod proof61_tests {
+    use super::*;
+
+    fn mk(id: &str, name: &str, source: AppSource) -> AppEntry {
+        AppEntry {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            category: Category::Other,
+            keywords: String::new(),
+            argv: vec!["x".into()],
+            working_dir: None,
+            icon: IconGlyph::Generic,
+            icon_name: String::new(),
+            source,
+            terminal: false,
+            launchable: true,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof61_pin_edges_and_discovered_spoofing() {
+        let mut reg = Registry::with_suite();
+        let first = reg.pinned[0].clone();
+        let second = reg.pinned[1].clone();
+        assert!(reg.move_pin(&second, i32::MAX));
+        assert_eq!(reg.pinned.last().unwrap(), &second);
+        assert!(reg.move_pin(&second, i32::MIN));
+        assert_eq!(reg.pinned[0], second);
+        let _ = first;
+        // Duplicate pin rows: unpin removes every copy, and the
+        // returned state matches reality.
+        reg.pinned.push("suite:files".into());
+        reg.pinned.push("suite:files".into());
+        assert!(!reg.toggle_pin("suite:files"));
+        assert!(!reg.is_pinned("suite:files"));
+        // Discovered entries cannot claim suite provenance, shadow
+        // a suite name with padding/format characters, or carry
+        // an empty id/name.
+        let added = reg.add_discovered(vec![
+            mk("suite:fake", "Fake Suite App", AppSource::Suite),
+            mk(
+                "desktop:shadow",
+                " CrabbyFiles\u{200b}",
+                AppSource::DesktopFile,
+            ),
+            mk("", "No Id", AppSource::DesktopFile),
+            mk("desktop:noname", "  ", AppSource::DesktopFile),
+        ]);
+        assert_eq!(added, 0);
+        assert!(reg.get("suite:fake").is_none());
+        assert_eq!(slugify("Éditeur"), "éditeur");
+        assert_eq!(slugify("日本語"), "日本語");
+        // Command-line display keeps empty args and escapes
+        // control characters instead of spoofing a second line.
+        let mut e = mk("desktop:x", "X", AppSource::DesktopFile);
+        e.argv = vec!["prog".into(), String::new(), "a\nb".into()];
+        let shown = e.command_line();
+        assert_eq!(shown, "prog \"\" \"a\\nb\"");
+    }
+
+    #[test]
+    fn proof61_search_acronym_tier_not_masked_by_keyword_substring() {
+        let mut reg = Registry::with_suite();
+        let mut acronym_app = mk("desktop:tm-custom", "Task Manager", AppSource::DesktopFile);
+        acronym_app.keywords = "atmost".into(); // contains "tm" as substring
+        let mut keyword_app = mk("desktop:other", "Other Tool", AppSource::DesktopFile);
+        keyword_app.keywords = "tma".into(); // keyword prefix tier
+        reg.apps.push(acronym_app);
+        reg.apps.push(keyword_app);
+        let hits = reg.search_at("tm", None, 1_800_000_000);
+        let pos = |id: &str| hits.iter().position(|a| a.id == id).unwrap();
+        assert!(
+            pos("desktop:tm-custom") < pos("desktop:other"),
+            "{:?}",
+            hits.iter().map(|a| &a.id).collect::<Vec<_>>()
+        );
     }
 }

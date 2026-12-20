@@ -2305,7 +2305,14 @@ impl AgentApi {
         }
         match self.timers.iter().find(|t| t.id == id) {
             None => return self.refuse(now, "set_timer_cycles", format!("no timer with id {id}")),
-            Some(t) if t.state != TimerState::Finished && cycles <= t.cycles_done => {
+            // Finished timers too: cycles below the done count
+            // leaves cycles_done > cycles_total, which
+            // persistence refuses (proof round 3). Setting
+            // cycles == done on a finished timer is fine.
+            Some(t)
+                if cycles < t.cycles_done
+                    || (t.state != TimerState::Finished && cycles == t.cycles_done) =>
+            {
                 return self.refuse(
                     now,
                     "set_timer_cycles",
@@ -2330,7 +2337,9 @@ impl AgentApi {
     pub fn skip_focus(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("skip_focus", confirmed, now)?;
         let before = self.focus.phase;
-        let local_day = (now + self.offset_min as i64 * 60).div_euclid(86_400);
+        let local_day = now
+            .saturating_add(self.offset_min as i64 * 60)
+            .div_euclid(86_400);
         self.focus.skip_on_day(local_day);
         self.log(
             now,

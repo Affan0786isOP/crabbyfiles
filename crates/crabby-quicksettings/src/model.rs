@@ -336,10 +336,13 @@ impl QuickState {
         }
     }
     pub fn slider(&self, s: Slider) -> u8 {
-        match s {
+        // Fields are public, so a hand-built/hostile state can
+        // hold 200%; consumers through this accessor see the
+        // clamped value the panel can actually represent.
+        s.clamp(match s {
             Slider::Brightness => self.brightness,
             Slider::Volume => self.volume,
-        }
+        } as i32)
     }
 
     /// Build the confirmable plan for a system change. Returns
@@ -413,14 +416,14 @@ impl QuickState {
                     Slider::Brightness => (
                         vec![
                             "Ask logind to set the backlight (SetBrightness, unprivileged for the active seat)".into(),
-                            format!("Panel goes from {}% to {v}%", self.brightness),
+                            format!("Panel goes from {}% to {v}%", self.slider(Slider::Brightness)),
                         ],
                         format!("brightnessctl set {v}%  (via logind in the real backend)"),
                     ),
                     Slider::Volume => (
                         vec![
                             "Ask PipeWire/WirePlumber to set the default sink volume".into(),
-                            format!("Output goes from {}% to {v}%", self.volume),
+                            format!("Output goes from {}% to {v}%", self.slider(Slider::Volume)),
                         ],
                         format!("wpctl set-volume @DEFAULT_AUDIO_SINK@ {v}%"),
                     ),
@@ -443,7 +446,7 @@ impl QuickState {
                     } else {
                         "Unmute output".into()
                     },
-                    format!("Volume stays at {}%.", self.volume),
+                    format!("Volume stays at {}%.", self.slider(Slider::Volume)),
                     vec!["Ask PipeWire/WirePlumber to toggle sink mute".into()],
                     format!(
                         "wpctl set-mute @DEFAULT_AUDIO_SINK@ {}",
@@ -1294,7 +1297,7 @@ impl QuickState {
             role: AccessRole::Switch,
             label: "Mute".into(),
             value: if self.muted { "on" } else { "off" }.into(),
-            detail: format!("Volume stays at {} percent", self.volume),
+            detail: format!("Volume stays at {} percent", self.slider(Slider::Volume)),
             enabled: true,
             focusable: true,
         });
