@@ -33,7 +33,8 @@ use crate::library::{Library, Query, ScanOptions, ScanReport};
 use crate::player::Player;
 use crate::playlist::{Playlist, RecentlyPlayed};
 use crate::playlist_io::{
-    export_m3u, export_pls, export_xspf, parse_playlist, playlist_from_import, resolve_import, PlaylistFormat,
+    export_m3u, export_pls, export_xspf, parse_playlist, playlist_from_import, resolve_import,
+    PlaylistFormat,
 };
 
 /// Audit log cap; oldest entries drop past this.

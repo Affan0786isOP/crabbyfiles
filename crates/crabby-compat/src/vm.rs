@@ -2725,6 +2725,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn qemu_bound_socket_problems_refuse_existing_paths() {
         // vm-run --execute must not hand QEMU an occupied

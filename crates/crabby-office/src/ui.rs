@@ -12100,10 +12100,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn payload_write_never_follows_a_planted_symlink() {
-        let dir = std::env::temp_dir().join(format!(
-            "crabby-office-atomic-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crabby-office-atomic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let victim = dir.join("victim.txt");

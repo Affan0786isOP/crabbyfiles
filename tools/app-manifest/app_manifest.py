@@ -372,9 +372,10 @@ def load_manifests():
             continue
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) \
                 or st.st_nlink > 1:
-            errors.append(f"apps/{path.parent.name}/app.toml: symlinked, "
-                          "non-regular, or hardlinked manifest; facts "
-                          "must be a committed regular file")
+            errors.append(f"apps/{path.parent.name}/app.toml: not a "
+                          "regular file (symlinked, non-regular, or "
+                          "hardlinked manifest); facts must be a "
+                          "committed regular file")
             continue
         try:
             manifests[path.parent.name] = (

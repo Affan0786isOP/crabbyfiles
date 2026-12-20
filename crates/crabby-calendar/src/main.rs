@@ -3580,7 +3580,10 @@ impl App {
 
     fn activate(&mut self, id: &str) {
         if id.starts_with("leap34:")
-            || matches!(id, "load-open" | "focusblocks-open" | "rsvp-open" | "series-open")
+            || matches!(
+                id,
+                "load-open" | "focusblocks-open" | "rsvp-open" | "series-open"
+            )
         {
             self.leap34_activate(id);
             return;

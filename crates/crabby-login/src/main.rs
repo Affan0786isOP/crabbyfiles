@@ -37,7 +37,7 @@ use crabby_login::discover::{discover_sessions, discover_users};
 use crabby_login::encode_png_argb;
 use crabby_login::live::{
     apply_keyboard, build_session_env, logind_power, parse_exec_argv, resolve_program,
-    A11yLauncher, A11yTool, GreetdSession, GreetdStep,
+    A11yLauncher, A11yTool, GreetdSession, GreetdStep, GreetdStream,
 };
 use crabby_login::model::{
     caps_lock_hint, load_family_gate, sample_sessions, sample_users, shake_offset_ms,
@@ -140,7 +140,9 @@ struct App {
     /// Real greeter mode (`--greetd`): PAM via greetd, session
     /// start, logind power. Never combined with demo/render.
     greetd: bool,
-    greetd_session: Option<GreetdSession<std::os::unix::net::UnixStream>>,
+    // UnixStream on Unix; on non-Unix a stub stream whose
+    // connect_env always refuses (greetd is Unix-only).
+    greetd_session: Option<GreetdSession<GreetdStream>>,
     /// Outstanding PAM prompt kind awaiting an answer.
     prompt: Option<AuthMessageKind>,
     a11y_launcher: A11yLauncher,

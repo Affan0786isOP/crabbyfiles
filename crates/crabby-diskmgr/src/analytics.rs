@@ -255,9 +255,12 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
 pub fn sample_mountinfo() -> Vec<MountInfo> {
     #[cfg(target_os = "linux")]
     {
-        crate::read_bounded_text(std::path::Path::new("/proc/self/mountinfo"), 4 * 1024 * 1024)
-            .map(|s| parse_mountinfo(&s))
-            .unwrap_or_default()
+        crate::read_bounded_text(
+            std::path::Path::new("/proc/self/mountinfo"),
+            4 * 1024 * 1024,
+        )
+        .map(|s| parse_mountinfo(&s))
+        .unwrap_or_default()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -387,7 +390,8 @@ pub fn filesystem_mix(snap: &DiskSnapshot) -> Vec<(String, usize, u64)> {
         }
         let e = map.entry(v.filesystem.clone()).or_default();
         e.0 += 1;
-        e.1 = e.1.saturating_add(v.usage.map(|u: Usage| u.total_bytes).unwrap_or(0));
+        e.1 =
+            e.1.saturating_add(v.usage.map(|u: Usage| u.total_bytes).unwrap_or(0));
     }
     let mut out: Vec<_> = map.into_iter().map(|(f, (c, b))| (f, c, b)).collect();
     out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));

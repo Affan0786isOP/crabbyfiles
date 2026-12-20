@@ -401,9 +401,7 @@ fn id3_skip_description(encoding: u8, body: &[u8], start: usize) -> Option<usize
         }
         None
     } else {
-        rest.iter()
-            .position(|b| *b == 0)
-            .map(|i| start + i + 1)
+        rest.iter().position(|b| *b == 0).map(|i| start + i + 1)
     }
 }
 
@@ -472,16 +470,14 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
                         truncated = true;
                         dropped_lines += 1;
                     } else if !text.trim().is_empty() {
-                        let (text, capped) =
-                            cap_chars_capped(text.trim(), MAX_LYRIC_TEXT_CHARS);
+                        let (text, capped) = cap_chars_capped(text.trim(), MAX_LYRIC_TEXT_CHARS);
                         truncated |= capped;
                         lines.push(LyricLine {
                             // Format 2 = milliseconds. Format 1
                             // (MPEG frames) has no exact rate
                             // here, so those lines stay unsynced
                             // in order rather than guessed.
-                            at_secs: (timestamp_format == 2)
-                                .then(|| ts as f64 / 1000.0),
+                            at_secs: (timestamp_format == 2).then(|| ts as f64 / 1000.0),
                             text,
                         });
                     }
@@ -532,17 +528,14 @@ fn flac_lyrics(head: &[u8]) -> Option<Lyrics> {
             // Vorbis comment: vendor, count, KEY=value entries.
             let mut pos = 0usize;
             fn take<'a>(body: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
-                let len =
-                    u32::from_le_bytes(body.get(*pos..*pos + 4)?.try_into().ok()?)
-                        as usize;
+                let len = u32::from_le_bytes(body.get(*pos..*pos + 4)?.try_into().ok()?) as usize;
                 *pos += 4;
                 let out = body.get(*pos..*pos + len)?;
                 *pos += len;
                 Some(out)
             }
             take(body, &mut pos)?;
-            let count =
-                u32::from_le_bytes(body.get(pos..pos + 4)?.try_into().ok()?) as usize;
+            let count = u32::from_le_bytes(body.get(pos..pos + 4)?.try_into().ok()?) as usize;
             pos += 4;
             // The count cap bounds scanning; an entry that
             // is actually present early still counts even
@@ -555,8 +548,7 @@ fn flac_lyrics(head: &[u8]) -> Option<Lyrics> {
                         key.to_ascii_uppercase().as_str(),
                         "LYRICS" | "UNSYNCEDLYRICS" | "UNSYNCED LYRICS"
                     ) {
-                        let (value, capped) =
-                            cap_chars_capped(value, MAX_EMBEDDED_LYRICS_CHARS);
+                        let (value, capped) = cap_chars_capped(value, MAX_EMBEDDED_LYRICS_CHARS);
                         let mut lyrics = parse_lrc(&value);
                         lyrics.truncated |= capped;
                         if !lyrics.lines.is_empty() {

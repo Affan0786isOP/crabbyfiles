@@ -3527,35 +3527,79 @@ impl AgentApi {
 
     /// Leap-34 focused-inbox queue (explainable scores).
     /// Sensitive read; snoozed mail hidden until due.
-    pub fn focus_queue(&mut self, limit: usize, now: i64) -> Result<Vec<crate::leap34::FocusRow>, String> {
+    pub fn focus_queue(
+        &mut self,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::FocusRow>, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "focus_queue", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "focus_queue",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let out = crate::leap34::focus_queue(&self.store, now, limit);
-        self.log(now, "focus_queue", format!("{} focus row(s)", out.len()), true, "read-only queue; scores list every reason");
+        self.log(
+            now,
+            "focus_queue",
+            format!("{} focus row(s)", out.len()),
+            true,
+            "read-only queue; scores list every reason",
+        );
         Ok(out)
     }
 
     /// Leap-34 confirmed batch focus action (archive/flag/
     /// snooze/mark-read; never delete). Always-confirm.
-    pub fn focus_batch_apply(&mut self, action: &str, ids: &[String], confirmed: bool, now: i64) -> Result<(usize, usize), String> {
+    pub fn focus_batch_apply(
+        &mut self,
+        action: &str,
+        ids: &[String],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(usize, usize), String> {
         self.gate("focus_batch_apply", confirmed, now)?;
         let action = crate::leap34::FocusAction::parse(action)?;
         let out = crate::leap34::apply_focus_action(&mut self.store, action, ids, now);
-        self.log(now, "focus_batch_apply", format!("{} {} done, {} skipped", action.as_str(), out.0, out.1), true, "archive moves only; nothing permanently deleted");
+        self.log(
+            now,
+            "focus_batch_apply",
+            format!("{} {} done, {} skipped", action.as_str(), out.0, out.1),
+            true,
+            "archive moves only; nothing permanently deleted",
+        );
         Ok(out)
     }
 
     /// Leap-34 waiting-on tracker: sent mail with no stored
     /// reply. Nudge text only; nothing sent or queued.
-    pub fn waiting_on_list(&mut self, min_days: i64, now: i64) -> Result<Vec<crate::leap34::WaitingOn>, String> {
+    pub fn waiting_on_list(
+        &mut self,
+        min_days: i64,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::WaitingOn>, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "waiting_on_list", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "waiting_on_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let out = crate::leap34::waiting_on(&self.store, now, min_days);
-        self.log(now, "waiting_on_list", format!("{} waiting-on row(s)", out.len()), true, "read only; absence of a stored reply, nudge drafted as text only");
+        self.log(
+            now,
+            "waiting_on_list",
+            format!("{} waiting-on row(s)", out.len()),
+            true,
+            "read only; absence of a stored reply, nudge drafted as text only",
+        );
         Ok(out)
     }
 
@@ -3563,23 +3607,50 @@ impl AgentApi {
     /// duplicate by name+size). Files never opened.
     pub fn attachment_audit(&mut self, now: i64) -> Result<crate::leap34::AttachmentAudit, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "attachment_audit", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "attachment_audit",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let out = crate::leap34::attachment_audit(&self.store);
-        self.log(now, "attachment_audit", out.summary(), true, "read only; name/size verdicts, nothing opened or deleted");
+        self.log(
+            now,
+            "attachment_audit",
+            out.summary(),
+            true,
+            "read only; name/size verdicts, nothing opened or deleted",
+        );
         Ok(out)
     }
 
     /// Leap-34 per-folder growth forecast; quota ETA only
     /// when a quota is recorded (never invented).
-    pub fn folder_forecast(&mut self, now: i64) -> Result<Vec<crate::leap34::FolderForecast>, String> {
+    pub fn folder_forecast(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::FolderForecast>, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "folder_forecast", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "folder_forecast",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let out = crate::leap34::folder_forecasts(&self.store, now, None);
-        self.log(now, "folder_forecast", format!("{} folder forecast(s)", out.len()), true, "read only; 30-day stored-size extrapolation");
+        self.log(
+            now,
+            "folder_forecast",
+            format!("{} folder forecast(s)", out.len()),
+            true,
+            "read only; 30-day stored-size extrapolation",
+        );
         Ok(out)
     }
 
@@ -6135,15 +6206,29 @@ mod tests {
         assert!(!queue.is_empty());
         assert!(!queue[0].reasons.is_empty());
         let id = queue[0].message_id.clone();
-        assert!(api.focus_batch_apply("flag", &[id.clone()], false, now).is_err());
-        assert_eq!(api.focus_batch_apply("flag", &[id], true, now).unwrap(), (1, 0));
+        assert!(api
+            .focus_batch_apply("flag", &[id.clone()], false, now)
+            .is_err());
+        assert_eq!(
+            api.focus_batch_apply("flag", &[id], true, now).unwrap(),
+            (1, 0)
+        );
         assert!(api.focus_batch_apply("delete", &[], true, now).is_err());
         let _ = api.waiting_on_list(3, now).unwrap();
         let audit = api.attachment_audit(now).unwrap();
         assert!(audit.total_attachments >= audit.risky);
         assert!(!api.folder_forecast(now).unwrap().is_empty());
-        for name in ["focus_queue", "focus_batch_apply", "waiting_on_list", "attachment_audit", "folder_forecast"] {
-            assert!(api.actions().iter().any(|a| a.name == name), "{name} advertised");
+        for name in [
+            "focus_queue",
+            "focus_batch_apply",
+            "waiting_on_list",
+            "attachment_audit",
+            "folder_forecast",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
         }
     }
 

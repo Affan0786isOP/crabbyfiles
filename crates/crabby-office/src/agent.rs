@@ -135,7 +135,9 @@ pub enum OfficeAction {
     /// block (write; one undo step in the model).
     WriterInsertToc,
     /// Case-insensitive find across slide shapes + notes.
-    SlidesFind { needle: String },
+    SlidesFind {
+        needle: String,
+    },
     /// Leap-28 DV picker read: dropdown choices for one cell
     /// (fixed order / live range values, bounded by the model)
     /// plus the cell's current display value. Read-only;
@@ -1311,9 +1313,7 @@ impl OfficeAgent {
                     ));
                 }
                 if overlaps {
-                    return Err(
-                        "pivot target overlaps the source range; nothing written".into(),
-                    );
+                    return Err("pivot target overlaps the source range; nothing written".into());
                 }
                 let (written_rows, written_cols) =
                     write_pivot_to_sheet(&table, &mut models.sheets[*target_sheet], origin)?;
@@ -3134,7 +3134,10 @@ mod tests {
         assert!(contents.contains("model pagination"), "{contents}");
         assert!(contents.contains("h1 page 1:"), "{contents}");
         let toc = agent
-            .execute(&mut models(&mut doc, &mut sheets, &mut deck), OfficeAction::WriterToc)
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::WriterToc,
+            )
             .unwrap();
         assert!(!toc.is_empty(), "{toc}");
         let stats = agent
