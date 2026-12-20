@@ -7,6 +7,17 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser public-suffix test vectors (#761)
+- `public_suffix` tests now embed 53 canonical Public Suffix List
+  vectors (publicsuffix/list `tests/test_psl.txt`) plus 16
+  trailing-dot / IP-literal / private-suffix vectors, assert
+  `same_site` symmetry, and list the 25 canonical vectors that
+  depend on unshipped rules as known gaps with reasons.
+- Fix: PSL exception rules now also apply to hosts under the
+  exception (`www.city.kobe.jp` -> `city.kobe.jp`,
+  `www.www.ck` -> `www.ck`); before, only the exact exception
+  host matched.
+
 ### Explorer file-operations safety (2026-12-20, chief lane1)
 - Parallel copy/move now routes files through the partial-file +
   rename-over path (never writes through a destination symlink,
