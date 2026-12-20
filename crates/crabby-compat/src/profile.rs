@@ -617,6 +617,11 @@ impl ProfileStore {
         let mut skipped = 0usize;
         let mut current = Section::None;
         let mut seen_global = false;
+        // Scalar/keyed lines already seen in the current
+        // section: a duplicate K/D/E line is corruption counted
+        // as skipped (first value wins), never a silent
+        // last-wins overwrite of runtime/prefix/DLL/env.
+        let mut seen_keys: Vec<String> = Vec::new();
         for line in text.lines() {
             let line = line.trim_end_matches('\r');
             if line.is_empty() || line.starts_with('#') {
@@ -625,6 +630,7 @@ impl ProfileStore {
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
                 ["G"] => {
+                    seen_keys.clear();
                     if seen_global {
                         // A second global section is corruption,
                         // not a silent overwrite/append.
@@ -636,6 +642,7 @@ impl ProfileStore {
                     }
                 }
                 ["A", id, name, kind, pattern, notes] => {
+                    seen_keys.clear();
                     let matcher = match *kind {
                         "path" => Some(ProfileMatch::ExactPath(unesc(pattern))),
                         "name" => Some(ProfileMatch::FileName(unesc(pattern))),
@@ -665,6 +672,18 @@ impl ProfileStore {
                     }
                 }
                 ["K", key, value] | ["D", key, value] | ["E", key, value] => {
+                    // DLL and env keys are case-insensitive on
+                    // Windows; scalar keys are exact.
+                    let identity = if f[0] == "K" {
+                        format!("K\t{key}")
+                    } else {
+                        format!("{}\t{}", f[0], unesc(key).to_ascii_lowercase())
+                    };
+                    if seen_keys.contains(&identity) {
+                        skipped += 1;
+                        continue;
+                    }
+                    seen_keys.push(identity);
                     let settings = match current {
                         Section::Global => &mut store.global,
                         Section::Profile(i) => &mut store.profiles[i].settings,
@@ -1616,5 +1635,15 @@ mod tests {
         assert_eq!(gdll0[0].mode, DllMode::Native);
         assert!(resolved.settings.args.len() <= MAX_PROFILE_ARGS);
         assert!(resolved.settings.args.iter().any(|a| a == "--profile-arg"));
+    }
+
+    #[test]
+    fn proof12_duplicate_scalar_and_keyed_lines_counted() {
+        let text = "G\nK\truntime\twine\nK\truntime\tproton\nK\tprefix\tsafe\nK\tprefix\tother\nD\td3d11\tn\nD\tD3D11\tb\nE\tFOO\t1\nE\tfoo\t2\n";
+        let (store, skipped) = ProfileStore::parse(text);
+        assert_eq!(skipped, 4, "duplicate lines not counted");
+        assert_eq!(store.global.prefix_id.as_deref(), Some("safe"));
+        assert_eq!(store.global.dll_overrides.len(), 1);
+        assert_eq!(store.global.env.len(), 1);
     }
 }

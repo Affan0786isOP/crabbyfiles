@@ -41,6 +41,8 @@ pub struct IsoEntry {
     pub name: String,
     pub is_dir: bool,
     pub size_bytes: u64,
+    /// Extent (logical block) the entry's data starts at.
+    pub extent: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,8 +146,13 @@ struct PrimaryDescriptor {
 fn parse_primary(sector: &[u8]) -> Result<PrimaryDescriptor, String> {
     // Both-endian numeric fields (offsets per ISO9660 8.4).
     let volume_space = both_u32(&sector[80..88], "volume space size")?;
-    let _volume_set = both_u16(&sector[120..124], "volume set size")?;
-    let _sequence = both_u16(&sector[124..128], "volume sequence number")?;
+    let volume_set = both_u16(&sector[120..124], "volume set size")?;
+    let sequence = both_u16(&sector[124..128], "volume sequence number")?;
+    if volume_set == 0 || sequence == 0 || sequence > volume_set {
+        return Err(format!(
+            "volume sequence {sequence} of set size {volume_set} is impossible"
+        ));
+    }
     let logical_block = both_u16(&sector[128..132], "logical block size")? as u32;
     if logical_block == 0 || !logical_block.is_power_of_two() {
         return Err(format!(
@@ -160,8 +167,11 @@ fn parse_primary(sector: &[u8]) -> Result<PrimaryDescriptor, String> {
             root[0]
         ));
     }
-    let root_extent = le_u32(&root[2..6]);
-    let root_size = le_u32(&root[10..14]);
+    let root_extent = both_u32(&root[2..10], "root directory extent")?;
+    let root_size = both_u32(&root[10..18], "root directory size")?;
+    if root[32] != 1 || root[33] != 0 {
+        return Err("root directory record does not carry the '.' name".into());
+    }
     if root[25] & 0x02 == 0 {
         return Err("root directory record is not flagged as a directory".into());
     }
@@ -201,9 +211,26 @@ fn parse_root_entries(data: &[u8], block_bytes: usize) -> Result<Vec<IsoEntry>, 
                 "directory record at {pos} overruns the root directory ({rec_len} bytes)"
             ));
         }
+        if pos % block_bytes + rec_len > block_bytes {
+            return Err(format!(
+                "directory record at {pos} crosses a logical-block boundary"
+            ));
+        }
         let rec = &data[pos..pos + rec_len];
+        // Both-endian extent/size and volume sequence: a
+        // mismatch is a corrupt/hostile record, not a choice
+        // of which half to believe.
+        let extent = both_u32(&rec[2..10], "directory record extent")?;
+        let size = both_u32(&rec[10..18], "directory record size")?;
+        let _seq = both_u16(&rec[28..32], "directory record volume sequence")?;
+        if rec[25] & !0x9e != 0 {
+            return Err(format!(
+                "directory record at {pos} carries reserved flag bits {:#04x}",
+                rec[25]
+            ));
+        }
         let name_len = rec[32] as usize;
-        if 33 + name_len > rec_len {
+        if name_len == 0 || 33 + name_len > rec_len {
             return Err(format!(
                 "directory record at {pos} name length {name_len} overruns its record"
             ));
@@ -221,10 +248,19 @@ fn parse_root_entries(data: &[u8], block_bytes: usize) -> Result<Vec<IsoEntry>, 
                 name = stripped.to_string();
             }
             if !name.is_empty() {
+                if entries
+                    .iter()
+                    .any(|e: &IsoEntry| e.name.eq_ignore_ascii_case(&name))
+                {
+                    return Err(format!(
+                        "root directory lists {name} twice; refusing to guess which entry is real"
+                    ));
+                }
                 entries.push(IsoEntry {
                     name,
                     is_dir: rec[25] & 0x02 != 0,
-                    size_bytes: le_u32(&rec[10..14]) as u64,
+                    size_bytes: size as u64,
+                    extent,
                 });
                 if entries.len() > MAX_ROOT_ENTRIES {
                     return Err(format!(
@@ -260,7 +296,8 @@ pub fn inspect_iso(path: &Path) -> Result<IsoInspection, String> {
 
     let mut primary: Option<PrimaryDescriptor> = None;
     let mut joliet = false;
-    let mut bootable = false;
+    let mut supplementary_without_joliet = false;
+    let mut boot_catalog_lba: Option<u32> = None;
     let mut terminated = false;
     for sector_no in FIRST_DESCRIPTOR_SECTOR..FIRST_DESCRIPTOR_SECTOR + MAX_DESCRIPTOR_SECTORS {
         if (sector_no + 1) * ISO_SECTOR_BYTES > file_size {
@@ -277,24 +314,56 @@ pub fn inspect_iso(path: &Path) -> Result<IsoInspection, String> {
             }
             break;
         }
+        // Descriptor version is 1 for every ISO9660 volume
+        // descriptor; anything else is not a set we can read.
+        if sector[6] != 1 {
+            return Err(format!(
+                "volume descriptor at sector {sector_no} has version {}, not 1",
+                sector[6]
+            ));
+        }
         match sector[0] {
             0 => {
-                // Boot record; El Torito names itself at offset 7.
-                if clean_text(&sector[7..39]).starts_with("EL TORITO SPECIFICATION") {
-                    bootable = true;
+                // Boot record; El Torito names itself at offset
+                // 7 and points at the boot catalog (LBA at
+                // 0x47). The string alone is not bootability:
+                // the catalog is validated below.
+                if clean_text(&sector[7..39]).starts_with("EL TORITO SPECIFICATION")
+                    && boot_catalog_lba.is_none()
+                {
+                    boot_catalog_lba = Some(le_u32(&sector[0x47..0x4b]));
                 }
             }
             1 => {
-                if primary.is_none() {
-                    primary = Some(parse_primary(&sector)?);
+                if primary.is_some() {
+                    return Err(
+                        "volume descriptor set carries two primary descriptors;                          refusing to guess which volume this is"
+                            .into(),
+                    );
+                }
+                primary = Some(parse_primary(&sector)?);
+            }
+            2 => {
+                // Joliet is a supplementary descriptor whose
+                // escape sequences (offset 88) name a UCS-2
+                // level: %/@, %/C, or %/E. Any other
+                // supplementary descriptor is not Joliet.
+                if matches!(&sector[88..91], b"%/@" | b"%/C" | b"%/E") {
+                    joliet = true;
+                } else {
+                    supplementary_without_joliet = true;
                 }
             }
-            2 => joliet = true,
+            3 => {} // volume partition descriptor: noted, not used
             255 => {
                 terminated = true;
                 break;
             }
-            _ => {}
+            other => {
+                return Err(format!(
+                    "unknown volume descriptor type {other} at sector {sector_no}"
+                ));
+            }
         }
     }
     let primary = primary.ok_or_else(|| {
@@ -327,10 +396,48 @@ pub fn inspect_iso(path: &Path) -> Result<IsoInspection, String> {
             primary.declared_size_bytes
         ));
     }
-    if !bootable {
-        warnings
-            .push("no El Torito boot record: this image cannot boot a VM as install media".into());
+    if supplementary_without_joliet && !joliet {
+        warnings.push(
+            "supplementary volume descriptor carries no Joliet escape sequences;              not counted as Joliet"
+                .into(),
+        );
     }
+    // Bootability is the catalog, not the string: the catalog
+    // sector must hold a validation entry (header 1, known
+    // platform, word checksum zero, 0x55AA key) followed by a
+    // bootable (0x88) initial/default entry.
+    let bootable = match boot_catalog_lba {
+        None => {
+            warnings.push(
+                "no El Torito boot record: this image cannot boot a VM as install media".into(),
+            );
+            false
+        }
+        Some(lba) => {
+            let catalog = if lba == 0 || (lba as u64 + 1) * ISO_SECTOR_BYTES > file_size {
+                None
+            } else {
+                read_sector(&mut file, lba as u64).ok()
+            };
+            let valid = catalog.as_ref().is_some_and(|c| {
+                let checksum: u16 = (0..16)
+                    .map(|i| le_u16(&c[i * 2..i * 2 + 2]))
+                    .fold(0u16, u16::wrapping_add);
+                c[0] == 1
+                    && matches!(c[1], 0 | 1 | 2 | 0xef)
+                    && checksum == 0
+                    && c[30] == 0x55
+                    && c[31] == 0xaa
+                    && c[32] == 0x88
+            });
+            if !valid {
+                warnings.push(format!(
+                    "El Torito boot catalog at sector {lba} is missing or invalid;                      this image cannot boot a VM as install media"
+                ));
+            }
+            valid
+        }
+    };
 
     // Root directory: bounded read at the declared extent.
     let root_bytes = primary.root_size_bytes as u64;
@@ -352,13 +459,27 @@ pub fn inspect_iso(path: &Path) -> Result<IsoInspection, String> {
         .map_err(|e| format!("cannot read root directory: {e}"))?;
     let root_entries = parse_root_entries(&root_data, primary.logical_block_bytes as usize)?;
 
+    // A marker whose data extent lies beyond the file is a
+    // name without contents (truncated or forged listing): it
+    // does not count toward Windows-media identification.
+    let block = primary.logical_block_bytes as u64;
+    for entry in &root_entries {
+        let start = entry.extent as u64 * block;
+        if start.saturating_add(entry.size_bytes) > file_size {
+            warnings.push(format!(
+                "root entry {} at extent {} ({} bytes) lies beyond the {file_size}-byte file",
+                entry.name, entry.extent, entry.size_bytes
+            ));
+        }
+    }
     let windows_markers: Vec<&'static str> = WINDOWS_MARKERS
         .iter()
         .copied()
         .filter(|marker| {
-            root_entries
-                .iter()
-                .any(|e| e.name.eq_ignore_ascii_case(marker))
+            root_entries.iter().any(|e| {
+                e.name.eq_ignore_ascii_case(marker)
+                    && (e.extent as u64 * block).saturating_add(e.size_bytes) <= file_size
+            })
         })
         .collect();
     if windows_markers.is_empty() {
@@ -411,6 +532,8 @@ mod tests {
         rec[10..14].copy_from_slice(&size.to_le_bytes());
         rec[14..18].copy_from_slice(&size.to_be_bytes());
         rec[25] = if is_dir { 0x02 } else { 0x00 };
+        rec[28..30].copy_from_slice(&1u16.to_le_bytes());
+        rec[30..32].copy_from_slice(&1u16.to_be_bytes());
         rec[32] = name_len as u8;
         rec[33..33 + name_len].copy_from_slice(name);
         rec
@@ -443,6 +566,20 @@ mod tests {
             img[br + 1..br + 6].copy_from_slice(b"CD001");
             img[br + 6] = 1;
             img[br + 7..br + 7 + 23].copy_from_slice(b"EL TORITO SPECIFICATION");
+            img[br + 0x47..br + 0x4b].copy_from_slice(&14u32.to_le_bytes());
+            // Boot catalog at sector 14: validation entry
+            // (platform 0, checksum zeroed, 0x55AA) + bootable
+            // initial entry.
+            let cat = 14 * 2048;
+            img[cat] = 1;
+            img[cat + 30] = 0x55;
+            img[cat + 31] = 0xaa;
+            let sum: u16 = (0..16)
+                .map(|i| u16::from_le_bytes([img[cat + i * 2], img[cat + i * 2 + 1]]))
+                .fold(0u16, u16::wrapping_add);
+            let fix = 0u16.wrapping_sub(sum);
+            img[cat + 28..cat + 30].copy_from_slice(&fix.to_le_bytes());
+            img[cat + 32] = 0x88;
             next += 1;
         }
         let term = next * 2048;
@@ -455,10 +592,10 @@ mod tests {
         for rec in [
             dir_record(&[0], 19, 2048, true),
             dir_record(&[1], 19, 2048, true),
-            dir_record(b"SETUP.EXE;1", 30, 100_000, false),
-            dir_record(b"SOURCES", 31, 2048, true),
-            dir_record(b"BOOTMGR.;1", 32, 400_000, false),
-            dir_record(b"EFI", 33, 2048, true),
+            dir_record(b"SETUP.EXE;1", 10, 1000, false),
+            dir_record(b"SOURCES", 11, 2048, true),
+            dir_record(b"BOOTMGR.;1", 12, 1000, false),
+            dir_record(b"EFI", 13, 2048, true),
         ] {
             img[pos..pos + rec.len()].copy_from_slice(&rec);
             pos += rec.len();
@@ -486,7 +623,7 @@ mod tests {
         let names: Vec<&str> = got.root_entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["SETUP.EXE", "SOURCES", "BOOTMGR", "EFI"]);
         assert!(got.root_entries[1].is_dir);
-        assert_eq!(got.root_entries[0].size_bytes, 100_000);
+        assert_eq!(got.root_entries[0].size_bytes, 1000);
         assert!(got.looks_like_windows_install_media());
         let _ = std::fs::remove_file(&path);
     }
@@ -547,6 +684,97 @@ mod tests {
         std::fs::write(&path, &img).unwrap();
         let err = inspect_iso(&path).unwrap_err();
         assert!(err.contains("both-endian mismatch"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn proof12_boot_catalog_and_joliet_escape_walked() {
+        // El Torito string with a zeroed boot-catalog pointer:
+        // not bootable, and the reason is named.
+        let path = fixture_iso("p12boot", true, 20);
+        let mut img = std::fs::read(&path).unwrap();
+        img[17 * 2048 + 0x47..17 * 2048 + 0x4b].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &img).unwrap();
+        let got = inspect_iso(&path).unwrap();
+        assert!(!got.bootable, "zero catalog pointer claimed bootable");
+        assert!(
+            got.warnings.iter().any(|w| w.contains("boot catalog")),
+            "{:?}",
+            got.warnings
+        );
+        // Supplementary descriptor without Joliet escape sequences.
+        let mut img = std::fs::read(&path).unwrap();
+        let supp = 18 * 2048;
+        img[supp] = 2;
+        std::fs::write(&path, &img).unwrap();
+        let got = inspect_iso(&path).unwrap();
+        assert!(
+            !got.joliet,
+            "supplementary descriptor without escapes claimed Joliet"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn proof12_marker_extent_beyond_image_not_windows_media() {
+        let path = fixture_iso("p12marker", true, 20);
+        let mut img = std::fs::read(&path).unwrap();
+        // SETUP.EXE record: after dot/dotdot records in root.
+        let root = 19 * 2048;
+        let off =
+            root + dir_record(&[0], 19, 2048, true).len() + dir_record(&[1], 19, 2048, true).len();
+        img[off + 2..off + 6].copy_from_slice(&30u32.to_le_bytes());
+        img[off + 6..off + 10].copy_from_slice(&30u32.to_be_bytes());
+        std::fs::write(&path, &img).unwrap();
+        let got = inspect_iso(&path).unwrap();
+        assert!(
+            !got.windows_markers.contains(&"setup.exe"),
+            "{:?}",
+            got.windows_markers
+        );
+        assert!(!got.looks_like_windows_install_media());
+        assert!(
+            got.warnings.iter().any(|w| w.contains("beyond")),
+            "{:?}",
+            got.warnings
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn proof12_descriptor_version_duplicate_pvd_and_record_shape_refused() {
+        let path = fixture_iso("p12desc", true, 20);
+        let mut img = std::fs::read(&path).unwrap();
+        img[16 * 2048 + 6] = 2; // descriptor version
+        std::fs::write(&path, &img).unwrap();
+        assert!(inspect_iso(&path).is_err(), "descriptor version 2 accepted");
+        // Duplicate primary descriptor in place of the boot record.
+        let mut img = std::fs::read(&fixture_iso("p12dup", true, 20)).unwrap();
+        img[17 * 2048] = 1;
+        std::fs::write(&path, &img).unwrap();
+        assert!(inspect_iso(&path).is_err(), "duplicate PVD accepted");
+        // Directory record both-endian extent mismatch.
+        let mut img = std::fs::read(&fixture_iso("p12be", true, 20)).unwrap();
+        let root = 19 * 2048;
+        let off =
+            root + dir_record(&[0], 19, 2048, true).len() + dir_record(&[1], 19, 2048, true).len();
+        img[off + 6] ^= 0xff;
+        std::fs::write(&path, &img).unwrap();
+        assert!(
+            inspect_iso(&path).is_err(),
+            "dir record both-endian mismatch accepted"
+        );
+        // Record crossing a logical-block boundary.
+        let mut data = vec![0u8; 128];
+        let r1 = dir_record(b"AAAAAAAAAA", 1, 1, false);
+        data[..r1.len()].copy_from_slice(&r1);
+        let r2 = dir_record(b"BBBBBB", 1, 1, false);
+        assert!(r1.len() < 64 && r1.len() + r2.len() > 64);
+        data[r1.len()..r1.len() + r2.len()].copy_from_slice(&r2);
+        assert!(
+            parse_root_entries(&data, 64).is_err(),
+            "block-crossing record accepted"
+        );
         let _ = std::fs::remove_file(&path);
     }
 }
