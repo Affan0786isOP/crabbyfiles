@@ -64,6 +64,7 @@ fn thumbnail_pixels(thumb: render::image::Image, cx: u32) -> Option<ThumbnailPix
     // and the result must fit the requested bound.
     if thumb.width == 0
         || thumb.height == 0
+        || cx == 0
         || cx > MAX_THUMBNAIL_CX
         || thumb.width > cx
         || thumb.height > cx
@@ -266,5 +267,15 @@ mod tests {
         };
         assert!(thumbnail_pixels(huge, u32::MAX).is_none());
         assert!(decode_thumbnail(&tiny_bmp(), u32::MAX).is_none());
+    }
+    #[test]
+    fn proof85_thumbnail_cx_bound_enforced_in_helper() {
+        let img = render::image::Image {
+            width: 2,
+            height: 1,
+            pixels: vec![0, 0],
+        };
+        assert!(thumbnail_pixels(img.clone(), 0).is_none());
+        assert!(thumbnail_pixels(img, MAX_THUMBNAIL_CX + 1).is_none());
     }
 }

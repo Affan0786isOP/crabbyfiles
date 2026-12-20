@@ -1496,9 +1496,21 @@ title = "Crash"
             "[grants]\n\"x\\\"\\n\\\"victim\\\" = [\\\"network\\\"]\" = [\"ui.notify\"]\n",
         )
         .unwrap();
-        save_plugin_grant(&root, "test-plugin", &PermissionSet::new()).unwrap();
-        let grants = load_grants(&root).unwrap();
-        assert!(!grants.contains_key("victim"), "{grants:?}");
+        // The stricter config parser now rejects the crafted
+        // key whole-file (fail-closed): either the re-save is
+        // refused with the file untouched, or it succeeds
+        // without the injected entry. Never injection.
+        let crafted = std::fs::read_to_string(root.join("grants.toml")).unwrap();
+        match save_plugin_grant(&root, "test-plugin", &PermissionSet::new()) {
+            Ok(()) => {
+                let grants = load_grants(&root).unwrap();
+                assert!(!grants.contains_key("victim"), "{grants:?}");
+            }
+            Err(_) => assert_eq!(
+                std::fs::read_to_string(root.join("grants.toml")).unwrap(),
+                crafted
+            ),
+        }
         // Corrupt grants file: saving must not silently clobber
         // every recorded decision.
         std::fs::write(root.join("grants.toml"), "not [valid toml").unwrap();

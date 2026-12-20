@@ -241,15 +241,25 @@ pub(crate) fn is_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{00ad}'
+            | '\u{034f}'
             | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
             | '\u{180e}'
             | '\u{200b}'
             | '\u{200e}'
             | '\u{200f}'
+            | '\u{2028}'
+            | '\u{2029}'
             | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d182}'
+            | '\u{e0100}'..='\u{e01ef}'
     )
 }
 
@@ -1086,5 +1096,24 @@ mod tests {
             .value("abc")
             .text_selection(2, 999);
         assert_eq!(field.sanitized().text_selection, Some((2, 3)));
+    }
+    #[test]
+    fn proof85_extended_format_set_is_stripped() {
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{206a}',
+            '\u{fe0f}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0100}',
+        ] {
+            assert!(is_format_char(c), "{c:?}");
+            assert_eq!(clean_display_text(&format!("a{c}b"), false), "ab");
+        }
     }
 }

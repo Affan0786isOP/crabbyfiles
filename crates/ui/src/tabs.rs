@@ -82,8 +82,10 @@ impl TabBar {
             title: clean_title(title),
             pinned: false,
         };
+        // New tabs are unpinned: never insert inside the pinned
+        // group even when the active tab is pinned.
         let insert = match self.active_index() {
-            Some(i) => i + 1,
+            Some(i) => (i + 1).max(self.pinned_count()),
             None => self.tabs.len(),
         };
         self.tabs.insert(insert, tab);
@@ -407,5 +409,18 @@ mod tests {
             "Safeevil"
         );
         let _ = c;
+    }
+    #[test]
+    fn proof85_open_after_pinned_keeps_pinned_group_first() {
+        let mut bar = TabBar::new();
+        let a = bar.open("A");
+        let b = bar.open("B");
+        assert!(bar.set_pinned(a, true));
+        assert!(bar.set_pinned(b, true));
+        assert!(bar.activate(a));
+        let c = bar.open("C");
+        assert_eq!(bar.pinned_count(), 2);
+        assert_eq!(bar.tabs()[2].id, c);
+        assert!(!bar.tabs()[2].pinned);
     }
 }
