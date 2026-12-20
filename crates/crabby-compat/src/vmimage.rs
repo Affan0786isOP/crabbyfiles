@@ -261,8 +261,15 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         (72, 4, false, false)
     };
     let virtual_size_bytes = be_u64(bytes, 24)?;
-    if virtual_size_bytes == 0 {
-        return None; // a zero-byte guest disk is not a disk
+    // Same bounds every other format here enforces (VDI/VMDK/
+    // raw): a whole number of sectors within the size cap. An
+    // over-cap or ragged virtual size is not a disk any plan
+    // in this crate may call verified.
+    if virtual_size_bytes == 0
+        || virtual_size_bytes % 512 != 0
+        || virtual_size_bytes > MAX_IMAGE_BYTES
+    {
+        return None;
     }
     let l1_size = be_u32(bytes, 36)?;
     let l1_table_offset = be_u64(bytes, 40)?;
@@ -2116,6 +2123,20 @@ fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) 
         && std::str::from_utf8(&description[..desc_end]).is_ok()
         && description[desc_end..].iter().all(|&c| c == 0);
     let parent_uuid_zero = head[0x1A8..0x1C8].iter().all(|&x| x == 0);
+    // Comment field (0x00..0x40): NUL-terminated printable text
+    // (the stock writer's trailing newline allowed), zero-padded
+    // past the terminator, like the description below it. It was
+    // the one header field nobody walked.
+    let comment = &head[0x00..0x40];
+    let comment_end = comment
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(comment.len());
+    let comment_ok = comment[..comment_end]
+        .iter()
+        .all(|&c| (c >= 0x20 && c != 0x7f) || c == b'\n')
+        && std::str::from_utf8(&comment[..comment_end]).is_ok()
+        && comment[comment_end..].iter().all(|&c| c == 0);
     let geometry_ok = (version >> 16) == 1
         && (version & 0xFFFF) <= 1
         && (0x180..=0x1000).contains(&cb_header)
@@ -2139,6 +2160,7 @@ fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) 
         && parent_uuid_zero
         && geometry_fields_ok
         && description_ok
+        && comment_ok
         && (image_type != 2 || c_allocated == c_blocks)
         // The allocated blocks themselves must be in the file,
         // for dynamic images too, not only fixed ones.
@@ -2954,6 +2976,15 @@ pub fn validate_backing_chain_detailed(path: &Path) -> Result<(Vec<PathBuf>, Vec
             }
         }
         let inspection = inspect_image(&current);
+        // An encrypted backing element breaks every plan built
+        // on this chain: no plan here carries a key, and the
+        // top image's own encryption check cannot see it.
+        if !chain.is_empty() && inspection.qcow2.as_ref().is_some_and(|h| h.encrypted) {
+            return Err(format!(
+                "backing image {} is encrypted; qemu-img would need a key this plan never carries",
+                current.display()
+            ));
+        }
         if !inspection.exists {
             return Err(format!("backing image {} is missing", current.display()));
         }
@@ -4009,6 +4040,24 @@ fn require_stopped(state: VmState, action: &str) -> Result<(), Vec<String>> {
     }
 }
 
+/// A plan naming some other program is not a qemu-img plan,
+/// however ready it looks; the spawn gate re-checks this, and
+/// plans refuse it up front instead of reporting ready.
+fn require_qemu_img(qemu_img: &str) -> Result<(), Vec<String>> {
+    let basename = Path::new(qemu_img)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if qemu_img.chars().any(|c| c.is_control())
+        || (basename != "qemu-img" && basename != "qemu-img.exe")
+    {
+        return Err(vec![format!(
+            "program {qemu_img:?} is not qemu-img; refusing to plan it"
+        )]);
+    }
+    Ok(())
+}
+
 /// qemu-img's name for a format (`-f`/`-F`/`-O` values are
 /// lowercase driver names, unlike the display label).
 fn qemu_format_name(format: ImageFormat) -> &'static str {
@@ -4153,6 +4202,7 @@ pub fn plan_snapshot_create(
     qemu_img: &str,
 ) -> Result<ImagePlan, Vec<String>> {
     require_stopped(state, "create a snapshot")?;
+    require_qemu_img(qemu_img)?;
     if snapshot.image_id != image.id {
         return Err(vec![format!(
             "snapshot {:?} belongs to image {:?}, not {:?}; refusing to \
@@ -4307,12 +4357,16 @@ pub fn plan_snapshot_revert(
     qemu_img: &str,
 ) -> Result<ImagePlan, Vec<String>> {
     require_stopped(state, "revert a snapshot")?;
+    require_qemu_img(qemu_img)?;
     let snapshot = registry
         .snapshot(snapshot_id)
         .ok_or_else(|| vec![format!("snapshot {snapshot_id:?} not found")])?;
     let image = registry
         .image(&snapshot.image_id)
         .ok_or_else(|| vec!["snapshot image is not registered".to_string()])?;
+    if !valid_snapshot_name(&snapshot.name) {
+        return Err(vec![format!("invalid snapshot name {:?}", snapshot.name)]);
+    }
     let children = registry.children_of(snapshot_id).len();
     let mut warnings = vec!["reverting discards all guest changes made after the snapshot".into()];
     if children > 0 {
@@ -4358,12 +4412,16 @@ pub fn plan_snapshot_delete(
     qemu_img: &str,
 ) -> Result<ImagePlan, Vec<String>> {
     require_stopped(state, "delete a snapshot")?;
+    require_qemu_img(qemu_img)?;
     let snapshot = registry
         .snapshot(snapshot_id)
         .ok_or_else(|| vec![format!("snapshot {snapshot_id:?} not found")])?;
     let image = registry
         .image(&snapshot.image_id)
         .ok_or_else(|| vec!["snapshot image is not registered".to_string()])?;
+    if !valid_snapshot_name(&snapshot.name) {
+        return Err(vec![format!("invalid snapshot name {:?}", snapshot.name)]);
+    }
     let children = registry.children_of(snapshot_id);
     if snapshot.kind == SnapshotKind::ExternalOverlay && !children.is_empty() {
         return Err(vec![format!(
@@ -4467,6 +4525,7 @@ pub fn plan_clone_image(
     qemu_img: &str,
 ) -> Result<ImagePlan, Vec<String>> {
     require_stopped(state, "clone an image")?;
+    require_qemu_img(qemu_img)?;
     // symlink_metadata, not exists(): a dangling-symlink destination
     // must refuse too, or convert writes through the link.
     if std::fs::symlink_metadata(dest).is_ok() {
@@ -4514,6 +4573,7 @@ pub fn plan_resize_image(
     qemu_img: &str,
 ) -> Result<ImagePlan, Vec<String>> {
     require_stopped(state, "resize an image")?;
+    require_qemu_img(qemu_img)?;
     // Compare in u64 bytes: casting the current size to u32 GiB
     // wraps past 4 TiB, which would let a shrink pose as a grow.
     let new_bytes = u64::from(new_size_gib) * 1024 * 1024 * 1024;
@@ -4578,7 +4638,7 @@ pub fn parse_image_size(text: &str) -> Result<u64, String> {
     // iB only: a bare "20i" or "20Ki" is not a size, and
     // stripping the i would silently shrink the disk.
     let t = match t.strip_suffix(['B', 'b']) {
-        Some(stripped) => match stripped.strip_suffix('i') {
+        Some(stripped) => match stripped.strip_suffix(['i', 'I']) {
             // iB must follow a unit letter ("20GiB", not "20iB").
             Some(unit) if unit.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) => unit,
             Some(_) => return Err(format!("size {text:?} has an iB suffix with no unit")),
@@ -4605,9 +4665,16 @@ pub fn parse_image_size(text: &str) -> Result<u64, String> {
             "size {text:?} is not a non-negative integer with optional K/M/G/T suffix"
         ));
     }
-    let n: u64 = digits
-        .parse()
-        .map_err(|_| format!("size {text:?} is too large"))?;
+    // Leading zeros carry no magnitude: a digit flood of them
+    // must not overflow the parse of a small size.
+    let digits = digits.trim_start_matches('0');
+    let n: u64 = if digits.is_empty() {
+        0
+    } else {
+        digits
+            .parse()
+            .map_err(|_| format!("size {text:?} is too large"))?
+    };
     n.checked_mul(mult)
         .ok_or_else(|| format!("size {text:?} overflows"))
 }
@@ -4625,6 +4692,9 @@ pub fn plan_create_image(
     qemu_img: &str,
 ) -> Result<ImagePlan, Vec<String>> {
     let mut errors = Vec::new();
+    if let Err(e) = require_qemu_img(qemu_img) {
+        errors.extend(e);
+    }
     if !matches!(format, ImageFormat::Qcow2 | ImageFormat::Raw) {
         errors.push(format!(
             "creating {} images is not supported in this subset (qcow2 or raw only)",
@@ -4992,6 +5062,42 @@ pub struct ParsedSnapshot {
     pub vm_clock: String,
 }
 
+/// VM_SIZE as qemu prints it: "<number> <unit>".
+fn valid_listing_vm_size(size: &str) -> bool {
+    let Some((n, unit)) = size.split_once(' ') else {
+        return false;
+    };
+    let (int, frac) = match n.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (n, None),
+    };
+    !int.is_empty()
+        && int.len() <= 10
+        && int.bytes().all(|c| c.is_ascii_digit())
+        && frac
+            .is_none_or(|f| !f.is_empty() && f.len() <= 6 && f.bytes().all(|c| c.is_ascii_digit()))
+        && matches!(unit, "B" | "KiB" | "MiB" | "GiB" | "TiB" | "PiB" | "EiB")
+}
+
+/// VM_CLOCK as qemu prints it: hours (at least two digits, may
+/// exceed 24) :MM:SS.mmm with real minute/second ranges, bounded
+/// by the u64 nanosecond count it derives from.
+fn valid_listing_vm_clock(clock: &str) -> bool {
+    let parts: Vec<&str> = clock.split(':').collect();
+    parts.len() == 3
+        && parts[0].len() >= 2
+        && parts[0].bytes().all(|c| c.is_ascii_digit())
+        && parts[0]
+            .parse::<u64>()
+            .is_ok_and(|hours| hours <= u64::MAX / 3_600_000_000_000)
+        && parts[1].len() == 2
+        && parts[1].parse::<u32>().is_ok_and(|m| m < 60)
+        && parts[2].len() == 6
+        && parts[2].as_bytes()[2] == b'.'
+        && parts[2][..2].parse::<u32>().is_ok_and(|s| s < 60)
+        && parts[2][3..].bytes().all(|c| c.is_ascii_digit())
+}
+
 /// Parse `qemu-img snapshot -l` output. Strict row shape:
 /// `ID TAG <size> <unit> YYYY-MM-DD HH:MM:SS HH:MM:SS.mmm
 /// [ICOUNT|--]`, with a real calendar date (qcow2 snapshot
@@ -5015,44 +5121,9 @@ pub fn parse_qemu_snapshot_list(text: &str) -> Vec<ParsedSnapshot> {
         if !(7..=8).contains(&fields.len()) {
             continue;
         }
-        // VM_SIZE is exactly "<number> <unit>" as qemu prints it.
-        let size_ok = {
-            let n = fields[2];
-            let (int, frac) = match n.split_once('.') {
-                Some((i, f)) => (i, Some(f)),
-                None => (n, None),
-            };
-            !int.is_empty()
-                && int.len() <= 10
-                && int.bytes().all(|c| c.is_ascii_digit())
-                && frac.is_none_or(|f| {
-                    !f.is_empty() && f.len() <= 6 && f.bytes().all(|c| c.is_ascii_digit())
-                })
-                && matches!(
-                    fields[3],
-                    "B" | "KiB" | "MiB" | "GiB" | "TiB" | "PiB" | "EiB"
-                )
-        };
+        let size_ok = valid_listing_vm_size(&format!("{} {}", fields[2], fields[3]));
         let date = format!("{} {}", fields[4], fields[5]);
-        // VM_CLOCK: hours (at least two digits, may exceed 24)
-        // :MM:SS.mmm with real minute/second ranges.
-        let clock_ok = {
-            let parts: Vec<&str> = fields[6].split(':').collect();
-            parts.len() == 3
-                && parts[0].len() >= 2
-                && parts[0].bytes().all(|c| c.is_ascii_digit())
-                // VM clock is a u64 nanosecond count: more
-                // hours than that can hold is forged.
-                && parts[0]
-                    .parse::<u64>()
-                    .is_ok_and(|hours| hours <= u64::MAX / 3_600_000_000_000)
-                && parts[1].len() == 2
-                && parts[1].parse::<u32>().is_ok_and(|m| m < 60)
-                && parts[2].len() == 6
-                && parts[2].as_bytes()[2] == b'.'
-                && parts[2][..2].parse::<u32>().is_ok_and(|s| s < 60)
-                && parts[2][3..].bytes().all(|c| c.is_ascii_digit())
-        };
+        let clock_ok = valid_listing_vm_clock(fields[6]);
         let icount_ok = fields
             .get(7)
             .is_none_or(|f| *f == "--" || f.parse::<u64>().is_ok());
@@ -5198,10 +5269,8 @@ pub fn reconcile_internal_snapshots(
         // control-bearing or oversized id/vm_size/vm_clock
         // must not be merged into the registry description.
         if !valid_snapshot_id(&row.id)
-            || row.vm_size.len() > 64
-            || row.vm_clock.len() > 64
-            || row.vm_size.chars().any(char::is_control)
-            || row.vm_clock.chars().any(char::is_control)
+            || !valid_listing_vm_size(&row.vm_size)
+            || !valid_listing_vm_clock(&row.vm_clock)
             || listing_date_unix(&row.date).is_none_or(|unix| unix < 946_684_800)
         {
             report.skipped.push(format!(
@@ -10452,6 +10521,241 @@ mod proof28_tests {
         assert!(
             register_image_path(&mut reg, &dir.join("disk.raw"), "Disk", GuestOs::Linux, 1).is_ok()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof30b_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+
+    const C: u64 = 65536;
+    fn p32be(b: &mut [u8], o: usize, v: u32) {
+        b[o..o + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    fn p64be(b: &mut [u8], o: usize, v: u64) {
+        b[o..o + 8].copy_from_slice(&v.to_be_bytes());
+    }
+    fn p32le(b: &mut [u8], o: usize, v: u32) {
+        b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn p64le(b: &mut [u8], o: usize, v: u64) {
+        b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn qcow2() -> Vec<u8> {
+        let mut b = vec![0u8; (10 * C) as usize];
+        b[0..4].copy_from_slice(b"QFI\xfb");
+        p32be(&mut b, 4, 3);
+        p32be(&mut b, 20, 16);
+        p64be(&mut b, 24, 1 << 28);
+        p32be(&mut b, 36, 1);
+        p64be(&mut b, 40, 3 * C);
+        p64be(&mut b, 48, C);
+        p32be(&mut b, 56, 1);
+        p32be(&mut b, 96, 4);
+        p32be(&mut b, 100, 104);
+        p64be(&mut b, C as usize, 2 * C);
+        for i in 0..10 {
+            b[2 * C as usize + i * 2 + 1] = 1;
+        }
+        b
+    }
+
+    #[test]
+    fn proof30b_qcow2_virtual_size_cap_and_sector() {
+        // Over the 16 TiB cap every other format enforces, and
+        // a non-sector-multiple virtual size: neither is a disk
+        // any plan here may call verified/ready.
+        let mut b = vec![0u8; C as usize];
+        b[0..4].copy_from_slice(b"QFI\xfb");
+        p32be(&mut b, 4, 3);
+        p32be(&mut b, 20, 16);
+        p64be(&mut b, 40, 3 * C);
+        p64be(&mut b, 48, C);
+        p32be(&mut b, 56, 1);
+        p32be(&mut b, 96, 4);
+        p32be(&mut b, 100, 104);
+        p64be(&mut b, 24, MAX_IMAGE_BYTES + 512);
+        p32be(&mut b, 36, 40000);
+        assert!(
+            parse_qcow2_header(&b).is_none(),
+            "over-cap virtual size parsed"
+        );
+        p64be(&mut b, 24, 513);
+        p32be(&mut b, 36, 1);
+        assert!(
+            parse_qcow2_header(&b).is_none(),
+            "non-sector virtual size parsed"
+        );
+        p64be(&mut b, 24, 512);
+        assert!(
+            parse_qcow2_header(&b).is_some(),
+            "sector virtual size refused"
+        );
+    }
+
+    #[test]
+    fn proof30b_encrypted_backing_chain_refused() {
+        let dir = fixture_dir("proof30b-enc-backing");
+        // AES-encrypted v2 base (crypt_method 1 is v2-only).
+        let mut base = qcow2();
+        p32be(&mut base, 4, 2);
+        p32be(&mut base, 32, 1);
+        base[72..104].fill(0); // v3-only fields are trailing bytes in v2
+        std::fs::write(dir.join("base.qcow2"), &base).unwrap();
+        let got = inspect_image(&dir.join("base.qcow2"));
+        assert!(
+            got.format_verified && got.qcow2.as_ref().is_some_and(|h| h.encrypted),
+            "fixture base not verified-encrypted: {:?}",
+            got.warnings
+        );
+        let mut overlay = qcow2();
+        p64be(&mut overlay, 8, 512);
+        p32be(&mut overlay, 16, 10);
+        overlay[512..522].copy_from_slice(b"base.qcow2");
+        p32be(&mut overlay, 104, 0xe279_2aca);
+        p32be(&mut overlay, 108, 5);
+        overlay[112..117].copy_from_slice(b"qcow2");
+        std::fs::write(dir.join("overlay.qcow2"), &overlay).unwrap();
+        assert!(
+            validate_backing_chain(&dir.join("overlay.qcow2")).is_err(),
+            "chain through encrypted backing validated (no key in any plan)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof30b_vdi_comment_field_walked() {
+        let dir = fixture_dir("proof30b-vdi-comment");
+        let mut b = vec![0u8; 8192 + 2 * 4096];
+        p32le(&mut b, 0x40, 0xBEDA_107F);
+        p32le(&mut b, 0x44, 0x0001_0001);
+        p32le(&mut b, 0x48, 0x190);
+        p32le(&mut b, 0x4C, 1);
+        p32le(&mut b, 0x154, 1024);
+        p32le(&mut b, 0x158, 8192);
+        p32le(&mut b, 0x168, 512);
+        p64le(&mut b, 0x170, 16 * 4096);
+        p32le(&mut b, 0x178, 4096);
+        p32le(&mut b, 0x180, 16);
+        p32le(&mut b, 0x184, 2);
+        b[0x188] = 0x42;
+        for i in 0..16 {
+            p32le(&mut b, 1024 + i * 4, 0xFFFF_FFFF);
+        }
+        p32le(&mut b, 1024, 1);
+        p32le(&mut b, 1028, 0xFFFF_FFFE);
+        p32le(&mut b, 1032, 0);
+        std::fs::write(dir.join("ok.vdi"), &b).unwrap();
+        assert!(
+            inspect_image(&dir.join("ok.vdi")).format_verified,
+            "valid VDI refused"
+        );
+        b[0] = 0x01; // control byte in the 64-byte comment field
+        std::fs::write(dir.join("bad.vdi"), &b).unwrap();
+        assert!(
+            !inspect_image(&dir.join("bad.vdi")).format_verified,
+            "VDI with forged comment field verified"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof30b_reconcile_forged_size_clock_skipped() {
+        let dir = fixture_dir("proof30b-reconcile");
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(VmImage {
+            id: "win".into(),
+            name: "Windows".into(),
+            path: dir.join("win.qcow2"),
+            guest: GuestOs::Windows,
+            created_unix: 1_700_000_000,
+            notes: String::new(),
+        })
+        .unwrap();
+        let row = ParsedSnapshot {
+            id: "1".into(),
+            tag: "clean".into(),
+            vm_size: "lots".into(),
+            date: "2026-12-16 04:00:00".into(),
+            vm_clock: "whenever".into(),
+        };
+        let report = reconcile_internal_snapshots(&mut reg, "win", &[row]).unwrap();
+        assert!(
+            report.added.is_empty() && reg.snapshots().is_empty(),
+            "forged vm_size/vm_clock merged: {report:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof30b_parse_image_size_case_and_leading_zeros() {
+        assert_eq!(parse_image_size("20GIB"), Ok(20 << 30));
+        assert_eq!(parse_image_size("20Gib"), Ok(20 << 30));
+        assert_eq!(
+            parse_image_size(&format!("{}20G", "0".repeat(40))),
+            Ok(20 << 30)
+        );
+        assert!(parse_image_size("20iB").is_err());
+        assert!(parse_image_size("20Gi").is_err());
+    }
+
+    #[test]
+    fn proof30b_snapshot_revert_delete_invalid_name_refused() {
+        let dir = fixture_dir("proof30b-snap-name");
+        std::fs::write(dir.join("win.qcow2"), qcow2()).unwrap();
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(VmImage {
+            id: "win".into(),
+            name: "Windows".into(),
+            path: dir.join("win.qcow2"),
+            guest: GuestOs::Windows,
+            created_unix: 1_700_000_000,
+            notes: String::new(),
+        })
+        .unwrap();
+        reg.add_snapshot(Snapshot {
+            id: "s1".into(),
+            image_id: "win".into(),
+            name: "clean".into(),
+            parent: None,
+            kind: SnapshotKind::Internal,
+            overlay_path: None,
+            created_unix: 1_700_000_100,
+            description: String::new(),
+        })
+        .unwrap();
+        reg.snapshots[0].name = "-evil".into();
+        assert!(
+            plan_snapshot_revert(&reg, "s1", VmState::Stopped, "qemu-img").is_err(),
+            "revert planned with option-like snapshot name"
+        );
+        assert!(
+            plan_snapshot_delete(&reg, "s1", VmState::Stopped, "qemu-img").is_err(),
+            "delete planned with option-like snapshot name"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof30b_plan_qemu_program_name_checked() {
+        let dir = fixture_dir("proof30b-qemu-prog");
+        for prog in ["", "evil", "/tmp/evil", "qemu-img\n--help"] {
+            assert!(
+                plan_create_image(&dir.join("x.qcow2"), ImageFormat::Qcow2, 20 << 30, prog)
+                    .is_err(),
+                "create planned with program {prog:?}"
+            );
+        }
+        assert!(plan_create_image(
+            &dir.join("x.qcow2"),
+            ImageFormat::Qcow2,
+            20 << 30,
+            "/usr/bin/qemu-img"
+        )
+        .is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

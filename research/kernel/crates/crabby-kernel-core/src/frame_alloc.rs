@@ -113,6 +113,12 @@ pub enum BuddyError {
     /// Span base is not aligned to the span size, so block alignment
     /// guarantees (e.g. for DMA) would not hold.
     BaseMisaligned { base: u64 },
+    /// Span starts inside the low-memory reserve (null page,
+    /// real-mode leftovers, firmware data): handing those frames
+    /// out would alias memory the boot path still owns. The
+    /// `from_regions` path never selects them; the explicit-span
+    /// path must refuse them too.
+    BelowLowMemoryReserve { base: u64 },
     /// No region can hold an aligned span of at least one frame.
     NoSuitableRegion,
     /// `reserve_range` overlapped a live allocation.
@@ -178,6 +184,9 @@ impl<'a> BuddyFrameAllocator<'a> {
             return Err(BuddyError::StorageTooSmall {
                 needed_words: needed,
             });
+        }
+        if base < LOW_MEMORY_RESERVE_END {
+            return Err(BuddyError::BelowLowMemoryReserve { base });
         }
         let span_bytes = PAGE_SIZE << order;
         if !base.is_multiple_of(span_bytes) {
@@ -1266,5 +1275,23 @@ mod hostile_round4_tests {
         a.free(frames[50], 0).unwrap();
         assert_eq!(a.allocate(0), Some(frames[50]));
         assert!(a.alloc_visits <= 4 * (MAX_ORDER as usize + 1));
+    }
+}
+
+#[cfg(test)]
+mod proof30b_tests {
+    use super::*;
+    #[test]
+    fn proof30b_span_below_low_reserve_refused() {
+        let mut buf = [0u64; 4];
+        assert!(
+            BuddyFrameAllocator::new(&mut buf, 0, 0).is_err(),
+            "null-page span accepted"
+        );
+        assert!(
+            BuddyFrameAllocator::new(&mut buf, 0x8_0000, 0).is_err(),
+            "span inside low-memory reserve accepted"
+        );
+        assert!(BuddyFrameAllocator::new(&mut buf, LOW_MEMORY_RESERVE_END, 0).is_ok());
     }
 }
