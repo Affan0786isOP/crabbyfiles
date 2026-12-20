@@ -489,6 +489,9 @@ fn decode_xml_bytes(bytes: &[u8], part: &str) -> Result<String> {
             .and_then(|t| t.split(['"', '\'']).nth(1))
         {
             let enc_l = enc.to_ascii_lowercase();
+            if enc_l == "us-ascii" && !text.is_ascii() {
+                return Err(err("part declares us-ascii but holds non-ASCII bytes"));
+            }
             if enc_l != "utf-8" && enc_l != "utf8" && enc_l != "us-ascii" {
                 return Err(ImportError::Unsupported(format!(
                     "XML encoding {enc:?} in {part} (only UTF-8/UTF-16 are decoded)"
@@ -543,6 +546,9 @@ fn xml_unescape(s: &str, part: &str) -> Result<String> {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                if ent.len() == 2 || !ent[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(err(format!("bad character reference &{ent};")));
+                }
                 let n = u32::from_str_radix(&ent[2..], 16)
                     .map_err(|_| err(format!("bad character reference &{ent};")))?;
                 out.push(checked_char(n).ok_or_else(|| {
@@ -552,6 +558,9 @@ fn xml_unescape(s: &str, part: &str) -> Result<String> {
                 })?);
             }
             _ if ent.starts_with('#') => {
+                if ent.len() == 1 || !ent[1..].bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(err(format!("bad character reference &{ent};")));
+                }
                 let n: u32 = ent[1..]
                     .parse()
                     .map_err(|_| err(format!("bad character reference &{ent};")))?;
@@ -577,11 +586,37 @@ fn xml_unescape(s: &str, part: &str) -> Result<String> {
 
 fn checked_char(n: u32) -> Option<char> {
     let c = char::from_u32(n)?;
-    if c == '\t' || c == '\n' || c == '\r' || !c.is_control() {
+    // XML 1.0 Char production (proof54): tab/LF/CR, then
+    // #x20..#xD7FF / #xE000..#xFFFD / supplementary planes.
+    // NUL, other C0 controls and #xFFFE/#xFFFF are not XML
+    // characters however they are spelled.
+    if matches!(c, '\t' | '\n' | '\r')
+        || ('\u{20}'..='\u{d7ff}').contains(&c)
+        || ('\u{e000}'..='\u{fffd}').contains(&c)
+        || c >= '\u{10000}'
+    {
         Some(c)
     } else {
         None
     }
+}
+
+fn valid_xml_name(name: &str) -> bool {
+    // Namespace-aware-ish Name: at most one colon, neither
+    // leading/trailing; start alphabetic or '_', then
+    // alphanumeric / '.' / '-' / '_' / ':'.
+    if name.is_empty() || name.matches(':').count() > 1 {
+        return false;
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap();
+    if !(first.is_alphabetic() || first == '_') {
+        return false;
+    }
+    if name.ends_with(':') {
+        return false;
+    }
+    chars.all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
 
 /// Parse one XML part. Comments, processing instructions and a
@@ -592,11 +627,15 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
         part: part.to_string(),
         message: m.to_string(),
     };
+    if text.chars().any(|c| checked_char(c as u32).is_none()) {
+        return Err(err("part holds a character that is not valid XML"));
+    }
     let b = text.as_bytes();
     let mut pos = 0usize;
     let mut stack: Vec<Xml> = Vec::new();
     let mut root: Option<Xml> = None;
     let mut nodes = 0usize;
+    let mut seen_doctype = false;
 
     let push_node = |stack: &mut Vec<Xml>, root: &mut Option<Xml>, node: Xml| -> Result<()> {
         if let Some(parent) = stack.last_mut() {
@@ -633,6 +672,10 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
             let end = text[pos + 4..]
                 .find("-->")
                 .ok_or_else(|| err("unterminated comment"))?;
+            let content = &text[pos + 4..pos + 4 + end];
+            if content.contains("--") || content.ends_with('-') {
+                return Err(err("comment holds '--'"));
+            }
             pos += 4 + end + 3;
         } else if text[pos..].starts_with("<![CDATA[") {
             let end = text[pos + 9..]
@@ -648,19 +691,45 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
             let end = text[pos + 2..]
                 .find("?>")
                 .ok_or_else(|| err("unterminated processing instruction"))?;
+            let target = text[pos + 2..pos + 2 + end]
+                .split(|c: char| c.is_whitespace())
+                .next()
+                .unwrap_or("");
+            // `xml` is reserved for the declaration, which is
+            // only a declaration at offset 0.
+            if !valid_xml_name(target) || (target.eq_ignore_ascii_case("xml") && pos != 0) {
+                return Err(err("bad processing-instruction target"));
+            }
             pos += 2 + end + 2;
         } else if text[pos..].starts_with("<!") {
             // DOCTYPE or another declaration. An internal subset
             // may carry ENTITY declarations: refuse those
             // outright, skip a plain DOCTYPE.
-            let mut depth = 0i32;
+            // Only a plain DOCTYPE before the root, once. Any
+            // other `<!...>` declaration, an internal subset
+            // (which can carry ENTITY/ATTLIST defaults), or a
+            // second/late DOCTYPE is refused, not skipped.
+            if !text[pos..].starts_with("<!DOCTYPE")
+                || seen_doctype
+                || root.is_some()
+                || !stack.is_empty()
+            {
+                return Err(err("unexpected markup declaration"));
+            }
+            seen_doctype = true;
             let mut i = pos;
             let mut closed = false;
+            let mut quote = 0u8;
             while i < b.len() {
                 match b[i] {
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    b'>' if depth <= 0 => {
+                    q @ (b'"' | b'\'') if quote == 0 => quote = q,
+                    q if q == quote => quote = 0,
+                    b'[' if quote == 0 => {
+                        return Err(ImportError::Unsupported(format!(
+                            "XML internal subset in {part} is refused (XXE protection)"
+                        )));
+                    }
+                    b'>' if quote == 0 => {
                         closed = true;
                         break;
                     }
@@ -681,7 +750,11 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
             let end = text[pos..]
                 .find('>')
                 .ok_or_else(|| err("unterminated end tag"))?;
-            let name = text[pos + 2..pos + end].trim();
+            let raw_name = &text[pos + 2..pos + end];
+            let name = raw_name.trim_end();
+            if !valid_xml_name(name) {
+                return Err(err("bad end-tag name"));
+            }
             let node = stack
                 .pop()
                 .ok_or_else(|| err("end tag without a start tag"))?;
@@ -736,6 +809,9 @@ fn parse_start_tag(text: &str, pos: usize, part: &str) -> Result<(Xml, bool, usi
         return Err(err("empty element name"));
     }
     let name = text[name_start..i].to_string();
+    if !valid_xml_name(&name) {
+        return Err(err("bad element name"));
+    }
     let mut attrs: Vec<(String, String)> = Vec::new();
     loop {
         while i < b.len() && b[i].is_ascii_whitespace() {
@@ -783,6 +859,12 @@ fn parse_start_tag(text: &str, pos: usize, part: &str) -> Result<(Xml, bool, usi
             return Err(err("bad attribute"));
         }
         let a_name = text[a_start..i].to_string();
+        if !valid_xml_name(&a_name) {
+            return Err(err("bad attribute name"));
+        }
+        if attrs.iter().any(|(n, _)| n == &a_name) {
+            return Err(err("duplicate attribute"));
+        }
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -824,9 +906,7 @@ fn parse_start_tag(text: &str, pos: usize, part: &str) -> Result<(Xml, bool, usi
             })
             .collect();
         let value = xml_unescape(&normalised, part)?;
-        if !attrs.iter().any(|(n, _)| n == &a_name) {
-            attrs.push((a_name, value));
-        }
+        attrs.push((a_name, value));
     }
 }
 
@@ -835,15 +915,19 @@ fn parse_start_tag(text: &str, pos: usize, part: &str) -> Result<(Xml, bool, usi
 /// `RRGGBB`, `#RRGGBB` or `AARRGGBB` to 0xRRGGBB. `auto` and
 /// theme references return `None` (theme ink).
 fn parse_color(s: &str) -> Option<u32> {
-    let s = s.trim().trim_start_matches('#');
+    let s = s.trim();
+    let s = s.strip_prefix('#').unwrap_or(s);
     if s.eq_ignore_ascii_case("auto") || s.is_empty() {
+        return None;
+    }
+    // Hex digits only: `+F0000`/`##FF0000` are not colours.
+    if !matches!(s.len(), 6 | 8) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let v = u32::from_str_radix(s, 16).ok()?;
     match s.len() {
         6 => Some(v),
-        8 => Some(v & 0x00FF_FFFF),
-        _ => None,
+        _ => Some(v & 0x00FF_FFFF),
     }
 }
 
@@ -853,16 +937,19 @@ fn on_off(el: Option<&Xml>) -> bool {
         None => false,
         Some(e) => match e.attr("val") {
             None => true,
-            Some(v) => !matches!(
+            // Unknown spellings fail closed, not true.
+            Some(v) => matches!(
                 v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no" | "none"
+                "1" | "true" | "on" | "yes"
             ),
         },
     }
 }
 
 fn attr_f64(el: &Xml, local: &str) -> Option<f64> {
-    el.attr(local).and_then(|v| v.trim().parse().ok())
+    el.attr(local)
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite())
 }
 fn attr_i64(el: &Xml, local: &str) -> Option<i64> {
     el.attr(local).and_then(|v| v.trim().parse().ok())
@@ -886,7 +973,8 @@ fn length_pt(s: &str) -> Option<f64> {
         "px" => 0.75,
         _ => return None,
     };
-    Some(n * factor)
+    let out = n * factor;
+    out.is_finite().then_some(out)
 }
 
 /// Resolve a relationship target against its source part's
@@ -894,10 +982,32 @@ fn length_pt(s: &str) -> Option<f64> {
 /// absolute URIs, return `None` (never fetched).
 fn resolve_target(base_dir: &str, target: &str) -> Option<String> {
     let target = target.trim();
-    if target.contains("://") || target.starts_with("mailto:") {
+    // Any scheme (`file:`, `data:`, `C:`...), backslash
+    // separator, fragment/query, protocol-relative `//host`,
+    // or control/format character is not a package part.
+    if target.is_empty()
+        || target.starts_with("//")
+        || target.contains('\\')
+        || target.contains('#')
+        || target.contains('?')
+        || target.chars().any(|c| c.is_control())
+        || target
+            .split('/')
+            .next()
+            .is_some_and(|first| first.contains(':'))
+    {
         return None;
     }
-    let decoded = percent_decode(target);
+    let decoded = percent_decode(target)?;
+    if decoded.contains('\\')
+        || decoded.chars().any(|c| c.is_control())
+        || decoded
+            .split('/')
+            .next()
+            .is_some_and(|first| first.contains(':'))
+    {
+        return None;
+    }
     let joined = if let Some(abs) = decoded.strip_prefix('/') {
         abs.to_string()
     } else if base_dir.is_empty() {
@@ -922,25 +1032,29 @@ fn resolve_target(base_dir: &str, target: &str) -> Option<String> {
     }
 }
 
-fn percent_decode(s: &str) -> String {
+fn percent_decode(s: &str) -> Option<String> {
+    // Strict: a malformed escape or non-UTF-8 result must not
+    // lossy-alias a different package part.
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && (b[i + 1] as char).is_ascii_hexdigit()
-            && (b[i + 2] as char).is_ascii_hexdigit()
-        {
-            let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("0");
-            out.push(u8::from_str_radix(hex, 16).unwrap_or(b'%'));
+        if b[i] == b'%' {
+            if i + 2 >= b.len()
+                || !(b[i + 1] as char).is_ascii_hexdigit()
+                || !(b[i + 2] as char).is_ascii_hexdigit()
+            {
+                return None;
+            }
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
             out.push(b[i]);
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 /// Relationship id -> (resolved target, type) for a `.rels` part.
@@ -950,12 +1064,24 @@ fn read_rels(
     base_dir: &str,
 ) -> Result<HashMap<String, (String, String)>> {
     let mut map = HashMap::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
     if let Some(root) = pkg.xml(rels_part)? {
         for rel in root.children_named("Relationship") {
             let (Some(id), Some(target)) = (rel.attr("Id"), rel.attr("Target")) else {
                 continue;
             };
-            if rel.attr("TargetMode") == Some("External") {
+            // A duplicate Id is a spliced .rels: the second
+            // entry must not redirect the first one's target.
+            if !seen_ids.insert(id.to_string()) {
+                return Err(ImportError::InvalidXml {
+                    part: rels_part.to_string(),
+                    message: format!("duplicate relationship id {id:?}"),
+                });
+            }
+            if rel
+                .attr("TargetMode")
+                .is_some_and(|m| !m.eq_ignore_ascii_case("Internal"))
+            {
                 continue;
             }
             if let Some(resolved) = resolve_target(base_dir, target) {
@@ -6979,5 +7105,41 @@ mod tests {
             }
             other => panic!("expected writer import, got {:?}", other.kind()),
         }
+    }
+
+    #[test]
+    fn proof54_xml_and_rels_hostile() {
+        for bad in [
+            "<a x=\"1\" x=\"2\"/>",
+            "<a<b/>",
+            "<a>\u{0}</a>",
+            "<a x=\"\u{1}\"/>",
+            "<a></ a>",
+            "<a><!-- x -- y --></a>",
+            "<a><![CDATA[\u{0}]]></a>",
+            "<a>&#xFFFE;</a>",
+            "<a>&#0;</a>",
+        ] {
+            assert!(parse_xml(bad.as_bytes(), "t.xml").is_err(), "{bad:?}");
+        }
+        assert!(parse_xml(b"<a x=\"1\">t</a>", "t.xml").is_ok());
+        // External rels in any case, duplicate ids, scheme/backslash/fragment targets.
+        assert_eq!(resolve_target("word", "file:///etc/passwd"), None);
+        assert_eq!(resolve_target("word", "..\\secret.xml"), None);
+        assert_eq!(resolve_target("word", "document.xml#frag"), None);
+        assert_eq!(resolve_target("word", "doc%zz.xml"), None);
+        assert_eq!(resolve_target("word", "doc%ff.xml"), None);
+        assert_eq!(resolve_target("word", "//host/document.xml"), None);
+        assert_eq!(parse_color("+F0000"), None);
+        assert_eq!(parse_color("##FF0000"), None);
+        assert_eq!(parse_color("#FF0000"), Some(0xFF0000));
+        let el = parse_xml(b"<a val=\"banana\"/>", "t.xml").unwrap();
+        assert!(!on_off(Some(&el)));
+        let el = parse_xml(b"<a val=\"1\"/>", "t.xml").unwrap();
+        assert!(on_off(Some(&el)));
+        let el = parse_xml(b"<a n=\"NaN\"/>", "t.xml").unwrap();
+        assert_eq!(attr_f64(&el, "n"), None);
+        assert_eq!(length_pt("infpt"), None);
+        assert_eq!(length_pt("12pt"), Some(12.0));
     }
 }

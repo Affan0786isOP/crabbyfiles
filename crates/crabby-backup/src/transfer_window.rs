@@ -61,13 +61,18 @@ pub fn parse_clock(text: &str) -> Result<u32, String> {
     let (h, m) = text
         .split_once(':')
         .ok_or_else(|| format!("clock {text:?} is not HH:MM"))?;
-    let hour: u32 = h
-        .parse()
-        .map_err(|_| format!("clock {text:?} has a bad hour"))?;
-    let minute: u32 = m
-        .parse()
-        .map_err(|_| format!("clock {text:?} has a bad minute"))?;
-    if hour > 23 || minute > 59 || h.len() != 2 || m.len() != 2 {
+    // Canonical HH:MM only: `+1:00` is not a clock spelling
+    // the writer emits, and a sign must not alias 01:00.
+    if h.len() != 2
+        || m.len() != 2
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("clock {text:?} is not canonical HH:MM; refusing"));
+    }
+    let hour: u32 = h.parse().unwrap();
+    let minute: u32 = m.parse().unwrap();
+    if hour > 23 || minute > 59 {
         return Err(format!("clock {text:?} is outside 00:00..=23:59; refusing"));
     }
     Ok(hour * 60 + minute)
@@ -107,8 +112,8 @@ impl TransferWindow {
         if job_id.trim().is_empty() || job_id.trim() != job_id || job_id.chars().count() > 96 {
             return Err("transfer window job id is empty, padded or over 96 chars".into());
         }
-        if job_id.chars().any(|c| c.is_control()) {
-            return Err("transfer window job id holds control characters".into());
+        if job_id.chars().any(|c| c.is_control()) || crate::has_invisible_format(job_id) {
+            return Err("transfer window job id holds control/format characters".into());
         }
         if max_kib_per_sec > MAX_KIB_PER_SEC || metered_kib_per_sec > MAX_KIB_PER_SEC {
             return Err(format!(
@@ -146,7 +151,10 @@ impl TransferWindow {
         let mut metered = MeteredPolicy::Allow;
         let mut battery = false;
         let mut seen: Vec<&str> = Vec::new();
-        for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        for part in spec.split(',').map(str::trim) {
+            if part.is_empty() {
+                return Err("transfer window spec has an empty part; refusing".into());
+            }
             let (key, value) = part
                 .split_once('=')
                 .ok_or_else(|| format!("transfer window spec part {part:?} is not key=value"))?;
@@ -156,14 +164,12 @@ impl TransferWindow {
             seen.push(key);
             match key {
                 "rate" => {
-                    rate = value
-                        .parse()
-                        .map_err(|_| format!("rate {value:?} is not KiB/s"))?
+                    rate = crate::parse_canonical_u64(value)
+                        .ok_or_else(|| format!("rate {value:?} is not canonical KiB/s"))?
                 }
                 "metered_rate" => {
-                    metered_rate = value
-                        .parse()
-                        .map_err(|_| format!("metered_rate {value:?} is not KiB/s"))?
+                    metered_rate = crate::parse_canonical_u64(value)
+                        .ok_or_else(|| format!("metered_rate {value:?} is not canonical KiB/s"))?
                 }
                 "start" => start = parse_clock(value)?,
                 "end" => end = parse_clock(value)?,
@@ -352,16 +358,21 @@ impl TransferWindow {
             return Err(format!("transfer-window record {line:?} is malformed"));
         }
         let num = |i: usize| -> Result<u64, String> {
-            parts[i]
-                .parse()
-                .map_err(|_| format!("transfer-window record {line:?} has a bad number"))
+            crate::parse_canonical_u64(parts[i])
+                .ok_or_else(|| format!("transfer-window record {line:?} has a bad number"))
+        };
+        // Minutes are u32 in the model: a u64 spelling must not
+        // truncate (2^32+60 wrapping to 01:00) into a valid one.
+        let minute = |i: usize| -> Result<u32, String> {
+            u32::try_from(num(i)?)
+                .map_err(|_| format!("transfer-window record {line:?} minute out of range"))
         };
         TransferWindow::new(
             &unesc(parts[0])?,
             num(1)?,
             num(2)?,
-            num(3)? as u32,
-            num(4)? as u32,
+            minute(3)?,
+            minute(4)?,
             MeteredPolicy::parse(parts[5])?,
             match parts[6] {
                 "0" => false,
@@ -612,5 +623,30 @@ mod tests {
             assert!(save_window(&dir, &w).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof54_clock_spec_and_decode_canonical() {
+        for bad in ["+1:00", "01:+0", " 01:00", "01:00 ", "1:00"] {
+            assert!(parse_clock(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse_clock("01:00").unwrap(), 60);
+        for bad in [
+            "rate=+512",
+            "rate=0512",
+            "rate=512,",
+            ",rate=512",
+            "rate=512,,start=01:00",
+        ] {
+            assert!(TransferWindow::parse_spec("j", bad, 1).is_err(), "{bad:?}");
+        }
+        // u64 minutes must not truncate into a valid minute.
+        let text = "crabby-backup-transfer-window v1\nwindow: j|0|0|4294967356|0|allow|0|1\n";
+        assert!(TransferWindow::decode(text).is_err());
+        let text = "crabby-backup-transfer-window v1\nwindow: j|0512|0|0|0|allow|0|001\n";
+        assert!(TransferWindow::decode(text).is_err());
+        assert!(
+            TransferWindow::new("j\u{200b}", 0, 0, 0, 0, MeteredPolicy::Allow, false, 1).is_err()
+        );
     }
 }
