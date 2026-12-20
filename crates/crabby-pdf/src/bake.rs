@@ -332,22 +332,47 @@ pub(crate) fn existing_annots(dict: &str) -> Result<Vec<u32>> {
         let Some(close) = arr.find(']') else {
             return err("unterminated /Annots array");
         };
-        let mut refs = Vec::new();
-        let tokens: Vec<&str> = arr[..close].split_whitespace().collect();
-        let mut i = 0;
-        while i + 2 < tokens.len() + 1 && i + 2 <= tokens.len().saturating_sub(1) {
-            if tokens.get(i + 2) == Some(&"R") {
-                if let Ok(n) = tokens[i].parse::<u32>() {
-                    refs.push(n);
-                    if refs.len() > 100_000 {
-                        return err(
-                            "existing /Annots array is implausibly large; refusing to rewrite",
-                        );
+        // Every entry must be an indirect reference. A
+        // direct-dict annotation or a malformed token was
+        // silently dropped here, so import lost it and a
+        // replace-bake (which strips /Annots) deleted it
+        // from the document. Refuse to rewrite instead.
+        // Comments are whitespace.
+        let mut cleaned = String::with_capacity(close);
+        let mut chars = arr[..close].chars();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                for c in chars.by_ref() {
+                    if c == '\n' || c == '\r' {
+                        cleaned.push('\n');
+                        break;
                     }
                 }
-                i += 3;
             } else {
-                i += 1;
+                cleaned.push(c);
+            }
+        }
+        let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+        if tokens.len() % 3 != 0 {
+            return err("existing /Annots array holds a non-reference entry; refusing to rewrite");
+        }
+        let mut refs: Vec<u32> = Vec::new();
+        for triple in tokens.chunks_exact(3) {
+            let (Ok(n), Ok(_gen)) = (triple[0].parse::<u32>(), triple[1].parse::<u32>()) else {
+                return err(
+                    "existing /Annots array holds a non-reference entry; refusing to rewrite",
+                );
+            };
+            if triple[2] != "R" || n == 0 {
+                return err(
+                    "existing /Annots array holds a non-reference entry; refusing to rewrite",
+                );
+            }
+            if !refs.contains(&n) {
+                refs.push(n);
+            }
+            if refs.len() > 100_000 {
+                return err("existing /Annots array is implausibly large; refusing to rewrite");
             }
         }
         Ok(refs)
@@ -413,46 +438,75 @@ pub(crate) fn pdf_string(s: &str) -> String {
 }
 
 fn parse_pdf_string_value(dict: &str, key: &str) -> Option<String> {
-    let needle = format!("/{key}");
-    // Whole-name token only: /T must not match /Type.
-    let mut search = 0;
-    let at = loop {
-        let at = dict[search..].find(&needle)? + search;
-        let next = dict[at + needle.len()..].chars().next();
-        if next.is_some_and(|c| c.is_ascii_alphanumeric()) {
-            search = at + needle.len();
-            continue;
-        }
-        break at;
-    };
-    let after = dict[at + needle.len()..].trim_start();
+    // Whole-name token outside strings/comments (any #xx
+    // spelling), via the shared dict primitive: a raw
+    // substring search reads a `/Contents` mentioned inside
+    // an earlier string value as the annotation text.
+    let after = crate::scan::key_value_rest(dict, key)?.trim_start();
     if let Some(hex) = after.strip_prefix('<') {
         if hex.starts_with('<') {
             return None; // a dict, not a string
         }
         let close = hex.find('>')?;
-        let digits: String = hex[..close]
-            .chars()
-            .filter(|c| c.is_ascii_hexdigit())
-            .collect();
-        let mut bytes = Vec::new();
-        let mut chars = digits.chars();
-        while let (Some(a), Some(b)) = (chars.next(), chars.next()) {
-            bytes.push(u8::from_str_radix(&format!("{a}{b}"), 16).ok()?);
+        // Strict hex: filtering garbage out fabricates a
+        // different string than the producer wrote. An odd
+        // final nibble pads with 0 (ISO 32000 7.3.4.1).
+        let mut digits: Vec<u8> = Vec::new();
+        for b in hex[..close].bytes() {
+            if b.is_ascii_hexdigit() {
+                digits.push(b);
+            } else if !b.is_ascii_whitespace() {
+                return None;
+            }
+        }
+        if digits.len() % 2 != 0 {
+            digits.push(b'0');
+        }
+        let mut bytes = Vec::with_capacity(digits.len() / 2);
+        for pair in digits.chunks_exact(2) {
+            bytes.push(u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?);
         }
         Some(decode_pdf_string(&bytes))
     } else if after.starts_with('(') {
+        // Literal string with the full escape set: \n \r \t
+        // \b \f \( \) \\, up-to-3-digit octal, and a
+        // backslash-newline line continuation. An
+        // unterminated literal is not a partial string.
         let mut bytes = Vec::new();
-        let mut chars = after[1..].chars();
-        let mut depth = 1;
+        let mut chars = after[1..].chars().peekable();
+        let mut depth = 1usize;
         while let Some(c) = chars.next() {
             match c {
                 '\\' => match chars.next() {
                     Some('n') => bytes.push(b'\n'),
                     Some('r') => bytes.push(b'\r'),
                     Some('t') => bytes.push(b'\t'),
-                    Some(other) => bytes.push(other as u8),
-                    None => break,
+                    Some('b') => bytes.push(0x08),
+                    Some('f') => bytes.push(0x0c),
+                    Some('\n') => {}
+                    Some('\r') => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                    }
+                    Some(d @ '0'..='7') => {
+                        let mut value = d as u32 - '0' as u32;
+                        for _ in 0..2 {
+                            match chars.peek() {
+                                Some(d @ '0'..='7') => {
+                                    value = value * 8 + (*d as u32 - '0' as u32);
+                                    chars.next();
+                                }
+                                _ => break,
+                            }
+                        }
+                        bytes.push(value as u8);
+                    }
+                    Some(other) => {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                    }
+                    None => return None,
                 },
                 '(' => {
                     depth += 1;
@@ -461,14 +515,17 @@ fn parse_pdf_string_value(dict: &str, key: &str) -> Option<String> {
                 ')' => {
                     depth -= 1;
                     if depth == 0 {
-                        break;
+                        return Some(decode_pdf_string(&bytes));
                     }
                     bytes.push(b')');
                 }
-                c => bytes.push(c as u8),
+                c => {
+                    let mut buf = [0u8; 4];
+                    bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
             }
         }
-        Some(decode_pdf_string(&bytes))
+        None
     } else {
         None
     }
@@ -1313,5 +1370,53 @@ mod tests {
             bake_annotations(&pdf, &AnnotationStore::new(), BakeMode::Append).unwrap(),
             pdf
         );
+    }
+
+    #[test]
+    fn proof12_annot_string_and_annots_strictness() {
+        // /Contents mentioned inside an earlier string value
+        // is not the annotation text; the real /Contents
+        // (here #xx-spelled key, octal escape, odd hex) wins.
+        let dict = "<< /Subtype /Text /T (/Contents (fake)) \
+                    /Cont#65nts (real \\053 text) >>";
+        assert_eq!(
+            parse_pdf_string_value(dict, "Contents").as_deref(),
+            Some("real + text")
+        );
+        // Hex garbage is refused, not filtered into a
+        // different string; an odd final nibble pads (spec).
+        assert_eq!(
+            parse_pdf_string_value("<< /Contents <4G1> >>", "Contents"),
+            None
+        );
+        assert_eq!(
+            parse_pdf_string_value("<< /Contents <41> >>", "Contents").as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            parse_pdf_string_value("<< /Contents <4> >>", "Contents").as_deref(),
+            Some("@")
+        );
+        // Unterminated literal is not a partial string.
+        assert_eq!(
+            parse_pdf_string_value("<< /Contents (open >>", "Contents"),
+            None
+        );
+        // Direct-dict / malformed /Annots entries were
+        // silently dropped, so a replace-bake would delete
+        // annotations it never imported. Refuse instead.
+        for dict in [
+            "<< /Annots [5 0 R << /Subtype /Text >>] >>",
+            "<< /Annots [5 0 R junk] >>",
+            "<< /Annots [5 0] >>",
+            "<< /Annots [(note)] >>",
+        ] {
+            assert!(existing_annots(dict).is_err(), "{dict}");
+        }
+        assert_eq!(
+            existing_annots("<< /Annots [5 0 R 6 2 R] >>").unwrap(),
+            vec![5, 6]
+        );
+        assert!(existing_annots("<< /Annots [] >>").unwrap().is_empty());
     }
 }
