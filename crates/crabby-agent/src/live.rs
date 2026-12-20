@@ -231,6 +231,82 @@ fn load_or_fresh<T>(
     }
 }
 
+/// Lexically normalized absolute form of a store path for
+/// alias comparison: `.`/`..` segments resolved without
+/// touching the filesystem (the file may not exist yet), a
+/// relative path anchored at the cwd. Symlink aliases of an
+/// existing store are caught by canonicalizing when possible.
+fn normalized_store_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    // Resolve `.`/`..` lexically first (a `sub/../` alias of a
+    // missing store must compare equal even when `sub` exists),
+    // then canonicalize the parent: a symlinked parent
+    // directory aliases a missing store just as surely as a
+    // symlinked store file.
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    match (out.parent(), out.file_name()) {
+        (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
+            Ok(canonical_parent) => canonical_parent.join(name),
+            Err(_) => out,
+        },
+        _ => out,
+    }
+}
+
+/// Two live stores at one path (env overrides pointing clock
+/// and notes at the same file, a `./` or `sub/../` alias, a
+/// symlinked directory) would load as two stores and then
+/// persist over each other in different formats. Refuse
+/// before anything is registered or loaded.
+fn refuse_store_aliases(
+    paths: &LivePaths,
+    store_home_override: Option<&Path>,
+) -> Result<(), BusError> {
+    // The store app reads the P1 override when present; the
+    // paths.store_home it replaces is not a live store then
+    // and must not false-refuse startup.
+    let mut stores = paths.stores();
+    if let Some(home) = store_home_override {
+        for (app, path) in &mut stores {
+            if *app == "store" {
+                *path = home.to_path_buf();
+            }
+        }
+    }
+    for (i, (app_a, path_a)) in stores.iter().enumerate() {
+        for (app_b, path_b) in &stores[i + 1..] {
+            if normalized_store_path(path_a) == normalized_store_path(path_b) {
+                return Err(BusError::Failed {
+                    reason: format!(
+                        "live {app_a} store {} and live {app_b} store {} are the same                          path; refusing to start rather than let two stores persist                          over each other",
+                        path_a.display(),
+                        path_b.display()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Register the full suite with live state. Same action
 /// surface and grants model as
 /// [`crate::apps::register_suite`]; only the backing state
@@ -240,6 +316,7 @@ pub fn register_live_suite(
     options: SuiteHostOptions,
     paths: &LivePaths,
 ) -> Result<LiveReport, BusError> {
+    refuse_store_aliases(paths, options.p1.store_home.as_deref())?;
     let mut report = LiveReport::default();
 
     // Search scope from the same policy, before it moves into
@@ -731,16 +808,7 @@ impl SharedHost {
                 let clean = |text: &str| {
                     text.chars()
                         .flat_map(|c| {
-                            if c.is_control()
-                                || matches!(c, '\u{00ad}' | '\u{061c}'
-                                    | '\u{180b}'..='\u{180f}'
-                                    | '\u{200b}'..='\u{200f}'
-                                    | '\u{2028}'..='\u{202e}'
-                                    | '\u{2060}'..='\u{206f}'
-                                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
-                                    | '\u{e0000}'..='\u{e007f}'
-                                    | '\u{e0100}'..='\u{e01ef}')
-                            {
+                            if c.is_control() || crabby_agent_types::is_invisible_format_char(c) {
                                 format!("\\u{{{:x}}}", c as u32).chars().collect::<Vec<_>>()
                             } else {
                                 vec![c]

@@ -46,6 +46,41 @@ pub fn action_id(tool: &str) -> String {
     tool.replace("__", ".")
 }
 
+/// Tool-name grammar: `segment(__segment)+` where each segment
+/// is the grant-grammar segment (`[a-z0-9_]`, 1-64 chars).
+/// Underscores may lead/trail a segment (`clock.add_` is a
+/// well-formed action and must be callable as `clock__add_`),
+/// but `___` is malformed: it is the ambiguous boundary where
+/// an app trailing underscore and a verb leading underscore
+/// encode identically, so neither action is nameable here.
+fn tool_name_well_formed(name: &str) -> bool {
+    let segment = |seg: &str| {
+        !seg.is_empty()
+            && seg.len() <= 64
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    name.len() <= 160 && !name.contains("___") && {
+        let mut parts = name.split("__");
+        match (parts.next(), parts.next()) {
+            (Some(first), Some(second)) => segment(first) && segment(second) && parts.all(segment),
+            _ => false,
+        }
+    }
+}
+
+/// Can this action id be named by a tool name that decodes
+/// back to exactly it? `clock_.add` encodes to `clock___add`,
+/// which decodes to `clock._add`: listing it would promise a
+/// tool no call can reach, and calling that name would
+/// dispatch a different action. Such actions stay reachable
+/// over IPC (exact action ids) but are not listed here.
+fn tool_name_representable(action: &str) -> bool {
+    let name = tool_name(action);
+    tool_name_well_formed(&name) && action_id(&name) == action
+}
+
 /// Handle one JSON-RPC message; `None` for notifications.
 /// `session` is the host-owned session bound to this
 /// transport; it, not anything in the message, determines
@@ -232,7 +267,7 @@ fn tools_list(host: &Host, session: &SessionId) -> Json {
     let tools: Vec<Json> = host
         .descriptors(session)
         .iter()
-        .filter(|(_, allowed, _)| *allowed)
+        .filter(|(desc, allowed, _)| *allowed && tool_name_representable(&desc.id))
         .map(|(desc, allowed, reason)| {
             let mut schema = desc.input_schema.clone();
             if let Json::Obj(map) = &mut schema {
@@ -334,22 +369,10 @@ fn tools_call(host: &mut Host, session: &SessionId, params: &Json, now_unix: i64
     let Some(name) = params.get("name").and_then(Json::as_str) else {
         return invalid(host, "<none>", "tool name must be a string");
     };
-    // Tool-name grammar is exactly `app__name` with grant-
-    // grammar segments: a triple underscore or dotted name is
-    // malformed input, not an unknown action to dispatch.
-    let segment = |seg: &str| {
-        !seg.is_empty()
-            && !seg.starts_with('_')
-            && !seg.ends_with('_')
-            && !seg.contains("__")
-            && seg
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-    };
-    let name_ok = name.len() <= 160
-        && name
-            .split_once("__")
-            .is_some_and(|(app, verb)| segment(app) && segment(verb));
+    // Tool-name grammar mirrors the grant grammar (see
+    // tool_name_well_formed): a name outside it is malformed
+    // input, not an unknown action to dispatch.
+    let name_ok = tool_name_well_formed(name);
     if !name_ok {
         return invalid(host, "<none>", "tool name is malformed");
     }
