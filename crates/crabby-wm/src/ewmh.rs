@@ -146,18 +146,11 @@ fn clean_prop_text(part: &[u8], max_chars: usize) -> String {
     // characters and cap length before they reach the model.
     String::from_utf8_lossy(part)
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                        | '\u{200b}'..='\u{200f}' | '\u{061c}'
-                        | '\u{2060}'..='\u{2064}' | '\u{00ad}' | '\u{034f}'
-                        | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
-                        | '\u{e0100}'..='\u{e01ef}' | '\u{fff9}'..='\u{fffc}'
-                        | '\u{e0000}'..='\u{e007f}'
-                )
-        })
+        // Canonical extended set (proof105): the narrower list
+        // missed Hangul/Khmer fillers, Mongolian separators,
+        // deprecated formats, braille blank and shorthand/
+        // musical format controls in desktop/WM_CLASS names.
+        .filter(|c| !c.is_control() && !crate::rules::is_format_char(*c))
         .take(max_chars)
         .collect()
 }
@@ -942,5 +935,24 @@ mod proof3_tests {
         // Out of range: current desktop, never sticky.
         assert_eq!(desktop_or_current(Some(7), 4, Some(1)), Some(1));
         assert_eq!(desktop_or_current(Some(7), 4, None), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_clean_prop_text_canonical_set() {
+        // Narrower list missed Hangul/Khmer fillers, Mongolian
+        // separators, deprecated formats, braille blank and
+        // shorthand/musical format controls.
+        let raw =
+            "Wo\u{115f}rk\u{17b4}\u{180b}\u{206a}\u{2800}\u{3164}\u{ffa0}\u{1bca0}\u{1d173}\0";
+        assert_eq!(
+            parse_desktop_names(raw.as_bytes()),
+            vec!["Work".to_string()]
+        );
+        let (inst, class) = parse_wm_class("fi\u{180f}re\0Fire\u{1bca1}fox\0".as_bytes());
+        assert_eq!((inst.as_str(), class.as_str()), ("fire", "Firefox"));
     }
 }

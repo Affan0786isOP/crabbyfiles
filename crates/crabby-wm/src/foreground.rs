@@ -70,7 +70,9 @@ pub const REFRESH_SECS: u64 = 60;
 /// Normalize and validate a raw app identity (`WM_CLASS`
 /// class): surrounding whitespace is trimmed, then the seam
 /// rules apply — non-empty, at most [`MAX_IDENTITY_BYTES`]
-/// bytes, no control characters, not the reserved `none`
+/// bytes, no control or invisible/format characters (a
+/// format-spoofed `none\u{200b}` or look-alike app id is not
+/// an identity), not the reserved `none`
 /// (exact, lower-case; `None` is a distinct legal identity,
 /// as the reader treats it). Anything else is `None`, the
 /// explicit unknown, never a repaired guess.
@@ -79,7 +81,9 @@ pub fn normalize_identity(raw: &str) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.len() > MAX_IDENTITY_BYTES
         || trimmed == "none"
-        || trimmed.chars().any(char::is_control)
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || crate::rules::is_format_char(c))
     {
         return None;
     }
@@ -621,5 +625,22 @@ mod tests {
         let err = publish(&linked_dir.join("foreground-app.txt"), None, 7, 1).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
         assert!(!real_dir.join("foreground-app.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_identity_format_spoof_refused() {
+        for bad in [
+            "none\u{200b}",
+            "org\u{115f}x",
+            "a\u{e0041}b",
+            "Fire\u{1d173}fox",
+        ] {
+            assert_eq!(normalize_identity(bad), None, "{bad:?}");
+        }
+        assert_eq!(normalize_identity("Firefox").as_deref(), Some("Firefox"));
     }
 }

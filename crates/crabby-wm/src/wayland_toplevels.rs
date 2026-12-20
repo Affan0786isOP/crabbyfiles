@@ -630,9 +630,9 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
             || app.len() > 256
             || app.contains(':')
             || app.chars().any(|c| {
-                c.is_control()
-                    || c.is_whitespace()
-                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{061c}' | '\u{feff}')
+                // Canonical extended set (proof105): a narrower
+                // list let filler/tag-spoofed app ids through.
+                c.is_control() || c.is_whitespace() || crate::rules::is_format_char(c)
             })
         {
             return Err(err());
@@ -697,10 +697,9 @@ impl WorkspaceSelector {
         if spec.is_empty()
             || spec.len() > 256
             || spec.trim() != spec
-            || spec.chars().any(|c| {
-                c.is_control()
-                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{061c}' | '\u{feff}')
-            })
+            || spec
+                .chars()
+                .any(|c| c.is_control() || crate::rules::is_format_char(c))
         {
             return Err(bad(spec));
         }
@@ -3637,5 +3636,24 @@ mod proof2_tests {
             WorkspaceSelector::parse("0").unwrap(),
             WorkspaceSelector::Index(0)
         );
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_selector_format_spoof_refused() {
+        for bad in [
+            "activate:app:org\u{115f}x",
+            "activate:app:org\u{180b}x",
+            "close:app:a\u{e0041}b",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
+        }
+        assert!(WorkspaceSelector::parse("wo\u{1d173}rk").is_err());
+        assert!(WorkspaceSelector::parse("wo\u{2800}rk").is_err());
+        assert!(parse_cli_spec("activate:app:org.example.App").is_ok());
+        assert!(WorkspaceSelector::parse("work").is_ok());
     }
 }
