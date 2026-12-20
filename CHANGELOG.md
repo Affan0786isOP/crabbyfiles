@@ -409,6 +409,981 @@ version (currently 0.2.0, pre-release; packaging prep on
   finishes and is reported done, not discarded (only
   listings/downloads discard on cancel).
 
+### Backup + Office + Store Leap-47 (2026-12-19)
+- Substitution audit of Leap-46 partial-base rows: sheets
+  solver, writer text boxes, equations, array formulas,
+  backup catalog search and store ratings histogram had
+  bases but no manager layer; all six built as recorded
+  models (GUI + CLI + agent verbs + en/es/fr/de i18n +
+  tests + Light/Dark/Glass screenshots, strict atomic
+  0600 sidecars, bounds/duplicates refuse, demo refuses).
+  Writer TOC manager remains the one partial-base row.
+- Office: `office.sheets_solver{,_record}`,
+  `office.writer_text_boxes{,_record}`,
+  `office.writer_equations{,_record}`,
+  `office.sheets_array_formulas{,_record}` with
+  feasibility/overflow/numbering/spill audits and plans.
+  No cell/document is read and nothing is solved,
+  placed, typeset or evaluated.
+- Backup: `backup.catalog_search_plan` +
+  `backup.catalog_search_record` with stale/truncated/
+  wildcard audit; no catalog is searched or restored.
+- Store: `store.ratings_histogram_list` +
+  `store.ratings_histogram_record` with average,
+  low-sample and skew audit; no rating is fetched.
+- Agent catalog +12 verbs, pin 922 -> 934.
+
+### Backup + Office + Store Leap-46 (2026-12-19)
+- Fresh substitution audit first (candidate table in
+  `docs/CORE_SUITE_GAPS.md`): of 24 audited candidates,
+  18 already had whole wired surfaces (scenarios,
+  mail merge, handouts, bandwidth windows, integrity
+  repair, retention, job templates, wishlists,
+  pre-orders, sandbox grants, reviews, ...) and were
+  not rebuilt; six were genuinely absent and built.
+- **Writer master document**: recorded subdocuments
+  (name/source/order/pages/words/state) with
+  duplicate-order, order-gap, locked, no-words,
+  self-reference and over-target audit and an
+  expand-order page plan, behind the Writer Insert
+  "Master doc" panel, `--master-document` CLI and
+  `office.writer_master_document{,_record}`. Locked
+  subdocuments must unlock to included before they
+  can be excluded. Nothing is read, merged or
+  expanded.
+- **Slides custom shows**: recorded named slide
+  subsets (slides/loop/advance/state) with
+  beyond-deck, draft, single-slide, timed-no-loop
+  and uncovered-slide audit and a sequence plan,
+  behind the Slides Design "Custom shows" panel,
+  `--custom-shows` CLI and
+  `office.slides_custom_shows{,_record}`. Nothing
+  is played.
+- **Sheets sparklines manager**: recorded in-cell
+  definitions (cell/kind/range/supplied
+  values/markers/state) with computed min/max/
+  first/last/trend, flat, single-point, stale,
+  point-count and winloss-zero audit and a render
+  plan, behind the Sheets Insert "Sparklines"
+  panel, `--sparklines` CLI and
+  `office.sheets_sparklines{,_record}`. No cell is
+  read and nothing is drawn.
+- **Backup notification rules**: recorded per-job
+  rules (event/severity/channel label/quiet
+  window/throttle/enabled) with no-failure-alert,
+  disabled, long-quiet, unthrottled-success and
+  duplicate-route audit and a dispatch plan, in
+  the health dialog (fourth row),
+  `--notification-rules` CLI and
+  `backup.notification_rules_plan` +
+  `backup.notification_rules_record`. Critical
+  rules refuse quiet windows and one-step disable;
+  channels are labels only and nothing is sent.
+- **Store download history**: recorded finished
+  downloads (app/version/day/size/result/verified)
+  with unverified, recent-failure, past-retention
+  and large audit, totals and a prune plan, behind
+  the detail "Download history" dialog,
+  `--download-history` CLI and
+  `store.download_history_list` +
+  `store.download_history_record`. Completed
+  downloads cannot become failed/cancelled; nothing
+  is downloaded or deleted.
+- **Store developer verification plan**: recorded
+  checklist (identity/tax/payout/signing/support/
+  privacy; evidence label/state/expiry/reviewer
+  role) with legal transitions, unrecorded,
+  missing, rejected, lapsed and expiring-soon
+  audit and a submit-readiness plan, behind the
+  detail "Developer verification" dialog (new
+  eighth button row, About body shifted down),
+  `--developer-verification` CLI and
+  `store.developer_verification_list` +
+  `store.developer_verification_record`. Evidence
+  is a label only; nothing is submitted.
+- All six: strict atomic 0600 sidecars, bounds,
+  duplicates and illegal transitions refuse (never
+  clamp), secret-shaped values refused, demo
+  previews refuse recording and persist nothing,
+  en/es/fr/de i18n, Light/Dark/Glass screenshots.
+  Agent catalog +12 verbs, pin measured 922 (was
+  910). Remaining BOS candidates from this audit:
+  the 18 already-wired candidates stay wired; no
+  audited candidate remains unbuilt, so the BOS
+  backlog is empty again and a fresh audit is owed
+  before naming more (see `docs/CORE_SUITE_GAPS.md`).
+
+### Backup + Office + Store Leap-45 (2026-12-19)
+- **Sheets data-validation manager depth**: recorded
+  rules in priority order (range/kind/operand, input
+  message, error alert, allow-blank) over the Leap-22
+  DV rules, with duplicate-priority, no-input-message,
+  no/soft error-alert, overlapping-range and
+  invalid-cell findings over supplied values, behind
+  the Sheets Insert "DV mgr" panel, `--dv-manager`
+  CLI and `office.sheets_dv_manager{,_record}`. No
+  cell is read or changed.
+- **Sheets external data connections**: recorded
+  connection kind/source/refresh/state with
+  broken/stale/overdue-refresh and duplicate-source
+  audit and a refresh plan, behind the Sheets Insert
+  "Data conn" panel, `--data-connections` CLI and
+  `office.sheets_data_connections{,_record}`.
+  Credential-shaped sources are refused; nothing is
+  fetched or contacted.
+- **Slides presenter view depth**: recorded presenter
+  notes word counts, next-slide pointers, timers and
+  rehearsal seconds over the existing presenter
+  drawing/timing estimate, with missing-notes,
+  next-mismatch, early-end and rehearsal-over audit
+  and a show plan, behind the Slides Design
+  "Presenter" panel, `--presenter-view` CLI and
+  `office.slides_presenter_view{,_record}`. Nothing
+  is played.
+- **Backup restore-point comparison depth**: recorded
+  restore points (day/size/files/added/removed/
+  changed/tags/pinned) compared as a named pair with
+  size/file deltas, tag-only-on and pin-state diff,
+  size-shrink/pin-dropped/backwards audit and a diff
+  plan, over the existing snapshot diff and restore
+  tags. Behind the health dialog restore-compare
+  section (fourth button row), `--restore-compare`
+  CLI and `backup.restore_compare_plan` +
+  `backup.restore_compare_record`. No snapshot is
+  read, restored or deleted.
+- **Store update scheduling depth**: recorded per-app
+  update windows with metered/battery rules, mode and
+  next day over the Leap-4 schedule planner, with
+  overnight-window, metered-auto, no-battery-floor,
+  overdue and manual-only audit and a due plan,
+  behind the detail "Update scheduling" dialog,
+  `--update-scheduling` CLI and
+  `store.update_scheduling_list` +
+  `store.update_scheduling_record`. Nothing is
+  downloaded or installed.
+- **Store family purchase approvals depth**: recorded
+  approval requests (profile/app/approver role/state/
+  requested/expiry/price) over the Leap-39 parental
+  gate, with expired-pending, expiring-soon,
+  approved-past-expiry, high-price and
+  duplicate-pending audit and an expiry-ordered
+  queue; decide steps refuse the wrong role, expired
+  requests and illegal transitions. Behind the
+  detail "Family approvals" dialog,
+  `--family-approvals` CLI and
+  `store.family_approvals_list` +
+  `store.family_approvals_record`. No PIN or payment
+  is taken and nothing is charged.
+- All six: strict atomic 0600 sidecars, bounds,
+  duplicates and illegal transitions refuse (never
+  clamp), secret-shaped values refused, demo previews
+  refuse recording and persist nothing, en/es/fr/de
+  i18n, Light/Dark/Glass screenshots. Agent catalog
+  +12 verbs, pin measured 910 (was 898). The six
+  Leap-44 depth candidates are now built; a fresh
+  audit is owed before naming further BOS candidates
+  (see `docs/CORE_SUITE_GAPS.md`).
+
+### Backup + Office + Store Leap-44 (2026-12-19)
+- **Slides transitions**: recorded per-slide transition
+  kind (none/fade/push/wipe/zoom/morph/cut), duration,
+  on-click or timed advance, sound and loop flags, with
+  long-transition, advance-overlap, looping-sound and
+  missing-transition audit and a show-timing plan,
+  behind the Slides Design "Transition" panel,
+  `--slide-transitions` CLI (`--add-transition` plan
+  unless `--confirm`, retime/advance steps,
+  `--save-sidecar`) and
+  `office.slides_slide_transitions{,_record}`. Editor
+  model only: nothing is played or exported.
+- **Writer sections/headers-footers**: recorded sections
+  with page ranges, orientation, paper, header/footer
+  text, page numbering and columns, with missing
+  header/footer, numbering-restart, landscape, overlap
+  and page-gap audit and a page-setup plan, behind the
+  Writer Insert "Sections" panel, `--writer-sections`
+  CLI and `office.writer_sections{,_record}`. The
+  source document is unchanged.
+- **Writer footnote/endnote manager**: recorded notes
+  with anchor page, marker, text and state, with
+  orphaned, duplicate-marker, beyond-document and
+  long-note audit and a numbering plan; reanchor and
+  resolve steps refuse illegal transitions. Behind the
+  Writer Insert "Notes" panel, `--footnote-manager`
+  CLI and `office.writer_footnote_manager{,_record}`.
+- **Office document properties**: recorded standard and
+  custom typed properties (text/number/date/yes-no,
+  standard names restricted) with missing-standard,
+  blank-value and locked audit and a metadata plan;
+  locked properties refuse edits. Behind the Writer
+  Insert "Props" panel, `--doc-properties` CLI and
+  `office.writer_doc_properties{,_record}`. Nothing is
+  written into any file.
+- **Store subscriptions**: recorded subscriptions with
+  plan, period, price, state, renewal day, auto-renew
+  and seats, with paid-trial, paused-auto-renew,
+  cancelled-until and monthly-equivalent audit and a
+  renewal plan; pause/resume/cancel/expire/renew steps
+  refuse illegal transitions. Behind the detail
+  "Subscriptions" dialog, `--subscriptions` CLI and
+  `store.subscriptions_list` + `store.subscriptions_record`.
+  Local model only: no server is contacted and nothing
+  is charged, renewed or cancelled.
+- **Backup job health scoring**: recorded per-job
+  success/failure days, 30-day outcomes, verify/drill
+  age and target free space scored 0-100 with a band,
+  stale/latest-failed/verify/drill/target findings and
+  a worst-first attention plan; outcome steps refuse
+  predated days. Behind the health dialog job-health
+  section, `--job-health` CLI and
+  `backup.job_health_plan` + `backup.job_health_record`.
+  Scores come from recorded facts; no job is run,
+  verified or repaired.
+- All six: strict atomic 0600 sidecars, bounds,
+  duplicates and illegal transitions refuse (never
+  clamp), secret-shaped values refused, demo previews
+  refuse recording and persist nothing, en/es/fr/de
+  i18n, Light/Dark/Glass screenshots. Agent catalog
+  +12 verbs, pin measured 898 (was 886). Fresh audit
+  leaves six depth candidates (sheets DV manager,
+  sheets external connections, slides presenter view,
+  backup restore-point comparison, store update
+  scheduling, store family approvals); see
+  `docs/CORE_SUITE_GAPS.md`.
+
+### Backup + Office + Store Leap-43 (2026-12-19)
+- **Office theme variants**: recorded theme colour/font/
+  effects variants (light/dark/high-contrast/custom, any
+  slot may be recorded missing) with missing-slot,
+  missing-kind and WCAG contrast audit and an apply-theme
+  plan, behind the Slides Design "Themes" panel,
+  `--theme-variants` CLI (`--add-variant` plan unless
+  `--confirm`, `apply:<name>` refuses missing slots,
+  `--save-sidecar`) and
+  `office.slides_theme_variants{,_record}`. Editor model
+  only: nothing is rendered or exported beyond the
+  existing paths.
+- **Sheets conditional-format manager**: recorded rules
+  in priority order with stop-if-true, move/toggle-stop
+  steps, an invalid-ref/overlap/duplicate-priority range
+  audit and a preview over supplied values, behind the
+  Sheets Insert "CF mgr" panel, `--cf-manager` CLI and
+  `office.sheets_cf_manager{,_record}`. Manager layer
+  over the existing CF rendering: no cell is read or
+  formatted.
+- **Writer cross-references/bookmarks**: recorded
+  heading/figure/table/page/bookmark targets and the
+  references pointing at them, with dangling,
+  duplicate-label, unreferenced and forward-reference
+  audit and an insert-reference plan naming the exact
+  text, behind the Writer Insert "X-ref" panel,
+  `--cross-refs` CLI and `office.writer_cross_refs{,_record}`.
+  The source document is unchanged.
+- **Slides animation/triggers**: recorded per-object
+  animations (appear/fade/fly-in/zoom/spin/wipe;
+  on-click/with-previous/after-previous) with
+  orphan-trigger, duplicate-order, click-delay,
+  long-effect and beyond-deck audit and a preview
+  timeline plan, behind the Slides Design "Animate"
+  panel, `--slide-animation` CLI and
+  `office.slides_slide_animation{,_record}`. Nothing is
+  played or exported.
+- **Store bundle depth**: bundle updates
+  (update/apply-update), partial-refund plans (owned
+  item only, pro-rata capped) and bundle-gifting plans
+  (complete active bundles only, gift/confirm-gift) over
+  the Leap-35 bundles and complete-my-bundle quote,
+  behind the detail-view dialog (sixth row),
+  `--bundle-depth` CLI and
+  `store.bundle_depth_{list,record}`. Honest
+  no-checkout: nothing is charged, refunded or sent.
+- **Store currency/region pricing**: recorded per-region
+  prices with tax-inclusive and availability flags,
+  conversion estimates labelled with the recorded rate
+  source and date, and an unavailable-priced/tax-mixed/
+  variance/thin-coverage price audit, behind the
+  detail-view dialog, `--region-pricing` CLI and
+  `store.region_pricing_{list,record}`. No server is
+  contacted and nothing is charged.
+- All six: strict atomic 0600 sidecars
+  (`theme-variants.txt`, `cf-manager.txt`,
+  `cross-refs.txt`, `slide-animation.txt`,
+  `bundle-depth.txt`, `region-pricing.txt`;
+  symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 874 -> 886 measured
+  (+12 Leap-43 verbs, sensitive reads,
+  confirmation-gated writes with approver plans naming
+  exact targets). Gallery 2352 -> 2370 exact. This
+  builds the last six audited BOS candidates from
+  Leap-42; the named BOS candidate backlog is now empty
+  (newly noticed possible surfaces are listed in
+  `docs/CORE_SUITE_GAPS.md`, not yet audited candidates).
+
+### Backup + Office + Store Leap-42 (2026-12-19)
+- **Office slide master editor**: recorded master layouts
+  (title/title-content/section/two-content/blank/caption,
+  placeholders, slides using each) plus theme colours
+  (#RRGGBB) and heading/body fonts, with missing-
+  placeholder, unused-layout and WCAG contrast audit and
+  an apply-to-slides plan, behind the Slides "Master"
+  panel, `--slide-master` CLI (`--add-layout` plan unless
+  `--confirm`, `--save-sidecar`) and
+  `office.slides_slide_master{,_record}`. The export
+  writer still emits its fixed master; this adds the
+  missing editor layer as a recorded model only — no
+  deck is read and nothing is rendered, changed or
+  exported.
+- **Office print titles**: recorded repeat rows/columns,
+  print area and page setup (orientation, paper, scaling,
+  margins, header/footer, stated sheet dimensions) with a
+  page-setup audit and a print-preview page plan (stated
+  per-page estimate), behind the Sheets Home "Print
+  titles" panel, `--print-titles` CLI
+  (`--add-print-setup field=value` plan unless
+  `--confirm`, `--save-sidecar`) and
+  `office.sheets_print_titles{,_record}`. Nothing is
+  rendered or printed.
+- **Backup restore-point tagging/pinning**: recorded
+  restore points (day, size, tags, pinned, note) with
+  pin/unpin/tag steps, untagged/future/expiry-candidate
+  findings and a retention plan (pinned kept), behind
+  the health dialog, `--restore-tags` CLI (`--tags-add`,
+  `--tags-as-of`) and `backup.restore_tags_{plan,record}`.
+  Recorded points only: no snapshot is pinned, created
+  or deleted on any backend.
+- **Backup job priority/queue**: recorded priorities
+  (critical/high/normal/low), weights, queued day,
+  estimates and queue states with legal transitions, a
+  computed run order with cumulative minutes, and
+  starvation/critical-paused/long-job findings, behind
+  the health dialog (buttons now 160px, four across),
+  `--job-priority` CLI and
+  `backup.job_priority_{plan,record}`. Queue model only:
+  no scheduler is touched.
+- **Store developer responses**: recorded response
+  lifecycle (unanswered/draft/published/edited/
+  moderated/removed), response templates
+  (thanks/apology/fix-coming/support) and an audit of
+  unanswered low-rating reviews, behind the detail-view
+  dialog (new sixth button row), `--dev-responses` CLI
+  and `store.dev_responses_{list,record}`. Local only:
+  nothing is published and no reviewer is contacted.
+- **Store search filters/facets**: recorded catalog
+  entries (category, rating, price, size, age rating,
+  platforms) with a strict filter model
+  (category/free-paid/max-price/min-rating/platform/
+  max-age, contradictions refuse) and facet counts over
+  the filtered set, behind the detail-view dialog,
+  `--search-facets` CLI and
+  `store.search_facets_{list,record}`. Recorded model
+  only: no server is searched.
+- All six: strict atomic 0600 sidecars
+  (`slide-master.txt`, `print-titles.txt`,
+  `restore-tags.txt`, `job-priority.txt`,
+  `dev-responses.txt`, `search-facets.txt`;
+  symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 862 -> 874 measured
+  (+12 Leap-42 verbs, sensitive reads,
+  confirmation-gated writes with approver plans naming
+  exact targets). Gallery 2334 -> 2352 exact. This
+  closes the last three named BOS candidates (slide
+  master, print titles, developer responses); the audit
+  candidates built alongside were restore tagging,
+  job priority and search facets.
+
+### Backup + Office + Store Leap-41 (2026-12-19)
+- **Office defined-names manager**: manager/audit surface
+  over recorded defined names (sheet, reference validated
+  against the grid, workbook/sheet scope, recorded use
+  count, comment) with unused, overlap and large-range
+  findings and a guarded delete plan (in-use names refuse
+  without `force:`), behind the Sheets Formulas "Names"
+  panel, `--defined-names` CLI (`--add-name`/`--delete-name`
+  plan unless `--confirm`, `--save-sidecar`) and
+  `office.sheets_defined_names{,_record}`. The sheet model
+  already defined/deleted/renamed names and the inspector
+  showed chips; this adds the missing manager layer.
+  Recorded model only: no cells or formulas are rewritten.
+- **Office data consolidation**: recorded source rows
+  combined by label across sources (sum/count/average/
+  min/max) with per-label source coverage, missing-source
+  findings and a write-to-target plan naming exact cells,
+  behind the Sheets Formulas "Consolidate" panel,
+  `--consolidation` CLI and
+  `office.sheets_consolidation{,_record}`. No sheet cells
+  are read or written.
+- **Office slide handouts**: recorded handout layout
+  (slides per page 1/2/3/4/6/9, ruled notes lines, header/
+  footer, slide titles with notes word counts) with a
+  preview page plan and print-readiness findings, behind
+  the Slides Show "Handouts" panel, `--handouts` CLI and
+  `office.slides_handouts{,_record}`. Nothing is rendered,
+  printed or exported.
+- **Backup encryption audit**: recorded encryption posture
+  per job (algorithm incl. weak des/3des/rc4 detection,
+  key size consistency, key age, coverage percent, last
+  verified day, enabled) with severity findings, a posture
+  score and a remediation plan, behind the health dialog,
+  `--encryption-audit` CLI (`--audit-add`, `--audit-as-of`)
+  and `backup.encryption_audit_{plan,record}`. Recorded
+  facts only: no key material is accepted or stored and
+  nothing is re-encrypted or probed.
+- **Store update-notes diff**: recorded release notes for
+  two versions (category + text) with added/removed/
+  unchanged diff and security-note highlighting; backwards
+  versions and duplicates refuse, behind the detail-view
+  dialog, `--update-notes-diff` CLI and
+  `store.update_notes_diff_{list,record}`. Local only: no
+  server is asked and no update is installed.
+- **Store sandbox grants**: recorded per-app permission
+  grants (filesystem/network/camera/microphone/location/
+  contacts/notifications/clipboard/background, scope,
+  granted/denied/pending/revoked legal transitions, expiry
+  day) with expired, over-scoped-sensitive and pending
+  findings, behind the detail-view dialog,
+  `--sandbox-grants` CLI and
+  `store.sandbox_grants_{list,record}`. Local decisions
+  only: no live host grant is issued or revoked.
+- All six: strict atomic 0600 sidecars
+  (`defined-names.txt`, `consolidation.txt`,
+  `handouts.txt`, `encryption-audit.txt`,
+  `update-notes-diff.txt`, `sandbox-grants.txt`;
+  symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 850 -> 862 measured (+12
+  Leap-41 verbs, sensitive reads, confirmation-gated
+  writes with approver plans naming exact targets).
+  Gallery 2316 -> 2334 exact.
+
+### Backup + Office + Store Leap-40 (2026-12-19)
+- **Office readability + writing goals**: recorded word
+  goal, target grade and progress snapshots (counts only,
+  never text) plus Flesch reading ease / Flesch-Kincaid
+  grade, sentence statistics, long-sentence and adverb
+  counts and reading time over supplied text, behind the
+  Writer Home "Readability" panel, `--readability` CLI
+  (`--analyse-text`, `--record-snapshot` plan unless
+  `--confirm`, `--save-sidecar`) and
+  `office.writer_readability{,_record}`. Analysis measures
+  supplied text only; no document is scanned or edited and
+  syllables are a labelled vowel-group estimate.
+- **Office subtotals + outline groups**: recorded data
+  rows with per-group subtotals (sum/count/average/min/
+  max), grand total, nested outline levels with collapse
+  state, a visible-row plan and an insert-subtotal-rows
+  plan naming exact positions, behind the Sheets Data
+  "Subtotals" panel, `--subtotals` CLI (`--add-outline`
+  plan unless `--confirm`) and
+  `office.sheets_subtotals{,_record}`. Recorded model
+  only: no sheet cells are read, inserted or hidden.
+- **Backup job hooks**: recorded pre/post/on-failure hook
+  definitions (program label, timeout, abort/continue
+  failure policy, enabled, environment variable names
+  only) with an exact run-order plan, behind the health
+  dialog, `--job-hooks` CLI and
+  `backup.job_hooks_{plan,record}`. Shell metacharacters,
+  secret-shaped material, env values and destructive
+  program labels refuse. Plan only: nothing is executed
+  and the daemon does not run hooks yet.
+- **Backup media rotation**: recorded removable-media
+  pool (tape/disk/USB, capacity, available/in-use/
+  offsite/retired, last-used day, writes) with cadence,
+  offsite window, oldest-available-first next-media plan
+  and offsite-due warnings, behind the health dialog,
+  `--media-rotation` CLI and
+  `backup.media_rotation_{plan,record}`. Recorded facts
+  only: no drive is probed and nothing is mounted,
+  written or ejected.
+- **Store pre-orders**: recorded offers (release date
+  validated as a real calendar date, price, deposit not
+  over price, announced/open/closed/released/cancelled
+  lifecycle) and local reservations (edition,
+  auto-download, reserved/cancelled) with a release
+  readiness plan naming the exact amount due, behind the
+  detail-view dialog, `--preorder*` CLI (transition plan
+  unless `--confirm`) and `store.preorder_{list,record}`.
+  Local only: nothing is charged, reserved with a
+  publisher or downloaded.
+- **Store add-ons / DLC**: recorded add-on catalog (dlc/
+  content-pack/season-pass/theme/soundtrack, price,
+  required base version, listed/unlisted/retired) and
+  ownership (owned/wishlist/refunded legal transitions,
+  unlisted addons cannot become owned) with a
+  complete-the-collection quote and a base-version
+  install plan, behind the detail-view dialog,
+  `--addons`/`--addon-*` CLI (ownership plan unless
+  `--confirm`) and `store.addons_{list,record}`. Local
+  only: nothing is bought, granted or installed.
+- All six: strict atomic 0600 sidecars
+  (`readability.txt`, `subtotals.txt`, `job-hooks.txt`,
+  `media-rotation.txt`, `preorder.txt`, `addons.txt`;
+  symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 838 -> 850 measured (+12 Leap-40 verbs, sensitive reads, confirmation-gated writes with approver plans naming exact targets).
+  Gallery 2298 -> 2316 exact.
+
+### Backup + Office + Store Leap-39 (2026-12-19)
+- **Office table of figures + index generator**: recorded
+  figure/table/equation captions and index terms with
+  numbering-gap, page-order and dangling see-also audit,
+  generated table of figures and alphabetically grouped
+  index, and an insert plan (tof/index/both) naming the
+  exact document, from one shared model behind the Writer
+  Home "Figures" panel, `--figures-index` CLI (plan unless
+  `--confirm`, `--save-sidecar`) and the
+  `office.writer_figures_index{,_insert}` bus verbs.
+  Recorded captions/pages only: nothing is scanned or
+  paginated and the source file is unchanged.
+- **Office autocorrect / autotext manager**: recorded
+  corrections, abbreviations and autotext with duplicate/
+  conflict and self-replacement refusal, a looping-entry
+  audit and a named-change preview (whole-token,
+  leading-capital preserved, two-initial-capitals fix,
+  sentence capitalisation) that edits no document, behind
+  the Writer Home "Correct" panel, `--autocorrect` CLI
+  (`--preview-text`, `--add-entry` plan unless `--confirm`)
+  and `office.writer_autocorrect{,_add}`. Nothing is
+  learned automatically.
+- **Backup alternate-location restore remap**: recorded
+  restore plans mapping recorded snapshot files through
+  longest-prefix path rules with per-rule conflict strategy
+  (skip/rename/overwrite-plan), naming every mapped target,
+  unmapped file and target collision, behind the health
+  dialog, `--restore-remap` CLI and
+  `backup.restore_remap_{plan,record}`. Plan only: nothing
+  is restored, copied or overwritten and the alternate
+  location is never probed.
+- **Backup job dependency / order graph**: recorded job
+  nodes with dependencies, exclusive groups and minute
+  estimates; cycle-closing records/links refuse and roll
+  back, unknown dependencies refuse, and the order plan
+  names topological waves, group serialisation, disabled/
+  blocked jobs and the critical-path estimate, behind the
+  health dialog, `--job-deps` CLI and
+  `backup.job_deps_{order,record}`. Plan only: the daemon
+  does not enforce these dependencies yet.
+- **Store editorial collections**: recorded curated
+  collections (draft/published/archived, featured flag,
+  ordered apps) with legal-transition and publish-
+  readiness refusal (published needs apps + blurb), behind
+  the detail-view dialog, `--editorial*` CLI (transition
+  plan unless `--confirm`) and
+  `store.editorial_{list,record}`. Local only: no store
+  server publishes or features anything.
+- **Store parental controls / age-rating gate**: recorded
+  family profiles, per-app age ratings and approval
+  requests/decisions checked as a local gate naming every
+  blocker (age, blocked category, purchase gate, missing/
+  pending/denied approval), behind the detail-view dialog,
+  `--parental*` CLI (decision plan unless `--confirm`) and
+  `store.parental_{check,approve}`. No age or identity is
+  verified, no PIN exists in the model and nothing is
+  installed or bought.
+- All six: strict atomic 0600 sidecars
+  (`figures-index.txt`, `autocorrect.txt`,
+  `restore-remap.txt`, `job-deps.txt`, `editorial.txt`,
+  `parental.txt`; symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 826 -> 838 measured
+  (+12 Leap-39 verbs, sensitive reads, confirmation-gated
+  writes with approver plans naming exact targets).
+  Gallery 2283 -> 2298 exact.
+### Backup + Office + Store Leap-38 (2026-12-19)
+- **Office bibliography / citations manager**: recorded
+  sources (book/article/web/report/chapter, authors, title,
+  year, locator, citation count) with APA/MLA/Chicago
+  entries and in-text markers, an uncited-source audit and
+  an insert-citation plan naming the exact marker, from one
+  shared model (`src/bibliography.rs`, strict atomic 0600).
+  Credential-bearing locators refuse. Writer Review >
+  Citations modal (two-step cite, en/es/fr/de; demo
+  refuses), CLI `--bibliography <document> --sources
+  <spec> [--style apa|mla|chicago] [--cite <key>
+  [--confirm]] [--save-sidecar <dir>]`, bus
+  `office.writer_bibliography` (sensitive read) +
+  `office.writer_bibliography_cite` (sensitive,
+  confirmation-gated). Recorded sources only: nothing is
+  fetched or verified and citing rewrites no document file.
+- **Office PDF export options**: page range, metadata
+  (title/author/subject/keywords), tagged-structure and
+  font-embedding plans (core-only/subset/full), image dpi,
+  grayscale, bookmarks and annotation handling with an
+  export plan naming the exact output, from one shared
+  model (`src/pdf_options.rs`, strict atomic 0600).
+  Password protection refuses outright (no secret is
+  accepted or stored). Writer Review > PDF opts modal
+  (two-step record, en/es/fr/de; demo refuses), CLI
+  `--pdf-options <document> --options <spec> [--output
+  <file.pdf>] [--confirm] [--save-sidecar <dir>]`, bus
+  `office.writer_pdf_options` (sensitive read) +
+  `office.writer_pdf_options_set` (sensitive,
+  confirmation-gated). Tagged structure and embedded fonts
+  are labelled plans only (the model exporter writes core
+  Helvetica); recording options exports nothing.
+- **Backup set export / import**: portable JSON job
+  definitions (format/version pinned, strict parser:
+  unknown or secret-like fields, duplicates and
+  out-of-bounds values refuse the whole import) with a
+  conflict plan (refuse/skip/rename naming every exact
+  set/job), from one shared model (`src/backup_set.rs`,
+  strict atomic 0600). Health dialog backup-set section +
+  two-step record of the selected job (en/es/fr/de; demo
+  fixture refuses), CLI `--backup-set <dir> [--set-add
+  <spec>] [--set-export <name>] [--set-import <json>
+  [--set-strategy refuse|skip|rename] [--set-confirm]]`,
+  bus `backup.backup_set_export` (sensitive read) +
+  `backup.backup_set_import` (confirmation-gated).
+  Secrets are excluded by construction; importing records
+  the set only — no job is created, no jobs file is
+  written, no backup runs.
+- **Store install size + device compatibility**: recorded
+  per-app requirements (download/install/peak bytes, OS +
+  minimum version, architectures, memory, display, touch)
+  checked against a recorded device profile with every
+  blocker named at exact numbers, from one shared model
+  (`src/compat.rs`, strict atomic 0600). Detail > Size +
+  compatibility dialog (en/es/fr/de; demo refuses), CLI
+  `--compat/--compat-device/--compat-require/
+  --compat-check`, bus `store.app_compat_check`
+  (sensitive read) + `store.app_compat_record`
+  (confirmation-gated). Recorded facts only: no device is
+  probed, nothing is downloaded or installed, and the
+  verified-install preflight still runs before any
+  download. Agent catalog 818 -> 826
+  measured; gallery 2271 -> 2283.
+
+### Backup + Office + Store Leap-37 (2026-12-19)
+- **Office document inspector**: recorded hidden metadata /
+  comments / revisions / hidden text / custom XML /
+  embedded-object findings with per-category totals and a
+  remove plan naming the exact document, categories and
+  item counts, from one shared model (`src/inspector.rs`,
+  strict atomic 0600). Writer Review > Inspector modal
+  (two-step remove, en/es/fr/de; demo refuses), CLI
+  `--inspector <document> --findings <spec> [--remove
+  <categories> [--confirm]] [--save-sidecar <dir>]`, bus
+  `office.writer_inspector_report` (sensitive read) +
+  `office.writer_inspector_remove` (sensitive,
+  confirmation-gated). Findings are recorded only — the
+  importer does not yet extract hidden parts from
+  packages, and applying clears the record, never rewrites
+  or claims to sanitise a source file.
+- **Office external links manager**: recorded workbook /
+  image / data / hyperlink / media links (linked/stale/
+  broken, legal transitions only; broken revives only to
+  stale via update, never claimed verified) with break and
+  update plans naming exact targets, from one shared model
+  (`src/external_links.rs`, strict atomic 0600).
+  Credential- or token-bearing targets refuse, so secrets
+  are never stored. Writer Review > Links modal (two-step
+  break, en/es/fr/de; demo refuses), CLI
+  `--external-links <document> --links <spec> [--break
+  <name>|--update <name>=<target> [--confirm]]
+  [--save-sidecar <dir>]`, bus
+  `office.writer_external_links` (sensitive read) +
+  `office.writer_external_link_update` (sensitive,
+  confirmation-gated). Nothing is fetched or contacted;
+  a source file is unchanged.
+- **Backup job cloning / templates**: recorded templates
+  (sources, destination, schedule, retention, exclusion
+  count; secret-like labels refuse) with clone and
+  instantiate plans naming the exact template and new job,
+  from one shared model (`src/job_templates.rs`, strict
+  atomic 0600). Health dialog template section + two-step
+  clone of the selected job (en/es/fr/de; demo fixture
+  refuses), CLI `--job-templates <dir>
+  [--template-clone <spec>] [--template-instantiate
+  <template>=<job>]`, bus `backup.job_templates_list`
+  (sensitive read) + `backup.job_template_clone`
+  (confirmation-gated). Instantiating is a plan only: no
+  job is created, no jobs file is written, no backup runs.
+- **Store app detail media + declarations**: recorded
+  media gallery items (kind, local label, required alt
+  text, dimensions; remote URLs refuse), permission
+  declarations (purpose, required/optional) and privacy
+  declarations (collected/shared/not-collected, purpose
+  required unless not-collected) with a completeness plan
+  naming gaps, from one shared model
+  (`src/detail_media.rs`, strict atomic 0600). Detail >
+  Media + privacy dialog (en/es/fr/de; demo refuses), CLI
+  `--app-detail/--detail-media/--detail-permission/
+  --detail-privacy/--detail-plan`, bus
+  `store.app_detail_list` (sensitive read) +
+  `store.app_detail_declare` (confirmation-gated).
+  Declarations only: no store server, review process or
+  permission backend exists, so nothing is verified,
+  published or granted. Agent catalog 810 -> 818 measured;
+  gallery 2259 -> 2271.
+
+### Backup + Office + Store Leap-36 (2026-12-19)
+- **Backup stated-zone daemon tick**: the Leap-32 local
+  assessment now executes — schedules read as local
+  wall-clock in a stated zone (fixed offset, US/EU DST;
+  spring-forward gap shifts forward, fall-back overlap
+  takes the earlier occurrence, so a daily job runs
+  exactly once per local day) through the same per-job
+  lock + persisted failure-backoff path as the UTC tick,
+  from one shared model (`src/zone_tick.rs`). Service
+  dialog zone-tick plan + two-step run (en/es/fr/de;
+  demo jobs refuse), CLI `--daemon-zone-plan <jobs>
+  --tz <zone>` / `--daemon-zone-once <jobs> --tz <zone>
+  [--skip-missed]`, bus `backup.zone_tick_plan`
+  (sensitive read) + `backup.zone_tick_run`
+  (confirmation-gated, approver text names the exact
+  jobs). The host zone is never guessed; retention is
+  never run implicitly.
+- **Backup target health**: recorded targets (local /
+  removable / network, capacity/used, last success,
+  last check, reachability states with legal transitions
+  only) with stale, capacity-pressure (75%/90%),
+  never-checked and unreachable warnings from one shared
+  model (`src/target_health.rs`, strict atomic 0600).
+  Health dialog target section + two-step destination
+  check (en/es/fr/de; demo fixture refuses), CLI
+  `--target-health <dir> [--target-record <spec>]
+  [--target-check <id>]`, bus
+  `backup.target_health_list` (sensitive read) +
+  `backup.target_health_check` (confirmation-gated).
+  Local/removable checks are real metadata probes that
+  write nothing; network targets refuse — no probe
+  backend exists and nothing is contacted.
+- **Office what-if analysis**: scenario manager, goal
+  seek (bisection inside stated bounds; unbracketed
+  targets refuse, never extrapolates) and one/two-
+  variable data tables over a safe formula model
+  (variables, arithmetic, min/max/abs/sqrt; unknown
+  variables, division by zero and non-finite results
+  refuse; strict atomic 0600 sidecar). Sheets Data >
+  What-if modal (scenarios/goal/table views, two-step
+  scenario apply, en/es/fr/de; demo refuses), CLI
+  `--whatif <formula> --vars x=1,y=2 [--scenario
+  Name:x=2] [--goal var:target:lo:hi] [--table
+  var:v1,v2 [--table2 var:v1,v2]] [--save-sidecar
+  <dir>]`, bus `office.sheets_what_if_evaluate` +
+  `office.sheets_what_if_goal_seek` (both sensitive
+  reads). Preview only: applying writes model values,
+  not sheet cells; Excel scenario/goal-seek interop is
+  not implemented.
+- **Store price history + sale alerts**: recorded price
+  observations (exact cents/currency/source/time,
+  current/lowest/highest per app) and sale-alert rules
+  (armed/triggered/paused/expired, terminal states never
+  re-arm; an observation at/below target triggers
+  locally, an expired alert lapses instead of firing)
+  from one shared model (`src/price_history.rs`, strict
+  atomic 0600). Detail > Price history dialog
+  en/es/fr/de, CLI `--price-history/--price-record/
+  --price-alert [--confirm]`, bus
+  `store.price_history_list` (sensitive read) +
+  `store.price_alert_plan` (confirmation-gated). Local
+  records only: no price feed, account or notification
+  backend exists, so nobody is notified and nothing is
+  bought. Agent catalog 802 -> 810 measured; gallery
+  2247 -> 2259.
+
+### Backup + Office + Store Leap-35 (2026-12-19)
+- **Office tracked changes + redline**: two drafts align
+  into pending insert/delete/replace/format changes with
+  authors; accept/reject one, all, or by author (already
+  resolved, unknown id, or nothing pending in scope all
+  refuse; rejecting everything reproduces the original
+  exactly) from one shared model
+  (`src/tracked_changes.rs`, strict atomic 0600 sidecar).
+  Writer Review > Changes modal (labelled demo revision,
+  accept/reject-all, en/es/fr/de; demo applies nothing),
+  CLI `--tracked-changes <base> --revised <file> --author
+  <name> [--resolve scope] [--save-sidecar <dir>]`, bus
+  `office.writer_tracked_changes_preview` (sensitive
+  read) + `office.writer_tracked_changes_apply`
+  (sensitive, confirmation-gated). Word/LibreOffice
+  revision interop (w:ins/w:del) is not implemented.
+- **Backup bandwidth + schedule windows**: per-job
+  throttle (KiB/s), allowed hours (may wrap midnight),
+  metered policy (allow/pause/throttle) and battery
+  pause, with a pure assessment (allowed/paused with
+  reasons, effective rate, ETA, next allowed hour) from
+  one shared model (`src/transfer_window.rs`, strict
+  atomic 0600 in the job directory). GUI Window dialog
+  (preset cycle + two-step record, en/es/fr/de), CLI
+  `--transfer-window <job-id> [--window-spec ...]
+  [--window-at HH:MM] [--window-metered]
+  [--window-battery] [--window-bytes n]
+  [--window-record]`, bus `backup.transfer_window_assess`
+  (sensitive read) + `backup.set_transfer_window`
+  (confirmation-gated). Assessment only: the daemon does
+  not yet enforce throttling or windows during a run.
+- **Store library/family sharing**: owned / shared-out
+  (family members, cap 6) / shared-in / borrowed /
+  revoked records with legal transitions only (revoked
+  is terminal; borrowed apps cannot be shared out) and a
+  share plan naming the exact app and member (strict
+  atomic 0600 `sharing.txt`). Detail > Sharing dialog
+  en/es/fr/de, CLI `--sharing/--sharing-record/
+  --sharing-plan [--confirm]`, bus `store.sharing_list`
+  (sensitive read) + `store.sharing_plan`
+  (confirmation-gated). Local records only: no store
+  account or family backend exists, so nobody is invited
+  or granted access.
+- **Store app bundles**: recorded bundles (items with
+  individual prices, bundle price below the parts sum)
+  with complete-my-bundle quotes (owned credit, exact
+  missing apps, saving vs buying separately, negative
+  saving reported) and recorded plans (strict atomic
+  0600 `bundles.txt`). Detail > Bundles dialog
+  en/es/fr/de, CLI `--bundles/--bundle-record/
+  --bundle-quote/--bundle-plan [--confirm]`, bus
+  `store.bundle_quote` (sensitive read) +
+  `store.bundle_plan` (confirmation-gated). Quote/plan
+  only: no checkout or payment backend exists, so plans
+  buy nothing. Agent catalog 794 -> 802 measured;
+  gallery 2235 -> 2247.
+
+### Backup + Office + Store Leap-34 (2026-12-19)
+- **Office mail merge**: template `{{field}}` placeholders
+  merged against a CSV/contacts data source with explicit
+  field mapping (`field=column`), per-record preview
+  (missing values named, never silently blank) and a
+  merge-to-documents plan (document names, missing list,
+  size estimate) from one shared model
+  (`src/mail_merge.rs`); Writer Review > Mail merge modal
+  (document template + sheet records, record cycling,
+  en/es/fr/de), CLI `--mail-merge <template> --source
+  <data.csv> [--map ...] [--record n]`, bus
+  `office.writer_mail_merge_preview` (sensitive read).
+  Saved merge jobs keep mapping + labels only, never
+  record values (strict atomic 0600). Plan/preview only:
+  nothing is sent, printed or written; bounds refuse.
+- **Backup recovery-kit export plan**: printable summary
+  (job, target, key fingerprint, escrow choice
+  print/trusted-person/institution/split-shares, recovery
+  steps) from one shared model (`src/recovery_kit.rs`);
+  GUI Recovery kit dialog (escrow cycle + two-step
+  re-record, en/es/fr/de), CLI `--recovery-kit <job-id>
+  --kit-fingerprint <hex> [--kit-escrow ...]
+  [--kit-record]`, bus `backup.recovery_kit_plan`
+  (sensitive read) + `backup.recovery_kit_record`
+  (confirmation-gated). Fingerprint is hex-groups only;
+  passphrase/key material is never stored, printed or
+  transmitted and no escrow service is contacted
+  (split-share generation is plan-only and says so).
+- **Store per-app storage usage + clear-cache plan**:
+  recorded sizes by category (app/cache/logs/data/
+  documents/downloads) with safe/unsafe clear
+  classification; only cache/logs ever enter the two-step
+  clear plan naming exact targets and bytes (strict
+  atomic 0600 `storage-usage.txt`). Detail > Storage
+  dialog en/es/fr/de, CLI `--storage/--storage-record/
+  --storage-clear-plan [--confirm]`, bus
+  `store.storage_usage_list` (sensitive read) +
+  `store.storage_clear_cache_plan`
+  (confirmation-gated). Plan only: nothing is measured
+  live or deleted; no clear executor yet.
+- **Store gift/redeem code plan**: `CRAB-XXXX-XXXX-XXXX`
+  format + checksum validation and recorded redeem plans
+  (planned/cancelled/redeemed-elsewhere, legal moves
+  only; strict atomic 0600 `gift-redeem-plans.txt`).
+  Detail > Gift code dialog en/es/fr/de, CLI
+  `--gift-validate/--gift-plan/--gift-plans`, bus
+  `store.gift_code_validate` (sensitive read) +
+  `store.gift_redeem_plan` (confirmation-gated). Codes
+  are never stored or logged (masked form only); no
+  account/balance backend exists, so nothing is redeemed
+  or credited. Agent catalog 787 -> 794 measured;
+  gallery 2223 -> 2235.
+
+### Backup + Office + Store Leap-33 (2026-12-19)
+- **Office chart analytics**: trendlines (linear, log,
+  exponential, power, quadratic, moving average), forecast
+  both directions, error bars (fixed/percent/std-dev/
+  std-err) and data labels over a sheet range from one
+  shared model (`src/chart.rs`); Sheets Data > Chart modal
+  with drawn bars/trendline/error caps and preset cycling
+  en/es/fr/de, CLI `--chart <file.csv|.crabsheet> --range
+  A1:B7 --spec 'trend:linear forecast:2 error:percent:5
+  labels:value'`, bus `office.sheets_chart` (sensitive
+  read). Analytics only: no editable chart part is written
+  to .xlsx/.ods/.pptx; bounds refuse, never clamp.
+- **Backup verification schedule + integrity history**:
+  per-job schedule (daily/weekly/monthly/off/
+  every:<days>d[:tier][@HH:MM+<mins>m], manifest vs
+  full-hash tiers labelled honestly) with due/overdue
+  assessment and an append-only integrity record history
+  (strict atomic 0600 `verify-schedule.txt`,
+  symlink/corrupt/oversized refused, full history refuses
+  rather than dropping evidence). GUI Verify... dialog
+  with schedule cycling and two-step verify-and-record
+  en/es/fr/de, CLI `--verify-schedule/--verify-set/
+  --verify-record/--verify-tier/--verify-snapshot`, bus
+  `backup.verification_schedule` (sensitive read) +
+  `backup.set_verification_schedule` +
+  `backup.record_verification` (confirmation-gated).
+  Assessment only: no background daemon verifies anything;
+  history is unsigned local evidence.
+- **Store ratings/reviews + moderation**: local-only
+  reviews (pending/approved/flagged/rejected with legal
+  transitions only, one active review per author per app,
+  approved-only aggregates; strict atomic 0600
+  `reviews.txt`). Detail > Reviews dialog en/es/fr/de,
+  CLI `--reviews/--review-submit/--review-moderate`, bus
+  `store.reviews_list` (sensitive read) +
+  `store.review_submit` + `store.review_moderate`
+  (confirmation-gated). Nothing is published, transmitted
+  or synced; no account/server backend.
+- **Store download queue**: persisted queue state
+  (queued/active/paused/verifying/ready/failed/cancelled,
+  size/hash integrity states, pause/resume/retry, priority
+  + concurrency bounds, ETA; strict atomic 0600
+  `download-queue.txt`, forged Ready without hash-ok
+  refused). Detail > Download queue dialog en/es/fr/de,
+  CLI `--download-queue/--download-queue-apply`, bus
+  `store.download_queue_list` (sensitive read) +
+  `store.download_queue_apply` (confirmation-gated).
+  State only: bytes still move through the
+  verified-manifest download path; install is separate.
+  Agent catalog 778 -> 787 measured; gallery 2211 -> 2223.
+
+### Backup + Office + Store Leap-32 (2026-12-19)
+- **Store batch install/uninstall GUI + bus**: Batch dialog
+  (Updates/Library) with mode toggle, pick list, whole-batch
+  plan and two-step Plan -> Confirm bound to mode + picks +
+  plan summary; install executes the journaled on-disk batch
+  from Downloads artifacts verified size/SHA-256 against the
+  signed entry, uninstall executes the journaled on-disk
+  batch, demo/preview/malformed state refuse. Six facade
+  batch verbs registered on the bus (destructive,
+  confirmation-gated, approver plan names apps/artifacts).
+- **Store wishlist / collections**: local-only wished apps
+  grouped by collection (strict atomic 0600 persistence,
+  symlink/corrupt refused), Detail > Wishlist dialog
+  en/es/fr/de, CLI `--wishlist` / `--wishlist-toggle`, bus
+  `store.wishlist_list` + `store.wishlist_toggle`. Wishing
+  downloads, installs and transmits nothing; no account or
+  sharing backend.
+- **Backup local-time due + orchestrated tick bus**:
+  `assess_job_local` stated-zone due assessment incl. DST
+  gap shift (CLI `--tz-due`, bus `backup.local_due`, service
+  dialog zone cycling en/es/fr/de) and bus registration for
+  `backup.run_orchestrated_tick` with optional fingerprint
+  binding. Daemon tick still assesses on the UTC template.
+- **Office pivot materialise verb**:
+  `office.sheets_pivot_materialise` writes pivot values into
+  an empty target rectangle (non-empty/overlapping target
+  refuses whole, 1M-cell cap); materialised values, not a
+  live pivotTable part. Agent catalog 767 -> 778 measured;
+  gallery 2199 -> 2211.
+
 ### Explorer network + archive-open worker jobs (2026-12-18)
 - **Network locations no longer block the window**: connect,
   browse, download (single + recursive), paste-upload, delete,

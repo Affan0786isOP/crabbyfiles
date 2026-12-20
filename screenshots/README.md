@@ -2,6 +2,10 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
+**2667 screenshots.** Union of HEAD (main + Browser + Explorer + Mail/Calendar/Notes, 2391) with chief/bos-next32 Backup/Office/Store Leap-27..47 (2442) over the shared 2163 base, less the store-batch Light/Dark/Glass trio both sides added (2391 + 2442 - 2163 - 3 = 2667); img refs == disk PNGs == TOC == 2667 in the merge worktree (no duplicate or missing refs; TOC apps/backup 132, apps/office 189 and apps/store 135), integrator to recount after the Shell merge.
+
+**2442 screenshots.** BOS Leap-47 (2026-12-19, chief/bos-next32) added Office solver, Office text-boxes, Office equations, Office array-formulas, Backup catalog-search and Store ratings-histogram Light/Dark/Glass trios (+18, 2424 to 2442); index recounted exact (header == refs == disk). BOS Leap-46 (2026-12-19, chief/bos-next31) added Office master-document, Office custom-shows, Office sparklines, Store download-history, Store developer-verification and Backup notification-rules Light/Dark/Glass trios (+18, 2406 to 2424); index recounted exact (header == refs == disk). BOS Leap-45 (2026-12-19, chief/bos-next30) added Office dv-manager, Office data-connections, Office presenter-view, Store update-scheduling, Store family-approvals and Backup restore-compare (health dialog scrolled to the Leap-45 section, Record compare button, fourth button row) Light/Dark/Glass trios (+18, 2388 to 2406; Office 156 to 165, Store 120 to 126, Backup 114 to 117; all 18 renders visually read, Glass modals opaque, recount exact header == refs == disk == TOC == 2406). BOS Leap-44 (2026-12-19, chief/bos-next29) added Office slide-transitions, Office writer-sections, Office footnote-manager, Office doc-properties, Store subscriptions and Backup job-health (health dialog scrolled to the Leap-44 section, Record health button) Light/Dark/Glass trios (+18, 2370 to 2388; Office 144 to 156, Store 117 to 120, Backup 111 to 114; all 18 renders visually read, Glass modals opaque, recount exact header == refs == disk == TOC == 2388). BOS Leap-43 (2026-12-19, chief/bos-next28) added Office theme-variants, Office cf-manager, Office cross-refs, Office slide-animation, Store bundle-depth and Store region-pricing Light/Dark/Glass trios (+18, 2352 to 2370; Office 132 to 144, Store 111 to 117; all 18 renders visually read, Glass modals opaque, recount exact header == refs == disk == TOC == 2370). BOS Leap-42 (2026-12-19, chief/bos-next27) added Office slide-master, Office print-titles, Backup restore-tags, Backup job-priority (health dialog scrolled to the Leap-42 sections, Pin point / Record priority buttons), Store dev-responses and Store search-facets Light/Dark/Glass trios (+18, 2334 to 2352; Backup 105 to 111, Office 126 to 132, Store 105 to 111; recount exact header == refs == disk == TOC == 2352). BOS Leap-41 (2026-12-19, chief/bos-next26) added Office defined-names, Office consolidation, Office handouts, Backup encryption-audit (health dialog scrolled to the Leap-41 section, Record posture button), Store notes-diff and Store sandbox-grants Light/Dark/Glass trios (+18, 2316 to 2334; Backup 102 to 105, Office 117 to 126, Store 99 to 105); renders visually read (Glass modals opaque, no overlap/truncation of controls; Store detail four-across row fitted inside the content column and About/What's-new moved below the button rows); recount exact (header == refs == disk == TOC == 2334). BOS Leap-40 (2026-12-19, chief/bos-next25) added Office readability, Office subtotals, Backup job-hooks, Backup media-rotation (health dialog scrolled to the Leap-40 sections), Store preorder and Store addons Light/Dark/Glass trios (+18, 2298 to 2316; Backup 96 to 102, Office 111 to 117, Store 93 to 99); recount exact (header == refs == disk == TOC == 2316). BOS Leap-39 (2026-12-19, chief/bos-next24) added Office figures-index, Office autocorrect, Backup restore-remap (health dialog with job-deps section), Store editorial and Store parental Light/Dark/Glass trios (+15, 2283 to 2298); all 15 renders visually read (Glass modals opaque, no overlap/truncation of controls); recount exact (header == refs == disk == TOC == 2298; Backup 96, Office 111, Store 93). BOS Leap-38 (2026-12-19, chief/bos-next23) added Office bibliography, Office PDF-options, Backup backup-sets and Store compat Light/Dark/Glass trios (+12, 2271 to 2283); all 12 renders visually read (Glass modals opaque, no overlap/truncation of controls; Backup health dialog widened/tightened so the set line fits), recount exact (header == refs == disk == TOC == 2283; Backup 93, Office 105, Store 87). BOS Leap-37 (2026-12-19, chief/bos-next22) added Office inspector, Office external-links, Backup job-templates and Store app-detail Light/Dark/Glass trios (+12, 2259 to 2271); all 12 renders visually read (Glass modals opaque, no overlap/truncation of controls), recount exact (header == refs == disk == TOC == 2271; Backup 90, Office 99, Store 84). BOS Leap-36 (2026-12-19, chief/bos-next21) added Backup zone-tick, Backup target-health, Office what-if and Store price-history Light/Dark/Glass trios (+12, 2247 to 2259); all 12 renders visually read, recount exact (header == refs == disk == TOC == 2259; Backup 87, Office 93, Store 81). BOS Leap-35 (2026-12-19, chief/bos-next20) added Office tracked changes, Backup transfer window, Store sharing and Store bundles Light/Dark/Glass trios (+12, 2235 to 2247); all 12 renders visually read, recount exact (header == refs == disk == TOC == 2247; Backup 81, Office 90, Store 78). BOS Leap-34 (2026-12-19, chief/bos-next19) added Office mail-merge, Backup recovery-kit, Store storage-usage and Store gift-redeem Light/Dark/Glass trios (+12, 2223 to 2235); index recounted exact (header == refs == disk == TOC). BOS Leap-33 (2026-12-19, chief/bos-next18) added Office chart analytics, Backup verification schedule, Store reviews and Store download-queue Light/Dark/Glass trios (+12, 2211 to 2223); all 12 renders visually read, recount exact (header == refs == disk == 2223; Backup 75, Office 84, Store 66). BOS Leap-32 (2026-12-19, chief/bos-next17) added Store batch install/uninstall, Store wishlist/collections, Backup service local-due and Office pivot materialise Light/Dark/Glass trios (+12, 2199 to 2211); all 12 renders visually read, recount exact (header == refs == disk == 2211; Backup 72, Office 81, Store 60). BOS Leap-31 (2026-12-19, chief/bos-next16) added Office CF/DV rules manager, Backup OS service plan and Store library integrity detail Light/Dark/Glass trios (+9, 2190 to 2199); all 9 renders visually read, recount exact (header == refs == disk == 2199; Backup 69, Office 78, Store 54). BOS Leap-30 (2026-12-19, chief/bos-next15) added Backup orchestration dialog, Office print/PDF model dialog and Store update-plan dialog Light/Dark/Glass trios (+9, 2181 to 2190); all 9 renders visually read, recount exact (header == refs == disk == TOC == 2190). BOS Leap-29 (2026-12-19, chief/bos-next14) added Backup shared-store dialog, Office contents (model-pagination TOC page numbers) and Store install-from-file artifact picker Light/Dark/Glass trios (+9, 2172 to 2181) and recaptured the Store host-conditions trio in place (metered/user-active honest-unknown lines on this VM); all 12 renders visually read, recount exact (header == refs == disk == 2181). BOS Leap-28 (2026-12-19, chief/bos-next13) recaptured Office DV picker (localised current marker), Backup timeline (file picker) and Store host-conditions (free-disk observed) trios in place; recount exact (header == disk == 2172). BOS Leap-27 (2026-12-18, chief/bos-next12) added Office DV picker, Backup timeline and Store host-conditions Light/Dark/Glass trios (+9; Office 66 to 69, Backup 57 to 60, Store 42 to 45); recount exact (header == refs == disk == 2172). Explorer archive-opening + network-job + network-delete-confirm Light/Dark/Glass (+9) indexed on merge; recount exact (header == refs == disk == TOC == 2163). **2154 screenshots.*** Settings host-confirm + host-apps Light/Dark/Glass (+6) indexed on merge; recount exact (header == refs == disk == TOC == 2154). **2148 screenshots.*** Explorer archive-job + details-columns Light/Dark/Glass (+6) indexed on merge; recount exact (header == refs == disk == TOC == 2148). **2142 screenshots.** Calendar graph-queue trio (Mail/Calendar Leap-22, +3) indexed on merge; recount exact (header == refs == disk == TOC == 2142). **2139 screenshots.** Installer recovery trio (2026-12-18, Glint): Welcome step with interrupted-install recovery banner Light/Dark/Glass (+3, fixture journal, resume disabled pending identity verification); explorer file-tools-running trio indexed (+3); recount exact (header == refs == disk == TOC == 2139). Explorer file-tools + file-tools-attrs Light/Dark/Glass (+6) indexed (2026-12-18, Glint drift sweep); recount exact (header == refs == disk == TOC == 2133). **2127 screenshots.** Calendar CalDAV-auth trio indexed (2026-12-18, Glint): `apps/calendar/calendar-caldav-auth-{dark,glass,light}.png` landed unindexed; recount exact (header == refs == disk == TOC == 2127). Mail/Calendar Leap-18 dialog trios indexed (2026-12-18, Glint): calendar detail-invite + mail handoff/keys/keys-verify Light/Dark/Glass (+12) landed unindexed; recount exact (header == refs == disk == TOC == 2124). Alt-Tab thumbnails-off shot indexed (2026-12-18, Glint): `shell/window-management/dark-alttab-thumbnails-off.png` landed unindexed in 9876c08d; full per-directory TOC recount (installer 21 to 27, window-management 27 to 28); recount exact (header == refs == disk == TOC == 2112). Settings ext/es rendered pass (2026-12-18, Glint): Light/Dark/Glass for the dispatched ext-row confirmation dialog (`settings/ext-confirm-<theme>.png`, +3, CRABBY_SETTINGS_CONFIRM seed on ext.display.night_light.enabled) and Spanish bundle/category labels (`settings/es-labels-<theme>.png`, +3, isolated preferences seeded time.language="es"), via `tools/render-settings-screenshots.sh`; ext-confirm-glass + es-labels-dark visually checked; recount exact (header == refs == disk == 2111). Settings search rendered pass (2026-12-18, Glint): Light/Dark/Glass for Settings search seeded "system" (`settings/core-search-<theme>.png`, +3, via `tools/render-settings-screenshots.sh` using the existing `CRABBY_SETTINGS_QUERY` seed; six core page hits with System bundle + backend status, glass visually checked); recount exact (header == refs == disk == 2105). Core settings rendered pass (2026-12-18, Glint): Light/Dark/Glass for the 16 core settings categories (`settings/core-<category>-<theme>.png`, +48, via `tools/render-settings-screenshots.sh`, all distinct, display-glass + network-light visually checked); recount exact (header == refs == disk == 2102). Applet settings rendered pass (2026-12-18, Glint): Light/Dark/Glass for the 17 complete-OS applet modules (`settings/applet-<module>-<theme>.png`, +51, via `tools/render-applet-screenshots.sh`); recount exact (header == refs == disk == 2054). Installer gallery refresh (2026-12-18, Glint): welcome/location/keyboard/partitions/summary trios re-rendered from current main (install trio byte-identical), users + finished trios added (+6); recount exact (header == refs == disk == 2003). Installer install-step trio indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1997). PDF password-fr trio from PR #500 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1994). Task Manager Leap-3 history trio from PR #363 indexed on merge (2026-12-18, chief union); recount exact (header == refs == disk == 1991). Viewer tools trio from PR #352 indexed on merge (2026-12-18, Glint); recount exact (header == refs == disk == 1988). Notes reminders trio from PR #346 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1985). Archive convert trio from PR #335 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1982). PDF organize trio from PR #322 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1979). Media settings trio from PR #309 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1976). OOBE locale trio + gallery recount (2026-12-18, Glint): added `system/first-boot/first-boot-locale-{light,dark,glass}.png` (PR #298 renders), removed duplicated installer-partitions index block, fixed stale header/TOC counts; recount exact (header == refs == disk == TOC == 1973). Office Leap-1 unioned; recount exact (header == refs == disk == 1928). Calendar Leap-1 (catalog 414) unioned; recount exact (header == refs == disk == 1928). Browser Leap-1 unioned; recount exact (header == refs == disk == 1928). Mail Leap-1 + Backup Leap-1 (2026-12-17) added mail-locale-fr and backup-locale-fr trios (+6) unioned onto main 1919; recount exact (header == refs == disk == TOC == 1925). Gallery index restored (2026-12-17): `screenshots/README.md` restored from pre-#264 commit c2598301 (1904 exact) plus the 15 locale-fr shots added since (Calculator, Clipboard, Clock, Terminal and Text Editor trios from #264/#266/#267/#268/#269, +3 each); recount exact (header == refs == disk == TOC == 1919). Paint Leap-1 added paint-locale-fr trio (+3, Paint 75 to 78) unioned with Office Leap-1; gallery 1904 exact (header == refs == disk == TOC; Paint 78, Office 66, Store 42). Office Leap-1 union with main post-#255 (2026-12-17, cross-review): gallery 1901 exact (header == refs == disk == TOC; Office 66, Store 42). Store Leap-1 (PR #255, +3 store-locale-fr, Store 39 to 42) unioned with Archive Leap-1 (PR #249, +3 archive-locale-fr), Notes Leap-1 (PR #254, sync/locale-fr trios, stale duplicates removed) and Media Leap-1 (PR #253); cross-review union recounted exact (header == refs == disk == TOC).
+
 **2391 screenshots.** Union of HEAD (main + Browser + Explorer, 2220) with chief/mailcal-next20 Mail/Calendar/Notes Leap-23..34 (2313) over the shared 2142 base (2220 + 2313 - 2142 = 2391); img refs == disk PNGs == TOC == 2391 in the merge worktree (no duplicate or missing refs; TOC apps/calendar 140 to 152, apps/mail 127 to 139 and apps/notes 96 to 99 for the Leap-34 trios), integrator to recount after the remaining merges.
 
 **2220 screenshots.** Union of main (2178) with Explorer depth next12 (2205) over the shared 2163 base; refs, disk and TOC all total 2220 in the merge worktree, integrator to recount after the remaining merges. **2178 screenshots.** Backup manage + Store batch + Office spillpivot Light/Dark/Glass (+15) indexed on merge; recount exact (header == refs == disk == TOC == 2178). **2205 screenshots.** Explorer depth next12: operation-journal Light/Dark/Glass (+3, all visually read, Glass opaque) indexed; recount exact (header == refs == disk == TOC == 2205). Explorer depth next11: storage-analyzer + links + organize-rules + duplicate-finder Light/Dark/Glass (+12, all visually read, Glass opaque) indexed; recount exact (header == refs == disk == TOC == 2202). Explorer depth next10: compare-sync + name-audit Light/Dark/Glass (+6, all visually read, Glass opaque) indexed; recount exact (header == refs == disk == TOC == 2190). Explorer depth next9: properties-metadata + clipboard-inspector + keyboard-drag + transfer-queue + trash Light/Dark/Glass (+15, all visually read, Glass opaque) indexed; recount exact (header == refs == disk == TOC == 2184). **2169 screenshots.** Explorer index-cache + saved-searches Light/Dark/Glass (+6) indexed on merge to main. **2163 screenshots.** Explorer archive-opening + network-job + network-delete-confirm Light/Dark/Glass (+9) indexed on merge; recount exact (header == refs == disk == TOC == 2163). **2313 screenshots.** Mail focus + waiting + attachaudit + forecast, Calendar load + focusblocks + rsvp + series and Notes health trios (Mail/Calendar/Notes Leap-34, +27); Mail smartedit + retention + sourceprint + identities and Calendar picker + attach + planner + escalate trios (Mail/Calendar Leap-33, +24); recount exact (header == refs == disk == TOC == 2286). **2262 screenshots.** Mail contacts32 + importexport + smart32 + diagnostics and Calendar resources + sharing32 + year32 trios (Mail/Calendar Leap-32, +21); recount exact (header == refs == disk == TOC == 2262). **2241 screenshots.** Mail S/MIME certs + templates + reminders and Calendar categories + work-hours + agenda-print trios (Mail/Calendar Leap-31, +18); recount exact (header == refs == disk == TOC == 2241). **2223 screenshots.** Mail mailing-list + Autocrypt + compose-crypto and Calendar poll + templates + scope trios (Mail/Calendar Leap-30, +18); recount exact (header == refs == disk == TOC == 2223). **2205 screenshots.** Mail server-scripts + duplicates + threads and Calendar conflict + import-preview trios (Mail/Calendar Leap-29, +15); recount exact (header == refs == disk == TOC == 2205). **2190 screenshots.** Mail TNEF/S-MIME trust banners and Calendar WebCal subscriptions trios (Mail/Calendar Leap-28, +6); recount exact (header == refs == disk == TOC == 2190). **2184 screenshots.** Mail CardDAV-incremental and Calendar presence-publish + CalDAV-components trios (Mail/Calendar Leap-27, +9); recount exact (header == refs == disk == TOC == 2184). **2175 screenshots.** Mail contacts + delivery and Calendar presence + tasks trios (Mail/Calendar Leap-26, +12); recount exact (header == refs == disk == TOC == 2175). **2163 screenshots.** Mail autodiscover + rules-manager and Calendar sharing/delegation trios (Mail/Calendar Leap-25, +9), plus Leap-24 mail-vacation and calendar-drag trios indexed (+6); recount exact (header == refs == disk == TOC == 2163). **2148 screenshots.** Mail JMAP-dialog + safety-banner trios (Mail/Calendar Leap-23, +6; account/accounts trios recaptured in place for the protocol toggle and quota strip); recount exact (header == refs == disk == TOC == 2148).
@@ -47,7 +51,7 @@ Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exac
 - [apps/agent](#appsagent) — 6 shots. Apps Agent screenshots (Light/Dark/Glass where captured)
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
 - [apps/archive](#appsarchive) — 85 shots. Crabby Archive manager
-- [apps/backup](#appsbackup) — 66 shots. Crabby Backup
+- [apps/backup](#appsbackup) — 132 shots. Crabby Backup
 - [apps/browser](#appsbrowser) — 113 shots. Crabby Browser engine, reader and JavaScript pages
 - [apps/calculator](#appscalculator) — 51 shots. Crabby Calculator
 - [apps/calendar](#appscalendar) — 152 shots. Crabby Calendar
@@ -66,7 +70,7 @@ Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exac
 - [apps/media](#appsmedia) — 70 shots. Crabby Media player
 - [apps/notes](#appsnotes) — 99 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 18 shots. Crabby Notifications center
-- [apps/office](#appsoffice) — 69 shots. Apps Office screenshots (Light/Dark/Glass where captured)
+- [apps/office](#appsoffice) — 189 shots. Apps Office screenshots (Light/Dark/Glass where captured)
 - [apps/paint](#appspaint) — 78 shots. Crabby Paint
 - [apps/pdf](#appspdf) — 87 shots. Crabby PDF reader
 - [apps/quicksettings](#appsquicksettings) — 12 shots. Crabby Quick Settings
@@ -75,7 +79,7 @@ Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exac
 - [apps/security](#appssecurity) — 15 shots. Crabby Security Center
 - [apps/services](#appsservices) — 21 shots. Crabby Services
 - [apps/shell](#appsshell) — 3 shots. Crabby Shell desktop
-- [apps/store](#appsstore) — 45 shots. Crabby Store
+- [apps/store](#appsstore) — 135 shots. Crabby Store
 - [apps/system-tools](#appssystemtools) — 15 shots. Apps System Tools screenshots (Light/Dark/Glass where captured)
 - [apps/task-manager](#appstaskmanager) — 87 shots. Crabby Task Manager
 - [apps/terminal](#appsterminal) — 71 shots. Crabby Terminal
@@ -595,6 +599,15 @@ Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate wi
 ### backup-locale-fr-light.png
 <img src="apps/backup/backup-locale-fr-light.png" width="720" alt="backup-locale-fr-light.png">
 
+### backup-orchestration-dark.png
+<img src="apps/backup/backup-orchestration-dark.png" width="720" alt="backup-orchestration-dark.png">
+
+### backup-orchestration-glass.png
+<img src="apps/backup/backup-orchestration-glass.png" width="720" alt="backup-orchestration-glass.png">
+
+### backup-orchestration-light.png
+<img src="apps/backup/backup-orchestration-light.png" width="720" alt="backup-orchestration-light.png">
+
 ### backup-progress-dark.png
 <img src="apps/backup/backup-progress-dark.png" width="720" alt="backup-progress-dark.png">
 
@@ -612,6 +625,15 @@ Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate wi
 
 ### backup-real-jobs-light.png
 <img src="apps/backup/backup-real-jobs-light.png" width="720" alt="backup-real-jobs-light.png">
+
+### backup-recovery-kit-dark.png
+<img src="apps/backup/backup-recovery-kit-dark.png" width="720" alt="backup-recovery-kit-dark.png">
+
+### backup-recovery-kit-glass.png
+<img src="apps/backup/backup-recovery-kit-glass.png" width="720" alt="backup-recovery-kit-glass.png">
+
+### backup-recovery-kit-light.png
+<img src="apps/backup/backup-recovery-kit-light.png" width="720" alt="backup-recovery-kit-light.png">
 
 ### backup-restore-conflict-dark.png
 <img src="apps/backup/backup-restore-conflict-dark.png" width="720" alt="backup-restore-conflict-dark.png">
@@ -649,6 +671,15 @@ Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate wi
 ### backup-restored-light.png
 <img src="apps/backup/backup-restored-light.png" width="720" alt="backup-restored-light.png">
 
+### backup-service-local-due-dark.png
+<img src="apps/backup/backup-service-local-due-dark.png" width="720" alt="backup-service-local-due-dark.png">
+
+### backup-service-local-due-glass.png
+<img src="apps/backup/backup-service-local-due-glass.png" width="720" alt="backup-service-local-due-glass.png">
+
+### backup-service-local-due-light.png
+<img src="apps/backup/backup-service-local-due-light.png" width="720" alt="backup-service-local-due-light.png">
+
 ### backup-symlinks-dark.png
 <img src="apps/backup/backup-symlinks-dark.png" width="720" alt="backup-symlinks-dark.png">
 
@@ -667,6 +698,33 @@ Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate wi
 ### backup-verified-light.png
 <img src="apps/backup/backup-verified-light.png" width="720" alt="backup-verified-light.png">
 
+### backup-target-health-dark.png
+<img src="apps/backup/backup-target-health-dark.png" width="720" alt="backup-target-health-dark.png">
+
+### backup-target-health-glass.png
+<img src="apps/backup/backup-target-health-glass.png" width="720" alt="backup-target-health-glass.png">
+
+### backup-target-health-light.png
+<img src="apps/backup/backup-target-health-light.png" width="720" alt="backup-target-health-light.png">
+
+### backup-transfer-window-dark.png
+<img src="apps/backup/backup-transfer-window-dark.png" width="720" alt="backup-transfer-window-dark.png">
+
+### backup-transfer-window-glass.png
+<img src="apps/backup/backup-transfer-window-glass.png" width="720" alt="backup-transfer-window-glass.png">
+
+### backup-transfer-window-light.png
+<img src="apps/backup/backup-transfer-window-light.png" width="720" alt="backup-transfer-window-light.png">
+
+### backup-verify-schedule-dark.png
+<img src="apps/backup/backup-verify-schedule-dark.png" width="720" alt="backup-verify-schedule-dark.png">
+
+### backup-verify-schedule-glass.png
+<img src="apps/backup/backup-verify-schedule-glass.png" width="720" alt="backup-verify-schedule-glass.png">
+
+### backup-verify-schedule-light.png
+<img src="apps/backup/backup-verify-schedule-light.png" width="720" alt="backup-verify-schedule-light.png">
+
 ### morning6-backup-dark.png
 <img src="apps/backup/morning6-backup-dark.png" width="720" alt="morning6-backup-dark.png">
 
@@ -684,6 +742,166 @@ Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate wi
 
 ### overnight4-backup-light.png
 <img src="apps/backup/overnight4-backup-light.png" width="720" alt="overnight4-backup-light.png">
+
+
+### backup-zone-tick-dark.png
+<img src="apps/backup/backup-zone-tick-dark.png" width="720" alt="backup-zone-tick-dark.png">
+
+### backup-zone-tick-glass.png
+<img src="apps/backup/backup-zone-tick-glass.png" width="720" alt="backup-zone-tick-glass.png">
+
+### backup-zone-tick-light.png
+<img src="apps/backup/backup-zone-tick-light.png" width="720" alt="backup-zone-tick-light.png">
+
+### backup-timeline-dark.png
+<img src="apps/backup/backup-timeline-dark.png" width="720" alt="backup-timeline-dark.png">
+
+### backup-timeline-glass.png
+<img src="apps/backup/backup-timeline-glass.png" width="720" alt="backup-timeline-glass.png">
+
+### backup-timeline-light.png
+<img src="apps/backup/backup-timeline-light.png" width="720" alt="backup-timeline-light.png">
+
+### backup-shared-dark.png
+<img src="apps/backup/backup-shared-dark.png" width="720" alt="backup-shared-dark.png">
+
+### backup-shared-glass.png
+<img src="apps/backup/backup-shared-glass.png" width="720" alt="backup-shared-glass.png">
+
+### backup-shared-light.png
+<img src="apps/backup/backup-shared-light.png" width="720" alt="backup-shared-light.png">
+
+### backup-service-dark.png
+<img src="apps/backup/backup-service-dark.png" width="720" alt="backup-service-dark.png">
+
+### backup-service-glass.png
+<img src="apps/backup/backup-service-glass.png" width="720" alt="backup-service-glass.png">
+
+### backup-service-light.png
+<img src="apps/backup/backup-service-light.png" width="720" alt="backup-service-light.png">
+
+### backup-job-templates-dark.png
+<img src="apps/backup/backup-job-templates-dark.png" width="720" alt="backup-job-templates-dark.png">
+
+### backup-job-templates-glass.png
+<img src="apps/backup/backup-job-templates-glass.png" width="720" alt="backup-job-templates-glass.png">
+
+### backup-job-templates-light.png
+<img src="apps/backup/backup-job-templates-light.png" width="720" alt="backup-job-templates-light.png">
+
+### backup-backup-sets-dark.png
+<img src="apps/backup/backup-backup-sets-dark.png" width="720" alt="backup-backup-sets-dark.png">
+
+### backup-backup-sets-glass.png
+<img src="apps/backup/backup-backup-sets-glass.png" width="720" alt="backup-backup-sets-glass.png">
+### backup-restore-remap-light.png
+<img src="apps/backup/backup-restore-remap-light.png" width="720" alt="backup-restore-remap-light.png">
+
+### backup-restore-remap-dark.png
+<img src="apps/backup/backup-restore-remap-dark.png" width="720" alt="backup-restore-remap-dark.png">
+
+### backup-restore-remap-glass.png
+<img src="apps/backup/backup-restore-remap-glass.png" width="720" alt="backup-restore-remap-glass.png">
+
+### backup-job-hooks-light.png
+<img src="apps/backup/backup-job-hooks-light.png" width="720" alt="backup-job-hooks-light.png">
+
+### backup-job-hooks-dark.png
+<img src="apps/backup/backup-job-hooks-dark.png" width="720" alt="backup-job-hooks-dark.png">
+
+### backup-job-hooks-glass.png
+<img src="apps/backup/backup-job-hooks-glass.png" width="720" alt="backup-job-hooks-glass.png">
+
+### backup-media-rotation-light.png
+<img src="apps/backup/backup-media-rotation-light.png" width="720" alt="backup-media-rotation-light.png">
+
+### backup-media-rotation-dark.png
+<img src="apps/backup/backup-media-rotation-dark.png" width="720" alt="backup-media-rotation-dark.png">
+
+### backup-media-rotation-glass.png
+<img src="apps/backup/backup-media-rotation-glass.png" width="720" alt="backup-media-rotation-glass.png">
+
+### backup-encryption-audit-light.png
+<img src="apps/backup/backup-encryption-audit-light.png" width="720" alt="backup-encryption-audit-light.png">
+
+### backup-encryption-audit-dark.png
+<img src="apps/backup/backup-encryption-audit-dark.png" width="720" alt="backup-encryption-audit-dark.png">
+
+### backup-encryption-audit-glass.png
+<img src="apps/backup/backup-encryption-audit-glass.png" width="720" alt="backup-encryption-audit-glass.png">
+
+### backup-restore-tags-light.png
+<img src="apps/backup/backup-restore-tags-light.png" width="720" alt="backup-restore-tags-light.png">
+
+### backup-restore-tags-dark.png
+<img src="apps/backup/backup-restore-tags-dark.png" width="720" alt="backup-restore-tags-dark.png">
+
+### backup-restore-tags-glass.png
+<img src="apps/backup/backup-restore-tags-glass.png" width="720" alt="backup-restore-tags-glass.png">
+
+### backup-job-priority-light.png
+<img src="apps/backup/backup-job-priority-light.png" width="720" alt="backup-job-priority-light.png">
+
+### backup-job-priority-dark.png
+<img src="apps/backup/backup-job-priority-dark.png" width="720" alt="backup-job-priority-dark.png">
+
+### backup-job-priority-glass.png
+<img src="apps/backup/backup-job-priority-glass.png" width="720" alt="backup-job-priority-glass.png">
+
+### backup-job-health-light.png
+
+<img src="apps/backup/backup-job-health-light.png" width="720" alt="backup-job-health-light.png">
+
+### backup-job-health-dark.png
+
+<img src="apps/backup/backup-job-health-dark.png" width="720" alt="backup-job-health-dark.png">
+
+### backup-job-health-glass.png
+
+<img src="apps/backup/backup-job-health-glass.png" width="720" alt="backup-job-health-glass.png">
+
+### backup-restore-compare-light.png
+
+<img src="apps/backup/backup-restore-compare-light.png" width="720" alt="backup-restore-compare-light.png">
+
+### backup-restore-compare-dark.png
+
+<img src="apps/backup/backup-restore-compare-dark.png" width="720" alt="backup-restore-compare-dark.png">
+
+### backup-restore-compare-glass.png
+
+<img src="apps/backup/backup-restore-compare-glass.png" width="720" alt="backup-restore-compare-glass.png">
+
+
+### backup-notification-rules-light.png
+
+<img src="apps/backup/backup-notification-rules-light.png" width="720" alt="backup-notification-rules-light.png">
+
+### backup-notification-rules-dark.png
+
+<img src="apps/backup/backup-notification-rules-dark.png" width="720" alt="backup-notification-rules-dark.png">
+
+### backup-notification-rules-glass.png
+
+<img src="apps/backup/backup-notification-rules-glass.png" width="720" alt="backup-notification-rules-glass.png">
+### apps/backup/backup-catalog-search-light.png
+
+<img src="apps/backup/backup-catalog-search-light.png" width="720" alt="backup-catalog-search-light.png">
+
+### apps/backup/backup-catalog-search-dark.png
+
+<img src="apps/backup/backup-catalog-search-dark.png" width="720" alt="backup-catalog-search-dark.png">
+
+### apps/backup/backup-catalog-search-glass.png
+
+<img src="apps/backup/backup-catalog-search-glass.png" width="720" alt="backup-catalog-search-glass.png">
+
+
+
+
+### backup-backup-sets-light.png
+<img src="apps/backup/backup-backup-sets-light.png" width="720" alt="backup-backup-sets-light.png">
+
 
 ## apps/browser
 
@@ -3756,6 +3974,24 @@ Apps Office screenshots.
 <img src="apps/office/office-locale-fr-glass.png" width="720" alt="office-locale-fr-glass.png">
 ### office-locale-fr-light.png
 <img src="apps/office/office-locale-fr-light.png" width="720" alt="office-locale-fr-light.png">
+### office-mail-merge-dark.png
+<img src="apps/office/office-mail-merge-dark.png" width="720" alt="office-mail-merge-dark.png">
+
+### office-mail-merge-glass.png
+<img src="apps/office/office-mail-merge-glass.png" width="720" alt="office-mail-merge-glass.png">
+
+### office-mail-merge-light.png
+<img src="apps/office/office-mail-merge-light.png" width="720" alt="office-mail-merge-light.png">
+
+### office-tracked-changes-dark.png
+<img src="apps/office/office-tracked-changes-dark.png" width="720" alt="office-tracked-changes-dark.png">
+
+### office-tracked-changes-glass.png
+<img src="apps/office/office-tracked-changes-glass.png" width="720" alt="office-tracked-changes-glass.png">
+
+### office-tracked-changes-light.png
+<img src="apps/office/office-tracked-changes-light.png" width="720" alt="office-tracked-changes-light.png">
+
 ### office-open-error-light.png
 <img src="apps/office/office-open-error-light.png" width="720" alt="office-open-error-light.png">
 
@@ -3774,6 +4010,15 @@ Apps Office screenshots.
 ### office-open-writer-odt-light.png
 <img src="apps/office/office-open-writer-odt-light.png" width="720" alt="office-open-writer-odt-light.png">
 
+### office-pivot-materialise-dark.png
+<img src="apps/office/office-pivot-materialise-dark.png" width="720" alt="office-pivot-materialise-dark.png">
+
+### office-pivot-materialise-glass.png
+<img src="apps/office/office-pivot-materialise-glass.png" width="720" alt="office-pivot-materialise-glass.png">
+
+### office-pivot-materialise-light.png
+<img src="apps/office/office-pivot-materialise-light.png" width="720" alt="office-pivot-materialise-light.png">
+
 ### office-presenter-dark.png
 <img src="apps/office/office-presenter-dark.png" width="720" alt="office-presenter-dark.png">
 
@@ -3783,6 +4028,15 @@ Apps Office screenshots.
 ### office-presenter-light.png
 <img src="apps/office/office-presenter-light.png" width="720" alt="office-presenter-light.png">
 
+### office-print-dark.png
+<img src="apps/office/office-print-dark.png" width="720" alt="office-print-dark.png">
+
+### office-print-glass.png
+<img src="apps/office/office-print-glass.png" width="720" alt="office-print-glass.png">
+
+### office-print-light.png
+<img src="apps/office/office-print-light.png" width="720" alt="office-print-light.png">
+
 ### office-replace-dark.png
 <img src="apps/office/office-replace-dark.png" width="720" alt="office-replace-dark.png">
 
@@ -3791,6 +4045,15 @@ Apps Office screenshots.
 
 ### office-replace-light.png
 <img src="apps/office/office-replace-light.png" width="720" alt="office-replace-light.png">
+
+### office-rules-dark.png
+<img src="apps/office/office-rules-dark.png" width="720" alt="office-rules-dark.png">
+
+### office-rules-glass.png
+<img src="apps/office/office-rules-glass.png" width="720" alt="office-rules-glass.png">
+
+### office-rules-light.png
+<img src="apps/office/office-rules-light.png" width="720" alt="office-rules-light.png">
 
 ### office-sheet-tabs-dark.png
 <img src="apps/office/office-sheet-tabs-dark.png" width="720" alt="office-sheet-tabs-dark.png">
@@ -3873,6 +4136,15 @@ Apps Office screenshots.
 ### office-unsaved-light.png
 <img src="apps/office/office-unsaved-light.png" width="720" alt="office-unsaved-light.png">
 
+### office-what-if-dark.png
+<img src="apps/office/office-what-if-dark.png" width="720" alt="office-what-if-dark.png">
+
+### office-what-if-glass.png
+<img src="apps/office/office-what-if-glass.png" width="720" alt="office-what-if-glass.png">
+
+### office-what-if-light.png
+<img src="apps/office/office-what-if-light.png" width="720" alt="office-what-if-light.png">
+
 ### office-writer-dark.png
 <img src="apps/office/office-writer-dark.png" width="720" alt="office-writer-dark.png">
 
@@ -3890,6 +4162,358 @@ Apps Office screenshots.
 
 ### office-writer-odt-export-light.png
 <img src="apps/office/office-writer-odt-export-light.png" width="720" alt="office-writer-odt-export-light.png">
+
+
+### office-dv-picker-dark.png
+<img src="apps/office/office-dv-picker-dark.png" width="720" alt="office-dv-picker-dark.png">
+
+### office-dv-picker-glass.png
+<img src="apps/office/office-dv-picker-glass.png" width="720" alt="office-dv-picker-glass.png">
+
+### office-dv-picker-light.png
+<img src="apps/office/office-dv-picker-light.png" width="720" alt="office-dv-picker-light.png">
+
+### office-chart-analytics-dark.png
+<img src="apps/office/office-chart-analytics-dark.png" width="720" alt="office-chart-analytics-dark.png">
+
+### office-chart-analytics-glass.png
+<img src="apps/office/office-chart-analytics-glass.png" width="720" alt="office-chart-analytics-glass.png">
+
+### office-chart-analytics-light.png
+<img src="apps/office/office-chart-analytics-light.png" width="720" alt="office-chart-analytics-light.png">
+
+### office-contents-dark.png
+<img src="apps/office/office-contents-dark.png" width="720" alt="office-contents-dark.png">
+
+### office-contents-glass.png
+<img src="apps/office/office-contents-glass.png" width="720" alt="office-contents-glass.png">
+
+### office-contents-light.png
+<img src="apps/office/office-contents-light.png" width="720" alt="office-contents-light.png">
+
+### office-inspector-dark.png
+<img src="apps/office/office-inspector-dark.png" width="720" alt="office-inspector-dark.png">
+
+### office-inspector-glass.png
+<img src="apps/office/office-inspector-glass.png" width="720" alt="office-inspector-glass.png">
+
+### office-inspector-light.png
+<img src="apps/office/office-inspector-light.png" width="720" alt="office-inspector-light.png">
+
+### office-external-links-dark.png
+<img src="apps/office/office-external-links-dark.png" width="720" alt="office-external-links-dark.png">
+
+### office-external-links-glass.png
+<img src="apps/office/office-external-links-glass.png" width="720" alt="office-external-links-glass.png">
+
+### office-external-links-light.png
+<img src="apps/office/office-external-links-light.png" width="720" alt="office-external-links-light.png">
+
+### office-bibliography-dark.png
+<img src="apps/office/office-bibliography-dark.png" width="720" alt="office-bibliography-dark.png">
+
+### office-bibliography-glass.png
+<img src="apps/office/office-bibliography-glass.png" width="720" alt="office-bibliography-glass.png">
+
+### office-bibliography-light.png
+<img src="apps/office/office-bibliography-light.png" width="720" alt="office-bibliography-light.png">
+
+### office-pdf-options-dark.png
+<img src="apps/office/office-pdf-options-dark.png" width="720" alt="office-pdf-options-dark.png">
+
+### office-pdf-options-glass.png
+<img src="apps/office/office-pdf-options-glass.png" width="720" alt="office-pdf-options-glass.png">
+### office-figures-index-light.png
+<img src="apps/office/office-figures-index-light.png" width="720" alt="office-figures-index-light.png">
+
+### office-figures-index-dark.png
+<img src="apps/office/office-figures-index-dark.png" width="720" alt="office-figures-index-dark.png">
+
+### office-figures-index-glass.png
+<img src="apps/office/office-figures-index-glass.png" width="720" alt="office-figures-index-glass.png">
+
+### office-autocorrect-light.png
+<img src="apps/office/office-autocorrect-light.png" width="720" alt="office-autocorrect-light.png">
+
+### office-autocorrect-dark.png
+<img src="apps/office/office-autocorrect-dark.png" width="720" alt="office-autocorrect-dark.png">
+
+### office-autocorrect-glass.png
+<img src="apps/office/office-autocorrect-glass.png" width="720" alt="office-autocorrect-glass.png">
+
+### office-readability-light.png
+<img src="apps/office/office-readability-light.png" width="720" alt="office-readability-light.png">
+
+### office-readability-dark.png
+<img src="apps/office/office-readability-dark.png" width="720" alt="office-readability-dark.png">
+
+### office-readability-glass.png
+<img src="apps/office/office-readability-glass.png" width="720" alt="office-readability-glass.png">
+
+### office-subtotals-light.png
+<img src="apps/office/office-subtotals-light.png" width="720" alt="office-subtotals-light.png">
+
+### office-subtotals-dark.png
+<img src="apps/office/office-subtotals-dark.png" width="720" alt="office-subtotals-dark.png">
+
+### office-subtotals-glass.png
+<img src="apps/office/office-subtotals-glass.png" width="720" alt="office-subtotals-glass.png">
+
+### office-defined-names-light.png
+<img src="apps/office/office-defined-names-light.png" width="720" alt="office-defined-names-light.png">
+
+### office-defined-names-dark.png
+<img src="apps/office/office-defined-names-dark.png" width="720" alt="office-defined-names-dark.png">
+
+### office-defined-names-glass.png
+<img src="apps/office/office-defined-names-glass.png" width="720" alt="office-defined-names-glass.png">
+
+### office-consolidation-light.png
+<img src="apps/office/office-consolidation-light.png" width="720" alt="office-consolidation-light.png">
+
+### office-consolidation-dark.png
+<img src="apps/office/office-consolidation-dark.png" width="720" alt="office-consolidation-dark.png">
+
+### office-consolidation-glass.png
+<img src="apps/office/office-consolidation-glass.png" width="720" alt="office-consolidation-glass.png">
+
+### office-handouts-light.png
+<img src="apps/office/office-handouts-light.png" width="720" alt="office-handouts-light.png">
+
+### office-handouts-dark.png
+<img src="apps/office/office-handouts-dark.png" width="720" alt="office-handouts-dark.png">
+
+### office-handouts-glass.png
+<img src="apps/office/office-handouts-glass.png" width="720" alt="office-handouts-glass.png">
+
+### office-slide-master-light.png
+<img src="apps/office/office-slide-master-light.png" width="720" alt="office-slide-master-light.png">
+
+### office-slide-master-dark.png
+<img src="apps/office/office-slide-master-dark.png" width="720" alt="office-slide-master-dark.png">
+
+### office-slide-master-glass.png
+<img src="apps/office/office-slide-master-glass.png" width="720" alt="office-slide-master-glass.png">
+
+### office-print-titles-light.png
+<img src="apps/office/office-print-titles-light.png" width="720" alt="office-print-titles-light.png">
+
+### office-print-titles-dark.png
+<img src="apps/office/office-print-titles-dark.png" width="720" alt="office-print-titles-dark.png">
+
+### office-print-titles-glass.png
+<img src="apps/office/office-print-titles-glass.png" width="720" alt="office-print-titles-glass.png">
+
+### office-theme-variants-light.png
+<img src="apps/office/office-theme-variants-light.png" width="720" alt="office-theme-variants-light.png">
+
+### office-theme-variants-dark.png
+<img src="apps/office/office-theme-variants-dark.png" width="720" alt="office-theme-variants-dark.png">
+
+### office-theme-variants-glass.png
+<img src="apps/office/office-theme-variants-glass.png" width="720" alt="office-theme-variants-glass.png">
+
+### office-cf-manager-light.png
+<img src="apps/office/office-cf-manager-light.png" width="720" alt="office-cf-manager-light.png">
+
+### office-cf-manager-dark.png
+<img src="apps/office/office-cf-manager-dark.png" width="720" alt="office-cf-manager-dark.png">
+
+### office-cf-manager-glass.png
+<img src="apps/office/office-cf-manager-glass.png" width="720" alt="office-cf-manager-glass.png">
+
+### office-cross-refs-light.png
+<img src="apps/office/office-cross-refs-light.png" width="720" alt="office-cross-refs-light.png">
+
+### office-cross-refs-dark.png
+<img src="apps/office/office-cross-refs-dark.png" width="720" alt="office-cross-refs-dark.png">
+
+### office-cross-refs-glass.png
+<img src="apps/office/office-cross-refs-glass.png" width="720" alt="office-cross-refs-glass.png">
+
+### office-slide-animation-light.png
+<img src="apps/office/office-slide-animation-light.png" width="720" alt="office-slide-animation-light.png">
+
+### office-slide-animation-dark.png
+<img src="apps/office/office-slide-animation-dark.png" width="720" alt="office-slide-animation-dark.png">
+
+### office-slide-animation-glass.png
+<img src="apps/office/office-slide-animation-glass.png" width="720" alt="office-slide-animation-glass.png">
+
+### office-slide-transitions-light.png
+
+<img src="apps/office/office-slide-transitions-light.png" width="720" alt="office-slide-transitions-light.png">
+
+### office-slide-transitions-dark.png
+
+<img src="apps/office/office-slide-transitions-dark.png" width="720" alt="office-slide-transitions-dark.png">
+
+### office-slide-transitions-glass.png
+
+<img src="apps/office/office-slide-transitions-glass.png" width="720" alt="office-slide-transitions-glass.png">
+
+### office-writer-sections-light.png
+
+<img src="apps/office/office-writer-sections-light.png" width="720" alt="office-writer-sections-light.png">
+
+### office-writer-sections-dark.png
+
+<img src="apps/office/office-writer-sections-dark.png" width="720" alt="office-writer-sections-dark.png">
+
+### office-writer-sections-glass.png
+
+<img src="apps/office/office-writer-sections-glass.png" width="720" alt="office-writer-sections-glass.png">
+
+### office-footnote-manager-light.png
+
+<img src="apps/office/office-footnote-manager-light.png" width="720" alt="office-footnote-manager-light.png">
+
+### office-footnote-manager-dark.png
+
+<img src="apps/office/office-footnote-manager-dark.png" width="720" alt="office-footnote-manager-dark.png">
+
+### office-footnote-manager-glass.png
+
+<img src="apps/office/office-footnote-manager-glass.png" width="720" alt="office-footnote-manager-glass.png">
+
+### office-doc-properties-light.png
+
+<img src="apps/office/office-doc-properties-light.png" width="720" alt="office-doc-properties-light.png">
+
+### office-doc-properties-dark.png
+
+<img src="apps/office/office-doc-properties-dark.png" width="720" alt="office-doc-properties-dark.png">
+
+### office-doc-properties-glass.png
+
+<img src="apps/office/office-doc-properties-glass.png" width="720" alt="office-doc-properties-glass.png">
+
+### office-dv-manager-light.png
+
+<img src="apps/office/office-dv-manager-light.png" width="720" alt="office-dv-manager-light.png">
+
+### office-dv-manager-dark.png
+
+<img src="apps/office/office-dv-manager-dark.png" width="720" alt="office-dv-manager-dark.png">
+
+### office-dv-manager-glass.png
+
+<img src="apps/office/office-dv-manager-glass.png" width="720" alt="office-dv-manager-glass.png">
+
+### office-data-connections-light.png
+
+<img src="apps/office/office-data-connections-light.png" width="720" alt="office-data-connections-light.png">
+
+### office-data-connections-dark.png
+
+<img src="apps/office/office-data-connections-dark.png" width="720" alt="office-data-connections-dark.png">
+
+### office-data-connections-glass.png
+
+<img src="apps/office/office-data-connections-glass.png" width="720" alt="office-data-connections-glass.png">
+
+### office-presenter-view-light.png
+
+<img src="apps/office/office-presenter-view-light.png" width="720" alt="office-presenter-view-light.png">
+
+### office-presenter-view-dark.png
+
+<img src="apps/office/office-presenter-view-dark.png" width="720" alt="office-presenter-view-dark.png">
+
+### office-presenter-view-glass.png
+
+<img src="apps/office/office-presenter-view-glass.png" width="720" alt="office-presenter-view-glass.png">
+
+
+### office-master-document-light.png
+
+<img src="apps/office/office-master-document-light.png" width="720" alt="office-master-document-light.png">
+
+### office-master-document-dark.png
+
+<img src="apps/office/office-master-document-dark.png" width="720" alt="office-master-document-dark.png">
+
+### office-master-document-glass.png
+
+<img src="apps/office/office-master-document-glass.png" width="720" alt="office-master-document-glass.png">
+
+### office-custom-shows-light.png
+
+<img src="apps/office/office-custom-shows-light.png" width="720" alt="office-custom-shows-light.png">
+
+### office-custom-shows-dark.png
+
+<img src="apps/office/office-custom-shows-dark.png" width="720" alt="office-custom-shows-dark.png">
+
+### office-custom-shows-glass.png
+
+<img src="apps/office/office-custom-shows-glass.png" width="720" alt="office-custom-shows-glass.png">
+
+### office-sparklines-light.png
+
+<img src="apps/office/office-sparklines-light.png" width="720" alt="office-sparklines-light.png">
+
+### office-sparklines-dark.png
+
+<img src="apps/office/office-sparklines-dark.png" width="720" alt="office-sparklines-dark.png">
+
+### office-sparklines-glass.png
+
+<img src="apps/office/office-sparklines-glass.png" width="720" alt="office-sparklines-glass.png">
+### apps/office/office-solver-light.png
+
+<img src="apps/office/office-solver-light.png" width="720" alt="office-solver-light.png">
+
+### apps/office/office-solver-dark.png
+
+<img src="apps/office/office-solver-dark.png" width="720" alt="office-solver-dark.png">
+
+### apps/office/office-solver-glass.png
+
+<img src="apps/office/office-solver-glass.png" width="720" alt="office-solver-glass.png">
+
+### apps/office/office-text-boxes-light.png
+
+<img src="apps/office/office-text-boxes-light.png" width="720" alt="office-text-boxes-light.png">
+
+### apps/office/office-text-boxes-dark.png
+
+<img src="apps/office/office-text-boxes-dark.png" width="720" alt="office-text-boxes-dark.png">
+
+### apps/office/office-text-boxes-glass.png
+
+<img src="apps/office/office-text-boxes-glass.png" width="720" alt="office-text-boxes-glass.png">
+
+### apps/office/office-equations-light.png
+
+<img src="apps/office/office-equations-light.png" width="720" alt="office-equations-light.png">
+
+### apps/office/office-equations-dark.png
+
+<img src="apps/office/office-equations-dark.png" width="720" alt="office-equations-dark.png">
+
+### apps/office/office-equations-glass.png
+
+<img src="apps/office/office-equations-glass.png" width="720" alt="office-equations-glass.png">
+
+### apps/office/office-array-formulas-light.png
+
+<img src="apps/office/office-array-formulas-light.png" width="720" alt="office-array-formulas-light.png">
+
+### apps/office/office-array-formulas-dark.png
+
+<img src="apps/office/office-array-formulas-dark.png" width="720" alt="office-array-formulas-dark.png">
+
+### apps/office/office-array-formulas-glass.png
+
+<img src="apps/office/office-array-formulas-glass.png" width="720" alt="office-array-formulas-glass.png">
+
+
+
+
+### office-pdf-options-light.png
+<img src="apps/office/office-pdf-options-light.png" width="720" alt="office-pdf-options-light.png">
+
 
 ## apps/paint
 
@@ -4622,15 +5246,6 @@ Crabby Shell desktop. Suite polish round 2: `shell-light/dark/glass.png` regener
 
 Crabby Store. Whole-app round (2026-12-17): all views recaptured Light/Dark/Glass; `store-{light,dark,glass}.png` regenerate with `tools/render-suite-screenshots.sh store`, other views via `crabby-store --render --view <view>` (a11y-focus and catalog-scroll via `CRABBY_STORE_RENDER_STATE`).
 
-### store-batch-dark.png
-<img src="apps/store/store-batch-dark.png" width="720" alt="store-batch-dark.png">
-
-### store-batch-glass.png
-<img src="apps/store/store-batch-glass.png" width="720" alt="store-batch-glass.png">
-
-### store-batch-light.png
-<img src="apps/store/store-batch-light.png" width="720" alt="store-batch-light.png">
-
 ### overnight4-store-install-plan-dark.png
 <img src="apps/store/overnight4-store-install-plan-dark.png" width="720" alt="overnight4-store-install-plan-dark.png">
 
@@ -4648,6 +5263,24 @@ Crabby Store. Whole-app round (2026-12-17): all views recaptured Light/Dark/Glas
 
 ### store-a11y-focus-light.png
 <img src="apps/store/store-a11y-focus-light.png" width="720" alt="store-a11y-focus-light.png">
+
+### store-batch-dark.png
+<img src="apps/store/store-batch-dark.png" width="720" alt="store-batch-dark.png">
+
+### store-batch-glass.png
+<img src="apps/store/store-batch-glass.png" width="720" alt="store-batch-glass.png">
+
+### store-batch-light.png
+<img src="apps/store/store-batch-light.png" width="720" alt="store-batch-light.png">
+
+### store-bundles-dark.png
+<img src="apps/store/store-bundles-dark.png" width="720" alt="store-bundles-dark.png">
+
+### store-bundles-glass.png
+<img src="apps/store/store-bundles-glass.png" width="720" alt="store-bundles-glass.png">
+
+### store-bundles-light.png
+<img src="apps/store/store-bundles-light.png" width="720" alt="store-bundles-light.png">
 
 ### store-catalog-scroll-dark.png
 <img src="apps/store/store-catalog-scroll-dark.png" width="720" alt="store-catalog-scroll-dark.png">
@@ -4679,6 +5312,24 @@ Crabby Store. Whole-app round (2026-12-17): all views recaptured Light/Dark/Glas
 ### store-detail-light.png
 <img src="apps/store/store-detail-light.png" width="720" alt="store-detail-light.png">
 
+### store-download-queue-dark.png
+<img src="apps/store/store-download-queue-dark.png" width="720" alt="store-download-queue-dark.png">
+
+### store-download-queue-glass.png
+<img src="apps/store/store-download-queue-glass.png" width="720" alt="store-download-queue-glass.png">
+
+### store-download-queue-light.png
+<img src="apps/store/store-download-queue-light.png" width="720" alt="store-download-queue-light.png">
+
+### store-gift-redeem-dark.png
+<img src="apps/store/store-gift-redeem-dark.png" width="720" alt="store-gift-redeem-dark.png">
+
+### store-gift-redeem-glass.png
+<img src="apps/store/store-gift-redeem-glass.png" width="720" alt="store-gift-redeem-glass.png">
+
+### store-gift-redeem-light.png
+<img src="apps/store/store-gift-redeem-light.png" width="720" alt="store-gift-redeem-light.png">
+
 ### store-glass.png
 <img src="apps/store/store-glass.png" width="720" alt="store-glass.png">
 
@@ -4690,6 +5341,15 @@ Crabby Store. Whole-app round (2026-12-17): all views recaptured Light/Dark/Glas
 
 ### store-library-audit-light.png
 <img src="apps/store/store-library-audit-light.png" width="720" alt="store-library-audit-light.png">
+
+### store-library-detail-dark.png
+<img src="apps/store/store-library-detail-dark.png" width="720" alt="store-library-detail-dark.png">
+
+### store-library-detail-glass.png
+<img src="apps/store/store-library-detail-glass.png" width="720" alt="store-library-detail-glass.png">
+
+### store-library-detail-light.png
+<img src="apps/store/store-library-detail-light.png" width="720" alt="store-library-detail-light.png">
 
 ### store-light.png
 <img src="apps/store/store-light.png" width="720" alt="store-light.png">
@@ -4721,6 +5381,24 @@ Crabby Store. Whole-app round (2026-12-17): all views recaptured Light/Dark/Glas
 ### store-policy-light.png
 <img src="apps/store/store-policy-light.png" width="720" alt="store-policy-light.png">
 
+### store-price-history-dark.png
+<img src="apps/store/store-price-history-dark.png" width="720" alt="store-price-history-dark.png">
+
+### store-price-history-glass.png
+<img src="apps/store/store-price-history-glass.png" width="720" alt="store-price-history-glass.png">
+
+### store-price-history-light.png
+<img src="apps/store/store-price-history-light.png" width="720" alt="store-price-history-light.png">
+
+### store-reviews-dark.png
+<img src="apps/store/store-reviews-dark.png" width="720" alt="store-reviews-dark.png">
+
+### store-reviews-glass.png
+<img src="apps/store/store-reviews-glass.png" width="720" alt="store-reviews-glass.png">
+
+### store-reviews-light.png
+<img src="apps/store/store-reviews-light.png" width="720" alt="store-reviews-light.png">
+
 ### store-rollback-dark.png
 <img src="apps/store/store-rollback-dark.png" width="720" alt="store-rollback-dark.png">
 
@@ -4748,6 +5426,24 @@ Crabby Store. Whole-app round (2026-12-17): all views recaptured Light/Dark/Glas
 ### store-security-floor-light.png
 <img src="apps/store/store-security-floor-light.png" width="720" alt="store-security-floor-light.png">
 
+### store-sharing-dark.png
+<img src="apps/store/store-sharing-dark.png" width="720" alt="store-sharing-dark.png">
+
+### store-sharing-glass.png
+<img src="apps/store/store-sharing-glass.png" width="720" alt="store-sharing-glass.png">
+
+### store-sharing-light.png
+<img src="apps/store/store-sharing-light.png" width="720" alt="store-sharing-light.png">
+
+### store-storage-usage-dark.png
+<img src="apps/store/store-storage-usage-dark.png" width="720" alt="store-storage-usage-dark.png">
+
+### store-storage-usage-glass.png
+<img src="apps/store/store-storage-usage-glass.png" width="720" alt="store-storage-usage-glass.png">
+
+### store-storage-usage-light.png
+<img src="apps/store/store-storage-usage-light.png" width="720" alt="store-storage-usage-light.png">
+
 ### store-updates-dark.png
 <img src="apps/store/store-updates-dark.png" width="720" alt="store-updates-dark.png">
 
@@ -4756,6 +5452,226 @@ Crabby Store. Whole-app round (2026-12-17): all views recaptured Light/Dark/Glas
 
 ### store-updates-light.png
 <img src="apps/store/store-updates-light.png" width="720" alt="store-updates-light.png">
+
+
+### store-host-dark.png
+<img src="apps/store/store-host-dark.png" width="720" alt="store-host-dark.png">
+
+### store-host-glass.png
+<img src="apps/store/store-host-glass.png" width="720" alt="store-host-glass.png">
+
+### store-host-light.png
+<img src="apps/store/store-host-light.png" width="720" alt="store-host-light.png">
+
+### store-artifact-dark.png
+<img src="apps/store/store-artifact-dark.png" width="720" alt="store-artifact-dark.png">
+
+### store-artifact-glass.png
+<img src="apps/store/store-artifact-glass.png" width="720" alt="store-artifact-glass.png">
+
+### store-artifact-light.png
+<img src="apps/store/store-artifact-light.png" width="720" alt="store-artifact-light.png">
+
+### store-updates-plan-dark.png
+<img src="apps/store/store-updates-plan-dark.png" width="720" alt="store-updates-plan-dark.png">
+
+### store-updates-plan-glass.png
+<img src="apps/store/store-updates-plan-glass.png" width="720" alt="store-updates-plan-glass.png">
+
+### store-updates-plan-light.png
+<img src="apps/store/store-updates-plan-light.png" width="720" alt="store-updates-plan-light.png">
+
+### store-wishlist-dark.png
+<img src="apps/store/store-wishlist-dark.png" width="720" alt="store-wishlist-dark.png">
+
+### store-wishlist-glass.png
+<img src="apps/store/store-wishlist-glass.png" width="720" alt="store-wishlist-glass.png">
+
+### store-wishlist-light.png
+<img src="apps/store/store-wishlist-light.png" width="720" alt="store-wishlist-light.png">
+
+### store-app-detail-dark.png
+<img src="apps/store/store-app-detail-dark.png" width="720" alt="store-app-detail-dark.png">
+
+### store-app-detail-glass.png
+<img src="apps/store/store-app-detail-glass.png" width="720" alt="store-app-detail-glass.png">
+
+### store-app-detail-light.png
+<img src="apps/store/store-app-detail-light.png" width="720" alt="store-app-detail-light.png">
+
+### store-compat-dark.png
+<img src="apps/store/store-compat-dark.png" width="720" alt="store-compat-dark.png">
+
+### store-compat-glass.png
+<img src="apps/store/store-compat-glass.png" width="720" alt="store-compat-glass.png">
+### store-editorial-light.png
+<img src="apps/store/store-editorial-light.png" width="720" alt="store-editorial-light.png">
+
+### store-editorial-dark.png
+<img src="apps/store/store-editorial-dark.png" width="720" alt="store-editorial-dark.png">
+
+### store-editorial-glass.png
+<img src="apps/store/store-editorial-glass.png" width="720" alt="store-editorial-glass.png">
+
+### store-parental-light.png
+<img src="apps/store/store-parental-light.png" width="720" alt="store-parental-light.png">
+
+### store-parental-dark.png
+<img src="apps/store/store-parental-dark.png" width="720" alt="store-parental-dark.png">
+
+### store-parental-glass.png
+<img src="apps/store/store-parental-glass.png" width="720" alt="store-parental-glass.png">
+
+### store-preorder-light.png
+<img src="apps/store/store-preorder-light.png" width="720" alt="store-preorder-light.png">
+
+### store-preorder-dark.png
+<img src="apps/store/store-preorder-dark.png" width="720" alt="store-preorder-dark.png">
+
+### store-preorder-glass.png
+<img src="apps/store/store-preorder-glass.png" width="720" alt="store-preorder-glass.png">
+
+### store-addons-light.png
+<img src="apps/store/store-addons-light.png" width="720" alt="store-addons-light.png">
+
+### store-addons-dark.png
+<img src="apps/store/store-addons-dark.png" width="720" alt="store-addons-dark.png">
+
+### store-addons-glass.png
+<img src="apps/store/store-addons-glass.png" width="720" alt="store-addons-glass.png">
+
+### store-notes-diff-light.png
+<img src="apps/store/store-notes-diff-light.png" width="720" alt="store-notes-diff-light.png">
+
+### store-notes-diff-dark.png
+<img src="apps/store/store-notes-diff-dark.png" width="720" alt="store-notes-diff-dark.png">
+
+### store-notes-diff-glass.png
+<img src="apps/store/store-notes-diff-glass.png" width="720" alt="store-notes-diff-glass.png">
+
+### store-sandbox-grants-light.png
+<img src="apps/store/store-sandbox-grants-light.png" width="720" alt="store-sandbox-grants-light.png">
+
+### store-sandbox-grants-dark.png
+<img src="apps/store/store-sandbox-grants-dark.png" width="720" alt="store-sandbox-grants-dark.png">
+
+### store-sandbox-grants-glass.png
+<img src="apps/store/store-sandbox-grants-glass.png" width="720" alt="store-sandbox-grants-glass.png">
+
+### store-dev-responses-light.png
+<img src="apps/store/store-dev-responses-light.png" width="720" alt="store-dev-responses-light.png">
+
+### store-dev-responses-dark.png
+<img src="apps/store/store-dev-responses-dark.png" width="720" alt="store-dev-responses-dark.png">
+
+### store-dev-responses-glass.png
+<img src="apps/store/store-dev-responses-glass.png" width="720" alt="store-dev-responses-glass.png">
+
+### store-search-facets-light.png
+<img src="apps/store/store-search-facets-light.png" width="720" alt="store-search-facets-light.png">
+
+### store-search-facets-dark.png
+<img src="apps/store/store-search-facets-dark.png" width="720" alt="store-search-facets-dark.png">
+
+### store-search-facets-glass.png
+<img src="apps/store/store-search-facets-glass.png" width="720" alt="store-search-facets-glass.png">
+
+### store-bundle-depth-light.png
+<img src="apps/store/store-bundle-depth-light.png" width="720" alt="store-bundle-depth-light.png">
+
+### store-bundle-depth-dark.png
+<img src="apps/store/store-bundle-depth-dark.png" width="720" alt="store-bundle-depth-dark.png">
+
+### store-bundle-depth-glass.png
+<img src="apps/store/store-bundle-depth-glass.png" width="720" alt="store-bundle-depth-glass.png">
+
+### store-region-pricing-light.png
+<img src="apps/store/store-region-pricing-light.png" width="720" alt="store-region-pricing-light.png">
+
+### store-region-pricing-dark.png
+<img src="apps/store/store-region-pricing-dark.png" width="720" alt="store-region-pricing-dark.png">
+
+### store-region-pricing-glass.png
+<img src="apps/store/store-region-pricing-glass.png" width="720" alt="store-region-pricing-glass.png">
+
+### store-subscriptions-light.png
+
+<img src="apps/store/store-subscriptions-light.png" width="720" alt="store-subscriptions-light.png">
+
+### store-subscriptions-dark.png
+
+<img src="apps/store/store-subscriptions-dark.png" width="720" alt="store-subscriptions-dark.png">
+
+### store-subscriptions-glass.png
+
+<img src="apps/store/store-subscriptions-glass.png" width="720" alt="store-subscriptions-glass.png">
+
+### store-update-scheduling-light.png
+
+<img src="apps/store/store-update-scheduling-light.png" width="720" alt="store-update-scheduling-light.png">
+
+### store-update-scheduling-dark.png
+
+<img src="apps/store/store-update-scheduling-dark.png" width="720" alt="store-update-scheduling-dark.png">
+
+### store-update-scheduling-glass.png
+
+<img src="apps/store/store-update-scheduling-glass.png" width="720" alt="store-update-scheduling-glass.png">
+
+### store-family-approvals-light.png
+
+<img src="apps/store/store-family-approvals-light.png" width="720" alt="store-family-approvals-light.png">
+
+### store-family-approvals-dark.png
+
+<img src="apps/store/store-family-approvals-dark.png" width="720" alt="store-family-approvals-dark.png">
+
+### store-family-approvals-glass.png
+
+<img src="apps/store/store-family-approvals-glass.png" width="720" alt="store-family-approvals-glass.png">
+
+
+### store-download-history-light.png
+
+<img src="apps/store/store-download-history-light.png" width="720" alt="store-download-history-light.png">
+
+### store-download-history-dark.png
+
+<img src="apps/store/store-download-history-dark.png" width="720" alt="store-download-history-dark.png">
+
+### store-download-history-glass.png
+
+<img src="apps/store/store-download-history-glass.png" width="720" alt="store-download-history-glass.png">
+### apps/store/store-ratings-histogram-light.png
+
+<img src="apps/store/store-ratings-histogram-light.png" width="720" alt="store-ratings-histogram-light.png">
+
+### apps/store/store-ratings-histogram-dark.png
+
+<img src="apps/store/store-ratings-histogram-dark.png" width="720" alt="store-ratings-histogram-dark.png">
+
+### apps/store/store-ratings-histogram-glass.png
+
+<img src="apps/store/store-ratings-histogram-glass.png" width="720" alt="store-ratings-histogram-glass.png">
+
+
+### store-developer-verification-light.png
+
+<img src="apps/store/store-developer-verification-light.png" width="720" alt="store-developer-verification-light.png">
+
+### store-developer-verification-dark.png
+
+<img src="apps/store/store-developer-verification-dark.png" width="720" alt="store-developer-verification-dark.png">
+
+### store-developer-verification-glass.png
+
+<img src="apps/store/store-developer-verification-glass.png" width="720" alt="store-developer-verification-glass.png">
+
+
+
+### store-compat-light.png
+<img src="apps/store/store-compat-light.png" width="720" alt="store-compat-light.png">
+
 
 ## apps/system-tools
 

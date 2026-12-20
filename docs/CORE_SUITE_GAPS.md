@@ -396,6 +396,716 @@ nothing here claims real-Windows/Mac proof.
   vacation/quota fetch, real-desktop proof
   (TESTING_BACKLOG Mail section).
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-47, chief/bos-next32)
+
+Substitution audit of the seven Leap-46 partial-base
+rows against bfdf9949: six had a real base but a
+genuinely missing manager layer and were built as
+that layer only (sheets solver over regress/what-if,
+writer text boxes over slides shapes/import, equations
+over chart labels, array formulas over import/spill,
+backup catalog search over snapshot compare/timeline,
+store ratings histogram over reviews aggregate).
+Writer TOC manager remains partial-base (contents
+actions + export TOC, no recorded manager) and is the
+sole remaining unaudited-depth row. Built six whole
+recorded-model surfaces: Office solver, text boxes,
+equations, array formulas; Backup catalog search;
+Store ratings histogram. Each: shared model + GUI +
+CLI + agent verbs (+12, catalog pin 934) + en/es/fr/de
+i18n + tests + Light/Dark/Glass screenshots. Strict
+atomic 0600 sidecars, bounds/duplicates refuse never
+clamp, secret-shaped refused, demo refuses and
+persists nothing, recorded-model-only labelling.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-46, chief/bos-next31)
+
+Fresh audit of 24 candidates against base 52be348a
+(grep + module-header evidence). Eighteen already had
+whole wired surfaces and were NOT rebuilt:
+
+| Candidate | Verdict |
+|---|---|
+| Sheets scenarios | Wired (what_if.rs Leap-36 scenario manager/goal seek/data tables) |
+| Sheets solver | Partial base only (regress.rs trendline solver); no constraint-solver manager — remains unaudited depth, not built |
+| Writer master document | ABSENT (no master/subdocument hits) — BUILT |
+| Writer mail-merge fields depth | Wired (mail_merge.rs Leap-34 field mapping/preview/plan) |
+| Slides custom shows | ABSENT (no custom-show hits) — BUILT |
+| Slides rehearsal timings execution | Wired as recorded model (presenter_view.rs Leap-45 rehearsal audit); real playback owed, not a new surface |
+| Sheets sparklines manager | ABSENT (no sparkline hits) — BUILT |
+| Writer text boxes/shapes manager | Partial base (slides shapes + import/export text boxes); no Writer manager — remains unaudited depth, not built |
+| Office equation editor depth | Partial base (chart/regress equation labels); no equation model — remains unaudited depth, not built |
+| Sheets array formulas manager | Partial base (import.rs array-formula handling, spill.rs); no manager — remains unaudited depth, not built |
+| Writer TOC manager | Wired in part (contents/live-contents actions, export TOC); no recorded TOC manager — remains unaudited depth, not built |
+| Slides handout master | Wired (handouts.rs Leap-41 layout/page plan) |
+| Backup bandwidth schedule execution | Wired as recorded policy (transfer_window.rs Leap-35 assess/ETA); daemon enforcement owed, not a new surface |
+| Backup integrity repair plan | Wired (integrity.rs plan_repair + execute_repair Leap-16) |
+| Backup catalog search | Partial base (snapshot compare/timeline search); no catalog-search surface — remains unaudited depth, not built |
+| Backup retention simulation | Wired (retention.rs Leap-11 GFS dry-run planner with reclaim estimate) |
+| Backup job cloning | Wired (job_templates.rs Leap-37 clone/instantiate plans) |
+| Backup notification rules | ABSENT (hooks exist, no notification-rule hits) — BUILT |
+| Store wishlists depth | Wired (wishlist.rs Leap-32 collections) |
+| Store pre-order depth | Wired (preorder.rs Leap-40 offers/reservations/readiness) |
+| Store app permissions manager | Wired (sandbox_grants.rs Leap-41 grants/transitions/expiry) |
+| Store download history | ABSENT (download_queue.rs is in-flight state; no history hits) — BUILT |
+| Store ratings histogram | Partial base (reviews.rs Leap-33 aggregate/moderation); no histogram surface — remains unaudited depth, not built |
+| Store developer verification plan | ABSENT (dev_responses.rs exists; no verification hits) — BUILT |
+
+Built six whole recorded-model surfaces: Office
+master document, custom shows, sparklines; Backup
+notification rules; Store download history,
+developer verification. Each: shared model + GUI +
+CLI + agent verbs (+12, catalog pin measured 922) +
+en/es/fr/de i18n + tests + Light/Dark/Glass
+screenshots. Strict atomic 0600 sidecars,
+bounds/duplicates/illegal transitions refuse never
+clamp, secret-shaped refused, demo refuses and
+persists nothing, recorded-model-only labelling,
+Glass opaque, no emojis/telemetry/secrets.
+
+Remaining BOS candidates: none built-ready. The
+partial-base rows above (sheets solver, writer text
+boxes/shapes, equation editor, array formulas, TOC
+manager, backup catalog search, ratings histogram)
+are unaudited depth, not audited candidates; each
+needs its own substitution audit before building.
+BOS candidate backlog is EMPTY of audited
+candidates; a fresh audit is owed.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-45, chief/bos-next30)
+
+Substitution audit of the six Leap-44 depth candidates
+against base 176dc1f5 (grep evidence): every candidate
+had a real base surface but a genuinely missing depth
+layer, so all six were built as the missing layer only,
+nothing rebuilt:
+
+| Candidate | Existing base | Missing layer built |
+|---|---|---|
+| Sheets DV manager depth | Leap-22 DV rules + prompt/dropdown + agent dv verbs | Manager list/order, input-message/error-alert audit, invalid-cell findings over supplied values |
+| Sheets external data connections | Writer external links (Leap-37) | Sheets connection records (kind/source/refresh/state), credential-shaped source refusal, refresh plan, stale/broken audit |
+| Slides presenter view | Presenter drawing + timing estimate | Notes/next-slide/timer recorded model, rehearsal-timings audit, show plan |
+| Backup restore-point comparison | Snapshot compare/diffplan + restore tags/pins | Named-pair comparison surface: added/removed/changed, size/file deltas, tag/pin diff, diff plan |
+| Store update scheduling | Leap-4 schedule planner + schedule_plan verb | Persisted per-app windows, metered/battery rules, audit |
+| Store family purchase approvals | Leap-39 parental profiles/approvals | Request lifecycle with approver roles, expiry, audit |
+
+Built six whole recorded-model surfaces: Office DV
+manager, data connections, presenter view; Backup
+restore-point comparison; Store update scheduling,
+family approvals. Each: shared model + GUI + CLI +
+agent verbs (+12, catalog pin measured 910) +
+en/es/fr/de i18n + tests + Light/Dark/Glass
+screenshots. Strict atomic 0600 sidecars,
+bounds/duplicates/illegal transitions refuse never
+clamp, secret-shaped refused, demo refuses and
+persists nothing, recorded-model-only labelling,
+Glass opaque, no emojis/telemetry/secrets.
+
+Remaining BOS candidates: none named. The six
+Leap-44 candidates are built; BOS candidate backlog
+is EMPTY of audited candidates. A fresh audit is
+owed before naming further depth candidates; do not
+invent candidates without substitution evidence.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-44, chief/bos-next29)
+
+Fresh audit of twelve candidates against the whole
+BOS surface (grep evidence at base 6109d746):
+
+| Candidate | Verdict |
+|---|---|
+| Slides transitions | Genuine gap (timing allowance only) — BUILT |
+| Writer sections / headers-footers | Genuine gap (table header rows only) — BUILT |
+| Sheets data-validation manager depth | DV + rules manager exist (Leap-22); substitution risk — REMAINS |
+| Store subscriptions | Genuine gap (entitlement mentions only) — BUILT |
+| Office document properties / custom fields | Absent — BUILT |
+| Sheets external data connections manager | External links exist; depth unaudited — REMAINS |
+| Writer footnote/endnote manager | Export/import mentions only — BUILT |
+| Slides presenter view model | Presenter exists; depth unaudited — REMAINS |
+| Backup restore-point comparison depth | Compare/diff exist; depth unaudited — REMAINS |
+| Backup job health scoring | Target health exists; job score absent — BUILT |
+| Store app update scheduling | schedule.rs + update_plan exist — REMAINS (depth) |
+| Store family purchase approvals depth | Parental exists — REMAINS (depth) |
+
+Built six whole recorded-model surfaces: Office slide
+transitions, writer sections/headers-footers,
+footnote/endnote manager, document properties/custom
+fields; Store subscriptions; Backup job health
+scoring. Each: shared model + GUI + CLI + agent verbs
+(+12, catalog pin measured 898) + en/es/fr/de i18n +
+tests + Light/Dark/Glass screenshots. Strict atomic
+0600 sidecars, bounds/duplicates/illegal transitions
+refuse never clamp, secret-shaped refused, demo
+refuses and persists nothing, recorded-model-only
+labelling, Glass opaque, no emojis/telemetry/secrets.
+
+Remaining BOS candidates: sheets data-validation
+manager depth, sheets external data connections
+manager, slides presenter view model, backup
+restore-point comparison depth, store app update
+scheduling depth, store family purchase approvals
+depth. BOS candidate backlog is NOT empty: six
+candidates remain, all depth extensions of existing
+surfaces needing a fresh substitution audit first.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-43, chief/bos-next28)
+
+- Office: theme variants (colour/font/effects variants,
+  missing-slot/contrast audit, apply-theme plan), sheets
+  conditional-format manager (priority order,
+  stop-if-true, range audit, preview over supplied
+  values), writer cross-references/bookmarks (targets,
+  dangling/duplicate audit, insert-reference plan) and
+  slides animation/triggers (per-object animations,
+  on-click/with/after triggers, timing/order audit,
+  preview timeline plan) — shared models + GUI panels +
+  CLI + bus verbs + i18n. Still open: OOXML/ODF
+  theme/CF/cross-ref/animation interop, real GUI data
+  sources instead of demo seeds, actual rendering/
+  formatting/insertion/playback, live-host bus grants,
+  Windows/macOS/high-DPI/screen-reader proof, es/fr/de
+  native review.
+- Store: bundle depth (bundle updates, pro-rata-capped
+  partial-refund plans, gifting plans over Leap-35
+  complete-my-bundle) and currency/region pricing
+  (per-region price records, conversion estimates
+  labelled with rate source/date, availability and
+  tax-inclusive flags, price audit) — detail dialogs +
+  CLI + bus verbs + i18n. Still open: production Store
+  server/signing/checkout, real refunds/gift delivery,
+  live rates/catalog, live-host bus grants,
+  hardware/screen-reader proof, native review.
+- Catalog pin 874 -> 886 measured (+12 Leap-43 verbs,
+  sensitive reads, confirmation-gated writes with
+  approver plans naming exact targets); gallery
+  2352 -> 2370 exact.
+- BOS candidate backlog: EMPTY. The six remaining
+  audited candidates from Leap-42 (Office
+  themes/variants, sheets conditional-format manager,
+  writer cross-references/bookmarks, slides animation/
+  trigger, store app bundles depth, store currency/
+  region pricing) are all built in this leap; no
+  audited candidate remains unbuilt. A fresh audit
+  noticed possible future surfaces that are NOT yet
+  audited candidates: slides transition model, writer
+  sections/headers-footers manager, sheets
+  data-validation manager depth, store subscription
+  depth. Building any of them needs a new audit first.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-42, chief/bos-next27)
+
+- Office: slide master editor (recorded layouts/
+  placeholders/theme colours/fonts, missing-placeholder
+  and contrast audit, apply-to-slides plan over the
+  existing fixed export master) and print titles (repeat
+  rows/columns, print area, page-setup audit, preview
+  page plan) — shared models + GUI panels + CLI + bus
+  verbs + i18n. Still open: OOXML/ODF master/print-title
+  interop (export still emits a fixed master), real GUI
+  data sources instead of demo seeds, actual rendering/
+  printing, live-host bus grants, Windows/macOS/high-DPI/
+  screen-reader proof, es/fr/de native review.
+- Backup: restore-point tagging/pinning (tags, pin
+  state, retention plan) and job priority/queue
+  (priorities, weights, legal queue transitions, run
+  order, starvation findings) — health dialog + CLI +
+  bus verbs + i18n. Still open: daemon/service
+  enforcement, real snapshot pinning/expiry and scheduler
+  execution, live-host bus grants, hardware/screen-reader
+  proof, native review.
+- Store: developer responses to reviews (lifecycle,
+  templates, unanswered-low-rating audit) and search
+  filters/facets (strict filter model, facet counts) —
+  detail dialogs + CLI + bus verbs + i18n. Still open:
+  production Store server/signing/checkout, publishing
+  responses or searching a live catalog, live-host bus
+  grants, hardware/screen-reader proof, native review.
+- Catalog pin 862 -> 874 measured (+12 Leap-42 verbs,
+  sensitive reads, confirmation-gated writes with
+  approver plans naming exact targets); gallery
+  2334 -> 2352 exact.
+- BOS candidate backlog: the three remaining named
+  candidates from Leap-41 (slide master editor, print
+  titles, developer responses) are now built, plus three
+  audit surfaces (restore tagging/pinning, job
+  priority/queue, search filters/facets). Remaining
+  audited candidates not built: Office themes/variants
+  depth, sheets conditional-format manager depth, writer
+  cross-references/bookmarks manager, slides animation/
+  trigger model, store app bundles depth, store
+  currency/region pricing model.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-41, chief/bos-next26)
+
+- Office: defined-names manager (scope/use counts,
+  unused/overlap/large-range audit, guarded delete plan
+  over the existing sheet name model), data consolidation
+  (combine recorded source rows by label, coverage
+  findings, write-to-target plan) and slide handouts
+  (slides-per-page layout, notes lines, preview page
+  plan, readiness findings) — shared models + GUI panels
+  + CLI + bus verbs + i18n. Still open: OOXML/ODF interop
+  for defined-name/consolidation/handout parts, real GUI
+  data sources instead of demo seeds, actual handout
+  rendering/printing, live-host bus grants,
+  Windows/macOS/high-DPI/screen-reader proof, es/fr/de
+  native review. Slide master editor and print titles
+  remain candidates (export emits a fixed master; no
+  print-title rows/columns surface yet).
+- Backup: encryption audit (recorded posture, weak-
+  algorithm/key-age/coverage/verification findings, score,
+  remediation plan) — health dialog + CLI + bus verbs +
+  i18n. Still open: daemon/service enforcement, real
+  targets/restores and re-encryption/rotation execution,
+  live-host bus grants, hardware/screen-reader proof,
+  native review.
+- Store: update-notes diff (added/removed/unchanged,
+  security highlighting) and sandbox grants (legal
+  transitions, expiry/sensitive findings) — detail
+  dialogs + CLI + bus verbs + i18n. Still open:
+  production Store server/signing/checkout, live-host bus
+  grants and sandbox enforcement, hardware/screen-reader
+  proof, native review. Developer responses to reviews
+  remain a candidate.
+- Catalog pin 850 -> 862 measured (+12 Leap-41 verbs,
+  sensitive reads, confirmation-gated writes with approver
+  plans naming exact targets); gallery 2316 -> 2334 exact.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-40, chief/bos-next25)
+
+- Office: readability + writing goals (Flesch ease/grade,
+  long sentences, word-goal progress, count-only
+  snapshots) and subtotals + outline groups (per-group
+  subtotals, grand total, collapsed outline, insert-rows
+  plan) — shared model + Writer/Sheets GUI panels + CLI +
+  bus verbs + i18n. Still open: OOXML/ODF interop for
+  readability/outline/subtotal parts, real GUI data
+  sources instead of demo seeds, live-host bus grants,
+  Windows/macOS/high-DPI/screen-reader proof, es/fr/de
+  native review.
+- Backup: job hooks (pre/post/on-failure recorded plans,
+  shell/secret refusal, run-order plan) and media
+  rotation (recorded pool, next-media plan, offsite-due
+  warnings) — health dialog + CLI + bus verbs + i18n.
+  Still open: daemon/service hook execution and media
+  handling (mount/label/eject), real targets/restores,
+  live-host bus grants, hardware/screen-reader proof,
+  native review.
+- Store: pre-orders (offers, reservations, release
+  readiness/amount-due plan) and add-ons/DLC (catalog,
+  ownership transitions, collection quote, base-version
+  install plan) — detail dialogs + CLI + bus verbs +
+  i18n. Still open: production Store server/signing/
+  checkout, real publisher reservations and entitlement
+  backend, live-host bus grants, hardware/screen-reader
+  proof, native review.
+- Catalog pin 838 -> 850 measured (+12 Leap-40 verbs, sensitive reads, confirmation-gated writes with approver plans naming exact targets); gallery 2298 -> 2316
+  exact.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-39, chief/bos-next24)
+
+- Office: table of figures + index generator (recorded
+  captions/index terms, numbering/page-order/see-also
+  audit, generated ToF + grouped index, exact insert plan)
+  and autocorrect/autotext manager (recorded entries,
+  duplicate/loop audit, named-change preview) — shared
+  model + Writer GUI panels + CLI + bus verbs + i18n.
+  Still open: OOXML/ODF caption/index-field and
+  autocorrect interop, real GUI data sources instead of
+  demo seeds, live-host bus grants, Windows/macOS/
+  high-DPI/screen-reader proof, es/fr/de native review.
+- Backup: alternate-location restore remap plans
+  (longest-prefix rules, conflict strategies, collision/
+  unmapped naming) and job dependency/order graph
+  (cycle refusal, topological waves, blocked/critical-
+  path plan) — health dialog + CLI + bus verbs + i18n.
+  Still open: real alternate-location restore execution,
+  daemon/service enforcement of the dependency graph,
+  real targets/restores, live-host bus grants, hardware/
+  screen-reader proof, native review.
+- Store: editorial collections (draft/published/archived
+  lifecycle, publish readiness) and parental controls /
+  age-rating gate (profiles, ratings, approvals, named
+  blockers) — detail dialogs + CLI + bus verbs + i18n.
+  Still open: production Store server/signing/checkout,
+  real editorial publishing, real age/identity
+  verification and account backend, live-host bus grants,
+  hardware/screen-reader proof, native review.
+- Catalog pin 826 -> 838 measured (+12 verbs); gallery
+  2283 -> 2298 exact (Backup 96, Office 111, Store 93).
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-38, chief/bos-next23)
+
+- Office: bibliography/citations manager (recorded
+  sources, APA/MLA/Chicago entries + markers, uncited
+  audit, exact cite plan, credential locators refused,
+  0600 sidecar) behind Writer Review > Citations modal,
+  CLI `--bibliography/--sources/--style/--cite
+  [--confirm]`, bus `office.writer_bibliography`
+  sensitive read + `office.writer_bibliography_cite`
+  sensitive confirmation-gated. Recorded sources only;
+  package bibliography extraction still owed.
+- Office: PDF export options (range/metadata/tagged/
+  font-embedding plans, dpi/grayscale/bookmarks/
+  annotations, exact export plan, passwords refused,
+  0600 sidecar) behind Writer Review > PDF opts modal,
+  CLI `--pdf-options/--options/--output [--confirm]`,
+  bus `office.writer_pdf_options` sensitive read +
+  `office.writer_pdf_options_set` sensitive
+  confirmation-gated. Tagged/embedded output is a
+  labelled plan; recording exports nothing.
+- Backup: backup set export/import (portable JSON,
+  strict validation, secret/unknown fields refuse the
+  whole import, refuse/skip/rename conflict plan, 0600)
+  behind Health dialog backup-set section + two-step
+  record, CLI `--backup-set/--set-add/--set-export/
+  --set-import [--set-strategy] [--set-confirm]`, bus
+  `backup.backup_set_export` sensitive read +
+  `backup.backup_set_import` confirmation-gated.
+  Importing creates no job and runs nothing.
+- Store: install size + device compatibility (recorded
+  requirements vs recorded device, download/install/peak
+  bytes, exact blockers, 0600) behind Detail > Size +
+  compatibility dialog, CLI `--compat/--compat-device/
+  --compat-require/--compat-check`, bus
+  `store.app_compat_check` sensitive read +
+  `store.app_compat_record` confirmation-gated. No
+  device probe; nothing downloaded or installed.
+  Catalog 818 -> 826 measured.
+  Still open: Office OOXML/ODF interop (bibliography
+  fields, tagged PDF/font embedding), daemon/service
+  enforcement + real targets/restores, production Store
+  server/signing/checkout, live-host bus grants,
+  real-host proof.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-37, chief/bos-next22)
+
+- Office: document inspector (hidden metadata/comments/
+  revisions/hidden-text/custom-XML/embedded findings,
+  category totals, exact remove plan, 0600 sidecar)
+  behind Writer Review > Inspector modal, CLI
+  `--inspector/--findings/--remove [--confirm]`, bus
+  `office.writer_inspector_report` sensitive read +
+  `office.writer_inspector_remove` sensitive
+  confirmation-gated. Recorded findings only; package
+  hidden-part extraction and source sanitisation still
+  owed (never claimed).
+- Office: external links manager (kind/state model,
+  legal transitions, break/update plans, credential/
+  token targets refused, 0600 sidecar) behind Writer
+  Review > Links modal, CLI `--external-links/--links/
+  --break/--update [--confirm]`, bus
+  `office.writer_external_links` sensitive read +
+  `office.writer_external_link_update` sensitive
+  confirmation-gated. Nothing fetched; updated links are
+  stale, never verified.
+- Backup: job cloning/templates (sources/destination/
+  schedule/retention/exclusions, clone + instantiate
+  plans, 0600) behind Health dialog template section +
+  two-step clone, CLI `--job-templates/
+  --template-clone/--template-instantiate`, bus
+  `backup.job_templates_list` sensitive read +
+  `backup.job_template_clone` confirmation-gated.
+  Instantiating creates no job and runs nothing.
+- Store: app detail media gallery + permission/privacy
+  declarations (alt text required, remote media refused,
+  completeness plan with gaps, 0600) behind Detail >
+  Media + privacy dialog, CLI `--app-detail/
+  --detail-media/--detail-permission/--detail-privacy/
+  --detail-plan`, bus `store.app_detail_list` sensitive
+  read + `store.app_detail_declare` confirmation-gated.
+  No server/review/permission backend; nothing verified,
+  published or granted. Catalog 810 -> 818 measured.
+  Still open: Office package interop (hidden parts, link
+  parts), daemon/service enforcement + real targets/
+  restores, production Store server/signing/checkout,
+  live-host bus grants, real-host proof.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-36, chief/bos-next21)
+
+- Backup: stated-zone daemon tick (fixed/US-DST/EU-DST
+  wall-clock schedules, gap shifts forward, overlap
+  earlier, exactly-once per local day, shared lock +
+  backoff path) behind Service dialog plan/run, CLI
+  `--daemon-zone-plan/--daemon-zone-once --tz`, bus
+  `backup.zone_tick_plan` sensitive read +
+  `backup.zone_tick_run` confirmation-gated. Host zone
+  never guessed; daemon still not an installed service.
+- Backup: target health records + warnings (stale,
+  capacity 75%/90%, never-checked, unreachable) behind
+  Health dialog section, CLI `--target-health/
+  --target-record/--target-check`, bus
+  `backup.target_health_list` sensitive read +
+  `backup.target_health_check` confirmation-gated.
+  Local metadata probes only; network probe backend
+  still owed (refuses honestly).
+- Office: what-if scenario manager / goal seek / data
+  tables over a safe formula model (0600 sidecar)
+  behind Sheets Data > What-if modal, CLI `--whatif/
+  --vars/--scenario/--goal/--table/--table2`, bus
+  `office.sheets_what_if_evaluate` +
+  `office.sheets_what_if_goal_seek` sensitive reads.
+  No Excel interop; apply writes model values only.
+- Store: price history + sale alerts (observations,
+  current/lowest/highest, armed/triggered/paused/
+  expired) behind Detail > Price history dialog, CLI
+  `--price-history/--price-record/--price-alert`, bus
+  `store.price_history_list` sensitive read +
+  `store.price_alert_plan` confirmation-gated. No price
+  feed/notification backend; buys nothing. Catalog
+  802 -> 810 measured. Still open: installed-service
+  daemon enforcement, network target probing, Excel
+  what-if interop, price feed/notifications, production
+  server/signing, real-host proof.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-35, chief/bos-next20)
+
+- Office: tracked changes + redline (insert/delete/
+  replace/format, authors, accept/reject one/all/by
+  author, final-text derivation, 0600 sidecar) behind
+  Writer Review > Changes modal (en/es/fr/de), CLI
+  `--tracked-changes/--revised/--author/--resolve/
+  --save-sidecar`, bus
+  `office.writer_tracked_changes_preview` sensitive read
+  + `office.writer_tracked_changes_apply` sensitive
+  confirmation-gated. No Word/LibreOffice revision
+  interop yet.
+- Backup: bandwidth + schedule windows (throttle,
+  allowed hours wrapping midnight, metered/battery
+  policy, assessment with ETA/next allowed hour) behind
+  GUI Window dialog, CLI `--transfer-window/
+  --window-spec/--window-at/--window-metered/
+  --window-battery/--window-bytes/--window-record`, bus
+  `backup.transfer_window_assess` sensitive read +
+  `backup.set_transfer_window` confirmation-gated.
+  Assessment only; daemon enforcement still owed.
+- Store: library/family sharing states (owned/shared-
+  out/shared-in/borrowed/revoked, member cap, share
+  plan) behind Detail > Sharing dialog, CLI
+  `--sharing/--sharing-record/--sharing-plan`, bus
+  `store.sharing_list` sensitive read +
+  `store.sharing_plan` confirmation-gated. Local records
+  only; no family backend.
+- Store: app bundles + complete-my-bundle quote/plan
+  (owned credit, exact missing apps, saving) behind
+  Detail > Bundles dialog, CLI `--bundles/
+  --bundle-record/--bundle-quote/--bundle-plan`, bus
+  `store.bundle_quote` sensitive read +
+  `store.bundle_plan` confirmation-gated. No checkout/
+  payment backend; plans buy nothing. Catalog
+  794 -> 802 measured. Still open: revision interop,
+  daemon throttle/window enforcement, family backend,
+  bundle checkout, production server/signing, real-host
+  proof.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-34, chief/bos-next19)
+
+- Office: mail merge (template fields, CSV/contacts
+  source, field mapping, per-record preview, merge plan
+  with missing values named) from one shared model behind
+  Writer Review > Mail merge modal (en/es/fr/de), CLI
+  `--mail-merge/--source/--map/--record`, bus
+  `office.writer_mail_merge_preview` sensitive read.
+  Plan/preview only; saved jobs keep no record values.
+- Backup: recovery-kit export plan (printable summary,
+  key fingerprint, escrow choices) behind GUI Recovery
+  kit dialog, CLI `--recovery-kit/--kit-fingerprint/
+  --kit-escrow/--kit-record`, bus
+  `backup.recovery_kit_plan` sensitive read +
+  `backup.recovery_kit_record` confirmation-gated. No
+  secret material anywhere; no escrow service contacted.
+- Store: per-app storage usage by category + safe/unsafe
+  clear classification + two-step clear-cache plan
+  (cache/logs only, exact targets/bytes) behind Detail >
+  Storage dialog, CLI `--storage/--storage-record/
+  --storage-clear-plan`, bus `store.storage_usage_list`
+  sensitive read + `store.storage_clear_cache_plan`
+  confirmation-gated. Plan only; deletes nothing.
+- Store: gift/redeem code format+checksum validation +
+  redeem plans (masked code only, never stored/logged)
+  behind Detail > Gift code dialog, CLI
+  `--gift-validate/--gift-plan/--gift-plans`, bus
+  `store.gift_code_validate` sensitive read +
+  `store.gift_redeem_plan` confirmation-gated. No
+  account/balance backend; nothing redeemed. Catalog
+  787 -> 794 measured. Still open: merge execution/
+  sending, split-share generation, clear-cache executor
+  + live measurement, gift backend, production
+  server/signing, real-host proof.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-33, chief/bos-next18)
+
+- Office: chart analytics (trendlines linear/log/exp/
+  power/poly2/moving-average, forecast, error bars,
+  data labels) from one shared model behind Sheets
+  Data > Chart modal (drawn bars/trendline/error caps,
+  preset cycling, en/es/fr/de), CLI `--chart/--range/
+  --spec`, bus `office.sheets_chart` sensitive read.
+  Analytics only; no editable chart part exported.
+- Backup: verification schedule + integrity report
+  history (manifest vs full-hash tiers, due/overdue
+  assessment, append-only records, strict atomic 0600
+  persistence) behind GUI Verify... dialog, CLI
+  `--verify-schedule/--verify-set/--verify-record`,
+  bus `backup.verification_schedule` sensitive read +
+  set/record confirmation-gated. Assessment only, no
+  background daemon; unsigned local evidence.
+- Store: ratings/reviews + moderation states
+  (pending/approved/flagged/rejected, legal transitions,
+  approved-only aggregates, strict atomic 0600) behind
+  Detail > Reviews dialog, CLI
+  `--reviews/--review-submit/--review-moderate`, bus
+  `store.reviews_list` sensitive read + submit/moderate
+  confirmation-gated. Local only, nothing published.
+- Store: download queue pause/resume/retry + integrity
+  states (persisted queue state, priority/concurrency
+  bounds, ETA, forged-Ready refusal) behind Detail >
+  Download queue dialog, CLI
+  `--download-queue/--download-queue-apply`, bus
+  `store.download_queue_list` sensitive read + apply
+  confirmation-gated. State only; bytes move via the
+  verified-manifest path. Catalog 778 -> 787 measured.
+  Still open: production server/signing, real-host
+  proof, editable chart parts, verification daemon,
+  review publication backend, queue fetcher wiring.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-32, chief/bos-next17)
+
+- Store: batch install/uninstall GUI dialog (Updates +
+  Library Batch button; mode toggle, pick list, whole-batch
+  plan lines, two-step Plan -> Confirm bound to mode +
+  picks + plan summary, pick/mode change voids the plan;
+  install executes the journaled on-disk batch from
+  Downloads artifacts verified size/SHA-256 against the
+  signed entry, uninstall executes the journaled on-disk
+  batch, demo/preview/malformed-state refuse) and bus
+  registration for the six facade batch verbs
+  `store.install_batch`, `store.uninstall_batch`,
+  `store.install_batch_on_disk`,
+  `store.uninstall_batch_on_disk`,
+  `store.recover_install_batch_on_disk`,
+  `store.recover_uninstalls_on_disk` (destructive,
+  confirmation-gated, approver plan names apps/artifacts;
+  artifacts are app_id=/absolute/path references re-verified
+  against the signed manifest; on-disk verbs refuse until
+  a host configures a store home via
+  `StoreApp::with_store_home`). Batch GUI/bus gap closed.
+- Backup: local-time due assessment
+  (`assess_job_local`, exact mirror of the UTC assessment
+  over stated-zone local occurrences incl. DST gap shift;
+  CLI `--tz-due <jobs-file> --tz <zone>`, agent/bus
+  `backup.local_due` sensitive read, service dialog zone
+  cycling with local due lines en/es/de/fr) and bus
+  registration for `backup.run_orchestrated_tick`
+  (destructive, confirmation-gated, approver plan names
+  due jobs/waves/fingerprint, optional
+  expected_fingerprint binding refuses a changed plan) —
+  the last facade verb without a bus row. Daemon tick
+  itself still assesses on the UTC template.
+- Office: pivot materialise agent/bus verb
+  `office.sheets_pivot_materialise` (write,
+  confirmation-gated; same range/spec spellings as the
+  read verb, values into an empty target rectangle,
+  non-empty or source-overlapping target refuses whole,
+  1M-cell range cap; materialised values, not a live
+  pivotTable part).
+- Store: wishlist / collections (local-only wished apps
+  grouped by collection, strict atomic 0600 persistence
+  with symlink/corrupt refusal, Detail > Wishlist dialog
+  with collection cycling + toggle rows en/es/fr/de,
+  CLI `--wishlist` / `--wishlist-toggle`, bus
+  `store.wishlist_list` sensitive read +
+  `store.wishlist_toggle` confirmation-gated; wishing
+  downloads/installs/transmits nothing, no account or
+  sharing backend). Catalog 767 -> 778 measured.
+  Still open: production server/signing, real-host proof,
+  XLSX/ODS pivotTable parts, daemon local-zone tick.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-31, chief/bos-next16)
+
+- Office: CF/DV rules manager modal (Data > Rules; every
+  conditional-formatting and data-validation rule with match
+  counts / error style / invalid total, two-step delete,
+  one undo step) and agent/bus verbs
+  `office.sheets_cf_list/apply/clear` +
+  `office.sheets_dv_list/apply/clear` (prompt spellings,
+  sensitive reads, confirmation-gated writes, bare
+  time-period CF refused without an explicit anchor).
+- Backup: OS service plan GUI modal (systemd/launchd/
+  Windows kind + tick interval, generated files and
+  install/uninstall steps, plan only) and bus registration
+  for `backup.verify_signatures`, `backup.rotation_plan`,
+  `backup.service_plan`, `backup.local_next_runs`
+  (sensitive reads; public keys only, seeds never cross).
+- Store: library integrity detail modal (bounded findings,
+  manifest-checked vs self-consistent honesty, two-step
+  reclaim, demo refuses) and agent/bus verbs
+  `store.library_audit` + `store.reclaim_library`
+  (destructive, confirmation-gated, expected-bytes binding
+  refuses a changed reclaim set; malformed state refuses).
+  Catalog 755 -> 767 measured. Batch surfaces untouched.
+  Still open: production server/signing, real-host proof,
+  batch GUI/bus surfaces.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-30, chief/bos-next15)
+
+- Office: repeated table headers in model pagination
+  (header height reserved on continuation pages, header
+  never stranded alone; `repeat_header` persisted in
+  CRABDOC, imported headers repeat by default), live TOC /
+  page-number / page-count fields (cached rendering,
+  fixed-point refresh in place, one undo step), and a
+  print/PDF model: Letter/A4/Legal page setup, preview
+  honesty surface (GUI modal, CLI `--print-preview`),
+  and a pure-Rust model PDF writer (core Helvetica, no
+  embedded fonts, WinAnsi replacements counted, repeated
+  headers drawn; CLI `--export-pdf`). Still open: real
+  font/print fidelity, printer/spooler output, embedded
+  fonts, headers/footers in the editing canvas.
+- Backup: orchestration GUI depth — modal wave plan over
+  all loaded jobs (parallel stepper, failure-policy
+  toggle, what-if simulation for the selected job,
+  two-step fingerprint-bound tick for real jobs only,
+  demo honestly refused) plus `backup.orchestration_simulate`
+  bus verb. Still open: real multi-job tick proof on
+  Windows/macOS, screen-reader/native-speaker proof.
+- Store: updates depth — aggregated updates report
+  (security/revoked first, held named with reasons,
+  download/delta totals) in a GUI Update plan modal, CLI
+  `--updates-report` over a verified manifest file, and
+  `store.updates_report` bus verb (catalog 750 -> 755
+  with the five Leap-30 verbs). Batch surfaces untouched.
+  Still open: production server/signing, real-host proof.
+
+## Closed 2026-12-19 (Backup/Office/Store Leap-29, chief/bos-next14)
+
+- Backup: pure-Rust LZ77 chunk-store compression under the
+  existing plain-byte chunk identity (manifests unchanged;
+  bundle records stay plain and re-compress on import),
+  completion savings in GUI/CLI/agent output, modal
+  shared-store migration/GC GUI over every loaded job, and
+  bus registration for the four shared-store verbs
+  (catalog 746 -> 750). Still open: pre-Leap-29 reader
+  interop on compressed chunks, real multi-job/filesystem,
+  Windows/Mac, screen-reader and native-speaker proof.
+- Office: deterministic Writer model pagination (Letter,
+  1-inch margins, documented width estimates, keep and
+  widow/orphan rules) feeding TOC dot-leader page numbers,
+  navigation page numbers, page count/current page and
+  thumbnail jumps. Still open: real font/print/PDF
+  pagination fidelity, repeated table headers, live TOC
+  fields, real pointer/screen-reader/high-DPI proof.
+- Store: metered/user-active host legs where allowlisted
+  unprivileged sources exist (Linux nmcli/loginctl, Windows
+  last-input, macOS ioreg idle; Windows/macOS metered stays
+  named unknown) and a single-app Install-from-file picker
+  gated by the signature-verified manifest, exact size and
+  SHA-256, policy/relations and two-step Verify/Confirm.
+  Batch GUI dialogs/bus verbs were deliberately untouched.
+  Still open: real NetworkManager/logind/Windows/macOS
+  proof, production signing/server, real Downloads and
+  platform install/screen-reader proof.
+
 ## Closed 2026-12-18 (Mail/Calendar Leap-22, chief)
 
 - Calendar: Microsoft Graph delta sync (persisted

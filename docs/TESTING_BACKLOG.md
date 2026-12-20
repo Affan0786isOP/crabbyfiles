@@ -2759,3 +2759,1166 @@ app, the testing still owed before the app can be called done.
       Windows/macOS incl. high-DPI, screen reader, es/fr/de
       native review. VM proof: unit tests and
       Light/Dark/Glass screenshots only.
+
+## Backup + Office + Store Leap-27 GUI wiring (2026-12-18, chief/bos-next12)
+- [x] Offline unit tests: Office DV picker open/move/apply/
+      refusal/Esc/modal + TOC insert + stats/timing panels +
+      deck find/replace; Backup timeline dialog report/modal/
+      typed file path/Esc; Store host-conditions dialog
+      probe/unknowns/modal/refresh/Esc (counts in commit)
+- [x] Light/Dark/Glass renders visually verified:
+      office-dv-picker, backup-timeline, store-host
+      (gallery recount exact in commit)
+- [ ] Real-host proof: Office picker/TOC/stats/timing under
+      real pointer + screen reader, high-DPI; Backup timeline
+      on a real multi-snapshot job (demo temp snapshots only
+      in renders); Store host probe on real Windows/macOS
+      (sysfs absent there: all-unknown is the honest result,
+      never run) and on a battery laptop (VM has no battery)
+- [ ] Native-speaker review of new es/de/fr strings
+      (Office picker, Backup timeline, Store host dialog)
+
+## Backup + Office + Store Leap-28 agent/bus + picker + host legs (2026-12-19, chief/bos-next13)
+- [x] Offline tests: Office DV choices/apply gates, contents/
+      insert, stats, timing, deck replace; Backup timeline
+      picker candidates/dialog pick, timeline_report facade;
+      Store Windows/pmset decoder honesty; catalog pin 746
+      measured on bos-next12 base f8d30463 (730 actual,
+      stale 691 pin corrected, + 16)
+- [x] Light/Dark/Glass renders visually verified:
+      office-dv-picker (localised current marker),
+      backup-timeline (file picker), store-host
+      (gallery recount exact in commit)
+- [ ] Real-host proof: Windows GetSystemPowerStatus +
+      GetDiskFreeSpaceExW and macOS pmset/statvfs legs on
+      real hardware (decoders unit-tested only; never run),
+      battery laptop charge/discharge transitions, metered/
+      user-active sources still named unknown everywhere
+- [ ] Real pointer/screen-reader proof: Backup timeline
+      picker rows + Up/Down cycling, Office picker marker
+      in es/de/fr; native-speaker review of new strings
+- [ ] Bus end-to-end with a live host grant/confirmation
+      flow for the 16 new verbs (catalog/descriptor/dispatch
+      unit-covered; no live agent session run)
+
+## Backup + Office + Store Leap-47 solver/text-boxes/equations/array-formulas/catalog-search/ratings-histogram (2026-12-19, chief/bos-next32)
+
+- [x] Substitution audit of Leap-46 partial-base rows:
+      six built as missing manager layer only; writer
+      TOC manager remains sole partial-base row.
+- [x] Scoped offline tests: crabby-office 363 lib + 3
+      bins, crabby-backup 329 lib + 32 bins,
+      crabby-store 277 lib + 47 bins, all passing.
+      Catalog pin test passing at 934 (922 + 12).
+      Full crabby-agent lib: 58 passed, 2 failed
+      pre-existing/unrelated (calculator programmer
+      64-bit expected-string typo at base, live undo
+      tokens needing nmcli/rfkill absent on VM).
+- [x] CLI smoke isolated HOME: office solver
+      record+confirm+sidecar 0600, text-boxes/
+      equations/array-formulas list, infeasible solver
+      refusal exit 2; backup catalog-search record
+      0600; store ratings-histogram record 0600.
+- [x] Screenshots: 18 new (6 surfaces x
+      Light/Dark/Glass), solver-light, ratings-glass
+      and catalog-dark visually read, clean, Glass
+      opaque. Gallery recount header == refs == disk
+      == 2442 (2424 + 18), no duplicate refs.
+- [ ] Owed proof: real solver/text-box/equation/array
+      interop and execution, catalog search over real
+      manifests, store server ratings derivation,
+      live-host bus grants for 12 new verbs,
+      Windows/macOS/high-DPI/screen-reader proof,
+      native-speaker review of es/fr/de strings,
+      writer TOC manager substitution audit.
+
+## Backup + Office + Store Leap-46 master-document/custom-shows/sparklines/notification-rules/download-history/developer-verification (2026-12-19, chief/bos-next31)
+
+- [x] Fresh audit first: 24 candidates checked
+      against base 52be348a (table in
+      docs/CORE_SUITE_GAPS.md); 11 already whole-wired
+      and not rebuilt, 7 partial-base rows left as
+      unaudited depth (sheets solver, writer text
+      boxes/shapes, equation editor, array formulas,
+      TOC manager, backup catalog search, ratings
+      histogram), 6 genuinely absent and built.
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0, isolated HOME):
+      crabby-office 350 lib + 3 bins (was 339+3),
+      crabby-backup 326 lib + 31 bins (was 323+30),
+      crabby-store 274 lib + 45 bins (was 268+44),
+      all passing. New tests exactly once: 3 model
+      tests per surface (18) + Office panel test +
+      Office ribbon hit non-overlap test (1280px and
+      760px, new Master doc/Sparklines/Custom shows
+      buttons present at 1280px) + Store dialog test
+      (detail buttons incl. eighth row pairwise
+      disjoint at 1180px and 760px, inside at
+      1180px) + Backup health section test (all 14
+      health buttons pairwise disjoint at 1280px
+      and 760px, inside dialog at 1280px; at 760px
+      the pre-existing x+540 column already escapes
+      the 600px dialog, unchanged) = 22. Catalog pin
+      measured 922 (910 base 52be348a + 12), pin
+      test passing. p1_registry: 13 passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other
+      lanes (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan);
+      all Leap-46 backup/store verbs present on both
+      sides, office verbs in the main catalog. Not
+      chased (other lanes).
+- [x] Re-run disclosures: format-string field-access
+      compile errors in the six new modules fixed to
+      positional args, then check green; Backup
+      health test first asserted inside-dialog at
+      760px and failed on the pre-existing x+540
+      column, assertion scoped to 1280px (overlap
+      still asserted at both widths); Store dialog
+      test first expected the unverified finding
+      first, corrected to the actual first finding
+      (recent-failure). No other assertions weakened.
+- [x] CLI smoke with isolated HOME: office
+      --master-document record+confirm+sidecar
+      (0600), --custom-shows duplicate-slide refusal
+      exit 2, --sparklines plan; backup
+      --notification-rules record (0600) and
+      critical-disable refusal exit 2; store
+      --download-history record (0600),
+      --developer-verification secret-shaped
+      evidence refusal exit 1 then record (0600).
+- [x] Screenshots: 18 new (6 surfaces x
+      Light/Dark/Glass), visually read (full-size
+      trio + contact sheet of all 18); Glass opaque,
+      no overlap/tofu, Backup notification section
+      and Record rule button visible, Store dialogs
+      clean. Gallery recount: header == refs ==
+      disk == 2424 (2406 + 18), no duplicate refs,
+      refs/disk sets equal; ### headings 2421, the
+      3-heading gap is pre-existing at base
+      52be348a, unchanged by this leap.
+- [ ] Owed proof: OOXML/ODF interop for master
+      document/custom shows/sparklines (no
+      subdocument read/merged, nothing played, no
+      cell read/drawn); real data sources instead of
+      demo seeds; rendering/printing of expanded
+      master, custom-show playback and in-cell
+      sparkline drawing; backup daemon dispatch/
+      enforcement of notification rules to real
+      desktop/email/webhook channels and real
+      backup targets/restores; production Store
+      server/signing/checkout for download history
+      derivation and developer verification;
+      live-host bus grants for the 12 new verbs;
+      Windows/macOS/high-DPI/screen-reader proof;
+      native-speaker review of new es/fr/de strings.
+      Fresh BOS candidate audit owed (backlog empty
+      of audited candidates after Leap-46; seven
+      partial-base rows need substitution audits).
+
+## Backup + Office + Store Leap-45 dv-manager/data-connections/presenter-view/restore-compare/update-scheduling/family-approvals (2026-12-19, chief/bos-next30)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 339 lib +
+      3 bins (was 328+3), crabby-store 268 lib + 44
+      bins (was 262+43), crabby-backup 323 lib + 30
+      bins (was 320+29), all passing. New tests
+      exactly once: 3 model tests per surface (18) +
+      Office panel test + Office ribbon hit
+      non-overlap test (1280px and 760px, new
+      DV/connections/presenter buttons present at
+      1280px) + Store dialog test (seventh-row detail
+      buttons pairwise disjoint at 1180px and 760px,
+      inside at 1180px) + Backup health section test
+      (all 13 health buttons pairwise disjoint and
+      inside the dialog at 1180x760, fourth row) =
+      22. Catalog pin measured 910 from the pin test
+      failure output (left 910, right 898), pin
+      updated with reason, pin test re-run passing.
+      p1_registry: 13 passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan);
+      all Leap-45 backup/store verbs present on both
+      sides. Not chased (other lanes).
+- [x] Re-run disclosures: first catalog compile
+      failed (store call arms initially landed in the
+      approver-plan match), arms moved to the call
+      match, pin then measured. CLI smoke found the
+      Office --confirm guard missing the three new
+      --add-* flags; guard extended, office bin
+      rebuilt, confirm smoke re-run green. No test
+      assertions were weakened.
+- [x] CLI smoke with isolated dirs: all six surfaces
+      recorded via CLI, sidecars verified mode 600;
+      refusals (credential-shaped connection source
+      and reversed DV range exit 2, wrong-role family
+      decision refused, duplicate restore point exit
+      2); office record without --confirm prints plan
+      only.
+- [x] Screenshots: 18 new (6 surfaces x
+      Light/Dark/Glass), visually read; Glass opaque,
+      no overlap or blank panels, Backup fourth
+      button row visible. Gallery recount: header ==
+      refs == disk == 2406 (2388 + 18); ### headings
+      2403, the 3-heading gap (browser-locale-fr
+      trio refs without headings) is pre-existing at
+      base 176dc1f5, unchanged by this leap.
+- [ ] Owed proof: real workbook/deck interop for DV
+      manager, connections and presenter view (no
+      cell read/changed, nothing fetched, nothing
+      played); deriving restore-point counts from
+      real manifests in the GUI; real update-schedule
+      and family-approval data sources (recorded
+      model only); live host grant/confirmation flow
+      for the 12 new verbs; real pointer/screen-reader
+      proof; native-speaker review of new strings.
+      Fresh BOS candidate audit owed (backlog empty
+      of audited candidates after Leap-45).
+
+## Backup + Office + Store Leap-44 transitions/sections/footnotes/properties/subscriptions/job-health (2026-12-19, chief/bos-next29)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 328 lib +
+      3 bins (was 314+3), crabby-store 262 lib + 43
+      bins (was 259+42), crabby-backup 320 lib + 29
+      bins (was 317+28), all passing. New tests
+      exactly once: 3 model tests per surface (18) +
+      Office panel test + Office ribbon hit
+      non-overlap test (1280px and 760px) + Store
+      dialog test (detail rows non-overlap at 1180px
+      and 760px; new seventh-row button inside at
+      both widths, pre-existing sixth row clips at
+      760px as before) + Backup health section test
+      (all 12 health buttons pairwise disjoint) = 22.
+      Catalog pin measured 898 from the pin test
+      failure output (left 898, right 886 with the pin
+      temporarily restored), pin updated with reason,
+      pin test re-run passing. p1_registry: 13
+      passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan);
+      all Leap-44 backup/store verbs present on both
+      sides. Not chased (other lanes).
+- [x] Re-run disclosures: first Store bins run 42
+      passed + 1 failed (new test asserted the
+      pre-existing sixth detail row inside 760px; it
+      clips by design), assertion narrowed to the new
+      button at 760px, re-run 43 green. First Backup
+      bins run 28 passed + 1 failed (job-health
+      section missing from the snapshots health_lines
+      branch), branch extended, subset then full
+      re-run green. Screenshot-driven fix:
+      "propertie(s)" typo corrected, doc-properties
+      trio re-rendered. Final full Office+Backup
+      scoped re-run after regeneration green.
+- [x] CLI smoke with isolated dirs: all six surfaces
+      recorded via CLI, sidecars verified mode 600;
+      refusals exit 2 (unknown transition kind,
+      secret-shaped property value, predated health
+      outcome) and duplicate subscription refused;
+      office record without --confirm prints plan
+      only and persists nothing.
+- [x] Screenshots: 18 new (6 surfaces x
+      Light/Dark/Glass), visually read; Glass opaque,
+      no overlap or blank panels. Gallery recount
+      exact (header == refs == disk == TOC).
+- [ ] Owed proof: real document/deck interop for
+      transitions, sections, notes and properties (no
+      file format writes them yet); real subscription
+      and job-health data sources (recorded model
+      only); live host grant/confirmation flow for
+      the 12 new verbs; real pointer/screen-reader
+      proof; native-speaker review of new strings.
+
+## Backup + Office + Store Leap-43 theme-variants/cf-manager/cross-refs/slide-animation/bundle-depth/region-pricing (2026-12-19, chief/bos-next28)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 314 lib + 3
+      bins, crabby-backup 317 lib + 28 bins (unchanged
+      this leap, re-run in the same scoped batch),
+      crabby-store 259 lib + 42 bins, all passing. New
+      tests exactly once: 3 model tests per surface (18)
+      + Office panel test + Office ribbon hit
+      non-overlap test (1280px and 760px, act: hits
+      pairwise disjoint and in-window) + Store dialog
+      test (incl. detail sixth-row non-overlap) = 21.
+      Catalog pin measured 886 from the pin test failure
+      output (left 886, right 874), pin updated with
+      reason, pin test re-run passing. p1_registry: 13
+      passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan); all
+      Leap-43 store verbs present on both sides. Not
+      chased (other lanes).
+- [x] Re-run disclosures: first scoped Office run 12
+      passed + 2 failed (cross-ref plan assertion
+      quoting; animation retime spec separators), first
+      Store model run 2 passed + 4 failed (bundle/region
+      step-spec separators in demo/tests); fixed, subsets
+      re-run green. Full Office+Store+Backup batch:
+      Backup 317+28 green, Office 313 lib + 1 failed
+      (freeze_and_filter ribbon hit: the CF manager
+      button in the Sheets Formulas/Data row pushed Data
+      > Freeze off 1280px) and Store bins not reached;
+      CF manager moved to a shorter Sheets Insert-tab
+      row, subset re-run green, then full Office 314+3
+      and Store 259 lib green with Store bins 41+1
+      failed (detail sixth-row hits absent because the
+      demo seed selects a non-catalog app; test now
+      selects a catalog app), Store bins re-run 42
+      green. Screenshot-driven fixes: CF preview moved
+      before the ordered rule list, cross-ref findings
+      reordered dangling-first, animation demo trimmed
+      so the preview timeline fits the modal; affected
+      subsets re-run green (11 tests) and the three
+      Office trios re-rendered and re-read.
+- [x] CLI smoke with isolated dirs: Office theme
+      variants list/add plan/apply+confirm+save-sidecar,
+      bad-colour refusal exit 2; CF manager move+confirm
+      +save, reversed-between refusal exit 2; cross-refs
+      add-bookmark+confirm+save, duplicate-target
+      refusal exit 2; slide animation add+confirm+save,
+      appear-with-duration refusal exit 2. Store bundle
+      depth record + update step, refund-from-
+      update-pending refusal exit 1; region pricing
+      record US+DE with labelled conversion estimates,
+      duplicate-region refusal exit 1. All six sidecars
+      verified 0600 on disk.
+- [x] Screenshots: 18 new Light/Dark/Glass renders
+      (office-theme-variants, office-cf-manager,
+      office-cross-refs, office-slide-animation,
+      store-bundle-depth, store-region-pricing),
+      visually read (Light+Glass per surface, Dark
+      spot-checked): Glass modals opaque, no overlap/
+      truncation of controls, audit findings and plans
+      visible in-modal. Gallery recount exact:
+      header == refs == disk == TOC == 2370
+      (Office 144, Store 117).
+- [ ] Owed proof (unchanged): Office OOXML/ODF
+      theme/CF/cross-ref/animation interop and real GUI
+      data sources instead of demo seeds; actual
+      rendering/formatting/insertion/playback;
+      production Store server/signing/checkout, real
+      refunds/gift delivery, live rates/catalog;
+      live-host bus grants; Windows/macOS/high-DPI/
+      screen-reader proof; es/fr/de native review. The
+      audited BOS candidate backlog is empty after this
+      leap; possible future surfaces (slides
+      transitions, writer sections/headers-footers,
+      sheets data-validation manager, store
+      subscriptions) need a fresh audit before building.
+
+## Backup + Office + Store Leap-42 slide-master/print-titles/restore-tags/job-priority/dev-responses/search-facets (2026-12-19, chief/bos-next27)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 300 lib + 3
+      bins, crabby-backup 317 lib + 28 bins, crabby-store
+      253 lib + 41 bins, all passing. New tests: 3 model
+      tests per surface (18) + Office panel test + Backup
+      health-section test (incl. health button
+      non-overlap) + Store dialog test. Catalog pin
+      measured 874 from the pin test failure output
+      (left 874, right 862), pin updated with reason, pin
+      test re-run passing. p1_registry: 13 passed, 1
+      failed (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan); all
+      Leap-42 p1 verbs present on both sides. Not chased
+      (other lanes).
+- [x] Re-run disclosures: Office first full run 299 lib
+      passed + 1 failed (freeze_and_filter ribbon hit:
+      the new Print titles button in the Formulas/Data
+      ribbon pushed Data > Freeze off 1280px); Print
+      titles kept on the Home-tab Formulas group only,
+      subset re-run green, then full Office lib re-run
+      300 passing. Store agent dispatch first landed in
+      the approver-plan match (compile error), moved to
+      the dispatch match, then pin measured. Backup
+      health_lines first duplicated tags/priority in the
+      empty-snapshots branch and missed the snapshots
+      branch (screenshot showed no Leap-42 sections);
+      fixed, backup rebuilt and its trios re-rendered.
+- [x] CLI smoke with isolated dirs: Office slide master
+      list/add plan/confirm+save-sidecar, blank-layout-
+      with-placeholder refusal exit 2; print titles plan
+      + scale=70 confirm + save, backwards repeat-rows
+      refusal exit 2. Backup restore tags add + as-of
+      retention plan, duplicate refusal exit 2; job
+      priority add + queue plan, queued->done illegal
+      refusal exit 2. Store dev responses record +
+      respond draft, publish-after-publish refusal
+      exit 1; search facets record + filtered facet
+      counts, free-with-max-price contradiction refusal
+      exit 1. All six sidecars verified 0600 on disk.
+- [x] Screenshots: 18 new Light/Dark/Glass renders
+      (office-slide-master, office-print-titles,
+      backup-restore-tags and backup-job-priority health
+      dialog scrolled to the Leap-42 sections with Pin
+      point / Record priority buttons, store-dev-responses,
+      store-search-facets), visually read: Glass modals
+      opaque, no overlap/truncation of controls, Master
+      button in the Slides group, Print titles in the
+      Sheets Home Formulas group at 1280px, health
+      buttons four-across 160px with no overlap (also
+      unit-asserted). Store detail view checked
+      separately: new sixth row (Dev responses / Search
+      filters) fits and About/What's-new sit below it;
+      the install-plan panel no longer fits at 760px and
+      is dropped by its existing guard. Gallery recount
+      exact: header == refs == disk == TOC == 2352
+      (Backup 111, Office 132, Store 111).
+- [ ] Owed proof (unchanged): Office OOXML/ODF master
+      and print-title interop (export still emits a fixed
+      master) and real GUI data sources instead of demo
+      seeds; actual rendering/printing; daemon/service
+      enforcement, real snapshot pinning/expiry and
+      scheduler execution; production Store server/
+      signing/checkout, publishing responses, live
+      catalog search; live-host bus grants;
+      Windows/macOS/high-DPI/screen-reader proof;
+      es/fr/de native review. Remaining audited BOS
+      candidates: Office themes/variants depth, sheets
+      conditional-format manager depth, writer cross-
+      references/bookmarks manager, slides animation/
+      trigger model, store app bundles depth, store
+      currency/region pricing model.
+
+## Backup + Office + Store Leap-41 defined-names/consolidation/handouts/encryption-audit/notes-diff/sandbox-grants (2026-12-19, chief/bos-next26)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 293 lib + 3
+      bins, crabby-backup 311 lib + 27 bins, crabby-store
+      247 lib + 40 bins, all passing. New tests: 3 model
+      tests per surface (18) + Office panel test + Store
+      dialog test. Catalog pin measured 862 from the pin
+      test failure output (left 862, right 850), pin
+      updated with reason, pin test re-run passing.
+      p1_registry: 13 passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan);
+      all six Leap-41 p1 verbs present on both sides.
+      Not chased (other lanes).
+- [x] Re-run disclosures: Office first run 292 lib
+      passed + 1 failed on the pre-existing Leap-40
+      subtotals assertion expecting "Grand sum = 5065"
+      where subtotals_lines() truncates the plan to
+      "insert grand sum = 5065"; assertion corrected to
+      the visible line and the crate re-run green.
+      Backup first run 310 + 1 failed on the new
+      encryption-audit demo (documents verified day 900
+      was stale at day 1000); demo day fixed to 950 and
+      re-run green. Store compile-fix re-runs for the
+      ReleaseNote/DiffNote name collision. Agent
+      dispatch first landed in the approver-plan match
+      (compile error), moved to the dispatch match, then
+      pin measured. Office --confirm guard extended for
+      the new add flags after CLI smoke refusal. Store
+      bins re-run green (40) after the detail-row fit.
+- [x] CLI smoke with isolated HOME: Office defined
+      names list/add plan/confirm+save-sidecar, invalid
+      name A1 refusal exit 2; consolidation sums +
+      confirm + save; handouts page plan + confirm +
+      save, per-page 5 refusal exit 2 (not clamped).
+      Backup encryption audit add x2, score 34/100 with
+      weak-des + key-age criticals and remediation plan,
+      duplicate refusal exit 2, coverage 101 refusal
+      exit 2. Store notes diff record + security line,
+      backwards-version refusal exit 1; sandbox grants
+      record, granted->revoked transition,
+      revoked->granted illegal refusal exit 1. All six
+      sidecars verified 0600 on disk.
+- [x] Screenshots: 18 new Light/Dark/Glass renders
+      (office-defined-names, office-consolidation,
+      office-handouts, backup-encryption-audit health
+      dialog scrolled to the Leap-41 section with the
+      Record posture button in the free third slot,
+      store-notes-diff, store-sandbox-grants), visually
+      read: Glass modals opaque, no overlap/truncation
+      of controls, Handouts button visible in the Slides
+      Show group. Names/Consolidate sit in the Sheets
+      Formulas group; growing it pushed the 17-button
+      Data group past 1280px and the ribbon dropped the
+      whole group (freeze hit test failed on re-run), so
+      ribbon groups now draw the buttons that fit
+      instead of dropping partial groups; Office re-run
+      green 293 + 3 after the fix. Store detail view checked separately: the
+      four-across preorder/addons/notes-diff/grants row
+      was fitted to 160px buttons inside the content
+      column (grants was clipped) and About/What's-new
+      moved below the five button rows (they overlapped
+      rows 3-5); install-plan panel still visible.
+      Gallery recount exact: header == refs == disk ==
+      TOC == 2334 (Backup 105, Office 126, Store 105).
+- [ ] Owed proof (unchanged): Office OOXML/ODF interop
+      for defined names/consolidation/handouts and real
+      GUI data sources instead of demo seeds; actual
+      handout rendering/printing; daemon/service
+      enforcement, real backup targets/restores and
+      re-encryption/rotation execution; production Store
+      server/signing/checkout; live-host bus grants and
+      sandbox enforcement; Windows/macOS/high-DPI/
+      screen-reader proof; es/fr/de native review.
+      Remaining BOS candidates: slide master editor,
+      print titles, developer responses.
+
+## Backup + Office + Store Leap-40 readability/subtotals/hooks/media-rotation/preorder/addons (2026-12-19, chief/bos-next25)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 308 lib + 27 bin passed;
+      crabby-office 283 lib + 3 bin passed; crabby-store
+      241 lib + 39 bin passed; crabby-agent catalog pin
+      850 measured (838 base 624cb95d + 12 Leap-40 verbs,
+      measured from pin-test failure left=850 before the
+      pin update, then pin test passed).
+      New tests: readability 3 + subtotals 3 + office
+      GUI 1, hooks 3 + media_rotation 3, preorder 3 +
+      addons 3 + store GUI 1.
+      Re-runs disclosed: first scoped run failed office
+      subtotals orphan-rollback + Sheets Data ribbon
+      freeze-hit (Subtotals button overflowed the Data
+      group; moved to Sheets Home Formulas); office+store
+      suites re-run once after fixes (283+3 / 241+39
+      passed), subtotals module tests re-run once after
+      the insert-plan sheet-row label fix (3 passed),
+      backup suite re-run once after the health-dialog
+      scroll fix (308+27 passed).
+      Light/Dark/Glass renders visually read (18):
+      office-readability, office-subtotals,
+      backup-job-hooks, backup-media-rotation (health
+      dialog scrolled to the Leap-40 sections; wheel +
+      PageUp/PageDown scroll added so sections past the
+      fold are reachable, not truncated), store-preorder,
+      store-addons trios (Glass modals opaque, no
+      overlap/truncation of controls); gallery recount
+      exact: header == refs == disk == TOC == 2316
+      (Backup 102, Office 117, Store 99).
+      CLI smoke: office --readability analysis + record
+      plan + --confirm sidecar, password= text refusal
+      (exit 2), readability.txt 0600; --subtotals group
+      sums + insert plan, add-outline plan + --confirm,
+      orphan outline refusal (exit 2), subtotals.txt
+      0600; backup --job-hooks add + pre plan + enable
+      flip, rm -rf and shell-metacharacter refusals
+      (exit 2), job-hooks.txt 0600; --media-rotation add
+      + next-medium plan + transition, retired->available
+      refusal (exit 2), media-rotation.txt 0600; store
+      --preorder-offer/-reserve/-plan (USD 49.99 due),
+      2027-02-30 refusal, transition plan,
+      preorder.txt 0600; --addon-record/-own plan +
+      --confirm, collection quote, base-version install
+      plan blockers, addons.txt 0600.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      8 Leap-40 p1 BOS verbs are present on both sides
+      (office readability/subtotals verbs are in the main
+      catalog).
+- [ ] Office readability + subtotals: OOXML/ODF interop
+      (readability/outline/subtotal parts extraction),
+      real document/sheet data sources in the GUI (demo
+      today), dictionary syllable counts; live-host bus
+      grants for writer_readability* and
+      sheets_subtotals*; real pointer/screen reader/
+      high-DPI, native-speaker review of es/fr/de
+- [ ] Backup hooks + media rotation: daemon/service
+      hook execution with timeout/failure enforcement,
+      real media handling (mount/label/eject, capacity
+      measurement), real targets/restores on
+      Windows/macOS/Linux; live-host bus grant/
+      confirmation for job_hooks_record and
+      media_rotation_record; real pointer/screen reader/
+      high-DPI, native review
+- [ ] Store preorder + addons: production Store
+      server/signing/checkout, real publisher
+      reservations, entitlement/download/install
+      backend (local records only today); live-host bus
+      grants; real pointer/screen reader/high-DPI,
+      native review
+
+## Backup + Office + Store Leap-39 figures-index/autocorrect/restore-remap/job-deps/editorial/parental (2026-12-19, chief/bos-next24)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 302 lib + 27 bin passed;
+      crabby-office 276 lib + 3 bin passed; crabby-store
+      235 lib + 38 bin passed; crabby-agent catalog pin
+      838 measured (826 base dae2d618 + 12 Leap-39 verbs).
+      New tests: figures_index 3 + autocorrect 3 + office
+      GUI 1, restore_remap 3 + job_deps 3 + backup GUI 1,
+      editorial 3 + parental 3 + store GUI 1, run once in
+      the scoped suites; after screenshot-driven visual
+      fixes (ribbon label, health-dialog line fit) the two
+      affected GUI tests were re-run once each and passed.
+      Light/Dark/Glass renders visually read (15):
+      office-figures-index, office-autocorrect,
+      backup-restore-remap (health dialog showing both
+      remap and job-deps sections), store-editorial,
+      store-parental trios (Glass modals opaque, no
+      overlap/truncation of controls); gallery recount
+      exact: header == refs == disk == TOC == 2298
+      (Backup 96, Office 111, Store 93).
+      CLI smoke: office --figures-index report + insert
+      plan, --confirm record, token-caption refusal
+      (exit 2), figures-index.txt 0600; --autocorrect
+      preview naming 3 changes, add plan, duplicate-
+      trigger refusal (exit 2), autocorrect.txt 0600;
+      backup --restore-remap add + exact plan (mapped/
+      unmapped named), self-map refusal (exit 2),
+      restore-remap.txt 0600; --job-deps add/link/order
+      waves + critical path, cycle-link refusal (exit 2),
+      job-deps.txt 0600; store --editorial-record +
+      publish plan, published->draft refusal,
+      editorial.txt 0600; --parental-profile/-rating
+      records, 4-blocker check, request + denied
+      decision, re-decide refusal, parental.txt 0600.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      8 Leap-39 p1 BOS verbs are present on both sides
+      (office figures/autocorrect verbs are in the main
+      catalog).
+- [ ] Office figures/index + autocorrect: OOXML/ODF
+      caption/index-field extraction and autocorrect
+      interop, real caption/entry sources in the GUI
+      (demo today); live-host bus grants for
+      writer_figures_index* and writer_autocorrect*;
+      real pointer/screen reader/high-DPI,
+      native-speaker review of es/fr/de
+- [ ] Backup remap + job deps: real alternate-location
+      restore execution with conflict handling, daemon/
+      service enforcement of dependency order, real
+      targets/restores on Windows/macOS/Linux; live-host
+      bus grant/confirmation for restore_remap_record and
+      job_deps_record; real pointer/screen reader/
+      high-DPI, native review
+- [ ] Store editorial + parental: production Store
+      server/signing/checkout, real editorial publishing/
+      featuring, real age/identity verification and family
+      account backend (recorded facts only today);
+      live-host bus grants; real pointer/screen reader/
+      high-DPI, native review
+
+## Backup + Office + Store Leap-38 bibliography/pdf-options/backup-sets/compat (2026-12-19, chief/bos-next23)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 296 lib + 26 bin passed;
+      crabby-office 269 lib + 3 bin passed; crabby-store
+      229 lib + 37 bin passed; crabby-agent catalog pin
+      826 measured (818 base a25d7295 + 8 Leap-38 verbs).
+      New tests run exactly once (bibliography 4 +
+      pdf_options 4 + office GUI 1, backup_set 4 +
+      backup GUI 1, compat 4 + store GUI 1).
+      Light/Dark/Glass renders visually read:
+      office-bibliography, office-pdf-options,
+      backup-backup-sets, store-compat trios (Glass
+      modals opaque, no overlap/truncation of controls;
+      Backup health dialog widened/tightened so the
+      backup-set line fits above its buttons);
+      gallery recount exact: header == refs == disk ==
+      TOC == 2283 (Backup 93, Office 105, Store 87).
+      CLI smoke: office --bibliography report + cite
+      plan then --confirm (document unchanged),
+      token-locator refusal (exit 2), bibliography.txt
+      0600; --pdf-options plan then confirm path,
+      out-of-range and password-spec refusals (exit 2),
+      pdf-options.txt 0600; backup --backup-set add +
+      portable JSON export, import plan then
+      --set-confirm, duplicate-under-refuse and
+      secret-field JSON refusals (exit 2), rename
+      strategy plan, backup-sets.txt 0600; store
+      --compat-device/--compat-require records +
+      --compat-check compatible verdict and
+      3-blocker incompatible verdict, missing-app
+      refusal, compat.txt 0600.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      4 Leap-38 p1 BOS verbs are present on both sides
+      (office bibliography/pdf-options verbs are in the
+      main catalog)
+- [ ] Office bibliography + PDF options: OOXML/ODF
+      bibliography-field extraction/interop, tagged PDF
+      structure tree and embedded/subset fonts in the
+      exporter, real sources/options source in the GUI
+      (demo today); live-host bus grants for
+      writer_bibliography_* and writer_pdf_options_*;
+      real pointer/screen reader/high-DPI,
+      native-speaker review of es/fr/de
+- [ ] Backup sets: importing a set into real jobs
+      (editor/jobs-file write), daemon/service
+      enforcement and real targets/restores on
+      Windows/macOS/Linux; live-host bus
+      grant/confirmation for backup_set_import; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Store compat: production Store
+      server/signing/checkout, real device probing and a
+      requirements source (recorded facts only today);
+      live-host bus grant/confirmation for
+      app_compat_record; real pointer/screen reader/
+      high-DPI, native review
+
+## Backup + Office + Store Leap-37 inspector/links/templates/detail (2026-12-19, chief/bos-next22)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 292 lib + 25 bin passed;
+      crabby-office 260 lib + 3 bin passed; crabby-store
+      225 lib + 36 bin passed; crabby-agent catalog pin
+      818 measured (810 base 81234f4a + 8 Leap-37 verbs).
+      New tests run exactly once (inspector 4 +
+      external_links 4 + office GUI 1, job_templates 4 +
+      backup GUI 1, detail_media 4 + store GUI 1).
+      Light/Dark/Glass renders visually read:
+      office-inspector, office-external-links,
+      backup-job-templates, store-app-detail trios (Glass
+      modals opaque, no overlap/truncation of controls);
+      gallery recount exact: header == refs == disk ==
+      TOC == 2271 (Backup 90, Office 99, Store 84).
+      CLI smoke: office --inspector report + remove plan
+      then --confirm (source unchanged), bad-category
+      refusal (exit 2), document-inspector.txt 0600;
+      --external-links update plan (stale, not verified),
+      token-target refusal (exit 2), external-links.txt
+      0600; backup --template-clone +
+      --template-instantiate plan (creates nothing),
+      duplicate-template refusal (exit 2),
+      job-templates.txt 0600; store --detail-media/
+      --detail-permission/--detail-privacy records +
+      --detail-plan with gaps named, remote-media refusal,
+      app-detail.txt 0600.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      4 Leap-37 p1 BOS verbs are present on both sides
+      (office inspector/links verbs are in the main
+      catalog)
+- [ ] Office inspector + external links: OOXML/ODF
+      hidden-part and link-part extraction/interop,
+      source-file sanitisation and link rewriting, real
+      findings/links source in the GUI (demo today);
+      live-host bus grants for writer_inspector_* and
+      writer_external_link_*; real pointer/screen
+      reader/high-DPI, native-speaker review of es/fr/de
+- [ ] Backup job templates: instantiating a template
+      into a real job (editor/jobs-file write), sharing
+      templates across machines, daemon/service
+      enforcement and real targets/restores on
+      Windows/macOS/Linux; live-host bus
+      grant/confirmation for job_template_clone; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Store app detail declarations: production Store
+      server/signing/checkout, declaration review and
+      runtime permission enforcement, real media assets;
+      live-host bus grant/confirmation for
+      app_detail_declare; real pointer/screen reader/
+      high-DPI, native review
+
+## Backup + Office + Store Leap-36 zone-tick/target/what-if/price (2026-12-19, chief/bos-next21)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 288 lib + 24 bin passed;
+      crabby-office 251 lib + 3 bin passed; crabby-store
+      221 lib + 35 bin passed; crabby-agent catalog pin
+      810 measured (802 base 21318f53 + 8 Leap-36 verbs).
+      New tests run exactly once (zone_tick 4 +
+      target_health 4 + backup GUI 1, what_if 5 + office
+      GUI 1, price_history 4 + store GUI 1).
+      Light/Dark/Glass renders visually read:
+      backup-zone-tick, backup-target-health,
+      office-what-if, store-price-history trios (service
+      dialog enlarged to fix last-line/button overlap,
+      target lines shortened, what-if card shortened,
+      all recaptured; Glass modals opaque, no
+      overlap/truncation of controls); gallery recount
+      exact: header == refs == disk == TOC == 2259
+      (Backup 87, Office 93, Store 81).
+      CLI smoke: backup add-job, --daemon-zone-plan
+      names exact job, --daemon-zone-once ran snapshot
+      then second tick NotDue skip, missing --tz and bad
+      zone refusals (exit 2); --target-record/--target-
+      check reachable + target-health.txt 0600, network
+      check refusal (nothing contacted), used-over-
+      capacity refusal; office --whatif scenarios/goal
+      seek/data table + what-if.txt 0600, missing-vars,
+      unbracketed-goal and unknown-variable refusals
+      (exit 2); store --price-record/--price-alert plan
+      then --confirm, observation at/below target
+      triggered locally, price-history.txt 0600, bad
+      currency and triggered-rearm refusals.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      6 Leap-36 p1 BOS verbs are present on both sides
+      (office what-if verbs are in the main catalog)
+- [ ] Backup zone tick + target health: installed OS
+      service enforcement (host-invoked today), transfer-
+      window throttling during runs, network target probe
+      backend, live capacity measurement; real backup
+      targets/restores on Windows/macOS/Linux; live-host
+      bus grant/confirmation for zone_tick_run/
+      target_health_check; real pointer/screen reader/
+      high-DPI, native-speaker review of es/fr/de
+- [ ] Office what-if: Excel/LibreOffice scenario, goal
+      seek and data-table interop, applying a scenario to
+      real sheet cells, real model source in the GUI
+      (demo Margin model today); live-host bus grants for
+      sheets_what_if_*; real pointer/screen reader/
+      high-DPI, native review
+- [ ] Store price history: production Store server/
+      signing/checkout, real price feed, account and
+      notification backend for sale alerts; live-host bus
+      grant/confirmation for price_alert_plan; real
+      pointer/screen reader/high-DPI, native review
+
+## Backup + Office + Store Leap-35 tracked/window/sharing/bundles (2026-12-19, chief/bos-next20)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 280 lib + 23 bin passed;
+      crabby-office 245 lib + 3 bin passed; crabby-store
+      217 lib + 34 bin passed; crabby-agent catalog pin
+      802 measured (794 base 69178b98 + 8 Leap-35 verbs).
+      Light/Dark/Glass renders visually read:
+      office-tracked-changes, backup-transfer-window,
+      store-sharing, store-bundles trios (duplicate demo
+      line in the window dialog fixed and recaptured;
+      Glass modals opaque, no overlap/truncation);
+      gallery recount exact: header == refs == disk ==
+      TOC == 2247 (Backup 81, Office 90, Store 78).
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      6 Leap-35 p1 BOS verbs are present on both sides
+      (office tracked changes are in the main catalog).
+      CLI smoke: office --tracked-changes redline +
+      all-accept final blocks + --save-sidecar 0600,
+      unknown chg-99 refusal (exit 2); backup add-job,
+      --transfer-window --window-record assessment at
+      12:00 paused/next-allow 22:00, transfer-window.txt
+      0600, metered-faster-than-normal refusal; store
+      --sharing-record/--sharing-plan two-step +
+      duplicate-member refusal, sharing.txt 0600;
+      --bundle-record/--bundle-quote (USD 10.00 complete,
+      USD 4.98 saving)/--bundle-plan --confirm,
+      above-parts bundle refusal, bundles.txt 0600
+- [ ] Office tracked changes: Word/LibreOffice revision
+      interop (w:ins/w:del, formatting runs, range
+      comments), real revision source in the GUI (demo
+      revision today); live-host bus grant/confirmation
+      for office.writer_tracked_changes_*; Excel/Word
+      interop generally; real pointer/screen reader/
+      high-DPI, native-speaker review of es/fr/de
+- [ ] Backup transfer windows: daemon enforcement of
+      throttle/allowed hours during real runs, OS
+      metered/battery detection, stated-zone daemon tick;
+      real backup targets/restores on Windows/macOS/
+      Linux; live-host bus grant/confirmation for
+      set_transfer_window; real pointer/screen reader/
+      high-DPI, native review
+- [ ] Store sharing + bundles: production Store server/
+      signing, family account backend for real grants,
+      checkout/payment for bundle completion; live-host
+      bus grant/confirmation for sharing_plan/bundle_plan;
+      real pointer/screen reader/high-DPI, native review
+
+## Backup + Office + Store Leap-34 mail-merge/kit/storage/gift (2026-12-19, chief/bos-next19)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 275 lib + 22 bin passed;
+      crabby-office 238 lib + 3 bin passed; crabby-store
+      209 lib + 33 bin passed (incl. fixing a pre-existing
+      duplicated #[test] on the Leap-32 wishlist GUI test
+      that ran it twice in parallel against one temp dir);
+      crabby-agent catalog pin 794 measured (787 base
+      b91299b5 + 7 Leap-34 verbs). Light/Dark/Glass renders
+      visually read: office-mail-merge,
+      backup-recovery-kit, store-storage-usage,
+      store-gift-redeem trios (recovery-steps truncation
+      fixed by wrapping and recaptured; Glass modals
+      opaque); gallery recount exact: header == refs ==
+      disk == TOC == 2235 (Backup 78, Office 87, Store 72).
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      6 Leap-34 p1 BOS verbs are present on both sides
+      (office mail merge is in the main catalog).
+      CLI smoke: office --mail-merge preview/plan +
+      bad-mapping refusal; backup add-job,
+      --recovery-kit --kit-record + passphrase-shaped
+      fingerprint refusal, recovery-kit.txt 0600; store
+      --storage-record/--storage/--storage-clear-plan
+      --confirm + bad-category refusal,
+      storage-usage.txt 0600; --gift-validate ok +
+      bad-checksum refusal, --gift-plan recorded masked
+      only (full code absent from file),
+      gift-redeem-plans.txt 0600
+- [ ] Office mail merge: merged-document execution and
+      sending/printing, contacts/address-book backend,
+      Word MERGEFIELD / Excel/LibreOffice interop;
+      live-host bus grant for
+      office.writer_mail_merge_preview; real
+      pointer/screen reader/high-DPI, native-speaker
+      review of es/fr/de
+- [ ] Backup recovery kit: split-share generation, real
+      escrow/institution handoff, GUI first-recording
+      fingerprint entry, real backup targets/restores on
+      Windows/macOS/Linux; live-host bus
+      grant/confirmation for record verb; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Store storage + gift: live per-app size measurement
+      and a verified clear-cache executor, production
+      Store server/signing and account/balance backend
+      for real gift redemption; live-host bus
+      grant/confirmation for clear-plan/redeem-plan; real
+      pointer/screen reader/high-DPI, native review
+
+## Backup + Office + Store Leap-33 chart/verify/reviews/queue (2026-12-19, chief/bos-next18)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 272 lib + 21 bin passed;
+      crabby-office 234 lib + 3 bin passed; crabby-store
+      203 lib + 33 bin passed; crabby-agent catalog pin
+      787 measured (778 base + 9 Leap-33 verbs).
+      Light/Dark/Glass renders visually read:
+      office-chart-analytics, backup-verify-schedule,
+      store-reviews, store-download-queue trios (chart QA
+      seed selection, schedule-button truncation and
+      store dialog sizing fixed and recaptured); gallery
+      recount exact: header == refs == disk == TOC ==
+      2223 (Backup 75, Office 84, Store 66).
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      9 Leap-33 BOS verbs are present on both sides.
+      CLI smoke: office --chart + bad-spec refusal;
+      backup add/run job, --verify-set weekly,
+      --verify-record full-hash + manifest, unknown-job
+      refusal, verify-schedule.txt 0600; store
+      review submit/list/moderate + bad-stars refusal,
+      reviews.txt 0600; queue enqueue/start/progress/
+      pause/resume/verify-ok + verify-bad/retry +
+      illegal-progress refusal, download-queue.txt 0600
+- [ ] Office chart analytics: editable chart parts in
+      XLSX/ODS/PPTX, real Excel/LibreOffice interop of
+      trendlines/error bars/data labels, live-host bus
+      grant for office.sheets_chart; real pointer/screen
+      reader/high-DPI, native-speaker review of es/fr/de
+- [ ] Backup verification schedule/history: a real
+      scheduling host/daemon that runs due verifications,
+      signed attestation of history, real backup targets/
+      restores on Windows/macOS/Linux; live-host bus
+      grant/confirmation for set/record verbs; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Store reviews + download queue: production Store
+      server/signing, review publication/moderation
+      backend and account identity if ever built, queue
+      fetcher wiring to the verified-manifest download
+      path with real artifacts; live-host bus
+      grant/confirmation for submit/moderate/apply; real
+      pointer/screen reader/high-DPI, native review
+
+## Backup + Office + Store Leap-32 batch/wishlist/local-due/pivot (2026-12-19, chief/bos-next17)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 270 lib + 20 bin passed;
+      crabby-office 230 lib + 3 bin passed; crabby-store
+      199 lib + 32 bin passed; crabby-agent catalog pin
+      778 measured (767 base + 11 Leap-32 verbs).
+      Light/Dark/Glass renders visually read: store-batch,
+      store-wishlist, backup-service-local-due,
+      office-pivot-materialise trios (wishlist/batch line
+      overlap and zone-button truncation fixed and
+      recaptured); gallery recount exact: header == refs
+      == disk == 2211 (Backup 72, Office 81, Store 60;
+      TOC lines for those three sections updated).
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      11 Leap-32 BOS verbs are present on both sides
+- [ ] Store batch GUI/bus + wishlist: production signed
+      manifest/server and signing, real Downloads artifacts
+      and installed set on Windows/macOS, batch under
+      concurrent install/journal recovery on real
+      filesystems; live-host bus grant/confirmation for the
+      six batch verbs + wishlist_toggle; real pointer/
+      screen reader/high-DPI, native-speaker review of
+      es/fr/de strings
+- [ ] Backup local due + orchestrated tick bus: stated-zone
+      daemon tick (still UTC template), real jobs file and
+      backup targets/restores on Windows/macOS/Linux,
+      DST transitions on real hosts; live-host bus grant
+      for backup.local_due / run_orchestrated_tick; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Office pivot materialise: XLSX/ODS pivotTable parts,
+      real Excel/LibreOffice interop of materialised
+      values, live-host bus grant/confirmation; real
+      pointer/screen reader/high-DPI
+
+## Backup + Office + Store Leap-31 rules/service/library (2026-12-19, chief/bos-next16)
+- [x] Offline evidence (2026-12-19, cargo --offline -j1,
+      debuginfo=0): crabby-backup 269 lib + 20 bin passed;
+      crabby-office 229 lib + 3 bin passed; crabby-store
+      197 lib + 29 bin passed; crabby-agent
+      full_suite_catalog_count_is_pinned passed with catalog
+      pin 767 measured (755 base + 12 Leap-31 verbs).
+      Light/Dark/Glass renders visually read: office-rules,
+      backup-service, store-library-detail trios (office
+      seed recaptured with matching CF rule); gallery
+      recount exact: header == refs == disk == 2199
+      (Backup 69, Office 78, Store 54)
+- [ ] Office rules manager + CF/DV bus verbs: live-host bus
+      grant/confirmation for apply/clear, real pointer/
+      screen reader/high-DPI, native-speaker review of
+      es/de/fr strings, XLSX/ODS rule round-trip after
+      agent-applied rules in Excel/LibreOffice
+- [ ] Backup service plan + signing/rotation/next-runs bus
+      verbs: install generated systemd/launchd/Windows
+      task files on real hosts and prove tick cadence and
+      uninstall; live-host bus grant for the four sensitive
+      reads; real pointer/screen reader/high-DPI,
+      native-speaker review
+- [ ] Store library audit/reclaim verbs + detail modal:
+      production signed manifest and real installed set,
+      reclaim under concurrent install, symlink/race cases
+      on real filesystems; live-host bus grant/confirmation
+      for store.reclaim_library; GUI batch install/
+      uninstall dialogs and batch bus registration remain
+      owed (untouched in Leap-31)
+
+## Backup + Office + Store Leap-30 headers/fields/print/orchestration/updates (2026-12-19, chief/bos-next15)
+- [x] Offline evidence (2026-12-19, cargo --offline -j1,
+      debuginfo=0): crabby-backup 269 lib + 19 bin passed;
+      crabby-store 196 lib + 28 bin passed; crabby-office
+      227 lib + 3 bin passed (incl. repeated-header,
+      live-TOC/page-field and print/PDF model tests);
+      crabby-agent full_suite_catalog test passed with
+      catalog pin 755 measured (750 base + 5 Leap-30
+      verbs). CLI smoke: crabby-office --print-preview
+      (A4) and --export-pdf produced a %PDF-1.4 file.
+      Light/Dark/Glass renders visually read:
+      backup-orchestration, office-print, store-updates-plan
+      trios (button-overlap/truncation fixes recaptured);
+      gallery recount exact: header == refs == disk ==
+      TOC sum == 2190 (Backup 66, Office 75, Store 51)
+- [ ] Office print/PDF: open model PDFs in real viewers
+      (Acrobat/Preview/browser) and compare against
+      LibreOffice/Word pagination; embedded-font and
+      non-WinAnsi fidelity, real printer/spooler output,
+      headers/footers in the editing canvas, DOCX/ODT
+      field/repeat-header round-trip with Word/LibreOffice;
+      real pointer/screen reader/high-DPI, native-speaker
+      review of es/de/fr strings
+- [ ] Backup orchestration GUI: real multi-job tick from a
+      jobs file on Windows/macOS/Linux filesystems,
+      fingerprint-change refusal under concurrent edits,
+      failure-policy behaviour with real failing jobs;
+      live-host bus grant for backup.orchestration_simulate;
+      real pointer/screen reader/high-DPI, native-speaker
+      review
+- [ ] Store updates report: production signed manifest and
+      server, real installed set with delta artifacts,
+      CLI --updates-report against a production manifest;
+      live-host bus grant for store.updates_report; GUI
+      batch install/uninstall dialogs and batch bus
+      registration remain owed (untouched in Leap-30)
+
+## Backup + Office + Store Leap-29 compression/shared/pagination/host/artifact (2026-12-19, chief/bos-next14)
+- [x] Offline evidence (2026-12-19, cargo --offline):
+      crabby-backup 268 lib + 19 bin passed; crabby-office
+      221 lib + 3 bin passed; crabby-store 195 lib + 28 bin
+      passed (artifact-picker test re-run after the dialog
+      height fix); crabby-agent --lib 58/60 with catalog
+      pin 750 and the shared-store dispatch test passing —
+      the 2 failures are pre-existing/environmental on the
+      base (calculator u64-max string typo; undo-tokens
+      test needs nmcli/rfkill, absent on this VM).
+      crabby-store cross-checks pass for
+      x86_64-pc-windows-gnu and aarch64-apple-darwin
+      (compile only, no real-hardware proof).
+      Light/Dark/Glass renders visually read:
+      backup-shared, office-contents, store-artifact new
+      trios, store-host recaptured in place (honest
+      metered/user-active unknown lines on this VM);
+      gallery recount exact: header == refs == disk ==
+      TOC sum == 2181 (Backup 63, Office 72, Store 48)
+- [ ] Backup compression interop: read a Leap-29 compressed
+      chunk store with a pre-Leap-29 binary and prove it
+      fails closed without restoring wrong bytes; large
+      real-file corpus ratio/CPU/memory, sparse-file
+      allocation on real Windows/macOS/Linux filesystems,
+      interrupted ingest and bit-rot in compressed payloads
+- [ ] Backup shared store: real multi-job migration/GC on
+      Windows/macOS/Linux filesystems, retire after healthy
+      verify, changed-inventory refusal under concurrent
+      jobs, real pointer/screen reader/high-DPI, native
+      speaker review of es/de/fr dialog strings; live-host
+      bus grant/confirmation for the four shared verbs
+- [ ] Office pagination: compare model page breaks with
+      real font metrics and LibreOffice/Word print/PDF
+      output across styles, tables, lists, quotes and long
+      documents; repeated table headers and live TOC field
+      refresh were unimplemented at Leap-29 and landed in
+      Leap-30 (see above); real pointer/screen
+      reader/high-DPI and native-speaker proof
+- [ ] Store host legs: real Linux NetworkManager metered/
+      guessed-metered and logind idle/active sessions,
+      Windows last-input idle transitions, macOS HID idle;
+      Windows/macOS metered sources remain unwired and must
+      stay named unknown until a real source is proven
+- [ ] Store artifact picker: production signed manifest and
+      real Downloads folder on Linux/Windows/macOS, large
+      artifact verify/install interruption, symlink/race
+      cases on real filesystems, real pointer/screen
+      reader/high-DPI and native-speaker review; GUI batch
+      install/uninstall dialogs and batch bus registration
+      remain owed and were not part of Leap-29

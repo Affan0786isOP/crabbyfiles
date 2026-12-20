@@ -67,10 +67,24 @@ fn desc_sensitive(
     }
 }
 
+/// Sensitive mutating variant (Leap-35): confirmation-gated
+/// write over sensitive content.
+fn desc_sensitive_mutating(
+    app: &str,
+    name: &str,
+    description: &str,
+    input_schema: Json,
+) -> ActionDescriptor {
+    ActionDescriptor {
+        sensitive: true,
+        ..desc(app, name, description, true, true, input_schema)
+    }
+}
+
 // ---------------------------------------------------------------- files
 
 fn parse_hash_mode(args: &Json) -> Result<crabby_core::folder_compare::FolderHashMode, BusError> {
-    match opt_str(args, "hash").unwrap_or("when_size_matches") {
+    match opt_str(args, "hash")?.unwrap_or("when_size_matches") {
         "never" => Ok(crabby_core::folder_compare::FolderHashMode::Never),
         "when_size_matches" => Ok(crabby_core::folder_compare::FolderHashMode::WhenSizeMatches),
         "always" => Ok(crabby_core::folder_compare::FolderHashMode::Always),
@@ -149,7 +163,7 @@ impl FilesApp {
             },
             "preview" => AgentRequest::Preview {
                 path: path("path")?,
-                max_lines: opt_u64(args, "max_lines").map(|n| n as usize),
+                max_lines: opt_u64(args, "max_lines")?.map(|n| n as usize),
             },
             "trash_status" => AgentRequest::TrashStatus {
                 path: path("path")?,
@@ -174,7 +188,7 @@ impl FilesApp {
                     }
                 },
                 dest: path("dest")?,
-                effect: match opt_str(args, "effect").unwrap_or("move") {
+                effect: match opt_str(args, "effect")?.unwrap_or("move") {
                     "copy" => crabby_core::drag_drop::DropEffect::Copy,
                     "move" => crabby_core::drag_drop::DropEffect::Move,
                     "link" => crabby_core::drag_drop::DropEffect::Link,
@@ -190,13 +204,13 @@ impl FilesApp {
                 left: path("left")?,
                 right: path("right")?,
                 hash: parse_hash_mode(args)?,
-                include_hidden: opt_bool(args, "include_hidden", true),
-                limit: opt_u64(args, "limit").map(|n| n as usize),
+                include_hidden: opt_bool(args, "include_hidden", true)?,
+                limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
             "sync_plan" => AgentRequest::SyncPlan {
                 left: path("left")?,
                 right: path("right")?,
-                mode: match opt_str(args, "mode").unwrap_or("update_left_to_right") {
+                mode: match opt_str(args, "mode")?.unwrap_or("update_left_to_right") {
                     "mirror_left_to_right" => {
                         crabby_core::folder_compare::FolderSyncMode::MirrorLeftToRight
                     }
@@ -217,20 +231,20 @@ impl FilesApp {
                     }
                 },
                 hash: parse_hash_mode(args)?,
-                include_hidden: opt_bool(args, "include_hidden", true),
-                limit: opt_u64(args, "limit").map(|n| n as usize),
+                include_hidden: opt_bool(args, "include_hidden", true)?,
+                limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
             "name_audit" => AgentRequest::NameAudit {
                 path: path("path")?,
-                limit: opt_u64(args, "limit").map(|n| n as usize),
+                limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
             "link_scan" => AgentRequest::LinkScan {
                 path: path("path")?,
-                limit: opt_u64(args, "limit").map(|n| n as usize),
+                limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
             "journal_status" => AgentRequest::JournalStatus {
                 path: path("path")?,
-                limit: opt_u64(args, "limit").map(|n| n as usize),
+                limit: opt_u64(args, "limit")?.map(|n| n as usize),
             },
             "copy" => AgentRequest::Copy {
                 src: path("src")?,
@@ -5298,6 +5312,38 @@ impl SemanticApp for OfficeApp {
             ),
             desc_sensitive(
                 "office",
+                "sheets_dv_choices",
+                "Data-validation dropdown choices for one cell plus its current value (sheet is a 0-based tab index); honest refusal with no dropdown list rule (sensitive: document content, explicit grant)",
+                schema(&[("sheet", "integer", true), ("addr", "string", true)]),
+            ),
+            desc(
+                "office",
+                "sheets_dv_apply_choice",
+                "Apply an exact listed dropdown choice to one cell through validation (Stop rules honoured, unlisted/wrong-case refused; in-process state, not undoable)",
+                true,
+                true,
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("addr", "string", true),
+                    ("choice", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_contents",
+                "Writer table of contents from headings with model-pagination page numbers, Letter 1-inch margins (bounded rows, exact total) (sensitive: document content, explicit grant)",
+                schema(&[]),
+            ),
+            desc(
+                "office",
+                "writer_insert_contents",
+                "Insert a generated table of contents at a block index (clamped; honest refusal with no headings; in-process state, not undoable)",
+                true,
+                true,
+                schema(&[("at", "integer", false)]),
+            ),
+            desc_sensitive(
+                "office",
                 "writer_toc",
                 "Writer table of contents entries (heading level + text, no page numbers); read-only (sensitive: document content, explicit grant)",
                 schema(&[]),
@@ -5339,6 +5385,592 @@ impl SemanticApp for OfficeApp {
                     ("transition_secs", "integer", false),
                 ]),
             ),
+            desc(
+                "office",
+                "writer_insert_live_contents",
+                "Insert a live table-of-contents field at a block index (clamped, max_level 1..=3; refreshes in place after edits; honest refusal with no headings; in-process state, not undoable)",
+                true,
+                true,
+                schema(&[("at", "integer", false), ("max_level", "integer", false)]),
+            ),
+            desc(
+                "office",
+                "writer_refresh_fields",
+                "Refresh every live field cache (contents, page number, page count) from current headings and model pagination; honest 0 when fresh (in-process state, not undoable)",
+                true,
+                true,
+                schema(&[]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_print_preview",
+                "Print/PDF model preview: page setup (paper letter|a4|legal), model page count, repeated table headers, live-field and WinAnsi replacement counts with honesty lines; writes no file, contacts no printer (sensitive: document content, explicit grant)",
+                schema(&[("paper", "string", false)]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_cf_list",
+                "Conditional-formatting rules on one sheet (priority order, live match counts, bounded rows, exact total) (sensitive: document content, explicit grant)",
+                schema(&[("sheet", "integer", true)]),
+            ),
+            desc(
+                "office",
+                "sheets_cf_apply",
+                "Add a conditional-formatting rule over a range from the Data > Conditional prompt spelling (>100 fill:FFC7CE, duplicate, scale:..., time:this-month@2026-12-18; bare time periods refuse, no clock on this surface; in-process state, model one undo step, not bus-undoable)",
+                true,
+                true,
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("range", "string", true),
+                    ("spec", "string", true),
+                ]),
+            ),
+            desc(
+                "office",
+                "sheets_cf_clear",
+                "Remove conditional-formatting rules intersecting a range (empty range clears the sheet; honest 0 when nothing matched; in-process state, model one undo step, not bus-undoable)",
+                true,
+                true,
+                schema(&[("sheet", "integer", true), ("range", "string", false)]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_dv_list",
+                "Data-validation rules on one sheet (error style, blank policy, invalid-cell total, bounded rows) (sensitive: document content, explicit grant)",
+                schema(&[("sheet", "integer", true)]),
+            ),
+            desc(
+                "office",
+                "sheets_dv_apply",
+                "Add a data-validation rule over a range from the Data > Validate prompt spelling (whole between 1 10, list:Red,Green, date >=2026-01-01; existing invalid cells counted, never fixed; in-process state, model one undo step, not bus-undoable)",
+                true,
+                true,
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("range", "string", true),
+                    ("spec", "string", true),
+                ]),
+            ),
+            desc(
+                "office",
+                "sheets_dv_clear",
+                "Remove data-validation rules intersecting a range (empty range clears the sheet; honest 0 when nothing matched; in-process state, model one undo step, not bus-undoable)",
+                true,
+                true,
+                schema(&[("sheet", "integer", true), ("range", "string", false)]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_chart",
+                "Chart analytics read over a sheet rectangle (trendline linear|log|exp|power|poly2|moving:<n>, forecast:<n>, error:fixed|percent|stdev|stderr, labels:value|category|share; summary + bounded points; mutates nothing, writes no editable chart part) (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("range", "string", true),
+                    ("spec", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_mail_merge_preview",
+                "Mail-merge preview + merge-to-documents plan: template with {{field}} placeholders, CSV data source, optional field=column mapping; first-record preview, missing values named; mutates, sends, prints and writes nothing (sensitive: document + record content, explicit grant)",
+                schema(&[
+                    ("template", "string", true),
+                    ("source_csv", "string", true),
+                    ("mapping", "string", false),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_tracked_changes_preview",
+                "Tracked-changes redline preview: current document vs revised text (one block per line) as pending insert/delete/replace changes by author; mutates nothing (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("author", "string", true),
+                    ("revised", "string", true),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_tracked_changes_apply",
+                "Resolve tracked changes (scope all-accept|all-reject|author-accept|author-reject|chg-N:accept|chg-N:reject) and replace document blocks with the final text; pending changes keep original text; confirmation names author + scope (sensitive: document content)",
+                schema(&[
+                    ("author", "string", true),
+                    ("revised", "string", true),
+                    ("scope", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_what_if_evaluate",
+                "What-if scenario comparison: formula over named variables (vars x=1,y=2) plus scenarios (Name:x=2;Other:y=3); base vs scenario results with deltas; mutates nothing (sensitive: model values, explicit grant)",
+                schema(&[
+                    ("formula", "string", true),
+                    ("vars", "string", true),
+                    ("scenarios", "string", false),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_what_if_goal_seek",
+                "What-if goal seek: bisect one variable inside stated bounds (goal var:target:lo:hi) to a target result; unbracketed targets refuse, never extrapolates; mutates nothing (sensitive: model values, explicit grant)",
+                schema(&[
+                    ("formula", "string", true),
+                    ("vars", "string", true),
+                    ("goal", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_inspector_report",
+                "Document inspector report: recorded hidden metadata/comments/revisions findings (category:count:detail;...) plus remove plan for named categories; mutates nothing, source file never rewritten or claimed sanitised (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("document", "string", true),
+                    ("findings", "string", true),
+                    ("categories", "string", false),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_inspector_remove",
+                "Apply document-inspector remove plan to recorded findings for exact document + categories; confirmation names both; source file unchanged, not a sanitisation proof (sensitive: document content)",
+                schema(&[
+                    ("document", "string", true),
+                    ("findings", "string", true),
+                    ("categories", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_external_links",
+                "External links manager: recorded links (name:kind:state:target;...) plus break plan for a named link; nothing fetched or contacted, credential/token targets refuse (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("document", "string", true),
+                    ("links", "string", true),
+                    ("name", "string", false),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_external_link_update",
+                "Retarget a recorded external link to an exact new target (marked stale, never verified; confirmation names link + target); source file unchanged, nothing fetched (sensitive: document content)",
+                schema(&[
+                    ("document", "string", true),
+                    ("links", "string", true),
+                    ("name", "string", true),
+                    ("target", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_bibliography",
+                "Bibliography / citations manager: recorded sources (key:kind:year:citations:authors:title:locator;...) in apa|mla|chicago plus uncited audit and cite plan for a named key; nothing fetched or verified, credential locators refuse (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("document", "string", true),
+                    ("style", "string", true),
+                    ("sources", "string", true),
+                    ("key", "string", false),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_bibliography_cite",
+                "Record one citation of an exact bibliography key in the recorded model (confirmation names document + key); source file unchanged, nothing fetched (sensitive: document content)",
+                schema(&[
+                    ("document", "string", true),
+                    ("style", "string", true),
+                    ("sources", "string", true),
+                    ("key", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_pdf_options",
+                "PDF export options plan: range/metadata/tagged/font-embedding options spec plus export plan naming the exact output; tagged structure and embedded fonts are plans only, exports nothing, passwords refuse (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("document", "string", true),
+                    ("options", "string", true),
+                    ("output", "string", true),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_pdf_options_set",
+                "Record exact PDF export options for a document + output (confirmation names both); exports nothing, tagged/embedded output stays a labelled plan, passwords refuse (sensitive: document content)",
+                schema(&[
+                    ("document", "string", true),
+                    ("options", "string", true),
+                    ("output", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_figures_index",
+                "Table of figures + index generator: recorded captions (kind:number:page:title;...) and index entries (term:pages:see-also;...) plus numbering/page/cross-reference audit and insert plan for section tof|index|both; nothing scanned or paginated (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("document", "string", true),
+                    ("captions", "string", true),
+                    ("index_entries", "string", true),
+                    ("section", "string", false),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_figures_index_insert",
+                "Record insert of exact section tof|index|both for a document in the recorded model (confirmation names document + section); source file unchanged, nothing scanned (sensitive: document content)",
+                schema(&[
+                    ("document", "string", true),
+                    ("captions", "string", true),
+                    ("index_entries", "string", true),
+                    ("section", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_autocorrect",
+                "Autocorrect / autotext manager: recorded entries (trigger>replacement:kind:enabled:uses;...) plus named-change preview over supplied text; preview edits no document, secret material refuses (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("profile", "string", true),
+                    ("options", "string", true),
+                    ("entries", "string", true),
+                    ("text", "string", false),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_autocorrect_add",
+                "Record one exact autocorrect entry in a profile (confirmation names profile + entry); edits no document, duplicates/conflicts refuse (sensitive: document content)",
+                schema(&[
+                    ("profile", "string", true),
+                    ("options", "string", true),
+                    ("entries", "string", true),
+                    ("entry", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_readability",
+                "Readability + writing goals: recorded goal (words:grade_x10) and snapshots (label:words:sentences:grade_x10;...) plus Flesch ease/grade analysis over supplied text; text measured, never stored, edits no document (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("document", "string", true),
+                    ("goal", "string", true),
+                    ("snapshots", "string", true),
+                    ("text", "string", false),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_readability_record",
+                "Record one exact readability snapshot label measured from supplied text for a document (confirmation names document + label); counts only, text not stored, duplicates refuse (sensitive: document content)",
+                schema(&[
+                    ("document", "string", true),
+                    ("goal", "string", true),
+                    ("snapshots", "string", true),
+                    ("label", "string", true),
+                    ("text", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_subtotals",
+                "Subtotals + outline groups: recorded rows (label:group:value;...) and outline groups (group:level:collapsed;...) plus group subtotals, grand total and insert-rows plan; no sheet cells read or rewritten (sensitive: sheet content, explicit grant)",
+                schema(&[
+                    ("sheet", "string", true),
+                    ("function", "string", true),
+                    ("rows", "string", true),
+                    ("outline", "string", true),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "sheets_subtotals_record",
+                "Record one exact outline group (group:level:collapsed) on a sheet in the recorded model (confirmation names sheet + group); duplicates and orphan groups refuse, no rows hidden (sensitive: sheet content)",
+                schema(&[
+                    ("sheet", "string", true),
+                    ("function", "string", true),
+                    ("rows", "string", true),
+                    ("outline", "string", true),
+                    ("group", "string", true),
+                ]),
+            ),
+
+            desc_sensitive(
+                "office",
+                "sheets_defined_names",
+                "Defined-names manager: recorded names (name|sheet|reference|scope|uses|comment;...) with scope, use counts and unused/overlap/large-range audit; manager model only, no sheet cells or formulas read or rewritten (sensitive: sheet content, explicit grant)",
+                schema(&[
+                    ("workbook", "string", true),
+                    ("entries", "string", true),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "sheets_defined_names_record",
+                "Record one exact defined name (name|sheet|reference|scope|uses|comment) in a workbook manager model (confirmation names workbook + entry); duplicates and invalid names/references refuse, no formula rewritten (sensitive: sheet content)",
+                schema(&[
+                    ("workbook", "string", true),
+                    ("entries", "string", true),
+                    ("entry", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_consolidation",
+                "Data consolidation: recorded source rows (source|label|value;...) combined by label under sum|count|average|min|max plus coverage findings and write-to-target plan; no sheet cells read or written (sensitive: sheet content, explicit grant)",
+                schema(&[
+                    ("target", "string", true),
+                    ("function", "string", true),
+                    ("rows", "string", true),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "sheets_consolidation_record",
+                "Record one exact source row (source|label|value) for a consolidation target (confirmation names target + row); duplicates refuse, no sheet cells written (sensitive: sheet content)",
+                schema(&[
+                    ("target", "string", true),
+                    ("function", "string", true),
+                    ("rows", "string", true),
+                    ("row", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_handouts",
+                "Slide handouts: recorded layout (per_page:notes_lines:header:footer, per_page 1|2|3|4|6|9) and slides (title|notes_words;...) with preview page plan and readiness findings; nothing rendered, printed or exported (sensitive: deck content, explicit grant)",
+                schema(&[
+                    ("deck", "string", true),
+                    ("layout", "string", true),
+                    ("slides", "string", true),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "slides_handouts_record",
+                "Record one exact slide (title|notes_words) in a handout layout model (confirmation names deck + slide); bounds refuse, nothing printed (sensitive: deck content)",
+                schema(&[
+                    ("deck", "string", true),
+                    ("layout", "string", true),
+                    ("slides", "string", true),
+                    ("slide", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_slide_master",
+                "Slide master editor: recorded layouts (name|kind|placeholders|using;...), theme colours/fonts (theme|background|ink|accent|heading|body) with missing-placeholder/contrast audit and apply plan; editor model only, nothing rendered, changed or exported (sensitive: deck content, explicit grant)",
+                schema(&[
+                    ("deck", "string", true),
+                    ("theme", "string", true),
+                    ("layouts", "string", true),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "slides_slide_master_record",
+                "Record one exact master layout (name|kind|placeholders|using) in a deck editor model (confirmation names deck + layout); duplicates and invalid placeholders refuse, nothing exported (sensitive: deck content)",
+                schema(&[
+                    ("deck", "string", true),
+                    ("theme", "string", true),
+                    ("layouts", "string", true),
+                    ("layout", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_print_titles",
+                "Print titles: recorded repeat rows/columns, print area and page setup (orientation|paper|scale|margin|header|footer|rows|cols) with audit and preview page plan; nothing rendered or printed (sensitive: sheet content, explicit grant)",
+                schema(&[
+                    ("workbook", "string", true),
+                    ("titles", "string", true),
+                    ("setup", "string", true),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "sheets_print_titles_record",
+                "Record one exact print setup change (field=value) in a workbook page model (confirmation names workbook + change); bounds refuse, nothing printed (sensitive: sheet content)",
+                schema(&[
+                    ("workbook", "string", true),
+                    ("titles", "string", true),
+                    ("setup", "string", true),
+                    ("change", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_theme_variants",
+                "Theme variants: recorded colour/font/effects variants (name|kind|background|ink|accent|heading|body|effects, - = missing slot) with missing-slot/contrast audit and apply-theme plan; editor model only, nothing rendered or exported (sensitive: document content, explicit grant)",
+                schema(&[("document", "string", true), ("header", "string", true), ("variants", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "slides_theme_variants_record",
+                "Record one exact theme variant or apply:<name> in a document editor model (confirmation names document + variant); duplicates and missing-slot applies refuse, nothing exported (sensitive: document content)",
+                schema(&[("document", "string", true), ("header", "string", true), ("variants", "string", true), ("variant", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_cf_manager",
+                "Conditional-format manager: recorded rules (name|range|kind|threshold|threshold2|priority|stop|style) in priority order with stop-if-true, range audit and preview over supplied values; manager model only, no cell read or formatted (sensitive: sheet content, explicit grant)",
+                schema(&[("workbook", "string", true), ("header", "string", true), ("rules", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "sheets_cf_manager_record",
+                "Record/reorder one exact conditional-format rule (spec, move:name:priority, toggle-stop:name) in a workbook manager model (confirmation names workbook + rule); duplicates and taken priorities refuse (sensitive: sheet content)",
+                schema(&[("workbook", "string", true), ("header", "string", true), ("rules", "string", true), ("rule", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_cross_refs",
+                "Cross-references/bookmarks: recorded heading/figure/table/page/bookmark targets and references with dangling/duplicate-label audit and insert-reference plan; source document unchanged (sensitive: document content, explicit grant)",
+                schema(&[("document", "string", true), ("targets", "string", true), ("refs", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_cross_refs_record",
+                "Record one exact cross-reference target or reference (target|id|kind|label|page or ref|source|target|page) in a document model (confirmation names document + entry); duplicate targets refuse, nothing inserted (sensitive: document content)",
+                schema(&[("document", "string", true), ("targets", "string", true), ("refs", "string", true), ("entry", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_slide_animation",
+                "Slide animation/triggers: recorded per-object animations (slide|object|effect|trigger|start-ms|duration-ms|order) with timing/order audit and preview timeline plan; nothing played or exported (sensitive: deck content, explicit grant)",
+                schema(&[("deck", "string", true), ("header", "string", true), ("animations", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "slides_slide_animation_record",
+                "Record/retime one exact slide animation in a deck editor model (confirmation names deck + animation); duplicates and illegal timings refuse, nothing played (sensitive: deck content)",
+                schema(&[("deck", "string", true), ("header", "string", true), ("animations", "string", true), ("animation", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_slide_transitions",
+                "Slide transitions: recorded per-slide transition kind/duration with on-click or timed advance, sound and loop flags (slide|kind|duration-ms|advance|advance-ms|sound|loop) with coverage/timing audit and show-timing plan; nothing played or exported (sensitive: deck content, explicit grant)",
+                schema(&[("deck", "string", true), ("header", "string", true), ("transitions", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "slides_slide_transitions_record",
+                "Record/retime one exact slide transition or set its advance in a deck editor model (confirmation names deck + transition); duplicates and illegal timings refuse, nothing played (sensitive: deck content)",
+                schema(&[("deck", "string", true), ("header", "string", true), ("transitions", "string", true), ("transition", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_sections",
+                "Writer sections/headers-footers: recorded sections (name|start-page|end-page|orientation|paper|header|footer|numbering|columns) with coverage/overlap audit and page-setup plan; source document unchanged (sensitive: document content, explicit grant)",
+                schema(&[("document", "string", true), ("header", "string", true), ("sections", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_sections_record",
+                "Record one exact writer section or set its header/footer in a document model (confirmation names document + section); duplicates and out-of-range pages refuse, nothing inserted (sensitive: document content)",
+                schema(&[("document", "string", true), ("header", "string", true), ("sections", "string", true), ("section", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_footnote_manager",
+                "Footnote/endnote manager: recorded notes (id|kind|anchor-page|marker|text|state) with orphan/duplicate-marker/beyond-page audit and numbering plan; source document unchanged (sensitive: document content, explicit grant)",
+                schema(&[("document", "string", true), ("header", "string", true), ("notes", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_footnote_manager_record",
+                "Record/reanchor/resolve one exact footnote or endnote in a document model (confirmation names document + note); duplicates and illegal state steps refuse, nothing inserted (sensitive: document content)",
+                schema(&[("document", "string", true), ("header", "string", true), ("notes", "string", true), ("note", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_doc_properties",
+                "Document properties/custom fields: recorded standard/custom properties (name|kind|value|scope|editable) with missing-standard/locked audit and metadata plan; nothing written into any file (sensitive: document content, explicit grant)",
+                schema(&[("document", "string", true), ("header", "string", true), ("properties", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_doc_properties_record",
+                "Record/set one exact document property in a document model (confirmation names document + property); duplicates, locked fields and mistyped values refuse (sensitive: document content)",
+                schema(&[("document", "string", true), ("header", "string", true), ("properties", "string", true), ("property", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_dv_manager",
+                "Sheets DV manager: recorded validation rules in priority order (id|range|kind|operand|priority|prompt|alert|blank) with input-message/error-alert audit and invalid-cell findings over supplied values; no cell read or changed (sensitive: sheet content, explicit grant)",
+                schema(&[("sheet", "string", true), ("header", "string", true), ("rules", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "sheets_dv_manager_record",
+                "Record/reorder one exact DV rule or set its prompt/alert in a sheet model (confirmation names sheet + rule); duplicates and bad ranges refuse, no cell changed (sensitive: sheet content)",
+                schema(&[("sheet", "string", true), ("header", "string", true), ("rules", "string", true), ("rule", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_data_connections",
+                "Sheets external data connections: recorded kind/source/refresh/state (name|kind|source|refresh|state|last-day) with stale/broken audit and refresh plan; nothing fetched or contacted, credential-shaped sources refused (sensitive: sheet content, explicit grant)",
+                schema(&[("sheet", "string", true), ("header", "string", true), ("connections", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "sheets_data_connections_record",
+                "Record/refresh one exact data connection or set its state in a sheet model (confirmation names sheet + connection); illegal transitions refuse, nothing fetched (sensitive: sheet content)",
+                schema(&[("sheet", "string", true), ("header", "string", true), ("connections", "string", true), ("connection", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_presenter_view",
+                "Slides presenter view: recorded notes/next-slide/timer model (slide|notes-words|next|timer-sec|rehearsal-sec|state) with rehearsal audit and show plan; nothing played (sensitive: deck content, explicit grant)",
+                schema(&[("deck", "string", true), ("header", "string", true), ("slides", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "slides_presenter_view_record",
+                "Record/rehearse one exact presenter slide or set its timer/state in a deck model (confirmation names deck + slide); duplicates refuse, nothing played (sensitive: deck content)",
+                schema(&[("deck", "string", true), ("header", "string", true), ("slides", "string", true), ("slide", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_master_document",
+                "Writer master document: recorded subdocuments in expand order (name|source|order|pages|words|state) with structure audit and page plan; nothing read, merged or expanded (sensitive: document content, explicit grant)",
+                schema(&[("title", "string", true), ("header", "string", true), ("subdocuments", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_master_document_record",
+                "Record/set one exact subdocument state or order in a master model (confirmation names title + subdocument); duplicates and locked-exclude refuse, nothing merged (sensitive: document content)",
+                schema(&[("title", "string", true), ("header", "string", true), ("subdocuments", "string", true), ("subdocument", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_custom_shows",
+                "Slides custom shows: recorded named slide subsets (name|slides|loop|advance|state) with sequence audit and show plan; nothing played (sensitive: deck content, explicit grant)",
+                schema(&[("deck", "string", true), ("header", "string", true), ("shows", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "slides_custom_shows_record",
+                "Record/add/drop one exact custom-show slide or set its state in a deck model (confirmation names deck + show); duplicates refuse, nothing played (sensitive: deck content)",
+                schema(&[("deck", "string", true), ("header", "string", true), ("shows", "string", true), ("show", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_sparklines",
+                "Sheets sparklines manager: recorded in-cell definitions (cell|kind|range|values|markers|state) with min/max/trend audit and render plan over supplied values; no cell read or drawn (sensitive: sheet content, explicit grant)",
+                schema(&[("sheet", "string", true), ("header", "string", true), ("sparklines", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "sheets_sparklines_record",
+                "Record/set one exact sparkline values or state in a sheet model (confirmation names sheet + sparkline); duplicates and bad values refuse, no cell changed (sensitive: sheet content)",
+                schema(&[("sheet", "string", true), ("header", "string", true), ("sparklines", "string", true), ("sparkline", "string", true)]),
+            ),
+            desc_sensitive("office", "sheets_solver", "Sheets solver manager: recorded models (name|objective|target|variable|low|high|method|state) with feasibility audit and solve plan; no cell read or optimisation run (sensitive: content, explicit grant)", schema(&[("sheet", "string", true), ("header", "string", true), ("models", "string", true)])),
+            desc_sensitive_mutating("office", "sheets_solver_record", "Record/set one exact model state in a recorded model (confirmation names sheet + model); duplicates refuse (sensitive: content)", schema(&[("sheet", "string", true), ("header", "string", true), ("models", "string", true), ("model", "string", true)])),
+            desc_sensitive("office", "writer_text_boxes", "Writer text boxes: recorded boxes (name|page|anchor|width|height|wrap|state) with overflow audit and placement plan; no document read or box placed (sensitive: content, explicit grant)", schema(&[("document", "string", true), ("header", "string", true), ("boxes", "string", true)])),
+            desc_sensitive_mutating("office", "writer_text_boxes_record", "Record/set one exact box_ state in a recorded model (confirmation names document + box_); duplicates refuse (sensitive: content)", schema(&[("document", "string", true), ("header", "string", true), ("boxes", "string", true), ("box_", "string", true)])),
+            desc_sensitive("office", "writer_equations", "Office equations: recorded equations (name|kind|source|numbered|alignment|state) with numbering audit and typeset plan; nothing typeset (sensitive: content, explicit grant)", schema(&[("document", "string", true), ("header", "string", true), ("writer_equations", "string", true)])),
+            desc_sensitive_mutating("office", "writer_equations_record", "Record/set one exact equation state in a recorded model (confirmation names document + equation); duplicates refuse (sensitive: content)", schema(&[("document", "string", true), ("header", "string", true), ("writer_equations", "string", true), ("equation", "string", true)])),
+            desc_sensitive("office", "sheets_array_formulas", "Sheets array formulas: recorded formulas (cell|formula|rows|cols|spill|state) with spill audit and evaluation plan; no cell read or evaluated (sensitive: content, explicit grant)", schema(&[("sheet", "string", true), ("header", "string", true), ("formulas", "string", true)])),
+            desc_sensitive_mutating("office", "sheets_array_formulas_record", "Record/set one exact formula state in a recorded model (confirmation names sheet + formula); duplicates refuse (sensitive: content)", schema(&[("sheet", "string", true), ("header", "string", true), ("formulas", "string", true), ("formula", "string", true)])),
             desc(
                 "office",
                 "slides_set_notes",
@@ -5417,6 +6049,19 @@ impl SemanticApp for OfficeApp {
                 confirm: opt_bool(args, "confirm", false)?,
             },
             "lint_plan" => A::LintPlan,
+            "sheets_dv_choices" => A::SheetDvChoices {
+                sheet: idx("sheet")?,
+                addr: arg_str(args, "addr")?.to_string(),
+            },
+            "sheets_dv_apply_choice" => A::SheetDvApplyChoice {
+                sheet: idx("sheet")?,
+                addr: arg_str(args, "addr")?.to_string(),
+                choice: arg_str(args, "choice")?.to_string(),
+            },
+            "writer_contents" => A::WriterContents,
+            "writer_insert_contents" => A::WriterInsertContents {
+                at: opt_u64(args, "at")?.unwrap_or(0) as usize,
+            },
             "writer_toc" => A::WriterToc,
             "writer_stats" => A::WriterStats,
             "writer_insert_toc" => A::WriterInsertToc,
@@ -5426,6 +6071,411 @@ impl SemanticApp for OfficeApp {
             "slides_replace_all" => A::SlidesReplaceAll {
                 needle: arg_str(args, "needle")?.to_string(),
                 replacement: arg_str(args, "replacement")?.to_string(),
+            },
+            "writer_insert_live_contents" => A::WriterInsertLiveContents {
+                at: opt_u64(args, "at")?.unwrap_or(0) as usize,
+                max_level: opt_u64(args, "max_level")?.unwrap_or(3).clamp(1, 3) as u8,
+            },
+            "writer_refresh_fields" => A::WriterRefreshFields,
+            "writer_print_preview" => A::WriterPrintPreview {
+                paper: opt_str(args, "paper")?.unwrap_or("").to_string(),
+            },
+            "sheets_cf_list" => A::SheetCfList {
+                sheet: idx("sheet")?,
+            },
+            "sheets_cf_apply" => A::SheetCfApply {
+                sheet: idx("sheet")?,
+                range: arg_str(args, "range")?.to_string(),
+                spec: arg_str(args, "spec")?.to_string(),
+            },
+            "sheets_cf_clear" => A::SheetCfClear {
+                sheet: idx("sheet")?,
+                range: opt_str(args, "range")?.unwrap_or("").to_string(),
+            },
+            "sheets_dv_list" => A::SheetDvList {
+                sheet: idx("sheet")?,
+            },
+            "sheets_dv_apply" => A::SheetDvApply {
+                sheet: idx("sheet")?,
+                range: arg_str(args, "range")?.to_string(),
+                spec: arg_str(args, "spec")?.to_string(),
+            },
+            "sheets_dv_clear" => A::SheetDvClear {
+                sheet: idx("sheet")?,
+                range: opt_str(args, "range")?.unwrap_or("").to_string(),
+            },
+            "sheets_chart" => A::SheetChart {
+                sheet: idx("sheet")?,
+                range: arg_str(args, "range")?.to_string(),
+                spec: arg_str(args, "spec")?.to_string(),
+            },
+            "writer_mail_merge_preview" => A::MailMergePreview {
+                template: arg_str(args, "template")?.to_string(),
+                source_csv: arg_str(args, "source_csv")?.to_string(),
+                mapping: opt_str(args, "mapping")?.unwrap_or("").to_string(),
+            },
+            "writer_tracked_changes_preview" => A::TrackedChangesPreview {
+                author: arg_str(args, "author")?.to_string(),
+                revised: arg_str(args, "revised")?.to_string(),
+            },
+            "writer_tracked_changes_apply" => A::TrackedChangesApply {
+                author: arg_str(args, "author")?.to_string(),
+                revised: arg_str(args, "revised")?.to_string(),
+                scope: arg_str(args, "scope")?.to_string(),
+            },
+            "sheets_what_if_evaluate" => A::WhatIfEvaluate {
+                formula: arg_str(args, "formula")?.to_string(),
+                vars: arg_str(args, "vars")?.to_string(),
+                scenarios: opt_str(args, "scenarios")?.unwrap_or("").to_string(),
+            },
+            "sheets_what_if_goal_seek" => A::WhatIfGoalSeek {
+                formula: arg_str(args, "formula")?.to_string(),
+                vars: arg_str(args, "vars")?.to_string(),
+                goal: arg_str(args, "goal")?.to_string(),
+            },
+            "writer_inspector_report" => A::InspectorReport {
+                document: arg_str(args, "document")?.to_string(),
+                findings: arg_str(args, "findings")?.to_string(),
+                categories: opt_str(args, "categories")?.unwrap_or("").to_string(),
+            },
+            "writer_inspector_remove" => A::InspectorRemove {
+                document: arg_str(args, "document")?.to_string(),
+                findings: arg_str(args, "findings")?.to_string(),
+                categories: arg_str(args, "categories")?.to_string(),
+            },
+            "writer_external_links" => A::ExternalLinksList {
+                document: arg_str(args, "document")?.to_string(),
+                links: arg_str(args, "links")?.to_string(),
+                name: opt_str(args, "name")?.unwrap_or("").to_string(),
+            },
+            "writer_external_link_update" => A::ExternalLinkUpdate {
+                document: arg_str(args, "document")?.to_string(),
+                links: arg_str(args, "links")?.to_string(),
+                name: arg_str(args, "name")?.to_string(),
+                target: arg_str(args, "target")?.to_string(),
+            },
+            "writer_bibliography" => A::BibliographyList {
+                document: arg_str(args, "document")?.to_string(),
+                style: arg_str(args, "style")?.to_string(),
+                sources: arg_str(args, "sources")?.to_string(),
+                key: opt_str(args, "key")?.unwrap_or("").to_string(),
+            },
+            "writer_bibliography_cite" => A::BibliographyCite {
+                document: arg_str(args, "document")?.to_string(),
+                style: arg_str(args, "style")?.to_string(),
+                sources: arg_str(args, "sources")?.to_string(),
+                key: arg_str(args, "key")?.to_string(),
+            },
+            "writer_pdf_options" => A::PdfOptionsPlan {
+                document: arg_str(args, "document")?.to_string(),
+                options: arg_str(args, "options")?.to_string(),
+                output: arg_str(args, "output")?.to_string(),
+            },
+            "writer_pdf_options_set" => A::PdfOptionsSet {
+                document: arg_str(args, "document")?.to_string(),
+                options: arg_str(args, "options")?.to_string(),
+                output: arg_str(args, "output")?.to_string(),
+            },
+            "writer_figures_index" => A::FiguresIndexList {
+                document: arg_str(args, "document")?.to_string(),
+                captions: arg_str(args, "captions")?.to_string(),
+                index_entries: arg_str(args, "index_entries")?.to_string(),
+                section: opt_str(args, "section")?.unwrap_or("").to_string(),
+            },
+            "writer_figures_index_insert" => A::FiguresIndexInsert {
+                document: arg_str(args, "document")?.to_string(),
+                captions: arg_str(args, "captions")?.to_string(),
+                index_entries: arg_str(args, "index_entries")?.to_string(),
+                section: arg_str(args, "section")?.to_string(),
+            },
+            "writer_autocorrect" => A::AutocorrectList {
+                profile: arg_str(args, "profile")?.to_string(),
+                options: arg_str(args, "options")?.to_string(),
+                entries: arg_str(args, "entries")?.to_string(),
+                text: opt_str(args, "text")?.unwrap_or("").to_string(),
+            },
+            "writer_autocorrect_add" => A::AutocorrectAdd {
+                profile: arg_str(args, "profile")?.to_string(),
+                options: arg_str(args, "options")?.to_string(),
+                entries: arg_str(args, "entries")?.to_string(),
+                entry: arg_str(args, "entry")?.to_string(),
+            },
+            "writer_readability" => A::ReadabilityList {
+                document: arg_str(args, "document")?.to_string(),
+                goal: arg_str(args, "goal")?.to_string(),
+                snapshots: arg_str(args, "snapshots")?.to_string(),
+                text: opt_str(args, "text")?.unwrap_or("").to_string(),
+            },
+            "writer_readability_record" => A::ReadabilityRecord {
+                document: arg_str(args, "document")?.to_string(),
+                goal: arg_str(args, "goal")?.to_string(),
+                snapshots: arg_str(args, "snapshots")?.to_string(),
+                label: arg_str(args, "label")?.to_string(),
+                text: arg_str(args, "text")?.to_string(),
+            },
+            "sheets_subtotals" => A::SubtotalsList {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                function: arg_str(args, "function")?.to_string(),
+                rows: arg_str(args, "rows")?.to_string(),
+                outline: arg_str(args, "outline")?.to_string(),
+            },
+            "sheets_subtotals_record" => A::SubtotalsRecord {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                function: arg_str(args, "function")?.to_string(),
+                rows: arg_str(args, "rows")?.to_string(),
+                outline: arg_str(args, "outline")?.to_string(),
+                group: arg_str(args, "group")?.to_string(),
+            },
+            "sheets_defined_names" => A::DefinedNamesList {
+                workbook: arg_str(args, "workbook")?.to_string(),
+                entries: arg_str(args, "entries")?.to_string(),
+            },
+            "sheets_defined_names_record" => A::DefinedNamesRecord {
+                workbook: arg_str(args, "workbook")?.to_string(),
+                entries: arg_str(args, "entries")?.to_string(),
+                entry: arg_str(args, "entry")?.to_string(),
+            },
+            "sheets_consolidation" => A::ConsolidationList {
+                target: arg_str(args, "target")?.to_string(),
+                function: arg_str(args, "function")?.to_string(),
+                rows: arg_str(args, "rows")?.to_string(),
+            },
+            "sheets_consolidation_record" => A::ConsolidationRecord {
+                target: arg_str(args, "target")?.to_string(),
+                function: arg_str(args, "function")?.to_string(),
+                rows: arg_str(args, "rows")?.to_string(),
+                row: arg_str(args, "row")?.to_string(),
+            },
+            "slides_handouts" => A::HandoutsList {
+                deck: arg_str(args, "deck")?.to_string(),
+                layout: arg_str(args, "layout")?.to_string(),
+                slides: arg_str(args, "slides")?.to_string(),
+            },
+            "slides_handouts_record" => A::HandoutsRecord {
+                deck: arg_str(args, "deck")?.to_string(),
+                layout: arg_str(args, "layout")?.to_string(),
+                slides: arg_str(args, "slides")?.to_string(),
+                slide: arg_str(args, "slide")?.to_string(),
+            },
+            "slides_slide_master" => A::SlideMasterList {
+                deck: arg_str(args, "deck")?.to_string(),
+                theme: arg_str(args, "theme")?.to_string(),
+                layouts: arg_str(args, "layouts")?.to_string(),
+            },
+            "slides_slide_master_record" => A::SlideMasterRecord {
+                deck: arg_str(args, "deck")?.to_string(),
+                theme: arg_str(args, "theme")?.to_string(),
+                layouts: arg_str(args, "layouts")?.to_string(),
+                layout: arg_str(args, "layout")?.to_string(),
+            },
+            "sheets_print_titles" => A::PrintTitlesList {
+                workbook: arg_str(args, "workbook")?.to_string(),
+                titles: arg_str(args, "titles")?.to_string(),
+                setup: arg_str(args, "setup")?.to_string(),
+            },
+            "sheets_print_titles_record" => A::PrintTitlesRecord {
+                workbook: arg_str(args, "workbook")?.to_string(),
+                titles: arg_str(args, "titles")?.to_string(),
+                setup: arg_str(args, "setup")?.to_string(),
+                change: arg_str(args, "change")?.to_string(),
+            },
+            "slides_theme_variants" => A::ThemeVariantsList {
+                document: arg_str(args, "document")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                variants: arg_str(args, "variants")?.to_string(),
+            },
+            "slides_theme_variants_record" => A::ThemeVariantsRecord {
+                document: arg_str(args, "document")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                variants: arg_str(args, "variants")?.to_string(),
+                variant: arg_str(args, "variant")?.to_string(),
+            },
+            "sheets_cf_manager" => A::CfManagerList {
+                workbook: arg_str(args, "workbook")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                rules: arg_str(args, "rules")?.to_string(),
+            },
+            "sheets_cf_manager_record" => A::CfManagerRecord {
+                workbook: arg_str(args, "workbook")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                rules: arg_str(args, "rules")?.to_string(),
+                rule: arg_str(args, "rule")?.to_string(),
+            },
+            "writer_cross_refs" => A::CrossRefsList {
+                document: arg_str(args, "document")?.to_string(),
+                targets: arg_str(args, "targets")?.to_string(),
+                refs: arg_str(args, "refs")?.to_string(),
+            },
+            "writer_cross_refs_record" => A::CrossRefsRecord {
+                document: arg_str(args, "document")?.to_string(),
+                targets: arg_str(args, "targets")?.to_string(),
+                refs: arg_str(args, "refs")?.to_string(),
+                entry: arg_str(args, "entry")?.to_string(),
+            },
+            "slides_slide_animation" => A::SlideAnimationList {
+                deck: arg_str(args, "deck")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                animations: arg_str(args, "animations")?.to_string(),
+            },
+            "slides_slide_animation_record" => A::SlideAnimationRecord {
+                deck: arg_str(args, "deck")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                animations: arg_str(args, "animations")?.to_string(),
+                animation: arg_str(args, "animation")?.to_string(),
+            },
+            "slides_slide_transitions" => A::SlideTransitionsList {
+                deck: arg_str(args, "deck")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                transitions: arg_str(args, "transitions")?.to_string(),
+            },
+            "slides_slide_transitions_record" => A::SlideTransitionsRecord {
+                deck: arg_str(args, "deck")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                transitions: arg_str(args, "transitions")?.to_string(),
+                transition: arg_str(args, "transition")?.to_string(),
+            },
+            "writer_sections" => A::WriterSectionsList {
+                document: arg_str(args, "document")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                sections: arg_str(args, "sections")?.to_string(),
+            },
+            "writer_sections_record" => A::WriterSectionsRecord {
+                document: arg_str(args, "document")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                sections: arg_str(args, "sections")?.to_string(),
+                section: arg_str(args, "section")?.to_string(),
+            },
+            "writer_footnote_manager" => A::FootnoteManagerList {
+                document: arg_str(args, "document")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                notes: arg_str(args, "notes")?.to_string(),
+            },
+            "writer_footnote_manager_record" => A::FootnoteManagerRecord {
+                document: arg_str(args, "document")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                notes: arg_str(args, "notes")?.to_string(),
+                note: arg_str(args, "note")?.to_string(),
+            },
+            "writer_doc_properties" => A::DocPropertiesList {
+                document: arg_str(args, "document")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                properties: arg_str(args, "properties")?.to_string(),
+            },
+            "writer_doc_properties_record" => A::DocPropertiesRecord {
+                document: arg_str(args, "document")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                properties: arg_str(args, "properties")?.to_string(),
+                property: arg_str(args, "property")?.to_string(),
+            },
+            "sheets_dv_manager" => A::DvManagerList {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                rules: arg_str(args, "rules")?.to_string(),
+            },
+            "sheets_dv_manager_record" => A::DvManagerRecord {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                rules: arg_str(args, "rules")?.to_string(),
+                rule: arg_str(args, "rule")?.to_string(),
+            },
+            "sheets_data_connections" => A::DataConnectionsList {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                connections: arg_str(args, "connections")?.to_string(),
+            },
+            "sheets_data_connections_record" => A::DataConnectionsRecord {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                connections: arg_str(args, "connections")?.to_string(),
+                connection: arg_str(args, "connection")?.to_string(),
+            },
+            "slides_presenter_view" => A::PresenterViewList {
+                deck: arg_str(args, "deck")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                slides: arg_str(args, "slides")?.to_string(),
+            },
+            "slides_presenter_view_record" => A::PresenterViewRecord {
+                deck: arg_str(args, "deck")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                slides: arg_str(args, "slides")?.to_string(),
+                slide: arg_str(args, "slide")?.to_string(),
+            },
+            "writer_master_document" => A::MasterDocumentList {
+                title: arg_str(args, "title")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                subdocuments: arg_str(args, "subdocuments")?.to_string(),
+            },
+            "writer_master_document_record" => A::MasterDocumentRecord {
+                title: arg_str(args, "title")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                subdocuments: arg_str(args, "subdocuments")?.to_string(),
+                subdocument: arg_str(args, "subdocument")?.to_string(),
+            },
+            "slides_custom_shows" => A::CustomShowsList {
+                deck: arg_str(args, "deck")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                shows: arg_str(args, "shows")?.to_string(),
+            },
+            "slides_custom_shows_record" => A::CustomShowsRecord {
+                deck: arg_str(args, "deck")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                shows: arg_str(args, "shows")?.to_string(),
+                show: arg_str(args, "show")?.to_string(),
+            },
+            "sheets_sparklines" => A::SparklinesList {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                sparklines: arg_str(args, "sparklines")?.to_string(),
+            },
+            "sheets_sparklines_record" => A::SparklinesRecord {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                sparklines: arg_str(args, "sparklines")?.to_string(),
+                sparkline: arg_str(args, "sparkline")?.to_string(),
+            },
+            "sheets_solver" => A::SolverList {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                models: arg_str(args, "models")?.to_string(),
+            },
+            "sheets_solver_record" => A::SolverRecord {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                models: arg_str(args, "models")?.to_string(),
+                model: arg_str(args, "model")?.to_string(),
+            },
+            "writer_text_boxes" => A::TextBoxesList {
+                document: arg_str(args, "document")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                boxes: arg_str(args, "boxes")?.to_string(),
+            },
+            "writer_text_boxes_record" => A::TextBoxesRecord {
+                document: arg_str(args, "document")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                boxes: arg_str(args, "boxes")?.to_string(),
+                box_: arg_str(args, "box_")?.to_string(),
+            },
+            "writer_equations" => A::EquationsList {
+                document: arg_str(args, "document")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                equations: arg_str(args, "writer_equations")?.to_string(),
+            },
+            "writer_equations_record" => A::EquationsRecord {
+                document: arg_str(args, "document")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                equations: arg_str(args, "writer_equations")?.to_string(),
+                equation: arg_str(args, "equation")?.to_string(),
+            },
+            "sheets_array_formulas" => A::ArrayFormulasList {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                formulas: arg_str(args, "formulas")?.to_string(),
+            },
+            "sheets_array_formulas_record" => A::ArrayFormulasRecord {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                formulas: arg_str(args, "formulas")?.to_string(),
+                formula: arg_str(args, "formula")?.to_string(),
             },
             "slides_timing" => A::SlidesTiming {
                 wpm: u32::try_from(opt_u64(args, "wpm")?.unwrap_or(130)).map_err(|_| {
@@ -6336,13 +7386,264 @@ mod catalog_pin_tests {
             "office.slides_timing",
             "task_manager.process_report",
             "image_viewer.write_metadata_copy",
+            // Union with chief/bos-next32 BOS verbs below;
+            // duplicate ids (Leap-26/28 overlap and the
+            // repeated Leap-47 block) deduped to one entry.
+            // Leap-28 BOS agent/bus wiring (730 measured on base + 16 = 746):
+            // office DV picker/contents/stats/timing/pivot/
+            // deck replace, backup timeline report + daemon/
+            // orchestration/repair, store remote/import-preview/
+            // uninstall-plan reads. Batch verbs deliberately
+            // excluded (Leap-26 collision surface).
+            "office.sheets_dv_choices",
+            "office.sheets_dv_apply_choice",
+            "office.writer_contents",
+            "office.writer_insert_contents",
+            "backup.timeline_report",
+            // Leap-29 BOS shared-store bus wiring
+            // (746 measured on chief/bos-next13 + 4 = 750).
+            // Leap-30 BOS (750 measured on chief/bos-next14
+            // + 5 = 755): office live contents/refresh/print
+            // preview, backup orchestration simulate, store
+            // updates report. Batch surfaces untouched.
+            "office.writer_insert_live_contents",
+            "office.writer_refresh_fields",
+            "office.writer_print_preview",
+            "backup.orchestration_simulate",
+            "store.updates_report",
+            // Leap-31 BOS (755 measured on chief/bos-next15
+            // base dadfb984 + 12 = 767): office CF/DV rules
+            // x6, backup signing/service x4, store library
+            // audit/reclaim x2. Batch surfaces untouched.
+            "office.sheets_cf_list",
+            "office.sheets_cf_apply",
+            "office.sheets_cf_clear",
+            "office.sheets_dv_list",
+            "office.sheets_dv_apply",
+            "office.sheets_dv_clear",
+            "store.library_audit",
+            "store.reclaim_library",
+            // Leap-32 BOS (767 measured on chief/bos-next16
+            // base 4b77e9c1 + 11 = 778): office pivot
+            // materialise x1, backup local-due/tick x2,
+            // store batch x6 + wishlist x2.
+            "backup.local_due",
+            "store.wishlist_list",
+            "store.wishlist_toggle",
+            // Leap-33 BOS (778 measured on chief/bos-next17
+            // base 87698291 + 9 = 787): office chart
+            // analytics x1, backup verification
+            // schedule/history x3, store reviews x3 +
+            // download queue x2.
+            "office.sheets_chart",
+            "backup.verification_schedule",
+            "backup.set_verification_schedule",
+            "backup.record_verification",
+            "store.reviews_list",
+            "store.review_submit",
+            "store.review_moderate",
+            "store.download_queue_list",
+            "store.download_queue_apply",
+            // Leap-34 BOS: office mail merge x1, backup
+            // recovery kit x2, store storage x2 + gift x2.
+            "office.writer_mail_merge_preview",
+            "backup.recovery_kit_plan",
+            "backup.recovery_kit_record",
+            "store.storage_usage_list",
+            "store.storage_clear_cache_plan",
+            "store.gift_code_validate",
+            "store.gift_redeem_plan",
+            // Leap-35 BOS: office tracked changes x2,
+            // backup transfer window x2, store sharing
+            // x2 + bundles x2.
+            "office.writer_tracked_changes_preview",
+            "office.writer_tracked_changes_apply",
+            "backup.transfer_window_assess",
+            "backup.set_transfer_window",
+            "store.sharing_list",
+            "store.sharing_plan",
+            "store.bundle_quote",
+            "store.bundle_plan",
+            // Leap-36 BOS: backup zone tick x2 + target
+            // health x2, office what-if x2, store price
+            // history x2.
+            "backup.zone_tick_plan",
+            "backup.zone_tick_run",
+            "backup.target_health_list",
+            "backup.target_health_check",
+            "office.sheets_what_if_evaluate",
+            "office.sheets_what_if_goal_seek",
+            "store.price_history_list",
+            "store.price_alert_plan",
+            // Leap-37 BOS: office inspector x2 + external
+            // links x2, backup job templates x2, store app
+            // detail media/declarations x2.
+            "office.writer_inspector_report",
+            "office.writer_inspector_remove",
+            "office.writer_external_links",
+            "office.writer_external_link_update",
+            "backup.job_templates_list",
+            "backup.job_template_clone",
+            "store.app_detail_list",
+            "store.app_detail_declare",
+            // Leap-38 BOS: office bibliography x2 + pdf
+            // options x2, backup set export/import x2,
+            // store compat check/record x2.
+            "office.writer_bibliography",
+            "office.writer_bibliography_cite",
+            "office.writer_pdf_options",
+            "office.writer_pdf_options_set",
+            "backup.backup_set_export",
+            "backup.backup_set_import",
+            "store.app_compat_check",
+            "store.app_compat_record",
+            // Leap-39 BOS: office figures/index x2 +
+            // autocorrect x2, backup restore remap x2 +
+            // job deps x2, store editorial x2 +
+            // parental x2.
+            "office.writer_figures_index",
+            "office.writer_figures_index_insert",
+            "office.writer_autocorrect",
+            "office.writer_autocorrect_add",
+            "backup.restore_remap_plan",
+            "backup.restore_remap_record",
+            "backup.job_deps_order",
+            "backup.job_deps_record",
+            "store.editorial_list",
+            "store.editorial_record",
+            "store.parental_check",
+            "store.parental_approve",
+            // Leap-40 BOS: office readability x2 +
+            // subtotals x2, backup hooks x2 + media
+            // rotation x2, store preorder x2 +
+            // addons x2.
+            "office.writer_readability",
+            "office.writer_readability_record",
+            "office.sheets_subtotals",
+            "office.sheets_subtotals_record",
+            "backup.job_hooks_plan",
+            "backup.job_hooks_record",
+            "backup.media_rotation_plan",
+            "backup.media_rotation_record",
+            "store.preorder_list",
+            "store.preorder_record",
+            "store.addons_list",
+            "store.addons_record",
+            // Leap-41 BOS: office defined names x2 +
+            // consolidation x2 + handouts x2, backup
+            // encryption audit x2, store update-notes
+            // diff x2 + sandbox grants x2.
+            "office.sheets_defined_names",
+            "office.sheets_defined_names_record",
+            "office.sheets_consolidation",
+            "office.sheets_consolidation_record",
+            "office.slides_handouts",
+            "office.slides_handouts_record",
+            "backup.encryption_audit_plan",
+            "backup.encryption_audit_record",
+            "store.update_notes_diff_list",
+            "store.update_notes_diff_record",
+            "store.sandbox_grants_list",
+            "store.sandbox_grants_record",
+            // Leap-42 BOS: office slide master x2 +
+            // print titles x2, backup restore tags x2 +
+            // job priority x2, store developer
+            // responses x2 + search facets x2.
+            "office.slides_slide_master",
+            "office.slides_slide_master_record",
+            "office.sheets_print_titles",
+            "office.sheets_print_titles_record",
+            "backup.restore_tags_plan",
+            "backup.restore_tags_record",
+            "backup.job_priority_plan",
+            "backup.job_priority_record",
+            "store.dev_responses_list",
+            "store.dev_responses_record",
+            "store.search_facets_list",
+            "store.search_facets_record",
+            // Leap-43 BOS: office theme variants x2 +
+            // cf manager x2 + cross-refs x2 + slide
+            // animation x2, store bundle depth x2 +
+            // region pricing x2.
+            "office.slides_theme_variants",
+            "office.slides_theme_variants_record",
+            "office.sheets_cf_manager",
+            "office.sheets_cf_manager_record",
+            "office.writer_cross_refs",
+            "office.writer_cross_refs_record",
+            "office.slides_slide_animation",
+            "office.slides_slide_animation_record",
+            "store.bundle_depth_list",
+            "store.bundle_depth_record",
+            "store.region_pricing_list",
+            "store.region_pricing_record",
+            // Leap-44 BOS: office slide transitions x2 +
+            // writer sections x2 + footnote manager x2 +
+            // doc properties x2, backup job health x2,
+            // store subscriptions x2.
+            "office.slides_slide_transitions",
+            "office.slides_slide_transitions_record",
+            "office.writer_sections",
+            "office.writer_sections_record",
+            "office.writer_footnote_manager",
+            "office.writer_footnote_manager_record",
+            "office.writer_doc_properties",
+            "office.writer_doc_properties_record",
+            "backup.job_health_plan",
+            "backup.job_health_record",
+            "store.subscriptions_list",
+            "store.subscriptions_record",
+            // Leap-45 BOS: office dv manager x2 + data
+            // connections x2 + presenter view x2, backup
+            // restore compare x2, store update scheduling
+            // x2 + family approvals x2.
+            "office.sheets_dv_manager",
+            "office.sheets_dv_manager_record",
+            "office.sheets_data_connections",
+            "office.sheets_data_connections_record",
+            "office.slides_presenter_view",
+            "office.slides_presenter_view_record",
+            "backup.restore_compare_plan",
+            "backup.restore_compare_record",
+            "store.update_scheduling_list",
+            "store.update_scheduling_record",
+            "store.family_approvals_list",
+            "store.family_approvals_record",
+            // Leap-46 BOS: office master document x2 +
+            // custom shows x2 + sparklines x2, backup
+            // notification rules x2, store download
+            // history x2 + developer verification x2.
+            "office.writer_master_document",
+            "office.writer_master_document_record",
+            "office.slides_custom_shows",
+            "office.slides_custom_shows_record",
+            "office.sheets_sparklines",
+            "office.sheets_sparklines_record",
+            "backup.notification_rules_plan",
+            "backup.notification_rules_record",
+            "store.download_history_list",
+            "store.download_history_record",
+            "store.developer_verification_list",
+            "store.developer_verification_record",
+            "office.sheets_solver",
+            "office.sheets_solver_record",
+            "office.writer_text_boxes",
+            "office.writer_text_boxes_record",
+            "office.writer_equations",
+            "office.writer_equations_record",
+            "office.sheets_array_formulas",
+            "office.sheets_array_formulas_record",
+            "backup.catalog_search_plan",
+            "backup.catalog_search_record",
+            "store.ratings_histogram_list",
+            "store.ratings_histogram_record",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 772; // PROVISIONAL union pin 772 = 761 (main+Browser measured) + 11 Explorer reads; integrator must recount measured after full merge (Explorer reads: index_status/saved_searches/properties/preview/trash_status/drop_plan/compare_folders/sync_plan/name_audit/link_scan/journal_status; explorer branch pin was 729 incl. those 11, excl. files.cleanup_plan; update apps/bus/host/ttev pins together)
+    const CATALOG_PIN: usize = 949; // PROVISIONAL union pin 949 = 772 (main+Browser+Explorer+MailCal provisional) + 81 incoming office descriptors + 96 incoming P1 verbs (backup +40, store +56; P1 union 542 = 446 provisional + 96); Store batch counted once (Leap-26 canonical, Leap-32 duplicates dropped); integrator must recount measured after Shell/full merge and update apps/bus/host/ttev pins together
 }
 
 #[cfg(test)]
