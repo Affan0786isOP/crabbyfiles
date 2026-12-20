@@ -68,10 +68,12 @@ pub struct VmDiskReport {
     pub disk_path: PathBuf,
     pub disk_gib: u32,
     pub state: VmDiskState,
-    /// On-disk size from metadata; `Some` only when `Ready`.
-    /// For qcow2 this is normally far below the virtual size.
+    /// On-disk size from metadata; `Some` when a regular file
+    /// was probed (ready, or refused for an unparseable claimed
+    /// format). For qcow2 this is normally far below the
+    /// virtual size.
     pub size_bytes: Option<u64>,
-    /// Header inspection; `Some` only when `Ready`.
+    /// Header inspection; `Some` when a regular file was probed.
     pub inspection: Option<ImageInspection>,
 }
 
@@ -80,7 +82,9 @@ pub struct VmDiskReport {
 /// [`VmDiskState::Refused`] and is never followed or opened, so
 /// a symlink planted at the disk path leaves its target
 /// untouched. A regular file is `Ready` with its size and a
-/// read-only [`inspect_image`] header inspection. Never
+/// read-only [`inspect_image`] header inspection, unless its
+/// name claims a format the header does not parse as — then
+/// it is `Refused` with the inspection attached. Never
 /// connects to anything and never opens for write.
 pub fn probe_vm_disk(spec: &SeamlessVmSpec) -> VmDiskReport {
     let mut report = VmDiskReport {
@@ -134,9 +138,25 @@ pub fn probe_vm_disk(spec: &SeamlessVmSpec) -> VmDiskReport {
         ));
         return report;
     }
-    report.state = VmDiskState::Ready;
     report.size_bytes = Some(meta.len());
-    report.inspection = Some(inspect_image(&spec.disk_path));
+    let inspection = inspect_image(&spec.disk_path);
+    // A file whose name claims a verifiable format (qcow2/VDI/
+    // VMDK, or raw carrying foreign magic / a non-sector size)
+    // but whose header does not parse as claimed is refused,
+    // not ready: the inspection already proves it corrupt,
+    // truncated, or format-drifted, and a ready verdict would
+    // send QEMU at garbage. Honestly-unverifiable raw (whole
+    // sectors, no foreign magic) and unknown extensions stay
+    // ready with the inspection's warning attached.
+    let unparseable_claim = inspection
+        .warnings
+        .iter()
+        .find(|w| w.contains("does not parse"));
+    report.state = match unparseable_claim {
+        Some(reason) => VmDiskState::Refused(reason.clone()),
+        None => VmDiskState::Ready,
+    };
+    report.inspection = Some(inspection);
     report
 }
 
@@ -637,5 +657,22 @@ mod tests {
         assert!(rendered.contains("\\u{1b}"), "{rendered:?}");
         assert!(rendered.contains("\\u{202e}"), "{rendered:?}");
         assert!(!rendered.lines().any(|l| l == "injected"), "{rendered:?}");
+    }
+
+    #[test]
+    fn proof12_garbage_claimed_format_not_ready() {
+        let dir = fixture_dir("vm-disk-p12");
+        for name in ["win.qcow2", "win.vdi", "win.vmdk"] {
+            let disk = dir.join(name);
+            std::fs::write(&disk, b"not a disk image at all").unwrap();
+            let report = probe_vm_disk(&spec_at(&disk));
+            assert!(
+                matches!(report.state, VmDiskState::Refused(_)),
+                "{name}: {:?}",
+                report.state
+            );
+            assert!(!render_vm_disk_status(&report).contains("state: ready"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
