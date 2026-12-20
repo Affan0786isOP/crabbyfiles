@@ -75,9 +75,27 @@ ident = root.find("m:Identity", ns)
 check(ident is not None, "Identity element present")
 for token in ("{{IDENTITY_NAME}}", "{{PUBLISHER}}", "{{VERSION}}"):
     check(token in tpl, f"template token {token}")
+# Tokens must be the Identity attribute values, not merely
+# present in the header comment: Name="Evil.Placeholder"
+# passed while the comment kept the tokens.
+check(ident is not None
+      and ident.get("Name") == "{{IDENTITY_NAME}}"
+      and ident.get("Publisher") == "{{PUBLISHER}}"
+      and ident.get("Version") == "{{VERSION}}",
+      "Identity Name/Publisher/Version carry the template tokens")
 check(ident is not None
       and ident.get("ProcessorArchitecture") == "x64",
       "x64 architecture")
+# Exactly one Application: root.find checked only the first,
+# so a second evil.exe Application (protocol/startupTask
+# extensions included) rode along unchecked. Likewise no
+# PackageDependency may pull an unreviewed framework.
+apps = root.findall("m:Applications/m:Application", ns)
+check(len(apps) == 1,
+      f"exactly one Application element (got {len(apps)})")
+deps = [d.get("Name") for d in
+        root.findall("m:Dependencies/m:PackageDependency", ns)]
+check(not deps, f"no PackageDependency elements (got {deps})")
 app = root.find("m:Applications/m:Application", ns)
 check(app is not None and app.get("Executable") == "crabbyfiles.exe", "entry executable")
 check(app is not None

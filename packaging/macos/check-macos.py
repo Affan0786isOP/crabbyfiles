@@ -154,15 +154,22 @@ def main():
     url_types = core.get("CFBundleURLTypes", [])
     if not isinstance(url_types, list):
         url_types = []
-    check(any(isinstance(u, dict)
-              and isinstance(u.get("CFBundleURLSchemes"), list)
-              and "crabby-share" in u["CFBundleURLSchemes"]
-              for u in url_types),
-          "core plist declares the crabby-share:// URL scheme")
+    # Exact sets, not any(): adding https to the scheme array
+    # (claiming every https link) or a second Bonjour service
+    # passed the membership checks.
+    schemes = [s for u in url_types if isinstance(u, dict)
+               and isinstance(u.get("CFBundleURLSchemes"), list)
+               for s in u["CFBundleURLSchemes"]]
+    check(schemes == ["crabby-share"],
+          "core plist declares exactly the crabby-share:// "
+          f"URL scheme (got {schemes})")
+    check("NSAppTransportSecurity" not in core,
+          "core plist declares no NSAppTransportSecurity "
+          "exception (no arbitrary loads)")
     bonjour = core.get("NSBonjourServices", [])
-    check(isinstance(bonjour, list)
-          and "_crabby-share._tcp" in bonjour,
-          "core plist declares the _crabby-share._tcp Bonjour service")
+    check(bonjour == ["_crabby-share._tcp"],
+          "core plist declares exactly the _crabby-share._tcp "
+          f"Bonjour service (got {bonjour})")
     check(isinstance(core.get("NSLocalNetworkUsageDescription"), str)
           and bool(core["NSLocalNetworkUsageDescription"].strip()),
           "core plist explains local-network use")
