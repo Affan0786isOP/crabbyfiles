@@ -307,6 +307,11 @@ pub fn slugify_app_id(app_name: &str) -> String {
 /// abstract name for the transport to connect to.
 pub fn parse_session_bus_address(addr: &str) -> Option<String> {
     if addr.len() > 4096
+        // Whitespace is not part of the address grammar (a
+        // space inside a value is percent-encoded): padded
+        // `;`-parts or values are refused, not trimmed into
+        // a socket the address did not canonically name.
+        || addr.chars().any(|c| c.is_whitespace())
         || addr.chars().any(|c| {
             // Same extended set as the decoded-value check:
             // non-unix parts and key names never reach
@@ -366,7 +371,6 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
     }
     let mut found: Option<String> = None;
     for part in addr.split(';') {
-        let part = part.trim();
         if part.is_empty() {
             return None;
         }
@@ -414,8 +418,15 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
                         format!("@{decoded}")
                     });
                 }
-                // guid and other keys carry no socket; their
-                // values still must be well-formed escapes.
+                // guid carries no socket but has a canonical
+                // shape: exactly 32 hex digits, unescaped.
+                "guid" => {
+                    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                }
+                // Other keys carry no socket; their values
+                // still must be well-formed escapes.
                 _ => {
                     pct_decode(value)?;
                 }
@@ -630,7 +641,9 @@ mod tests {
             Some("/run/user/1000/bus".into())
         );
         assert_eq!(
-            parse_session_bus_address("unix:abstract=/tmp/dbus-xyz,guid=abc"),
+            parse_session_bus_address(
+                "unix:abstract=/tmp/dbus-xyz,guid=0123456789abcdef0123456789abcdef"
+            ),
             Some("@/tmp/dbus-xyz".into())
         );
         assert_eq!(parse_session_bus_address("tcp:host=localhost"), None);
@@ -716,7 +729,9 @@ mod tests {
             Some("/run/user/1000/bus,guid=x".into())
         );
         assert_eq!(
-            parse_session_bus_address("unix:abstract=%2Ftmp%2Fdbus-xyz,guid=abc"),
+            parse_session_bus_address(
+                "unix:abstract=%2Ftmp%2Fdbus-xyz,guid=0123456789abcdef0123456789abcdef"
+            ),
             Some("@/tmp/dbus-xyz".into())
         );
         for bad in [
@@ -738,6 +753,42 @@ mod tests {
             parse_session_bus_address("tcp:host=localhost;unix:path=/run/bus"),
             Some("/run/bus".into())
         );
+    }
+    #[test]
+    fn proof121_bus_address_padding_and_guid_shape() {
+        // Whitespace padding is not part of the D-Bus address
+        // grammar (a space in a value is percent-encoded);
+        // padded parts/values are refused, not trimmed into a
+        // socket the address did not canonically name.
+        for bad in [
+            " unix:path=/run/bus",
+            "unix:path=/run/bus ",
+            "tcp:host=localhost; unix:path=/run/bus",
+            "unix:path=/run/bus; tcp:host=localhost",
+            "unix:abstract= foo",
+            "unix:path=/run/bus, guid=0123456789abcdef0123456789abcdef",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
+        // Percent-encoded space in a path stays valid.
+        assert_eq!(
+            parse_session_bus_address("unix:path=/run/a%20b/bus"),
+            Some("/run/a b/bus".into())
+        );
+        // guid is exactly 32 hex digits when present.
+        assert_eq!(
+            parse_session_bus_address("unix:path=/run/bus,guid=0123456789abcdef0123456789ABCDEF"),
+            Some("/run/bus".into())
+        );
+        for bad in [
+            "unix:path=/run/bus,guid=abc",
+            "unix:path=/run/bus,guid=",
+            "unix:path=/run/bus,guid=0123456789abcdef0123456789abcdeg",
+            "unix:path=/run/bus,guid=0123456789abcdef0123456789abcdef0",
+            "unix:path=/run/bus,guid=%30%31%32%33%34%35%36%37%38%39%61%62%63%64%65%66%30%31%32%33%34%35%36%37%38%39%61%62%63%64%65%66",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
     }
     #[test]
     fn proof93_bus_address_raw_extended_format_refused() {

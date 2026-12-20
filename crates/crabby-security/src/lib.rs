@@ -893,9 +893,35 @@ pub fn parse_kv(text: &str, key: &str) -> Option<String> {
         if line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        let line = line.strip_prefix("export ").unwrap_or(line);
+        // Only the canonical `export ` prefix is stripped
+        // cleanly; `export<TAB>KEY=` is a non-canonical
+        // assignment (below), not an unrelated line.
+        let (line, export_noncanonical) = if let Some(rest) = line.strip_prefix("export ") {
+            (rest, false)
+        } else if let Some(rest) = line
+            .strip_prefix("export")
+            .filter(|r| r.starts_with(|c: char| c.is_whitespace()))
+        {
+            (rest.trim_start(), true)
+        } else {
+            (line, false)
+        };
         if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == key {
+            let k = k.trim();
+            // A key that only matches after stripping
+            // control/format characters (BOM, ZWSP, ...) is a
+            // non-canonical assignment: ignoring it let an
+            // early ENABLED=yes mask a later no, and accepting
+            // it would mint a value the real parser never saw.
+            // It poisons the result like a spoofed value.
+            let key_noncanonical = export_noncanonical || k != key;
+            let key_matches = k == key
+                || (key_noncanonical
+                    && k.chars()
+                        .filter(|c| !c.is_control() && !is_invisible_format_char(*c))
+                        .collect::<String>()
+                        == key);
+            if key_matches {
                 let v = v.trim();
                 let v = if v.len() >= 2
                     && ((v.starts_with('"') && v.ends_with('"'))
@@ -911,8 +937,9 @@ pub fn parse_kv(text: &str, key: &str) -> Option<String> {
                 // mark it so exact comparisons fail while a
                 // non-empty check (autologin user) still fires.
                 found = Some(
-                    if v.chars()
-                        .any(|c| c.is_control() || is_invisible_format_char(c))
+                    if key_noncanonical
+                        || v.chars()
+                            .any(|c| c.is_control() || is_invisible_format_char(c))
                     {
                         format!("\u{fffd}{}", sanitize_display(v, 255))
                     } else {
@@ -2208,13 +2235,31 @@ pub fn parse_clamscan_output(stdout: &str, exit_code: Option<i32>) -> ScanVerdic
     let mut detected: Option<String> = None;
     let mut ok_line = false;
     let mut error_line: Option<String> = None;
+    // Conflicting FOUND lines (distinct signatures, or a
+    // signature name that is not canonical) make the whole
+    // output incoherent for a single-file scan: the last
+    // line must not silently win, and an over-long name must
+    // not be truncated into a different signature.
+    let mut conflict = false;
     // No line cap within the byte bound: an ERROR/FOUND line
     // past an arbitrary cap is still part of the verdict.
     for line in stdout.lines() {
         if let Some((_, rest)) = line.rsplit_once(": ") {
             let rest = rest.trim();
             if let Some(sig) = rest.strip_suffix(" FOUND") {
-                detected = Some(sanitize_display(sig.trim(), 128));
+                let sig = sig.trim();
+                if sig.is_empty()
+                    || sig.chars().count() > 128
+                    || sig
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control() || is_invisible_format_char(c))
+                {
+                    conflict = true;
+                } else if detected.as_deref().is_some_and(|d| d != sig) {
+                    conflict = true;
+                } else {
+                    detected = Some(sig.to_string());
+                }
             } else if rest == "OK" {
                 ok_line = true;
             } else if rest.ends_with(" ERROR") || rest.contains("Can't open") {
@@ -2225,11 +2270,19 @@ pub fn parse_clamscan_output(stdout: &str, exit_code: Option<i32>) -> ScanVerdic
     match exit_code {
         // An ERROR line alongside OK disagrees with a clean
         // exit (part of the scan did not run): never NoDetection.
-        Some(0) if ok_line && detected.is_none() && error_line.is_none() => {
+        Some(0) if ok_line && detected.is_none() && error_line.is_none() && !conflict => {
             ScanVerdict::NoDetection {
                 engine: "ClamAV".into(),
             }
         }
+        // A detection exit with a co-present OK/ERROR line or
+        // conflicting signatures disagrees with itself: never
+        // a clean Detected verdict naming one signature.
+        Some(1) if conflict || ok_line || error_line.is_some() => ScanVerdict::Error {
+            message:
+                "ClamAV output lines conflict with the detection exit code; not naming a signature"
+                    .into(),
+        },
         Some(1) => match detected {
             Some(signature) if !signature.is_empty() => ScanVerdict::Detected {
                 engine: "ClamAV".into(),
@@ -6147,6 +6200,89 @@ mod proof87_tests {
         }
         text.push_str("ENABLED=no\n");
         assert_eq!(parse_kv(&text, "ENABLED").as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn proof121_parse_kv_noncanonical_key_not_masked() {
+        // A later assignment whose key only matches after
+        // stripping BOM/format characters (or a tab after
+        // `export`) must not be ignored: that let an early
+        // ENABLED=yes mask the later no. It poisons the value
+        // instead, so exact comparisons fail.
+        for later in [
+            "\u{feff}ENABLED=no\n",
+            "ENABLED\u{200b}=no\n",
+            "EN\u{3164}ABLED=no\n",
+            "export\tENABLED=no\n",
+        ] {
+            let text = format!("ENABLED=yes\n{later}");
+            let v = parse_kv(&text, "ENABLED");
+            assert_ne!(v.as_deref(), Some("yes"), "{later:?} masked");
+            assert_ne!(v.as_deref(), Some("no"), "{later:?} minted");
+            assert!(
+                v.as_deref().is_some_and(|v| v.starts_with('\u{fffd}')),
+                "{later:?} not marked: {v:?}"
+            );
+        }
+        // Non-canonical key alone never mints the canonical value.
+        assert_ne!(
+            parse_kv("\u{feff}ENABLED=yes\n", "ENABLED").as_deref(),
+            Some("yes")
+        );
+        // Canonical forms still parse, last wins.
+        assert_eq!(
+            parse_kv("ENABLED=yes\nexport ENABLED=no\n", "ENABLED").as_deref(),
+            Some("no")
+        );
+    }
+
+    #[test]
+    fn proof121_clamscan_conflicts_not_detected() {
+        // Exit 1 with a co-present OK or ERROR line disagrees
+        // with itself: not a clean Detected verdict.
+        for text in [
+            "/tmp/a: Win.Test FOUND\n/tmp/b: OK\n",
+            "/tmp/b: OK\n/tmp/a: Win.Test FOUND\n",
+            "/tmp/a: Win.Test FOUND\n/tmp/b: Can't open file ERROR\n",
+        ] {
+            assert!(
+                matches!(
+                    parse_clamscan_output(text, Some(1)),
+                    ScanVerdict::Error { .. }
+                ),
+                "{text:?}"
+            );
+        }
+        // Conflicting signatures for one scanned file: the
+        // last must not silently win.
+        assert!(matches!(
+            parse_clamscan_output("/tmp/a: Win.One FOUND\n/tmp/a: Win.Two FOUND\n", Some(1)),
+            ScanVerdict::Error { .. }
+        ));
+        // Identical duplicate FOUND lines still detect.
+        assert!(matches!(
+            parse_clamscan_output("/tmp/a: Win.One FOUND\n/tmp/a: Win.One FOUND\n", Some(1)),
+            ScanVerdict::Detected { .. }
+        ));
+        // Over-long signature is refused, not truncated into a
+        // different signature name.
+        let long = format!("/tmp/a: {} FOUND\n", "A".repeat(129));
+        assert!(matches!(
+            parse_clamscan_output(&long, Some(1)),
+            ScanVerdict::Error { .. }
+        ));
+        // Signature names carry no whitespace/format characters;
+        // sanitizing must not mint a clean name.
+        for sig in ["Win.\u{200b}Test", "Win Test", "Win.Test\u{3164}"] {
+            let text = format!("/tmp/a: {sig} FOUND\n");
+            assert!(
+                matches!(
+                    parse_clamscan_output(&text, Some(1)),
+                    ScanVerdict::Error { .. }
+                ),
+                "{sig:?}"
+            );
+        }
     }
 
     #[test]
