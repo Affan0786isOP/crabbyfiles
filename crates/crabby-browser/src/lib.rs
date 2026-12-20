@@ -11,8 +11,9 @@
 //! narrow-window chip+tab shrinking / RTL chrome mirroring
 //! and Leap-17 multi-select / whole-group drag / tear-off
 //! to a new window ([`strip`]), save-for-later metadata (site/length tags
-//! + excerpt note), Leap-18 RTL internal-page / find-bar /
-//! dialog mirroring ([`mirror`]), offline reading snapshots
+//! + excerpt note), Leap-18/19 RTL internal-page / find-bar /
+//! dialog / start / about / print / autofill mirroring
+//! ([`mirror`]), offline reading snapshots
 //! with thumbnail tiles, and the streaming resumable
 //! download writer -- and now fetching plus
 //! rendering simple pages: `file://`, `data:text/html|plain`,
@@ -95,6 +96,7 @@ pub mod download_queue;
 pub mod downloads;
 pub mod editor;
 pub mod engine;
+pub mod favicon;
 pub mod forms;
 pub mod gzip;
 pub mod i18n;
@@ -126,9 +128,9 @@ pub mod webfonts;
 pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
     AuditEntry as AgentAuditEntry, BrowserHealth, DiscardExceptionView, DiscardPlanView,
-    ExportPlanView, ImportPlanView, MemorySaverStatusView, PermissionPlanView, RestoreSummaryView,
-    ServiceWorkerView, SiteDataCleanupView, SiteDataUsageView, SiteDataWriteView,
-    SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
+    ExportPlanView, ImportPlanView, MemorySaverStatusView, PermissionPlanView, ReadingSnapshotView,
+    RestoreSummaryView, ServiceWorkerView, SiteDataCleanupView, SiteDataUsageView,
+    SiteDataWriteView, SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
 };
 pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
@@ -154,7 +156,7 @@ pub use editor::{parse_tags, ChromeEditor, EditorField, EditorTarget};
 pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, cookie_count, decode_entities,
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
-    fetch_binary_from, fetch_download, fetch_from, fetch_request, fetch_subresource,
+    fetch_binary_from, fetch_download, fetch_from, fetch_range, fetch_request, fetch_subresource,
     fetch_subresource_from, fetch_worker_script, host_address_space, image_url_for,
     is_blocked_link, layout_document, layout_document_viewport,
     layout_document_viewport_with_scroll, layout_document_with_state, open_net_state, parse_css,
@@ -169,6 +171,11 @@ pub use engine::{
     RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
     StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
     MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+};
+pub use favicon::{
+    capture as capture_favicon, decode_ico, discover_candidates as discover_favicon_candidates,
+    fallback_url as favicon_fallback_url, fetch_for_document as fetch_favicon_for_document,
+    Favicon, MAX_FAVICON_B64_CHARS, MAX_FAVICON_BYTES, MAX_FAVICON_CANDIDATES, MAX_FAVICON_DIM,
 };
 pub use forms::{
     encode_multipart, encode_text_plain, encode_urlencoded, submit_form,
@@ -208,10 +215,12 @@ pub use memory_saver::{
     MIN_MEMORY_BUDGET_BYTES, RESTORE_STAGGER_MS,
 };
 pub use mirror::{
-    dialog_buttons, find_bar_layout, flow as mirror_flow, leading as mirror_leading,
-    leading_icon_cx, row_layout as mirror_row_layout, segment_rect, text_end, text_start,
-    toggle_knob_cx, trailing as mirror_trailing, DialogButtons, FindBarLayout, MRect, RowLayout,
-    TextAnchor,
+    about_layout, autofill_layout, autofill_row_layout, dialog_buttons, find_bar_layout,
+    flow as mirror_flow, leading as mirror_leading, leading_icon_cx, print_layout,
+    print_scale_buttons, row_layout as mirror_row_layout, segment_rect, start_layout, start_tile,
+    status_card_layout, text_end, text_start, toggle_knob_cx, trailing as mirror_trailing,
+    AboutLayout, AutofillLayout, AutofillRowLayout, DialogButtons, FindBarLayout, MRect,
+    PrintLayout, RowLayout, StartLayout, StatusCardLayout, TextAnchor,
 };
 pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
 pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
@@ -239,8 +248,9 @@ pub use print::{
 };
 pub use profile::{profile_dir, Profile, PROFILE_ENV, PROFILE_FILE};
 pub use reading_list::{
-    derive_save_metadata, thumbnail_for, ReadingItem, ReadingList, ReadingSnapshot, ReadingSort,
-    SaveMetadata, Thumbnail, MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_PARAGRAPHS,
+    derive_save_metadata, snapshot_export_filename, thumbnail_for, ReadingItem, ReadingList,
+    ReadingSnapshot, ReadingSort, SaveMetadata, Thumbnail, MAX_SNAPSHOT_CHARS,
+    MAX_SNAPSHOT_PARAGRAPHS,
 };
 pub use restore::{
     apply_restore_plan, capture_snapshot, plan_restore, sanitize_form_fields, validate_restore_url,

@@ -12540,6 +12540,29 @@ impl HttpRequest {
             redirect: RedirectMode::Follow,
         }
     }
+    /// Ranged GET for download resume (Leap-19): `Range:
+    /// bytes=<from>-` plus `If-Range: <validator>` when a
+    /// strong validator is held. The validator is cleaned
+    /// by the caller (library::clean_validator); CR/LF
+    /// values are dropped at send time regardless.
+    pub fn range_get(from: u64, if_range: Option<&str>) -> Self {
+        let mut headers = vec![("Range".to_string(), format!("bytes={from}-"))];
+        if let Some(validator) = if_range {
+            headers.push(("If-Range".to_string(), validator.to_string()));
+        }
+        HttpRequest {
+            method: "GET".into(),
+            content_type: None,
+            body: Vec::new(),
+            headers,
+            redirect: RedirectMode::Follow,
+        }
+    }
+    fn has_range(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("range"))
+    }
     fn is_get(&self) -> bool {
         self.method.eq_ignore_ascii_case("GET")
     }
@@ -12628,6 +12651,31 @@ pub fn fetch_request(url: &str, request: &HttpRequest) -> FetchResult<Fetched> {
         FetchKind::Document,
         request,
         &RequestContext::navigation(),
+    )
+}
+
+/// Ranged download-resume fetch (Leap-19): a real
+/// `Range`/`If-Range` GET feeding the streaming
+/// `PartDownload` writer. Service-worker interception and
+/// the HTTP cache are bypassed (a cached or worker-synthesized
+/// body must never be spliced onto held bytes; the caller
+/// applies `downloads::range_verdict` to the status/headers
+/// before appending). Only http/https can range; file/data
+/// refuse so the caller restarts honestly.
+pub fn fetch_range(url: &str, from: u64, if_range: Option<&str>) -> FetchResult<Fetched> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(FetchError::Unsupported(
+            "only http/https downloads can resume with Range".into(),
+        ));
+    }
+    let mut ctx = RequestContext::navigation();
+    ctx.bypass_service_worker = true;
+    fetch_kind(
+        url,
+        FetchKind::Document,
+        &HttpRequest::range_get(from, if_range),
+        &ctx,
     )
 }
 
@@ -13507,8 +13555,11 @@ fn fetch_http_via_ctx(
     // stale ones revalidate with their validators.
     let mut stale_entry: Option<crate::netstate::CacheEntry> = None;
     // Fetch-API requests bypass the cache: custom headers/body
-    // make a stored GET response the wrong answer.
-    if request.is_get() && kind != FetchKind::FetchApi {
+    // make a stored GET response the wrong answer. Ranged
+    // GETs bypass too (Leap-19): a fresh full-body cache hit
+    // is not a 206, and revalidation validators must not
+    // fight If-Range.
+    if request.is_get() && kind != FetchKind::FetchApi && !request.has_range() {
         let lookup = lock_net().cache.lookup(url, now);
         match lookup {
             crate::netstate::CacheLookup::Fresh(entry) => {
@@ -13720,6 +13771,13 @@ fn fetch_http_via_ctx(
                 next_request.headers.retain(|(name, _)| {
                     !name.eq_ignore_ascii_case("authorization")
                         && !name.eq_ignore_ascii_case("proxy-authorization")
+                        // Leap-19: a resume validator belongs to
+                        // the origin that issued it; dropping
+                        // Range/If-Range cross-origin makes the
+                        // target answer 200 and the download
+                        // verdict restarts instead of splicing.
+                        && !name.eq_ignore_ascii_case("range")
+                        && !name.eq_ignore_ascii_case("if-range")
                 });
             }
             return fetch_http_via_ctx(&next, redirects + 1, proxy, kind, &next_request, ctx);
@@ -13753,7 +13811,8 @@ fn fetch_http_via_ctx(
     }
     if request.is_get()
         && kind != FetchKind::FetchApi
-        && (200..300).contains(&response.status)
+        && !request.has_range()
+        && response.status == 200
         && response_body.len() <= MAX_BODY_BYTES
     {
         // Store the decoded body; netstate strips Set-Cookie and
@@ -15184,6 +15243,35 @@ mod tests {
         assert_eq!(fetched.final_url, format!("http://127.0.0.1:{port}/home"));
         assert!(fetched.body.contains("Welcome"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn leap19_fetch_range_sends_range_and_if_range() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            assert!(req.contains("Range: bytes=4-"), "{req}");
+            assert!(req.contains("If-Range: \"v1\""), "{req}");
+            stream
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 4-9/10\r\nETag: \"v1\"\r\nContent-Length: 6\r\n\r\n456789",
+                )
+                .unwrap();
+        });
+        let fetched = fetch_range(
+            &format!("http://127.0.0.1:{port}/file.bin"),
+            4,
+            Some("\"v1\""),
+        )
+        .unwrap();
+        assert_eq!(fetched.status, 206);
+        assert_eq!(fetched.bytes, b"456789");
+        server.join().unwrap();
+        // Non-http schemes refuse instead of faking a range.
+        assert!(fetch_range("file:///tmp/x.bin", 4, None).is_err());
+        assert!(fetch_range("data:text/plain,hello", 2, None).is_err());
     }
 
     #[test]

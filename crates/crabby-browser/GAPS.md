@@ -36,12 +36,13 @@ what is real today; this file is the owed list.
   and no "ask every time" one-shot grants.
 
 ## Localization / accessibility
-- Chrome i18n is partial: 185 keys en/es/fr/de/ar (print,
+- Chrome i18n is partial: 189 keys en/es/fr/de/ar (print,
   start, manager empty states/search hints, settings
   descriptions, reading-list page/menu, site-permissions
   page/menu, Leap-15 editor/filter and Leap-16 drag/save
-  labels, Leap-17 selection/tear-off and Leap-18 offline-
-  snapshot labels wired);
+  labels, Leap-17 selection/tear-off, Leap-18 offline-
+  snapshot and Leap-19 retry/snapshot-export/delete
+  labels wired);
   engine/error text, page content and long
   dynamic status strings remain English (fallback, labeled
   in the settings language row).
@@ -54,10 +55,18 @@ what is real today; this file is the owed list.
   bar, the reader overlay and the dialogs (script,
   clear-data, chrome editor, picker/autofill buttons)
   through the `src/mirror.rs` planner (`--page
-  rtl-internal|rtl-find|rtl-dialog` seeds). Still owed:
-  start/about page bodies, print/autofill panel bodies,
-  and Arabic text shaping/bidi in the text engine is
-  unproven (mirrored layout, unproven glyph shaping).
+  rtl-internal|rtl-find|rtl-dialog` seeds). Leap-19
+  mirrors the remaining bodies: start (hero leading,
+  search pill, shortcut tiles flow, Engine/Privacy cards
+  swap), about (mark/title centered, version/body
+  start-aligned), print (preview leading, settings
+  trailing, scale stepper and Save/Cancel mirror; page
+  content never mirrored) and autofill (sheet hugs the
+  trailing edge, header/rows/chips/notes mirror)
+  (`--page rtl-start|rtl-about|rtl-print|rtl-autofill`
+  seeds, gallery trio owed). Still owed: Arabic text
+  shaping/bidi in the text engine is unproven (mirrored
+  layout, unproven glyph shaping).
 - Screen-reader bridge owed: semantic labels/roles exist
   (SuiteA11y), but no Orca/UIA/VoiceOver proof yet.
 
@@ -84,7 +93,9 @@ what is real today; this file is the owed list.
   site-permission verbs (`list_site_permissions`,
   `site_permission`, `set_site_permission`,
   `reset_site_permission`; `set_default_permission` is
-  never-delegable by design) in
+  never-delegable by design) and the Leap-19 snapshot
+  verbs (`reading_snapshot`, `export_reading_snapshot`,
+  `clear_reading_snapshot`) in
   `crates/crabby-agent` (shared lane); facade methods +
   gating/audit are in and tested.
 - Tab groups render in the strip (Leap-8: chips, color bars,
@@ -126,17 +137,34 @@ what is real today; this file is the owed list.
   the loaded page's reader paragraphs (site tag only when
   unloaded; user-edited tags/notes survive re-saves;
   `--page reading-meta` seed, trio owed). Still owed:
-  favicon capture. Leap-18 lands offline snapshots:
+  Leap-18 lands offline snapshots:
   saving a loaded page captures its reader paragraphs
   (capped 40 paras / 24k chars, SHA-256 pinned, profile
   format v2 with v1 load), rows paint a generated
   thumbnail tile (host initial + hue, snapshot dot) and a
   Read offline button reopening the capture in the reader
-  with no fetch; snapshot text is searchable. Still owed:
-  real favicon/page-image thumbnails, snapshot bodies in
-  Netscape export (deliberately excluded), agent verbs
-  for snapshots, and a per-item snapshot delete in the
-  shell (model `clear_snapshot` exists).
+  with no fetch; snapshot text is searchable. Leap-19
+  closes the rest: real favicon pipeline (`src/favicon.rs`
+  -- ranked `<link rel=icon>` discovery, engine
+  binary-subresource fetch with cookie/third-party rules,
+  origin `/favicon.ico` fallback, PNG/JPEG/GIF/WebP/BMP/
+  SVG decode plus own ICO container parser (PNG and
+  BMP/DIB XOR+AND entries), 48px PNG thumbnail pinned by
+  SHA-256, profile format v3 with v1/v2 load; reading
+  rows and start tiles paint the real icon, generated
+  tile remains the fallback; `--page favicon` seed),
+  standalone snapshot archive export (one item from the
+  row Export button, or all via the agent verb; escaped,
+  script-free deny-all CSP, favicon inlined as data URI;
+  Netscape export still deliberately excludes bodies),
+  per-item snapshot delete in the shell, and agent verbs
+  `reading_snapshot` / `export_reading_snapshot`
+  (read-gated, audited counts only) /
+  `clear_reading_snapshot` (always confirmed) with
+  snapshot/favicon counts in health. Still owed: page-
+  image (og:image) thumbnails, favicons in tab strip /
+  bookmarks bar / history rows, and suite catalog wiring
+  for the Leap-19 verbs (shared lane).
 - Download resume: validators (ETag/Last-Modified),
   Range/If-Range resume planning, 206-vs-200 verdicts,
   bounded retry and size/SHA-256 verification are in and
@@ -147,12 +175,25 @@ what is real today; this file is the owed list.
   (206 append / 200 truncate-restart / reject keeps held
   bytes), per-chunk cap, streaming SHA-256 verify before
   no-clobber publish; the GUI download path writes
-  through it in 64 KiB chunks. Still owed: the engine
-  fetch itself is whole-body synchronous, so a GUI retry
-  does not yet issue a ranged request feeding the writer
-  (the writer + verdict layer is ready for it), and the
-  GUI pause button only flips model state. Agent catalog
-  wiring owed for `retry_download` (shared lane).
+  through it in 64 KiB chunks. Leap-19 wires the GUI
+  pause/resume/retry end to end: Pause records the exact
+  held `.part` size and holds the row Paused; Resume
+  (Paused) and Retry (Failed) re-plan from on-disk truth
+  and issue a real `Range`/`If-Range` request
+  (`engine::fetch_range`: service-worker and HTTP-cache
+  bypass so no cached/worker body is spliced, Range/
+  If-Range stripped on cross-origin redirects), apply
+  the verdict (206 append / 200 restart / reject keeps
+  held bytes), stream through the writer, and verify
+  size + SHA-256 before publish; VerifyOnly publishes
+  held bytes with no fetch, Fresh restarts honestly when
+  no strong validator or no `.part` exists (`--page
+  download-retry` seed). Still owed: the fetch itself is
+  whole-body synchronous, so Pause cannot interrupt an
+  in-flight body (it holds state + held bytes between
+  attempts) and progress does not tick during a resume;
+  agent catalog wiring owed for `retry_download` and the
+  Leap-19 snapshot verbs (shared lane).
 - Live host wiring owed: agent facade is a library over
   in-process models; the running GUI does not yet serve the
   agent bus live (host opt-in), and tab open/navigate record

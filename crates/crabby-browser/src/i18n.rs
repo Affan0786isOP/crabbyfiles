@@ -9,8 +9,9 @@
 //! (Tab order) and, since Leap-16, the shell mirrors the
 //! tab strip, toolbar, bookmarks bar, menu, omnibox and
 //! status bar (see `strip`); since Leap-18 internal-page
-//! bodies, the find bar and dialogs mirror too (see
-//! `mirror`). Page content is never mirrored, and Arabic
+//! bodies, the find bar and dialogs mirror too, and since
+//! Leap-19 the start/about bodies and print/autofill
+//! panels (see `mirror`). Page content is never mirrored, and Arabic
 //! text shaping/bidi in the text engine is still unproven.
 
 use foundation::i18n::{Locale, MessageCatalog, PluralCategory};
@@ -572,6 +573,11 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("offline_snapshot", ["Offline snapshot", "Copia sin conexión", "Copie hors ligne", "Offline-Kopie", "نسخة دون اتصال"]),
     ("read_offline", ["Read offline", "Leer sin conexión", "Lire hors ligne", "Offline lesen", "اقرأ دون اتصال"]),
     ("snapshot_saved", ["Saved with offline snapshot", "Guardado con copia sin conexión", "Enregistré avec copie hors ligne", "Mit Offline-Kopie gespeichert", "تم الحفظ مع نسخة دون اتصال"]),
+    // Leap-19 snapshot export/delete + download retry.
+    ("retry", ["Retry", "Reintentar", "Réessayer", "Erneut versuchen", "إعادة المحاولة"]),
+    ("delete_snapshot", ["Delete snapshot", "Eliminar copia", "Supprimer la copie", "Kopie löschen", "حذف النسخة"]),
+    ("export_snapshot", ["Export snapshot", "Exportar copia", "Exporter la copie", "Kopie exportieren", "تصدير النسخة"]),
+    ("snapshot_deleted", ["Offline snapshot deleted; item kept", "Copia sin conexión eliminada; elemento conservado", "Copie hors ligne supprimée ; élément conservé", "Offline-Kopie gelöscht; Eintrag behalten", "حُذفت النسخة دون اتصال؛ بقي العنصر"]),
     ("mark_read", ["Mark read", "Marcar leído", "Marquer comme lu", "Als gelesen markieren", "وضع علامة كمقروء"]),
     ("mark_unread", ["Mark unread", "Marcar no leído", "Marquer comme non lu", "Als ungelesen markieren", "وضع علامة كغير مقروء"]),
     ("clear_read", ["Clear read", "Borrar leídos", "Effacer les lus", "Gelesene löschen", "مسح المقروء"]),

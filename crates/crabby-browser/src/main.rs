@@ -19,7 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff]
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry]
 //!       [--width PX] [--height PX] (render size, default 1280x800)
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
@@ -524,6 +524,8 @@ enum Action {
     BookmarkRemove(u64),
     ReadingOpen(u64),
     ReadingSnapshot(u64),
+    ReadingSnapshotExport(u64),
+    ReadingSnapshotClear(u64),
     ReadingToggleRead(u64),
     ReadingRemove(u64),
     ReadingEdit(u64),
@@ -891,6 +893,13 @@ impl App {
             .page_for_current()
             .map(|page| page.doc.reader_paragraphs())
             .unwrap_or_default();
+        // Leap-19: real favicon capture (discovery + fetch +
+        // decode + thumbnail) when the page is loaded. A
+        // failed capture keeps the generated tile; nothing
+        // is faked and saving never fails over an icon.
+        let favicon = self
+            .page_for_current()
+            .and_then(|page| fetch_favicon_for_document(&page.doc));
         match self.reading_list.save_with_metadata(
             &entry.url,
             &entry.title,
@@ -898,6 +907,9 @@ impl App {
             now_secs(),
         ) {
             Some((id, meta)) => {
+                if favicon.is_some() {
+                    self.reading_list.set_favicon(id, favicon);
+                }
                 let has_snapshot = self.reading_list.snapshot_for(id).is_some();
                 self.status = if has_snapshot {
                     format!(
@@ -1320,12 +1332,279 @@ impl App {
                 );
             }
             Err(e) => {
-                let msg = format!("Download failed: could not save {filename}: {e}");
+                // Leap-19: the .part stays for ranged resume;
+                // record its exact size so Resume re-plans
+                // from disk truth.
+                let held = self.held_part_bytes(&filename);
+                self.downloads.note_held(id, held);
+                let msg = format!(
+                    "Download failed: could not save {filename}: {e}; {} held for retry",
+                    human_bytes(held)
+                );
                 self.downloads.fail(id, msg.clone());
                 self.status = msg;
             }
         }
         self.sync_stores();
+    }
+
+    /// Downloads directory honoring the QA override env.
+    fn downloads_dir_now(&self) -> std::path::PathBuf {
+        let override_dir =
+            std::env::var_os("CRABBY_BROWSER_DOWNLOADS").map(std::path::PathBuf::from);
+        downloads_dir(override_dir.as_deref())
+    }
+
+    /// Held `.part` size on disk for one download (regular
+    /// file only; a planted symlink counts as nothing held).
+    fn held_part_bytes(&self, filename: &str) -> u64 {
+        let part = part_path_for(&self.downloads_dir_now(), filename);
+        match std::fs::symlink_metadata(&part) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => meta.len(),
+            _ => 0,
+        }
+    }
+
+    /// Pause/resume/retry wiring (Leap-19). Pause records
+    /// the exact held `.part` size and holds the row Paused
+    /// (the fetch itself is synchronous, so pause cannot
+    /// interrupt an in-flight body -- labeled in GAPS);
+    /// Resume/Retry issues a real ranged request through
+    /// `fetch_range` and feeds the streaming writer.
+    fn pause_or_resume_download(&mut self, id: u64) {
+        let Some(row) = self.downloads.get(id).cloned() else {
+            return;
+        };
+        match row.state {
+            DownloadState::Active | DownloadState::Queued => {
+                let held = self.held_part_bytes(&row.filename).max(row.received_bytes);
+                self.downloads.hold_paused(id, held);
+                self.status = format!(
+                    "Paused {} - {} held; Resume continues with a ranged request",
+                    row.filename,
+                    human_bytes(held)
+                );
+                self.save_profile();
+            }
+            DownloadState::Paused | DownloadState::Failed => self.resume_download(id),
+            _ => {}
+        }
+    }
+
+    fn resume_download(&mut self, id: u64) {
+        let Some(plan) = self.downloads.retry(id) else {
+            let reason = match self.downloads.resume_plan(id) {
+                Some(ResumePlan::NotResumable { reason }) => reason,
+                _ => "not resumable",
+            };
+            self.status = format!("Download cannot resume: {reason}");
+            return;
+        };
+        self.downloads.activate(id);
+        let Some(row) = self.downloads.get(id).cloned() else {
+            return;
+        };
+        let dir = self.downloads_dir_now();
+        let fail = |app: &mut App, msg: String| {
+            app.downloads.fail(id, msg.clone());
+            app.status = msg;
+            app.save_profile();
+        };
+        match plan {
+            ResumePlan::VerifyOnly => {
+                // All bytes held: verify + publish, no fetch.
+                let held = self.held_part_bytes(&row.filename);
+                match PartDownload::resume(&dir, &row.filename, held) {
+                    Ok((part, _)) => {
+                        match part.finish(row.total_bytes, row.expected_sha256.as_deref()) {
+                            Ok((path, digest)) => {
+                                let total = row.total_bytes.unwrap_or(held);
+                                self.downloads.complete_verified(
+                                    id,
+                                    total,
+                                    &path.to_string_lossy(),
+                                    Some(&digest),
+                                );
+                                self.status = format!(
+                                    "Downloaded {} ({}) to {} - verified held bytes, no fetch needed",
+                                    row.filename,
+                                    human_bytes(total),
+                                    path.display()
+                                );
+                                self.save_profile();
+                            }
+                            Err(e) => fail(self, format!("Download failed: {e}")),
+                        }
+                    }
+                    Err(e) => fail(self, format!("Download failed: {e}")),
+                }
+            }
+            ResumePlan::Fresh { reason } => {
+                self.status = format!("Restarting {} from byte 0 ({reason})", row.filename);
+                match fetch(&row.source_url) {
+                    Ok(fetched) => self.finish_resumed_body(id, &row, fetched, None),
+                    Err(e) => fail(
+                        self,
+                        format!("Download failed: could not fetch {}: {e}", row.filename),
+                    ),
+                }
+            }
+            ResumePlan::Range { from, if_range } => {
+                // The disk is the truth: re-plan from the
+                // exact held offset, never the recorded one.
+                let held = self.held_part_bytes(&row.filename);
+                if held == 0 {
+                    self.status = format!(
+                        "Restarting {} from byte 0 (no held .part on disk)",
+                        row.filename
+                    );
+                    match fetch(&row.source_url) {
+                        Ok(fetched) => self.finish_resumed_body(id, &row, fetched, None),
+                        Err(e) => fail(
+                            self,
+                            format!("Download failed: could not fetch {}: {e}", row.filename),
+                        ),
+                    }
+                    return;
+                }
+                let _ = from;
+                self.status = format!(
+                    "Resuming {} at {} with Range + If-Range",
+                    row.filename,
+                    human_bytes(held)
+                );
+                match fetch_range(&row.source_url, held, Some(&if_range)) {
+                    Ok(fetched) => {
+                        self.finish_resumed_body(id, &row, fetched, Some(held));
+                    }
+                    Err(e) => {
+                        self.downloads.note_held(id, held);
+                        fail(
+                            self,
+                            format!(
+                                "Download failed: ranged resume of {} failed ({e}); {} held for retry",
+                                row.filename,
+                                human_bytes(held)
+                            ),
+                        );
+                    }
+                }
+            }
+            ResumePlan::NotResumable { reason } => {
+                self.status = format!("Download cannot resume: {reason}");
+            }
+        }
+    }
+
+    /// Feed a resume/restart response into the streaming
+    /// writer: verdict first (206 append / 200 restart /
+    /// reject keeps held bytes), then chunked writes,
+    /// size+SHA-256 verification and no-clobber publish.
+    /// `held` is Some(offset) for a ranged response, None
+    /// for a fresh whole-body restart.
+    fn finish_resumed_body(
+        &mut self,
+        id: u64,
+        row: &Download,
+        fetched: Fetched,
+        held: Option<u64>,
+    ) {
+        let dir = self.downloads_dir_now();
+        if fetched.truncated {
+            self.downloads.fail(
+                id,
+                "Download failed: response is larger than the 32 MiB download limit; held bytes kept",
+            );
+            self.status =
+                "Download failed: larger than the 32 MiB download limit; held bytes kept".into();
+            self.save_profile();
+            return;
+        }
+        let verdict = match held {
+            Some(offset) => {
+                range_verdict(fetched.status, &fetched.headers, offset, row.total_bytes)
+            }
+            None => {
+                if (200..300).contains(&fetched.status) {
+                    RangeVerdict::RestartFromBody
+                } else {
+                    RangeVerdict::Reject
+                }
+            }
+        };
+        if verdict == RangeVerdict::Reject {
+            if let Some(offset) = held {
+                self.downloads.note_held(id, offset);
+            }
+            let msg = format!(
+                "Download failed: resume response {} {} was rejected; {} held for retry",
+                fetched.status,
+                fetched.status_text,
+                human_bytes(held.unwrap_or(0))
+            );
+            self.downloads.fail(id, msg.clone());
+            self.status = msg;
+            self.save_profile();
+            return;
+        }
+        // Total: Content-Range total on append, body length
+        // on restart, recorded total otherwise.
+        let range_total = fetched
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-range"))
+            .and_then(|(_, v)| parse_content_range(v))
+            .and_then(|cr| cr.total);
+        let total = match verdict {
+            RangeVerdict::Append => range_total
+                .or(row.total_bytes)
+                .unwrap_or_else(|| held.unwrap_or(0) + fetched.bytes.len() as u64),
+            _ => fetched.bytes.len() as u64,
+        };
+        let (etag, last_modified) = validators_from_headers(&fetched.headers);
+        self.downloads
+            .note_response(id, Some(total), etag.as_deref(), last_modified.as_deref());
+        let streamed = (|| -> std::io::Result<(std::path::PathBuf, String)> {
+            let mut part = match held {
+                Some(offset) => PartDownload::resume(&dir, &row.filename, offset)?.0,
+                None => PartDownload::begin(&dir, &row.filename)?,
+            };
+            part.apply_verdict(verdict)?;
+            for chunk in fetched.bytes.chunks(64 * 1024) {
+                part.write_chunk(chunk)?;
+            }
+            part.finish(Some(total), row.expected_sha256.as_deref())
+        })();
+        match streamed {
+            Ok((path, digest)) => {
+                self.downloads
+                    .complete_verified(id, total, &path.to_string_lossy(), Some(&digest));
+                let how = match verdict {
+                    RangeVerdict::Append => {
+                        format!("resumed at {} (206 append)", human_bytes(held.unwrap_or(0)))
+                    }
+                    _ => "restarted from byte 0 (server sent the full body)".to_string(),
+                };
+                self.status = format!(
+                    "Downloaded {} ({}) to {} - {how}",
+                    row.filename,
+                    human_bytes(total),
+                    path.display()
+                );
+            }
+            Err(e) => {
+                let held_now = self.held_part_bytes(&row.filename);
+                self.downloads.note_held(id, held_now);
+                let msg = format!(
+                    "Download failed: could not save {}: {e}; {} held for retry",
+                    row.filename,
+                    human_bytes(held_now)
+                );
+                self.downloads.fail(id, msg.clone());
+                self.status = msg;
+            }
+        }
+        self.save_profile();
     }
 
     /// Parse + present an already-fetched response (navigation
@@ -2779,6 +3058,34 @@ impl App {
         }
     }
 
+    /// Export one item's offline snapshot as a standalone
+    /// HTML archive in Downloads (Leap-19), atomically and
+    /// collision-free via the download save path.
+    fn export_reading_snapshot(&mut self, id: u64) {
+        let item = self
+            .reading_list
+            .items()
+            .iter()
+            .find(|i| i.id == id)
+            .cloned();
+        let (Some(item), Some(html)) = (item, self.reading_list.export_snapshot_html(id)) else {
+            self.status = "No offline snapshot for this item".into();
+            return;
+        };
+        let override_dir =
+            std::env::var_os("CRABBY_BROWSER_DOWNLOADS").map(std::path::PathBuf::from);
+        let dir = downloads_dir(override_dir.as_deref());
+        let filename = snapshot_export_filename(&item);
+        match save_download(&dir, &filename, html.as_bytes()) {
+            Ok(path) => {
+                self.status = format!("{}: {}", self.tr("export_snapshot"), path.display());
+            }
+            Err(e) => {
+                self.status = format!("Snapshot export failed: {e}");
+            }
+        }
+    }
+
     /// Import a Netscape HTML file (our export or a Chrome /
     /// Firefox bookmark file) chosen in the file picker. The
     /// read is capped; parsing/merging is the backend's
@@ -3305,6 +3612,15 @@ impl App {
                     }
                 }
             }
+            Action::ReadingSnapshotExport(id) => self.export_reading_snapshot(id),
+            Action::ReadingSnapshotClear(id) => {
+                if self.reading_list.clear_snapshot(id) {
+                    self.status = self.tr("snapshot_deleted");
+                    self.save_profile();
+                } else {
+                    self.status = "No offline snapshot for this item".into();
+                }
+            }
             Action::ReadingEdit(id) => self.open_reading_editor(id),
             Action::GroupEdit(id) => self.open_group_editor(id),
             Action::EditorField(index) => {
@@ -3340,11 +3656,7 @@ impl App {
             }
             Action::ReadingImport => self.open_reading_import_picker(),
             Action::ReadingExport => self.export_reading_list(),
-            Action::DownloadPauseResume(id) => {
-                if !self.downloads.pause(id) {
-                    self.downloads.resume(id);
-                }
-            }
+            Action::DownloadPauseResume(id) => self.pause_or_resume_download(id),
             Action::DownloadCancel(id) => {
                 self.downloads.cancel(id);
             }
@@ -3677,6 +3989,8 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
             Role::ToggleButton,
         ),
         Action::ReadingSnapshot(_) => (app.tr("read_offline"), Role::Button),
+        Action::ReadingSnapshotExport(_) => (app.tr("export_snapshot"), Role::Button),
+        Action::ReadingSnapshotClear(_) => (app.tr("delete_snapshot"), Role::Button),
         Action::ReadingImport => (app.tr("import"), Role::Button),
         Action::ReadingExport => (app.tr("export"), Role::Button),
         Action::SuggestionRow(index) => (
@@ -3913,18 +4227,23 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     p.rounded_rect(rect, 16.0, t.dialog_surface());
     p.border(rect, 16.0, 1.0, t.border);
-    text.draw(
+    // Leap-19: preview leading, settings trailing (swap in
+    // RTL); labels start-aligned. Page content unmirrored.
+    let layout = print_layout(mr(rect), app.rtl());
+    draw_anchor(
+        text,
         p,
+        layout.title,
         &app.tr("print"),
-        rect.x() + 28.0,
         rect.y() + 42.0,
         20.0,
         t.text,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.note,
         &app.tr("print_note"),
-        rect.x() + 28.0,
         rect.y() + 66.0,
         12.5,
         t.text_muted,
@@ -3934,7 +4253,7 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let pages = paginate(&settings, &title, &paras);
     let selected = parse_page_range(&settings.range_text, pages.len());
     // Preview sheet.
-    let sheet = Rect::new(rect.x() + 28.0, rect.y() + 88.0, 500.0, 452.0);
+    let sheet = rm(layout.sheet);
     p.fill_rect(sheet, Color::rgb(0x8a, 0x90, 0x9c));
     let (pw, ph) = settings.page_points();
     let scale = ((sheet.width() - 48.0) / pw).min((sheet.height() - 48.0) / ph);
@@ -4017,16 +4336,17 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         Ok(sel) => format!("{} page(s) total, {} selected", pages.len(), sel.len()),
         Err(e) => e.clone(),
     };
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.page_note,
         &page_note,
-        rect.x() + 28.0,
         rect.bottom() - 24.0,
         12.5,
         t.text_muted,
     );
     // Settings column.
-    let col = Rect::new(rect.x() + 556.0, rect.y() + 88.0, 336.0, 452.0);
+    let col = rm(layout.settings);
     let rows: [(String, String, &'static str); 4] = [
         (
             app.tr("paper_size"),
@@ -4055,13 +4375,30 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     ];
     let mut y = col.y();
     for (label, value, key) in rows {
-        text.draw(p, &label, col.x(), y + 16.0, 13.0, t.text_muted);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(col), 0.0, app.rtl()),
+            &label,
+            y + 16.0,
+            13.0,
+            t.text_muted,
+        );
         let btn = Rect::new(col.x(), y + 24.0, col.width(), 40.0);
         button(app, text, p, btn, &value, false, Action::PrintCycle(key));
         y += 76.0;
     }
-    text.draw(p, &app.tr("scale"), col.x(), y + 16.0, 13.0, t.text_muted);
-    let minus = Rect::new(col.x(), y + 24.0, 64.0, 40.0);
+    draw_anchor(
+        text,
+        p,
+        text_start(mr(col), 0.0, app.rtl()),
+        &app.tr("scale"),
+        y + 16.0,
+        13.0,
+        t.text_muted,
+    );
+    let (minus_m, plus_m) = print_scale_buttons(mr(col), y + 24.0, app.rtl());
+    let minus = rm(minus_m);
     button(app, text, p, minus, "-", false, Action::PrintScale(-10));
     text.draw_center(
         p,
@@ -4071,13 +4408,14 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         15.0,
         t.text,
     );
-    let plus = Rect::new(col.right() - 64.0, y + 24.0, 64.0, 40.0);
+    let plus = rm(plus_m);
     button(app, text, p, plus, "+", false, Action::PrintScale(10));
     y += 76.0;
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(col), 0.0, app.rtl()),
         &app.tr("pages_range"),
-        col.x(),
         y + 16.0,
         13.0,
         t.text_muted,
@@ -4090,15 +4428,16 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else {
         (settings.range_text.clone(), t.text)
     };
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        text_start(mr(range_rect), 14.0, app.rtl()),
         &range_shown,
-        range_rect.x() + 14.0,
         range_rect.center().y + 5.0,
         14.0,
         range_color,
     );
-    let save = Rect::new(col.x(), rect.bottom() - 64.0, 196.0, 44.0);
+    let save = rm(layout.save);
     button(
         app,
         text,
@@ -4108,7 +4447,7 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         true,
         Action::PrintSavePdf,
     );
-    let cancel = Rect::new(col.right() - 124.0, rect.bottom() - 64.0, 124.0, 44.0);
+    let cancel = rm(layout.cancel);
     button(
         app,
         text,
@@ -5033,42 +5372,52 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 980.0);
     // Hero band: navy in every theme, paper text, crab mark.
+    // Leap-19: the whole body mirrors in RTL through the
+    // mirror planner (hero leading, tiles flow, status
+    // cards swap); LTR coordinates are unchanged.
     let hero = Rect::new(col.x(), content.y() + 28.0, col.width(), 168.0);
+    let tiles_y = hero.bottom() + 26.0;
+    let cards_y = tiles_y + 140.0;
+    let layout = start_layout(mr(col), mr(hero), cards_y, app.rtl());
     p.rounded_rect_gradient(hero, 16.0, NAVY2, NAVY);
-    draw_crab(p, hero.x() + 84.0, hero.center().y + 6.0, 42.0, CRAB);
-    text.draw(
+    draw_crab(p, layout.hero_mark_cx, hero.center().y + 6.0, 42.0, CRAB);
+    draw_anchor(
+        text,
         p,
+        layout.hero_title,
         "Crabby Browser",
-        hero.x() + 168.0,
         hero.y() + 66.0,
         34.0,
         Color::WHITE,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.hero_subtitle,
         &app.tr("start_subtitle"),
-        hero.x() + 170.0,
         hero.y() + 94.0,
         14.5,
         Color::rgb(0xc9, 0xd6, 0xe8),
     );
     // Search pill inside the hero (focuses the address bar).
-    let pill = Rect::new(
-        hero.x() + 168.0,
-        hero.y() + 112.0,
-        (hero.width() - 200.0).min(620.0),
-        40.0,
-    );
+    let pill = rm(layout.search_pill);
     p.rounded_rect(pill, 20.0, Color::WHITE);
-    icon_search(p, Point::new(pill.x() + 24.0, pill.center().y), 9.0, NAVY2);
+    icon_search(
+        p,
+        Point::new(layout.search_icon_cx, pill.center().y),
+        9.0,
+        NAVY2,
+    );
     let hint = format!(
         "Search with {} or enter a web address",
         app.privacy.search_engine.label()
     );
-    text.draw(
+    let hint = text.fit(&hint, 14.0, pill.width() - 60.0);
+    draw_anchor(
+        text,
         p,
+        layout.search_hint,
         &hint,
-        pill.x() + 44.0,
         pill.center().y + 5.0,
         14.0,
         Color::rgb(0x5d, 0x6b, 0x80),
@@ -5076,6 +5425,8 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     hit(app, pill, Action::AddressFocus);
 
     // Shortcut tiles: bookmarks first, then top history sites.
+    // Leap-19: a tile paints the real captured favicon when
+    // the reading list holds one for that URL.
     let mut tiles: Vec<(String, String)> = app
         .bookmarks
         .items()
@@ -5088,43 +5439,61 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         }
     }
     tiles.truncate(6);
-    let tiles_y = hero.bottom() + 26.0;
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.shortcuts_title,
         &app.tr("shortcuts"),
-        col.x(),
         tiles_y + 4.0,
         15.0,
         t.text,
     );
-    let tile_count = tiles.len().max(1) as f32;
-    let tile_w = (col.width() - (tile_count - 1.0) * 14.0) / tile_count;
+    let tile_count = tiles.len().max(1);
     for (i, (title, url)) in tiles.iter().enumerate() {
-        let rect = Rect::new(
-            col.x() + i as f32 * (tile_w + 14.0),
+        let rect = rm(start_tile(
+            mr(col),
+            i,
+            tile_count,
             tiles_y + 16.0,
-            tile_w,
-            104.0,
-        );
+            app.rtl(),
+        ));
+        let tile_w = rect.width();
         card(p, app, rect);
         if rect.contains(app.hover) {
             p.border(rect, 12.0, 2.0, CRAB);
         }
-        let initial = title
-            .chars()
-            .next()
-            .unwrap_or('?')
-            .to_uppercase()
-            .to_string();
-        p.circle(Point::new(rect.center().x, rect.y() + 36.0), 21.0, NAVY2);
-        text.draw_center(
-            p,
-            &initial,
-            rect.center().x,
-            rect.y() + 43.0,
-            19.0,
-            Color::WHITE,
-        );
+        let favicon = app
+            .reading_list
+            .items()
+            .iter()
+            .find(|item| &item.url == url)
+            .and_then(|item| item.favicon.as_ref())
+            .and_then(|fav| fav.image());
+        match favicon {
+            Some(img) => {
+                let box_rect = Rect::new(rect.center().x - 21.0, rect.y() + 15.0, 42.0, 42.0);
+                p.rounded_rect(box_rect, 10.0, card_fill(app));
+                p.border(box_rect, 10.0, 1.0, t.border);
+                p.image_rect(&img, box_rect.inset(5.0, 5.0, 5.0, 5.0));
+            }
+            None => {
+                let initial = title
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                p.circle(Point::new(rect.center().x, rect.y() + 36.0), 21.0, NAVY2);
+                text.draw_center(
+                    p,
+                    &initial,
+                    rect.center().x,
+                    rect.y() + 43.0,
+                    19.0,
+                    Color::WHITE,
+                );
+            }
+        }
         let label = text.fit(title, 12.5, tile_w - 16.0);
         text.draw_center(p, &label, rect.center().x, rect.y() + 78.0, 12.5, t.text);
         let host = parse_absolute(url)
@@ -5142,16 +5511,23 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         hit(app, rect, Action::Tile(url.clone()));
     }
 
-    // Two honest-status cards.
-    let cards_y = tiles_y + 140.0;
+    // Two honest-status cards (Engine leading, Privacy
+    // trailing; they swap sides in RTL).
     let card_w = (col.width() - 14.0) / 2.0;
-    let left = Rect::new(col.x(), cards_y, card_w, 132.0);
+    let left = rm(layout.engine_card);
+    let left_layout = status_card_layout(mr(left), app.rtl());
     card(p, app, left);
-    icon_globe(p, Point::new(left.x() + 26.0, left.y() + 28.0), 10.0, CRAB);
-    text.draw(
+    icon_globe(
         p,
+        Point::new(left_layout.icon_cx, left.y() + 28.0),
+        10.0,
+        CRAB,
+    );
+    draw_anchor(
+        text,
+        p,
+        left_layout.heading,
         "Engine status",
-        left.x() + 46.0,
         left.y() + 33.0,
         15.0,
         t.text,
@@ -5163,22 +5539,24 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 Limits are labeled in-page.";
     let mut ly = left.y() + 58.0;
     for line in text.wrap(body, 13.0, card_w - 36.0) {
-        text.draw(p, &line, left.x() + 18.0, ly, 13.0, t.text_muted);
+        draw_anchor(text, p, left_layout.body, &line, ly, 13.0, t.text_muted);
         ly += 19.0;
     }
 
-    let right = Rect::new(col.x() + card_w + 14.0, cards_y, card_w, 132.0);
+    let right = rm(layout.privacy_card);
+    let right_layout = status_card_layout(mr(right), app.rtl());
     card(p, app, right);
     icon_shield(
         p,
-        Point::new(right.x() + 26.0, right.y() + 28.0),
+        Point::new(right_layout.icon_cx, right.y() + 28.0),
         10.0,
         GREEN,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        right_layout.heading,
         &app.tr("privacy"),
-        right.x() + 46.0,
         right.y() + 33.0,
         15.0,
         t.text,
@@ -5196,15 +5574,14 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     );
     let mut ry = right.y() + 58.0;
     for line in text.wrap(&body, 13.0, card_w - 36.0) {
-        text.draw(p, &line, right.x() + 18.0, ry, 13.0, t.text_muted);
+        draw_anchor(text, p, right_layout.body, &line, ry, 13.0, t.text_muted);
         ry += 19.0;
     }
-    let btn = Rect::new(right.x() + 18.0, right.bottom() - 44.0, 168.0, 32.0);
     button(
         app,
         text,
         p,
-        btn,
+        rm(right_layout.button),
         &app.tr("privacy_settings"),
         false,
         Action::SettingsPage,
@@ -5614,6 +5991,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         String,
         Thumbnail,
         Option<usize>,
+        Option<render::Image>,
     )> = app
         .reading_list
         .search_filtered_sorted(
@@ -5633,6 +6011,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
                 i.note.clone(),
                 thumbnail_for(i),
                 i.snapshot.as_ref().map(|snap| snap.reading_minutes()),
+                i.favicon.as_ref().and_then(|fav| fav.image()),
             )
         })
         .collect();
@@ -5759,7 +6138,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
     let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 56.0 + 12.0);
     card(p, app, list);
     y += 6.0;
-    for (id, title, url, tags, is_unread, note, thumb, snap_minutes) in rows {
+    for (id, title, url, tags, is_unread, note, thumb, snap_minutes, favicon_img) in rows {
         let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 56.0);
         let mut sub = if tags.is_empty() {
             url.clone()
@@ -5789,21 +6168,31 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         // No meta column: the toggle button occupies that space
         // and already labels the read state. Row hit registers
         // first so the buttons painted over it win clicks.
-        let reserve = if snap_minutes.is_some() { 436.0 } else { 340.0 };
+        let reserve = if snap_minutes.is_some() { 600.0 } else { 340.0 };
         list_row(app, text, p, rect, &title, &sub, "", reserve);
         hit(app, rect, Action::ReadingOpen(id));
-        // Leap-18 thumbnail tile over the row icon: generated
-        // site tile (initial + host hue), dot = snapshot held.
+        // Leap-18/19 thumbnail tile over the row icon: the
+        // real captured favicon when held, else the generated
+        // site tile (initial + host hue); dot = snapshot held.
         let tile = leading_rect(rect, 7.0, rect.center().y - 17.0, 34.0, 34.0, app.rtl());
-        p.rounded_rect(tile, 9.0, hue_color(thumb.hue));
-        text.draw_center(
-            p,
-            &thumb.initial.to_string(),
-            tile.center().x,
-            tile.center().y + 6.0,
-            16.0,
-            Color::WHITE,
-        );
+        match &favicon_img {
+            Some(img) => {
+                p.rounded_rect(tile, 9.0, card_fill(app));
+                p.border(tile, 9.0, 1.0, t.border);
+                p.image_rect(img, tile.inset(4.0, 4.0, 4.0, 4.0));
+            }
+            None => {
+                p.rounded_rect(tile, 9.0, hue_color(thumb.hue));
+                text.draw_center(
+                    p,
+                    &thumb.initial.to_string(),
+                    tile.center().x,
+                    tile.center().y + 6.0,
+                    16.0,
+                    Color::WHITE,
+                );
+            }
+        }
         if thumb.has_snapshot {
             p.circle(Point::new(tile.right() - 4.0, tile.y() + 4.0), 4.0, GREEN);
             p.circle_border(
@@ -5823,6 +6212,27 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
                 &app.tr("read_offline"),
                 false,
                 Action::ReadingSnapshot(id),
+            );
+            // Leap-19: per-item snapshot export + delete.
+            let export = trailing_rect(rect, 386.0, rect.center().y - 15.0, 76.0, 30.0, app.rtl());
+            button(
+                app,
+                text,
+                p,
+                export,
+                &app.tr("export"),
+                false,
+                Action::ReadingSnapshotExport(id),
+            );
+            let delete = trailing_rect(rect, 470.0, rect.center().y - 15.0, 76.0, 30.0, app.rtl());
+            button(
+                app,
+                text,
+                p,
+                delete,
+                &app.tr("delete_snapshot"),
+                false,
+                Action::ReadingSnapshotClear(id),
             );
         }
         let edit = trailing_rect(rect, 204.0, rect.center().y - 15.0, 70.0, 30.0, app.rtl());
@@ -6027,11 +6437,13 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             13.0,
             state_color,
         );
-        if !state.is_finished() {
-            let pause_label = app.tr(if state == DownloadState::Paused {
-                "resume"
-            } else {
-                "pause"
+        if !matches!(state, DownloadState::Complete | DownloadState::Cancelled) {
+            // Leap-19: Failed rows get Retry (ranged resume
+            // when validators allow), Paused get Resume.
+            let pause_label = app.tr(match state {
+                DownloadState::Paused => "resume",
+                DownloadState::Failed => "retry",
+                _ => "pause",
             });
             let pause_btn = trailing_rect(rect, 88.0, rect.y() + 18.0, 72.0, 32.0, app.rtl());
             button(
@@ -6043,16 +6455,18 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 false,
                 Action::DownloadPauseResume(id),
             );
-            let cancel_btn = trailing_rect(rect, 12.0, rect.y() + 18.0, 68.0, 32.0, app.rtl());
-            button(
-                app,
-                text,
-                p,
-                cancel_btn,
-                &app.tr("cancel"),
-                false,
-                Action::DownloadCancel(id),
-            );
+            if !state.is_finished() {
+                let cancel_btn = trailing_rect(rect, 12.0, rect.y() + 18.0, 68.0, 32.0, app.rtl());
+                button(
+                    app,
+                    text,
+                    p,
+                    cancel_btn,
+                    &app.tr("cancel"),
+                    false,
+                    Action::DownloadCancel(id),
+                );
+            }
         }
         y += 72.0;
     }
@@ -7352,24 +7766,30 @@ fn draw_about(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 760.0);
     let rect = Rect::new(col.x(), content.y() + 48.0, col.width(), 440.0);
+    // Leap-19: mark/title stay centered; version + body are
+    // start-aligned (right in RTL) through the planner.
+    let layout = about_layout(mr(rect), app.rtl());
     card(p, app, rect);
-    draw_crab(p, rect.center().x, rect.y() + 84.0, 44.0, CRAB);
+    draw_crab(p, layout.mark_cx, rect.y() + 84.0, 44.0, CRAB);
     text.draw_center(
         p,
         "Crabby Browser",
-        rect.center().x,
+        layout.title_cx,
         rect.y() + 166.0,
         28.0,
         t.text,
     );
-    text.draw_center(
+    let version = format!(
+        "{} {}  ·  Pure Rust  ·  Own UI engine  ·  No webview",
+        app.tr("about_version"),
+        env!("CARGO_PKG_VERSION")
+    );
+    let version = text.fit(&version, 13.5, layout.body_w);
+    draw_anchor(
+        text,
         p,
-        &format!(
-            "{} {}  ·  Pure Rust  ·  Own UI engine  ·  No webview",
-            app.tr("about_version"),
-            env!("CARGO_PKG_VERSION")
-        ),
-        rect.center().x,
+        layout.version,
+        &version,
         rect.y() + 192.0,
         13.5,
         t.text_muted,
@@ -7388,7 +7808,8 @@ fn draw_about(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let mut ly = rect.y() + 232.0;
     for line in lines {
         if !line.is_empty() {
-            text.draw_center(p, line, rect.center().x, ly, 14.0, t.text_muted);
+            let fitted = text.fit(line, 14.0, layout.body_w);
+            draw_anchor(text, p, layout.body, &fitted, ly, 14.0, t.text_muted);
         }
         ly += 22.0;
     }
@@ -7870,12 +8291,15 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
     // Dim the page so the panel reads as a modal sheet; the card
     // itself is opaque in every theme, Glass included.
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 110));
-    let rect = Rect::new(
-        w - 462.0,
+    // Leap-19: sheet hugs the trailing edge (left in RTL);
+    // header/rows/chips mirror through the planner.
+    let layout = autofill_layout(
+        w,
         chrome_h() + 18.0,
-        430.0,
         (h - chrome_h() - 64.0).min(584.0),
+        app.rtl(),
     );
+    let rect = rm(layout.panel);
     p.shadow(
         rect,
         16.0,
@@ -7897,28 +8321,31 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
         Rect::new(rect.x(), rect.y() + 84.0, rect.width(), 3.0),
         CRAB,
     );
-    draw_crab(p, rect.x() + 38.0, rect.y() + 40.0, 14.0, CRAB);
-    text.draw(
+    draw_crab(p, layout.mark_cx, rect.y() + 40.0, 14.0, CRAB);
+    draw_anchor(
+        text,
         p,
+        layout.title,
         &app.tr("autofill_profile"),
-        rect.x() + 66.0,
         rect.y() + 38.0,
         19.0,
         Color::rgb(0xe8, 0xef, 0xf7),
     );
     let preview = text.fit(&app.autofill.masked_preview(), 12.5, rect.width() - 96.0);
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.preview,
         &preview,
-        rect.x() + 66.0,
         rect.y() + 60.0,
         12.5,
         Color::rgb(0xa8, 0xbd, 0xd6),
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.section,
         "FILLED ONLY WHEN YOU CONFIRM",
-        rect.x() + 28.0,
         rect.y() + 116.0,
         11.0,
         CRAB,
@@ -7965,74 +8392,92 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
         }
         // Status dot: green when a value is saved, faint otherwise.
         let saved = !values[i].trim().is_empty();
+        let row_layout = autofill_row_layout(mr(row), app.rtl());
         p.circle(
-            Point::new(row.x() + 16.0, row.center().y),
+            Point::new(row_layout.dot_cx, row.center().y),
             4.5,
             if saved { GREEN } else { t.text_faint },
         );
-        text.draw(
+        draw_anchor(
+            text,
             p,
+            row_layout.label,
             label,
-            row.x() + 32.0,
             row.center().y + 4.5,
             13.0,
             t.text_muted,
         );
         let shown = if saved { values[i] } else { "Not saved" };
         let shown = text.fit(shown, 13.5, 210.0);
-        text.draw_right(
+        draw_anchor(
+            text,
             p,
+            row_layout.value,
             &shown,
-            row.right() - 14.0,
             row.center().y + 4.5,
             13.5,
             if saved { t.text } else { t.text_faint },
         );
     }
     let never_y = rect.y() + 128.0 + 6.0 * 44.0 + 16.0;
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.section,
         "NEVER STORED OR FILLED",
-        rect.x() + 28.0,
         never_y,
         11.0,
         CRAB,
     );
     let never = ["Passwords", "One-time codes", "Payment cards"];
     for (i, label) in never.iter().enumerate() {
-        let x = rect.x() + 28.0 + i as f32 * 132.0;
-        let chip = Rect::new(x, never_y + 12.0, 124.0, 34.0);
+        let chip = rm(mirror_flow(
+            mr(rect),
+            28.0 + i as f32 * 132.0,
+            never_y + 12.0,
+            124.0,
+            34.0,
+            app.rtl(),
+        ));
         p.rounded_rect(chip, 17.0, t.control);
         p.border(chip, 17.0, 1.0, t.border);
-        icon_shield(p, Point::new(chip.x() + 18.0, chip.center().y), 7.0, CRAB);
-        let label = text.fit(label, 11.5, 88.0);
-        text.draw(
+        icon_shield(
             p,
+            Point::new(leading_icon_cx(mr(chip), 18.0, app.rtl()), chip.center().y),
+            7.0,
+            CRAB,
+        );
+        let label = text.fit(label, 11.5, 88.0);
+        draw_anchor(
+            text,
+            p,
+            text_start(mr(chip), 30.0, app.rtl()),
             &label,
-            chip.x() + 30.0,
             chip.center().y + 4.0,
             11.5,
             t.text,
         );
     }
     let note_y = never_y + 64.0;
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.section,
         "No credential vault yet, so Crabby cannot fill secrets.",
-        rect.x() + 28.0,
         note_y,
         12.5,
         t.text_muted,
     );
-    text.draw(
+    draw_anchor(
+        text,
         p,
+        layout.section,
         "Nothing is filled on plaintext http pages or hidden fields.",
-        rect.x() + 28.0,
         note_y + 19.0,
         12.5,
         t.text_muted,
     );
-    let done = trailing_rect(rect, 28.0, rect.bottom() - 56.0, 112.0, 38.0, app.rtl());
+    let done = rm(layout.done);
     button(
         app,
         text,
@@ -9237,7 +9682,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog] [--width PX] [--height PX]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff|reading-snapshot|rtl-internal|rtl-find|rtl-dialog|rtl-start|rtl-about|rtl-print|rtl-autofill|favicon|download-retry] [--width PX] [--height PX]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -9809,6 +10254,63 @@ fn apply_page(app: &mut App, page: &str) {
             // dialog (mirrored heading, fields, buttons).
             apply_page(app, "reading-edit");
             app.set_language("ar");
+        }
+
+        "rtl-start" => {
+            // Leap-19: Arabic start body (hero, tiles, cards).
+            app.navigate_input(InternalPage::Start.url());
+            app.set_language("ar");
+        }
+        "rtl-about" => {
+            app.navigate_input(InternalPage::About.url());
+            app.set_language("ar");
+        }
+        "rtl-print" => {
+            apply_page(app, "print");
+            app.set_language("ar");
+        }
+        "rtl-autofill" => {
+            apply_page(app, "autofill");
+            app.set_language("ar");
+        }
+        "favicon" => {
+            // Leap-19: reading list with a real captured
+            // favicon tile + snapshot export/delete buttons.
+            apply_page(app, "reading-meta");
+            let mut pixels = vec![0xff12_2238u32; 48 * 48];
+            for y in 12..36 {
+                for x in 12..36 {
+                    pixels[y * 48 + x] = 0xfff0_6423;
+                }
+            }
+            let png = encode_png_argb(&pixels, 48, 48);
+            if let (Some(item), Some(fav)) = (
+                app.reading_list.items().first().cloned(),
+                capture_favicon("https://www.rust-lang.org/favicon.png", &png),
+            ) {
+                app.reading_list.set_favicon(item.id, Some(fav));
+            }
+            app.status = app.tr("offline_snapshot");
+        }
+        "download-retry" => {
+            // Leap-19: downloads page with a failed row that
+            // can ranged-retry (validators + held bytes) and
+            // a paused row, exactly as Resume sees them.
+            let id = app.downloads.start_named(
+                "https://example.com/files/field-guide.pdf",
+                "field-guide.pdf",
+                Some(18_874_368),
+                now_secs(),
+            );
+            app.downloads
+                .note_response(id, Some(18_874_368), Some("\"guide-v3\""), None);
+            app.downloads.hold_paused(id, 7_340_032);
+            app.downloads.fail(
+                id,
+                "Download failed: connection reset; 7.0 MB held for retry",
+            );
+            app.navigate_input(InternalPage::Downloads.url());
+            app.status = app.tr("retry");
         }
         _ => {}
     }

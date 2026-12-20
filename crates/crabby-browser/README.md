@@ -333,10 +333,12 @@ Real today:
   deeper strings (labeled partial), pluralized tab counts,
   Arabic RTL feeding a11y Tab order, (Leap-16) mirroring
   the tab strip, toolbar, bookmarks bar, menu, omnibox and
-  status bar (`--page rtl` seed) and (Leap-18, `src/mirror.rs`)
+  status bar (`--page rtl` seed), (Leap-18, `src/mirror.rs`)
   internal-page bodies, the find bar, reader overlay and
-  dialogs (`--page rtl-internal|rtl-find|rtl-dialog` seeds;
-  page content is never mirrored), settings language picker
+  dialogs (`--page rtl-internal|rtl-find|rtl-dialog` seeds)
+  and (Leap-19) the start/about bodies and print/autofill
+  panels (`--page rtl-start|rtl-about|rtl-print|rtl-autofill`
+  seeds; page content is never mirrored), settings language picker
   persisted in the profile, `--lang` / `CRABBY_LANG` /
   `LANG` detection.
 - Internal pages: start, history, bookmarks, downloads,
@@ -466,10 +468,13 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   drop application, keyboard tab move, RTL mirror geometry;
   Leap-17 multi-select model, block/whole-group drag rules,
   tear-off plan/handoff encode-decode/import.
-- `src/mirror.rs` -- Leap-18 RTL logical-layout planner
+- `src/mirror.rs` -- Leap-18/19 RTL logical-layout planner
   (leading/trailing/flow/text anchors, row + find-bar +
-  dialog-button layouts) behind internal pages, find bar,
-  reader and dialogs.
+  dialog-button + start/about/print/autofill layouts)
+  behind internal pages, find bar, reader and dialogs.
+- `src/favicon.rs` -- Leap-19 favicon pipeline (ranked
+  link discovery, engine fetch, own ICO parser, bounded
+  PNG thumbnail storage pinned by SHA-256).
 - `src/print.rs` -- print settings, pagination, PDF writer.
 - PNG encoding for `--render` comes from `crabby-suite-ui`.
 - `src/main.rs` -- GUI shell on the engine crates.
@@ -572,18 +577,20 @@ transport layer.
   history-search queries, audit ring capped at 1,000 with a
   dropped count, tab/input caps, bookmarks store the resolved
   URL never raw input.
-- **i18n**: 185 chrome keys en/es/fr/de/ar, wiring
+- **i18n**: 189 chrome keys en/es/fr/de/ar, wiring
   print dialog, start page, history/bookmarks/downloads empty
   states and search hints, settings descriptions, common
   status strings, the reading-list page/menu, site
   permissions, the Leap-15 editor/filter labels, and the
   Leap-16 drag/save-metadata, Leap-17 selection/group-
-  drag/tear-off and Leap-18 offline-snapshot labels.
+  drag/tear-off, Leap-18 offline-snapshot and Leap-19
+  retry/snapshot-export/delete labels.
   Deeper engine/error text still falls back to English
   (labeled). Leap-16 mirrors the chrome bars for RTL
-  (strip/toolbar/bookmarks/menu/omnibox/status) and
+  (strip/toolbar/bookmarks/menu/omnibox/status),
   Leap-18 the internal-page bodies, find bar, reader and
-  dialogs (`src/mirror.rs`).
+  dialogs, and Leap-19 the start/about bodies and
+  print/autofill panels (`src/mirror.rs`).
 
 - **Reading list (Browser Leap-4 model, Leap-5 wiring)**:
   `reading_list` model — save-for-later with normalized-URL
@@ -642,13 +649,28 @@ transport layer.
   when a snapshot is held) plus a Read offline button that
   reopens the capture in the reader overlay with no fetch,
   and snapshot text joins reading search (`--page
-  reading-snapshot` seed). Leap-18 also adds the streaming
+  reading-snapshot` seed). Leap-19 adds the real favicon
+  pipeline (`src/favicon.rs`: ranked `<link rel=icon>`
+  discovery, engine binary-subresource fetch, origin
+  `/favicon.ico` fallback, own ICO container parser,
+  48px PNG thumbnail SHA-256-pinned in profile format v3;
+  reading rows and start tiles paint it, generated tile
+  is the fallback; `--page favicon` seed), standalone
+  snapshot archive export (row Export button; escaped,
+  script-free, favicon inlined), per-item snapshot
+  delete, and agent verbs `reading_snapshot` /
+  `export_reading_snapshot` / `clear_reading_snapshot`.
+  Leap-18 also adds the streaming
   download writer (`PartDownload` in `src/downloads.rs`):
   chunked `.part` append, exact-offset resume with
   206-append / 200-restart / reject-keeps verdicts,
   streaming SHA-256 verify and no-clobber publish; the GUI
-  download path writes through it (engine fetch is still
-  whole-body -- see GAPS).
+  download path writes through it. Leap-19 wires GUI
+  Pause/Resume/Retry through a real ranged request
+  (`engine::fetch_range`, cache/service-worker bypass,
+  verdict applied before append; `--page download-retry`
+  seed; fetch is still whole-body synchronous -- see
+  GAPS).
   Leap-8 adds tab-group verbs: `list_tab_groups` (read) and
   `create_tab_group` / `rename_tab_group` /
   `set_tab_group_color` / `toggle_tab_group_collapsed` /

@@ -27,7 +27,11 @@
 //! (v2; v1 files still load), refresh on re-save when new
 //! page text is known, and survive editor/import merges.
 //! The Netscape export deliberately excludes snapshot bodies
-//! (bookmark files are not article archives).
+//! (bookmark files are not article archives); Leap-19 adds a
+//! separate standalone snapshot archive export (one item or
+//! all snapshots, escaped, script-free, favicon inlined as
+//! a data URI) plus real favicon capture on the item
+//! ([`crate::favicon`], profile format v3; v1/v2 load).
 //!
 //! Wired end to end since Leap-5: shell UI
 //! (`crabby://reading-list`, menu save-for-later), profile
@@ -70,6 +74,9 @@ pub struct ReadingItem {
     /// Offline reader snapshot captured at save time
     /// (Leap-18); `None` when the page was not loaded.
     pub snapshot: Option<ReadingSnapshot>,
+    /// Real favicon captured at save time (Leap-19);
+    /// `None` keeps the generated initial/hue tile.
+    pub favicon: Option<crate::favicon::Favicon>,
 }
 
 /// Offline snapshot of a saved page's reader extraction
@@ -149,6 +156,9 @@ pub struct Thumbnail {
     /// 0..360 hue for the tile background.
     pub hue: u16,
     pub has_snapshot: bool,
+    /// A real captured favicon exists; paint it instead of
+    /// the generated initial (Leap-19).
+    pub has_favicon: bool,
 }
 
 pub fn thumbnail_for(item: &ReadingItem) -> Thumbnail {
@@ -175,6 +185,7 @@ pub fn thumbnail_for(item: &ReadingItem) -> Thumbnail {
         initial,
         hue: (hash % 360) as u16,
         has_snapshot: item.snapshot.is_some(),
+        has_favicon: item.favicon.is_some(),
     }
 }
 
@@ -473,6 +484,7 @@ impl ReadingList {
                 added_unix: now,
                 read_unix: None,
                 snapshot: None,
+                favicon: None,
             },
         );
         Some(id)
@@ -574,6 +586,54 @@ impl ReadingList {
             Some(item) => item.snapshot.take().is_some(),
             None => false,
         }
+    }
+
+    /// Attach (or clear) the real favicon captured for one
+    /// item. Returns false when the id does not exist.
+    pub fn set_favicon(&mut self, id: u64, favicon: Option<crate::favicon::Favicon>) -> bool {
+        match self.items.iter_mut().find(|i| i.id == id) {
+            Some(item) => {
+                item.favicon = favicon;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn favicon_count(&self) -> usize {
+        self.items.iter().filter(|i| i.favicon.is_some()).count()
+    }
+
+    /// Standalone HTML archive of one item's offline
+    /// snapshot (Leap-19): escaped reader paragraphs, source
+    /// link, capture metadata and the favicon inlined as a
+    /// data URI. Script-free with a deny-all CSP. `None`
+    /// when the item has no snapshot -- the Netscape export
+    /// remains the bookmark-file format and never carries
+    /// snapshot bodies.
+    pub fn export_snapshot_html(&self, id: u64) -> Option<String> {
+        let item = self.items.iter().find(|i| i.id == id)?;
+        let snap = item.snapshot.as_ref()?;
+        Some(snapshot_archive_html(
+            &item.title,
+            &snapshot_article_html(item, snap),
+        ))
+    }
+
+    /// Standalone HTML archive of every held snapshot, in
+    /// list order. Items without snapshots are excluded
+    /// (count them via [`Self::snapshot_count`]).
+    pub fn export_snapshots_html(&self) -> String {
+        let mut articles = String::new();
+        for item in &self.items {
+            if let Some(snap) = &item.snapshot {
+                articles.push_str(&snapshot_article_html(item, snap));
+            }
+        }
+        if articles.is_empty() {
+            articles.push_str("<p>No offline snapshots are saved yet.</p>\n");
+        }
+        snapshot_archive_html("Crabby Browser offline snapshots", &articles)
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
@@ -888,6 +948,7 @@ impl ReadingList {
                 added_unix: link.added.unwrap_or(now),
                 read_unix: link.read,
                 snapshot: None,
+                favicon: None,
             });
             added += 1;
         }
@@ -898,14 +959,15 @@ impl ReadingList {
         added
     }
 
-    /// Serialize to the bounded line format (v2):
-    /// `id \t added \t read|- \t url \t title \t tags,csv \t note \t snapshot|-`
+    /// Serialize to the bounded line format (v3):
+    /// `id \t added \t read|- \t url \t title \t tags,csv \t note \t snapshot|- \t favicon|-`
     /// with `\`, tab and newline escaped in text fields. The
     /// snapshot field is `captured,words,sha256:para1<RS>para2`
+    /// and the favicon field `w,h,sha256,source<RS>base64png`
     /// (record-separator joined, escaped as one field). v1
-    /// files (7 fields, no snapshot) still load.
+    /// (7 fields) and v2 (8 fields) files still load.
     pub fn serialize(&self) -> String {
-        let mut out = String::from("crabby-reading-list v2\n");
+        let mut out = String::from("crabby-reading-list v3\n");
         for item in &self.items {
             let read = item
                 .read_unix
@@ -921,8 +983,15 @@ impl ReadingList {
                 )),
                 None => "-".to_string(),
             };
+            let favicon = match &item.favicon {
+                Some(fav) => escape(&format!(
+                    "{},{},{},{}|{}",
+                    fav.width, fav.height, fav.sha256, fav.source_url, fav.png_base64
+                )),
+                None => "-".to_string(),
+            };
             out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 item.id,
                 item.added_unix,
                 read,
@@ -931,6 +1000,7 @@ impl ReadingList {
                 escape(&item.tags.join(",")),
                 escape(&item.note),
                 snapshot,
+                favicon,
             ));
         }
         out
@@ -946,7 +1016,9 @@ impl ReadingList {
         }
         let mut lines = text.lines();
         match lines.next() {
-            Some("crabby-reading-list v1") | Some("crabby-reading-list v2") => {}
+            Some("crabby-reading-list v1")
+            | Some("crabby-reading-list v2")
+            | Some("crabby-reading-list v3") => {}
             _ => return list,
         }
         let mut seen_ids = std::collections::HashSet::new();
@@ -956,7 +1028,7 @@ impl ReadingList {
                 break;
             }
             let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() != 7 && fields.len() != 8 {
+            if !(7..=9).contains(&fields.len()) {
                 continue;
             }
             let (Ok(id), Ok(added)) = (fields[0].parse::<u64>(), fields[1].parse::<u64>()) else {
@@ -991,8 +1063,15 @@ impl ReadingList {
             // Snapshot field (v2): any malformation, cap
             // breach or hash mismatch drops the snapshot,
             // never the item.
-            let snapshot = if fields.len() == 8 && fields[7] != "-" {
+            let snapshot = if fields.len() >= 8 && fields[7] != "-" {
                 parse_snapshot_field(&unescape(fields[7]))
+            } else {
+                None
+            };
+            // Favicon field (v3): malformation or hash
+            // mismatch drops the icon, never the item.
+            let favicon = if fields.len() == 9 && fields[8] != "-" {
+                parse_favicon_field(&unescape(fields[8]))
             } else {
                 None
             };
@@ -1005,10 +1084,88 @@ impl ReadingList {
                 added_unix: added,
                 read_unix,
                 snapshot,
+                favicon,
             });
         }
         list
     }
+}
+
+fn parse_favicon_field(raw: &str) -> Option<crate::favicon::Favicon> {
+    let (head, png_base64) = raw.rsplit_once('|')?;
+    let mut parts = head.splitn(4, ',');
+    let width: u32 = parts.next()?.parse().ok()?;
+    let height: u32 = parts.next()?.parse().ok()?;
+    let sha256 = parts.next()?;
+    let source_url = parts.next()?;
+    crate::favicon::Favicon::from_stored(source_url, width, height, sha256, png_base64)
+}
+
+/// Standalone snapshot archive filename for one item:
+/// slugified title, never path separators or leading dots.
+pub fn snapshot_export_filename(item: &ReadingItem) -> String {
+    let mut slug = String::new();
+    for c in item.title.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+        if slug.len() >= 60 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        format!("crabby-snapshot-{}.html", item.id)
+    } else {
+        format!("{slug}-snapshot.html")
+    }
+}
+
+fn snapshot_article_html(item: &ReadingItem, snap: &ReadingSnapshot) -> String {
+    let mut out = String::new();
+    out.push_str("<article>\n");
+    if let Some(fav) = &item.favicon {
+        out.push_str(&format!(
+            "<p><img alt=\"\" width=\"32\" height=\"32\" src=\"{}\"></p>\n",
+            html_escape(&fav.data_uri())
+        ));
+    }
+    out.push_str(&format!("<h1>{}</h1>\n", html_escape(&item.title)));
+    out.push_str(&format!(
+        "<p class=\"meta\">Source: <a href=\"{0}\">{0}</a> · captured {1} · {2} words · {3} min read · snapshot SHA-256 {4}</p>\n",
+        html_escape(&item.url),
+        snap.captured_unix,
+        snap.word_count,
+        snap.reading_minutes(),
+        html_escape(&snap.sha256),
+    ));
+    if !item.tags.is_empty() {
+        out.push_str(&format!(
+            "<p class=\"meta\">Tags: {}</p>\n",
+            html_escape(&item.tags.join(", "))
+        ));
+    }
+    if !item.note.is_empty() {
+        out.push_str(&format!(
+            "<p class=\"meta\">Note: {}</p>\n",
+            html_escape(&item.note)
+        ));
+    }
+    for para in &snap.paragraphs {
+        out.push_str(&format!("<p>{}</p>\n", html_escape(para)));
+    }
+    out.push_str("</article>\n");
+    out
+}
+
+fn snapshot_archive_html(title: &str, articles: &str) -> String {
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\">\n         <title>{}</title>\n<style>body{{font-family:Georgia,serif;max-width:44em;margin:2em auto;padding:0 1em;line-height:1.6;color:#1a1d24;background:#f7f3ec}}article{{margin-bottom:3em}}.meta{{color:#5d6b80;font-size:.9em;overflow-wrap:anywhere}}</style>\n         </head>\n<body>\n{}</body>\n</html>\n",
+        html_escape(title),
+        articles
+    )
 }
 
 fn parse_snapshot_field(raw: &str) -> Option<ReadingSnapshot> {
@@ -1473,7 +1630,7 @@ mod tests {
         assert!(list.search("volcano").is_empty());
         // Round-trip through the v2 profile format.
         let text = list.serialize();
-        assert!(text.starts_with("crabby-reading-list v2"));
+        assert!(text.starts_with("crabby-reading-list v3"));
         let back = ReadingList::deserialize(&text);
         assert_eq!(back.snapshot_for(id), list.snapshot_for(id));
         // Thumbnail tile is deterministic per host.
@@ -1542,5 +1699,51 @@ mod tests {
         assert!(back.items()[0].snapshot.is_none());
         // Export never carries the snapshot body.
         assert!(!list.export_html().contains("intertidal"));
+    }
+    #[test]
+    fn leap19_favicon_persist_and_snapshot_archive_export() {
+        let mut list = ReadingList::new();
+        let paras = vec![
+            "The <script>alert(1)</script> tide pools below the lighthouse are busy again, and every rock pool holds a small tenant that keeps its neighbours honest.".to_string(),
+            "Visitors are asked to look without lifting, because a turned rock is a roof removed and the tenants notice at once.".to_string(),
+        ];
+        let (id, _) = list
+            .save_with_metadata("https://example.com/tides", "Tide Pools!", &paras, 100)
+            .unwrap();
+        let png = crabby_suite_ui::png::encode_png_argb(&vec![0xff20_4060; 32 * 32], 32, 32);
+        let fav = crate::favicon::capture("https://example.com/favicon.png", &png).unwrap();
+        assert!(list.set_favicon(id, Some(fav.clone())));
+        assert_eq!(list.favicon_count(), 1);
+        assert!(thumbnail_for(&list.items()[0]).has_favicon);
+        // v3 round-trip keeps snapshot + favicon.
+        let text = list.serialize();
+        assert!(text.starts_with("crabby-reading-list v3"));
+        let back = ReadingList::deserialize(&text);
+        assert_eq!(back.items()[0].favicon.as_ref(), Some(&fav));
+        assert_eq!(back.snapshot_for(id), list.snapshot_for(id));
+        // Corrupt favicon field drops the icon alone.
+        let corrupt = text.replacen(&fav.sha256, &"0".repeat(64), 1);
+        let back = ReadingList::deserialize(&corrupt);
+        assert!(back.items()[0].favicon.is_none());
+        assert!(back.snapshot_for(id).is_some());
+        // Archive export: escaped, script-free, favicon inlined.
+        let html = list.export_snapshot_html(id).expect("archive");
+        assert!(html.contains("Content-Security-Policy"));
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(!html.contains("<script>alert"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("https://example.com/tides"));
+        assert_eq!(
+            snapshot_export_filename(&list.items()[0]),
+            "tide-pools-snapshot.html"
+        );
+        let all = list.export_snapshots_html();
+        assert!(all.contains("Tide Pools!"));
+        // No snapshot: no archive invented.
+        let bare = list
+            .save("https://example.org/bare", "Bare", &[], "", 101)
+            .unwrap();
+        assert!(list.export_snapshot_html(bare).is_none());
+        assert!(list.export_snapshot_html(9999).is_none());
     }
 }
