@@ -23,7 +23,13 @@ impl Chord {
             alt: false,
             shift: false,
             sup: false,
-            key: canonical_key(key),
+            // A fabricated/hostile key name mints no chord
+            // identity; constructors share parse's key grammar.
+            key: if valid_key_name(key) {
+                canonical_key(key)
+            } else {
+                String::new()
+            },
         }
     }
     pub fn alt(key: &str) -> Chord {
@@ -54,8 +60,12 @@ impl Chord {
             return Err("chord too long".into());
         }
         // Empty segments ("Ctrl++T", "+T", "Ctrl+") are
-        // malformed, not silently dropped.
-        let parts: Vec<&str> = s.split('+').map(|p| p.trim()).collect();
+        // malformed, not silently dropped; padded segments
+        // ("Ctrl + T") are a second spelling, not repaired.
+        if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("padded chord segment".into());
+        }
+        let parts: Vec<&str> = s.split('+').collect();
         if parts.iter().any(|p| p.is_empty()) {
             return Err("empty chord segment".into());
         }
@@ -78,14 +88,7 @@ impl Chord {
         if matches!(
             raw_key.to_ascii_lowercase().as_str(),
             "ctrl" | "control" | "alt" | "shift" | "super" | "win" | "meta" | "cmd" | "command"
-        ) || raw_key.len() > 24
-            || !raw_key.chars().all(|c| {
-                c.is_ascii_alphanumeric()
-                    || matches!(
-                        c,
-                        '-' | '_' | '[' | ']' | ';' | ',' | '.' | '/' | '\\' | '=' | '`' | '\''
-                    )
-            })
+        ) || !valid_key_name(raw_key)
         {
             return Err(format!("bad chord key {raw_key:?}"));
         }
@@ -115,6 +118,54 @@ impl Chord {
     }
 }
 
+/// The key grammar both constructors and parse accept: one
+/// plain character, a named key, or F1..=F24 spelled
+/// canonically. Unknown multi-letter names ("Banana",
+/// "F25", "01") fabricate a key that does not exist.
+fn valid_key_name(k: &str) -> bool {
+    if k.len() == 1 {
+        return k.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '-' | '_' | '[' | ']' | ';' | ',' | '.' | '/' | '\\' | '=' | '`' | '\''
+                )
+        });
+    }
+    let lower = k.to_ascii_lowercase();
+    if let Some(n) = lower.strip_prefix('f') {
+        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+            return !n.starts_with('0') && n.parse::<u32>().is_ok_and(|v| (1..=24).contains(&v));
+        }
+    }
+    matches!(
+        lower.as_str(),
+        "tab"
+            | "space"
+            | "enter"
+            | "return"
+            | "escape"
+            | "esc"
+            | "left"
+            | "right"
+            | "up"
+            | "down"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "printscreen"
+            | "capslock"
+            | "numlock"
+            | "scrolllock"
+            | "backspace"
+            | "delete"
+            | "insert"
+            | "pause"
+            | "menu"
+    )
+}
+
 fn canonical_key(k: &str) -> String {
     match k.trim().to_ascii_lowercase().as_str() {
         "tab" => "Tab".into(),
@@ -127,6 +178,17 @@ fn canonical_key(k: &str) -> String {
         "down" => "Down".into(),
         "home" => "Home".into(),
         "end" => "End".into(),
+        "pageup" => "PageUp".into(),
+        "pagedown" => "PageDown".into(),
+        "printscreen" => "PrintScreen".into(),
+        "capslock" => "CapsLock".into(),
+        "numlock" => "NumLock".into(),
+        "scrolllock" => "ScrollLock".into(),
+        "backspace" => "Backspace".into(),
+        "delete" => "Delete".into(),
+        "insert" => "Insert".into(),
+        "pause" => "Pause".into(),
+        "menu" => "Menu".into(),
         other if other.len() == 1 => other.to_ascii_uppercase(),
         other => {
             let mut c = other.chars();
@@ -374,5 +436,34 @@ mod tests {
             assert!(Chord::parse(bad).is_err(), "{bad:?}");
         }
         assert!(Chord::parse(&format!("Ctrl+{}", "x".repeat(100))).is_err());
+    }
+
+    #[test]
+    fn proof123_chord_no_padded_or_fabricated_keys() {
+        for bad in [
+            " Ctrl+T",
+            "Ctrl +T",
+            "Ctrl+ T",
+            "Ctrl+T ",
+            "Ctrl\t+T",
+            "Ctrl+Banana",
+            "Ctrl+F0",
+            "Ctrl+F25",
+            "Ctrl+F01",
+            "Ctrl+00",
+            "Ctrl+01",
+            "Ctrl+123",
+            "Ctrl+Ctrlx",
+            "Ctrl+PageupX",
+        ] {
+            assert!(Chord::parse(bad).is_err(), "{bad:?}");
+        }
+        // Real named/function keys canonicalize (pins).
+        assert_eq!(Chord::parse("Ctrl+PageUp").unwrap().key, "PageUp");
+        assert_eq!(Chord::parse("ctrl+pagedown").unwrap().key, "PageDown");
+        assert_eq!(Chord::parse("Ctrl+F12").unwrap().key, "F12");
+        assert_eq!(Chord::parse("Ctrl+Delete").unwrap().key, "Delete");
+        assert_eq!(Chord::new("Banana").key, "");
+        assert_eq!(Chord::new("\u{202e}").key, "");
     }
 }
