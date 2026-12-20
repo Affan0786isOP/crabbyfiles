@@ -109,7 +109,11 @@ impl<'a> FramebufferConsole<'a> {
 
     pub fn clear(&mut self) {
         for y in 0..self.height {
-            let row = &mut self.pixels[y * self.stride..y * self.stride + self.width];
+            // Whole stride, not just the visible width: stride
+            // padding is framebuffer memory, and firmware
+            // pixels left there survive into any full-stride
+            // readback.
+            let row = &mut self.pixels[y * self.stride..y * self.stride + self.stride];
             row.fill(self.bg);
         }
         self.col = 0;
@@ -170,7 +174,7 @@ impl<'a> FramebufferConsole<'a> {
         let len = (self.height - shift) * self.stride;
         self.pixels.copy_within(src..src + len, 0);
         for y in (self.height - shift)..self.height {
-            let row = &mut self.pixels[y * self.stride..y * self.stride + self.width];
+            let row = &mut self.pixels[y * self.stride..y * self.stride + self.stride];
             row.fill(self.bg);
         }
     }
@@ -685,5 +689,33 @@ mod proof34_tests {
         assert_eq!((c.col, c.row), (0, 0));
         c.write_str("X\u{7f}");
         assert_eq!((c.col, c.row), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_clear_and_scroll_erase_stride_padding() {
+        // Stride padding is framebuffer memory too: leaving
+        // firmware pixels there exposes whatever was on
+        // screen before boot to any full-stride readback.
+        let (width, height, stride) = (60usize, 27usize, 64usize);
+        let mut pixels = [0xDEAD_BEEFu32; 64 * 27];
+        {
+            let mut c =
+                FramebufferConsole::new(&mut pixels, width, height, stride, PixelFormat::Bgrx)
+                    .unwrap();
+            c.write_str("hello\n\n\n\n\nworld\n");
+        }
+        let bg = PixelFormat::Bgrx.pack(0x10, 0x14, 0x1A);
+        for y in 0..height {
+            assert!(
+                pixels[y * stride + width..y * stride + stride]
+                    .iter()
+                    .all(|&p| p == bg),
+                "row {y} padding not erased"
+            );
+        }
     }
 }

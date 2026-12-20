@@ -123,6 +123,11 @@ pub enum BuddyError {
     NoSuitableRegion,
     /// `reserve_range` overlapped a live allocation.
     ReserveOverlapsAllocation { start: u64 },
+    /// Span ends past the 52-bit physical address limit
+    /// (paging::ADDR_MASK): its frames cannot be mapped.
+    SpanBeyondPhysical { base: u64 },
+    /// `reserve_range` start+len wraps the address space.
+    ReserveRangeWraps { start: u64, len: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,10 +197,15 @@ impl<'a> BuddyFrameAllocator<'a> {
         if !base.is_multiple_of(span_bytes) {
             return Err(BuddyError::BaseMisaligned { base });
         }
-        // Span end must be representable: a span ending exactly at
-        // 2^64 would wrap every end computation to 0.
-        if base.checked_add(span_bytes).is_none() {
-            return Err(BuddyError::BaseMisaligned { base });
+        // Span end must be representable and physical: a span
+        // ending exactly at 2^64 would wrap every end
+        // computation to 0, and frames at/past 2^52 cannot be
+        // encoded in a page-table entry.
+        if base
+            .checked_add(span_bytes)
+            .is_none_or(|end| end > (1 << 52))
+        {
+            return Err(BuddyError::SpanBeyondPhysical { base });
         }
         let bits = &mut storage[..needed];
         bits.fill(0); // every node FREE, summaries empty
@@ -301,7 +311,7 @@ impl<'a> BuddyFrameAllocator<'a> {
                 let start = align_up(r.start.max(LOW_MEMORY_RESERVE_END), span_bytes);
                 if start
                     .checked_add(span_bytes)
-                    .is_some_and(|end| end <= r.end())
+                    .is_some_and(|end| end <= r.end() && end <= (1 << 52))
                 {
                     best = Some(best.map_or(start, |b| b.min(start)));
                 }
@@ -604,9 +614,16 @@ impl<'a> BuddyFrameAllocator<'a> {
         if len == 0 {
             return Ok(());
         }
+        // A wrapping range is refused, not saturated into
+        // reserving to the span end (or succeeding as a no-op
+        // outside it): the caller believes specific frames are
+        // protected.
+        let Some(range_end) = start.checked_add(len) else {
+            return Err(BuddyError::ReserveRangeWraps { start, len });
+        };
         let span_end = self.base + (PAGE_SIZE << self.order);
         let lo = start.max(self.base);
-        let hi = start.saturating_add(len).min(span_end);
+        let hi = range_end.min(span_end);
         if lo >= hi {
             return Ok(());
         }
@@ -1293,5 +1310,34 @@ mod proof30b_tests {
             "span inside low-memory reserve accepted"
         );
         assert!(BuddyFrameAllocator::new(&mut buf, LOW_MEMORY_RESERVE_END, 0).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_span_beyond_physical_limit_refused() {
+        // Frames at/past 2^52 are not physical addresses the
+        // paging code can encode (paging::ADDR_MASK).
+        let mut storage = [0u64; 64];
+        assert!(BuddyFrameAllocator::new(&mut storage, 1 << 52, 0).is_err());
+        let mut storage = [0u64; 64];
+        assert!(BuddyFrameAllocator::new(&mut storage, (1 << 52) - PAGE_SIZE, 1).is_err());
+        let mut storage = [0u64; 64];
+        assert!(BuddyFrameAllocator::new(&mut storage, (1 << 52) - PAGE_SIZE, 0).is_ok());
+    }
+    #[test]
+    fn proof89_reserve_range_wrapping_refused() {
+        // A wrapping reserve length must not silently reserve
+        // the whole span (saturating end) or report success
+        // for a range outside the span: the caller believes
+        // specific frames are protected.
+        let mut storage = [0u64; 64];
+        let mut a = BuddyFrameAllocator::new(&mut storage, 0x10_0000, 2).unwrap();
+        assert!(a.reserve_range(0x10_0000, u64::MAX).is_err());
+        assert!(a.reserve_range(u64::MAX - 4095, 8192).is_err());
+        // Nothing was reserved by the refused calls.
+        assert_eq!(a.allocate(2), Some(0x10_0000));
     }
 }

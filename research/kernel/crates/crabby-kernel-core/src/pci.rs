@@ -22,8 +22,10 @@ impl PciId {
     /// (revision|prog_if|subclass|class).
     pub fn from_config_dwords(d0: u32, d8: u32) -> Option<Self> {
         let vendor = (d0 & 0xFFFF) as u16;
-        if vendor == 0xFFFF || vendor == 0 {
-            return None; // no device present (0 is not a vendor)
+        if vendor == 0xFFFF || vendor == 0 || (d0 >> 16) == 0xFFFF {
+            // No device present (0 is not a vendor; device id
+            // 0xFFFF is the absent-device readback too).
+            return None;
         }
         Some(PciId {
             vendor,
@@ -2926,5 +2928,18 @@ mod proof28_tests {
         assert!(!e.masked);
         // A masked placeholder may still carry anything.
         assert!(decode_msix_entry(&[0, 0, 0x40, 1]).is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_absent_device_id_ffff_is_no_device() {
+        // Device id 0xFFFF is the absent-device readback,
+        // like vendor 0xFFFF: a config read returning it is
+        // not a present device to bind a driver to.
+        assert!(PciId::from_config_dwords(0xFFFF_8086, 0x0600_0000).is_none());
+        assert!(PciId::from_config_dwords(0x1234_8086, 0x0600_0000).is_some());
     }
 }

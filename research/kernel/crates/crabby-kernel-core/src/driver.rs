@@ -229,7 +229,7 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
         let bus_shape_ok = match d.bus {
             Bus::Pci => {
                 d.named_id.is_empty()
-                    && matches!(d.pci_id, Some(id) if id.vendor != 0 && id.vendor != 0xFFFF)
+                    && matches!(d.pci_id, Some(id) if id.vendor != 0 && id.vendor != 0xFFFF && id.device != 0xFFFF)
                     && matches!(d.pci_address, Some(a) if a.device < 32 && a.function < 8)
             }
             Bus::Acpi | Bus::Platform => {
@@ -1098,5 +1098,29 @@ mod proof34_tests {
             Err(RegistryError::DuplicateDevice)
         );
         r.register_device(pci_device(4, "nic-04")).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_register_device_absent_device_id_refused() {
+        let mut r = Registry::<2, 2>::new();
+        let d = DeviceDescriptor {
+            bus: Bus::Pci,
+            pci_id: Some(PciId {
+                vendor: 0x8086,
+                device: 0xFFFF,
+                class: 0x06,
+                subclass: 0,
+                prog_if: 0,
+                revision: 0,
+            }),
+            pci_address: Some(PciAddress::new(0, 0, 0, 0)),
+            named_id: "",
+            label: "0000:00:00.0",
+        };
+        assert_eq!(r.register_device(d), Err(RegistryError::InvalidDescriptor));
     }
 }
