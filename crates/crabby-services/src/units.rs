@@ -147,14 +147,24 @@ pub fn validate_instance(instance: &str) -> Result<(), String> {
     if instance.contains("..")
         || !instance
             .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        || !instance
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !instance
+            .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '\\'))
     {
         return Err(format!("refusing suspicious instance name {instance:?}"));
     }
     // The %I form is the \xHH-decoded instance: escapes must not
     // smuggle whitespace, '=', '/', quotes or other metacharacters
-    // past the check above into generated unit text.
-    let unescaped = unescape_instance(instance);
+    // past the check above into generated unit text. Check the
+    // raw decoded form: sanitising first would silently delete
+    // a decoded NUL/control and bless the remainder.
+    let unescaped = unescape_instance_raw(instance);
     if unescaped.is_empty()
         || unescaped.contains("..")
         || !unescaped
@@ -166,6 +176,29 @@ pub fn validate_instance(instance: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Raw `\xHH` decoding without sanitising (validation use).
+fn unescape_instance_raw(instance: &str) -> String {
+    let b = instance.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1] == b'x'
+            && (b[i + 2] as char).is_ascii_hexdigit()
+            && (b[i + 3] as char).is_ascii_hexdigit()
+        {
+            let v = u8::from_str_radix(&instance[i + 2..i + 4], 16).unwrap_or(b'?');
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Decode systemd `\xHH` escapes in an instance name (`%I` semantics).
@@ -610,7 +643,9 @@ pub fn parse_timespan_us(text: &str) -> Option<u128> {
         total = total.checked_add(value.checked_mul(mult)?)?;
         any = true;
     }
-    any.then_some(total)
+    // u128::MAX is the infinity sentinel; a finite span that
+    // lands exactly on it must not read back as infinity.
+    any.then_some(total).filter(|t| *t != u128::MAX)
 }
 
 pub fn format_timespan_us(us: u128) -> String {
@@ -977,12 +1012,21 @@ pub struct JournalEntry {
     pub message: String,
 }
 
-/// Top-level members of one journal JSON object: (key, string-or-bare
-/// value; `None` for a nested object/array value). Nested fields are
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JournalValue {
+    Str(String),
+    Bare(String),
+    Nested,
+}
+
+/// Top-level members of one journal JSON object. Nested fields are
 /// never promoted to top level, and a duplicate top-level key makes
 /// the whole line untrustworthy (`None`) instead of first-wins, so a
 /// spoofed duplicate MESSAGE/PRIORITY cannot hide the real field.
-fn journal_top_level(line: &str) -> Option<Vec<(String, Option<String>)>> {
+/// String values are strict JSON strings: invalid escapes, lone
+/// surrogates and raw control characters reject the line instead
+/// of being silently repaired into a plausible message.
+fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
     let bytes = line.as_bytes();
     let mut pos = 0usize;
     let ws = |pos: &mut usize| {
@@ -1006,23 +1050,45 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, Option<String>)>> {
                     let e = chars.next()?;
                     consumed += e.len_utf8();
                     match e {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
                         'n' => out.push('\n'),
                         't' => out.push('\t'),
                         'r' => out.push('\r'),
                         'u' => {
                             let hex: String = chars.by_ref().take(4).collect();
-                            if hex.len() != 4 {
+                            if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                                 return None;
                             }
                             consumed += 4;
-                            match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                                Some(c) => out.push(c),
-                                None => out.push('\u{fffd}'),
+                            let v = u32::from_str_radix(&hex, 16).ok()?;
+                            if (0xd800..0xdc00).contains(&v) {
+                                // High surrogate: only a following
+                                // \uDC00-\uDFFF completes it.
+                                let rest: String = chars.by_ref().take(6).collect();
+                                consumed += rest.len();
+                                let low = rest
+                                    .strip_prefix("\\u")
+                                    .filter(|h| {
+                                        h.len() == 4 && h.bytes().all(|b| b.is_ascii_hexdigit())
+                                    })
+                                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                    .filter(|l| (0xdc00..0xe000).contains(l))?;
+                                let c = 0x1_0000 + ((v - 0xd800) << 10) + (low - 0xdc00);
+                                out.push(char::from_u32(c)?);
+                            } else if (0xdc00..0xe000).contains(&v) {
+                                return None; // lone low surrogate
+                            } else {
+                                out.push(char::from_u32(v)?);
                             }
                         }
-                        other => out.push(other),
+                        _ => return None,
                     }
                 }
+                c if (c as u32) < 0x20 => return None,
                 c => out.push(c),
             }
             if out.len() > 8192 {
@@ -1038,7 +1104,7 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, Option<String>)>> {
         return None;
     }
     pos += 1;
-    let mut fields: Vec<(String, Option<String>)> = Vec::new();
+    let mut fields: Vec<(String, JournalValue)> = Vec::new();
     loop {
         ws(&mut pos);
         if bytes.get(pos) == Some(&b'}') {
@@ -1056,7 +1122,7 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, Option<String>)>> {
         pos += 1;
         ws(&mut pos);
         let value = match bytes.get(pos) {
-            Some(b'"') => Some(parse_string(line, &mut pos)?),
+            Some(b'"') => JournalValue::Str(parse_string(line, &mut pos)?),
             Some(b'{') | Some(b'[') => {
                 // Skip the nested value, respecting strings.
                 let mut depth = 0i32;
@@ -1082,7 +1148,7 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, Option<String>)>> {
                 if depth != 0 {
                     return None;
                 }
-                None
+                JournalValue::Nested
             }
             Some(_) => {
                 let start = pos;
@@ -1095,7 +1161,7 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, Option<String>)>> {
                 if start == pos {
                     return None;
                 }
-                Some(line[start..pos].to_string())
+                JournalValue::Bare(line[start..pos].to_string())
             }
             None => return None,
         };
@@ -1129,23 +1195,36 @@ pub fn parse_journal_json(text: &str) -> Vec<JournalEntry> {
         let Some(fields) = journal_top_level(line) else {
             continue;
         };
-        let field = |key: &str| {
-            fields
-                .iter()
-                .find(|(k, _)| k == key)
-                .and_then(|(_, v)| v.clone())
-        };
-        let Some(message) = field("MESSAGE") else {
+        // journalctl emits these fields as JSON strings. A bare or
+        // nested value is malformed evidence: MESSAGE/PRIORITY in
+        // that shape reject the line (never downgrade an err to
+        // info), and a malformed _SYSTEMD_UNIT must not fall back
+        // to a spoofed UNIT.
+        let field = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        let Some(JournalValue::Str(message)) = field("MESSAGE") else {
             continue;
         };
-        let epoch_us = field("__REALTIME_TIMESTAMP").and_then(|v| v.parse::<i64>().ok());
-        let priority = field("PRIORITY")
-            .and_then(|v| v.parse::<u8>().ok())
-            .filter(|p| *p <= 7)
-            .unwrap_or(6);
-        let unit = field("_SYSTEMD_UNIT")
-            .or_else(|| field("UNIT"))
-            .unwrap_or_default();
+        let message = message.clone();
+        let epoch_us = match field("__REALTIME_TIMESTAMP") {
+            Some(JournalValue::Str(v)) => {
+                crate::parse_canonical_u64(v).and_then(|us| i64::try_from(us).ok())
+            }
+            _ => None,
+        };
+        let priority = match field("PRIORITY") {
+            None => 6,
+            Some(JournalValue::Str(v)) => match crate::parse_canonical_u64(v) {
+                Some(p) if p <= 7 => p as u8,
+                // Canonical but out of range folds to info, as before.
+                Some(_) => 6,
+                None => continue,
+            },
+            Some(_) => continue,
+        };
+        let unit = match field("_SYSTEMD_UNIT").or_else(|| field("UNIT")) {
+            Some(JournalValue::Str(u)) => u.clone(),
+            _ => String::new(),
+        };
         out.push(JournalEntry {
             epoch_us,
             unit: sanitize_text(&unit, 255),
@@ -1492,5 +1571,77 @@ mod proof23_tests {
         assert_eq!(e[0].priority, 3);
         let only_nested = "{\"x\":{\"MESSAGE\":\"fake\"}}";
         assert!(parse_journal_json(only_nested).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_journal_malformed_not_downgraded_or_spoofed() {
+        // Invalid JSON escape / raw control in a string: line skipped.
+        assert!(parse_journal_json(r#"{"MESSAGE":"bad \x escape"}"#).is_empty());
+        assert!(parse_journal_json("{\"MESSAGE\":\"bad\u{1}ctl\"}").is_empty());
+        // Bare (non-string) MESSAGE is not journal evidence.
+        assert!(parse_journal_json(r#"{"MESSAGE":123}"#).is_empty());
+        assert!(parse_journal_json(r#"{"MESSAGE":true}"#).is_empty());
+        // Malformed priority must not silently become info (6).
+        assert!(parse_journal_json(r#"{"MESSAGE":"x","PRIORITY":"03"}"#).is_empty());
+        assert!(parse_journal_json(r#"{"MESSAGE":"x","PRIORITY":3}"#).is_empty());
+        assert!(parse_journal_json(r#"{"MESSAGE":"x","PRIORITY":"+3"}"#).is_empty());
+        let ok = parse_journal_json(r#"{"MESSAGE":"x","PRIORITY":"3"}"#);
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].priority, 3);
+        // Non-canonical / negative timestamps are unknown, not epoch 0.
+        for ts in ["+123", "-5", "0123"] {
+            let e = parse_journal_json(&format!(
+                r#"{{"MESSAGE":"x","__REALTIME_TIMESTAMP":"{ts}"}}"#
+            ));
+            assert_eq!(e.len(), 1, "{ts}");
+            assert_eq!(e[0].epoch_us, None, "{ts}");
+        }
+        // A nested _SYSTEMD_UNIT must not fall back to a spoofed UNIT.
+        let e =
+            parse_journal_json(r#"{"MESSAGE":"x","_SYSTEMD_UNIT":{"a":1},"UNIT":"evil.service"}"#);
+        assert_eq!(e[0].unit, "");
+        // Valid surrogate pair decodes to the real character.
+        let e = parse_journal_json(r#"{"MESSAGE":"hi \ud83d\ude00"}"#);
+        assert_eq!(e[0].message, "hi \u{1f600}");
+        // Lone surrogate is malformed JSON text for our purposes.
+        assert!(parse_journal_json(r#"{"MESSAGE":"hi \ud83d x"}"#).is_empty());
+    }
+
+    #[test]
+    fn proof49_timespan_infinity_sentinel_not_a_finite_value() {
+        assert_eq!(parse_timespan_us("infinity"), Some(u128::MAX));
+        assert_eq!(
+            parse_timespan_us("340282366920938463463374607431768211455us"),
+            None
+        );
+        assert_eq!(
+            parse_timespan_us("340282366920938463463374607431768211454us"),
+            Some(u128::MAX - 1)
+        );
+        assert_eq!(parse_timespan_us("1h 30min"), Some(5_400_000_000));
+    }
+
+    #[test]
+    fn proof49_validate_instance_edges() {
+        for bad in [
+            ".",
+            "-",
+            ":",
+            ".hidden",
+            "trailing.",
+            "a\\x00b",
+            "a\\x07b",
+            "_",
+        ] {
+            assert!(validate_instance(bad).is_err(), "{bad:?}");
+        }
+        for good in ["tty1", "a-b_c:1", "queue1"] {
+            assert!(validate_instance(good).is_ok(), "{good:?}");
+        }
     }
 }
