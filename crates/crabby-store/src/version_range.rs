@@ -343,7 +343,12 @@ fn make_version(parts: [u64; 3], prerelease: Vec<String>) -> Version {
 /// `1.2.3-beta.1`. Returns (parts, specified count, prerelease);
 /// unspecified/wildcard parts are 0.
 fn parse_partial(text: &str) -> Option<([u64; 3], usize, Vec<String>)> {
-    let text = text.trim().trim_start_matches('v');
+    let text = text.trim();
+    // One optional leading v, never a run of them.
+    let text = text.strip_prefix('v').unwrap_or(text);
+    if text.starts_with('v') {
+        return None;
+    }
     if text.is_empty() || text.len() > 64 {
         return None;
     }
@@ -353,12 +358,19 @@ fn parse_partial(text: &str) -> Option<([u64; 3], usize, Vec<String>)> {
     };
     let mut parts = [0u64; 3];
     let mut specified = 0usize;
+    let mut wildcard = false;
     for (i, piece) in core.split('.').enumerate() {
         if i >= 3 {
             return None;
         }
         if matches!(piece, "x" | "X" | "*") {
-            break;
+            wildcard = true;
+            continue;
+        }
+        if wildcard {
+            // "1.x.999": a numeric part after a wildcard is
+            // not silently truncated away.
+            return None;
         }
         if piece.is_empty()
             || !piece.bytes().all(|b| b.is_ascii_digit())
@@ -384,7 +396,11 @@ fn parse_partial(text: &str) -> Option<([u64; 3], usize, Vec<String>)> {
             }
             let ids: Vec<String> = p.split('.').map(|s| s.to_string()).collect();
             if ids.iter().any(|id| {
-                id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                id.is_empty()
+                    || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    || (id.len() > 1
+                        && id.starts_with('0')
+                        && id.bytes().all(|b| b.is_ascii_digit()))
             }) {
                 return None;
             }
@@ -569,14 +585,24 @@ impl VersionRange {
                     });
                 }
             } else {
-                for token in alt.split(|c: char| c.is_whitespace() || c == ',') {
-                    if token.is_empty() {
-                        continue;
-                    }
-                    comparators.extend(parse_comparator(token)?);
-                    if comparators.len() > MAX_RANGE_COMPARATORS {
+                // Commas separate comparators; an empty segment
+                // ("," / ",," / trailing comma) is malformed,
+                // not the any-range.
+                for segment in alt.split(',') {
+                    if segment.trim().is_empty() {
                         return None;
                     }
+                    for token in segment.split_whitespace() {
+                        comparators.extend(parse_comparator(token)?);
+                        if comparators.len() > MAX_RANGE_COMPARATORS {
+                            return None;
+                        }
+                    }
+                }
+                if comparators.is_empty()
+                    && !matches!(alt, "*" | "x" | "X" | "^*" | "~*" | "^x" | "~x")
+                {
+                    return None;
                 }
             }
             alternatives.push(RangeSet::parsed(comparators));
@@ -1319,12 +1345,31 @@ pub fn plan_optional(
         // Conflict gate: a non-required app conflicting with
         // anything already included or installed is skipped;
         // a required conflict blocks.
-        let conflicts: Vec<String> = offered_map
+        let mut conflicts: Vec<String> = offered_map
             .get(want.app.as_str())
             .map(|o| o.conflicts_with.clone())
             .unwrap_or_default();
+        // Conflicts are symmetric: an already-included,
+        // visiting, or installed app that declares a conflict
+        // with this one blocks/skips it too, whatever the
+        // request order. Self-conflict is a conflict.
+        for other in included
+            .keys()
+            .map(String::as_str)
+            .chain(visiting.iter().map(String::as_str))
+            .chain(installed_map.keys().copied())
+        {
+            if offered_map
+                .get(other)
+                .is_some_and(|o| o.conflicts_with.iter().any(|c| c == &want.app))
+                && !conflicts.iter().any(|c| c == other)
+            {
+                conflicts.push(other.to_string());
+            }
+        }
         for other in &conflicts {
-            if included.contains_key(other)
+            if other == &want.app
+                || included.contains_key(other)
                 || visiting.contains(other)
                 || installed_map.contains_key(other.as_str())
             {
@@ -1640,6 +1685,37 @@ mod tests {
             &[],
             &OptionalPolicy::new(),
         );
+        assert!(!plan.can_proceed(), "{}", plan.summary());
+    }
+
+    #[test]
+    fn proof51_range_syntax_and_conflicts_are_not_false_ready() {
+        // Comma-only is not `*`; trailing components after a
+        // wildcard are not silently truncated.
+        assert!(VersionRange::parse(",").is_none());
+        assert!(VersionRange::parse(",,").is_none());
+        assert!(VersionRange::parse(">=1.0.0,").is_none());
+        assert!(VersionRange::parse("1.x.999").is_none());
+        assert!(VersionRange::parse("1.2.x.4").is_none());
+        assert!(VersionRange::parse("vvv1.2.3").is_none());
+        // Conflicts are symmetric and self-conflict blocks,
+        // regardless of request order.
+        let mut a = offer("a", "1.0.0", 10);
+        a.conflicts_with = vec!["b".into()];
+        let offered = vec![a, offer("b", "1.0.0", 10)];
+        for requested in [["a", "b"], ["b", "a"]] {
+            let plan = plan_optional(
+                &requested.map(String::from),
+                &[],
+                &offered,
+                &[],
+                &OptionalPolicy::new(),
+            );
+            assert!(!plan.can_proceed(), "{requested:?}: {}", plan.summary());
+        }
+        let mut selfish = offer("a", "1.0.0", 10);
+        selfish.conflicts_with = vec!["a".into()];
+        let plan = plan_optional(&["a".into()], &[], &[selfish], &[], &OptionalPolicy::new());
         assert!(!plan.can_proceed(), "{}", plan.summary());
     }
 
