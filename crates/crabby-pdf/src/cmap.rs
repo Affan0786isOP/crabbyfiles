@@ -145,6 +145,14 @@ impl ToUnicode {
                                 && i + len <= bytes.len()
                                 && self.in_codespace(len as u8, code_value(&bytes[i..i + len]))
                         })
+                        // A code in a codespace gap is still
+                        // one glyph of the longest declared
+                        // length, not one replacement per byte.
+                        .or_else(|| {
+                            self.code_lengths.iter().copied().find(|&len| {
+                                len > 0 && i + len as usize <= bytes.len()
+                            })
+                        })
                         .unwrap_or(1);
                     out.push('\u{fffd}');
                     i += step as usize;
@@ -157,11 +165,23 @@ impl ToUnicode {
     fn in_codespace(&self, len: u8, code: u32) -> bool {
         // No declared codespace: any code of a mapped length is
         // plausible (some producers omit the section).
-        self.codespaces.is_empty()
-            || self
-                .codespaces
-                .iter()
-                .any(|&(l, lo, hi)| l == len && (lo..=hi).contains(&code))
+        if self.codespaces.is_empty() {
+            return true;
+        }
+        // Ranges are merged and sorted by (len, lo) at parse
+        // time (from_single_byte holds one range), so binary
+        // search instead of scanning up to MAX_CODESPACES
+        // ranges per glyph per code length.
+        let idx = self
+            .codespaces
+            .partition_point(|&(l, lo, _)| (l, lo) <= (len, code));
+        match idx.checked_sub(1) {
+            Some(i) => {
+                let (l, lo, hi) = self.codespaces[i];
+                l == len && (lo..=hi).contains(&code)
+            }
+            None => false,
+        }
     }
 
     fn insert(&mut self, src: &[u8], dst_units: &[u16]) {
@@ -766,5 +786,32 @@ mod proof5_tests {
         data.push_str("endbfrange");
         let cmap = parse_cmap(data.as_bytes());
         assert_eq!(cmap.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_many_codespaces_decode_boundaries() {
+        // 512 disjoint 2-byte codespaces with one mapping
+        // each; decode must respect every range boundary.
+        let mut cmap_text = String::from("512 begincodespacerange\n");
+        for i in 0..512u32 {
+            cmap_text.push_str(&format!("<{:04X}> <{:04X}>\n", i * 16, i * 16 + 7));
+        }
+        cmap_text.push_str("endcodespacerange\n512 beginbfchar\n");
+        for i in 0..512u32 {
+            cmap_text.push_str(&format!("<{:04X}> <{:04X}>\n", i * 16, 0x41 + (i % 26)));
+        }
+        cmap_text.push_str("endbfchar\n");
+        let cmap = parse_cmap(cmap_text.as_bytes());
+        // First code of range 300 maps; a code in the gap
+        // after it is one replacement char.
+        let hit = (300u32 * 16).to_be_bytes();
+        assert_eq!(cmap.decode(&hit[2..]), "O"); // 0x41 + (300 % 26)
+        let gap = (300u32 * 16 + 8).to_be_bytes();
+        assert_eq!(cmap.decode(&gap[2..]), "\u{fffd}");
     }
 }
