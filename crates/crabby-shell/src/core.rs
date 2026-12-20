@@ -479,11 +479,14 @@ fn unescape_field(s: &str) -> String {
             // arbitrary %XX would let a planted file inject NUL /
             // control / Latin-1 mojibake into ids and summaries
             // the human is asked to approve.
-            let decoded = match &s[i + 1..i + 3] {
-                "25" => Some('%'),
-                "09" => Some('\t'),
-                "0A" | "0a" => Some('\n'),
-                "0D" | "0d" => Some('\r'),
+            // Match on bytes: slicing `s[i+1..i+3]` panics when
+            // the bytes after `%` end inside a multi-byte char
+            // (e.g. "%a\u{e9}" in a planted layout file).
+            let decoded = match &bytes[i + 1..i + 3] {
+                b"25" => Some('%'),
+                b"09" => Some('\t'),
+                b"0A" | b"0a" => Some('\n'),
+                b"0D" | b"0d" => Some('\r'),
                 _ => None,
             };
             if let Some(c) = decoded {
@@ -3128,5 +3131,18 @@ mod leap3_tests {
         h.record("crabby-mail", 200);
         h.clear();
         assert!(h.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn unescape_percent_before_multibyte_never_panics() {
+        // "%a\u{e9}": the two bytes after % end inside the
+        // multi-byte char; slicing there panicked.
+        assert_eq!(unescape_field("%a\u{e9}"), "%a\u{e9}");
+        assert_eq!(unescape_field("%2\u{e9}x"), "%2\u{e9}x");
+        assert_eq!(unescape_field("a%09b%25c"), "a\tb%c");
     }
 }

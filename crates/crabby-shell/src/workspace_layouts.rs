@@ -1520,22 +1520,32 @@ fn esc(s: &str) -> String {
 }
 
 fn unesc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    // Decode percent-escapes as BYTES, then interpret the
+    // whole result as UTF-8: pushing each byte as a `char`
+    // turned `%C3%A9` into mojibake, and slicing
+    // `s[i + 1..i + 3]` panicked when the bytes after `%`
+    // ended inside a multi-byte char ("%a\u{e9}").
     let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            // Both bytes are ASCII hex, so the slice is on
+            // char boundaries.
             if let Ok(n) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(n as char);
+                out.push(n);
                 i += 3;
                 continue;
             }
         }
-        let len = s[i..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&s[i..i + len]);
-        i += len;
+        out.push(bytes[i]);
+        i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn bool_str(b: bool) -> &'static str {
@@ -2520,5 +2530,16 @@ mod tests {
         std::fs::write(&path, "garbage").unwrap();
         assert!(LayoutStore::load_from_path(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn unesc_percent_before_multibyte_never_panics_and_decodes_utf8() {
+        assert_eq!(unesc("%a\u{e9}"), "%a\u{e9}");
+        // Percent-escaped UTF-8 decodes to one char, not mojibake.
+        assert_eq!(unesc("caf%C3%A9"), "caf\u{e9}");
     }
 }

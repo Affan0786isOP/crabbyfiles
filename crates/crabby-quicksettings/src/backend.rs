@@ -345,7 +345,9 @@ pub fn argv_chain_for_change(change: &Change) -> Vec<Vec<String>> {
         Change::Slider(Slider::Brightness, v) => vec![vec![
             "brightnessctl".into(),
             "set".into(),
-            format!("{}%", v.min(&100)),
+            // Same 5% floor as argv_for_change: chain head
+            // must agree with the plan, never 0% (black panel).
+            format!("{}%", v.clamp(&5, &100)),
         ]],
         Change::Muted(m) => vec![
             argv(&[
@@ -1247,5 +1249,19 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn brightness_chain_head_has_floor() {
+        let chain = argv_chain_for_change(&Change::Slider(Slider::Brightness, 0));
+        assert_eq!(chain[0].last().map(String::as_str), Some("5%"));
+        assert_eq!(
+            chain[0],
+            argv_for_change(&Change::Slider(Slider::Brightness, 0)).unwrap()
+        );
     }
 }

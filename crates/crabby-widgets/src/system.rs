@@ -30,17 +30,23 @@ pub struct CpuTimes {
 
 impl CpuTimes {
     pub fn total(&self) -> u64 {
-        self.user
-            + self.nice
-            + self.system
-            + self.idle
-            + self.iowait
-            + self.irq
-            + self.softirq
-            + self.steal
+        // Saturating: hostile counters near u64::MAX must
+        // not panic (debug) or wrap (release).
+        [
+            self.user,
+            self.nice,
+            self.system,
+            self.idle,
+            self.iowait,
+            self.irq,
+            self.softirq,
+            self.steal,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add)
     }
     pub fn idle_all(&self) -> u64 {
-        self.idle + self.iowait
+        self.idle.saturating_add(self.iowait)
     }
 }
 
@@ -51,7 +57,13 @@ pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
         if parts.next() != Some("cpu") {
             continue;
         }
-        let nums: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
+        // Strict positional parse: a malformed field must
+        // not be skipped, shifting later counters into the
+        // wrong slots.
+        let mut nums: Vec<u64> = Vec::new();
+        for p in parts {
+            nums.push(p.parse().ok()?);
+        }
         if nums.len() < 8 {
             return None;
         }
@@ -138,12 +150,17 @@ pub fn parse_loadavg(text: &str) -> Option<(f32, f32, f32)> {
     let a: f32 = parts.next()?.parse().ok()?;
     let b: f32 = parts.next()?.parse().ok()?;
     let c: f32 = parts.next()?.parse().ok()?;
-    Some((a, b, c))
+    // NaN/inf/negative load is corrupt, not a reading.
+    [a, b, c]
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.0)
+        .then_some((a, b, c))
 }
 
 /// Uptime seconds (first field of `/proc/uptime`).
 pub fn parse_uptime(text: &str) -> Option<f64> {
-    text.split_whitespace().next()?.parse().ok()
+    let v: f64 = text.split_whitespace().next()?.parse().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,11 +184,19 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
         if name.is_empty() || name.contains(char::is_whitespace) {
             continue;
         }
-        let nums: Vec<u64> = rest
-            .split_whitespace()
-            .filter_map(|p| p.parse().ok())
-            .collect();
-        if nums.len() < 16 {
+        // Strict positional parse (see parse_cpu_times).
+        let mut nums: Vec<u64> = Vec::new();
+        let mut malformed = false;
+        for p in rest.split_whitespace() {
+            match p.parse() {
+                Ok(n) => nums.push(n),
+                Err(_) => {
+                    malformed = true;
+                    break;
+                }
+            }
+        }
+        if malformed || nums.len() < 16 {
             continue;
         }
         out.push(NetInterface {
@@ -196,7 +221,7 @@ pub fn primary_interface(ifaces: &[NetInterface]) -> Option<&NetInterface> {
     ifaces
         .iter()
         .filter(|i| !i.is_loopback())
-        .max_by_key(|i| i.rx_bytes + i.tx_bytes)
+        .max_by_key(|i| i.rx_bytes.saturating_add(i.tx_bytes))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -430,5 +455,31 @@ Inter-|   Receive                                                |  Transmit
         assert!(snap.load.is_some());
         assert!(snap.uptime_secs.is_some());
         assert!(!snap.interfaces.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn hostile_proc_fixtures_never_panic_or_shift() {
+        let max = CpuTimes {
+            user: u64::MAX,
+            nice: 1,
+            system: 1,
+            idle: u64::MAX,
+            iowait: 1,
+            irq: 0,
+            softirq: 0,
+            steal: 0,
+        };
+        assert_eq!(max.total(), u64::MAX);
+        assert_eq!(max.idle_all(), u64::MAX);
+        assert!(parse_cpu_times("cpu 1 garbage 2 3 4 5 6 7 8\n").is_none());
+        assert!(parse_loadavg("nan inf -1 1/2 3").is_none());
+        assert!(parse_uptime("inf 1").is_none());
+        assert!(parse_uptime("-5 1").is_none());
+        let dev = "  eth0: 1 garbage 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n";
+        assert!(parse_net_dev(dev).is_empty());
     }
 }

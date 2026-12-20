@@ -61,7 +61,15 @@ fn unesc(s: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            // Both bytes ASCII hex => slice is on char
+            // boundaries. Without the guard, "%a\u{e9}"
+            // sliced inside the multi-byte char and panicked
+            // despite the comment above.
             if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                 out.push(v);
                 i += 3;
@@ -852,5 +860,16 @@ mod tests {
             let q = first.app.chars().take(2).collect::<String>();
             assert!(alt_tab_filter(&wm, &q).contains(&first.id));
         }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn unesc_percent_before_multibyte_never_panics() {
+        assert_eq!(unesc("%a\u{e9}"), "%a\u{e9}");
+        assert_eq!(unesc("caf%C3%A9"), "caf\u{e9}");
+        assert_eq!(unesc("%25%09"), "%\t");
     }
 }

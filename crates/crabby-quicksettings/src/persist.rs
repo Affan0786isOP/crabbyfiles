@@ -198,11 +198,16 @@ pub fn deserialize_with_tray_pins(
     let mut repairs = Vec::new();
     let mut saw_header = false;
     let mut seen: Vec<String> = Vec::new();
-    let mut note_duplicate = |key: &str, repairs: &mut Vec<String>| {
+    // First value wins: an appended duplicate record must
+    // not override the value the store first declared (the
+    // repair note still surfaces the corruption).
+    let mut is_duplicate = |key: &str, repairs: &mut Vec<String>| -> bool {
         if seen.iter().any(|k| k == key) {
-            repairs.push(format!("duplicate {key} record; last value wins"));
+            repairs.push(format!("duplicate {key} record ignored; first value wins"));
+            true
         } else {
             seen.push(key.to_string());
+            false
         }
     };
     for (lineno, raw) in text.lines().enumerate() {
@@ -267,8 +272,9 @@ pub fn deserialize_with_tray_pins(
                     parse_on_off(parts.get(2).copied()),
                 ) {
                     (Some(t), Some(on)) => {
-                        note_duplicate(&format!("toggle {}", t.id()), &mut repairs);
-                        state.set_persisted_toggle(t, on);
+                        if !is_duplicate(&format!("toggle {}", t.id()), &mut repairs) {
+                            state.set_persisted_toggle(t, on);
+                        }
                     }
                     _ => repairs.push(format!(
                         "line {}: malformed toggle record ignored",
@@ -283,7 +289,9 @@ pub fn deserialize_with_tray_pins(
                     parts.get(2).and_then(|v| v.parse::<i64>().ok()),
                 ) {
                     (Some(s), Some(v)) => {
-                        note_duplicate(&format!("slider {}", s.id()), &mut repairs);
+                        if is_duplicate(&format!("slider {}", s.id()), &mut repairs) {
+                            continue;
+                        }
                         let clamped = s.clamp(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
                         if clamped as i64 != v {
                             repairs.push(format!(
@@ -305,8 +313,9 @@ pub fn deserialize_with_tray_pins(
                 trailing_note(2, &mut repairs);
                 match parse_on_off(parts.get(1).copied()) {
                     Some(m) => {
-                        note_duplicate("muted", &mut repairs);
-                        state.muted = m;
+                        if !is_duplicate("muted", &mut repairs) {
+                            state.muted = m;
+                        }
                     }
                     None => repairs.push(format!(
                         "line {}: malformed muted record ignored",
@@ -318,8 +327,9 @@ pub fn deserialize_with_tray_pins(
                 trailing_note(2, &mut repairs);
                 match parts.get(1).and_then(|id| PowerProfile::from_id(id)) {
                     Some(p) => {
-                        note_duplicate("profile", &mut repairs);
-                        state.power_profile = p;
+                        if !is_duplicate("profile", &mut repairs) {
+                            state.power_profile = p;
+                        }
                     }
                     None => repairs.push(format!(
                         "line {}: unknown power profile ignored",
@@ -334,8 +344,9 @@ pub fn deserialize_with_tray_pins(
                     parse_on_off(parts.get(2).copied()),
                 ) {
                     (Some(w), Some(b)) => {
-                        note_duplicate("saved-radios", &mut repairs);
-                        state.set_saved_radios(Some((w, b)));
+                        if !is_duplicate("saved-radios", &mut repairs) {
+                            state.set_saved_radios(Some((w, b)));
+                        }
                     }
                     _ => repairs.push(format!(
                         "line {}: malformed saved-radios record ignored",
@@ -365,11 +376,12 @@ pub fn deserialize_with_tray_pins(
                 match (target, parsed) {
                     (Some(id), Some(schedule)) => {
                         trailing_note(if schedule.is_some() { 4 } else { 3 }, &mut repairs);
-                        note_duplicate(&format!("schedule {id}"), &mut repairs);
-                        if id == "night-light" {
-                            state.night_schedule = schedule;
-                        } else {
-                            state.dnd_schedule = schedule;
+                        if !is_duplicate(&format!("schedule {id}"), &mut repairs) {
+                            if id == "night-light" {
+                                state.night_schedule = schedule;
+                            } else {
+                                state.dnd_schedule = schedule;
+                            }
                         }
                     }
                     _ => repairs.push(format!(
@@ -780,7 +792,10 @@ toggle dnd on extra fields here
 future-thing xyz
 ";
         let (state, repairs) = deserialize(text).unwrap();
-        assert!(state.wifi, "last duplicate wins");
+        assert!(
+            !state.wifi,
+            "first duplicate wins; appended record cannot override"
+        );
         assert_eq!(state.volume, 100, "huge slider clamps, not wraps");
         assert!(state.dnd, "valid record with trailing junk still applies");
         assert_eq!(state.night_schedule, None);
@@ -996,5 +1011,19 @@ future-thing xyz
         drop(f);
         assert!(load_state(&big).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn duplicate_records_first_value_wins() {
+        let text = "crabby-quicksettings 1\ntoggle wifi on\ntoggle wifi off\nslider volume 30\nslider volume 90\nmuted on\nmuted off\n";
+        let (state, repairs) = deserialize(text).unwrap();
+        assert!(state.wifi, "first toggle stands");
+        assert_eq!(state.volume, 30, "first slider stands");
+        assert!(state.muted, "first muted stands");
+        assert!(repairs.iter().any(|r| r.contains("duplicate")));
     }
 }

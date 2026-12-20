@@ -61,7 +61,23 @@ impl UserAccount {
 
     /// Up-to-two-letter avatar initials drawn in a circle.
     pub fn initials(&self) -> String {
-        crabby_auth::initials_for(&self.display_name, &self.id)
+        // A word starting with a format/combining character
+        // (bidi override, stray accent) must not yield that
+        // invisible mark as the avatar initial.
+        let cleaned: String = self
+            .display_name
+            .split_whitespace()
+            .map(|word| {
+                word.trim_start_matches(|c: char| {
+                    c.is_control()
+                        || crabby_auth::is_format_spoof(c)
+                        || ('\u{300}'..='\u{36f}').contains(&c)
+                })
+            })
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        crabby_auth::initials_for(&cleaned, &self.id)
     }
 }
 
@@ -127,8 +143,19 @@ impl std::fmt::Debug for NotificationPreview {
 /// zero-width characters, so classification must see through
 /// them too — `pass\u{200b}word` displays as `password`.
 fn fold_for_sensitivity(text: &str) -> String {
+    // Head + tail budgets: padding at either end cannot
+    // push a keyword/code out of the scanned window.
+    let total = text.chars().count();
+    let head: String = text.chars().take(4096).collect();
+    let tail: String = if total > 8192 {
+        text.chars().skip(total - 4096).collect()
+    } else if total > 4096 {
+        text.chars().skip(4096).collect()
+    } else {
+        String::new()
+    };
     let mut out = String::new();
-    for c in text.chars().take(4096) {
+    for c in head.chars().chain(std::iter::once(' ')).chain(tail.chars()) {
         let c = match c {
             // Fullwidth ASCII.
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
@@ -185,7 +212,16 @@ fn fold_for_sensitivity(text: &str) -> String {
 /// leet/homoglyph-obfuscated keyword, and digit-code forms
 /// all count. Bare `verification`/`security` stay sensitive.
 pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &str) -> bool {
-    let folded = fold_for_sensitivity(&format!("{category} {app} {title} {body}"));
+    // Fold each field with its own budget: concatenating
+    // first let a padded category/app push the actual
+    // code/keyword in title/body past the fold window.
+    let folded = [
+        fold_for_sensitivity(category),
+        fold_for_sensitivity(app),
+        fold_for_sensitivity(title),
+        fold_for_sensitivity(body),
+    ]
+    .join(" ");
     // Word form: leet-folded, punctuation as separators.
     let words: Vec<String> = folded
         .split(|c: char| !c.is_alphanumeric())
@@ -921,9 +957,11 @@ impl LockController {
         self.entry.clear();
     }
     pub fn entry_set_kind(&mut self, kind: CredentialKind) {
-        if let Some(secure) = &mut self.secure_entry {
-            secure.clear();
-        }
+        // Switching credential kind discards the typed entry
+        // entirely: clearing only the secure buffer left the
+        // mirror length (and, without secure entry, a PIN
+        // typed as a password) submittable under the new kind.
+        self.entry_clear();
         self.entry.set_kind(kind);
     }
 
@@ -933,7 +971,11 @@ impl LockController {
     pub fn set_family_gate(&mut self, gate: Option<FamilyGate>, offset_min: i32) {
         self.family_gate = gate;
         self.family_gate_error = None;
-        self.family_offset_min = offset_min;
+        // Clamp to real timezone offsets (-12h..=+14h): an
+        // absurd offset (CLI/env) would shift the gate's
+        // civil date/hour by days and evaluate bedtime /
+        // screen-time against the wrong day.
+        self.family_offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     }
 
     /// Record that an explicitly configured gate file failed
@@ -944,7 +986,11 @@ impl LockController {
     pub fn set_family_gate_load_error(&mut self, error: Option<String>, offset_min: i32) {
         self.family_gate = None;
         self.family_gate_error = error;
-        self.family_offset_min = offset_min;
+        // Clamp to real timezone offsets (-12h..=+14h): an
+        // absurd offset (CLI/env) would shift the gate's
+        // civil date/hour by days and evaluate bedtime /
+        // screen-time against the wrong day.
+        self.family_offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     }
 
     pub fn family_gate_error(&self) -> Option<&str> {
@@ -1030,7 +1076,12 @@ impl LockController {
         self.entry_clear();
         self.phase = LockPhase::Locked;
         if let Some(u) = self.current_user() {
-            self.announcement = format!("Locked. Signing in as {}.", u.display_name);
+            // Display names are other-people-influenced text:
+            // never announce them raw (bidi/ESC spoofing).
+            self.announcement = format!(
+                "Locked. Signing in as {}.",
+                crate::shell::sanitize_display_text(&u.display_name, 64)
+            );
         }
         true
     }
@@ -2333,5 +2384,70 @@ mod proof2_tests {
         };
         // Sanitised to 1 minute: fresh input does not lock.
         assert!(!should_lock(&instant, LockTrigger::IdleTimeout, 0, 10_000));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    fn user(id: &str, name: &str) -> UserAccount {
+        UserAccount::new(id, name, "Signed in", true)
+    }
+    #[test]
+    fn select_user_announcement_is_sanitised() {
+        let mut c = LockController::new(
+            vec![user("a", "Alice"), user("b", "Evil\u{202e}\u{1b}[31mName")],
+            CredentialKind::Password,
+        );
+        assert!(c.select_user(1));
+        assert!(!c.announcement.contains('\u{202e}'));
+        assert!(!c.announcement.contains('\u{1b}'));
+    }
+    #[test]
+    fn entry_set_kind_clears_mirror_and_secure() {
+        let mut c = LockController::new(vec![user("a", "Alice")], CredentialKind::Password);
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            c.entry_push(ch);
+        }
+        assert_eq!(c.entry.len(), 7);
+        c.entry_set_kind(CredentialKind::Pin);
+        assert_eq!(c.entry.len(), 0, "kind switch must not keep typed length");
+        assert_eq!(c.secure_entry.as_ref().map(|e| e.char_len()), Some(0));
+    }
+    #[test]
+    fn family_offset_is_clamped_to_real_timezones() {
+        let mut c = LockController::new(vec![user("a", "Alice")], CredentialKind::Password);
+        c.set_family_gate(None, i32::MAX);
+        assert_eq!(c.family_offset_min, 14 * 60);
+        c.set_family_gate_load_error(Some("x".into()), i32::MIN);
+        assert_eq!(c.family_offset_min, -12 * 60);
+    }
+    #[test]
+    fn initials_skip_format_and_combining_leaders() {
+        assert_eq!(user("alice", "\u{202e}Alice Smith").initials(), "AS");
+        assert_eq!(user("bob", "\u{301}Bob Jones").initials(), "BJ");
+    }
+}
+
+#[cfg(test)]
+mod proof3_notification_tests {
+    use super::*;
+    #[test]
+    fn padded_fields_cannot_hide_a_code() {
+        let pad = "a".repeat(5000);
+        assert!(notification_is_sensitive("Chat", "Hi", "123456", &pad));
+        assert!(notification_is_sensitive(
+            &pad,
+            "Hi",
+            "your code is 123456",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Chat",
+            "Hi",
+            &format!("{pad} 123456"),
+            ""
+        ));
     }
 }

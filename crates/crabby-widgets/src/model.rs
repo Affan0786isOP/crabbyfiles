@@ -585,8 +585,11 @@ impl Board {
         let columns = columns.clamp(1, MAX_BOARD_COLUMNS);
         // Occupancy rows, grown on demand.
         let mut occupied: Vec<Vec<bool>> = Vec::new();
-        let mut out = Vec::with_capacity(self.widgets.len());
-        for w in &self.widgets {
+        // `widgets` is a public field: a directly-constructed
+        // over-cap board must not make layout pack unbounded
+        // widgets. The cap `add` enforces applies here too.
+        let mut out = Vec::with_capacity(self.widgets.len().min(MAX_WIDGETS));
+        for w in self.widgets.iter().take(MAX_WIDGETS) {
             let (cs, rs) = w.size.span();
             let cs = cs.min(columns);
             let placed: Option<(usize, usize)>;
@@ -999,5 +1002,23 @@ mod hardening_tests {
         // Extreme timestamps saturate instead of overflowing.
         state.mark_refreshed(i64::MAX - 1);
         assert_eq!(state.next_due_in(i64::MIN), Some(i64::MAX));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn layout_caps_directly_constructed_overfull_board() {
+        let mut board = Board::default();
+        for _ in 0..(MAX_WIDGETS + 40) {
+            let _ = board.add(WidgetKind::Clock);
+            // Bypass add()'s cap the way a direct field write can.
+            if let Some(w) = board.widgets.last().cloned() {
+                board.widgets.push(w);
+            }
+        }
+        assert!(board.widgets.len() > MAX_WIDGETS);
+        assert_eq!(board.layout(4).len(), MAX_WIDGETS);
     }
 }

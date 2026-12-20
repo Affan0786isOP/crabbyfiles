@@ -70,7 +70,23 @@ impl LoginUser {
 
     /// Up-to-two-letter avatar initials drawn in a circle.
     pub fn initials(&self) -> String {
-        crabby_auth::initials_for(&self.display_name, &self.username)
+        // A word starting with a format/combining character
+        // (bidi override, stray accent) must not yield that
+        // invisible mark as the avatar initial.
+        let cleaned: String = self
+            .display_name
+            .split_whitespace()
+            .map(|word| {
+                word.trim_start_matches(|c: char| {
+                    c.is_control()
+                        || crabby_auth::is_format_spoof(c)
+                        || ('\u{300}'..='\u{36f}').contains(&c)
+                })
+            })
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        crabby_auth::initials_for(&cleaned, &self.username)
     }
 }
 
@@ -855,9 +871,11 @@ impl GreeterController {
         self.entry.clear();
     }
     pub fn entry_set_kind(&mut self, kind: CredentialKind) {
-        if let Some(secure) = &mut self.secure_entry {
-            secure.clear();
-        }
+        // Switching credential kind discards the typed entry
+        // entirely: clearing only the secure buffer left the
+        // mirror length (and, without secure entry, a PIN
+        // typed as a password) submittable under the new kind.
+        self.entry_clear();
         self.entry.set_kind(kind);
     }
     /// Record a greetd/PAM rejection in the per-user lockout
@@ -897,7 +915,11 @@ impl GreeterController {
     pub fn set_family_gate(&mut self, gate: Option<FamilyGate>, offset_min: i32) {
         self.family_gate = gate;
         self.family_gate_error = None;
-        self.family_offset_min = offset_min;
+        // Clamp to real timezone offsets (-12h..=+14h): an
+        // absurd offset (CLI/env) would shift the gate's
+        // civil date/hour by days and evaluate bedtime /
+        // screen-time against the wrong day.
+        self.family_offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     }
 
     /// Record that an explicitly configured gate file failed
@@ -908,7 +930,11 @@ impl GreeterController {
     pub fn set_family_gate_load_error(&mut self, error: Option<String>, offset_min: i32) {
         self.family_gate = None;
         self.family_gate_error = error;
-        self.family_offset_min = offset_min;
+        // Clamp to real timezone offsets (-12h..=+14h): an
+        // absurd offset (CLI/env) would shift the gate's
+        // civil date/hour by days and evaluate bedtime /
+        // screen-time against the wrong day.
+        self.family_offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     }
 
     pub fn family_gate_error(&self) -> Option<&str> {
@@ -1007,7 +1033,10 @@ impl GreeterController {
         self.entry_clear();
         self.phase = GreeterPhase::Greeter;
         if let Some(u) = self.current_user() {
-            self.announcement = format!("Signing in as {}. Enter your password.", u.display_name);
+            self.announcement = format!(
+                "Signing in as {}. Enter your password.",
+                crate::shell::sanitize_display_text(&u.display_name, 64)
+            );
         }
         true
     }
@@ -1022,7 +1051,11 @@ impl GreeterController {
         self.entry_clear();
         self.phase = GreeterPhase::Greeter;
         if let Some(s) = self.current_session() {
-            self.announcement = format!("Session: {} ({}).", s.name, s.kind.label());
+            self.announcement = format!(
+                "Session: {} ({}).",
+                crate::shell::sanitize_display_text(&s.name, 64),
+                s.kind.label()
+            );
         }
         true
     }
@@ -1851,5 +1884,60 @@ mod hostile_submit_tests {
         );
         let (failures, _) = c.note_auth_failure("roshan", 100);
         assert_eq!(failures, 1);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn select_announcements_are_sanitised() {
+        let users = vec![
+            LoginUser::new("a", "Alice", 1000, "/bin/bash", "", false),
+            LoginUser::new("b", "Evil\u{202e}\u{1b}[31m", 1001, "/bin/bash", "", false),
+        ];
+        let sessions = vec![
+            DesktopSession::sample("s1", "One", SessionKind::Wayland),
+            DesktopSession::sample("s2", "Evil\u{202e}Session", SessionKind::Wayland),
+        ];
+        let mut c = GreeterController::new(users, sessions, "test".into(), "test".into());
+        assert!(c.select_user(1));
+        assert!(!c.announcement.contains('\u{202e}') && !c.announcement.contains('\u{1b}'));
+        assert!(c.select_session(1));
+        assert!(!c.announcement.contains('\u{202e}'));
+    }
+    #[test]
+    fn entry_set_kind_clears_mirror_and_secure() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "test".into(),
+            "test".into(),
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            c.entry_push(ch);
+        }
+        c.entry_set_kind(CredentialKind::Pin);
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(c.secure_entry.as_ref().map(|e| e.char_len()), Some(0));
+    }
+    #[test]
+    fn family_offset_is_clamped_to_real_timezones() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "test".into(),
+            "test".into(),
+        );
+        c.set_family_gate(None, i32::MAX);
+        assert_eq!(c.family_offset_min, 14 * 60);
+        c.set_family_gate_load_error(Some("x".into()), i32::MIN);
+        assert_eq!(c.family_offset_min, -12 * 60);
+    }
+    #[test]
+    fn initials_skip_format_and_combining_leaders() {
+        let u = LoginUser::new("alice", "\u{202e}Alice Smith", 1000, "/bin/bash", "", false);
+        assert_eq!(u.initials(), "AS");
     }
 }
