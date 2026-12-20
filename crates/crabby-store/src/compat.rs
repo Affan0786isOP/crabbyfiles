@@ -69,7 +69,9 @@ fn valid_app_id(text: &str) -> Result<(), String> {
 
 /// Parse `major.minor.patch` (minor/patch optional).
 pub fn parse_version(text: &str) -> Result<(u64, u64, u64), String> {
-    let parts: Vec<&str> = text.trim().split('.').collect();
+    // Canonical dotted numerics only: no trim, sign or leading
+    // zeros, matching the spec numerics around it (proof107).
+    let parts: Vec<&str> = text.split('.').collect();
     if parts.is_empty() || parts.len() > 3 {
         return Err(format!(
             "compat version {text:?} wants major[.minor[.patch]]"
@@ -77,9 +79,8 @@ pub fn parse_version(text: &str) -> Result<(u64, u64, u64), String> {
     }
     let mut numbers = [0u64; 3];
     for (i, part) in parts.iter().enumerate() {
-        numbers[i] = part
-            .parse()
-            .map_err(|_| format!("compat version {text:?} has a bad number"))?;
+        numbers[i] = crate::parse_canonical_u64(part)
+            .ok_or_else(|| format!("compat version {text:?} has a bad number"))?;
         if numbers[i] > 9999 {
             return Err(format!(
                 "compat version {text:?} is out of bounds; refusing"

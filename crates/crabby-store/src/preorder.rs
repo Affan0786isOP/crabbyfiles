@@ -69,6 +69,11 @@ pub fn valid_date(text: &str) -> Result<(), String> {
         return Err(format!("preorder date {text:?} wants YYYY-MM-DD; refusing"));
     }
     let num = |i: usize| -> Result<u32, String> {
+        // Fixed-width fields are digits only: a signed field
+        // ("2027-+3-15") is a second spelling of the date.
+        if !parts[i].bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("preorder date {text:?} is not numeric; refusing"));
+        }
         parts[i]
             .parse()
             .map_err(|_| format!("preorder date {text:?} is not numeric; refusing"))
@@ -584,9 +589,8 @@ impl PreorderBook {
                     return Err(format!("preorder record {line:?} is malformed"));
                 }
                 let num = |i: usize| -> Result<u64, String> {
-                    parts[i]
-                        .parse()
-                        .map_err(|_| "preorder amount is malformed".to_string())
+                    crate::parse_canonical_u64(parts[i])
+                        .ok_or_else(|| "preorder amount is malformed".to_string())
                 };
                 book.record_offer(Offer {
                     app_id: unesc(parts[0])?,

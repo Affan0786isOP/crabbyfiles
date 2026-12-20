@@ -281,6 +281,8 @@ mod proof100;
 #[cfg(test)]
 mod proof102;
 #[cfg(test)]
+mod proof107;
+#[cfg(test)]
 mod proof76;
 pub mod update_plan;
 pub mod version_range;

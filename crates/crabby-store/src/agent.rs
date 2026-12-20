@@ -72,10 +72,29 @@ use crate::version_range::{ranged_relations_from_manifest, OptionalPolicy, Range
 use crate::{
     apply_update_offers, assess_manifest_freshness, build_install_plan, builtin_catalog,
     check_updates, execute_install_batch, execute_uninstall_batch, generated_at_epoch,
-    load_signed_manifest_file, load_state, merge_remote_catalog, recover_install_batch,
-    recover_uninstalls, rollout_bucket, verify_artifact, Catalog, InstallBatchReport, InstallState,
-    Manifest, ManifestFreshness, Store, StoreEvent, UninstallExecReport, UpdateOffer,
+    is_format_char, load_signed_manifest_file, load_state, merge_remote_catalog,
+    recover_install_batch, recover_uninstalls, rollout_bucket, verify_artifact, Catalog,
+    InstallBatchReport, InstallState, Manifest, ManifestFreshness, Store, StoreEvent,
+    UninstallExecReport, UpdateOffer,
 };
+
+/// Typed caller-supplied app id gate for the plan verbs: the
+/// same refusal the CLI spec parsers apply (proof102/107), so a
+/// format-spoofed id (zero-width, bidi, variation selector,
+/// control) cannot plan or render as the app it imitates.
+fn typed_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= 128
+        && !id.chars().any(|c| c.is_control() || is_format_char(c))
+}
+
+fn relations_typed_ids_ok(relations: &[AppRelations]) -> bool {
+    relations.iter().all(|r| {
+        typed_id_ok(&r.app_id)
+            && r.depends_on.iter().all(|d| typed_id_ok(&d.app_id))
+            && r.conflicts_with.iter().all(|c| typed_id_ok(c))
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -2309,11 +2328,8 @@ impl AgentApi {
                 "utc offset {utc_offset_minutes} minutes out of range"
             ));
         }
-        if pending
-            .iter()
-            .any(|u| u.app_id.is_empty() || u.app_id.chars().count() > 128)
-        {
-            return Err("pending update with empty or overlong app id".into());
+        if pending.iter().any(|u| !typed_id_ok(&u.app_id)) {
+            return Err("pending update with empty, overlong or format-spoofed app id".into());
         }
         let plan = policy.plan_queue(
             pending,
@@ -2408,6 +2424,22 @@ impl AgentApi {
                 crate::deps::MAX_RESOLVE_APPS,
                 crate::deps::MAX_RELATIONS
             ));
+        }
+        if !requested.iter().all(|id| typed_id_ok(id))
+            || !relations_typed_ids_ok(relations)
+            || !ranged
+                .iter()
+                .all(|r| typed_id_ok(&r.app_id) && typed_id_ok(&r.dependency))
+            || !policy.opt_in.iter().all(|id| typed_id_ok(id))
+        {
+            self.log(
+                now,
+                "resolve_plan",
+                "refused: format-spoofed app id in typed input".into(),
+                false,
+                "no state changed",
+            );
+            return Err("format-spoofed app id in resolution input".into());
         }
         let installed: Vec<(String, crate::Version)> = self
             .store
@@ -2513,6 +2545,16 @@ impl AgentApi {
                 "too many relation rows (max {})",
                 crate::deps::MAX_RELATIONS
             ));
+        }
+        if !relations_typed_ids_ok(caller_relations) {
+            self.log(
+                now,
+                "update_plan",
+                "refused: format-spoofed app id in typed relations".into(),
+                false,
+                "no state changed",
+            );
+            return Err("format-spoofed app id in update relations".into());
         }
         let installed: Vec<(String, crate::Version)> = self
             .store
@@ -2977,6 +3019,17 @@ impl AgentApi {
             || relations.len() > crate::deps::MAX_RELATIONS
         {
             let e = "requested/relation rows over cap".to_string();
+            self.log(
+                now,
+                "offline_bundle_plan",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if !requested.iter().all(|id| typed_id_ok(id)) || !relations_typed_ids_ok(relations) {
+            let e = "format-spoofed app id in bundle input".to_string();
             self.log(
                 now,
                 "offline_bundle_plan",
