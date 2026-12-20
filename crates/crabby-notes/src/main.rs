@@ -56,9 +56,11 @@ use crabby_notes::markdown::Block;
 use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
     export_all_markdown_with_attachments, export_note_markdown_to_new_file,
-    export_enex, export_notebook_markdown_with_attachments, import_enex_to_dir,
-    import_markdown_dir_with_attachments, link_summary, MAX_ENEX_BYTES,
-    load_or_create_store, load_sync_state, now_unix, orphan_notes, outgoing_links, parse_markdown,
+    apply_tag_merge, checklist_rollup, export_enex,
+    export_notebook_markdown_with_attachments, hub_notes, import_enex_to_dir,
+    import_markdown_dir_with_attachments, link_summary, MAX_ENEX_BYTES, load_or_create_store,
+    load_sync_state, note_health, now_unix, orphan_notes, outgoing_links, parse_markdown,
+    tag_merge_suggestions,
     related_notes, relative_date, rename_note, restore_revision_rewriting_links,
     rewrite_inbound_links, save_store, save_sync_state, slugify, sync_with_folder, tr_chrome,
     ChromeKey, EditorBuffer, Id, Locale, NoteTemplate, ReminderFreq, ReminderRepeat, ReminderState,
@@ -689,6 +691,8 @@ enum Panel {
     Library,
     Organize,
     Remind,
+    /// Leap-34 library health / tag taxonomy / hubs.
+    Health,
 }
 
 struct Layout {
@@ -821,6 +825,8 @@ struct App {
     tag_rename: Option<String>,
     /// Two-click confirmations armed in the Organize panel.
     confirm_delete_tag: Option<String>,
+    /// Leap-34 armed tag merge (from, to); second click applies.
+    health_merge_armed: Option<(String, String)>,
     confirm_delete_notebook: Option<Id>,
     // Hit rects recorded during draw.
     nav_rects: Vec<(Rect, View)>,
@@ -881,6 +887,7 @@ impl App {
             sort: SortOrder::UpdatedDesc,
             tag_rename: None,
             confirm_delete_tag: None,
+            health_merge_armed: None,
             confirm_delete_notebook: None,
             nav_rects: Vec::new(),
             card_rects: Vec::new(),
@@ -1195,6 +1202,11 @@ impl App {
             Some("library") => {
                 self.panel = Some(Panel::Library);
                 self.status = "Library totals, attachment audit and markdown export.".into();
+            }
+            Some("health") => {
+                self.panel = Some(Panel::Health);
+                self.status =
+                    "Library health score, tag taxonomy, hub notes and checklist rollup.".into();
             }
             Some("export-notebook") => {
                 // Work notebook view + Library panel, so the
@@ -1616,6 +1628,35 @@ impl App {
                     }
                 }
                 self.panel = Some(Panel::Remind);
+            }
+            "panel:health" => self.panel = Some(Panel::Health),
+            _ if id.starts_with("tagmerge:") => {
+                let rest = &id["tagmerge:".len()..];
+                if let Some((from, to)) = rest.split_once('>') {
+                    if self.health_merge_armed.as_ref()
+                        == Some(&(from.to_string(), to.to_string()))
+                    {
+                        self.health_merge_armed = None;
+                        match apply_tag_merge(&mut self.store, from, to) {
+                            Ok(changed) => {
+                                let keep = self.selected;
+                                self.after_change(format!(
+                                    "Merged #{from} into #{to} on {changed} note(s); trashed notes untouched."
+                                ));
+                                self.selected = keep;
+                                self.panel = Some(Panel::Health);
+                            }
+                            Err(e) => self.status = e,
+                        }
+                    } else {
+                        self.health_merge_armed =
+                            Some((from.to_string(), to.to_string()));
+                        self.status = format!(
+                            "Merge #{from} into #{to}? Click the same suggestion again to confirm."
+                        );
+                        self.panel = Some(Panel::Health);
+                    }
+                }
             }
             _ if id.starts_with("reminder:") => {
                 if let Some(note_id) = self.selected {
@@ -4169,6 +4210,7 @@ fn draw_panel_tabs(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal:
             "panel:organize",
         ),
         (app.tr(ChromeKey::Remind), Panel::Remind, "panel:remind"),
+        ("Health", Panel::Health, "panel:health"),
     ];
     let mut x = l.editor.right() - 28.0;
     for (label, panel, id) in labels.iter().rev() {
@@ -4301,6 +4343,7 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         Panel::Library => app.tr(ChromeKey::LibraryAndExport),
         Panel::Organize => app.tr(ChromeKey::Organize),
         Panel::Remind => app.tr(ChromeKey::Reminders),
+        Panel::Health => app.tr(ChromeKey::LibraryHealth),
     };
     text.draw_styled(p, title, r.x() + 18.0, r.y() + 30.0, 16.0, pal.ink, true);
     let close = Rect::new(r.right() - 80.0, r.y() + 12.0, 62.0, 28.0);
@@ -5221,6 +5264,87 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 } else {
                     hex(0xdc2626)
                 },
+            );
+        }
+        Panel::Health => {
+            // Leap-34: health score, issue rows (click to go
+            // to the note), tag merge suggestions (two-click
+            // confirm), hub notes, checklist/reminder rollup.
+            let now = now_unix();
+            let health = note_health(&app.store, now);
+            panel_heading(text, p, x, y, &format!("Health score {}/100", health.score()), pal);
+            y += 20.0;
+            for line in [
+                format!("{} live, {} orphan, {} broken target(s)", health.live_notes, health.orphan_notes, health.broken_link_targets),
+                format!("{} duplicate group(s), {} stale, {} untagged", health.duplicate_title_groups, health.stale_notes, health.untagged_notes),
+                format!("{} empty, {} unfiled", health.empty_notes, health.unfiled_notes),
+            ] {
+                text.draw(p, &text.fit(&line, 11.5, inner_w), x, y, 11.5, pal.muted);
+                y += 16.0;
+            }
+            y += 6.0;
+            for row in health.rows.iter().take(4) {
+                panel_row(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, inner_w, 48.0),
+                    &format!("[{}] {}", row.verdict, row.title),
+                    &row.detail,
+                    Some(row.note_id),
+                    pal,
+                );
+                y += 56.0;
+            }
+            let suggestions = tag_merge_suggestions(&app.store);
+            panel_heading(text, p, x, y + 6.0, "Tag taxonomy", pal);
+            y += 26.0;
+            if suggestions.is_empty() {
+                text.draw(p, "No near-duplicate tags found.", x, y, 11.5, pal.muted);
+                y += 18.0;
+            }
+            for suggestion in suggestions.iter().take(3) {
+                let armed = app.health_merge_armed.as_ref()
+                    == Some(&(suggestion.from_tag.clone(), suggestion.to_tag.clone()));
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, inner_w, 34.0),
+                    &if armed {
+                        format!("Confirm merge #{} into #{}", suggestion.from_tag, suggestion.to_tag)
+                    } else {
+                        suggestion.summary()
+                    },
+                    format!("tagmerge:{}>{}", suggestion.from_tag, suggestion.to_tag),
+                    pal,
+                    armed,
+                );
+                y += 42.0;
+            }
+            panel_heading(text, p, x, y + 6.0, "Hub notes", pal);
+            y += 26.0;
+            for hub in hub_notes(&app.store, 3) {
+                panel_row(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, inner_w, 48.0),
+                    &hub.title,
+                    &format!("{} inbound, {} outbound link(s)", hub.inbound, hub.outbound),
+                    Some(hub.note_id),
+                    pal,
+                );
+                y += 56.0;
+            }
+            let rollup = checklist_rollup(&app.store, now);
+            text.draw(
+                p,
+                &text.fit(&rollup.summary(), 11.5, inner_w),
+                x,
+                y + 8.0,
+                11.5,
+                pal.muted,
             );
         }
     }

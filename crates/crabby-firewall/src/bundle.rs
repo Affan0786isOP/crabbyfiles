@@ -266,14 +266,15 @@ impl Prefs {
     pub fn from_text(s: &str) -> Prefs {
         let mut p = Prefs::default();
         // First occurrence wins: a duplicated key later in the file
-        // must not silently override the earlier value.
-        let mut seen: Vec<String> = Vec::new();
-        for line in s.lines() {
+        // must not silently override the earlier value. Bounded
+        // scan with a set: a Vec scan per line is quadratic on a
+        // hostile prefs text full of junk keys.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for line in s.lines().take(1024) {
             if let Some((k, v)) = line.split_once('=') {
-                if seen.iter().any(|x| x == k.trim()) {
+                if !seen.insert(k.trim()) {
                     continue;
                 }
-                seen.push(k.trim().to_string());
                 match (k.trim(), v.trim()) {
                     ("theme", v @ ("light" | "dark" | "glass")) => p.theme = v.into(),
                     ("profile", "home") => p.profile = Profile::Home,
@@ -564,27 +565,55 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         if out.len() >= MAX_LOG_EVENTS {
             break;
         }
+        // One hostile line must not be uppercased/scanned whole.
+        if line.len() > 16 * 1024 {
+            continue;
+        }
         let up = line.to_ascii_uppercase();
-        let action = ["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"].iter().find(|a| {
-            up.contains(&format!("[UFW {a}]")) || up.split_whitespace().any(|w| w == **a)
-        });
+        // A bracketed `[UFW X]` verdict is authoritative; a stray
+        // action word elsewhere in the line must not outrank it.
+        // Without a bracket, the first action word decides.
+        let bracket = ["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"]
+            .iter()
+            .find(|a| up.contains(&format!("[UFW {a}]")));
+        let action = match bracket {
+            Some(a) => Some(*a),
+            None => up
+                .split_whitespace()
+                .find(|w| ["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"].contains(w)),
+        };
         let Some(action) = action else { continue };
         if !up.contains("SRC=") && !up.contains("[UFW") && !up.contains("DPT=") {
             continue;
         }
-        let field = |k: &str| {
-            line.split_whitespace()
-                .find_map(|w| w.strip_prefix(k))
-                // Cap copied field length: one hostile token must not
-                // become a multi-megabyte "address".
-                .map(|v| v.chars().take(128).collect::<String>())
+        // Duplicate fields with different values are conflicting
+        // evidence: the field is unknown, never first-wins.
+        let field = |k: &str| -> Option<String> {
+            let mut found: Option<String> = None;
+            for w in line.split_whitespace() {
+                if let Some(v) = w.strip_prefix(k) {
+                    // Cap copied field length: one hostile token
+                    // must not become a multi-megabyte "address".
+                    let v: String = v.chars().take(128).collect();
+                    match &found {
+                        None => found = Some(v),
+                        Some(prev) if *prev != v => return None,
+                        _ => {}
+                    }
+                }
+            }
+            found
         };
         // ufw lines carry both IN= and OUT= (one empty): direction is
-        // whichever interface field is non-empty, not mere presence.
+        // whichever interface field is non-empty. Both non-empty is
+        // conflicting evidence, reported unknown.
         let nonempty = |k: &str| field(k).map(|v| !v.is_empty()).unwrap_or(false);
-        let direction = if nonempty("IN=") || up.contains(" IN ") {
+        let (in_nonempty, out_nonempty) = (nonempty("IN="), nonempty("OUT="));
+        let direction = if in_nonempty && out_nonempty {
+            "unknown"
+        } else if in_nonempty || up.contains(" IN ") {
             "inbound"
-        } else if nonempty("OUT=") || up.contains(" OUT ") {
+        } else if out_nonempty || up.contains(" OUT ") {
             "outbound"
         } else {
             "unknown"
@@ -939,5 +968,26 @@ mod tests {
         dup.name = "Web server copy".into();
         snap.rules.push(dup);
         assert!(analyze(&snap).iter().any(|w| w.to_ascii_lowercase().contains("duplicate") || w.to_ascii_lowercase().contains("covered")), "{:?}", analyze(&snap));
+    }
+    #[test]
+    fn proof16_log_conflicts_and_prefs_scan_cap() {
+        // Bracket verdict wins over a stray action word; duplicate
+        // conflicting fields and both-directions are unknown.
+        let ev = parse_log("[UFW ALLOW] IN=eth0 OUT=eth1 SRC=1.1.1.1 SRC=2.2.2.2 DST=3.3.3.3 PROTO=TCP DPT=22 DPT=443 BLOCK\n");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].action, "ALLOW", "{ev:?}");
+        assert_eq!(ev[0].direction, "unknown");
+        assert_eq!(ev[0].src, None);
+        assert_eq!(ev[0].dpt, None);
+        assert_eq!(ev[0].dst.as_deref(), Some("3.3.3.3"));
+        // Prefs scan is bounded: keys after the cap are not applied.
+        let mut text = String::new();
+        for i in 0..2000 {
+            text.push_str(&format!("junk{i}=x\n"));
+        }
+        text.push_str("theme=dark\nprofile=public\n");
+        let p = Prefs::from_text(&text);
+        assert_eq!(p.theme, "glass");
+        assert_eq!(p.profile, Profile::All);
     }
 }

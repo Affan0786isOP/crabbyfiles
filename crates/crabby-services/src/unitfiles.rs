@@ -270,11 +270,12 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
         path: sanitize_text(path, 1024),
         ..Default::default()
     };
-    let mut end = text.len().min(MAX_UNIT_FILE_BYTES as usize);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    // Oversized unit text is refused whole: parsing a truncated
+    // prefix could keep an ExecStart whose later directives (or
+    // reset) were cut off, and mark a refused unit Running.
+    if text.len() as u64 > MAX_UNIT_FILE_BYTES {
+        return u;
     }
-    let text = &text[..end];
     // CRLF files: `\\\r\n` is a continuation too. Joining only
     // `\\\n` left the next line to be parsed as its own directive
     // (a continuation line naming ExecStart= would inject one).
@@ -563,7 +564,16 @@ pub fn parse_proc_cmdline(bytes: &[u8]) -> Vec<String> {
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
         .take(64)
-        .map(|p| sanitize_text(&String::from_utf8_lossy(p), 512))
+        .map(|p| {
+            // An oversized arg is blanked, not truncated: a cut
+            // argv[0] must not become proc evidence, and the
+            // lossy conversion must not allocate the whole arg.
+            if p.len() > 2048 {
+                String::new()
+            } else {
+                sanitize_text(&String::from_utf8_lossy(p), 512)
+            }
+        })
         .collect()
 }
 
@@ -587,13 +597,26 @@ pub fn apply_proc_evidence(
     let mut unit_by_id: HashMap<&str, &UnitFile> = HashMap::new();
     for u in units {
         unit_by_id.entry(u.id.as_str()).or_insert(u);
+        if u.masked {
+            continue;
+        }
         if let Some(bin) = u.exec_start.split_whitespace().next() {
-            *binary_owners.entry(basename(bin).to_string()).or_default() += 1;
+            let base = basename(bin);
+            if !base.is_empty() {
+                *binary_owners.entry(base.to_string()).or_default() += 1;
+            }
         }
     }
     let mut proc_hits: HashMap<String, Vec<u32>> = HashMap::new();
     for (pid, argv) in procs.iter().take(8192) {
+        // PID 0 is the kernel/idle, never a service main pid.
+        if *pid == 0 {
+            continue;
+        }
         if let Some(a) = argv.first() {
+            if basename(a).is_empty() {
+                continue;
+            }
             let hits = proc_hits.entry(basename(a).to_string()).or_default();
             if hits.len() < 2 {
                 hits.push(*pid);
@@ -606,14 +629,22 @@ pub fn apply_proc_evidence(
         if !seen_ids.insert(svc.id.clone()) {
             continue;
         }
+        // A masked unit/service cannot be running, whatever a
+        // same-named process is doing.
+        if svc.startup == Startup::Masked {
+            continue;
+        }
         let Some(u) = unit_by_id.get(svc.id.as_str()) else {
             continue;
         };
+        if u.masked {
+            continue;
+        }
         let Some(bin) = u.exec_start.split_whitespace().next() else {
             continue;
         };
         let base = basename(bin);
-        if binary_owners.get(base).copied().unwrap_or(0) != 1 {
+        if base.is_empty() || binary_owners.get(base).copied().unwrap_or(0) != 1 {
             continue;
         }
         if let Some(hits) = proc_hits.get(base) {
@@ -934,5 +965,47 @@ mod tests {
             let red = redact_exec(exec);
             assert!(!red.contains("sekrit"), "{exec} -> {red}");
         }
+    }
+    #[test]
+    fn proof16_proc_evidence_never_pid0_masked_or_empty_binary() {
+        let unit = parse_unit_file(
+            "a.service",
+            "/x/a.service",
+            "[Service]\nExecStart=/usr/bin/daemon\n",
+        );
+        let mut svcs = vec![unit.to_service()];
+        assert_eq!(
+            apply_proc_evidence(&mut svcs, &[unit.clone()], &[(0, vec!["daemon".into()])]),
+            0
+        );
+        assert_ne!(svcs[0].state, ServiceState::Running);
+        // Masked service/unit is never marked Running by a name match.
+        let mut masked_unit = unit.clone();
+        masked_unit.masked = true;
+        let mut svcs = vec![masked_unit.to_service()];
+        assert_eq!(
+            apply_proc_evidence(&mut svcs, &[masked_unit], &[(42, vec!["daemon".into()])]),
+            0
+        );
+        assert_ne!(svcs[0].state, ServiceState::Running);
+        // Empty basename on both sides is not a match.
+        let slash = parse_unit_file("b.service", "/x/b.service", "[Service]\nExecStart=/\n");
+        let mut svcs = vec![slash.to_service()];
+        assert_eq!(
+            apply_proc_evidence(&mut svcs, &[slash], &[(42, vec!["/".into()])]),
+            0
+        );
+        // Oversized argv0 is not truncated into evidence; oversized
+        // unit text is refused whole, not parsed as a prefix.
+        let big_arg = vec![b'x'; 8192];
+        assert_eq!(parse_proc_cmdline(&big_arg), vec![String::new()]);
+        let big_unit = format!(
+            "[Service]\nExecStart=/usr/bin/daemon\n#{}",
+            "x".repeat(300_000)
+        );
+        assert_eq!(
+            parse_unit_file("a.service", "/x/a.service", &big_unit).exec_start,
+            ""
+        );
     }
 }

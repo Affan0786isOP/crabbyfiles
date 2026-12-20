@@ -1295,6 +1295,24 @@ impl Journal {
         Ok(id)
     }
 
+    /// Record an already-executed set of steps as one committed
+    /// transaction (the post-hoc case: a transfer/trash/organize
+    /// executor finished and reported exactly what it did, so
+    /// undo must survive restart). Steps should carry their real
+    /// final states; callers with a write-ahead intent use
+    /// [`Journal::begin`] + transitions instead.
+    pub fn record_committed_steps(
+        &mut self,
+        label: &str,
+        steps: Vec<JournalStep>,
+        created_unix: i64,
+    ) -> Result<u64, JournalError> {
+        let id = self.begin(label, steps, created_unix)?;
+        self.transition(id, TransactionState::InProgress)?;
+        self.transition(id, TransactionState::Committed)?;
+        Ok(id)
+    }
+
     pub fn get(&self, id: u64) -> Option<&JournalTransaction> {
         self.transactions.iter().find(|t| t.id == id)
     }
@@ -2400,6 +2418,102 @@ pub fn execute_redo(
     Ok(report)
 }
 
+/// Counts-only health summary of a journal, for status surfaces
+/// (GUI header, agent read) that must not disclose recorded
+/// paths. `needs_recovery` counts transactions a crash may have
+/// interrupted; `undoable`/`redoable` say whether the linear
+/// undo/redo planners have a target.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JournalSummary {
+    pub transactions: usize,
+    pub steps: usize,
+    pub planned: usize,
+    pub in_progress: usize,
+    pub committed: usize,
+    pub partially_applied: usize,
+    pub undone: usize,
+    pub redone: usize,
+    pub aborted: usize,
+    pub needs_recovery: usize,
+    pub failed_steps: usize,
+    pub undoable: bool,
+    pub redoable: bool,
+    /// Newest transaction id, 0 when empty.
+    pub latest_id: u64,
+}
+
+impl Journal {
+    pub fn summary(&self) -> JournalSummary {
+        let mut out = JournalSummary {
+            transactions: self.transactions.len(),
+            undoable: self.next_undoable().is_some(),
+            redoable: self.next_redoable().is_some(),
+            latest_id: self.transactions.iter().map(|t| t.id).max().unwrap_or(0),
+            ..Default::default()
+        };
+        for txn in &self.transactions {
+            out.steps += txn.steps.len();
+            out.failed_steps += txn
+                .steps
+                .iter()
+                .filter(|s| s.state == StepState::Failed)
+                .count();
+            if txn.state.needs_recovery_check() {
+                out.needs_recovery += 1;
+            }
+            match txn.state {
+                TransactionState::Planned => out.planned += 1,
+                TransactionState::InProgress => out.in_progress += 1,
+                TransactionState::Committed => out.committed += 1,
+                TransactionState::PartiallyApplied => out.partially_applied += 1,
+                TransactionState::Undone => out.undone += 1,
+                TransactionState::Redone => out.redone += 1,
+                TransactionState::Aborted => out.aborted += 1,
+            }
+        }
+        out
+    }
+}
+
+/// Plan and execute recovery for every interrupted transaction,
+/// settling states only on full success: a clean rollback marks
+/// each recovered transaction `Aborted`, a clean roll-forward
+/// marks it `Committed` (via `InProgress` when it was only
+/// `Planned`). Manual/failure outcomes leave every state
+/// untouched so recovery can be re-run after a human resolves
+/// the ambiguous steps; the executors are idempotent, so the
+/// re-run only does the remaining work.
+pub fn execute_recovery(
+    journal: &mut Journal,
+    direction: RecoveryDirection,
+    trash_dir: Option<&Path>,
+) -> Result<(RecoveryPlan, RecoveryReport), JournalError> {
+    let plan = plan_recovery(journal, direction, &probe_existence);
+    let report = execute_recovery_actions(&plan.actions, trash_dir);
+    if report.succeeded() {
+        let ids: Vec<u64> = journal
+            .transactions
+            .iter()
+            .filter(|t| t.state.needs_recovery_check())
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            match direction {
+                RecoveryDirection::Rollback => {
+                    journal.transition(id, TransactionState::Aborted)?;
+                }
+                RecoveryDirection::RollForward => {
+                    if journal.get(id).map(|t| t.state) == Some(TransactionState::Planned) {
+                        journal.transition(id, TransactionState::InProgress)?;
+                    }
+                    journal.transition(id, TransactionState::Committed)?;
+                }
+            }
+        }
+    }
+    Ok((plan, report))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3343,5 +3457,125 @@ mod tests {
         assert_eq!(stored.chars().count(), MAX_JOURNAL_ERROR_CHARS);
         // And it survives the codec bound.
         assert!(decode_journal(&encode_journal(&journal).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn summary_counts_states_and_recovery() {
+        let mut journal = Journal::new();
+        journal
+            .record_committed_renames("done", &[(PathBuf::from("/d/a"), PathBuf::from("/d/b"))], 1)
+            .unwrap();
+        let pending = journal
+            .begin(
+                "interrupted",
+                vec![JournalStep::new(JournalStepKind::Move {
+                    from: PathBuf::from("/d/c"),
+                    to: PathBuf::from("/d/e"),
+                })],
+                2,
+            )
+            .unwrap();
+        journal
+            .transition(pending, TransactionState::InProgress)
+            .unwrap();
+        journal
+            .set_step_state(pending, 0, StepState::Failed, Some("boom"))
+            .unwrap();
+        let summary = journal.summary();
+        assert_eq!(summary.transactions, 2);
+        assert_eq!(summary.steps, 2);
+        assert_eq!(summary.committed, 1);
+        assert_eq!(summary.in_progress, 1);
+        assert_eq!(summary.needs_recovery, 1);
+        assert_eq!(summary.failed_steps, 1);
+        assert!(summary.undoable);
+        assert!(!summary.redoable);
+        assert_eq!(summary.latest_id, pending);
+    }
+
+    #[test]
+    fn execute_recovery_rollback_settles_aborted() {
+        let dir = TempDir::new("opjournal-exec-rollback");
+        let from = dir.path().join("a.txt");
+        let to = dir.path().join("b.txt");
+        std::fs::write(&to, b"moved").unwrap();
+        let mut journal = Journal::new();
+        let id = journal
+            .begin(
+                "batch",
+                vec![JournalStep::done(JournalStepKind::Rename {
+                    from: from.clone(),
+                    to: to.clone(),
+                })],
+                1,
+            )
+            .unwrap();
+        journal
+            .transition(id, TransactionState::InProgress)
+            .unwrap();
+        let (plan, report) =
+            execute_recovery(&mut journal, RecoveryDirection::Rollback, None).unwrap();
+        assert_eq!(plan.actions.len(), 1);
+        assert!(report.succeeded(), "{report:?}");
+        assert!(from.exists() && !to.exists());
+        assert_eq!(journal.get(id).unwrap().state, TransactionState::Aborted);
+        assert_eq!(journal.summary().needs_recovery, 0);
+    }
+
+    #[test]
+    fn execute_recovery_rollforward_settles_committed() {
+        let dir = TempDir::new("opjournal-exec-forward");
+        let from = dir.path().join("a.txt");
+        let to = dir.path().join("b.txt");
+        std::fs::write(&from, b"waiting").unwrap();
+        let mut journal = Journal::new();
+        // Planned only: roll-forward must pass through InProgress.
+        let id = journal
+            .begin(
+                "batch",
+                vec![JournalStep::new(JournalStepKind::Rename {
+                    from: from.clone(),
+                    to: to.clone(),
+                })],
+                1,
+            )
+            .unwrap();
+        let (_plan, report) =
+            execute_recovery(&mut journal, RecoveryDirection::RollForward, None).unwrap();
+        assert!(report.succeeded(), "{report:?}");
+        assert!(!from.exists() && to.exists());
+        assert_eq!(journal.get(id).unwrap().state, TransactionState::Committed);
+    }
+
+    #[test]
+    fn execute_recovery_ambiguous_leaves_state() {
+        let dir = TempDir::new("opjournal-exec-ambiguous");
+        let from = dir.path().join("a.txt");
+        let to = dir.path().join("b.txt");
+        std::fs::write(&from, b"one").unwrap();
+        std::fs::write(&to, b"two").unwrap();
+        let mut journal = Journal::new();
+        let id = journal
+            .begin(
+                "batch",
+                vec![JournalStep::new(JournalStepKind::Rename {
+                    from: from.clone(),
+                    to: to.clone(),
+                })],
+                1,
+            )
+            .unwrap();
+        journal
+            .transition(id, TransactionState::InProgress)
+            .unwrap();
+        let (_plan, report) =
+            execute_recovery(&mut journal, RecoveryDirection::Rollback, None).unwrap();
+        assert_eq!(report.manual.len(), 1);
+        assert!(from.exists() && to.exists(), "ambiguous never guessed");
+        assert_eq!(
+            journal.get(id).unwrap().state,
+            TransactionState::InProgress,
+            "state untouched for retry"
+        );
     }
 }

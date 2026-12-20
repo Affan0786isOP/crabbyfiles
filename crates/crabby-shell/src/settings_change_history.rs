@@ -60,6 +60,7 @@ pub enum ChangeSource {
     Import,
     Undo,
     Redo,
+    Agent,
     Reset,
 }
 impl ChangeSource {
@@ -70,6 +71,7 @@ impl ChangeSource {
             ChangeSource::Import => "import",
             ChangeSource::Undo => "undo",
             ChangeSource::Redo => "redo",
+            ChangeSource::Agent => "agent",
             ChangeSource::Reset => "reset",
         }
     }
@@ -80,6 +82,7 @@ impl ChangeSource {
             "import" => Some(ChangeSource::Import),
             "undo" => Some(ChangeSource::Undo),
             "redo" => Some(ChangeSource::Redo),
+            "agent" => Some(ChangeSource::Agent),
             "reset" => Some(ChangeSource::Reset),
             _ => None,
         }
@@ -198,6 +201,38 @@ impl SettingsJournal {
         Ok(seq)
     }
 
+    /// Record a marker for a bulk change (reset/import/profile)
+    /// whose individual values are not journaled: always
+    /// redacted, so undo/redo skip it instead of trying to set
+    /// a marker id and blocking earlier entries.
+    pub fn record_marker(
+        &mut self,
+        key: &str,
+        source: ChangeSource,
+        at_unix: i64,
+    ) -> Result<u64, String> {
+        let key = clean_key(key).ok_or("invalid settings key")?;
+        self.entries.truncate(self.cursor);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.push(ChangeEntry {
+            seq,
+            at_unix,
+            key,
+            old_value: None,
+            new_value: None,
+            source,
+            redacted: true,
+        });
+        self.cursor = self.entries.len();
+        if self.entries.len() > MAX_JOURNAL {
+            let excess = self.entries.len() - MAX_JOURNAL;
+            self.entries.drain(..excess);
+            self.cursor -= excess;
+        }
+        Ok(seq)
+    }
+
     /// Undo the latest change: returns (key, value to restore).
     /// Redacted entries cannot be undone (the value was never
     /// stored) and are skipped over, reported as None for that
@@ -224,22 +259,56 @@ impl SettingsJournal {
         None
     }
 
-    /// The entry `undo` would restore, without moving the
-    /// cursor (redacted entries are skipped exactly as undo
-    /// skips them, so a status label can never promise a
-    /// restore undo would not perform, or name a hidden
-    /// value).
-    pub fn peek_undo(&self) -> Option<&ChangeEntry> {
+    /// True when an undo step would actually restore a value
+    /// (a journal of only redacted entries cannot undo, and the
+    /// GUI button must say so instead of offering a dead click).
+    pub fn can_undo_change(&self) -> bool {
+        self.entries[..self.cursor].iter().any(|e| !e.redacted)
+    }
+    pub fn can_redo_change(&self) -> bool {
+        self.entries[self.cursor..].iter().any(|e| !e.redacted)
+    }
+    /// The entry the next undo/redo would restore (redacted
+    /// entries are skipped), for button subtitles.
+    pub fn next_undo_entry(&self) -> Option<&ChangeEntry> {
         self.entries[..self.cursor]
             .iter()
             .rev()
             .find(|e| !e.redacted)
     }
 
+    /// The entry `undo` would restore, without moving the
+    /// cursor (redacted entries are skipped exactly as undo
+    /// skips them, so a status label can never promise a
+    /// restore undo would not perform, or name a hidden
+    /// value). Alias of [`Self::next_undo_entry`].
+    pub fn peek_undo(&self) -> Option<&ChangeEntry> {
+        self.next_undo_entry()
+    }
+
     /// The entry `redo` would re-apply, without moving the
     /// cursor; same redacted-skip rule as `redo`.
+    /// Alias of [`Self::next_redo_entry`].
     pub fn peek_redo(&self) -> Option<&ChangeEntry> {
+        self.next_redo_entry()
+    }
+    pub fn next_redo_entry(&self) -> Option<&ChangeEntry> {
         self.entries[self.cursor..].iter().find(|e| !e.redacted)
+    }
+    /// Redacted entries an undo/redo step would skip over.
+    pub fn skipped_redacted(&self, undo: bool) -> usize {
+        if undo {
+            self.entries[..self.cursor]
+                .iter()
+                .rev()
+                .take_while(|e| e.redacted)
+                .count()
+        } else {
+            self.entries[self.cursor..]
+                .iter()
+                .take_while(|e| e.redacted)
+                .count()
+        }
     }
 
     /// History for one key, newest first.
@@ -439,6 +508,64 @@ impl SettingsJournal {
 
 pub fn journal_path(data_dir: &Path) -> PathBuf {
     data_dir.join("settings-journal.txt")
+}
+
+/// Outcome of one shared undo/redo step (GUI buttons, agent
+/// verbs and the CLI all run this, so they cannot drift).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JournalStep {
+    Applied {
+        id: String,
+        value: Option<String>,
+        status: String,
+        skipped_redacted: usize,
+    },
+    Nothing {
+        skipped_redacted: usize,
+    },
+}
+
+/// Run one undo (`undo=true`) or redo step: move the cursor
+/// past any redacted entries (skipped, counted, never guessed),
+/// then hand the (id, value) to `apply`, which must re-validate
+/// through the settings set path. On refusal the cursor is
+/// restored exactly (including the skipped redacted entries),
+/// so journal state stays honest. The caller persists the
+/// journal and the settings after `Applied`.
+pub fn apply_journal_step(
+    journal: &mut SettingsJournal,
+    undo: bool,
+    apply: impl FnOnce(&str, &str) -> Result<String, String>,
+) -> Result<JournalStep, String> {
+    let saved_cursor = journal.cursor;
+    let skipped = journal.skipped_redacted(undo);
+    let step = if undo { journal.undo() } else { journal.redo() };
+    let Some((id, value)) = step else {
+        // Nothing restorable: the cursor walked over redacted
+        // entries only; restore it so history display and
+        // can-undo state do not silently change.
+        let skipped = if undo {
+            saved_cursor
+        } else {
+            journal.entries.len() - saved_cursor
+        };
+        journal.cursor = saved_cursor;
+        return Ok(JournalStep::Nothing {
+            skipped_redacted: skipped,
+        });
+    };
+    match apply(&id, value.as_deref().unwrap_or("")) {
+        Ok(status) => Ok(JournalStep::Applied {
+            id,
+            value,
+            status,
+            skipped_redacted: skipped,
+        }),
+        Err(e) => {
+            journal.cursor = saved_cursor;
+            Err(e)
+        }
+    }
 }
 
 /// Diff two snapshots (baseline vs current), sorted by key.
@@ -647,5 +774,67 @@ cursor\t2\n";
         assert_eq!(j.peek_redo().map(|e| e.key.as_str()), Some("theme"));
         assert_eq!(j.redo(), Some(("theme".into(), Some("dark".into()))));
         assert_eq!(j.peek_redo(), None, "redacted tail is not redoable");
+    }
+
+    #[test]
+    fn journal_step_skips_redacted_and_restores_cursor_on_refusal() {
+        let mut j = SettingsJournal::new();
+        j.record("theme", Some("dark"), Some("glass"), ChangeSource::User, 1)
+            .unwrap();
+        j.record(
+            "account.password",
+            Some("old-secret"),
+            Some("new-secret"),
+            ChangeSource::User,
+            2,
+        )
+        .unwrap();
+        assert!(j.can_undo_change());
+        assert_eq!(j.next_undo_entry().unwrap().key, "theme");
+        assert_eq!(j.skipped_redacted(true), 1);
+        let before = j.clone();
+        let err = apply_journal_step(&mut j, true, |_, _| Err("refused".to_string()));
+        assert_eq!(err.unwrap_err(), "refused");
+        assert_eq!(j, before);
+        let step = apply_journal_step(&mut j, true, |id, v| Ok(format!("{id}={v}"))).unwrap();
+        match step {
+            JournalStep::Applied {
+                id,
+                value,
+                skipped_redacted,
+                ..
+            } => {
+                assert_eq!(id, "theme");
+                assert_eq!(value.as_deref(), Some("dark"));
+                assert_eq!(skipped_redacted, 1);
+            }
+            other => panic!("expected Applied, got {other:?}"),
+        }
+        assert!(!j.can_undo_change());
+        assert!(j.can_redo_change());
+        assert!(matches!(
+            apply_journal_step(&mut j, false, |_, _| Ok("ok".into())).unwrap(),
+            JournalStep::Applied { .. }
+        ));
+        assert!(matches!(
+            apply_journal_step(&mut j, false, |_, _| Ok("ok".into())).unwrap(),
+            JournalStep::Nothing { .. }
+        ));
+        let mut only = SettingsJournal::new();
+        only.record(
+            "account.password",
+            Some("a"),
+            Some("b"),
+            ChangeSource::User,
+            3,
+        )
+        .unwrap();
+        let before = only.clone();
+        match apply_journal_step(&mut only, true, |_, _| Ok("ok".into())).unwrap() {
+            JournalStep::Nothing { skipped_redacted } => assert_eq!(skipped_redacted, 1),
+            other => panic!("expected Nothing, got {other:?}"),
+        }
+        assert_eq!(only, before);
+        assert!(!only.can_undo_change());
     }
 }

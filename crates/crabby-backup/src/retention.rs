@@ -163,6 +163,21 @@ impl Default for PrunePolicy {
     }
 }
 
+/// Canonical policy number: digits only, no sign, no leading
+/// zeros. `+5`/`05` parse in Rust but are not spellings the
+/// policy writers emit; accepting them lets a spliced file
+/// smuggle values past a reader that compares text.
+fn parse_policy_u64(v: &str) -> Option<u64> {
+    if v.is_empty()
+        || v.len() > 20
+        || !v.bytes().all(|b| b.is_ascii_digit())
+        || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 impl PrunePolicy {
     /// Bridge from the original age-window GFS policy, keeping
     /// its numbers and filling the new fields with defaults.
@@ -279,7 +294,8 @@ impl PrunePolicy {
                 return Err(format!("duplicate policy key {key:?}"));
             }
             let num = |v: &str| -> Result<u64, String> {
-                v.parse::<u64>()
+                parse_policy_u64(v)
+                    .ok_or(())
                     .map_err(|_| format!("policy {key}={v:?} is not a non-negative number"))
             };
             let count = |v: &str| -> Result<usize, String> {
@@ -1415,5 +1431,12 @@ mod tests {
             10
         );
         assert!(plan.summary().contains("unique bytes"));
+    }
+    #[test]
+    fn proof16_policy_noncanonical_numbers_refused() {
+        assert!(PrunePolicy::from_text("keep_last=+3").is_err());
+        assert!(PrunePolicy::from_text("keep_last=03").is_err());
+        assert!(PrunePolicy::from_text("keep_last=3").is_ok());
+        assert!(PrunePolicy::from_text("keep_last=0").is_ok());
     }
 }

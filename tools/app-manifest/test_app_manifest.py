@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Seeded false-ready regressions for app_manifest.py (proof round 15b).
+"""Seeded false-ready regressions for app_manifest.py (proof 15b+16).
 
 Every case here passed (or crashed) on the pre-15b checker while the
 website/listing facts were stale, wrong, or fabricated; each was
 demonstrated against the old code before the fix. Offline, stdlib
 only. Run: python3 tools/app-manifest/test_app_manifest.py
+(or: python3 tools/app-manifest/app_manifest.py test). Proof round
+16 cases: every one passed on the pre-16 checker -- an app could be
+deleted, claim a signed release/live page/registered default
+handler, ship an empty icon and 0-byte screenshots, or point at a
+crate whose entry file builds nothing.
 """
+import binascii
 import copy
 import importlib.util
 import os
@@ -25,6 +31,16 @@ README = (am.ROOT / "README.md").read_text(encoding="utf-8")
 CATALOG = (am.ROOT / "packaging/suite-apps.tsv").read_text(encoding="utf-8")
 
 
+def _png_1x1():
+    ihdr = b"IHDR" + (1).to_bytes(4, "big") + (1).to_bytes(4, "big") \
+        + bytes([8, 2, 0, 0, 0])
+    return (b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + ihdr
+            + (binascii.crc32(ihdr) & 0xFFFFFFFF).to_bytes(4, "big"))
+
+
+PNG_1X1 = _png_1x1()
+
+
 def mutated(slug, fn):
     manifests = copy.deepcopy(REAL)
     fn(manifests[slug][1], manifests)
@@ -40,6 +56,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual((errors, warnings), ([], []))
         self.assertEqual(am.check_readme_table(REAL, README), [])
         self.assertEqual(am.check_suite_catalog(REAL, CATALOG), [])
+        self.assertEqual(am.check_roster(REAL), [])
+        self.assertEqual(am.check_entry_points(REAL), [])
 
 
 class ScreenshotsAndIcon(unittest.TestCase):
@@ -188,17 +206,17 @@ class TempTree(unittest.TestCase):
     def manifest(self, icon_text, shots=("-light.png", "-dark.png",
                                          "-glass.png")):
         crate = self.root / "crates/crabby-x"
-        (crate / "src").mkdir(parents=True)
+        (crate / "src").mkdir(parents=True, exist_ok=True)
         (crate / "src/main.rs").write_text("fn main() {}\n")
         (crate / "Cargo.toml").write_text(
             '[package]\nname = "crabby-x"\nversion = "0.1.0"\n')
         icon = self.root / "assets/icons/crabby-x.svg"
-        icon.parent.mkdir(parents=True)
+        icon.parent.mkdir(parents=True, exist_ok=True)
         icon.write_text(icon_text)
         gallery = self.root / "screenshots/apps/x"
-        gallery.mkdir(parents=True)
+        gallery.mkdir(parents=True, exist_ok=True)
         for name in shots:
-            (gallery / ("x" + name)).write_bytes(b"\x89PNG")
+            (gallery / ("x" + name)).write_bytes(PNG_1X1)
         m = copy.deepcopy(REAL["archive"][1])
         m["app"].update(name="Crabby X", slug="x", accent="#112233",
                         icon_master="assets/icons/crabby-x.svg")
@@ -269,6 +287,145 @@ class TempTree(unittest.TestCase):
         problem = am.check_generate_destination(
             "x", ["website-page.json", "listing-metadata.json"])
         self.assertTrue(problem and "hardlinked" in problem, problem)
+
+
+class RosterAndClaims(unittest.TestCase):
+    def test_deleted_app_fails_roster(self):
+        subset = {k: v for k, v in REAL.items() if k != "archive"}
+        errors = am.check_roster(subset)
+        self.assertTrue(any("archive" in e and "missing" in e
+                            for e in errors), errors)
+
+    def test_tier_name_category_drift_fails_roster(self):
+        manifests = copy.deepcopy(REAL)
+        manifests["archive"][1]["app"].update(
+            tier=3, name="Crabby Zebra", category="calculator")
+        errors = am.check_roster(manifests)
+        self.assertEqual(len(errors), 3, errors)
+
+    def test_unreached_claims_refused(self):
+        def fn(m, _a):
+            m["platforms"]["status"] = "released-signed"
+            m["website"]["page_status"] = "live"
+            m["associations"]["status"] = "registered"
+            m["associations"]["default_for"] = ["zip"]
+        errors = mutated("archive", fn)
+        for needle in ("platforms.status", "page_status",
+                       "associations.status", "default_for"):
+            self.assertTrue(any(needle in e for e in errors),
+                            (needle, errors))
+
+    def test_files_claims_pinned_both_ways(self):
+        errors = mutated("files", lambda m, _a: (
+            m["platforms"].update(
+                status="not-yet-standalone-released"),
+            m["website"].update(page_status="planned")))
+        self.assertTrue(any("platforms.status" in e for e in errors),
+                        errors)
+        self.assertTrue(any("page_status" in e for e in errors),
+                        errors)
+
+    def test_empty_owner_todo_refused(self):
+        errors = mutated("archive",
+                         lambda m, _a: m["owner"].update(todo=[]))
+        self.assertTrue(any("owner.todo" in e for e in errors), errors)
+
+    def test_screenshots_container_and_overlap_refused(self):
+        errors = mutated("archive", lambda m, _a: m["website"].update(
+            screenshots_dir="screenshots/apps"))
+        self.assertTrue(any("screenshots_dir" in e for e in errors),
+                        errors)
+        # Ancestor of pdf's gallery (screenshots/apps/pdf is under
+        # screenshots/apps/archive only if nested; use a parent of
+        # another app's dir that is not the container itself).
+        errors = mutated("files", lambda m, _a: m["website"].update(
+            screenshots_dir="screenshots/apps/archive/deeper"))
+        self.assertTrue(any("overlaps" in e for e in errors), errors)
+
+    def test_pitch_bold_emoji_nbsp_refused(self):
+        for pitch in ("**Fast** archive tool for everyone now!!",
+                      "Fast archive tool \U0001f980 for everyone now!!",
+                      "Fast\u00a0archive tool for everyone now!!"):
+            errors = mutated("archive", lambda m, _a, p=pitch:
+                             m["app"].update(pitch=p))
+            self.assertTrue(any("pitch" in e for e in errors),
+                            (pitch, errors))
+
+    def test_catalog_display_drift_refused(self):
+        drifted = CATALOG.replace("\tCrabby Archive\t",
+                                  "\tCrabby Archiver\t", 1)
+        errors = am.check_suite_catalog(REAL, drifted)
+        self.assertTrue(any("display" in e for e in errors), errors)
+
+    def test_readme_tilde_fence_and_pre_masking(self):
+        row = ReadmeMasking.ROW
+        for masked in (README.replace(row, "~~~\n" + row + "~~~\n"),
+                       README.replace(row, "<pre>\n" + row + "</pre>\n")):
+            errors = am.check_readme_table(REAL, masked)
+            self.assertTrue(any("no app-table row" in e
+                                for e in errors), errors)
+
+    def test_main_argv_exact_shapes(self):
+        self.assertEqual(am.main(["app_manifest.py", "test", "extra"]), 2)
+        self.assertEqual(am.main(["app_manifest.py", "--bogus"]), 2)
+
+
+class TempTreeProof16(TempTree):
+    def test_empty_svg_icon_refused(self):
+        errors, _ = am.validate(self.manifest(
+            '<svg xmlns="http://www.w3.org/2000/svg"></svg>'))
+        self.assertTrue(any("icon_master" in e for e in errors),
+                        errors)
+
+    def test_style_and_stylesheet_pi_icon_refused(self):
+        for svg in (
+                self.GOOD_SVG.replace(
+                    "</svg>",
+                    '<style>@import "https://example.invalid/x.css";'
+                    "</style></svg>"),
+                '<?xml-stylesheet href="https://example.invalid/x.css"?>'
+                + self.GOOD_SVG):
+            errors, _ = am.validate(self.manifest(svg))
+            self.assertTrue(any("icon_master" in e for e in errors),
+                            errors)
+
+    def test_zero_byte_and_text_png_trio_refused(self):
+        manifests = self.manifest(self.GOOD_SVG)
+        gallery = self.root / "screenshots/apps/x"
+        (gallery / "x-light.png").write_bytes(b"")
+        errors, _ = am.validate(manifests)
+        self.assertTrue(any("not a PNG" in e for e in errors), errors)
+        (gallery / "x-light.png").write_bytes(b"not a png at all.....")
+        errors, _ = am.validate(manifests)
+        self.assertTrue(any("not a PNG" in e for e in errors), errors)
+
+    def test_entry_without_fn_main_refused(self):
+        manifests = self.manifest(self.GOOD_SVG)
+        (self.root / "crates/crabby-x/src/main.rs").write_text(
+            "pub fn helper() {}\n")
+        errors = am.check_entry_points(manifests)
+        self.assertTrue(any("fn main" in e for e in errors), errors)
+
+    def test_undefined_required_feature_refused(self):
+        manifests = self.manifest(self.GOOD_SVG)
+        (self.root / "crates/crabby-x/Cargo.toml").write_text(
+            '[package]\nname = "crabby-x"\nversion = "0.1.0"\n'
+            '[[bin]]\nname = "crabby-x"\npath = "src/main.rs"\n'
+            'required-features = ["ghost"]\n'
+            '[features]\ndefault = ["ghost"]\n')
+        errors = am.check_entry_points(manifests)
+        self.assertTrue(any("required-features" in e for e in errors),
+                        errors)
+
+    def test_duplicate_toml_key_is_load_error(self):
+        app = self.root / "apps/x"
+        app.mkdir(parents=True)
+        (app / "app.toml").write_text(
+            "schema_version = 1\nschema_version = 1\n")
+        manifests, errors = am.load_manifests()
+        self.assertEqual(manifests, {})
+        self.assertTrue(any("cannot parse" in e for e in errors),
+                        errors)
 
 
 if __name__ == "__main__":

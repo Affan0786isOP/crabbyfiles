@@ -8,6 +8,7 @@ Usage (from repo root):
     python3 tools/app-manifest/app_manifest.py check-generated
     python3 tools/app-manifest/app_manifest.py generate files
     python3 tools/app-manifest/app_manifest.py summary
+    python3 tools/app-manifest/app_manifest.py test
 
 `check` validates every apps/<slug>/app.toml and exits non-zero on any
 error; it also runs the generated-metadata drift gate, the suite-
@@ -29,8 +30,19 @@ uniqueness checks), icon/screenshots/crate/accent are unique per app,
 the icon is a script-free SVG, screenshots_dir must hold a real
 Light/Dark/Glass PNG trio, human copy carries no control/bidi/
 zero-width or markdown/HTML masking, and README rows hidden in HTML
-comments or code fences do not count as published rows.
+comments or code fences do not count as published rows. Proof round
+16: the documented 19-app roster (slug/tier/name/category) and the
+current claims state (only Files is a released unsigned pre-release
+with a live-as-homepage page; no app is signed, registered, live, or
+a default handler yet) are pinned, so deleting an app or claiming a
+state the project has not reached fails instead of passing on
+vocabulary alone; icon/screenshot/entry-point contents are checked,
+not just names. `test` runs the seeded test_app_manifest.py suite;
+wiring that suite into the packaging workflow/test-packaging is owed
+by the release lane (docs/APP_MANIFEST.md) -- `check` alone does not
+run it.
 """
+import binascii
 import json
 import os
 import re
@@ -81,9 +93,20 @@ def read_bounded_text(path, limit=MAX_READ_BYTES):
 
 # SVG elements/attributes that turn an icon master into active or
 # externally-referencing content when a website inlines it.
-SVG_FORBIDDEN_TAGS = {"script", "foreignobject", "image", "use", "a",
+SVG_FORBIDDEN_TAGS = {"script", "style", "foreignobject", "image", "use", "a",
                       "animate", "animatetransform", "set", "iframe",
                       "object", "embed", "link", "meta", "base"}
+
+
+SVG_DRAWING_TAGS = {"path", "rect", "circle", "ellipse", "line",
+                    "polyline", "polygon"}
+
+
+def _positive_number(value):
+    try:
+        return float(value) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 def check_icon_svg(icon, icon_path):
@@ -108,12 +131,32 @@ def check_icon_svg(icon, icon_path):
         return f"icon_master cannot read {icon}: {exc}"
     if "<!DOCTYPE" in text or "<!ENTITY" in text:
         return f"icon_master {icon} carries a DOCTYPE/ENTITY (refused)"
+    # Processing instructions (xml-stylesheet above all) pull external
+    # CSS into an inlined icon; only the XML declaration may appear.
+    for pi in re.findall(r"<\?[^>]*", text):
+        if not pi.startswith("<?xml "):
+            return (f"icon_master {icon} carries a processing "
+                    f"instruction {pi[:40]!r} (refused)")
     try:
         root = ET.fromstring(text)
     except ET.ParseError as exc:
         return f"icon_master {icon} is not well-formed SVG/XML: {exc}"
     if root.tag.rsplit("}", 1)[-1].lower() != "svg":
         return f"icon_master {icon} root element is not <svg>"
+    # An empty <svg/> or one with no viewport renders as nothing on
+    # the page/listing while passing every name/existence check.
+    view_box = root.get("viewBox", "").replace(",", " ").split()
+    dims_ok = len(view_box) == 4 and all(
+        _positive_number(v) for v in view_box[2:])
+    if not dims_ok:
+        dims_ok = _positive_number(root.get("width", "")) and \
+            _positive_number(root.get("height", ""))
+    if not dims_ok:
+        return (f"icon_master {icon} has no positive viewBox or "
+                "width/height; it would render at no size")
+    if not any(elem.tag.rsplit("}", 1)[-1].lower() in SVG_DRAWING_TAGS
+               for elem in root.iter()):
+        return f"icon_master {icon} contains no drawing element"
     for elem in root.iter():
         tag = elem.tag.rsplit("}", 1)[-1].lower()
         if tag in SVG_FORBIDDEN_TAGS:
@@ -162,11 +205,49 @@ def check_screenshots_dir(shots, shots_path):
             for suffix in found:
                 if name.endswith(suffix):
                     found[suffix] = True
+                    png_err = check_png_header(full)
+                    if png_err:
+                        return (f"screenshots_dir {shots} trio file "
+                                f"{name!r} {png_err}")
     missing = [suffix for suffix, ok in found.items() if not ok]
     if missing:
         return (f"screenshots_dir {shots} lacks a Light/Dark/Glass PNG "
                 f"trio (missing *{', *'.join(missing)}); website "
                 "screenshots must exist before the page claims them")
+    return None
+
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def check_png_header(path):
+    """A trio file must be a real PNG, not a 0-byte/text placeholder.
+
+    Header only (magic + IHDR dimensions + IHDR CRC): pixel data is
+    the gallery checkers' job, but a file that is not even a PNG must
+    not satisfy the Light/Dark/Glass trio by suffix alone.
+    """
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return "is non-regular or hardlinked"
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            head = os.read(fd, 33)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        return f"cannot read: {exc}"
+    if len(head) < 33 or not head.startswith(PNG_MAGIC) \
+            or head[12:16] != b"IHDR":
+        return "is not a PNG (bad magic/IHDR header)"
+    width = int.from_bytes(head[16:20], "big")
+    height = int.from_bytes(head[20:24], "big")
+    if width == 0 or height == 0:
+        return "is a PNG with zero dimensions"
+    if binascii.crc32(head[12:29]) & 0xFFFFFFFF != \
+            int.from_bytes(head[29:33], "big"):
+        return "is a PNG with a corrupt IHDR CRC"
     return None
 
 
@@ -198,6 +279,62 @@ MIME_RE = re.compile(
     r"^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$")
 KEYWORD_RE = re.compile(r"^[a-z0-9]+(?:[ .-][a-z0-9]+)*$")
 PLATFORM_ORDER = ["windows", "linux", "macos"]
+
+# The documented roster (docs/APP_MANIFEST.md tiers table): slug ->
+# (tier, display name, category). Without this pin, deleting an app
+# directory entirely, swapping tiers, or renaming an app to an
+# unrelated "Crabby X" all passed check-generated -- every remaining
+# manifest was self-consistent, so nothing noticed the suite had
+# shrunk or drifted from the documented 19. Adding/removing an app or
+# changing a tier/name/category is a roster change here and in the
+# doc together.
+EXPECTED_APPS = {
+    "archive": (1, "Crabby Archive", "archiver"),
+    "backup": (2, "Crabby Backup", "backup"),
+    "browser": (1, "Crabby Browser", "web-browser"),
+    "calculator": (3, "Crabby Calculator", "calculator"),
+    "calendar": (2, "Crabby Calendar", "calendar"),
+    "clipboard": (3, "Crabby Clipboard", "clipboard"),
+    "clock": (3, "Crabby Clock", "clock"),
+    "editor": (2, "Crabby Editor", "text-editor"),
+    "files": (1, "Crabby Files", "file-manager"),
+    "mail": (1, "Crabby Mail", "email"),
+    "media": (1, "Crabby Media", "media-player"),
+    "notes": (1, "Crabby Notes", "notes"),
+    "office": (1, "Crabby Office", "office-suite"),
+    "paint": (1, "Crabby Paint", "graphics"),
+    "pdf": (1, "Crabby PDF", "document-viewer"),
+    "store": (2, "Crabby Store", "app-store"),
+    "tasks": (2, "Crabby Tasks", "system-monitor"),
+    "terminal": (1, "Crabby Terminal", "terminal"),
+    "viewer": (2, "Crabby Viewer", "image-viewer"),
+}
+
+
+def check_roster(manifests):
+    """Manifest set must be exactly the documented 19-app roster."""
+    errors = []
+    for slug in sorted(set(EXPECTED_APPS) - set(manifests)):
+        errors.append(f"apps/{slug}/app.toml: documented app missing "
+                      "(roster is 19 apps; docs/APP_MANIFEST.md)")
+    for slug in sorted(set(manifests) - set(EXPECTED_APPS)):
+        errors.append(f"apps/{slug}/app.toml: app not in the "
+                      "documented roster (add it to EXPECTED_APPS and "
+                      "docs/APP_MANIFEST.md together)")
+    for slug in sorted(set(manifests) & set(EXPECTED_APPS)):
+        tier, name, category = EXPECTED_APPS[slug]
+        app = manifests[slug][1].get("app", {})
+        if not isinstance(app, dict):
+            continue  # validate() reports the non-table section
+        for field, want in (("tier", tier), ("name", name),
+                            ("category", category)):
+            if app.get(field) != want:
+                errors.append(
+                    f"apps/{slug}/app.toml: app.{field} is "
+                    f"{app.get(field)!r}, documented roster says "
+                    f"{want!r}")
+    return errors
+
 
 # section -> required keys (the complete key set for schema v1)
 REQUIRED = {
@@ -300,20 +437,45 @@ def clean_copy(value, allow_newline=False, metachars=True):
     """
     if not isinstance(value, str) or not value or value != value.strip():
         return False
-    if "  " in value or (metachars and any(c in value for c in "|<>`[]\\")):
+    if "  " in value or (metachars and any(c in value for c in "|<>`[]\\*~")):
         return False
     for c in value:
         if allow_newline and c == "\n":
             continue
-        if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp"):
+        # So/Sk: emoji and symbol glyphs (no emojis in product copy);
+        # Zs other than the plain space: NBSP-style masking spaces.
+        if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "So", "Sk") \
+                or (unicodedata.category(c) == "Zs" and c != " "):
             return False
     return True
+
+
+def _path_key(value):
+    """Uniqueness key immune to case/Unicode-normalization aliasing.
+
+    Two paths differing only by case or NFC/NFD spelling are distinct
+    files on Linux but the same file on a default macOS/Windows
+    checkout, so exact-string uniqueness let one app claim another's
+    icon/gallery/crate there.
+    """
+    return unicodedata.normalize("NFC", value).casefold()
+
+
+def _overlap_error(kind, value, seen):
+    """Ancestor/descendant claim overlap (exact-duplicate is separate)."""
+    for other, tag in seen.items():
+        if value.startswith(other + "/") or other.startswith(value + "/"):
+            return (f"{kind} {value!r} overlaps {other!r} already "
+                    f"claimed by {tag} (a container directory claims "
+                    "every app under it)")
+    return None
 
 
 def validate(manifests):
     errors, warnings = [], []
     seen_slugs, seen_names, seen_crates, seen_defaults = {}, {}, {}, {}
     seen_icons, seen_shots, seen_crate_names, seen_accents = {}, {}, {}, {}
+    seen_shot_paths, seen_crate_paths = {}, {}  # originals, for overlap
     for dirname, (path, m) in manifests.items():
         tag = f"apps/{dirname}/app.toml"
 
@@ -383,9 +545,9 @@ def validate(manifests):
         name = text("app", "name")
         if not NAME_RE.match(name):
             err(f"name must follow 'Crabby X', got {name!r}")
-        if name in seen_names:
-            err(f"duplicate app name {name!r} (also {seen_names[name]})")
-        seen_names[name] = tag
+        if _path_key(name) in seen_names:
+            err(f"duplicate app name {name!r} (also {seen_names[_path_key(name)]})")
+        seen_names[_path_key(name)] = tag
         pitch = text("app", "pitch")
         if not (20 <= len(pitch) <= 160):
             err(f"pitch length {len(pitch)} outside 20..160")
@@ -407,12 +569,12 @@ def validate(manifests):
         if icon_path is None:
             err(f"icon_master must be a canonical repo-relative path "
                 f"inside the repo: {icon!r}")
-        elif icon in seen_icons:
+        elif _path_key(icon) in seen_icons:
             err(f"icon_master {icon!r} already claimed by "
-                f"{seen_icons[icon]} (one app's page must not ship "
-                "another app's icon)")
+                f"{seen_icons[_path_key(icon)]} (one app's page must not ship "
+                "another app's icon; case/normalization aliases count)")
         else:
-            seen_icons[icon] = tag
+            seen_icons[_path_key(icon)] = tag
             icon_err = check_icon_svg(icon, icon_path)
             if icon_err:
                 err(icon_err)
@@ -427,9 +589,14 @@ def validate(manifests):
         if crate_dir is None or not crate_dir.is_dir():
             err(f"crate_path must be an existing repo-relative directory: {crate_path!r}")
         else:
-            if crate_path in seen_crates:
-                err(f"crate_path {crate_path!r} already claimed by {seen_crates[crate_path]}")
-            seen_crates[crate_path] = tag
+            if _path_key(crate_path) in seen_crates:
+                err(f"crate_path {crate_path!r} already claimed by {seen_crates[_path_key(crate_path)]}")
+            overlap = _overlap_error("crate_path", crate_path,
+                                     seen_crate_paths)
+            if overlap:
+                err(overlap)
+            seen_crates[_path_key(crate_path)] = tag
+            seen_crate_paths[crate_path] = tag
             cargo_toml = crate_dir / "Cargo.toml"
             cargo_mode = _lstat_mode(cargo_toml)
             if cargo_mode is None or stat.S_ISLNK(cargo_mode) \
@@ -437,10 +604,10 @@ def validate(manifests):
                 err(f"{crate_path}/Cargo.toml missing, symlinked, or "
                     "non-regular; crate identity must be committed")
             crate_name = text("binary", "crate_name")
-            if crate_name in seen_crate_names:
+            if _path_key(crate_name) in seen_crate_names:
                 err(f"crate_name {crate_name!r} already claimed by "
-                    f"{seen_crate_names[crate_name]}")
-            seen_crate_names[crate_name] = tag
+                    f"{seen_crate_names[_path_key(crate_name)]}")
+            seen_crate_names[_path_key(crate_name)] = tag
             actual_name = crate_field(crate_path, "name")
             if actual_name != text("binary", "crate_name"):
                 err(f"crate_name {binary.get('crate_name')!r} "
@@ -455,6 +622,13 @@ def validate(manifests):
         if assoc_status not in ASSOCIATION_STATUSES:
             err(f"associations.status must be one of {sorted(ASSOCIATION_STATUSES)}, "
                 f"got {assoc_status!r}")
+        elif assoc_status != "proposed-owner-confirm":
+            # Claims pin (docs/APP_MANIFEST.md): no association is
+            # registered with any OS yet. Vocabulary alone let a
+            # manifest claim registration that never happened; when
+            # registration is real, update this pin and the doc.
+            err("associations.status claims registration no OS has "
+                "granted yet (pinned: proposed-owner-confirm)")
         extensions = text_list("associations", "extensions")
         for ext in extensions:
             if not EXTENSION_RE.match(ext):
@@ -463,7 +637,12 @@ def validate(manifests):
         for mime in text_list("associations", "mime_types"):
             if not MIME_RE.match(mime):
                 err(f"mime_type {mime!r} is not a well-formed type/subtype")
-        for ext in text_list("associations", "default_for"):
+        default_for = text_list("associations", "default_for")
+        if default_for:
+            err("default_for claims default-handler status that is an "
+                "unmade owner decision (pinned empty; "
+                "docs/APP_MANIFEST.md)")
+        for ext in default_for:
             if ext not in extensions:
                 err(f"default_for {ext!r} is not in associations.extensions")
             if ext in seen_defaults:
@@ -481,6 +660,17 @@ def validate(manifests):
         if platform_status not in PLATFORM_STATUSES:
             err(f"platforms.status must be one of {sorted(PLATFORM_STATUSES)}, "
                 f"got {platform_status!r}")
+        else:
+            # Claims pin: only Files has shipped (unsigned
+            # pre-release); nothing is signed. A manifest edit alone
+            # must not mint a release -- update this pin and
+            # docs/APP_MANIFEST.md when a release actually happens.
+            want_status = ("released-prerelease-unsigned"
+                           if slug == "files"
+                           else "not-yet-standalone-released")
+            if platform_status != want_status:
+                err(f"platforms.status {platform_status!r} claims a "
+                    f"release state not reached (pinned: {want_status})")
 
         short = text("listing", "short_description")
         if not (20 <= len(short) <= 160):
@@ -532,15 +722,22 @@ def validate(manifests):
             err(f"website.path must be /apps/{slug}")
         shots = text("website", "screenshots_dir")
         shots_path = contained_path(shots)
-        if shots_path is None or not shots.startswith("screenshots/"):
-            err(f"screenshots_dir must be a canonical path under "
-                f"screenshots/: {shots!r}")
-        elif shots in seen_shots:
+        if shots_path is None or not shots.startswith("screenshots/") \
+                or shots == "screenshots/apps":
+            err(f"screenshots_dir must be one app's canonical gallery "
+                f"under screenshots/ (not the screenshots/apps "
+                f"container): {shots!r}")
+        elif _path_key(shots) in seen_shots:
             err(f"screenshots_dir {shots!r} already claimed by "
-                f"{seen_shots[shots]} (one app's page must not ship "
-                "another app's screenshots)")
+                f"{seen_shots[_path_key(shots)]} (one app's page must not ship "
+                "another app's screenshots; case/normalization "
+                "aliases count)")
+        elif _overlap_error("screenshots_dir", shots, seen_shot_paths):
+            err(_overlap_error("screenshots_dir", shots,
+                               seen_shot_paths))
         else:
-            seen_shots[shots] = tag
+            seen_shots[_path_key(shots)] = tag
+            seen_shot_paths[shots] = tag
             shots_err = check_screenshots_dir(shots, shots_path)
             if shots_err:
                 err(shots_err)
@@ -548,6 +745,12 @@ def validate(manifests):
         if page_status not in PAGE_STATUSES:
             err(f"website.page_status must be one of {sorted(PAGE_STATUSES)}, "
                 f"got {page_status!r}")
+        else:
+            want_page = "live-as-homepage" if slug == "files" else "planned"
+            if page_status != want_page:
+                err(f"website.page_status {page_status!r} claims a "
+                    f"page state not reached (pinned: {want_page}; "
+                    "no /apps/<slug> page is live yet)")
 
         if text("release", "version_source") != "crate Cargo.toml":
             err("release.version_source must be 'crate Cargo.toml'")
@@ -565,7 +768,7 @@ def validate(manifests):
                 err(f"limits.honest_limits entry {entry!r} must be clean "
                     "copy of at least 20 chars (every app states its "
                     "limits in words, not a placeholder)")
-        for entry in text_list("owner", "todo"):
+        for entry in text_list("owner", "todo", allow_empty=False):
             if not clean_copy(entry, metachars=False):
                 err(f"owner.todo entry {entry!r} must be clean "
                     "single-line copy")
@@ -805,6 +1008,15 @@ KNOWN_SUITE_ID_DRIFT = {
     "editor": "text-editor",   # crate/binary crabby-text-editor
     "tasks": "task-manager",   # crate/binary crabby-task-manager
 }
+# Catalog display names for the same four drift apps; every other
+# app's catalog display must equal its manifest name, so the name
+# installers show cannot drift from the name listings/website show.
+KNOWN_SUITE_DISPLAY = {
+    "files": "CrabbyFiles",
+    "viewer": "Crabby Image Viewer",
+    "editor": "Crabby Text Editor",
+    "tasks": "Crabby Task Manager",
+}
 SUITE_CATALOG = ROOT / "packaging" / "suite-apps.tsv"
 
 
@@ -839,7 +1051,7 @@ def check_suite_catalog(manifests, catalog_text=None):
                 errors.append("packaging/suite-apps.tsv: header has "
                               "duplicate or whitespace-padded columns")
                 return errors
-            for column in ("id", "binary", "package"):
+            for column in ("id", "binary", "package", "display"):
                 if column not in header:
                     errors.append("packaging/suite-apps.tsv: header lacks "
                                   f"{column!r} column")
@@ -900,6 +1112,13 @@ def check_suite_catalog(manifests, catalog_text=None):
             errors.append(
                 f"{tag}: crate_name {crate_name!r} != suite catalog "
                 f"package {row['package']!r} for id {suite_id!r}")
+        want_display = KNOWN_SUITE_DISPLAY.get(
+            slug, m.get("app", {}).get("name"))
+        if row["display"] != want_display:
+            errors.append(
+                f"{tag}: suite catalog display {row['display']!r} != "
+                f"manifest name {want_display!r} for id {suite_id!r} "
+                "(installer name must not drift from listing name)")
     return errors
 
 
@@ -911,7 +1130,11 @@ def check_entry_points(manifests):
     inside the crate; with no [[bin]], Cargo's implicit binary is
     src/main.rs named after the package, so that file must exist
     and autobins must not be off. A manifest pointing at a library
-    crate with no entry point claims an app that does not ship.
+    crate with no entry point claims an app that does not ship. The
+    entry file must also contain a `fn main` (lexical check, not
+    rustc: an empty or library-only main.rs builds no binary), and
+    every required-feature must be a defined feature (or optional
+    dependency), not just a string repeated in `default`.
     """
     errors = []
     for slug, (_, m) in sorted(manifests.items()):
@@ -945,21 +1168,34 @@ def check_entry_points(manifests):
                     f"{crate_path}/Cargo.toml (found {names!r}); the "
                     "manifest claims a binary the crate does not build")
                 continue
-            default_features = cargo.get("features", {}).get("default", [])
+            features = cargo.get("features", {})
+            if not isinstance(features, dict):
+                features = {}
+            default_features = features.get("default", [])
             if not isinstance(default_features, list):
                 default_features = []
+            defined = set(features)
+            for deps_key in ("dependencies", "dev-dependencies",
+                             "build-dependencies"):
+                deps = cargo.get(deps_key, {})
+                if isinstance(deps, dict):
+                    defined |= {k for k, v in deps.items()
+                                if isinstance(v, dict)
+                                and v.get("optional") is True}
             for b in bins:
                 if b.get("name") != crate_name:
                     continue
                 required = b.get("required-features", [])
                 if not isinstance(required, list) or not all(
                         isinstance(f, str) for f in required) or not \
-                        set(required) <= set(default_features):
+                        set(required) <= set(default_features) or not \
+                        set(required) <= defined:
                     errors.append(
                         f"{tag}: [[bin]] {crate_name!r} required-features "
                         f"{required!r} are not all in [features] default "
-                        f"{default_features!r}; a default build would not "
-                        "produce the claimed binary")
+                        f"{default_features!r} / defined features "
+                        f"{sorted(defined)!r}; a default build would "
+                        "not produce the claimed binary")
                 rel = b.get("path", "src/main.rs")
                 entry = contained_path(f"{crate_path}/{rel}") \
                     if isinstance(rel, str) else None
@@ -968,6 +1204,10 @@ def check_entry_points(manifests):
                     errors.append(
                         f"{tag}: [[bin]] {crate_name!r} path {rel!r} "
                         f"does not exist inside {crate_path}")
+                else:
+                    main_err = _entry_main_error(tag, entry, rel)
+                    if main_err:
+                        errors.append(main_err)
         else:
             if cargo.get("package", {}).get("autobins") is False:
                 errors.append(
@@ -978,7 +1218,30 @@ def check_entry_points(manifests):
                 errors.append(
                     f"{tag}: {crate_path} has no [[bin]] and no "
                     "committed src/main.rs implicit entry point")
+            else:
+                main_err = _entry_main_error(
+                    tag, crate_dir / "src" / "main.rs", "src/main.rs")
+                if main_err:
+                    errors.append(main_err)
     return errors
+
+
+MAIN_FN_RE = re.compile(
+    r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?"
+    r"(?:async[ \t]+)?fn[ \t]+main[ \t]*\(")
+
+
+def _entry_main_error(tag, entry, rel):
+    try:
+        if entry.lstat().st_nlink > 1:
+            return f"{tag}: entry point {rel!r} is hardlinked"
+        text = read_bounded_text(entry, 4 * 1024 * 1024)
+    except (OSError, ValueError) as exc:
+        return f"{tag}: cannot read entry point {rel!r}: {exc}"
+    if not MAIN_FN_RE.search(text):
+        return (f"{tag}: entry point {rel!r} contains no fn main; "
+                "the crate builds no binary for the claimed app")
+    return None
 
 
 TIER_LABELS = {1: "Flagship", 2: "Utility", 3: "Companion"}
@@ -1014,12 +1277,22 @@ def check_readme_table(manifests, readme_text=None):
     # published rows; the old line scan counted them, so commenting
     # out an app's row still passed. Strip both before scanning.
     visible = re.sub(r"<!--.*?-->", "", readme_text, flags=re.S)
-    in_fence = False
+    visible = re.sub(r"<pre\b.*?</pre>", "", visible,
+                     flags=re.S | re.I)
+    fence = None  # "`" or "~": both fence forms hide rows equally
     for line in visible.splitlines():
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
+        stripped = line.lstrip()
+        marker = None
+        for char in ("`", "~"):
+            if stripped.startswith(char * 3):
+                marker = char
+        if marker and fence is None:
+            fence = marker
             continue
-        if in_fence:
+        if marker and marker == fence:
+            fence = None
+            continue
+        if fence:
             continue
         match = README_ROW_RE.match(line)
         if not match and line.startswith("| <img"):
@@ -1051,6 +1324,31 @@ def check_readme_table(manifests, readme_text=None):
     return errors
 
 
+def run_self_tests():
+    """Run the seeded test_app_manifest.py suite beside this tool.
+
+    The suite existed since proof round 15b but no runner, workflow,
+    or test-packaging step invoked it, so its false-green regressions
+    could rot silently. This is the tool's own test entry; wiring it
+    into .github/workflows/packaging.yml / packaging/test-packaging.py
+    is release-lane work, owed and documented in
+    docs/APP_MANIFEST.md -- `check` does not run these tests.
+    """
+    import importlib.util
+    import unittest
+    here = Path(__file__).resolve().parent
+    spec = importlib.util.spec_from_file_location(
+        "test_app_manifest", here / "test_app_manifest.py")
+    if spec is None or spec.loader is None:
+        print("cannot load test_app_manifest.py", file=sys.stderr)
+        return 2
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
 def main(argv):
     # Exact argv shapes only: a typoed or extra argument must not run
     # the default check, and `generate <slug> extra` must not write
@@ -1058,21 +1356,28 @@ def main(argv):
     args = argv[1:]
     if not args:
         cmd = "check"
-    elif args in (["check"], ["check-generated"], ["summary"]):
+    elif args in (["check"], ["check-generated"], ["summary"], ["test"]):
         cmd = args[0]
     elif len(args) == 2 and args[0] == "generate":
         cmd = "generate"
     else:
         print("usage: app_manifest.py "
-              "[check | check-generated | summary | generate <slug>]",
+              "[check | check-generated | summary | test | "
+              "generate <slug>]",
               file=sys.stderr)
         return 2
+    if cmd == "test":
+        return run_self_tests()
     manifests, errors = load_manifests()
     if not manifests and not errors:
         print("no manifests found under apps/*/app.toml", file=sys.stderr)
         return 1
     validation_errors, warnings = validate(manifests)
     errors += validation_errors
+    # Roster pin at the CLI level (not in validate/check_generated,
+    # whose subset fixtures are legitimate): every real command
+    # operates on the documented 19, never a silently shrunk suite.
+    errors += check_roster(manifests)
     for w in warnings:
         print(f"WARN  {w}")
     if cmd in ("check", "check-generated"):
