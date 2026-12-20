@@ -3283,9 +3283,9 @@ impl SemanticApp for ShellApp {
             "start_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_start_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "app_id").unwrap_or(""),
-                    opt_str(args, "label").unwrap_or(""),
-                    opt_str(args, "target").unwrap_or(""),
+                    opt_str(args, "app_id")?.unwrap_or(""),
+                    opt_str(args, "label")?.unwrap_or(""),
+                    opt_str(args, "target")?.unwrap_or(""),
                     now,
                 )
                 .map_err(err)?;
@@ -3329,37 +3329,37 @@ impl SemanticApp for ShellApp {
                 use crabby_shell::system_tray_model::TrayVisibility;
                 let action = match arg_str(args, "op")? {
                     "set_visibility" => TraySurfaceAction::SetVisibility {
-                        id: opt_str(args, "id").unwrap_or("").into(),
+                        id: opt_str(args, "id")?.unwrap_or("").into(),
                         visibility: TrayVisibility::parse(
-                            opt_str(args, "visibility").unwrap_or(""),
+                            opt_str(args, "visibility")?.unwrap_or(""),
                         )
                         .ok_or_else(|| BusError::InvalidInput {
                             reason: "visibility must be show, overflow, or hide".into(),
                         })?,
                     },
                     "add_dnd_rule" => TraySurfaceAction::AddDndRule {
-                        name: opt_str(args, "name").unwrap_or("").into(),
-                        days_mask: opt_u64(args, "days_mask").unwrap_or(0x7f) as u8,
-                        start_minute: opt_u64(args, "start_minute").unwrap_or(0) as u16,
-                        end_minute: opt_u64(args, "end_minute").unwrap_or(0) as u16,
+                        name: opt_str(args, "name")?.unwrap_or("").into(),
+                        days_mask: opt_u64(args, "days_mask")?.unwrap_or(0x7f) as u8,
+                        start_minute: opt_u64(args, "start_minute")?.unwrap_or(0) as u16,
+                        end_minute: opt_u64(args, "end_minute")?.unwrap_or(0) as u16,
                     },
                     "remove_dnd_rule" => TraySurfaceAction::RemoveDndRule {
-                        name: opt_str(args, "name").unwrap_or("").into(),
+                        name: opt_str(args, "name")?.unwrap_or("").into(),
                     },
                     "set_dnd_rule_enabled" => TraySurfaceAction::SetDndRuleEnabled {
-                        name: opt_str(args, "name").unwrap_or("").into(),
-                        enabled: opt_bool(args, "enabled", true),
+                        name: opt_str(args, "name")?.unwrap_or("").into(),
+                        enabled: opt_bool(args, "enabled", true)?,
                     },
                     "set_manual_dnd" => TraySurfaceAction::SetManualDnd {
-                        on: opt_bool(args, "on", false),
+                        on: opt_bool(args, "on", false)?,
                     },
                     "register_icon" => TraySurfaceAction::RegisterIcon {
-                        id: opt_str(args, "id").unwrap_or("").into(),
-                        app_id: opt_str(args, "app_id").unwrap_or("").into(),
-                        label: opt_str(args, "label").unwrap_or("").into(),
+                        id: opt_str(args, "id")?.unwrap_or("").into(),
+                        app_id: opt_str(args, "app_id")?.unwrap_or("").into(),
+                        label: opt_str(args, "label")?.unwrap_or("").into(),
                     },
                     "unregister_icon" => TraySurfaceAction::UnregisterIcon {
-                        id: opt_str(args, "id").unwrap_or("").into(),
+                        id: opt_str(args, "id")?.unwrap_or("").into(),
                     },
                     other => {
                         return Err(BusError::InvalidInput {
@@ -3378,7 +3378,7 @@ impl SemanticApp for ShellApp {
             }
             "snooze_notification" => {
                 use crabby_shell::notification_center_model::SnoozePreset;
-                let preset = match opt_str(args, "preset") {
+                let preset = match opt_str(args, "preset")? {
                     None | Some("unsnooze") => None,
                     Some("15m") => Some(SnoozePreset::FifteenMinutes),
                     Some("1h") => Some(SnoozePreset::OneHour),
@@ -3413,7 +3413,7 @@ impl SemanticApp for ShellApp {
             "notification_groups" => {
                 let groups = self
                     .api
-                    .notification_groups(opt_str(args, "query").unwrap_or(""), now)
+                    .notification_groups(opt_str(args, "query")?.unwrap_or(""), now)
                     .map_err(err)?;
                 read(Json::obj(vec![(
                     "groups",
@@ -3441,7 +3441,7 @@ impl SemanticApp for ShellApp {
                         })
                     }
                 };
-                let percent = opt_u64(args, "percent").unwrap_or(0).min(100);
+                let percent = opt_u64(args, "percent")?.unwrap_or(0).min(100);
                 let out = self
                     .api
                     .report_taskbar_progress(
@@ -3449,7 +3449,7 @@ impl SemanticApp for ShellApp {
                         arg_str(args, "app_id")?,
                         state,
                         percent as f32 / 100.0,
-                        opt_str(args, "caption").map(str::to_string),
+                        opt_str(args, "caption")?.map(str::to_string),
                         now,
                     )
                     .map_err(err)?;
@@ -3477,7 +3477,7 @@ impl SemanticApp for ShellApp {
                 let (cols, rows) = desktop_grid();
                 let action = crabby_shell::agent::AgentApi::parse_desktop_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "value").unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
                     metas,
                     cols,
                     rows,
@@ -3505,8 +3505,8 @@ impl SemanticApp for ShellApp {
             "lock_policy_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_lock_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(err)?;
                 let out = self
@@ -3531,8 +3531,8 @@ impl SemanticApp for ShellApp {
             "window_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_window_action(
                     arg_str(args, "op")?,
-                    opt_u64(args, "id").unwrap_or(0),
-                    opt_u64(args, "workspace").map(|w| w as usize),
+                    opt_u64(args, "id")?.unwrap_or(0),
+                    opt_u64(args, "workspace")?.map(|w| w as usize),
                 )
                 .map_err(err)?;
                 let out = self.api.window_apply(action, confirmed, now).map_err(err)?;
@@ -3579,16 +3579,16 @@ impl SemanticApp for ShellApp {
             }
             "taskbar_pin_apply" => {
                 use crabby_shell::shell_surfaces::TaskbarPinAction;
-                let app_id = opt_str(args, "app_id").unwrap_or("").to_string();
+                let app_id = opt_str(args, "app_id")?.unwrap_or("").to_string();
                 let action = match arg_str(args, "op")? {
                     "pin" => TaskbarPinAction::Pin {
                         app_id,
-                        label: opt_str(args, "label").unwrap_or("").into(),
+                        label: opt_str(args, "label")?.unwrap_or("").into(),
                     },
                     "unpin" => TaskbarPinAction::Unpin { app_id },
                     "move" => TaskbarPinAction::Move {
                         app_id,
-                        delta: opt_u64(args, "delta").unwrap_or(1) as i32,
+                        delta: opt_u64(args, "delta")?.unwrap_or(1) as i32,
                     },
                     "move_left" => TaskbarPinAction::Move { app_id, delta: -1 },
                     "move_right" => TaskbarPinAction::Move { app_id, delta: 1 },
@@ -3624,17 +3624,17 @@ impl SemanticApp for ShellApp {
                 use crabby_shell::shell_surfaces::DigestAction;
                 let action = match arg_str(args, "op")? {
                     "set_enabled" => DigestAction::SetEnabled {
-                        on: opt_bool(args, "on", false),
+                        on: opt_bool(args, "on", false)?,
                     },
                     "set_schedule" => DigestAction::SetSchedule {
-                        id: opt_str(args, "id").unwrap_or("").into(),
-                        minute_of_day: opt_u64(args, "minute_of_day").unwrap_or(0) as u16,
-                        weekday_mask: opt_u64(args, "weekday_mask").unwrap_or(0x7f) as u8,
-                        enabled: opt_bool(args, "enabled", true),
+                        id: opt_str(args, "id")?.unwrap_or("").into(),
+                        minute_of_day: opt_u64(args, "minute_of_day")?.unwrap_or(0) as u16,
+                        weekday_mask: opt_u64(args, "weekday_mask")?.unwrap_or(0x7f) as u8,
+                        enabled: opt_bool(args, "enabled", true)?,
                     },
                     "set_app_rule" => DigestAction::SetAppRule {
-                        app: opt_str(args, "app").unwrap_or("").into(),
-                        mode: match opt_str(args, "mode") {
+                        app: opt_str(args, "app")?.unwrap_or("").into(),
+                        mode: match opt_str(args, "mode")? {
                             None | Some("clear") => None,
                             Some(m) => Some(AppDigestMode::from_id(m).ok_or_else(|| {
                                 BusError::InvalidInput {
@@ -3646,7 +3646,7 @@ impl SemanticApp for ShellApp {
                         },
                     },
                     "set_critical_bypass" => DigestAction::SetCriticalBypass {
-                        on: opt_bool(args, "on", true),
+                        on: opt_bool(args, "on", true)?,
                     },
                     "release_now" => DigestAction::ReleaseNow,
                     other => {
@@ -3698,10 +3698,10 @@ impl SemanticApp for ShellApp {
                     },
                     "clear" => SessionAction::Clear,
                     "set_restore_minimized" => SessionAction::SetRestoreMinimized {
-                        on: opt_bool(args, "on", true),
+                        on: opt_bool(args, "on", true)?,
                     },
                     "set_restore_focus" => SessionAction::SetRestoreFocus {
-                        on: opt_bool(args, "on", true),
+                        on: opt_bool(args, "on", true)?,
                     },
                     "restore_placements" => SessionAction::RestorePlacements { now },
                     other => {
@@ -3732,9 +3732,9 @@ impl SemanticApp for ShellApp {
             "quick_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_quick_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "percent").unwrap_or(0).min(100) as u8,
-                    opt_u64(args, "index").unwrap_or(0) as usize,
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "percent")?.unwrap_or(0).min(100) as u8,
+                    opt_u64(args, "index")?.unwrap_or(0) as usize,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.quick_apply(action, confirmed, now).map_err(err)?;
@@ -3750,9 +3750,9 @@ impl SemanticApp for ShellApp {
             "switcher_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_switcher_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_bool(args, "on", false),
-                    opt_u64(args, "number").unwrap_or(0),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_bool(args, "on", false)?,
+                    opt_u64(args, "number")?.unwrap_or(0),
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -3778,7 +3778,7 @@ impl SemanticApp for ShellApp {
                 use crabby_shell::shell_surfaces::IdleAction2;
                 let action = match arg_str(args, "op")? {
                     "set_lock_idle" => IdleAction2::SetLockIdle {
-                        secs: opt_u64(args, "secs").unwrap_or(0) as i64,
+                        secs: opt_u64(args, "secs")?.unwrap_or(0) as i64,
                     },
                     other => {
                         return Err(BusError::InvalidInput {
@@ -3790,7 +3790,7 @@ impl SemanticApp for ShellApp {
                 mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "idle lock timeout is tighten-only for agents; the user may weaken it in Settings")
             }
             "policy_audit_state" => {
-                let verdict = match opt_str(args, "verdict") {
+                let verdict = match opt_str(args, "verdict")? {
                     None => None,
                     Some(v) => Some(
                         crabby_shell::policy_audit::AuditVerdict::from_id(v).ok_or_else(|| {
@@ -3806,9 +3806,9 @@ impl SemanticApp for ShellApp {
                     .api
                     .policy_audit_state(
                         verdict,
-                        opt_str(args, "policy"),
-                        opt_str(args, "actor_filter"),
-                        opt_u64(args, "limit").unwrap_or(50) as usize,
+                        opt_str(args, "policy")?,
+                        opt_str(args, "actor_filter")?,
+                        opt_u64(args, "limit")?.unwrap_or(50) as usize,
                     )
                     .map_err(err)?;
                 read(Json::obj(vec![(
@@ -3820,7 +3820,7 @@ impl SemanticApp for ShellApp {
                 use crabby_shell::shell_surfaces::PolicyAuditAction;
                 let action = match arg_str(args, "op")? {
                     "prune" => PolicyAuditAction::Prune {
-                        keep: opt_u64(args, "keep").unwrap_or(0) as usize,
+                        keep: opt_u64(args, "keep")?.unwrap_or(0) as usize,
                     },
                     other => {
                         return Err(BusError::InvalidInput {
@@ -3851,10 +3851,10 @@ impl SemanticApp for ShellApp {
             "family_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_family_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.family_apply(action, confirmed, now).map_err(err)?;
@@ -3870,9 +3870,9 @@ impl SemanticApp for ShellApp {
             "policy_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_policy_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "scope").unwrap_or("user"),
-                    opt_str(args, "id").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
+                    opt_str(args, "scope")?.unwrap_or("user"),
+                    opt_str(args, "id")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.policy_apply(action, confirmed, now).map_err(err)?;
@@ -3894,9 +3894,9 @@ impl SemanticApp for ShellApp {
             "search_prefs_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_search_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "key").unwrap_or(""),
-                    opt_bool(args, "on", false),
-                    opt_u64(args, "number").unwrap_or(0),
+                    opt_str(args, "key")?.unwrap_or(""),
+                    opt_bool(args, "on", false)?,
+                    opt_u64(args, "number")?.unwrap_or(0),
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -3908,11 +3908,11 @@ impl SemanticApp for ShellApp {
             "plans_preview" => {
                 let request = crabby_shell::agent::AgentApi::parse_plan_request(
                     arg_str(args, "op")?,
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_str(args, "extra").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_u64(args, "number2").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_str(args, "extra")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_u64(args, "number2")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let rows = self.api.plans_preview(request).map_err(err)?;
@@ -3931,10 +3931,10 @@ impl SemanticApp for ShellApp {
             "sound_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_sound_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.sound_apply(action, confirmed, now).map_err(err)?;
@@ -3950,10 +3950,10 @@ impl SemanticApp for ShellApp {
             "power_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_power_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.power_apply(action, confirmed, now).map_err(err)?;
@@ -3969,10 +3969,10 @@ impl SemanticApp for ShellApp {
             "focus_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_focus_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                     now,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
@@ -3989,10 +3989,10 @@ impl SemanticApp for ShellApp {
             "devices_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_devices_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4011,10 +4011,10 @@ impl SemanticApp for ShellApp {
             "update_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_update_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                     now,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
@@ -4031,10 +4031,10 @@ impl SemanticApp for ShellApp {
             "apps_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_apps_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.apps_apply(action, confirmed, now).map_err(err)?;
@@ -4050,10 +4050,10 @@ impl SemanticApp for ShellApp {
             "display_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_display_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4072,10 +4072,10 @@ impl SemanticApp for ShellApp {
             "accounts_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_accounts_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4094,10 +4094,10 @@ impl SemanticApp for ShellApp {
             "personalization_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_personalization_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4116,10 +4116,10 @@ impl SemanticApp for ShellApp {
             "network_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_network_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4138,10 +4138,10 @@ impl SemanticApp for ShellApp {
             "time_language_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_time_language_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4160,10 +4160,10 @@ impl SemanticApp for ShellApp {
             "privacy_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_privacy_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                     now,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
@@ -4183,10 +4183,10 @@ impl SemanticApp for ShellApp {
             "gaming_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_gaming_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.gaming_apply(action, confirmed, now).map_err(err)?;
@@ -4202,10 +4202,10 @@ impl SemanticApp for ShellApp {
             "accessibility_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_accessibility_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4224,10 +4224,10 @@ impl SemanticApp for ShellApp {
             "multitasking_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_multitasking_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4246,10 +4246,10 @@ impl SemanticApp for ShellApp {
             "input_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_input_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0),
-                    opt_bool(args, "on", false),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0),
+                    opt_bool(args, "on", false)?,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.input_apply(action, confirmed, now).map_err(err)?;
@@ -4266,8 +4266,8 @@ impl SemanticApp for ShellApp {
                 let action = crabby_shell::agent::AgentApi::parse_group21_action(
                     "fonts-text",
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4293,8 +4293,8 @@ impl SemanticApp for ShellApp {
                 let action = crabby_shell::agent::AgentApi::parse_group21_action(
                     "colour",
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.colour_apply(action, confirmed, now).map_err(err)?;
@@ -4311,8 +4311,8 @@ impl SemanticApp for ShellApp {
                 let action = crabby_shell::agent::AgentApi::parse_group21_action(
                     "speech",
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.speech_apply(action, confirmed, now).map_err(err)?;
@@ -4329,8 +4329,8 @@ impl SemanticApp for ShellApp {
                 let action = crabby_shell::agent::AgentApi::parse_group21_action(
                     "remote",
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.remote_apply(action, confirmed, now).map_err(err)?;
@@ -4347,8 +4347,8 @@ impl SemanticApp for ShellApp {
                 let action = crabby_shell::agent::AgentApi::parse_group21_action(
                     "storage",
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4368,8 +4368,8 @@ impl SemanticApp for ShellApp {
                 let action = crabby_shell::agent::AgentApi::parse_group21_action(
                     "advanced",
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4388,9 +4388,9 @@ impl SemanticApp for ShellApp {
             "widgets_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4409,9 +4409,9 @@ impl SemanticApp for ShellApp {
             "clipboard_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4430,9 +4430,9 @@ impl SemanticApp for ShellApp {
             "emoji_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.emoji_apply(action, confirmed, now).map_err(err)?;
@@ -4454,9 +4454,9 @@ impl SemanticApp for ShellApp {
             "snip_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.snip_apply(action, confirmed, now).map_err(err)?;
@@ -4472,9 +4472,9 @@ impl SemanticApp for ShellApp {
             "taskview_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4493,9 +4493,9 @@ impl SemanticApp for ShellApp {
             "quickedit_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4514,9 +4514,9 @@ impl SemanticApp for ShellApp {
             "share_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.share_apply(action, confirmed, now).map_err(err)?;
@@ -4532,9 +4532,9 @@ impl SemanticApp for ShellApp {
             "greeter_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4554,9 +4554,9 @@ impl SemanticApp for ShellApp {
             "printqueue_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4575,9 +4575,9 @@ impl SemanticApp for ShellApp {
             "flyout_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.flyout_apply(action, confirmed, now).map_err(err)?;
@@ -4593,9 +4593,9 @@ impl SemanticApp for ShellApp {
             "desktopmenu_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4614,9 +4614,9 @@ impl SemanticApp for ShellApp {
             "oobe_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.oobe_apply(action, confirmed, now).map_err(err)?;
@@ -4632,9 +4632,9 @@ impl SemanticApp for ShellApp {
             "startrecs_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4653,9 +4653,9 @@ impl SemanticApp for ShellApp {
             "trayoverflow_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4674,9 +4674,9 @@ impl SemanticApp for ShellApp {
             "notifgroups_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4695,9 +4695,9 @@ impl SemanticApp for ShellApp {
             "searchproviders_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4716,9 +4716,9 @@ impl SemanticApp for ShellApp {
             "sessionpower_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4737,9 +4737,9 @@ impl SemanticApp for ShellApp {
             "windowrules_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4764,9 +4764,9 @@ impl SemanticApp for ShellApp {
             "inputmethod_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4785,9 +4785,9 @@ impl SemanticApp for ShellApp {
             "layoutbackup_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4806,9 +4806,9 @@ impl SemanticApp for ShellApp {
             "kiosk_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.kiosk_apply(action, confirmed, now).map_err(err)?;
@@ -4824,9 +4824,9 @@ impl SemanticApp for ShellApp {
             "shelldiag_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4845,9 +4845,9 @@ impl SemanticApp for ShellApp {
             "a11yshortcuts_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4872,9 +4872,9 @@ impl SemanticApp for ShellApp {
             "extensions_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4893,9 +4893,9 @@ impl SemanticApp for ShellApp {
             "hostlegs_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4914,9 +4914,9 @@ impl SemanticApp for ShellApp {
             "staterepair_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4935,9 +4935,9 @@ impl SemanticApp for ShellApp {
             "consistency_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4962,9 +4962,9 @@ impl SemanticApp for ShellApp {
             "perfbudget_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -4983,9 +4983,9 @@ impl SemanticApp for ShellApp {
             "guestsession_apply" => {
                 let action = crabby_shell::agent::AgentApi::parse_panel_action(
                     arg_str(args, "op")?,
-                    opt_str(args, "name").unwrap_or(""),
-                    opt_str(args, "value").unwrap_or(""),
-                    opt_u64(args, "number").unwrap_or(0) as i64,
+                    opt_str(args, "name")?.unwrap_or(""),
+                    opt_str(args, "value")?.unwrap_or(""),
+                    opt_u64(args, "number")?.unwrap_or(0) as i64,
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self
@@ -5596,7 +5596,7 @@ impl SemanticApp for SettingsApp {
                 read(Json::obj(vec![("plan", Json::s(plan))]))
             }
             "reset" => {
-                let target = opt_str(args, "target").unwrap_or("all").to_string();
+                let target = opt_str(args, "target")?.unwrap_or("all").to_string();
                 let status = self
                     .api
                     .reset(opt_str(args, "target")?, confirmed)
