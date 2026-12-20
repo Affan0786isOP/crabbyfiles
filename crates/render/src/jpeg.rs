@@ -259,6 +259,18 @@ struct Decoder {
     adobe_transform: Option<u8>,
     frame: Option<Frame>,
     scans_done: usize,
+    /// APPn identity state: identified metadata blocks
+    /// (JFIF/JFXX/Exif/XMP/ICC/Adobe) each name one fact
+    /// about the image; a second copy, or one arriving
+    /// after a scan, is an ambiguity other readers resolve
+    /// differently, so it refuses rather than overwriting.
+    seen_jfif: bool,
+    seen_jfxx: bool,
+    seen_exif: bool,
+    seen_xmp: bool,
+    seen_xmp_ext: bool,
+    icc_total: Option<u8>,
+    icc_seen: Vec<bool>,
 }
 
 /// Decode a JPEG byte stream into an ARGB image.
@@ -274,10 +286,18 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
         adobe_transform: None,
         frame: None,
         scans_done: 0,
+        seen_jfif: false,
+        seen_jfxx: false,
+        seen_exif: false,
+        seen_xmp: false,
+        seen_xmp_ext: false,
+        icc_total: None,
+        icc_seen: Vec::new(),
     };
     let mut pos = 2usize;
     let mut pending: Option<u8> = None;
     let mut seen_eoi = false;
+    let mut seen_segment = false;
     loop {
         let marker = match pending.take() {
             Some(m) => m,
@@ -305,6 +325,8 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
                 data[i]
             }
         };
+        let first_segment = !seen_segment;
+        seen_segment = true;
         match marker {
             0xD9 => {
                 seen_eoi = true;
@@ -349,21 +371,12 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
                 pos = next_pos;
                 pending = next_marker;
             }
-            0xEE => {
-                // APP14: Adobe transform flag lives at offset 11.
+            0xE0..=0xEF => {
                 let seg = segment(data, &mut pos)?;
-                if seg.len() >= 5 && &seg[0..5] == b"Adobe" {
-                    if dec.scans_done > 0 {
-                        return corrupt("Adobe transform after JPEG scan");
-                    }
-                    if seg.len() != 12 || seg[11] > 2 {
-                        return corrupt("bad Adobe APP14 transform");
-                    }
-                    dec.adobe_transform = Some(seg[11]);
-                }
+                dec.parse_appn(marker, seg, first_segment)?;
             }
-            0xE0..=0xEF | 0xFE => {
-                // APPn / COM: length-prefixed, skip.
+            0xFE => {
+                // COM: length-prefixed, skip.
                 segment(data, &mut pos)?;
             }
             _ => {
@@ -381,6 +394,11 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
     }
     if dec.scans_done == 0 {
         return corrupt("JPEG has no scans");
+    }
+    if let Some(total) = dec.icc_total {
+        if dec.icc_seen.iter().filter(|s| **s).count() != total as usize {
+            return corrupt("JPEG ICC profile chunks incomplete at EOI");
+        }
     }
     if let Some(frame) = &dec.frame {
         ensure_all_scanned(frame)?;
@@ -413,6 +431,190 @@ fn segment<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
 }
 
 impl Decoder {
+    fn parse_appn(&mut self, marker: u8, seg: &[u8], first_segment: bool) -> Result<()> {
+        let after_scan = self.scans_done > 0;
+        match marker {
+            0xE0 if seg.starts_with(b"JFIF\0") => {
+                if after_scan {
+                    return corrupt("JFIF APP0 after JPEG scan");
+                }
+                if self.seen_jfif {
+                    return corrupt("duplicate JFIF APP0");
+                }
+                if !first_segment {
+                    return corrupt("JFIF APP0 is not the first JPEG segment");
+                }
+                // id(5) version(2) units(1) xdensity(2)
+                // ydensity(2) thumb w/h(2) thumbnail(w*h*3)
+                if seg.len() < 14 {
+                    return corrupt("short JFIF APP0 segment");
+                }
+                if seg[5] != 1 || seg[6] > 2 {
+                    return corrupt("unsupported JFIF version");
+                }
+                if seg[7] > 2 {
+                    return corrupt("bad JFIF density units");
+                }
+                let xdensity = u16::from_be_bytes([seg[8], seg[9]]);
+                let ydensity = u16::from_be_bytes([seg[10], seg[11]]);
+                if xdensity == 0 || ydensity == 0 {
+                    return corrupt("zero JFIF density");
+                }
+                if (seg[12] == 0) != (seg[13] == 0) {
+                    return corrupt("JFIF thumbnail geometry incoherent");
+                }
+                let thumb = seg[12] as usize * seg[13] as usize * 3;
+                if seg.len() != 14 + thumb {
+                    return corrupt("JFIF thumbnail size incoherent");
+                }
+                self.seen_jfif = true;
+            }
+            0xE0 if seg.starts_with(b"JFXX\0") => {
+                if after_scan || !self.seen_jfif {
+                    return corrupt("JFXX APP0 without preceding JFIF APP0");
+                }
+                if self.seen_jfxx {
+                    return corrupt("duplicate JFXX APP0");
+                }
+                if seg.len() < 6 {
+                    return corrupt("short JFXX APP0 segment");
+                }
+                let coherent = match seg[5] {
+                    // JPEG thumbnail: a whole SOI..EOI stream.
+                    0x10 => {
+                        seg.len() >= 10
+                            && seg[6..8] == [0xFF, 0xD8]
+                            && seg[seg.len() - 2..] == [0xFF, 0xD9]
+                    }
+                    // 1 byte/pixel and 3 bytes/pixel thumbnails
+                    // carry w/h then exactly w*h(*3) bytes.
+                    0x11 | 0x13 => {
+                        seg.len() >= 8 && {
+                            let per = if seg[5] == 0x11 { 1 } else { 3 };
+                            seg.len() == 8 + seg[6] as usize * seg[7] as usize * per
+                        }
+                    }
+                    _ => false,
+                };
+                if !coherent {
+                    return corrupt("incoherent JFXX thumbnail");
+                }
+                self.seen_jfxx = true;
+            }
+            0xE1 if seg.starts_with(b"Exif\0\0") => {
+                if after_scan {
+                    return corrupt("Exif APP1 after JPEG scan");
+                }
+                if self.seen_exif {
+                    return corrupt("duplicate Exif APP1");
+                }
+                // TIFF header + IFD0 must fit the segment:
+                // endian(2) magic 42(2) IFD0 offset(4), then
+                // count(2) entries(12 each) next-offset(4).
+                let tiff = &seg[6..];
+                if tiff.len() < 8 {
+                    return corrupt("short Exif TIFF header");
+                }
+                let little = match &tiff[0..2] {
+                    b"II" => true,
+                    b"MM" => false,
+                    _ => return corrupt("bad Exif TIFF byte order"),
+                };
+                let u16_at = |at: usize| -> Option<u16> {
+                    let b = tiff.get(at..at + 2)?;
+                    Some(if little {
+                        u16::from_le_bytes([b[0], b[1]])
+                    } else {
+                        u16::from_be_bytes([b[0], b[1]])
+                    })
+                };
+                let u32_at = |at: usize| -> Option<u32> {
+                    let b = tiff.get(at..at + 4)?;
+                    Some(if little {
+                        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                    } else {
+                        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                    })
+                };
+                if u16_at(2) != Some(42) {
+                    return corrupt("bad Exif TIFF magic");
+                }
+                let ifd = u32_at(4).unwrap_or(0) as usize;
+                if ifd < 8 || ifd % 2 != 0 {
+                    return corrupt("bad Exif IFD0 offset");
+                }
+                let count = match u16_at(ifd) {
+                    Some(c) => c as usize,
+                    None => return corrupt("Exif IFD0 outside segment"),
+                };
+                if ifd + 2 + count * 12 + 4 > tiff.len() {
+                    return corrupt("Exif IFD0 entries outside segment");
+                }
+                self.seen_exif = true;
+            }
+            0xE1 if seg.starts_with(b"http://ns.adobe.com/xap/1.0/\0") => {
+                if after_scan {
+                    return corrupt("XMP APP1 after JPEG scan");
+                }
+                if self.seen_xmp {
+                    return corrupt("duplicate XMP APP1");
+                }
+                self.seen_xmp = true;
+            }
+            0xE1 if seg.starts_with(b"http://ns.adobe.com/xmp/extension/\0") => {
+                if after_scan {
+                    return corrupt("extended XMP APP1 after JPEG scan");
+                }
+                if self.seen_xmp_ext {
+                    return corrupt("duplicate extended XMP APP1");
+                }
+                self.seen_xmp_ext = true;
+            }
+            0xE2 if seg.starts_with(b"ICC_PROFILE\0") => {
+                if after_scan {
+                    return corrupt("ICC APP2 after JPEG scan");
+                }
+                // id(12) sequence(1) total(1) profile bytes.
+                if seg.len() < 15 {
+                    return corrupt("short ICC APP2 segment");
+                }
+                let (seq, total) = (seg[12], seg[13]);
+                if total == 0 || seq == 0 || seq > total {
+                    return corrupt("bad ICC chunk sequence/total");
+                }
+                match self.icc_total {
+                    None => {
+                        self.icc_total = Some(total);
+                        self.icc_seen = vec![false; total as usize];
+                    }
+                    Some(t) if t != total => {
+                        return corrupt("ICC chunk total mismatch");
+                    }
+                    _ => {}
+                }
+                if self.icc_seen[seq as usize - 1] {
+                    return corrupt("duplicate ICC chunk sequence");
+                }
+                self.icc_seen[seq as usize - 1] = true;
+            }
+            0xEE if seg.starts_with(b"Adobe") => {
+                // APP14: Adobe transform flag lives at offset 11.
+                if after_scan {
+                    return corrupt("Adobe transform after JPEG scan");
+                }
+                if self.adobe_transform.is_some() {
+                    return corrupt("duplicate Adobe APP14");
+                }
+                if seg.len() != 12 || seg[11] > 2 {
+                    return corrupt("bad Adobe APP14 transform");
+                }
+                self.adobe_transform = Some(seg[11]);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn parse_dqt(&mut self, seg: &[u8]) -> Result<()> {
         if seg.is_empty() {
             return corrupt("empty quant table segment");
@@ -1800,6 +2002,13 @@ mod tests {
             adobe_transform: None,
             frame: None,
             scans_done: 0,
+            seen_jfif: false,
+            seen_jfxx: false,
+            seen_exif: false,
+            seen_xmp: false,
+            seen_xmp_ext: false,
+            icc_total: None,
+            icc_seen: Vec::new(),
         };
         let mut seg = vec![8u8, 0x10, 0x00, 0x10, 0x00, 4];
         for id in 1..=4u8 {
@@ -1807,5 +2016,148 @@ mod tests {
         }
         check!(dec.parse_sof(&seg, false).is_err(), "coefficient plane cap");
         assert!(fails.is_empty(), "proof87 failures: {fails:?}");
+    }
+
+    #[test]
+    fn proof91_jpeg_appn_identity_coherence() {
+        let mut fails: Vec<String> = Vec::new();
+        macro_rules! check {
+            ($cond:expr, $msg:expr) => {
+                if !($cond) {
+                    fails.push(format!($msg));
+                }
+            };
+        }
+        fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        let base = unhex(JPEG_420);
+        assert!(decode_jpeg(&base).is_ok());
+        let insert_after_soi = |extra: &[u8]| {
+            let mut v = base[..2].to_vec();
+            v.extend_from_slice(extra);
+            v.extend_from_slice(&base[2..]);
+            v
+        };
+        let insert_after_app0 = |extra: &[u8]| {
+            // SOI + APP0 (18 bytes total in the fixture).
+            let mut v = base[..20].to_vec();
+            v.extend_from_slice(extra);
+            v.extend_from_slice(&base[20..]);
+            v
+        };
+        // Duplicate JFIF APP0: two identities for one image.
+        check!(
+            decode_jpeg(&insert_after_soi(&base[2..20])).is_err(),
+            "duplicate JFIF APP0"
+        );
+        // JFIF must be the first segment after SOI.
+        check!(
+            decode_jpeg(&insert_after_soi(&seg(0xFE, b"comment"))).is_err(),
+            "JFIF not first segment"
+        );
+        // JFIF field incoherence: thumbnail geometry, units,
+        // version, zero density with stated units.
+        for (at, val, label) in [
+            (18usize, 1u8, "JFIF thumbnail width without thumbnail bytes"),
+            (13, 3, "JFIF density units 3"),
+            (11, 2, "JFIF major version 2"),
+        ] {
+            let mut v = base.clone();
+            v[at] = val;
+            check!(decode_jpeg(&v).is_err(), "{label}");
+        }
+        let mut v = base.clone();
+        v[13] = 1; // units: dots per inch
+        v[14] = 0;
+        v[15] = 0; // x density 0
+        check!(decode_jpeg(&v).is_err(), "JFIF zero x density");
+        // Exif: one coherent block is fine; duplicates, a bad
+        // TIFF header, or a block after the scan are not.
+        let mut exif = b"Exif\0\0".to_vec();
+        exif.extend_from_slice(b"II*\0\x08\0\0\0\0\0\0\0\0\0");
+        check!(
+            decode_jpeg(&insert_after_app0(&seg(0xE1, &exif))).is_ok(),
+            "single coherent Exif"
+        );
+        let mut two = seg(0xE1, &exif);
+        two.extend_from_slice(&seg(0xE1, &exif));
+        check!(
+            decode_jpeg(&insert_after_app0(&two)).is_err(),
+            "duplicate Exif APP1"
+        );
+        let mut bad_tiff = exif.clone();
+        bad_tiff[8] = 0x2B; // TIFF magic 43, not 42
+        check!(
+            decode_jpeg(&insert_after_app0(&seg(0xE1, &bad_tiff))).is_err(),
+            "Exif bad TIFF magic"
+        );
+        let mut late = base[..base.len() - 2].to_vec();
+        late.extend_from_slice(&seg(0xE1, &exif));
+        late.extend_from_slice(&base[base.len() - 2..]);
+        check!(decode_jpeg(&late).is_err(), "Exif after scan");
+        // XMP: duplicate main packet refused.
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
+        check!(
+            decode_jpeg(&insert_after_app0(&seg(0xE1, xmp))).is_ok(),
+            "single XMP"
+        );
+        let mut two_xmp = seg(0xE1, xmp);
+        two_xmp.extend_from_slice(&seg(0xE1, xmp));
+        check!(
+            decode_jpeg(&insert_after_app0(&two_xmp)).is_err(),
+            "duplicate XMP APP1"
+        );
+        // ICC_PROFILE chunks: sequence/total coherence and
+        // completeness at EOI.
+        let icc = |seq: u8, total: u8| {
+            let mut p = b"ICC_PROFILE\0".to_vec();
+            p.extend_from_slice(&[seq, total]);
+            p.extend_from_slice(b"profile-bytes");
+            seg(0xE2, &p)
+        };
+        check!(
+            decode_jpeg(&insert_after_app0(&icc(1, 1))).is_ok(),
+            "single ICC chunk"
+        );
+        let mut icc_two = icc(1, 2);
+        icc_two.extend_from_slice(&icc(2, 2));
+        check!(
+            decode_jpeg(&insert_after_app0(&icc_two)).is_ok(),
+            "complete ICC pair"
+        );
+        for (extra, label) in [
+            (icc(1, 2), "ICC incomplete at EOI"),
+            (icc(0, 1), "ICC sequence 0"),
+            (icc(2, 1), "ICC sequence over total"),
+            (icc(1, 0), "ICC total 0"),
+        ] {
+            check!(decode_jpeg(&insert_after_app0(&extra)).is_err(), "{label}");
+        }
+        let mut icc_dup = icc(1, 2);
+        icc_dup.extend_from_slice(&icc(1, 2));
+        check!(
+            decode_jpeg(&insert_after_app0(&icc_dup)).is_err(),
+            "ICC duplicate sequence"
+        );
+        let mut icc_mismatch = icc(1, 2);
+        icc_mismatch.extend_from_slice(&icc(2, 3));
+        check!(
+            decode_jpeg(&insert_after_app0(&icc_mismatch)).is_err(),
+            "ICC total mismatch"
+        );
+        // Duplicate Adobe APP14, even agreeing, is two
+        // transform identities.
+        let adobe = seg(0xEE, b"Adobe\0\x64\0\0\0\0\x01");
+        let mut two_adobe = adobe.clone();
+        two_adobe.extend_from_slice(&adobe);
+        check!(
+            decode_jpeg(&insert_after_app0(&two_adobe)).is_err(),
+            "duplicate Adobe APP14"
+        );
+        assert!(fails.is_empty(), "proof91 failures: {fails:?}");
     }
 }

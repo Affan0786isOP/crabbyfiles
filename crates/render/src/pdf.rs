@@ -218,6 +218,13 @@ impl<'a> Lexer<'a> {
                         if dict.len() >= 100_000 {
                             return Err(corrupt("pdf dict too large"));
                         }
+                        // Duplicate keys are ambiguous: first-
+                        // wins and last-wins readers disagree
+                        // on the same bytes (a second /Length,
+                        // /Type or /Filter is a spoof surface).
+                        if dict.iter().any(|(k, _)| *k == key) {
+                            return Err(corrupt("pdf dict has a duplicate key"));
+                        }
                         dict.push((key, value));
                     }
                     Ok(Obj::Dict(dict))
@@ -1156,33 +1163,27 @@ impl PdfDocument {
                     },
                     _ => None,
                 });
-                let (raw, endstream_at) = match declared {
-                    Some(len)
-                        if start.checked_add(len).is_some_and(|end| {
-                            end <= self.data.len()
-                                && self.data[end..]
-                                    .trim_ascii_start()
-                                    .starts_with(b"endstream")
-                        }) =>
-                    {
-                        let end = start + len;
-                        let skip =
-                            self.data[end..].len() - self.data[end..].trim_ascii_start().len();
-                        (self.data[start..end].to_vec(), end + skip)
-                    }
-                    _ => {
-                        // Search for endstream; trim one trailing EOL.
-                        let end =
-                            find_subslice(&self.data[start..], b"endstream").map(|p| start + p)?;
-                        let mut raw = &self.data[start..end];
-                        if raw.ends_with(b"\r\n") {
-                            raw = &raw[..raw.len() - 2];
-                        } else if raw.ends_with(b"\n") || raw.ends_with(b"\r") {
-                            raw = &raw[..raw.len() - 1];
-                        }
-                        (raw.to_vec(), end)
-                    }
+                // /Length is the stream's byte count, full
+                // stop: a missing, non-integer or incoherent
+                // Length refuses the object instead of
+                // searching for endstream and silently
+                // repairing the count (which swallows or
+                // truncates bytes other readers honour).
+                // After the declared bytes only the single
+                // EOL before endstream may intervene.
+                let len = declared?;
+                let end = start.checked_add(len)?;
+                let rest = self.data.get(end..)?;
+                let endstream_at = if rest.starts_with(b"endstream") {
+                    end
+                } else if rest.starts_with(b"\nendstream") {
+                    end + 1
+                } else if rest.starts_with(b"\r\nendstream") {
+                    end + 2
+                } else {
+                    return None;
                 };
+                let raw = self.data[start..end].to_vec();
                 let mut tail = Lexer::new(&self.data, endstream_at + "endstream".len());
                 if tail.keyword().as_deref() != Some("endobj") {
                     return None;
@@ -6246,5 +6247,133 @@ mod tests {
         let segs = dash_split(&[(0.0, 0.0), (100.0, 0.0)], false, &[0.001], 0.0);
         check!(segs.len() <= 10_000, "dash segment explosion");
         assert!(fails.is_empty(), "proof87 failures: {fails:?}");
+    }
+
+    #[test]
+    fn proof91_pdf_dup_keys_and_stream_length() {
+        let mut fails: Vec<String> = Vec::new();
+        macro_rules! check {
+            ($cond:expr, $msg:expr) => {
+                if !($cond) {
+                    fails.push(format!($msg));
+                }
+            };
+        }
+        // Duplicate dict keys: first-wins and last-wins readers
+        // disagree on the same bytes, so the dict is ambiguous
+        // (including via a #xx-escaped spelling of the key).
+        for bad in [
+            &b"<< /Type /Catalog /Type /Page >>"[..],
+            b"<< /Length 5 /Length 9 >>",
+            b"<< /Type /Catalog /Ty#70e /Page >>",
+            b"<< /A << /B 1 /B 2 >> >>",
+        ] {
+            let mut lex = Lexer::new(bad, 0);
+            check!(lex.parse_object(0).is_err(), "duplicate dict key {bad:?}");
+        }
+        fn make_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+            let mut pdf = b"%PDF-1.6\n".to_vec();
+            let mut offsets = Vec::new();
+            for (i, body) in objects.iter().enumerate() {
+                offsets.push(pdf.len());
+                pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+                pdf.extend_from_slice(body);
+                pdf.extend_from_slice(b"\nendobj\n");
+            }
+            let xref = pdf.len();
+            pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+            pdf.extend_from_slice(b"0000000000 65535 f \n");
+            for off in &offsets {
+                pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            pdf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    objects.len() + 1
+                )
+                .as_bytes(),
+            );
+            pdf
+        }
+        let content = b"1 0 0 rg 72 650 100 40 re f";
+        let with_stream = |stream_obj: Vec<u8>| {
+            make_pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_vec(),
+                stream_obj,
+                format!("{}", content.len()).into_bytes(),
+            ])
+        };
+        let good = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        let mut good_obj = good.clone();
+        good_obj.extend_from_slice(content);
+        good_obj.extend_from_slice(b"\nendstream");
+        let doc = PdfDocument::open(&with_stream(good_obj)).unwrap();
+        check!(
+            matches!(doc.get_object(4), Obj::Stream(_, ref raw) if raw == content),
+            "coherent stream Length"
+        );
+        // Indirect Length naming the exact byte count is fine.
+        let mut ref_obj = b"<< /Length 5 0 R >>\nstream\n".to_vec();
+        ref_obj.extend_from_slice(content);
+        ref_obj.extend_from_slice(b"\nendstream");
+        let doc = PdfDocument::open(&with_stream(ref_obj)).unwrap();
+        check!(
+            matches!(doc.get_object(4), Obj::Stream(_, ref raw) if raw == content),
+            "indirect stream Length"
+        );
+        // Every incoherent Length shape must refuse the stream
+        // object outright, never fall back to searching for
+        // endstream and silently repairing the byte count.
+        let mut cases: Vec<(Vec<u8>, &str)> = Vec::new();
+        for (dict, label) in [
+            (
+                format!("<< /Length {} >>", content.len() - 1),
+                "Length short",
+            ),
+            (
+                // +8 reaches past endstream: no EOL-counting
+                // reading makes this Length coherent.
+                format!("<< /Length {} >>", content.len() + 8),
+                "Length long",
+            ),
+            ("<< >>".to_string(), "Length missing"),
+            ("<< /Length -1 >>".to_string(), "Length negative"),
+            ("<< /Length /Name >>".to_string(), "Length not a number"),
+            ("<< /Length 1.5 >>".to_string(), "Length real"),
+            ("<< /Length 3 0 R >>".to_string(), "Length ref to dict"),
+            (
+                format!("<< /Length {} /Length {} >>", content.len(), content.len()),
+                "Length duplicated",
+            ),
+        ] {
+            let mut obj = format!("{dict}\nstream\n").into_bytes();
+            obj.extend_from_slice(content);
+            obj.extend_from_slice(b"\nendstream");
+            cases.push((obj, label));
+        }
+        // Junk (more than the single EOL) between the declared
+        // stream bytes and endstream.
+        let mut junk = good.clone();
+        junk.extend_from_slice(content);
+        junk.extend_from_slice(b"  \nendstream");
+        cases.push((junk, "junk before endstream"));
+        // A second endstream hiding in the gap the fallback
+        // search would have swallowed as stream data.
+        let mut nested = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        nested.extend_from_slice(content);
+        nested.extend_from_slice(b"\nendstream\nstream\njunk\nendstream");
+        cases.push((nested, "trailing second stream"));
+        for (obj, label) in cases {
+            match PdfDocument::open(&with_stream(obj)) {
+                Ok(doc) => check!(
+                    matches!(doc.get_object(4), Obj::Null),
+                    "{label}: stream object accepted"
+                ),
+                Err(_) => {}
+            }
+        }
+        assert!(fails.is_empty(), "proof91 failures: {fails:?}");
     }
 }
