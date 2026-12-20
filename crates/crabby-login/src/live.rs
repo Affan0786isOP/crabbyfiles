@@ -215,6 +215,26 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
     {
         return Err("session command argument is not clean".into());
     }
+    // Same plain-program shape parse_exec_argv enforces, for
+    // hand-built argv too: `env` would inject variables around
+    // greetd's env validation, `-evil`/`a=b` are not programs.
+    let base = program.rsplit('/').next().unwrap_or("");
+    let shape_ok = base != "env"
+        && !program.contains('=')
+        && base
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && base
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && program
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'));
+    if !shape_ok {
+        return Err("session program is not a plain program/path".into());
+    }
     if program.starts_with('/') {
         // Absolute is not ready: it must be a clean path to a
         // real, non-writable executable, not /etc/passwd or a
@@ -1074,5 +1094,36 @@ mod proof57_tests {
             .all(|e| !e.starts_with("LANG=")));
         assert!(build_session_env("en_US.UTF-8", SessionKind::Wayland)
             .contains(&"LANG=en_US.UTF-8".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_resolve_refuses_env_and_shape() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-resolve70-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["env", "-evil", "a=b", "crabby-shell"] {
+            let prog = dir.join(name);
+            std::fs::write(&prog, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(
+                resolve_program_in(&[name.to_string()], &[&dir]).is_err() || name == "crabby-shell",
+                "{name}"
+            );
+            assert!(
+                resolve_program_in(&[prog.to_string_lossy().into_owned()], &[&dir]).is_err()
+                    || name == "crabby-shell",
+                "abs {name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
