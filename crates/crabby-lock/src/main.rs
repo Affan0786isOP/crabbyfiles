@@ -707,6 +707,25 @@ impl App {
     }
 
     fn activate_inner(&mut self, id: &str) {
+        // Policy controls are settings, not lock-screen
+        // actions: an unauthenticated person at a live locked
+        // screen must not weaken privacy/idle/suspend policy
+        // (and persist it). Demo and post-unlock may.
+        let policy_id = matches!(
+            id,
+            "privacy-cycle"
+                | "idle-prev"
+                | "idle-next"
+                | "toggle-suspend"
+                | "toggle-lid"
+                | "grace-cycle"
+                | "toggle-media"
+                | "toggle-switching"
+        );
+        if policy_id && !self.demo && self.controller.phase == LockPhase::Locked {
+            self.status = "Lock settings cannot be changed while locked.".into();
+            return;
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -2230,6 +2249,11 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     if a.auth_chkpwd && (a.demo || a.render.is_some()) {
         return Err("--auth=unix-chkpwd cannot be combined with --demo/--state/--render".into());
     }
+    if a.auth_chkpwd && a.now.is_some() {
+        // A frozen clock would freeze family-gate evaluation
+        // and lockout timing against the real backend.
+        return Err("--now cannot be combined with --auth=unix-chkpwd".into());
+    }
     Ok(a)
 }
 
@@ -2644,6 +2668,8 @@ mod args_tests {
         assert_eq!(app.policy.idle_minutes, Some(5));
         assert_eq!(app.policy.privacy, NotificationPrivacy::HideAll);
         assert!(app.a11y.large_text);
+        // Policy changes require unlock in live mode.
+        app.controller.phase = crabby_lock::model::LockPhase::UnlockedVerified;
         app.activate("toggle-suspend");
         let saved = LockPrefs::load_from(&path);
         assert_eq!(saved.policy.lock_on_suspend, app.policy.lock_on_suspend);
@@ -2692,5 +2718,55 @@ mod utf8_args_tests {
         use std::os::unix::ffi::OsStringExt;
         let bad = OsString::from_vec(vec![0xff, 0xfe]);
         assert!(utf8_args([OsString::from("ok"), bad].into_iter()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof5_args_tests {
+    use super::parse_args;
+    #[test]
+    fn proof5_chkpwd_refuses_frozen_clock() {
+        let args = vec![
+            "--auth=unix-chkpwd".to_string(),
+            "--now".to_string(),
+            "1000".to_string(),
+        ];
+        assert!(parse_args(args).is_err(), "frozen clock in real auth mode");
+    }
+}
+#[cfg(test)]
+mod proof5_policy_tests {
+    #[test]
+    fn proof5_locked_live_policy_controls_refuse() {
+        use super::{App, SeedState, DEMO_NOW_UNIX};
+        use crabby_lock::model::NotificationPrivacy;
+        use crabby_lock::time::OffsetSource;
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Locked,
+            None,
+        );
+        let before = app.policy.clone();
+        for id in [
+            "privacy-cycle",
+            "idle-next",
+            "toggle-suspend",
+            "toggle-lid",
+            "grace-cycle",
+            "toggle-switching",
+        ] {
+            app.activate(id);
+        }
+        assert_eq!(app.policy.privacy, NotificationPrivacy::HideBody);
+        assert_eq!(app.policy.idle_minutes, before.idle_minutes);
+        assert_eq!(app.policy.lock_on_suspend, before.lock_on_suspend);
+        assert_eq!(app.policy.lock_on_lid_close, before.lock_on_lid_close);
+        assert_eq!(app.policy.grace_secs, before.grace_secs);
+        assert_eq!(app.policy.allow_user_switching, before.allow_user_switching);
     }
 }

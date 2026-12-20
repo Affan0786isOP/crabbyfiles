@@ -286,20 +286,62 @@ fn scan_inner(
     out.properties.language = top_string(&catalog.dict, "Lang");
     out.properties.page_mode = top_name(&catalog.dict, "PageMode");
     out.properties.xmp = xmp_metadata(&catalog.dict, objects);
-    out.page_label_ranges = page_label_ranges(&catalog.dict, objects);
-    out.named_destinations = named_destinations(&catalog.dict, objects, &page_index);
+    // Navigation surfaces (labels, named destinations, links,
+    // outline) are capped for hostile files; a cap that drops
+    // entries must say so instead of scanning `complete` over
+    // a silently shortened navigation model.
+    let mut nav_warnings: Vec<String> = Vec::new();
+    let (ranges, ranges_truncated) = page_label_ranges(&catalog.dict, objects);
+    out.page_label_ranges = ranges;
+    if ranges_truncated {
+        nav_warnings.push(
+            "page-label number tree was truncated (cap, depth, cycle or              malformed entry); later page-label ranges were not retained"
+                .into(),
+        );
+    }
+    let (dests, dests_truncated) = named_destinations(&catalog.dict, objects, &page_index);
+    out.named_destinations = dests;
+    if dests_truncated {
+        nav_warnings.push(
+            "named destination tree was truncated (cap, depth, cycle or              malformed entry); later named destinations were not retained"
+                .into(),
+        );
+    }
     let named_map: HashMap<String, Option<usize>> =
         out.named_destinations.iter().cloned().collect();
-    out.links = link_annotations(&out.page_objects, objects, &page_index, &named_map);
+    let (links, links_truncated) =
+        link_annotations(&out.page_objects, objects, &page_index, &named_map);
+    out.links = links;
+    if links_truncated {
+        nav_warnings.push(
+            "link annotations were truncated at the retained cap;              later links were not retained"
+                .into(),
+        );
+    }
 
     if let Some(outlines_ref) = dict_ref(&catalog.dict, "Outlines") {
         if let Some(root) = objects.get(&outlines_ref) {
             if let Some(first) = dict_ref(&root.dict, "First") {
                 let mut visited = HashSet::new();
-                out.outline =
-                    walk_outline(first, 0, objects, &page_index, &named_map, &mut visited);
+                out.outline = walk_outline(
+                    first,
+                    0,
+                    objects,
+                    &page_index,
+                    &named_map,
+                    &mut visited,
+                    &mut nav_warnings,
+                );
             }
         }
+    }
+    if !nav_warnings.is_empty() {
+        let msg = nav_warnings.join("; ");
+        out.error = Some(match out.error.take() {
+            Some(prev) => format!("{prev}; {msg}"),
+            None => msg,
+        });
+        out.complete = false;
     }
 
     let (embedded, embedded_truncated) = embedded_files(&catalog.dict, objects);
@@ -307,7 +349,8 @@ fn scan_inner(
     if embedded_truncated {
         // Attachments past the retained cap were dropped:
         // the scan must not claim complete over them.
-        let msg = "embedded-file name tree holds more than 256 files; \
+        let msg = "embedded-file name tree was truncated (more than 256 \
+                   files, excessive depth, a cycle or a missing node); \
                    later attachments were not retained"
             .to_string();
         out.error = Some(match out.error.take() {
@@ -435,12 +478,19 @@ fn embedded_files_with_budgets(
         visited: &mut HashSet<u32>,
         pairs: &mut Vec<(String, Option<u32>, Option<String>)>,
         depth: usize,
+        truncated: &mut bool,
     ) {
         // One pair past the cap is the truncation sentinel:
         // collecting every pair of a flooded name tree before
         // truncating is the alloc escape, and dropping the
-        // excess silently is the false-complete.
-        if depth > 16 || pairs.len() > MAX_FILES {
+        // excess silently is the false-complete. Depth, cycle
+        // and missing-node exits are truncation too: files
+        // under them were not retained.
+        if pairs.len() > MAX_FILES {
+            return;
+        }
+        if depth > 16 {
+            *truncated = true;
             return;
         }
         if let Some(arr) = array_text(dict, "Names") {
@@ -449,14 +499,25 @@ fn embedded_files_with_budgets(
         }
         for kid in dict_ref_list(dict, "Kids") {
             if visited.insert(kid) {
-                if let Some(obj) = objects.get(&kid) {
-                    walk(&obj.dict, objects, visited, pairs, depth + 1);
+                match objects.get(&kid) {
+                    Some(obj) => walk(&obj.dict, objects, visited, pairs, depth + 1, truncated),
+                    None => *truncated = true,
                 }
+            } else {
+                *truncated = true;
             }
         }
     }
-    walk(&tree, objects, &mut HashSet::new(), &mut pairs, 0);
-    let truncated = pairs.len() > MAX_FILES;
+    let mut walk_truncated = false;
+    walk(
+        &tree,
+        objects,
+        &mut HashSet::new(),
+        &mut pairs,
+        0,
+        &mut walk_truncated,
+    );
+    let truncated = walk_truncated || pairs.len() > MAX_FILES;
     pairs.truncate(MAX_FILES);
     // Aggregate budget across every retained file, in
     // name-tree order: once it is spent, later files get a
@@ -852,18 +913,55 @@ fn walk_outline(
     page_index: &HashMap<u32, usize>,
     named: &HashMap<String, Option<usize>>,
     visited: &mut HashSet<u32>,
+    warnings: &mut Vec<String>,
 ) -> Vec<OutlineItem> {
+    // Every early exit is reported (bounded, deduped): a
+    // silently shortened outline under a `complete` scan
+    // fakes the document's whole navigation.
+    fn warn(warnings: &mut Vec<String>, msg: String) {
+        if warnings.len() < 8 && !warnings.contains(&msg) {
+            warnings.push(msg);
+        }
+    }
     let mut items = Vec::new();
     let mut current = Some(first);
     while let Some(num) = current {
-        if depth > 16 || items.len() > 4096 || !visited.insert(num) {
+        if depth > 16 {
+            warn(
+                warnings,
+                "outline nested deeper than 16 levels; deeper outline                  entries were not retained"
+                    .into(),
+            );
             break;
         }
-        let Some(obj) = objects.get(&num) else { break };
+        if items.len() > 4096 {
+            warn(
+                warnings,
+                "outline level holds more than 4096 entries; later                  outline entries were not retained"
+                    .into(),
+            );
+            break;
+        }
+        if !visited.insert(num) {
+            warn(
+                warnings,
+                format!(
+                    "outline revisits object {num} (cycle or shared node);                      second visit not retained"
+                ),
+            );
+            break;
+        }
+        let Some(obj) = objects.get(&num) else {
+            warn(
+                warnings,
+                format!("outline entry object {num} is missing; outline truncated there"),
+            );
+            break;
+        };
         let title = dict_string(&obj.dict, "Title").unwrap_or_default();
         let page = dest_page(&obj.dict, objects, page_index, named);
         let children = match dict_ref(&obj.dict, "First") {
-            Some(child) => walk_outline(child, depth + 1, objects, page_index, named, visited),
+            Some(child) => walk_outline(child, depth + 1, objects, page_index, named, visited, warnings),
             None => Vec::new(),
         };
         items.push(OutlineItem {
@@ -3066,8 +3164,14 @@ fn dict_string(dict: &str, key: &str) -> Option<String> {
 fn dict_string_uncapped(dict: &str, key: &str) -> Option<String> {
     let rest = key_value_rest(dict, key)?.trim_start();
     if let Some(stripped) = rest.strip_prefix('(') {
-        // Dict text is a latin-1 view; map chars back to bytes.
-        let raw: Vec<u8> = stripped.chars().map(|c| c as u32 as u8).collect();
+        // Find the literal's end by byte scan first (parens and
+        // escapes are ASCII, so UTF-8 content cannot fake a
+        // delimiter), then map only the literal's own chars
+        // back to latin-1 bytes. Collecting the whole rest of
+        // the dict per string made large dicts quadratic.
+        let (_, used) = read_literal(stripped.as_bytes(), 0);
+        let literal = &stripped[..used.min(stripped.len())];
+        let raw: Vec<u8> = literal.chars().map(|c| c as u32 as u8).collect();
         let (bytes, _) = read_literal(&raw, 0);
         Some(decode_pdf_string(&bytes))
     } else if rest.starts_with('<') && !rest.starts_with("<<") {
@@ -4559,8 +4663,12 @@ fn find_top_key(dict: &str, key: &str) -> Option<usize> {
         let start = i;
         match bytes[i] {
             b'(' => {
-                let raw: Vec<u8> = dict[i + 1..].chars().map(|c| c as u32 as u8).collect();
-                let (_, used) = read_literal(&raw, 0);
+                // Byte scan: delimiters/escapes are ASCII, and
+                // `used` is then a byte count into `dict`
+                // (collecting chars made it a char count that
+                // could land mid-char, and copied the whole
+                // rest of the dict per string token).
+                let (_, used) = read_literal(&bytes[i + 1..], 0);
                 Some((start, (i + 1 + used).min(bytes.len()), b'('))
             }
             b'<' if bytes.get(i + 1) == Some(&b'<') => {
@@ -4568,9 +4676,7 @@ fn find_top_key(dict: &str, key: &str) -> Option<usize> {
                 while i + 1 < bytes.len() {
                     match (bytes[i], bytes[i + 1]) {
                         (b'(', _) => {
-                            let raw: Vec<u8> =
-                                dict[i + 1..].chars().map(|c| c as u32 as u8).collect();
-                            let (_, used) = read_literal(&raw, 0);
+                            let (_, used) = read_literal(&bytes[i + 1..], 0);
                             i += 1 + used;
                             continue;
                         }
@@ -4602,9 +4708,7 @@ fn find_top_key(dict: &str, key: &str) -> Option<usize> {
                 while i < bytes.len() {
                     match bytes[i] {
                         b'(' => {
-                            let raw: Vec<u8> =
-                                dict[i + 1..].chars().map(|c| c as u32 as u8).collect();
-                            let (_, used) = read_literal(&raw, 0);
+                            let (_, used) = read_literal(&bytes[i + 1..], 0);
                             i += 1 + used;
                             continue;
                         }
@@ -4685,6 +4789,10 @@ fn top_string(dict: &str, key: &str) -> Option<String> {
     let pos = find_top_key(dict, &format!("/{key}"))?;
     dict_string(&dict[pos..], key)
 }
+fn top_string_uncapped(dict: &str, key: &str) -> Option<String> {
+    let pos = find_top_key(dict, &format!("/{key}"))?;
+    dict_string_uncapped(&dict[pos..], key)
+}
 fn top_name(dict: &str, key: &str) -> Option<String> {
     let pos = find_top_key(dict, &format!("/{key}"))?;
     dict_name(&dict[pos..], key)
@@ -4762,8 +4870,15 @@ fn roman(mut n: u32) -> String {
 
 fn alpha_label(n: u32, upper: bool) -> String {
     // ISO 32000: A..Z, AA..ZZ, AAA... (repetition, not base-26).
+    // A hostile /St near u32::MAX would repeat the letter
+    // ~165M times per label (and page_labels builds one per
+    // page); past a generous repetition cap fall back to the
+    // decimal counter, like roman() past 4999.
     if n == 0 {
         return String::new();
+    }
+    if (n - 1) / 26 + 1 > 64 {
+        return n.to_string();
     }
     let letter = (b'A' + ((n - 1) % 26) as u8) as char;
     let repeats = ((n - 1) / 26 + 1) as usize;
@@ -4788,7 +4903,10 @@ impl PageLabelRange {
             Some(PageLabelStyle::AlphaUpper) => alpha_label(n, true),
             Some(PageLabelStyle::AlphaLower) => alpha_label(n, false),
         };
-        format!("{}{}", self.prefix, counter)
+        // Prefix is producer text repeated on every label;
+        // cap it so a multi-KB /P cannot multiply by page count.
+        let prefix: String = self.prefix.chars().take(256).collect();
+        format!("{prefix}{counter}")
     }
 }
 
@@ -4796,12 +4914,19 @@ impl PageLabelRange {
 /// `/PageLabels` (or whose first range starts late) fall back
 /// to the physical 1-based number, exactly like Acrobat.
 pub fn page_labels(ranges: &[PageLabelRange], page_count: usize) -> Vec<String> {
+    // Scan output is sorted by start_page: binary-search it
+    // (4096 ranges x 100k pages was a quadratic rev-scan).
+    // Unsorted caller input keeps the last-match semantics.
+    let sorted = ranges.windows(2).all(|w| w[0].start_page <= w[1].start_page);
     (0..page_count)
         .map(|page| {
-            ranges
-                .iter()
-                .rev()
-                .find(|r| r.start_page <= page)
+            let range = if sorted {
+                let idx = ranges.partition_point(|r| r.start_page <= page);
+                idx.checked_sub(1).map(|i| &ranges[i])
+            } else {
+                ranges.iter().rev().find(|r| r.start_page <= page)
+            };
+            range
                 .map(|r| r.label(page))
                 .filter(|l| !l.is_empty())
                 .unwrap_or_else(|| (page + 1).to_string())
@@ -4958,7 +5083,19 @@ pub struct DocumentProperties {
 pub fn format_pdf_date(raw: &str) -> String {
     let s = raw.trim().strip_prefix("D:").unwrap_or(raw.trim());
     let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.len() < 4 || digits.len() % 2 != 0 {
+    // YYYY[MM[DD[HH[mm[SS]]]]] only, with in-range fields:
+    // formatting D:20269999 as "2026-99-99" presents a corrupt
+    // date as a real one; verbatim is the honest answer.
+    if digits.len() < 4 || digits.len() > 14 || digits.len() % 2 != 0 {
+        return raw.trim().to_string();
+    }
+    let field = |a: usize| -> u32 { digits.get(a..a + 2).and_then(|v| v.parse().ok()).unwrap_or(0) };
+    let in_range = (digits.len() < 6 || (1..=12).contains(&field(4)))
+        && (digits.len() < 8 || (1..=31).contains(&field(6)))
+        && (digits.len() < 10 || field(8) <= 23)
+        && (digits.len() < 12 || field(10) <= 59)
+        && (digits.len() < 14 || field(12) <= 59);
+    if !in_range {
         return raw.trim().to_string();
     }
     let part = |a: usize, b: usize| digits.get(a..b).unwrap_or("");
@@ -4984,11 +5121,20 @@ pub fn format_pdf_date(raw: &str) -> String {
     } else if (tz.starts_with('+') || tz.starts_with('-')) && tz.len() >= 3 {
         let sign = &tz[..1];
         let rest: String = tz[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+        let tz_hour: u32 = rest.get(..2).and_then(|v| v.parse().ok()).unwrap_or(99);
+        let tz_min: u32 = rest.get(2..4).and_then(|v| v.parse().ok()).unwrap_or(0);
+        if tz_hour > 14 || tz_min > 59 {
+            return raw.trim().to_string();
+        }
         if rest.len() >= 4 {
             out.push_str(&format!(" {sign}{}:{}", &rest[..2], &rest[2..4]));
         } else if rest.len() >= 2 {
             out.push_str(&format!(" {sign}{}:00", &rest[..2]));
         }
+    } else if !tz.is_empty() {
+        // Trailing garbage after the digits is not a date we
+        // understand; keep it verbatim rather than dropping it.
+        return raw.trim().to_string();
     }
     out
 }
@@ -5017,11 +5163,20 @@ fn dict_float_array(dict: &str, key: &str, objects: &HashMap<u32, Object>) -> Op
                 .to_string()
         }
     };
-    let nums: Vec<f32> = text
-        .split_whitespace()
-        .filter_map(|t| t.parse::<f32>().ok())
-        .filter(|v| v.is_finite())
-        .collect();
+    // Strict: a non-numeric or non-finite token must not be
+    // dropped, shifting every later coordinate into the wrong
+    // slot ([0 0 bogus 100 200] is not the rect 0,0,100,200).
+    // Capped: a flooded array is refused, not materialised.
+    let mut nums: Vec<f32> = Vec::new();
+    for token in text.split_whitespace() {
+        if nums.len() >= 8192 {
+            return None;
+        }
+        match token.parse::<f32>() {
+            Ok(v) if v.is_finite() => nums.push(v),
+            _ => return None,
+        }
+    }
     Some(nums)
 }
 
@@ -5050,7 +5205,8 @@ fn dest_value_page(
                 !c.is_whitespace() && !matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')')
             })
             .collect();
-        return named.get(&token).copied().flatten();
+        // /chap#74er is the name "chapter" (ISO 32000 #xx).
+        return named.get(&unescape_name(&token)).copied().flatten();
     }
     if let Some(stripped) = value.strip_prefix('(') {
         let raw: Vec<u8> = stripped.chars().map(|c| c as u32 as u8).collect();
@@ -5065,7 +5221,19 @@ fn dest_value_page(
 /// need the first value, so capture an array, dict, name,
 /// string or reference token.
 fn first_value(dict: &str, key: &str) -> Option<String> {
-    let rest = key_value_rest(dict, key)?.trim_start();
+    first_value_at(key_value_rest(dict, key)?)
+}
+
+/// First value at the start of `rest` (see [`first_value`]).
+/// Direct form for array/tree walkers: faking a `/V {rest}`
+/// prefix copied the whole remaining array per entry, which
+/// made flooded name/number trees quadratic. Values past
+/// 64 KiB are refused (`None`) rather than cloned whole:
+/// destinations, actions, label ranges and inline annots are
+/// small, and a huge one is hostile padding.
+fn first_value_at(rest: &str) -> Option<String> {
+    const MAX_VALUE_BYTES: usize = 65_536;
+    let rest = rest.trim_start();
     if rest.starts_with('[') || rest.starts_with("<<") {
         let (open, close) = if rest.starts_with('[') {
             ('[', ']')
@@ -5076,10 +5244,16 @@ fn first_value(dict: &str, key: &str) -> Option<String> {
         let mut depth = 0i32;
         let mut i = 0;
         while i < bytes.len() {
+            if i > MAX_VALUE_BYTES {
+                return None;
+            }
             match bytes[i] {
                 b'(' => {
-                    let raw: Vec<u8> = rest[i + 1..].chars().map(|c| c as u32 as u8).collect();
-                    let (_, used) = read_literal(&raw, 0);
+                    // Byte scan: ASCII delimiters, `used` is a
+                    // byte count (char-collecting the rest made
+                    // it a char count landing mid-char on
+                    // non-ASCII strings, and copied O(rest)).
+                    let (_, used) = read_literal(&bytes[i + 1..], 0);
                     i += 1 + used;
                     continue;
                 }
@@ -5096,12 +5270,12 @@ fn first_value(dict: &str, key: &str) -> Option<String> {
             }
             i += 1;
         }
-        return Some(rest.to_string());
+        return (rest.len() <= MAX_VALUE_BYTES).then(|| rest.to_string());
     }
     if rest.starts_with('(') {
-        let raw: Vec<u8> = rest[1..].chars().map(|c| c as u32 as u8).collect();
-        let (_, used) = read_literal(&raw, 0);
-        return Some(rest[..(1 + used).min(rest.len())].to_string());
+        let (_, used) = read_literal(&rest.as_bytes()[1..], 0);
+        let end = (1 + used).min(rest.len());
+        return (end <= MAX_VALUE_BYTES).then(|| rest[..end].to_string());
     }
     if let Some(name) = rest.strip_prefix('/') {
         let token: String = name
@@ -5110,13 +5284,14 @@ fn first_value(dict: &str, key: &str) -> Option<String> {
                 !c.is_whitespace() && !matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')')
             })
             .collect();
-        return (!token.is_empty()).then(|| format!("/{token}"));
+        return (!token.is_empty() && token.len() <= MAX_VALUE_BYTES)
+            .then(|| format!("/{token}"));
     }
     let token: String = rest
         .chars()
         .take_while(|c| !c.is_whitespace() && !matches!(c, '/' | '>' | ']'))
         .collect();
-    if token.is_empty() {
+    if token.is_empty() || token.len() > MAX_VALUE_BYTES {
         None
     } else {
         Some(token)
@@ -5126,14 +5301,17 @@ fn first_value(dict: &str, key: &str) -> Option<String> {
 /// Named destinations: catalog `/Names /Dests` name tree plus
 /// the legacy catalog `/Dests` dictionary. Values may be a
 /// destination array, a `<< /D [...] >>` dict, or a reference
-/// to either. Sorted by name; capped.
+/// to either. Sorted by name; capped. The bool is `truncated`:
+/// cap/depth/cycle/missing/malformed exits dropped entries and
+/// the scan must not claim complete over them.
 fn named_destinations(
     catalog: &str,
     objects: &HashMap<u32, Object>,
     page_index: &HashMap<u32, usize>,
-) -> Vec<(String, Option<usize>)> {
+) -> (Vec<(String, Option<usize>)>, bool) {
     const MAX_DESTS: usize = 4096;
     let mut raw: Vec<(String, String)> = Vec::new(); // name -> dest value text
+    let mut truncated = false;
     let resolve_value = |value: &str, objects: &HashMap<u32, Object>| -> Option<String> {
         let value = value.trim();
         if let Some(num) = parse_ref(value) {
@@ -5159,96 +5337,151 @@ fn named_destinations(
                 visited: &mut HashSet<u32>,
                 raw: &mut Vec<(String, String)>,
                 depth: usize,
+                truncated: &mut bool,
             ) {
-                if depth > 16 || raw.len() >= 4096 {
+                if depth > 16 {
+                    *truncated = true;
                     return;
                 }
                 if let Some(arr) = array_text(dict, "Names") {
-                    let mut rest = arr.trim();
-                    while !rest.is_empty() && raw.len() < 4096 {
-                        let Some(stripped) = rest.strip_prefix('(') else {
+                    // Char-indexed scan, collected once: slicing
+                    // the string by a literal's char count lands
+                    // mid-char on non-ASCII keys (panic), and
+                    // re-collecting the remaining array per pair
+                    // made a flooded tree quadratic (~97s for
+                    // 5000 pairs in a debug build).
+                    let chars: Vec<char> = arr.chars().collect();
+                    let bytes: Vec<u8> = chars.iter().map(|c| *c as u32 as u8).collect();
+                    let mut i = 0usize;
+                    let skip_ws = |mut i: usize| {
+                        while i < chars.len() && chars[i].is_whitespace() {
+                            i += 1;
+                        }
+                        i
+                    };
+                    loop {
+                        i = skip_ws(i);
+                        if i >= chars.len() {
                             break;
-                        };
-                        let bytes: Vec<u8> = stripped.chars().map(|c| c as u32 as u8).collect();
-                        let (key_bytes, used) = read_literal(&bytes, 0);
+                        }
+                        if raw.len() >= MAX_DESTS {
+                            *truncated = true;
+                            break;
+                        }
+                        if chars[i] != '(' {
+                            *truncated = true;
+                            break;
+                        }
+                        let (key_bytes, used) = read_literal(&bytes, i + 1);
                         let key = decode_pdf_string(&key_bytes);
-                        rest = stripped[used.min(stripped.len())..].trim_start();
-                        // Value: array, dict, or reference.
-                        let value = if rest.starts_with('[') || rest.starts_with("<<") {
-                            let (open, close) = if rest.starts_with('[') {
+                        i = skip_ws(i + 1 + used);
+                        if i >= chars.len() {
+                            *truncated = true;
+                            break;
+                        }
+                        let value = if chars[i] == '['
+                            || (chars[i] == '<' && chars.get(i + 1) == Some(&'<'))
+                        {
+                            let (open, close) = if chars[i] == '[' {
                                 (b'[', b']')
                             } else {
                                 (b'<', b'>')
                             };
-                            let b = rest.as_bytes();
                             let mut d = 0i32;
-                            let mut i = 0;
-                            while i < b.len() {
-                                match b[i] {
+                            let mut j = i;
+                            let mut closed = false;
+                            while j < bytes.len() {
+                                match bytes[j] {
                                     b'(' => {
-                                        let rb: Vec<u8> =
-                                            rest[i + 1..].chars().map(|c| c as u32 as u8).collect();
-                                        let (_, u) = read_literal(&rb, 0);
-                                        i += 1 + u;
+                                        let (_, u) = read_literal(&bytes, j + 1);
+                                        j += 1 + u;
                                         continue;
                                     }
                                     x if x == open => d += 1,
                                     x if x == close => {
                                         d -= 1;
                                         if d == 0 {
+                                            closed = true;
                                             break;
                                         }
                                     }
                                     _ => {}
                                 }
-                                i += 1;
+                                j += 1;
                             }
-                            let end = (i + if close == b'>' { 2 } else { 1 }).min(rest.len());
-                            let v = rest[..end].to_string();
-                            rest = rest[end..].trim_start();
-                            v
-                        } else if let Some((num, used)) = parse_ref_len(rest) {
-                            let v = format!("{num} 0 R");
-                            rest = rest[used..].trim_start();
+                            if !closed || j - i > 65_536 {
+                                *truncated = true;
+                                break;
+                            }
+                            let end = (j + if close == b'>' { 2 } else { 1 }).min(chars.len());
+                            let v: String = chars[i..end].iter().collect();
+                            i = end;
                             v
                         } else {
-                            break;
+                            // Reference token within a bounded
+                            // window (digits/spaces/R are ASCII,
+                            // so byte and char counts agree).
+                            let window: String =
+                                chars[i..chars.len().min(i + 32)].iter().collect();
+                            match parse_ref_len(&window) {
+                                Some((num, used)) => {
+                                    i += used;
+                                    format!("{num} 0 R")
+                                }
+                                None => {
+                                    *truncated = true;
+                                    break;
+                                }
+                            }
                         };
                         raw.push((key, value));
                     }
                 }
                 for kid in dict_ref_list(dict, "Kids") {
                     if visited.insert(kid) {
-                        if let Some(obj) = objects.get(&kid) {
-                            walk(&obj.dict, objects, visited, raw, depth + 1);
+                        match objects.get(&kid) {
+                            Some(obj) => {
+                                walk(&obj.dict, objects, visited, raw, depth + 1, truncated)
+                            }
+                            None => *truncated = true,
                         }
+                    } else {
+                        *truncated = true;
                     }
                 }
             }
-            walk(&tree, objects, &mut HashSet::new(), &mut raw, 0);
+            walk(
+                &tree,
+                objects,
+                &mut HashSet::new(),
+                &mut raw,
+                0,
+                &mut truncated,
+            );
         }
     }
     // Legacy /Dests dict: /Name value entries.
     if let Some(dests) = top_subdict(catalog, "Dests", objects) {
+        let mut seen: HashSet<String> = raw.iter().map(|(n, _)| n.clone()).collect();
         let mut rest = dests.trim();
         while raw.len() < MAX_DESTS {
             let Some(slash) = rest.find('/') else { break };
             rest = &rest[slash + 1..];
-            let name: String = rest
+            let raw_name: String = rest
                 .chars()
                 .take_while(|c| !c.is_whitespace() && !matches!(c, '/' | '<' | '>' | '[' | '('))
                 .collect();
-            if name.is_empty() {
+            if raw_name.is_empty() {
                 break;
             }
-            rest = rest[name.len()..].trim_start();
-            // Reuse first_value shape by faking a key prefix.
-            let fake = format!("/V {rest}");
-            let Some(value) = first_value(&fake, "V") else {
+            // /chap#74er in /Dests is the destination "chapter".
+            let name = unescape_name(&raw_name);
+            rest = rest[raw_name.len()..].trim_start();
+            let Some(value) = first_value_at(rest) else {
+                truncated = true;
                 break;
             };
-            // first_value stops at whitespace for refs; a
-            // reference value needs its full `N G R`.
+            // A reference value needs its full `N G R`.
             let value = if let Some((num, used)) = parse_ref_len(rest) {
                 let v = format!("{num} 0 R");
                 rest = rest[used..].trim_start();
@@ -5257,9 +5490,12 @@ fn named_destinations(
                 rest = rest[value.len().min(rest.len())..].trim_start();
                 value
             };
-            if !raw.iter().any(|(n, _)| n == &name) {
+            if seen.insert(name.clone()) {
                 raw.push((name, value));
             }
+        }
+        if raw.len() >= MAX_DESTS && rest.contains('/') {
+            truncated = true;
         }
     }
     let mut out: Vec<(String, Option<usize>)> = raw
@@ -5273,37 +5509,49 @@ fn named_destinations(
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out.dedup_by(|a, b| a.0 == b.0);
     out.truncate(MAX_DESTS);
-    out
+    (out, truncated)
 }
 
 /// `/PageLabels` number tree: `/Nums [pageIndex <<...>> ...]`
 /// with `/Kids` subtrees; range dicts may be references.
-fn page_label_ranges(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<PageLabelRange> {
+/// The bool is `truncated` (cap/depth/cycle/missing/malformed).
+fn page_label_ranges(
+    catalog: &str,
+    objects: &HashMap<u32, Object>,
+) -> (Vec<PageLabelRange>, bool) {
     let Some(tree) = top_subdict(catalog, "PageLabels", objects) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut ranges = Vec::new();
+    let mut truncated = false;
     fn walk(
         dict: &str,
         objects: &HashMap<u32, Object>,
         visited: &mut HashSet<u32>,
         ranges: &mut Vec<PageLabelRange>,
         depth: usize,
+        truncated: &mut bool,
     ) {
-        if depth > 16 || ranges.len() >= 4096 {
+        if depth > 16 {
+            *truncated = true;
             return;
         }
         if let Some(nums) = array_text(dict, "Nums") {
             let mut rest = nums.trim();
-            while !rest.is_empty() && ranges.len() < 4096 {
+            while !rest.is_empty() {
+                if ranges.len() >= 4096 {
+                    *truncated = true;
+                    break;
+                }
                 let token: String = rest.chars().take_while(|c| !c.is_whitespace()).collect();
                 let Ok(start_page) = token.parse::<usize>() else {
+                    *truncated = true;
                     break;
                 };
                 rest = rest[token.len()..].trim_start();
                 let range_dict = if rest.starts_with("<<") {
-                    let fake = format!("/V {rest}");
-                    let Some(v) = first_value(&fake, "V") else {
+                    let Some(v) = first_value_at(rest) else {
+                        *truncated = true;
                         break;
                     };
                     rest = rest[v.len().min(rest.len())..].trim_start();
@@ -5314,9 +5562,13 @@ fn page_label_ranges(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<PageL
                     rest = rest[used..].trim_start();
                     match objects.get(&num) {
                         Some(o) => o.dict.clone(),
-                        None => continue,
+                        None => {
+                            *truncated = true;
+                            continue;
+                        }
                     }
                 } else {
+                    *truncated = true;
                     break;
                 };
                 let style = top_name(&range_dict, "S").and_then(|s| match s.as_str() {
@@ -5330,48 +5582,75 @@ fn page_label_ranges(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<PageL
                 ranges.push(PageLabelRange {
                     start_page,
                     style,
-                    prefix: top_string(&range_dict, "P").unwrap_or_default(),
-                    start_number: dict_int(&range_dict, "St").filter(|n| *n > 0).unwrap_or(1)
-                        as u32,
+                    // Prefix repeats on every label; cap it.
+                    prefix: top_string(&range_dict, "P")
+                        .map(|p| p.chars().take(256).collect())
+                        .unwrap_or_default(),
+                    // Clamp, never wrap: /St 4294967297 is not 1.
+                    start_number: dict_int(&range_dict, "St")
+                        .filter(|n| *n > 0)
+                        .map(|n| n.min(u32::MAX as i64) as u32)
+                        .unwrap_or(1),
                 });
             }
         }
         for kid in dict_ref_list(dict, "Kids") {
             if visited.insert(kid) {
-                if let Some(obj) = objects.get(&kid) {
-                    walk(&obj.dict, objects, visited, ranges, depth + 1);
+                match objects.get(&kid) {
+                    Some(obj) => walk(&obj.dict, objects, visited, ranges, depth + 1, truncated),
+                    None => *truncated = true,
                 }
+            } else {
+                *truncated = true;
             }
         }
     }
-    walk(&tree, objects, &mut HashSet::new(), &mut ranges, 0);
+    walk(
+        &tree,
+        objects,
+        &mut HashSet::new(),
+        &mut ranges,
+        0,
+        &mut truncated,
+    );
     ranges.sort_by_key(|r| r.start_page);
     ranges.dedup_by_key(|r| r.start_page);
-    ranges
+    (ranges, truncated)
 }
 
 /// Link annotations from every page's `/Annots` (references
 /// and inline dicts). Capped; malformed links are kept with
-/// an `Unresolved` target so the count stays honest.
+/// an `Unresolved` target so the count stays honest. The bool
+/// is `truncated`: the retained-link cap, the examined-annot
+/// budget, or the quad-point cap dropped entries.
 fn link_annotations(
     page_objects: &[u32],
     objects: &HashMap<u32, Object>,
     page_index: &HashMap<u32, usize>,
     named: &HashMap<String, Option<usize>>,
-) -> Vec<LinkAnnotation> {
+) -> (Vec<LinkAnnotation>, bool) {
     const MAX_LINKS: usize = 10_000;
+    // Annot dicts cloned/examined across the whole document:
+    // collecting every inline annot of a flooded page before
+    // applying the link cap was the alloc escape.
+    const MAX_ANNOTS_EXAMINED: usize = 100_000;
     let mut out = Vec::new();
-    for (page, page_obj) in page_objects.iter().enumerate() {
-        if out.len() >= MAX_LINKS {
-            break;
-        }
+    let mut truncated = false;
+    let mut examined = 0usize;
+    'pages: for (page, page_obj) in page_objects.iter().enumerate() {
         let Some(page_dict) = objects.get(page_obj).map(|o| o.dict.clone()) else {
             continue;
         };
-        let mut annot_dicts: Vec<String> = dict_ref_list(&page_dict, "Annots")
-            .into_iter()
-            .filter_map(|n| objects.get(&n).map(|o| o.dict.clone()))
-            .collect();
+        let mut annot_dicts: Vec<String> = Vec::new();
+        for n in dict_ref_list(&page_dict, "Annots") {
+            if examined + annot_dicts.len() >= MAX_ANNOTS_EXAMINED {
+                truncated = true;
+                break;
+            }
+            if let Some(o) = objects.get(&n) {
+                annot_dicts.push(o.dict.clone());
+            }
+        }
         if annot_dicts.is_empty() {
             if let Some(single) = dict_ref(&page_dict, "Annots") {
                 if let Some(o) = objects.get(&single) {
@@ -5383,8 +5662,14 @@ fn link_annotations(
         if let Some(arr) = array_text(&page_dict, "Annots") {
             let mut rest = arr.trim();
             while let Some(at) = rest.find("<<") {
-                let fake = format!("/V {}", &rest[at..]);
-                let Some(v) = first_value(&fake, "V") else {
+                if examined + annot_dicts.len() >= MAX_ANNOTS_EXAMINED {
+                    truncated = true;
+                    break;
+                }
+                let Some(v) = first_value_at(&rest[at..]) else {
+                    // Oversize/unbalanced inline annot: dropped,
+                    // and the scan says so.
+                    truncated = true;
                     break;
                 };
                 annot_dicts.push(
@@ -5395,12 +5680,14 @@ fn link_annotations(
                 rest = rest[at + v.len().min(rest.len() - at)..].trim_start();
             }
         }
+        examined += annot_dicts.len();
         for dict in annot_dicts {
-            if out.len() >= MAX_LINKS {
-                break;
-            }
             if top_name(&dict, "Subtype").as_deref() != Some("Link") {
                 continue;
+            }
+            if out.len() >= MAX_LINKS {
+                truncated = true;
+                break 'pages;
             }
             let rect_nums = dict_float_array(&dict, "Rect", objects).unwrap_or_default();
             let rect = if rect_nums.len() >= 4 {
@@ -5415,6 +5702,9 @@ fn link_annotations(
             };
             let quad_points = dict_float_array(&dict, "QuadPoints", objects)
                 .map(|nums| {
+                    if nums.len() > 64 * 8 {
+                        truncated = true;
+                    }
                     nums.chunks_exact(8)
                         .take(64)
                         .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
@@ -5426,12 +5716,13 @@ fn link_annotations(
                 page,
                 rect,
                 quad_points,
-                contents: top_string(&dict, "Contents"),
+                contents: top_string(&dict, "Contents")
+                    .map(|c| c.chars().take(2048).collect()),
                 target,
             });
         }
     }
-    out
+    (out, truncated)
 }
 
 fn link_target(
@@ -5440,6 +5731,15 @@ fn link_target(
     page_index: &HashMap<u32, usize>,
     named: &HashMap<String, Option<usize>>,
 ) -> LinkTarget {
+    // Display form of a destination name: #xx unescaped, capped.
+    let dest_name = |d: &str| -> String {
+        let d = d.trim();
+        let name = match d.strip_prefix('/') {
+            Some(token) => unescape_name(token),
+            None => d.trim_matches(['(', ')']).to_string(),
+        };
+        name.chars().take(1024).collect()
+    };
     // Explicit /Dest wins over /A when both are present
     // (ISO 32000 Table 173: Dest is ignored if A present in
     // some readers; producers rarely write both — prefer the
@@ -5452,14 +5752,16 @@ fn link_target(
                     if let Some(page) = dest_value_page(&d, page_index, named) {
                         return LinkTarget::Page(page);
                     }
-                    let name = d.trim().trim_start_matches('/').trim_matches(['(', ')']);
-                    return LinkTarget::NamedUnresolved(name.to_string());
+                    return LinkTarget::NamedUnresolved(dest_name(&d));
                 }
                 return LinkTarget::Unresolved("GoTo action without /D".into());
             }
             "URI" => {
-                return match top_string(&action, "URI") {
-                    Some(uri) => LinkTarget::Uri(uri),
+                // Never hand back a silently truncated URI: a
+                // capped target is a different destination.
+                return match top_string_uncapped(&action, "URI") {
+                    Some(uri) if uri.chars().count() <= 8192 => LinkTarget::Uri(uri),
+                    Some(_) => LinkTarget::Unresolved("URI action target too long".into()),
                     None => LinkTarget::Unresolved("URI action without /URI".into()),
                 };
             }
@@ -5476,15 +5778,14 @@ fn link_target(
                 return LinkTarget::Remote { file, destination };
             }
             "" => return LinkTarget::Unresolved("action without /S".into()),
-            other => return LinkTarget::Action(other.to_string()),
+            other => return LinkTarget::Action(other.chars().take(256).collect()),
         }
     }
     if let Some(dest) = top_first_value(dict, "Dest") {
         if let Some(page) = dest_value_page(&dest, page_index, named) {
             return LinkTarget::Page(page);
         }
-        let name = dest.trim().trim_start_matches('/').trim_matches(['(', ')']);
-        return LinkTarget::NamedUnresolved(name.to_string());
+        return LinkTarget::NamedUnresolved(dest_name(&dest));
     }
     LinkTarget::Unresolved("no /Dest and no /A".into())
 }
@@ -5497,11 +5798,27 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Byte index of `<tag` where the next char ends the tag
+/// name (whitespace, `>` or `/`): `<dc:titleXYZ>` is not
+/// `dc:title`, and `<rdf:link>` is not an `rdf:li`.
+fn xmp_find_tag(xml: &str, tag: &str) -> Option<usize> {
+    let open = format!("<{tag}");
+    let mut from = 0;
+    while let Some(rel) = xml[from..].find(&open) {
+        let at = from + rel;
+        match xml[at + open.len()..].chars().next() {
+            Some(c) if c.is_whitespace() || c == '>' || c == '/' => return Some(at),
+            _ => from = at + open.len(),
+        }
+    }
+    None
+}
+
 /// Text of the first `<tag ...>text</tag>` (or its first
 /// `rdf:li` child for Alt/Seq/Bag containers).
 fn xmp_element(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
-    let at = xml.find(&open)?;
+    let at = xmp_find_tag(xml, tag)?;
     let after = &xml[at + open.len()..];
     let gt = after.find('>')?;
     if after[..gt].ends_with('/') {
@@ -5511,7 +5828,7 @@ fn xmp_element(xml: &str, tag: &str) -> Option<String> {
     let close = format!("</{tag}>");
     let end = body.find(&close)?;
     let inner = &body[..end];
-    if let Some(li) = inner.find("<rdf:li") {
+    if let Some(li) = xmp_find_tag(inner, "rdf:li") {
         let li_after = &inner[li..];
         let li_gt = li_after.find('>')?;
         let li_body = &li_after[li_gt + 1..];
@@ -5524,8 +5841,7 @@ fn xmp_element(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn xmp_list(xml: &str, tag: &str) -> Vec<String> {
-    let open = format!("<{tag}");
-    let Some(at) = xml.find(&open) else {
+    let Some(at) = xmp_find_tag(xml, tag) else {
         return Vec::new();
     };
     let after = &xml[at..];
@@ -5536,7 +5852,7 @@ fn xmp_list(xml: &str, tag: &str) -> Vec<String> {
     let inner = &after[..end];
     let mut out = Vec::new();
     let mut rest = inner;
-    while let Some(li) = rest.find("<rdf:li") {
+    while let Some(li) = xmp_find_tag(rest, "rdf:li") {
         let li_after = &rest[li..];
         let Some(gt) = li_after.find('>') else { break };
         let body = &li_after[gt + 1..];
@@ -5545,7 +5861,8 @@ fn xmp_list(xml: &str, tag: &str) -> Vec<String> {
         };
         let text = xml_unescape(body[..li_end].trim());
         if !text.is_empty() {
-            out.push(text);
+            // Same per-field cap as every other XMP field.
+            out.push(text.chars().take(4096).collect());
         }
         rest = &body[li_end + 9..];
         if out.len() >= 64 {
@@ -5567,6 +5884,21 @@ fn xmp_metadata(catalog: &str, objects: &HashMap<u32, Object>) -> Option<XmpMeta
     if !xml.contains("xmpmeta") && !xml.contains("RDF") {
         return None;
     }
+    // Strip XML comments first: a commented-out
+    // `<dc:title>Fake</dc:title>` ahead of the real element
+    // must not spoof the document title. An unterminated
+    // comment swallows the rest of the packet.
+    let mut xml = xml.into_owned();
+    while let Some(at) = xml.find("<!--") {
+        match xml[at + 4..].find("-->") {
+            Some(rel) => xml.replace_range(at..at + 4 + rel + 3, ""),
+            None => {
+                xml.truncate(at);
+                break;
+            }
+        }
+    }
+    let xml = &xml;
     let cap = |s: Option<String>| s.map(|v| v.chars().take(4096).collect());
     let xmp = XmpMetadata {
         title: cap(xmp_element(&xml, "dc:title")),
@@ -6117,8 +6449,19 @@ mod tests {
             .as_bytes(),
         );
         let s = scan(&pdf);
-        assert_eq!(s.error, None);
-        assert!(s.complete, "{s:?}");
+        // The freed outline item is not resurrected, and the
+        // dangling /First reference it leaves behind is a
+        // structural defect the scan reports (proof7): the
+        // outline is empty because its entry is gone, not
+        // because the document has no outline.
+        assert!(
+            s.error
+                .as_deref()
+                .is_some_and(|e| e.contains("outline entry object 12 is missing")),
+            "error: {:?}",
+            s.error
+        );
+        assert!(!s.complete, "{s:?}");
         assert_eq!(s.title, None, "freed Info must stay deleted");
         assert!(s.outline.is_empty(), "freed outline item must stay deleted");
         assert_eq!(s.page_objects.len(), 3);
@@ -7459,6 +7802,283 @@ mod proof3_tests {
             s.error.as_deref().is_some_and(|e| e.contains("cap")),
             "error: {:?}",
             s.error
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+
+    fn build_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    fn base_catalog(extra: &str) -> Vec<Vec<u8>> {
+        vec![
+            format!("<< /Type /Catalog /Pages 2 0 R {extra} >>").into_bytes(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+        ]
+    }
+
+    #[test]
+    fn proof7_nonascii_named_dest_key_no_panic_and_resolves() {
+        // Latin-1 bytes 0xE9 0xE9 in the name-tree key: the
+        // latin-1 dict view makes each a 2-byte UTF-8 char, so
+        // slicing the string by the literal's char count lands
+        // mid-char (panic) or mid-key (lost destination).
+        let mut catalog = b"<< /Type /Catalog /Pages 2 0 R /Names << /Dests << /Names [(".to_vec();
+        catalog.extend_from_slice(&[0xe9, 0xe9]);
+        catalog.extend_from_slice(b") [3 0 R /Fit] (plain) [3 0 R /Fit]] >> >> >>");
+        let objects = vec![
+            catalog,
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+        ];
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.named_destinations.len(), 2, "{:?}", s.named_destinations);
+        assert!(s
+            .named_destinations
+            .iter()
+            .any(|(n, p)| n == "plain" && *p == Some(0)));
+    }
+
+    #[test]
+    fn proof7_outline_depth_truncation_is_signalled() {
+        // 24-deep First chain: past the depth cap the rest of
+        // the outline must not vanish under a complete scan.
+        let mut objects = base_catalog("/Outlines 4 0 R");
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 24 >>".to_vec());
+        for i in 0..24u32 {
+            let num = 5 + i;
+            let first = if i < 23 {
+                format!(" /First {} 0 R", num + 1)
+            } else {
+                String::new()
+            };
+            objects.push(
+                format!("<< /Title (Level {i}) /Parent 4 0 R /Dest [3 0 R /Fit]{first} >>")
+                    .into_bytes(),
+            );
+        }
+        let s = scan(&build_pdf(&objects));
+        assert!(!s.complete, "truncated outline scanned complete");
+        assert!(
+            s.error.as_deref().is_some_and(|e| e.contains("outline")),
+            "error: {:?}",
+            s.error
+        );
+    }
+
+    #[test]
+    fn proof7_link_cap_truncation_is_signalled() {
+        let mut annots = String::from("[");
+        for _ in 0..10_001 {
+            annots.push_str(
+                "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest [3 0 R /Fit] >> ",
+            );
+        }
+        annots.push(']');
+        let mut objects = base_catalog("");
+        objects[2] =
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots {annots} >>")
+                .into_bytes();
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.links.len(), 10_000);
+        assert!(!s.complete, "capped links scanned complete");
+        assert!(
+            s.error.as_deref().is_some_and(|e| e.contains("link")),
+            "error: {:?}",
+            s.error
+        );
+    }
+
+    #[test]
+    fn proof7_named_dest_and_label_range_caps_are_signalled() {
+        let mut names = String::from("[");
+        for i in 0..5_000 {
+            names.push_str(&format!("(d{i}) [3 0 R /Fit] "));
+        }
+        names.push(']');
+        let objects = base_catalog(&format!("/Names << /Dests << /Names {names} >> >>"));
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.named_destinations.len(), 4096);
+        assert!(!s.complete, "capped named dests scanned complete");
+        assert!(
+            s.error
+                .as_deref()
+                .is_some_and(|e| e.contains("named destination")),
+            "error: {:?}",
+            s.error
+        );
+
+        let mut nums = String::from("[");
+        for i in 0..5_000 {
+            nums.push_str(&format!("{i} << /S /D >> "));
+        }
+        nums.push(']');
+        let objects = base_catalog(&format!("/PageLabels << /Nums {nums} >>"));
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.page_label_ranges.len(), 4096);
+        assert!(!s.complete, "capped label ranges scanned complete");
+        assert!(
+            s.error.as_deref().is_some_and(|e| e.contains("page-label")),
+            "error: {:?}",
+            s.error
+        );
+    }
+
+    #[test]
+    fn proof7_alpha_label_and_start_number_do_not_wrap_or_allocate() {
+        let range = PageLabelRange {
+            start_page: 0,
+            style: Some(PageLabelStyle::AlphaUpper),
+            prefix: String::new(),
+            start_number: u32::MAX,
+        };
+        assert!(
+            range.label(0).len() <= 64,
+            "label len {}",
+            range.label(0).len()
+        );
+        // /St past u32 must clamp, not wrap to 1.
+        let objects = base_catalog("/PageLabels << /Nums [0 << /S /D /St 4294967297 >>] >>");
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.page_label_ranges[0].start_number, u32::MAX);
+    }
+
+    #[test]
+    fn proof7_invalid_pdf_dates_are_verbatim_not_formatted() {
+        for raw in [
+            "D:20269917210000",
+            "D:20261299210000",
+            "D:20261217246000",
+            "D:2026121721000099",
+            "D:20261217210000+99'99'",
+        ] {
+            assert_eq!(format_pdf_date(raw), raw, "{raw}");
+        }
+        assert_eq!(
+            format_pdf_date("D:20261217210000-05'00'"),
+            "2026-12-17 21:00:00 -05:00"
+        );
+    }
+
+    #[test]
+    fn proof7_escaped_dest_names_resolve() {
+        // /chap#74er is the name "chapter" (ISO 32000 #xx).
+        let mut objects = base_catalog(
+            "/Outlines 4 0 R /Names << /Dests << /Names [(chapter) [3 0 R /Fit]] >> >>",
+        );
+        objects.push(b"<< /Type /Outlines /First 5 0 R /Count 1 >>".to_vec());
+        objects.push(b"<< /Title (Ch) /Parent 4 0 R /Dest /chap#74er >>".to_vec());
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.outline[0].page, Some(0), "outline: {:?}", s.outline);
+    }
+
+    #[test]
+    fn proof7_link_rect_non_numeric_token_does_not_shift() {
+        let mut objects = base_catalog("");
+        objects[2] = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+            /Annots [<< /Type /Annot /Subtype /Link /Rect [0 0 bogus 100 200] \
+            /QuadPoints [0 0 bogus 1 2 3 4 5 6 7] /Dest [3 0 R /Fit] >>] >>"
+            .to_vec();
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.links.len(), 1);
+        assert_eq!(s.links[0].rect, [0.0, 0.0, 0.0, 0.0]);
+        assert!(s.links[0].quad_points.is_empty());
+    }
+
+    #[test]
+    fn proof7_xmp_comment_cannot_spoof_title() {
+        let packet = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
+            xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+            xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+            <!-- <dc:title>Fake</dc:title> -->\
+            <rdf:Description><dc:title><rdf:Alt><rdf:li>Real</rdf:li></rdf:Alt></dc:title>\
+            </rdf:Description></rdf:RDF></x:xmpmeta>";
+        let mut objects = base_catalog("/Metadata 4 0 R");
+        objects.push(
+            format!(
+                "<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{packet}\nendstream",
+                packet.len()
+            )
+            .into_bytes(),
+        );
+        let s = scan(&build_pdf(&objects));
+        let xmp = s.properties.xmp.expect("xmp");
+        assert_eq!(xmp.title.as_deref(), Some("Real"));
+    }
+
+    #[test]
+    fn proof7_embedded_name_tree_depth_truncation_is_signalled() {
+        // Kids chain 20 deep with the only file at the bottom:
+        // past the depth cap it must not vanish silently.
+        let mut objects = base_catalog("/Names << /EmbeddedFiles 4 0 R >>");
+        // 4 = root tree, 5..24 = kid nodes, 25 = filespec, 26 = EF stream
+        objects.push(b"<< /Kids [5 0 R] >>".to_vec());
+        for i in 0..20u32 {
+            let num = 5 + i;
+            if i < 19 {
+                objects.push(format!("<< /Kids [{} 0 R] >>", num + 1).into_bytes());
+            } else {
+                objects.push(b"<< /Names [(a.txt) 25 0 R] >>".to_vec());
+            }
+        }
+        objects.push(b"<< /Type /Filespec /F (a.txt) /EF << /F 26 0 R >> >>".to_vec());
+        objects.push(b"<< /Length 2 >>\nstream\nhi\nendstream".to_vec());
+        let s = scan(&build_pdf(&objects));
+        assert!(
+            !s.complete,
+            "depth-truncated embedded tree scanned complete"
+        );
+        assert!(
+            s.error
+                .as_deref()
+                .is_some_and(|e| e.contains("embedded-file")),
+            "error: {:?}",
+            s.error
+        );
+    }
+
+    #[test]
+    fn proof7_overlong_uri_is_refused_not_truncated() {
+        let uri = "https://example.invalid/".to_string() + &"a".repeat(9000);
+        let mut objects = base_catalog("");
+        objects[2] = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Annots [<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] \
+             /A << /S /URI /URI ({uri}) >> >>] >>"
+        )
+        .into_bytes();
+        let s = scan(&build_pdf(&objects));
+        assert_eq!(s.links.len(), 1);
+        assert!(
+            matches!(&s.links[0].target, LinkTarget::Unresolved(_)),
+            "target: {:?}",
+            s.links[0].target
         );
     }
 }

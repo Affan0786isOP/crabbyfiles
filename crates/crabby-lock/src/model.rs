@@ -97,13 +97,27 @@ impl std::fmt::Debug for LockNotification {
 
 /// What the lock screen may render for one notification after the
 /// privacy filter. `None` fields must not be drawn or announced.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NotificationPreview {
     pub id: u64,
     pub app: Option<String>,
     pub title: Option<String>,
     pub body: Option<String>,
     pub at_unix: i64,
+}
+
+impl std::fmt::Debug for NotificationPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Notification text can carry codes/secrets; never leak
+        // it through Debug/logs (same rule as LockNotification).
+        f.debug_struct("NotificationPreview")
+            .field("id", &self.id)
+            .field("app", &self.app.as_ref().map(|_| "<redacted>"))
+            .field("title", &self.title.as_ref().map(|_| "<redacted>"))
+            .field("body", &self.body.as_ref().map(|_| "<redacted>"))
+            .field("at_unix", &self.at_unix)
+            .finish()
+    }
 }
 
 pub fn preview_notification(
@@ -904,6 +918,22 @@ impl LockController {
         if self.secure_entry.is_none() {
             self.entry_clear();
             self.announcement = "Unlock unavailable: secure entry is not enabled.".into();
+            return SubmitResult::BackendUnavailable;
+        }
+        // Mirror/secure desync must fail closed: never hand the
+        // backend a secret whose length disagrees with the
+        // submittable entry the context claims.
+        let secure_len = self
+            .secure_entry
+            .as_ref()
+            .map(|e| e.char_len())
+            .unwrap_or(0);
+        if secure_len != self.entry.len()
+            || secure_len < self.entry.kind.min_len()
+            || secure_len > self.entry.kind.max_len()
+        {
+            self.entry_clear();
+            self.announcement = "Unlock unavailable: entry state is inconsistent.".into();
             return SubmitResult::BackendUnavailable;
         }
         self.submit_with(now_unix, true, |ctx, secret| {
@@ -2019,5 +2049,53 @@ mod hostile_submit_tests {
         assert_eq!(c.submit_secure(&mut Accept, 0), SubmitResult::Accepted);
         assert_eq!(c.phase, LockPhase::UnlockedVerified);
         assert_eq!(c.entry.len(), 0);
+    }
+
+    #[test]
+    fn proof5_preview_debug_redacts_and_secure_desync_fails_closed() {
+        let preview = preview_notification(
+            &LockNotification {
+                id: 1,
+                app: "Mail".into(),
+                title: "code 123456".into(),
+                body: "secret body".into(),
+                at_unix: 0,
+                sensitive: false,
+            },
+            NotificationPrivacy::ShowAll,
+        );
+        let debug = format!("{preview:?}");
+        assert!(
+            !debug.contains("123456") && !debug.contains("secret body"),
+            "{debug}"
+        );
+        // Mirror says submittable, secure buffer is empty (desync):
+        // the backend must never be handed an empty secret as ready.
+        struct AcceptEmpty;
+        impl SecureAuthenticator for AcceptEmpty {
+            fn verify_secure(&mut self, _ctx: &AuthContext<'_>, secret: &[u8]) -> AuthOutcome {
+                if secret.is_empty() {
+                    AuthOutcome::Accepted
+                } else {
+                    AuthOutcome::Rejected
+                }
+            }
+            fn backend_label(&self) -> &'static str {
+                "test"
+            }
+        }
+        let mut c = LockController::new(
+            vec![UserAccount::new("roshan", "Roshan", "", true)],
+            CredentialKind::Password,
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            c.entry.push(ch);
+        }
+        assert_eq!(
+            c.submit_secure(&mut AcceptEmpty, 0),
+            SubmitResult::BackendUnavailable
+        );
+        assert_ne!(c.phase, LockPhase::UnlockedVerified);
     }
 }

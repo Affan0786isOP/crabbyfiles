@@ -534,8 +534,18 @@ impl ServicePlan {
 }
 
 fn clean_path(what: &str, path: &Path) -> Result<String> {
-    let s = path.display().to_string();
-    if s.is_empty() || s.chars().any(|c| c.is_control()) {
+    // display() lossy-mangles non-UTF-8 paths: the generated unit
+    // would point at a different file while looking ready.
+    let Some(s) = path.to_str() else {
+        return invalid(format!(
+            "{what} path is not valid UTF-8; refusing to embed it in a service file"
+        ));
+    };
+    let s = s.to_string();
+    if s.is_empty()
+        || s.chars()
+            .any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))
+    {
         return invalid(format!(
             "{what} path {s:?} is empty or contains control characters; refusing to embed it in a service file"
         ));
@@ -544,14 +554,43 @@ fn clean_path(what: &str, path: &Path) -> Result<String> {
 }
 
 /// systemd unit value quoting: wrap in double quotes, escape
-/// backslash/quote, and double `%` (specifier expansion).
+/// backslash/quote, double `%` (specifier expansion) and `$`
+/// (environment-variable expansion, which systemd performs even
+/// inside quotes; `$$` is the literal dollar).
 fn systemd_quote(s: &str) -> String {
     format!(
         "\"{}\"",
         s.replace('%', "%%")
+            .replace('$', "$$")
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
     )
+}
+
+/// Windows C-runtime argument quoting: backslash runs before a
+/// quote (or the closing quote) must be doubled, or a path ending
+/// in `\` escapes the closing quote and merges following args.
+fn windows_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for c in s.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
 }
 
 fn xml_escape(s: &str) -> String {
@@ -666,7 +705,7 @@ pub fn plan_service(
             // password, no elevation requested by the plan).
             let arguments = args
                 .iter()
-                .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
+                .map(|a| windows_quote(a))
                 .collect::<Vec<_>>()
                 .join(" ");
             let xml = format!(
@@ -931,5 +970,38 @@ mod tests {
             ServiceKind::parse("windows").unwrap(),
             ServiceKind::WindowsTask
         );
+    }
+
+    #[test]
+    fn proof5_service_plan_escaping() {
+        // systemd expands $VAR even inside quotes; $$ is the literal.
+        let plan = plan_service(
+            ServiceKind::SystemdUser,
+            Path::new("/opt/$HOME/crabby-backup"),
+            Path::new("/home/u/${JOBS}/jobs.txt"),
+            60,
+        )
+        .unwrap();
+        let unit = &plan.files[0].contents;
+        assert!(unit.contains("$$HOME"), "{unit}");
+        assert!(unit.contains("$${JOBS}"), "{unit}");
+        // Windows: trailing backslash must not escape the closing quote.
+        let plan = plan_service(
+            ServiceKind::WindowsTask,
+            Path::new(r"C:\Crabby\crabby-backup.exe"),
+            Path::new(r"C:\Users\u\jobs\"),
+            60,
+        )
+        .unwrap();
+        let xml = &plan.files[0].contents;
+        assert!(xml.contains(r"&quot;C:\Users\u\jobs\\&quot;"), "{xml}");
+        // XML-invalid scalars must be refused, not embedded.
+        assert!(plan_service(
+            ServiceKind::LaunchdAgent,
+            Path::new("/opt/\u{fffe}/crabby-backup"),
+            Path::new("/tmp/jobs.txt"),
+            60
+        )
+        .is_err());
     }
 }

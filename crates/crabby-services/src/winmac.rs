@@ -215,6 +215,11 @@ fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
     if out.timed_out {
         return Err(format!("{program} timed out after 15s"));
     }
+    if out.truncated {
+        return Err(format!(
+            "{program} output exceeded the capture cap; refusing a partial listing"
+        ));
+    }
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
