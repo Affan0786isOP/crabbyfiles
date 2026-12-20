@@ -265,10 +265,7 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                         type_name: gpt_type_name(&tg).into(),
                         first_lba,
                         last_lba,
-                        name: crate::sanitize_untrusted(
-                            &String::from_utf16_lossy(&name_units),
-                            36,
-                        ),
+                        name: crate::sanitize_untrusted(&String::from_utf16_lossy(&name_units), 36),
                         unique_guid: Some(guid_str(&e[16..32])),
                         bootable: false,
                     });
@@ -324,7 +321,14 @@ pub fn probe_partition_table(path: &str) -> Result<PartitionTable, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let mut f = opts.open(path).map_err(|e| format!("open {path}: {e}"))?;
     {
@@ -756,7 +760,12 @@ mod chunk3_probe_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("fifo");
-        if std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false) {
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
             assert!(probe_partition_table(fifo.to_str().unwrap()).is_err());
         }
         assert!(probe_partition_table(dir.to_str().unwrap()).is_err());

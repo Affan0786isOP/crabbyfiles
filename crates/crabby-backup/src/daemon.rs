@@ -365,7 +365,7 @@ fn classify(
 /// Run one due candidate: `run_backup` (which takes the
 /// per-job lock) plus backoff bookkeeping. A lock held by
 /// another run is not a failure and records no backoff.
-fn run_candidate(job: &BackupJob, now_unix: u64, state: &DaemonJobState) -> JobOutcome {
+pub(crate) fn run_candidate(job: &BackupJob, now_unix: u64, state: &DaemonJobState) -> JobOutcome {
     match run_backup(job, now_unix) {
         Ok(report) => {
             clear_daemon_state(job);

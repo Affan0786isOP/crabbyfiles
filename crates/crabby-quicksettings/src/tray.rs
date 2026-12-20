@@ -185,9 +185,93 @@ fn is_format_spoof(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                | '\u{feff}' | '\u{00ad}' | '\u{2060}'..='\u{2064}'
+            // Directional marks/overrides/isolates.
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                // Zero-width space/joiners, word joiner and the
+                // invisible operators, soft hyphen, combining
+                // grapheme joiner, Mongolian vowel separator, BOM.
+                | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}'
+                | '\u{00ad}' | '\u{034f}' | '\u{180e}' | '\u{feff}'
+                // Interlinear annotation anchors, variation
+                // selectors (incl. supplementary), Unicode tags,
+                // object replacement and Hangul fillers: all
+                // invisible payload that can split or pad a
+                // displayed identity without changing its look.
+                | '\u{fff9}'..='\u{fffb}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{e0100}'..='\u{e01ef}' | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}' | '\u{fffc}'
+                | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
+                | '\u{17b4}' | '\u{17b5}'
         )
+}
+
+/// Strict D-Bus bus-name shape for a tray identity: a unique
+/// name (`:N.N`) or a well-known name whose elements do not
+/// start with a digit. Anything else (spaces, slashes, format
+/// characters, a bare word) is not an addressable SNI service
+/// and must not be stored as if it were one.
+pub(crate) fn valid_tray_bus_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    if let Some(unique) = name.strip_prefix(':') {
+        let mut parts = unique.split('.');
+        return matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(a), Some(b), None)
+                if !a.is_empty()
+                    && !b.is_empty()
+                    && a.bytes().all(|c| c.is_ascii_digit())
+                    && b.bytes().all(|c| c.is_ascii_digit())
+        );
+    }
+    name.contains('.')
+        && name.split('.').all(|el| {
+            !el.is_empty()
+                && (el.as_bytes()[0].is_ascii_alphabetic() || el.as_bytes()[0] == b'_')
+                && el
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        })
+}
+
+/// Strict D-Bus object-path shape for item/menu paths.
+pub(crate) fn valid_tray_object_path(path: &str) -> bool {
+    path.len() > 1
+        && path.len() <= 255
+        && path.starts_with('/')
+        && !path.ends_with('/')
+        && path[1..]
+            .split('/')
+            .all(|el| !el.is_empty() && el.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+}
+
+/// An SNI `Id`: a stable app identifier, not display text.
+/// Spaces/slashes/format characters would let one app present
+/// another's identity (or a path) in identity surfaces.
+fn valid_app_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_CHARS
+        && !id.starts_with(['.', '-'])
+        && !id.ends_with(['.', '-'])
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+/// A themed icon name is a single name, never a path: a
+/// path-like or spaced value is cleared to the generic glyph
+/// rather than carried as a lookup key.
+fn valid_icon_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_ID_CHARS
+        && !name.starts_with(['.', '-'])
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'+'))
 }
 fn sanitize_text(raw: &str, max_chars: usize) -> String {
     // Bound scanned input too: a megabyte of control chars is
@@ -227,17 +311,24 @@ impl TrayItem {
     pub fn validate_and_sanitize(&mut self) -> Result<(), String> {
         self.service = validate_identity(&self.service, "service")?;
         self.path = validate_identity(&self.path, "path")?;
-        if !self.app_id.is_empty() {
-            self.app_id = validate_identity(&self.app_id, "app id")?;
+        if !valid_tray_bus_name(&self.service) {
+            return Err(format!(
+                "tray item service {:?} is not a D-Bus bus name",
+                self.service
+            ));
         }
-        if self.service.is_empty() {
-            return Err("tray item has no service (bus name)".into());
-        }
-        if self.path.is_empty() || !self.path.starts_with('/') {
+        if !valid_tray_object_path(&self.path) {
             return Err(format!(
                 "tray item path {:?} is not an object path",
                 self.path
             ));
+        }
+        if !self.app_id.is_empty() && !valid_app_id(&self.app_id) {
+            // A malformed Id is not an identity: drop it to the
+            // service fallback below instead of refusing an
+            // otherwise addressable item, and never store a
+            // spoofable/path-like Id as fact.
+            self.app_id.clear();
         }
         if self.app_id.is_empty() {
             // SNI Id is required by the spec; fall back to the
@@ -249,13 +340,28 @@ impl TrayItem {
             self.title = self.app_id.clone();
         }
         self.icon_name = sanitize_text(&self.icon_name, MAX_ID_CHARS);
+        if !valid_icon_name(&self.icon_name) {
+            self.icon_name.clear();
+        }
         self.tooltip = sanitize_text(&self.tooltip, MAX_TOOLTIP_CHARS);
         if !self.menu_path.is_empty() {
             self.menu_path = validate_identity(&self.menu_path, "menu path")?;
-            if !self.menu_path.starts_with('/') {
-                return Err("tray item menu path is not an object path".into());
+            if !valid_tray_object_path(&self.menu_path) {
+                // No usable menu, but the item itself is real:
+                // clear the menu identity (and its entries, which
+                // could otherwise be clicked through a path the
+                // item never validly advertised).
+                self.menu_path.clear();
+                self.menu_entries.clear();
+                self.menu_items.clear();
             }
         }
+        // Duplicate menu ids make a click ambiguous (the same
+        // id could be a benign label and a destructive one):
+        // first entry wins, later duplicates are dropped here
+        // as well as in the dbusmenu parser, so persisted or
+        // directly-constructed items cannot reintroduce them.
+        let mut seen_menu_ids: Vec<i32> = Vec::new();
         self.menu_entries = self
             .menu_entries
             .iter()
@@ -269,6 +375,14 @@ impl TrayItem {
                 depth: e.depth.min(8),
             })
             .filter(|e| e.separator || !e.label.is_empty())
+            .filter(|e| {
+                if seen_menu_ids.contains(&e.id) {
+                    false
+                } else {
+                    seen_menu_ids.push(e.id);
+                    true
+                }
+            })
             .take(MAX_MENU_ITEMS)
             .collect();
         if !self.menu_entries.is_empty() {
@@ -297,6 +411,7 @@ impl TrayItem {
         let q: String = query
             .trim()
             .chars()
+            .filter(|c| !is_format_spoof(*c))
             .take(128)
             .collect::<String>()
             .to_lowercase();
@@ -859,5 +974,122 @@ mod tests {
         let mut b = item("a", TrayStatus::Active);
         b.path = "b/c".into();
         assert_ne!(a.key(), b.key());
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+
+    fn base(service: &str) -> TrayItem {
+        TrayItem {
+            service: service.into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "mail".into(),
+            title: "Mail".into(),
+            category: TrayCategory::Communications,
+            status: TrayStatus::Active,
+            icon_name: "mail-unread".into(),
+            tooltip: String::new(),
+            menu_path: "/MenuBar".into(),
+            menu_entries: vec![],
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+
+    #[test]
+    fn strict_identity_shapes_refused_or_cleared() {
+        let mut r = TrayRegistry::new();
+        for service in [
+            "ab",
+            "evil name",
+            "org..App",
+            "9org.example",
+            "org.example/App",
+        ] {
+            assert!(
+                r.try_register(base(service)).is_err(),
+                "service {service:?} must be refused"
+            );
+        }
+        for path in [
+            "/",
+            "/bad path",
+            "//StatusNotifierItem",
+            "/StatusNotifierItem/",
+            "/a/../b",
+        ] {
+            let mut item = base(":1.42");
+            item.path = path.into();
+            assert!(r.try_register(item).is_err(), "path {path:?} refused");
+        }
+        assert!(r.is_empty());
+        // Spoof-shaped Id / path-like icon / malformed menu are
+        // cleared to fallbacks, not stored as identity.
+        let mut item = base("org.example.Mail");
+        item.app_id = "org.example.Other App".into();
+        item.icon_name = "../../etc/passwd".into();
+        item.menu_path = "/bad menu".into();
+        item.menu_entries = vec![TrayMenuEntry {
+            id: 1,
+            label: "Open".into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            depth: 0,
+        }];
+        r.try_register(item).unwrap();
+        let stored = r.get("org.example.Mail", "/StatusNotifierItem").unwrap();
+        assert_eq!(stored.app_id, "org.example.Mail");
+        assert_eq!(stored.icon_name, "");
+        assert_eq!(stored.menu_path, "");
+        assert!(
+            stored.menu_entries.is_empty(),
+            "entries die with menu identity"
+        );
+    }
+
+    #[test]
+    fn invisible_format_payload_stripped_from_display() {
+        let mut r = TrayRegistry::new();
+        let mut item = base(":1.7");
+        item.title = "Ma\u{200b}il\u{2060}\u{fe0f}\u{e0041}\u{00ad}".into();
+        item.tooltip = "3\u{200d} unread".into();
+        r.try_register(item).unwrap();
+        let stored = r.get(":1.7", "/StatusNotifierItem").unwrap();
+        assert_eq!(stored.title, "Mail");
+        assert_eq!(stored.tooltip, "3 unread");
+        assert!(stored.matches_query("ma\u{200b}il"));
+    }
+
+    #[test]
+    fn duplicate_menu_ids_first_wins_at_registration() {
+        let mut r = TrayRegistry::new();
+        let mut item = base(":1.8");
+        item.menu_entries = vec![
+            TrayMenuEntry {
+                id: 5,
+                label: "Open".into(),
+                enabled: true,
+                visible: true,
+                separator: false,
+                depth: 0,
+            },
+            TrayMenuEntry {
+                id: 5,
+                label: "Delete everything".into(),
+                enabled: true,
+                visible: true,
+                separator: false,
+                depth: 0,
+            },
+        ];
+        r.try_register(item).unwrap();
+        let stored = r.get(":1.8", "/StatusNotifierItem").unwrap();
+        assert_eq!(stored.menu_entries.len(), 1);
+        assert_eq!(stored.menu_entries[0].label, "Open");
+        assert_eq!(stored.menu_items, vec!["Open".to_string()]);
     }
 }

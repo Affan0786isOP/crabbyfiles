@@ -135,8 +135,101 @@ fn within_anim_budget(frames: usize, width: u32, height: u32) -> bool {
             .is_some_and(|total| total <= MAX_ANIM_TOTAL_PIXELS)
 }
 
+/// Count GIF image descriptors + logical screen without
+/// decoding, so an over-budget animation is refused before
+/// the render decoder allocates every composited frame
+/// (the budget check after decoding bounded retention, not
+/// the allocation itself). `None` = cannot preflight;
+/// fall through to the decoder's own verdict.
+fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
+    if data.len() < 13 {
+        return None;
+    }
+    let w = u16::from_le_bytes([data[6], data[7]]) as u32;
+    let h = u16::from_le_bytes([data[8], data[9]]) as u32;
+    let packed = data[10];
+    let mut pos = 13usize;
+    if packed & 0x80 != 0 {
+        pos += 3 * (1usize << ((packed & 0x07) + 1));
+    }
+    let sub_blocks = |mut pos: usize| -> Option<usize> {
+        loop {
+            let n = *data.get(pos)? as usize;
+            pos += 1;
+            if n == 0 {
+                return Some(pos);
+            }
+            pos = pos.checked_add(n)?;
+            if pos > data.len() {
+                return None;
+            }
+        }
+    };
+    let mut frames = 0usize;
+    while pos < data.len() {
+        match data[pos] {
+            0x3B => break,
+            0x21 => {
+                pos = sub_blocks(pos + 2)?;
+            }
+            0x2C => {
+                frames += 1;
+                if frames > MAX_ANIM_FRAMES {
+                    return Some((frames, w, h));
+                }
+                let ipacked = *data.get(pos + 9)?;
+                pos += 10;
+                if ipacked & 0x80 != 0 {
+                    pos += 3 * (1usize << ((ipacked & 0x07) + 1));
+                }
+                pos = sub_blocks(pos + 1)?;
+            }
+            _ => return None,
+        }
+    }
+    Some((frames, w, h))
+}
+
+/// Count WebP ANMF frames + VP8X canvas without decoding,
+/// for the same pre-allocation budget refusal as GIF.
+fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
+    let riff_len = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+    let end = if riff_len == 0 {
+        data.len()
+    } else {
+        8usize.checked_add(riff_len)?.min(data.len())
+    };
+    let mut pos = 12usize;
+    let (mut frames, mut canvas) = (0usize, None);
+    while pos + 8 <= end {
+        let kind = &data[pos..pos + 4];
+        let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body = data.get(pos + 8..pos.checked_add(8)?.checked_add(len)?)?;
+        if kind == b"VP8X" && len == 10 {
+            let w = (body[4] as u32 | (body[5] as u32) << 8 | (body[6] as u32) << 16) + 1;
+            let h = (body[7] as u32 | (body[8] as u32) << 8 | (body[9] as u32) << 16) + 1;
+            canvas = Some((w, h));
+        }
+        if kind == b"ANMF" {
+            frames += 1;
+            if frames > MAX_ANIM_FRAMES {
+                let (w, h) = canvas?;
+                return Some((frames, w, h));
+            }
+        }
+        pos = pos.checked_add(8 + len + (len & 1))?;
+    }
+    let (w, h) = canvas?;
+    Some((frames, w, h))
+}
+
 pub fn decode_animation(data: &[u8]) -> Option<Animation> {
     if data.starts_with(b"GIF8") {
+        if let Some((frames, w, h)) = gif_preflight(data) {
+            if frames >= 2 && !within_anim_budget(frames, w, h) {
+                return None;
+            }
+        }
         let gif = decode_gif_animation(data).ok()?;
         if gif.frames.len() < 2 || !within_anim_budget(gif.frames.len(), gif.width, gif.height) {
             return None;
@@ -162,6 +255,11 @@ pub fn decode_animation(data: &[u8]) -> Option<Animation> {
         });
     }
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        if let Some((frames, w, h)) = webp_preflight(data) {
+            if frames >= 2 && !within_anim_budget(frames, w, h) {
+                return None;
+            }
+        }
         let webp = decode_webp_animation(data).ok()?;
         if webp.frames.len() < 2 || !within_anim_budget(webp.frames.len(), webp.width, webp.height)
         {
@@ -244,6 +342,8 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
     // True when the latest fcTL opened an fdAT-collecting frame
     // (as opposed to the default-image first frame, fed by IDAT).
     let mut fdat_open = false;
+    let mut seen_fdat = false;
+    let mut idat_ended = false;
     let mut default_is_first_frame = false;
     let mut seen_iend = false;
     // Header chunks are copied into every rebuilt frame PNG:
@@ -298,6 +398,9 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                 }
             }
             b"fcTL" => {
+                if seen_idat {
+                    idat_ended = true;
+                }
                 if !seen_actl || len != 26 {
                     return None;
                 }
@@ -320,10 +423,19 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                 if dispose > 2 || blend > 1 {
                     return None;
                 }
+                if specs.len() as u32 >= num_frames {
+                    // More fcTL than acTL declared: refuse
+                    // during the walk instead of collecting
+                    // unbounded specs from a small acTL lie.
+                    return None;
+                }
                 if !seen_idat {
                     // fcTL before IDAT: the default image is the
                     // first frame; a second such fcTL is invalid.
-                    if !specs.is_empty() {
+                    // Its geometry must be the whole canvas at
+                    // the origin (APNG spec), not a sub-rect
+                    // the IDAT data was never encoded for.
+                    if !specs.is_empty() || w != canvas.0 || h != canvas.1 || x != 0 || y != 0 {
                         return None;
                     }
                     default_is_first_frame = true;
@@ -343,6 +455,9 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                 });
             }
             b"IDAT" => {
+                if seen_fdat || idat_ended {
+                    return None;
+                }
                 seen_idat = true;
                 if default_is_first_frame && specs.len() == 1 {
                     specs[0].data.extend_from_slice(chunk);
@@ -354,6 +469,7 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                 if !seen_actl || len < 4 || !fdat_open {
                     return None;
                 }
+                seen_fdat = true;
                 let seq = u32::from_be_bytes(chunk[0..4].try_into().ok()?);
                 if seq != next_seq {
                     return None;
@@ -362,7 +478,11 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                 specs.last_mut()?.data.extend_from_slice(&chunk[4..]);
             }
             b"IEND" => {
+                if len != 0 {
+                    return None;
+                }
                 seen_iend = true;
+                pos = end;
                 break;
             }
             _ => {
@@ -378,6 +498,11 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
         pos = end;
     }
     let ihdr = ihdr?;
+    if seen_iend && pos < data.len() {
+        // Trailing bytes after IEND are appended data, not
+        // part of the animation.
+        return None;
+    }
     // A missing IEND means the file was truncated mid-stream;
     // playing it as a complete animation is false-ready.
     if !seen_iend || !seen_actl || specs.len() < 2 || specs.len() as u32 != num_frames {
@@ -656,7 +781,7 @@ impl Player {
         format!(
             "{} animation \u{b7} frame {}/{} \u{b7} {}{}",
             self.anim.kind.label(),
-            self.frame + 1,
+            self.frame.min(self.anim.frames.len().saturating_sub(1)) + 1,
             self.anim.frames.len(),
             self.anim.loop_label(),
             state

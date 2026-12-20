@@ -385,12 +385,16 @@ fn measure_dir(path: &Path, ancestors: &mut Vec<PathBuf>) -> Totals {
     }
     ancestors.push(canon);
     let (mut files, mut bytes) = (0u64, 0u64);
-    if let Ok(read) = fs::read_dir(path) {
-        for item in read.flatten() {
-            let child = measure_inner(&item.path(), ancestors);
-            files += child.files;
-            bytes = bytes.saturating_add(child.bytes);
-        }
+    // Collect before recursing: holding the ReadDir iterator
+    // (a large find-data buffer on Windows) in every frame
+    // multiplies stack use per level.
+    let children: Vec<PathBuf> = fs::read_dir(path)
+        .map(|read| read.flatten().map(|item| item.path()).collect())
+        .unwrap_or_default();
+    for child_path in &children {
+        let child = measure_inner(child_path, ancestors);
+        files += child.files;
+        bytes = bytes.saturating_add(child.bytes);
     }
     ancestors.pop();
     Totals { files, bytes }
@@ -399,7 +403,10 @@ fn measure_dir(path: &Path, ancestors: &mut Vec<PathBuf>) -> Totals {
 /// Deepest folder nesting a tree copy/delete/measure will walk.
 /// Bounds recursion (stack) on adversarial or pathological
 /// trees; deeper items are reported as failures, not crashed on.
-pub const MAX_TREE_DEPTH: usize = 256;
+/// 64, not deeper: the walk recurses per level and a Windows
+/// thread's default 1 MiB stack overflowed (STATUS_STACK_OVERFLOW)
+/// at 256 levels of debug frames before this bound could fire.
+pub const MAX_TREE_DEPTH: usize = 64;
 
 struct ProgressState<'a> {
     totals: Totals,
@@ -640,11 +647,18 @@ fn copy_dir(
     // immediately.
     let failures_before = state.total_failures;
     let mut result = Ok(());
-    match fs::read_dir(src) {
-        Ok(read) => {
-            for item in read {
-                let item = match item {
-                    Ok(item) => item,
+    // Collect entry names before recursing (see measure_dir:
+    // the live ReadDir iterator inflates every stack frame).
+    let entries: io::Result<Vec<io::Result<(PathBuf, std::ffi::OsString)>>> = fs::read_dir(src)
+        .map(|read| {
+            read.map(|item| item.map(|item| (item.path(), item.file_name())))
+                .collect()
+        });
+    match entries {
+        Ok(entries) => {
+            for entry in entries {
+                let (child_src, file_name) = match entry {
+                    Ok(pair) => pair,
                     Err(e) => {
                         state.record(src, &OpError::Io(e));
                         continue;
@@ -654,8 +668,7 @@ fn copy_dir(
                     result = Err(e);
                     break;
                 }
-                let child_src = item.path();
-                let child_dest = dest.join(item.file_name());
+                let child_dest = dest.join(&file_name);
                 let step = match resolve_conflict(&child_dest, policy) {
                     Ok(Some(resolved)) => {
                         copy_recursive(&child_src, &resolved, policy, state, ancestors)
@@ -1225,6 +1238,12 @@ pub enum UndoAction {
     ChmodBatch {
         changes: Vec<crate::permissions::ChmodChange>,
     },
+    /// A batch of in-place renames applied as one step (name-audit
+    /// fix-all): undo renames every item back in reverse order,
+    /// redo reapplies in order; partial failures keep the record.
+    RenameBatch {
+        renames: Vec<(PathBuf, PathBuf)>,
+    },
 }
 
 impl UndoAction {
@@ -1250,6 +1269,9 @@ impl UndoAction {
             ),
             UndoAction::ChmodBatch { changes } => {
                 format!("Permissions {} items", changes.len())
+            }
+            UndoAction::RenameBatch { renames } => {
+                format!("Rename {} items", renames.len())
             }
         }
     }
@@ -1278,6 +1300,15 @@ impl UndoAction {
                     .map(|c| (c.path.clone(), c.from))
                     .collect();
                 chmod_batch_or_error(&requests)?;
+            }
+            UndoAction::RenameBatch { renames } => {
+                rename_batch_or_error(
+                    &renames
+                        .iter()
+                        .rev()
+                        .map(|(from, to)| (to.clone(), from.clone()))
+                        .collect::<Vec<_>>(),
+                )?;
             }
             UndoAction::Trash { original, trashed } => {
                 if let Some(parent) = original.parent() {
@@ -1312,6 +1343,9 @@ impl UndoAction {
                 let requests: Vec<(PathBuf, u32)> =
                     changes.iter().map(|c| (c.path.clone(), c.to)).collect();
                 chmod_batch_or_error(&requests)?;
+            }
+            UndoAction::RenameBatch { renames } => {
+                rename_batch_or_error(renames)?;
             }
             UndoAction::Trash { original, trashed } => {
                 move_path(
@@ -1354,6 +1388,32 @@ fn chmod_batch_or_error(requests: &[(PathBuf, u32)]) -> OpResult<()> {
         report.failed(),
         report.items.len()
     )))
+}
+
+/// Apply a batch rename for undo/redo: every item attempted
+/// (one failure must not strand the rest), never overwriting an
+/// existing destination; failures collapse into one error naming
+/// the count and first failure, succeeded items stay applied.
+fn rename_batch_or_error(renames: &[(PathBuf, PathBuf)]) -> OpResult<()> {
+    let cancel = AtomicBool::new(false);
+    let mut failed = 0usize;
+    let mut first = String::new();
+    for (from, to) in renames {
+        if let Err(e) = move_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {}) {
+            failed += 1;
+            if first.is_empty() {
+                first = format!("{}: {e}", from.display());
+            }
+        }
+    }
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(OpError::InvalidInput(format!(
+            "rename batch: {failed} of {} items failed (first: {first})",
+            renames.len()
+        )))
+    }
 }
 
 /// Cap on retained undo actions (see [`UndoStack::push`]).
@@ -2181,5 +2241,32 @@ mod tests {
             Err(OpError::Cancelled)
         ));
         assert!(dir.path().join("tree/a.txt").exists());
+    }
+
+    #[test]
+    fn rename_batch_undo_redo_one_step_partial_keeps_record() {
+        let dir = TempDir::new("renamebatch");
+        dir.write("a.txt", b"a");
+        dir.write("b.txt", b"b");
+        let renames = vec![
+            (dir.path().join("a.txt"), dir.path().join("a2.txt")),
+            (dir.path().join("b.txt"), dir.path().join("b2.txt")),
+        ];
+        for (from, to) in &renames {
+            fs::rename(from, to).unwrap();
+        }
+        let mut stack = UndoStack::new();
+        stack.push(UndoAction::RenameBatch { renames });
+        stack.undo().unwrap();
+        assert!(dir.path().join("a.txt").exists());
+        assert!(dir.path().join("b.txt").exists());
+        stack.redo().unwrap();
+        assert!(dir.path().join("a2.txt").exists());
+        // A destination recreated meanwhile blocks that item but
+        // the other still undoes, and the record is kept.
+        dir.write("a.txt", b"blocker");
+        assert!(stack.undo().is_err());
+        assert!(dir.path().join("b.txt").exists());
+        assert_eq!(stack.undo_depth(), 1);
     }
 }

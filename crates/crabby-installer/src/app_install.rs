@@ -395,6 +395,7 @@ impl AppManifest {
         components.insert("core".to_string());
         let mut header: Option<Vec<String>> = None;
         let mut seen_ids = BTreeSet::new();
+        let mut seen_displays = BTreeSet::new();
         let mut seen_binaries = BTreeSet::new();
         // Bounded like every other catalog load: the embedded
         // catalog is ~40 rows; an unbounded TSV is not a catalog.
@@ -418,11 +419,37 @@ impl AppManifest {
                         ));
                     }
                 }
+                // No unknown or duplicated columns either: an
+                // extra column shifts nothing here (fields are
+                // read by name) but means the TSV is not the
+                // catalog shape every other consumer parses.
+                const KNOWN: [&str; 13] = [
+                    "id",
+                    "binary",
+                    "display",
+                    "group",
+                    "categories",
+                    "comment",
+                    "nodisplay",
+                    "generic",
+                    "mimetype",
+                    "keywords",
+                    "execargs",
+                    "package",
+                    "terminal",
+                ];
+                for col in &cols {
+                    if !KNOWN.contains(col) || cols.iter().filter(|c| *c == col).count() != 1 {
+                        return Err(format!(
+                            "suite catalog header has unknown/duplicate column {col:?}"
+                        ));
+                    }
+                }
                 header = Some(cols.iter().map(|c| c.to_string()).collect());
                 continue;
             }
-            if cols.len() > header.as_ref().map_or(0, |h| h.len()) {
-                return Err(format!("catalog row has extra columns: {line:?}"));
+            if cols.len() != header.as_ref().map_or(0, |h| h.len()) {
+                return Err(format!("catalog row column count != header: {line:?}"));
             }
             let get = |name: &str| -> &str {
                 header
@@ -446,7 +473,9 @@ impl AppManifest {
             let slug = |v: &str| {
                 !v.is_empty()
                     && v.len() <= 64
-                    && v.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && v.bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
                     && v.bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             };
@@ -467,10 +496,50 @@ impl AppManifest {
                     get("nodisplay")
                 ));
             }
+            // Shortcut file name: no path/control chars, no
+            // leading/trailing dot or space, no Windows device
+            // names, and unique case-insensitively (two rows
+            // sharing a display would fight over one shortcut).
+            let stem = display.split('.').next().unwrap_or("");
             if display.is_empty()
-                || display.chars().any(|c| c.is_control() || c == '/' || c == '\\')
+                || display.trim() != display
+                || display.starts_with('.')
+                || display.ends_with('.')
+                || display.chars().any(|c| {
+                    c.is_control()
+                        || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                })
+                || matches!(
+                    stem.to_ascii_uppercase().as_str(),
+                    "CON"
+                        | "PRN"
+                        | "AUX"
+                        | "NUL"
+                        | "COM1"
+                        | "COM2"
+                        | "COM3"
+                        | "COM4"
+                        | "COM5"
+                        | "COM6"
+                        | "COM7"
+                        | "COM8"
+                        | "COM9"
+                        | "LPT1"
+                        | "LPT2"
+                        | "LPT3"
+                        | "LPT4"
+                        | "LPT5"
+                        | "LPT6"
+                        | "LPT7"
+                        | "LPT8"
+                        | "LPT9"
+                )
+                || get("comment").chars().any(|c| c.is_control())
             {
                 return Err(format!("catalog row {id}: unsafe display name"));
+            }
+            if !seen_displays.insert(display.to_ascii_lowercase()) {
+                return Err(format!("catalog has duplicate display {display:?}"));
             }
             let component = match group {
                 "core" => "core".to_string(),
@@ -873,7 +942,17 @@ fn write_atomic_text(path: &Path, text: &str) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Unique temp per attempt: never delete (or fail on) a
+    // pre-existing file at a predictable temp name.
+    let mut attempt = 0u32;
+    let tmp = loop {
+        let cand = dir.join(format!(".{name}.tmp-{}-{attempt}", std::process::id()));
+        match fs::symlink_metadata(&cand) {
+            Err(_) => break cand,
+            Ok(_) if attempt < 100 => attempt += 1,
+            Ok(_) => return Err(format!("no free temp name beside {}", path.display())),
+        }
+    };
     let write = |tmp: &Path| -> Result<(), String> {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -2497,17 +2576,27 @@ mod tests {
                 .to_string(),
             // Bad nodisplay vocabulary.
             format!("{header}ok\tcrabby-ok\tX\tapps\tyes\tc\n"),
+            // Duplicate display: two shortcuts, one file name.
+            format!("{header}a\tcrabby-a\tSame\tapps\tfalse\tc\nb\tcrabby-b\tSame\tapps\tfalse\tc\n"),
+            // Unknown/duplicate header columns launder fields.
+            "id\tbinary\tdisplay\tgroup\tnodisplay\tcomment\tcomment\nok\tcrabby-ok\tX\tapps\tfalse\tc\tc\n"
+                .to_string(),
+            "id\tbinary\tdisplay\tgroup\tnodisplay\tcomment\textra\nok\tcrabby-ok\tX\tapps\tfalse\tc\tc\n"
+                .to_string(),
+            // Short row: trailing fields silently blank.
+            format!("{header}ok\tcrabby-ok\tX\tapps\tfalse\n"),
+            // Reserved/trailing-dot display is not a shortcut name.
+            format!("{header}ok\tcrabby-ok\tCON\tapps\tfalse\tc\n"),
+            format!("{header}ok\tcrabby-ok\tName.\tapps\tfalse\tc\n"),
         ] {
             assert!(
                 AppManifest::from_catalog_tsv(&tsv, TargetOs::Linux).is_err(),
                 "{tsv:?}"
             );
         }
-        assert!(AppManifest::from_catalog_tsv(
-            &row("ok", "crabby-ok", "apps"),
-            TargetOs::Linux
-        )
-        .is_ok());
+        assert!(
+            AppManifest::from_catalog_tsv(&row("ok", "crabby-ok", "apps"), TargetOs::Linux).is_ok()
+        );
     }
 
     #[test]
@@ -2961,7 +3050,10 @@ mod tests {
         assert!(
             text.contains(&format!(
                 "Exec=\"{}\"",
-                dst.join("crabby-terminal").display()
+                dst.join("crabby-terminal")
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
             )),
             "{text}"
         );
@@ -3033,14 +3125,22 @@ mod tests {
         };
         let ok = format!(
             "# crabby install journal v1\nfile\ta.txt\t{}\n",
-            backup.display()
+            backup.display().to_string().replace('\\', "\\\\")
         );
         assert!(journal(ok.clone()).is_ok());
         assert!(journal(format!("{ok}file\ta.txt\t-\n")).is_err());
-        assert!(journal(format!("{ok}file\tb.txt\t{}\n", backup.display())).is_err());
+        assert!(journal(format!(
+            "{ok}file\tb.txt\t{}\n",
+            backup.display().to_string().replace('\\', "\\\\")
+        ))
+        .is_err());
         assert!(journal(format!(
             "# crabby install journal v1\nfile\ta.txt\t{}\n",
-            meta.join("backup").join("001.bak").display()
+            meta.join("backup")
+                .join("001.bak")
+                .display()
+                .to_string()
+                .replace('\\', "\\\\")
         ))
         .is_err());
         let _ = fs::remove_dir_all(&base);

@@ -140,7 +140,12 @@ impl LineIndexBuilder {
     }
 
     pub fn finish(self) -> LineIndex {
-        let longest = self.longest_line.max(self.current_line_len);
+        // A trailing lone CR is trimmed by `line_range`, so
+        // it must not inflate the final line's length here.
+        let final_len = self
+            .current_line_len
+            .saturating_sub(usize::from(self.pending_cr));
+        let longest = self.longest_line.max(final_len);
         LineIndex {
             checkpoints: self.checkpoints,
             total_bytes: self.total_bytes,
@@ -279,10 +284,26 @@ impl LineIndex {
         let count = count.min(10_000);
         let mut out = Vec::with_capacity(count.min(self.line_count));
         let mut line = start.min(self.line_count);
+        if count == 0 || line >= self.line_count {
+            return out;
+        }
+        // One checkpoint seek, then walk forward: calling
+        // line_range per line rescanned up to CHECKPOINT_EVERY
+        // lines each, quadratic in the window size.
+        let mut at = self.line_start(bytes, line);
         while out.len() < count && line < self.line_count {
-            let (s, e) = self.line_range(bytes, line);
-            out.push((line, s, e));
+            let mut end = bytes[at.min(bytes.len())..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|off| at + off)
+                .unwrap_or(bytes.len());
+            let next = if end < bytes.len() { end + 1 } else { end };
+            if end > at && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            out.push((line, at, end));
             line += 1;
+            at = next;
         }
         out
     }
