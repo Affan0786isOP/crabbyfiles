@@ -19,6 +19,19 @@ version (currently 0.2.0, pre-release; packaging prep on
   counting (PR #801, closes #758). Twelve merged PRs in one day;
   credited in `CONTRIBUTORS.md` and `README.md`.
 
+### Calculator numeric correctness corpus (#768)
+- `engine` and `convert` tests pin 74 results against high-precision
+  references (Python mpmath at 50 digits on the exact binary64 input,
+  or `decimal` from the unit definitions), each citing its source and
+  tolerance: trig near poles in radians and degrees, erf/erfc into the
+  tail, lgamma/gamma, population statistics, frequency (rpm/Hz),
+  temperature absolute and difference, length/mass.
+- 22 out-of-domain inputs (`ln(-1)`, `asin(2)`, `atanh(1)`,
+  `lgamma(-1)`, `tan(90)` in degrees, ...) are asserted to be
+  `CalcError::Domain`, never a NaN result. No divergence needed a fix;
+  `gamma(170.5)` is ~2.2e-13 relative off (exp of lgamma), pinned at
+  1e-12 and below the 12-digit display.
+
 ### Browser public-suffix test vectors (#761)
 - `public_suffix` tests now embed 53 canonical Public Suffix List
   vectors (publicsuffix/list `tests/test_psl.txt`) plus 16
