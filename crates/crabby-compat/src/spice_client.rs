@@ -180,6 +180,18 @@ fn validate_spice_socket_path(socket: &Path) -> Vec<String> {
             shown.len()
         ));
     }
+    // Spelling must be canonical: `//host/...` would make the
+    // URI authority a host, and `.`/`..`/empty components let
+    // the client resolve a different socket than the one named.
+    if shown.starts_with("//")
+        || shown.contains("//")
+        || shown.split('/').any(|part| part == "." || part == "..")
+    {
+        errors.push(format!(
+            "spice socket {shown} is not a canonical absolute path \
+             (empty, '.' or '..' components)"
+        ));
+    }
     if socket.file_name().is_none() {
         errors.push(format!("spice socket {shown} names no file"));
     }
@@ -992,5 +1004,22 @@ mod tests {
         let outcome = spawn_spice_client(&plan, std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(outcome.exit_code, Some(0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_socket_path_spelling_refused() {
+        for bad in [
+            "//tmp/spice.sock",
+            "/tmp/./spice.sock",
+            "/tmp/../tmp/spice.sock",
+            "/tmp//spice.sock",
+        ] {
+            let errors = validate_spice_socket_path(Path::new(bad));
+            assert!(!errors.is_empty(), "{bad} accepted: {errors:?}");
+        }
     }
 }

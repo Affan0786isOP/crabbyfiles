@@ -2,6 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
+**2178 screenshots.** Backup manage + Store batch + Office spillpivot Light/Dark/Glass (+15) indexed on merge; recount exact (header == refs == disk == TOC == 2178). **2163 screenshots.*** Explorer archive-opening + network-job + network-delete-confirm Light/Dark/Glass (+9) indexed on merge; recount exact (header == refs == disk == TOC == 2163). **2154 screenshots.*** Settings host-confirm + host-apps Light/Dark/Glass (+6) indexed on merge; recount exact (header == refs == disk == TOC == 2154). **2148 screenshots.*** Explorer archive-job + details-columns Light/Dark/Glass (+6) indexed on merge; recount exact (header == refs == disk == TOC == 2148). **2142 screenshots.** Calendar graph-queue trio (Mail/Calendar Leap-22, +3) indexed on merge; recount exact (header == refs == disk == TOC == 2142). **2139 screenshots.** Installer recovery trio (2026-12-18, Glint): Welcome step with interrupted-install recovery banner Light/Dark/Glass (+3, fixture journal, resume disabled pending identity verification); explorer file-tools-running trio indexed (+3); recount exact (header == refs == disk == TOC == 2139). Explorer file-tools + file-tools-attrs Light/Dark/Glass (+6) indexed (2026-12-18, Glint drift sweep); recount exact (header == refs == disk == TOC == 2133). **2127 screenshots.** Calendar CalDAV-auth trio indexed (2026-12-18, Glint): `apps/calendar/calendar-caldav-auth-{dark,glass,light}.png` landed unindexed; recount exact (header == refs == disk == TOC == 2127). Mail/Calendar Leap-18 dialog trios indexed (2026-12-18, Glint): calendar detail-invite + mail handoff/keys/keys-verify Light/Dark/Glass (+12) landed unindexed; recount exact (header == refs == disk == TOC == 2124). Alt-Tab thumbnails-off shot indexed (2026-12-18, Glint): `shell/window-management/dark-alttab-thumbnails-off.png` landed unindexed in 9876c08d; full per-directory TOC recount (installer 21 to 27, window-management 27 to 28); recount exact (header == refs == disk == TOC == 2112). Settings ext/es rendered pass (2026-12-18, Glint): Light/Dark/Glass for the dispatched ext-row confirmation dialog (`settings/ext-confirm-<theme>.png`, +3, CRABBY_SETTINGS_CONFIRM seed on ext.display.night_light.enabled) and Spanish bundle/category labels (`settings/es-labels-<theme>.png`, +3, isolated preferences seeded time.language="es"), via `tools/render-settings-screenshots.sh`; ext-confirm-glass + es-labels-dark visually checked; recount exact (header == refs == disk == 2111). Settings search rendered pass (2026-12-18, Glint): Light/Dark/Glass for Settings search seeded "system" (`settings/core-search-<theme>.png`, +3, via `tools/render-settings-screenshots.sh` using the existing `CRABBY_SETTINGS_QUERY` seed; six core page hits with System bundle + backend status, glass visually checked); recount exact (header == refs == disk == 2105). Core settings rendered pass (2026-12-18, Glint): Light/Dark/Glass for the 16 core settings categories (`settings/core-<category>-<theme>.png`, +48, via `tools/render-settings-screenshots.sh`, all distinct, display-glass + network-light visually checked); recount exact (header == refs == disk == 2102). Applet settings rendered pass (2026-12-18, Glint): Light/Dark/Glass for the 17 complete-OS applet modules (`settings/applet-<module>-<theme>.png`, +51, via `tools/render-applet-screenshots.sh`); recount exact (header == refs == disk == 2054). Installer gallery refresh (2026-12-18, Glint): welcome/location/keyboard/partitions/summary trios re-rendered from current main (install trio byte-identical), users + finished trios added (+6); recount exact (header == refs == disk == 2003). Installer install-step trio indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1997). PDF password-fr trio from PR #500 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1994). Task Manager Leap-3 history trio from PR #363 indexed on merge (2026-12-18, chief union); recount exact (header == refs == disk == 1991). Viewer tools trio from PR #352 indexed on merge (2026-12-18, Glint); recount exact (header == refs == disk == 1988). Notes reminders trio from PR #346 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1985). Archive convert trio from PR #335 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1982). PDF organize trio from PR #322 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1979). Media settings trio from PR #309 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1976). OOBE locale trio + gallery recount (2026-12-18, Glint): added `system/first-boot/first-boot-locale-{light,dark,glass}.png` (PR #298 renders), removed duplicated installer-partitions index block, fixed stale header/TOC counts; recount exact (header == refs == disk == TOC == 1973). Office Leap-1 unioned; recount exact (header == refs == disk == 1928). Calendar Leap-1 (catalog 414) unioned; recount exact (header == refs == disk == 1928). Browser Leap-1 unioned; recount exact (header == refs == disk == 1928). Mail Leap-1 + Backup Leap-1 (2026-12-17) added mail-locale-fr and backup-locale-fr trios (+6) unioned onto main 1919; recount exact (header == refs == disk == TOC == 1925). Gallery index restored (2026-12-17): `screenshots/README.md` restored from pre-#264 commit c2598301 (1904 exact) plus the 15 locale-fr shots added since (Calculator, Clipboard, Clock, Terminal and Text Editor trios from #264/#266/#267/#268/#269, +3 each); recount exact (header == refs == disk == TOC == 1919). Paint Leap-1 added paint-locale-fr trio (+3, Paint 75 to 78) unioned with Office Leap-1; gallery 1904 exact (header == refs == disk == TOC; Paint 78, Office 66, Store 42). Office Leap-1 union with main post-#255 (2026-12-17, cross-review): gallery 1901 exact (header == refs == disk == TOC; Office 66, Store 42). Store Leap-1 (PR #255, +3 store-locale-fr, Store 39 to 42) unioned with Archive Leap-1 (PR #249, +3 archive-locale-fr), Notes Leap-1 (PR #254, sync/locale-fr trios, stale duplicates removed) and Media Leap-1 (PR #253); cross-review union recounted exact (header == refs == disk == TOC).
 **2163 screenshots.** Explorer archive-opening + network-job + network-delete-confirm Light/Dark/Glass (+9) indexed on merge; recount exact (header == refs == disk == TOC == 2163).
 
 Historical recounts (superseded totals, kept for provenance): **2154 screenshots.*** Settings host-confirm + host-apps Light/Dark/Glass (+6) indexed on merge; recount exact (header == refs == disk == TOC == 2154). **2148 screenshots.*** Explorer archive-job + details-columns Light/Dark/Glass (+6) indexed on merge; recount exact (header == refs == disk == TOC == 2148). **2142 screenshots.** Calendar graph-queue trio (Mail/Calendar Leap-22, +3) indexed on merge; recount exact (header == refs == disk == TOC == 2142). **2139 screenshots.** Installer recovery trio (2026-12-18, Glint): Welcome step with interrupted-install recovery banner Light/Dark/Glass (+3, fixture journal, resume disabled pending identity verification); explorer file-tools-running trio indexed (+3); recount exact (header == refs == disk == TOC == 2139). Explorer file-tools + file-tools-attrs Light/Dark/Glass (+6) indexed (2026-12-18, Glint drift sweep); recount exact (header == refs == disk == TOC == 2133). **2127 screenshots.** Calendar CalDAV-auth trio indexed (2026-12-18, Glint): `apps/calendar/calendar-caldav-auth-{dark,glass,light}.png` landed unindexed; recount exact (header == refs == disk == TOC == 2127). Mail/Calendar Leap-18 dialog trios indexed (2026-12-18, Glint): calendar detail-invite + mail handoff/keys/keys-verify Light/Dark/Glass (+12) landed unindexed; recount exact (header == refs == disk == TOC == 2124). Alt-Tab thumbnails-off shot indexed (2026-12-18, Glint): `shell/window-management/dark-alttab-thumbnails-off.png` landed unindexed in 9876c08d; full per-directory TOC recount (installer 21 to 27, window-management 27 to 28); recount exact (header == refs == disk == TOC == 2112). Settings ext/es rendered pass (2026-12-18, Glint): Light/Dark/Glass for the dispatched ext-row confirmation dialog (`settings/ext-confirm-<theme>.png`, +3, CRABBY_SETTINGS_CONFIRM seed on ext.display.night_light.enabled) and Spanish bundle/category labels (`settings/es-labels-<theme>.png`, +3, isolated preferences seeded time.language="es"), via `tools/render-settings-screenshots.sh`; ext-confirm-glass + es-labels-dark visually checked; recount exact (header == refs == disk == 2111). Settings search rendered pass (2026-12-18, Glint): Light/Dark/Glass for Settings search seeded "system" (`settings/core-search-<theme>.png`, +3, via `tools/render-settings-screenshots.sh` using the existing `CRABBY_SETTINGS_QUERY` seed; six core page hits with System bundle + backend status, glass visually checked); recount exact (header == refs == disk == 2105). Core settings rendered pass (2026-12-18, Glint): Light/Dark/Glass for the 16 core settings categories (`settings/core-<category>-<theme>.png`, +48, via `tools/render-settings-screenshots.sh`, all distinct, display-glass + network-light visually checked); recount exact (header == refs == disk == 2102). Applet settings rendered pass (2026-12-18, Glint): Light/Dark/Glass for the 17 complete-OS applet modules (`settings/applet-<module>-<theme>.png`, +51, via `tools/render-applet-screenshots.sh`); recount exact (header == refs == disk == 2054). Installer gallery refresh (2026-12-18, Glint): welcome/location/keyboard/partitions/summary trios re-rendered from current main (install trio byte-identical), users + finished trios added (+6); recount exact (header == refs == disk == 2003). Installer install-step trio indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1997). PDF password-fr trio from PR #500 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1994). Task Manager Leap-3 history trio from PR #363 indexed on merge (2026-12-18, chief union); recount exact (header == refs == disk == 1991). Viewer tools trio from PR #352 indexed on merge (2026-12-18, Glint); recount exact (header == refs == disk == 1988). Notes reminders trio from PR #346 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1985). Archive convert trio from PR #335 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1982). PDF organize trio from PR #322 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1979). Media settings trio from PR #309 indexed (2026-12-18, Glint); recount exact (header == refs == disk == 1976). OOBE locale trio + gallery recount (2026-12-18, Glint): added `system/first-boot/first-boot-locale-{light,dark,glass}.png` (PR #298 renders), removed duplicated installer-partitions index block, fixed stale header/TOC counts; recount exact (header == refs == disk == TOC == 1973). Office Leap-1 unioned; recount exact (header == refs == disk == 1928). Calendar Leap-1 (catalog 414) unioned; recount exact (header == refs == disk == 1928). Browser Leap-1 unioned; recount exact (header == refs == disk == 1928). Mail Leap-1 + Backup Leap-1 (2026-12-17) added mail-locale-fr and backup-locale-fr trios (+6) unioned onto main 1919; recount exact (header == refs == disk == TOC == 1925). Gallery index restored (2026-12-17): `screenshots/README.md` restored from pre-#264 commit c2598301 (1904 exact) plus the 15 locale-fr shots added since (Calculator, Clipboard, Clock, Terminal and Text Editor trios from #264/#266/#267/#268/#269, +3 each); recount exact (header == refs == disk == TOC == 1919). Paint Leap-1 added paint-locale-fr trio (+3, Paint 75 to 78) unioned with Office Leap-1; gallery 1904 exact (header == refs == disk == TOC; Paint 78, Office 66, Store 42). Office Leap-1 union with main post-#255 (2026-12-17, cross-review): gallery 1901 exact (header == refs == disk == TOC; Office 66, Store 42). Store Leap-1 (PR #255, +3 store-locale-fr, Store 39 to 42) unioned with Archive Leap-1 (PR #249, +3 archive-locale-fr), Notes Leap-1 (PR #254, sync/locale-fr trios, stale duplicates removed) and Media Leap-1 (PR #253); cross-review union recounted exact (header == refs == disk == TOC).
@@ -45,7 +46,7 @@ Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exac
 - [apps/agent](#appsagent) — 6 shots. Apps Agent screenshots (Light/Dark/Glass where captured)
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
 - [apps/archive](#appsarchive) — 85 shots. Crabby Archive manager
-- [apps/backup](#appsbackup) — 57 shots. Crabby Backup
+- [apps/backup](#appsbackup) — 66 shots. Crabby Backup
 - [apps/browser](#appsbrowser) — 113 shots. Crabby Browser engine, reader and JavaScript pages
 - [apps/calculator](#appscalculator) — 51 shots. Crabby Calculator
 - [apps/calendar](#appscalendar) — 74 shots. Crabby Calendar
@@ -64,7 +65,7 @@ Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exac
 - [apps/media](#appsmedia) — 70 shots. Crabby Media player
 - [apps/notes](#appsnotes) — 96 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 18 shots. Crabby Notifications center
-- [apps/office](#appsoffice) — 66 shots. Apps Office screenshots (Light/Dark/Glass where captured)
+- [apps/office](#appsoffice) — 69 shots. Apps Office screenshots (Light/Dark/Glass where captured)
 - [apps/paint](#appspaint) — 78 shots. Crabby Paint
 - [apps/pdf](#appspdf) — 87 shots. Crabby PDF reader
 - [apps/quicksettings](#appsquicksettings) — 12 shots. Crabby Quick Settings
@@ -73,7 +74,7 @@ Office Leap-1 union with main (2026-12-17, Media Leap-1 #253): gallery 1898 exac
 - [apps/security](#appssecurity) — 15 shots. Crabby Security Center
 - [apps/services](#appsservices) — 21 shots. Crabby Services
 - [apps/shell](#appsshell) — 3 shots. Crabby Shell desktop
-- [apps/store](#appsstore) — 42 shots. Crabby Store
+- [apps/store](#appsstore) — 45 shots. Crabby Store
 - [apps/system-tools](#appssystemtools) — 15 shots. Apps System Tools screenshots (Light/Dark/Glass where captured)
 - [apps/task-manager](#appstaskmanager) — 87 shots. Crabby Task Manager
 - [apps/terminal](#appsterminal) — 71 shots. Crabby Terminal
@@ -484,6 +485,33 @@ Crabby Archive manager. Suite polish round 2: `archive-light/dark/glass.png` reg
 ## apps/backup
 
 Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh backup`.
+
+### backup-manage-keys-dark.png
+<img src="apps/backup/backup-manage-keys-dark.png" width="720" alt="backup-manage-keys-dark.png">
+
+### backup-manage-keys-glass.png
+<img src="apps/backup/backup-manage-keys-glass.png" width="720" alt="backup-manage-keys-glass.png">
+
+### backup-manage-keys-light.png
+<img src="apps/backup/backup-manage-keys-light.png" width="720" alt="backup-manage-keys-light.png">
+
+### backup-manage-orch-dark.png
+<img src="apps/backup/backup-manage-orch-dark.png" width="720" alt="backup-manage-orch-dark.png">
+
+### backup-manage-orch-glass.png
+<img src="apps/backup/backup-manage-orch-glass.png" width="720" alt="backup-manage-orch-glass.png">
+
+### backup-manage-orch-light.png
+<img src="apps/backup/backup-manage-orch-light.png" width="720" alt="backup-manage-orch-light.png">
+
+### backup-manage-shared-dark.png
+<img src="apps/backup/backup-manage-shared-dark.png" width="720" alt="backup-manage-shared-dark.png">
+
+### backup-manage-shared-glass.png
+<img src="apps/backup/backup-manage-shared-glass.png" width="720" alt="backup-manage-shared-glass.png">
+
+### backup-manage-shared-light.png
+<img src="apps/backup/backup-manage-shared-light.png" width="720" alt="backup-manage-shared-light.png">
 
 ### backup-a11y-focus-dark.png
 <img src="apps/backup/backup-a11y-focus-dark.png" width="720" alt="backup-a11y-focus-dark.png">
@@ -3144,6 +3172,15 @@ Crabby Notifications center. Suite polish round 2: `notifications-light/dark/gla
 
 Apps Office screenshots.
 
+### office-spillpivot-dark.png
+<img src="apps/office/office-spillpivot-dark.png" width="720" alt="office-spillpivot-dark.png">
+
+### office-spillpivot-glass.png
+<img src="apps/office/office-spillpivot-glass.png" width="720" alt="office-spillpivot-glass.png">
+
+### office-spillpivot-light.png
+<img src="apps/office/office-spillpivot-light.png" width="720" alt="office-spillpivot-light.png">
+
 ### office-dark.png
 <img src="apps/office/office-dark.png" width="720" alt="office-dark.png">
 
@@ -4069,6 +4106,15 @@ Crabby Shell desktop. Suite polish round 2: `shell-light/dark/glass.png` regener
 ## apps/store
 
 Crabby Store. Whole-app round (2026-12-17): all views recaptured Light/Dark/Glass; `store-{light,dark,glass}.png` regenerate with `tools/render-suite-screenshots.sh store`, other views via `crabby-store --render --view <view>` (a11y-focus and catalog-scroll via `CRABBY_STORE_RENDER_STATE`).
+
+### store-batch-dark.png
+<img src="apps/store/store-batch-dark.png" width="720" alt="store-batch-dark.png">
+
+### store-batch-glass.png
+<img src="apps/store/store-batch-glass.png" width="720" alt="store-batch-glass.png">
+
+### store-batch-light.png
+<img src="apps/store/store-batch-light.png" width="720" alt="store-batch-light.png">
 
 ### overnight4-store-install-plan-dark.png
 <img src="apps/store/overnight4-store-install-plan-dark.png" width="720" alt="overnight4-store-install-plan-dark.png">
