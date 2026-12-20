@@ -212,24 +212,53 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
 /// Non-numeric components compare lexically after numeric ones.
 /// Returns `None` when either side has no parseable component.
 pub fn compare_driver_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
-    fn parts(v: &str) -> Vec<(u64, String)> {
-        v.split(['.', '-', '_'])
-            .filter(|p| !p.is_empty())
-            .take(8)
-            .map(|p| {
-                let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
-                (digits.parse().unwrap_or(0), p.to_ascii_lowercase())
-            })
-            .collect()
+    // Strict dotted-numeric components (optional letter suffix on
+    // the last): words, empty components, signs and prefixes are
+    // not versions, and nothing is truncated or overflow-zeroed.
+    fn parts(v: &str) -> Option<Vec<(String, String)>> {
+        let v = v.trim();
+        if v.is_empty() || v.chars().any(|c| c.is_whitespace()) {
+            return None;
+        }
+        let comps: Vec<&str> = v.split(['.', '-', '_']).collect();
+        if comps.len() > 16 {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (idx, comp) in comps.iter().enumerate() {
+            if comp.is_empty() {
+                return None;
+            }
+            let digits: String = comp.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                return None;
+            }
+            let suffix = &comp[digits.len()..];
+            if !suffix.is_empty()
+                && (idx + 1 != comps.len() || !suffix.chars().all(|c| c.is_ascii_alphabetic()))
+            {
+                return None;
+            }
+            // Canonical numeric form: strip leading zeros so
+            // "01" == "1" and huge components compare by
+            // (length, lex) instead of overflowing to 0.
+            let canon = digits.trim_start_matches('0');
+            let canon = if canon.is_empty() { "0" } else { canon };
+            out.push((canon.to_string(), suffix.to_ascii_lowercase()));
+        }
+        Some(out)
     }
-    let (pa, pb) = (parts(a), parts(b));
-    if pa.is_empty() || pb.is_empty() {
-        return None;
-    }
+    let (pa, pb) = (parts(a)?, parts(b)?);
     for i in 0..pa.len().max(pb.len()) {
-        let x = pa.get(i).cloned().unwrap_or((0, "0".into()));
-        let y = pb.get(i).cloned().unwrap_or((0, "0".into()));
-        match x.0.cmp(&y.0) {
+        let x = pa
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| ("0".into(), String::new()));
+        let y = pb
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| ("0".into(), String::new()));
+        match x.0.len().cmp(&y.0.len()).then_with(|| x.0.cmp(&y.0)) {
             std::cmp::Ordering::Equal => match x.1.cmp(&y.1) {
                 std::cmp::Ordering::Equal => continue,
                 other => return Some(other),
@@ -253,22 +282,48 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 /// Parse a driver date (`YYYY-MM-DD` or `MM/DD/YYYY`) to epoch days.
 pub fn parse_driver_date(text: &str) -> Option<i64> {
     let t = text.trim();
-    let (y, m, d) = if let Some((y, rest)) = t.split_once('-') {
-        let (m, d) = rest.split_once('-')?;
-        (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?)
+    // Canonical fields only: YYYY-MM-DD or MM/DD/YYYY, zero-padded,
+    // no signs, and a real calendar day (Feb 31 is not a date).
+    fn num(s: &str, width: usize) -> Option<i64> {
+        if s.len() != width || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
+    let (y, m, d) = if t.contains('-') {
+        let f: Vec<&str> = t.split('-').collect();
+        if f.len() != 3 {
+            return None;
+        }
+        (num(f[0], 4)?, num(f[1], 2)?, num(f[2], 2)?)
     } else if t.contains('/') {
         let f: Vec<&str> = t.split('/').collect();
         if f.len() != 3 {
             return None;
         }
-        (f[2].parse().ok()?, f[0].parse().ok()?, f[1].parse().ok()?)
+        (num(f[2], 4)?, num(f[0], 2)?, num(f[1], 2)?)
     } else {
         return None;
     };
-    if !(1990..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !(1990..=2100).contains(&y) || !(1..=12).contains(&m) {
         return None;
     }
-    Some(days_from_civil(y, m, d))
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+    };
+    if d < 1 || d > dim {
+        return None;
+    }
+    Some(days_from_civil(y, m as u32, d as u32))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -748,5 +803,41 @@ mod tests {
             status_counts(&[dev("a", "A", None, Status::Working)])[0].1,
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod proof55_tests {
+    use super::*;
+    use std::cmp::Ordering;
+    #[test]
+    fn proof55_version_compare_strict() {
+        assert_eq!(compare_driver_versions("abc", "1.0"), None);
+        assert_eq!(compare_driver_versions("1..2", "1.2"), None);
+        assert_eq!(compare_driver_versions("01", "1"), Some(Ordering::Equal));
+        assert_eq!(
+            compare_driver_versions("99999999999999999999999", "1"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_driver_versions("1.2.3.4.5.6.7.8.9", "1.2.3.4.5.6.7.8.0"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(compare_driver_versions("v1.2", "1.2"), None);
+    }
+    #[test]
+    fn proof55_driver_date_calendar_strict() {
+        for bad in [
+            "2026-02-31",
+            "2026-04-31",
+            "2023-02-29",
+            "+2026-01-01",
+            "2026-1-1",
+            "01/32/2026",
+            "2/30/2026",
+        ] {
+            assert_eq!(parse_driver_date(bad), None, "{bad}");
+        }
+        assert!(parse_driver_date("2024-02-29").is_some());
     }
 }
