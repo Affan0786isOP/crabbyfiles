@@ -333,7 +333,18 @@ pub fn preview_notification(
     // Defense in depth: never trust the stored flag alone —
     // a directly-constructed or misclassified notification
     // with a code in its content is sensitive here too.
-    let sensitive = n.sensitive || notification_is_sensitive(&n.app, &n.title, &n.body, "");
+    // Classify the sanitised fields that will actually be
+    // rendered as well as the raw ones: two-sided padding
+    // can push a code out of the raw fold window while
+    // sanitising collapses the padding and reveals it.
+    let sensitive = n.sensitive
+        || notification_is_sensitive(&n.app, &n.title, &n.body, "")
+        || notification_is_sensitive(
+            &clean(&n.app, 64),
+            &clean(&n.title, 120),
+            &clean(&n.body, 240),
+            "",
+        );
     match privacy {
         NotificationPrivacy::HideAll => NotificationPreview {
             id: n.id,
@@ -1066,6 +1077,42 @@ impl LockController {
 
     pub fn current_user(&self) -> Option<&UserAccount> {
         self.users.get(self.selected)
+    }
+
+    /// Reconcile a refreshed user list (feed refresh).
+    /// Rows always replace the old ones, so signed-in /
+    /// display data cannot go stale. If the selected
+    /// identity disappears, selection falls back to the
+    /// first user but the typed secret and any verified
+    /// phase are cleared first: a different person must
+    /// never inherit them. Returns true when the selected
+    /// identity changed.
+    pub fn reconcile_users(&mut self, users: Vec<UserAccount>) -> bool {
+        let selected_id = self.current_user().map(|u| u.id.clone());
+        self.users = users;
+        match selected_id
+            .as_deref()
+            .and_then(|id| self.users.iter().position(|u| u.id == id))
+        {
+            Some(index) => {
+                self.selected = index;
+                false
+            }
+            None => {
+                self.selected = 0;
+                self.entry_clear();
+                self.phase = LockPhase::Locked;
+                if let Some(u) = self.current_user() {
+                    self.announcement = format!(
+                        "Locked. Signing in as {}.",
+                        crate::shell::sanitize_display_text(&u.display_name, 64)
+                    );
+                } else {
+                    self.announcement = "Locked.".into();
+                }
+                selected_id.is_some()
+            }
+        }
     }
 
     pub fn select_user(&mut self, index: usize) -> bool {
@@ -2449,5 +2496,60 @@ mod proof3_notification_tests {
             &format!("{pad} 123456"),
             ""
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_users_never_transfers_secret_or_unlock() {
+        let alice = UserAccount::new("alice", "Alice", "Signed in", true);
+        let bob = UserAccount::new("bob", "Bob", "Signed in", true);
+        let mut c = LockController::new(vec![alice, bob.clone()], CredentialKind::Password);
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            c.entry_push(ch);
+        }
+        c.phase = LockPhase::UnlockedVerified;
+        // Alice disappears from passwd; Bob must not inherit
+        // her typed secret or verified phase.
+        assert!(c.reconcile_users(vec![bob]));
+        assert_eq!(c.current_user().map(|u| u.id.as_str()), Some("bob"));
+        assert_eq!(c.phase, LockPhase::Locked);
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(c.secure_entry.as_ref().map(|e| e.char_len()), Some(0));
+        // Same identity, refreshed row data: no reset, but
+        // the row itself is updated (signed_in/display).
+        let mut c2 = LockController::new(
+            vec![UserAccount::new("alice", "Alice", "Signed in", true)],
+            CredentialKind::Password,
+        );
+        for ch in "hunter2".chars() {
+            c2.entry_push(ch);
+        }
+        let refreshed = UserAccount::new("alice", "Alice A.", "Not signed in", false);
+        assert!(!c2.reconcile_users(vec![refreshed]));
+        assert_eq!(c2.current_user().unwrap().display_name, "Alice A.");
+        assert!(!c2.current_user().unwrap().signed_in);
+        assert_eq!(c2.entry.len(), 7);
+    }
+
+    #[test]
+    fn two_sided_padding_cannot_hide_a_code_from_preview() {
+        let pad = " ".repeat(5000);
+        let n = LockNotification {
+            id: 1,
+            app: "Chat".into(),
+            title: format!("{pad}123456{pad}"),
+            body: format!("{pad}123456{pad}"),
+            at_unix: 10,
+            sensitive: false,
+        };
+        let show = preview_notification(&n, NotificationPrivacy::ShowAll);
+        assert_eq!(show.body, None, "sanitised body would reveal the code");
+        let hide = preview_notification(&n, NotificationPrivacy::HideBody);
+        assert_eq!(hide.title, None, "sanitised title would reveal the code");
     }
 }

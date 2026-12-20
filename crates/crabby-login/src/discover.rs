@@ -143,7 +143,15 @@ fn is_login_shell(shell: &str) -> bool {
         // is not a login shell either.
         if matches!(
             component,
-            "nologin" | "false" | "sync" | "halt" | "shutdown"
+            "nologin"
+                | "false"
+                | "true"
+                | "sync"
+                | "halt"
+                | "shutdown"
+                | "git-shell"
+                | "scponly"
+                | "rssh"
         ) {
             return false;
         }
@@ -172,11 +180,14 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         return Vec::new();
     }
     let mut users = Vec::new();
+    let mut seen_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_uids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     for line in content.lines() {
-        if users.len() >= MAX_PASSWD_USERS {
-            break;
-        }
-        let line = line.trim();
+        // No trimming: passwd fields are exact, and a
+        // whitespace-padded name/uid/gid/shell is a different
+        // (unresolvable) identity, not this user. The cap is
+        // applied after sorting so filler rows cannot push a
+        // legitimate user out; input bytes bound the work.
         if line.is_empty() || line.starts_with('#') || line.chars().count() > MAX_LINE_CHARS {
             continue;
         }
@@ -190,13 +201,20 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // forms would let a second spelling of an identity
         // (or a duplicate uid) into the greeter list.
         let username = f[0];
-        if f[2].is_empty()
-            || !f[2].bytes().all(|b| b.is_ascii_digit())
-            || (f[2].len() > 1 && f[2].starts_with('0'))
-        {
-            continue;
-        }
-        let Ok(uid) = f[2].parse::<u32>() else {
+        // Canonical uid AND gid decimal spellings, mirroring
+        // lock: sign/leading-zero/whitespace forms are not
+        // the identity other passwd readers resolve.
+        let canonical_id = |v: &str| -> Option<u32> {
+            if v.is_empty()
+                || v.len() > 10
+                || !v.bytes().all(|b| b.is_ascii_digit())
+                || (v.len() > 1 && v.starts_with('0'))
+            {
+                return None;
+            }
+            v.parse::<u32>().ok().filter(|n| *n != u32::MAX)
+        };
+        let (Some(uid), Some(_gid)) = (canonical_id(f[2]), canonical_id(f[3])) else {
             continue;
         };
         let shell = f[6];
@@ -206,12 +224,11 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         {
             continue;
         }
-        if users
-            .iter()
-            .any(|u: &LoginUser| u.username == username || u.uid == uid)
-        {
+        if seen_names.contains(username) || seen_uids.contains(&uid) {
             continue;
         }
+        seen_names.insert(username.to_string());
+        seen_uids.insert(uid);
         // GECOS is display text other people can influence:
         // sanitise and cap it before it reaches the window.
         let gecos_name = sanitize_display_text(f[4].split(',').next().unwrap_or(""), 64);
@@ -230,6 +247,7 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         ));
     }
     users.sort_by(|a, b| a.uid.cmp(&b.uid).then(a.username.cmp(&b.username)));
+    users.truncate(MAX_PASSWD_USERS);
     users
 }
 
@@ -338,6 +356,41 @@ pub fn parse_desktop_session(
     })
 }
 
+/// Whether a session file explicitly hides itself
+/// (`Hidden`/`NoDisplay` non-false in `[Desktop Entry]`).
+/// A trusted hidden file in a higher-priority directory
+/// masks the same id in lower directories (XDG desktop-id
+/// shadowing); without this, deleting/hiding a session in
+/// /usr/local resurrects the /usr/share copy.
+fn desktop_session_is_hidden(content: &str) -> bool {
+    if content.len() as u64 > MAX_DESKTOP_BYTES {
+        return false;
+    }
+    let mut in_entry = false;
+    for raw in content.lines() {
+        if raw.chars().count() > MAX_LINE_CHARS {
+            continue;
+        }
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if matches!(key.trim(), "NoDisplay" | "Hidden")
+            && !value.trim().eq_ignore_ascii_case("false")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Trust check for a session file. World-writable is never
 /// trusted (anyone can choose the command run after someone
 /// else logs in). In system session dirs the file must also
@@ -382,6 +435,7 @@ fn discover_sessions_capped(
     max_paths: usize,
 ) -> Vec<DesktopSession> {
     let mut sessions: Vec<DesktopSession> = Vec::new();
+    let mut seen_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (dir, kind) in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
@@ -408,7 +462,7 @@ fn discover_sessions_capped(
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if sessions.iter().any(|s| s.id == id) {
+            if seen_ids.contains(id) {
                 continue;
             }
             // Regular files only, no symlinks, bounded size: a
@@ -433,7 +487,14 @@ fn discover_sessions_capped(
             if let Some(session) =
                 parse_desktop_session(id, &content, *kind, &path.display().to_string())
             {
+                seen_ids.insert(id.to_string());
                 sessions.push(session);
+            } else if desktop_session_is_hidden(&content) {
+                // Trusted (checked above) explicit hide:
+                // claim the id so a lower-priority duplicate
+                // cannot resurrect it. Merely invalid files
+                // do not mask.
+                seen_ids.insert(id.to_string());
             }
         }
     }
@@ -814,5 +875,66 @@ mod proof3_overlong_tests {
         assert!(parse_desktop_session("x", &text, SessionKind::Wayland, "test").is_none());
         let text = format!("[Desktop Entry]\nName=X\nExec={pad}\nExec=evil\n");
         assert!(parse_desktop_session("x", &text, SessionKind::Wayland, "test").is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn passwd_canonical_identity_gid_and_shells() {
+        let content = "\x20alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+bob:x:1001:garbage:Bob:/home/bob:/bin/bash\n\
+carol:x:1002:1002:Carol:/home/carol:/usr/bin/git-shell\n\
+dave:x:1003:1003:Dave:/home/dave:/bin/true\n\
+erin:x:1004:01004:Erin:/home/erin:/bin/bash\n\
+frank:x:1005:1005:Frank:/home/frank:/bin/bash \n\
+gina:x:1006:1006:Gina:/home/gina:/bin/bash\n";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(names, ["gina"]);
+    }
+
+    #[test]
+    fn passwd_cap_applies_after_sorting() {
+        // 512 high-uid filler rows must not crowd out a
+        // later low-uid legitimate user.
+        let mut content = String::new();
+        for i in 0..512u32 {
+            content.push_str(&format!(
+                "filler{i}:x:{}:{}:F:/home/f:/bin/bash\n",
+                2000 + i,
+                2000 + i
+            ));
+        }
+        content.push_str("alice:x:1000:1000:Alice:/home/alice:/bin/bash\n");
+        let users = parse_passwd(&content);
+        assert_eq!(users.len(), MAX_PASSWD_USERS);
+        assert_eq!(users[0].username, "alice");
+    }
+
+    #[test]
+    fn hidden_higher_priority_session_masks_lower_duplicate() {
+        let base = std::env::temp_dir().join(format!("crabby-login-proof4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hi = base.join("hi");
+        let lo = base.join("lo");
+        std::fs::create_dir_all(&hi).unwrap();
+        std::fs::create_dir_all(&lo).unwrap();
+        std::fs::write(
+            hi.join("crabby.desktop"),
+            "[Desktop Entry]\nName=Crabby\nExec=crabby\nHidden=true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lo.join("crabby.desktop"),
+            "[Desktop Entry]\nName=Crabby\nExec=crabby\n",
+        )
+        .unwrap();
+        let sessions =
+            discover_sessions_in(&[(hi, SessionKind::Wayland), (lo, SessionKind::Wayland)]);
+        assert!(sessions.is_empty(), "hidden entry masks the duplicate");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

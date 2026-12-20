@@ -7439,7 +7439,7 @@ fn apply_move(
     delta: i64,
 ) -> Result<String, String> {
     let name = kind.name();
-    if delta == 0 || delta.abs() > 512 {
+    if delta == 0 || !(-512..=512).contains(&delta) {
         return Err(format!(
             "{name} move refused: delta {delta} is out of bounds (-512..=512 excluding 0); refusing, not clamping"
         ));
@@ -9599,5 +9599,23 @@ mod tests {
         let clip = PanelSurface::with_roots(PanelKind::Clipboard, roots);
         assert!(clip.load_error.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn panel_move_i64_min_delta_refused_not_panic() {
+        let mut w = PanelSurface::in_memory(PanelKind::Widgets);
+        let out = w.apply(
+            PanelAction::Move {
+                value: "weather".into(),
+                delta: i64::MIN,
+            },
+            true,
+        );
+        assert!(!out.is_applied(), "{}", out.message);
     }
 }

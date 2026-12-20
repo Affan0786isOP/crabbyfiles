@@ -942,6 +942,10 @@ impl SavedSession {
             if line.is_empty() {
                 continue;
             }
+            if saw_end {
+                errors.push(format!("line {n}: row after end"));
+                continue;
+            }
             let f: Vec<&str> = line.split('\t').collect();
             match f[0] {
                 "session" if f.len() == 4 => {
@@ -953,10 +957,15 @@ impl SavedSession {
                     };
                     let active = f[3].parse::<usize>();
                     match (saved_at, clean, active) {
-                        (Ok(at), Some(clean), Ok(active)) if active < MAX_WORKSPACES => {
+                        (Ok(at), Some(clean), Ok(active))
+                            if active < MAX_WORKSPACES && session.is_none() =>
+                        {
                             let mut s = SavedSession::new(at, clean);
                             s.active_workspace = active;
                             session = Some(s);
+                        }
+                        (Ok(_), Some(_), Ok(_)) if session.is_some() => {
+                            errors.push(format!("line {n}: duplicate session row"))
                         }
                         _ => errors.push(format!("line {n}: malformed session row")),
                     }
@@ -1530,5 +1539,18 @@ mod tests {
         assert_eq!(focused.focus_rank, 0);
         assert_eq!(s.mru_apps.first().map(String::as_str), Some("browser"));
         assert!(SavedSession::from_text(&s.to_text()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_session_row_and_rows_after_end_refused() {
+        let dup = format!("{SESSION_HEADER}\nsession\t100\t0\t0\nsession\t100\t1\t0\nend\n");
+        assert!(SavedSession::from_text(&dup).is_err());
+        let after = format!("{SESSION_HEADER}\nsession\t100\t1\t0\nend\nsession\t100\t1\t0\n");
+        assert!(SavedSession::from_text(&after).is_err());
     }
 }

@@ -704,6 +704,39 @@ pub fn parse_xkb_query(output: &str) -> Option<String> {
     None
 }
 
+/// Verify `setxkbmap -query` output actually shows the
+/// requested layout (and variant): any parseable layout is
+/// not proof the requested one applied.
+pub fn verify_xkb_readback(code: &str, output: &str) -> Result<String, String> {
+    let (want_layout, want_variant) = match code {
+        "us" => ("us", None),
+        "us-intl" => ("us", Some("intl")),
+        "gb" => ("gb", None),
+        "de" => ("de", None),
+        "fr" => ("fr", None),
+        "es" => ("es", None),
+        _ => return Err(format!("no setxkbmap mapping for keyboard {code}")),
+    };
+    let layout = parse_xkb_query(output)
+        .ok_or_else(|| "setxkbmap -query output had no layout".to_string())?;
+    let mut variant: Option<String> = None;
+    for line in output.lines().take(64) {
+        if let Some(rest) = line.trim().strip_prefix("variant:") {
+            let v = rest.trim().split(',').next().unwrap_or("").trim();
+            if !v.is_empty() {
+                variant = Some(v.to_string());
+            }
+        }
+    }
+    if layout != want_layout || variant.as_deref() != want_variant {
+        return Err(format!(
+            "setxkbmap read back layout {layout} variant {}, not requested {code}",
+            variant.as_deref().unwrap_or("(none)")
+        ));
+    }
+    Ok(layout)
+}
+
 /// Apply a keyboard layout now (explicit user change, live mode
 /// only) and read it back. Honest failure when `setxkbmap` is
 /// missing or refuses (e.g. a pure Wayland session). On
@@ -743,11 +776,11 @@ pub fn apply_keyboard(code: &str) -> Result<String, String> {
             )
         })?;
     let stdout = String::from_utf8_lossy(&query.stdout);
-    match parse_xkb_query(&stdout) {
-        Some(layout) => Ok(format!(
+    match verify_xkb_readback(code, &stdout) {
+        Ok(layout) => Ok(format!(
             "Keyboard layout applied via setxkbmap; read back layout: {layout}."
         )),
-        None => Err("setxkbmap ran but its -query output had no layout".into()),
+        Err(e) => Err(format!("setxkbmap ran but {e}")),
     }
 }
 
@@ -1053,5 +1086,20 @@ mod proof3_tests {
         assert!(resolve_program(&[prog.to_string_lossy().into_owned()]).is_err());
         std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(resolve_program(&[prog.to_string_lossy().into_owned()]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn xkb_readback_must_match_requested_layout_and_variant() {
+        assert!(verify_xkb_readback("de", "layout:     us\n").is_err());
+        assert!(verify_xkb_readback("de", "layout:     de\n").is_ok());
+        assert!(verify_xkb_readback("us-intl", "layout:     us\n").is_err());
+        assert!(verify_xkb_readback("us-intl", "layout:     us\nvariant:    intl\n").is_ok());
+        assert!(verify_xkb_readback("us", "layout:     us\nvariant:    intl\n").is_err());
+        assert!(verify_xkb_readback("de", "no layout here\n").is_err());
     }
 }

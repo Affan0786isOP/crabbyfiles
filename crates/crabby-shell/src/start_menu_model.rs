@@ -38,12 +38,14 @@ fn clean_label(label: &str, max: usize) -> Option<String> {
 }
 fn esc(s: &str) -> String {
     s.replace('%', "%25")
+        .replace(',', "%2C")
         .replace('\t', "%09")
         .replace('\n', "%0A")
         .replace('\r', "%0D")
 }
 fn unesc(s: &str) -> String {
-    s.replace("%09", "\t")
+    s.replace("%2C", ",")
+        .replace("%09", "\t")
         .replace("%0A", "\n")
         .replace("%0D", "\r")
         .replace("%25", "%")
@@ -157,6 +159,12 @@ impl StartPins {
 
     pub fn pin(&mut self, app_id: &str, label: &str) -> Result<(), String> {
         let app_id = clean_id(app_id).ok_or("invalid app id")?;
+        // `folder:<id>` is the order namespace for folders; an
+        // app id with that prefix would collide with a folder
+        // cell and become unreachable / unpin both meanings.
+        if app_id.starts_with("folder:") {
+            return Err("app id uses the reserved folder: prefix".into());
+        }
         let label = clean_label(label, 64).ok_or("invalid label")?;
         if self.is_pinned(&app_id) {
             return Err(format!("'{app_id}' is already pinned"));
@@ -1038,5 +1046,21 @@ mod proof3_tests {
         dedup.sort();
         dedup.dedup();
         assert_eq!(ids.len(), dedup.len(), "folder ids must be unique: {ids:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn folder_prefix_and_comma_app_ids_do_not_collide() {
+        let mut s = StartPins::new();
+        assert!(s.pin("folder:f1", "Evil").is_err());
+        s.pin("a,b", "Comma").unwrap();
+        s.pin("other", "Other").unwrap();
+        let back = StartPins::from_text(&s.to_text());
+        assert!(back.is_pinned("a,b"), "{:?}", back.pins());
+        assert_eq!(back.grid().len(), 2);
     }
 }

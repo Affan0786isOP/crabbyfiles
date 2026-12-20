@@ -26,7 +26,13 @@ fn clean_key(key: &str) -> Option<String> {
     ok.then(|| key.to_string())
 }
 fn clean_value(v: &str) -> Option<String> {
-    let ok = v.chars().count() <= 512 && !v.chars().any(|c| c.is_control());
+    // Bidi/zero-width format chars are refused like control
+    // chars: a journaled value is rendered in undo labels,
+    // where they would reorder/hide what undo restores.
+    let ok = v.chars().count() <= 512
+        && !v
+            .chars()
+            .any(|c| c.is_control() || crate::settings_bundle::is_bidi_or_zero_width(c));
     ok.then(|| v.to_string())
 }
 fn esc(s: &str) -> String {
@@ -124,12 +130,22 @@ pub struct KeyDiff {
     pub current: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SettingsJournal {
     entries: Vec<ChangeEntry>,
     /// Entries after this index are the redo tail.
     cursor: usize,
     next_seq: u64,
+}
+
+impl Default for SettingsJournal {
+    fn default() -> Self {
+        // Must agree with `new()`: a derived default had
+        // next_seq 0, so the first change recorded into a
+        // missing/corrupt journal (load_from's default) got
+        // seq 0 and was dropped as hostile on reload.
+        SettingsJournal::new()
+    }
 }
 
 impl SettingsJournal {
@@ -179,10 +195,22 @@ impl SettingsJournal {
         if old == new {
             return Err("no change to record".into());
         }
-        let redacted = is_sensitive_key(&key);
-        self.entries.truncate(self.cursor);
+        // Credentialed URL values are never journaled, even
+        // under a non-sensitive key (proxy URLs): the journal
+        // and its undo labels must not carry the secret.
+        let redacted = is_sensitive_key(&key)
+            || old
+                .as_deref()
+                .is_some_and(crate::settings_bundle::value_has_url_credentials)
+            || new
+                .as_deref()
+                .is_some_and(crate::settings_bundle::value_has_url_credentials);
         let seq = self.next_seq;
-        self.next_seq += 1;
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or("settings journal sequence exhausted")?;
+        self.entries.truncate(self.cursor);
+        self.next_seq = next_seq;
         self.entries.push(ChangeEntry {
             seq,
             at_unix,
@@ -212,9 +240,12 @@ impl SettingsJournal {
         at_unix: i64,
     ) -> Result<u64, String> {
         let key = clean_key(key).ok_or("invalid settings key")?;
-        self.entries.truncate(self.cursor);
         let seq = self.next_seq;
-        self.next_seq += 1;
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or("settings journal sequence exhausted")?;
+        self.entries.truncate(self.cursor);
+        self.next_seq = next_seq;
         self.entries.push(ChangeEntry {
             seq,
             at_unix,
@@ -373,6 +404,14 @@ impl SettingsJournal {
         let mut j = SettingsJournal::new();
         let mut cursor = None;
         for line in text.lines().take(MAX_JOURNAL + 64) {
+            // The cursor line is written last; anything after
+            // it is appended forgery. A second cursor must not
+            // flip applied/undone state, and an entry after
+            // the cursor must not become a redoable change
+            // nobody undid.
+            if cursor.is_some() {
+                break;
+            }
             let p: Vec<&str> = line.split('\t').collect();
             match p.as_slice() {
                 ["entry", seq, at, key, old, new, source, redacted] => {
@@ -398,7 +437,10 @@ impl SettingsJournal {
                                 .map(|e: &ChangeEntry| seq > e.seq)
                                 .unwrap_or(true);
                         let flag_ok = matches!(*redacted, "0" | "1");
-                        let redacted = *redacted == "1" || is_sensitive_key(&key);
+                        let redacted = *redacted == "1"
+                            || is_sensitive_key(&key)
+                            || crate::settings_bundle::value_has_url_credentials(&unesc(old))
+                            || crate::settings_bundle::value_has_url_credentials(&unesc(new));
                         // Outer None = invalid present value;
                         // inner None = genuinely unset (or
                         // withheld for a redacted entry).
@@ -581,7 +623,9 @@ pub fn diff_snapshots(
             if b == c {
                 return None;
             }
-            let redacted = is_sensitive_key(k);
+            let redacted = is_sensitive_key(k)
+                || b.is_some_and(|v| crate::settings_bundle::value_has_url_credentials(v))
+                || c.is_some_and(|v| crate::settings_bundle::value_has_url_credentials(v));
             Some(KeyDiff {
                 key: k.clone(),
                 baseline: if redacted {
@@ -608,7 +652,7 @@ pub fn export_redacted(snapshot: &BTreeMap<String, String>) -> String {
         if clean_key(k).is_none() || clean_value(v).is_none() {
             continue;
         }
-        if is_sensitive_key(k) {
+        if is_sensitive_key(k) || crate::settings_bundle::value_has_url_credentials(v) {
             out.push_str(&format!("{k}={REDACTED}\n"));
         } else {
             out.push_str(&format!("{k}={v}\n"));
@@ -836,5 +880,113 @@ cursor\t2\n";
         }
         assert_eq!(only, before);
         assert!(!only.can_undo_change());
+    }
+
+    #[test]
+    fn proof4_default_journal_first_record_survives_reload() {
+        // load_from returns default for a missing file; the
+        // first change recorded into it must not get seq 0
+        // (which from_text then drops as hostile).
+        let mut j = SettingsJournal::default();
+        let seq = j
+            .record("theme", Some("light"), Some("dark"), ChangeSource::User, 1)
+            .unwrap();
+        assert!(seq > 0);
+        let back = SettingsJournal::from_text(&j.to_text());
+        assert_eq!(back.len(), 1);
+        assert_eq!(back.peek_undo().map(|e| e.key.as_str()), Some("theme"));
+    }
+
+    #[test]
+    fn proof4_seq_exhaustion_never_panics_or_duplicates() {
+        let text = format!(
+            "entry\t{}\t5\ttheme\tlight\tdark\tuser\t0\ncursor\t1\n",
+            u64::MAX - 1
+        );
+        let mut j = SettingsJournal::from_text(&text);
+        // Recording past the seq space is refused, not a
+        // debug panic / release wrap to a duplicate seq.
+        assert!(j
+            .record("accent", None, Some("blue"), ChangeSource::User, 6)
+            .is_err());
+        assert!(j.record_marker("bulk", ChangeSource::Import, 6).is_err());
+        assert_eq!(j.len(), 1);
+    }
+
+    #[test]
+    fn proof4_appended_cursor_or_entry_cannot_flip_undo() {
+        let mut j = SettingsJournal::new();
+        j.record("theme", Some("light"), Some("dark"), ChangeSource::User, 1)
+            .unwrap();
+        j.undo();
+        let mut text = j.to_text();
+        // Appended second cursor must not resurrect the
+        // undone entry as applied (first cursor wins).
+        text.push_str("cursor\t1\n");
+        let back = SettingsJournal::from_text(&text);
+        assert_eq!(back.len(), 0);
+        assert!(back.can_redo_change());
+        // An entry planted after the cursor line must not
+        // become a redoable change nobody undid.
+        let mut text2 = j.to_text();
+        text2.push_str("entry\t99\t2\taccent\t-\tblue\tuser\t0\n");
+        let mut back2 = SettingsJournal::from_text(&text2);
+        assert_eq!(
+            back2.redo(),
+            Some(("theme".into(), Some("dark".into()))),
+            "only the genuinely undone entry redoes"
+        );
+        assert_eq!(back2.redo(), None);
+    }
+
+    #[test]
+    fn proof4_bidi_values_refused() {
+        let mut j = SettingsJournal::new();
+        assert!(j
+            .record(
+                "theme",
+                Some("light"),
+                Some("dark\u{202e}evil"),
+                ChangeSource::User,
+                1
+            )
+            .is_err());
+        let text = "entry\t1\t5\ttheme\tlight\tdark\u{202e}evil\tuser\t0\ncursor\t1\n";
+        assert_eq!(SettingsJournal::from_text(text).len(), 0);
+    }
+
+    #[test]
+    fn proof4_url_credential_values_never_journaled_or_exported() {
+        let mut j = SettingsJournal::new();
+        j.record(
+            "network.proxy",
+            Some("http://user:oldpass@host"),
+            Some("http://user:newpass@host"),
+            ChangeSource::User,
+            1,
+        )
+        .unwrap();
+        let text = j.to_text();
+        assert!(
+            !text.contains("oldpass") && !text.contains("newpass"),
+            "{text}"
+        );
+        assert!(j.entries()[0].redacted);
+        assert_eq!(j.undo(), None);
+        // A planted journal line carrying credentials is
+        // re-redacted on load.
+        let planted =
+            "entry\t1\t5\tnetwork.proxy\thttp://user:pass@host\tdirect\tuser\t0\ncursor\t1\n";
+        let loaded = SettingsJournal::from_text(planted);
+        assert!(loaded.entries()[0].redacted);
+        assert_eq!(loaded.entries()[0].old_value, None);
+        // Snapshot diff/export redact credentialed values too.
+        let snap: BTreeMap<String, String> =
+            [("network.proxy".into(), "http://user:pass@host".into())]
+                .into_iter()
+                .collect();
+        assert!(!export_redacted(&snap).contains("pass@host"));
+        let diff = diff_snapshots(&BTreeMap::new(), &snap);
+        assert_eq!(diff[0].current.as_deref(), Some(REDACTED));
     }
 }

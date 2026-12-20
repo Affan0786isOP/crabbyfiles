@@ -648,6 +648,21 @@ impl App {
                     }
                 }
                 GreetdStep::Authenticated => {
+                    // Re-check family limits with a fresh
+                    // timestamp before starting the session:
+                    // the PAM prompt may have stayed open
+                    // across a bedtime/screen-time boundary
+                    // that began after the pre-auth check.
+                    if let Some(reason) =
+                        self.controller.greetd_blocked_reason(self.time.now_unix())
+                    {
+                        self.cancel_greetd("family limits at session start");
+                        self.controller.entry_clear();
+                        self.prompt = None;
+                        self.status = format!("Family limits: {reason}");
+                        self.controller.announcement = reason.into();
+                        return;
+                    }
                     let username = self
                         .controller
                         .current_user()
