@@ -1225,14 +1225,17 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("snapshot needs exactly one id"));
                     }
-                    m.snapshot_id = unescape(parts[1])
+                    m.snapshot_id =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?
                 }
                 "job" => {
                     if !(2..=3).contains(&parts.len()) {
                         return Err(bad("job needs id and optional name"));
                     }
-                    m.job_id = unescape(parts[1]);
-                    m.job_name = unescape(parts.get(2).copied().unwrap_or(""));
+                    m.job_id =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                    m.job_name = unescape(parts.get(2).copied().unwrap_or(""))
+                        .ok_or_else(|| bad("non-canonical percent escape"))?;
                 }
                 "created" => {
                     if parts.len() != 2 {
@@ -1247,7 +1250,8 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("parent needs exactly one id"));
                     }
-                    let v = unescape(parts[1]);
+                    let v =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     m.parent_id = if v == "-" { None } else { Some(v) };
                 }
                 "parent-manifest-sha256" => {
@@ -1264,13 +1268,16 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("source needs exactly one path"));
                     }
-                    m.sources.push(unescape(parts[1]))
+                    m.sources.push(
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?,
+                    )
                 }
                 "empty-dir" => {
                     if parts.len() != 2 {
                         return Err(bad("empty-dir needs exactly one rel path"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     if !seen_empty_dirs.insert(rel_path.clone()) {
                         return Err(bad(&format!("duplicate empty-dir record {rel_path:?}")));
@@ -1281,7 +1288,8 @@ impl SnapshotManifest {
                     if parts.len() != 5 {
                         return Err(bad("symlink needs rel, kind, stored, target"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     let target_kind = LinkTargetKind::from_code(parts[2])
                         .ok_or_else(|| bad("symlink kind is not file/dir/unknown"))?;
@@ -1290,7 +1298,8 @@ impl SnapshotManifest {
                         "0" => false,
                         _ => return Err(bad("symlink stored flag is not 0/1")),
                     };
-                    let target = unescape(parts[4]);
+                    let target =
+                        unescape(parts[4]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     if target.is_empty()
                         || target.len() > MAX_LINK_TARGET_LEN
                         || target.contains('\0')
@@ -1311,7 +1320,8 @@ impl SnapshotManifest {
                     if parts.len() != 4 {
                         return Err(bad("dir needs rel, mtime, mode"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     let modified_unix: u64 = parts[2].parse().map_err(|_| bad("bad dir mtime"))?;
                     // Strict octal like `mode` records, or `-`
@@ -1345,7 +1355,8 @@ impl SnapshotManifest {
                     if parts.len() != 5 {
                         return Err(bad("file needs rel, size, mtime, sha256"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     if !is_sha256_hex(parts[4]) {
                         return Err(bad("sha256 is not 64 hex digits"));
@@ -1367,7 +1378,8 @@ impl SnapshotManifest {
                     if parts.len() != 5 {
                         return Err(bad("chunk needs rel, index, sha256, len"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     if !is_sha256_hex(parts[3]) {
                         return Err(bad("chunk sha256 is not 64 hex digits"));
@@ -1395,7 +1407,8 @@ impl SnapshotManifest {
                     if parts.len() != 3 {
                         return Err(bad("mode needs rel and octal mode"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
                     // Strict octal, no sign/prefix, within the
                     // recorded range: anything else is splicing.
@@ -1419,9 +1432,11 @@ impl SnapshotManifest {
                     if parts.len() != 3 {
                         return Err(bad("hardlink needs rel and primary rel"));
                     }
-                    let rel_path = unescape(parts[1]);
+                    let rel_path =
+                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
-                    let primary = unescape(parts[2]);
+                    let primary =
+                        unescape(parts[2]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&primary)?;
                     if !seen_hardlinks.insert(rel_path.clone()) {
                         return Err(bad(&format!("duplicate hardlink record {rel_path:?}")));
@@ -1773,29 +1788,27 @@ fn escape(s: &str) -> String {
     out
 }
 
-fn unescape(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        // Both escape bytes must be ASCII hex before slicing:
-        // `%a` + a multi-byte char otherwise slices across a
-        // char boundary and panics on a hostile manifest.
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-        {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
+fn unescape(s: &str) -> Option<String> {
+    // Strict inverse of escape(): only %25/%09/%0A/%0D decode.
+    // Any other %XX (%2F separator, %2e dot, %00, lowercase
+    // spellings) is a forged second spelling of a manifest
+    // path/identity the writer never emits; refuse the record
+    // instead of silently rewriting it.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        out.push(match rest[idx..].get(..3)? {
+            "%25" => '%',
+            "%09" => '\t',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => return None,
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out.push_str(rest);
+    Some(out)
 }
 
 // ---------------------------------------------------------------- hashing / scan
@@ -2587,12 +2600,12 @@ impl HistoryEntry {
         }
         Some(Self {
             unix: p[0].parse().ok()?,
-            job_id: unescape(p[1]),
+            job_id: unescape(p[1])?,
             event: HistoryEvent::from_code(p[2])?,
-            snapshot_id: unescape(p[3]),
+            snapshot_id: unescape(p[3])?,
             files: p[4].parse().ok()?,
             bytes: p[5].parse().ok()?,
-            message: unescape(p[6]),
+            message: unescape(p[6])?,
         })
     }
 }
@@ -8020,10 +8033,10 @@ mod tests {
         assert!(SnapshotManifest::from_text(&evil).is_err());
         // A '%' followed by one ASCII byte and a multi-byte char
         // must not slice across the char boundary (panic on a
-        // hostile manifest); the escape is simply not valid hex.
+        // hostile manifest); proof31: it is also a non-canonical
+        // escape, so the manifest is refused, not preserved.
         let hostile = m.to_text().replace("My%09Documents %25100", "%a\u{e9}");
-        let parsed = SnapshotManifest::from_text(&hostile).unwrap();
-        assert_eq!(parsed.job_name, "%a\u{e9}");
+        assert!(SnapshotManifest::from_text(&hostile).is_err());
     }
 
     #[test]
@@ -10628,6 +10641,27 @@ mod hardlink_tests {
         assert_eq!(
             crate::compare::estimate_plan(&plan, Vec::new()).bytes_to_write,
             u64::MAX
+        );
+    }
+    #[test]
+    fn proof31_manifest_noncanonical_percent_escapes_refused() {
+        // escape() only emits %25/%09/%0A/%0D; %2F/%2e spellings
+        // forge path separators/dots the writer never emits.
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJ\ncreated\t1\nparent\t-\nsource\t/src\n";
+        let hash = "ab".repeat(32);
+        for bad in [
+            format!("{base}file\ta%2Fb.txt\t1\t0\t{hash}\n"),
+            format!("{base}file\t%2e%2e/escape.txt\t1\t0\t{hash}\n"),
+            format!("{base}empty-dir\ta%00b\n"),
+            "crabby-backup-manifest\t1\nsnapshot\ts%31\njob\tj\tJ\ncreated\t1\nparent\t-\n"
+                .to_string(),
+        ] {
+            assert!(SnapshotManifest::from_text(&bad).is_err(), "{bad:?}");
+        }
+        let ok = format!("{base}file\ta%25b.txt\t1\t0\t{hash}\n");
+        assert_eq!(
+            SnapshotManifest::from_text(&ok).unwrap().files[0].rel_path,
+            "a%b.txt"
         );
     }
 }

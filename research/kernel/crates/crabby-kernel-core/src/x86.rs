@@ -346,6 +346,14 @@ pub struct PageFaultError {
     pub user: bool,
     pub reserved_write: bool,
     pub instruction_fetch: bool,
+    /// Bit 5: protection-key violation.
+    pub protection_key: bool,
+    /// Bit 6: shadow-stack access.
+    pub shadow_stack: bool,
+    /// Bit 7: HLAT paging.
+    pub hlat: bool,
+    /// Bit 15: SGX violation.
+    pub sgx: bool,
 }
 
 pub fn decode_page_fault_error(code: u64) -> PageFaultError {
@@ -355,6 +363,10 @@ pub fn decode_page_fault_error(code: u64) -> PageFaultError {
         user: code & 4 != 0,
         reserved_write: code & 8 != 0,
         instruction_fetch: code & 16 != 0,
+        protection_key: code & (1 << 5) != 0,
+        shadow_stack: code & (1 << 6) != 0,
+        hlat: code & (1 << 7) != 0,
+        sgx: code & (1 << 15) != 0,
     }
 }
 
@@ -605,5 +617,17 @@ mod proof10_tests {
         let mut g = good;
         g.reserved = 1;
         assert!(!g.is_present(), "reserved dword");
+    }
+}
+
+#[cfg(test)]
+mod proof30b_tests {
+    use super::*;
+    #[test]
+    fn proof30b_page_fault_error_high_bits_decoded() {
+        let e = decode_page_fault_error((1 << 5) | (1 << 6) | (1 << 7) | (1 << 15));
+        assert!(e.protection_key && e.shadow_stack && e.hlat && e.sgx);
+        let e = decode_page_fault_error(0);
+        assert!(!e.protection_key && !e.shadow_stack && !e.hlat && !e.sgx);
     }
 }
