@@ -7,6 +7,14 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Store version-range edge corpus (#772)
+- `version_range` tests pin 52 match and 66 error cases (prerelease
+  ordering, `^`/`~`/wildcards, overflow, whitespace, non-ASCII), assert
+  that a match-everything range needs an explicit spelling, and sample
+  `Version` ordering for total-order laws.
+- Fix: `VersionRange::parse` refuses non-ASCII input; Unicode whitespace
+  was trimmed or split on, so `"\u{3000}*"` silently became `*`.
+
 ### Explorer file-operations safety (2026-12-20, chief lane1)
 - Parallel copy/move now routes files through the partial-file +
   rename-over path (never writes through a destination symlink,
