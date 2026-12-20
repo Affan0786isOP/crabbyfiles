@@ -155,6 +155,21 @@ impl Default for CoveragePolicy {
     }
 }
 
+/// Canonical policy number: digits only, no sign, no leading
+/// zeros. `+5`/`05` parse in Rust but are not spellings the
+/// policy writers emit; accepting them lets a spliced file
+/// smuggle values past a reader that compares text.
+fn parse_policy_u64(v: &str) -> Option<u64> {
+    if v.is_empty()
+        || v.len() > 20
+        || !v.bytes().all(|b| b.is_ascii_digit())
+        || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 impl CoveragePolicy {
     pub fn validate(&self) -> Result<(), String> {
         if self.rpo_secs == 0 {
@@ -216,7 +231,8 @@ impl CoveragePolicy {
                 return Err(format!("duplicate coverage policy key {key:?}"));
             }
             let num = |v: &str| -> Result<u64, String> {
-                v.parse::<u64>()
+                parse_policy_u64(v)
+                    .ok_or(())
                     .map_err(|_| format!("bad number for {key}: {v:?}"))
             };
             match key {
@@ -241,6 +257,11 @@ impl CoveragePolicy {
                 }
                 _ => return Err(format!("unknown coverage policy key {key:?}")),
             }
+        }
+        if seen.is_empty() {
+            // An empty/comment-only file is a truncated policy,
+            // not a request for defaults.
+            return Err("empty coverage policy text".into());
         }
         p.validate()?;
         Ok(p)
@@ -948,5 +969,13 @@ mod tests {
             .map(|i| pt(&format!("p{i}"), 1))
             .collect();
         assert!(plan_coverage(&many, &CoveragePolicy::default(), 100).is_err());
+    }
+    #[test]
+    fn proof16_policy_empty_and_noncanonical_numbers_refused() {
+        assert!(CoveragePolicy::from_text("").is_err());
+        assert!(CoveragePolicy::from_text("# only a comment\n").is_err());
+        assert!(CoveragePolicy::from_text("rpo_secs=+3600\n").is_err());
+        assert!(CoveragePolicy::from_text("rpo_secs=03600\n").is_err());
+        assert!(CoveragePolicy::from_text("rpo_secs=3600\n").is_ok());
     }
 }

@@ -2268,6 +2268,16 @@ fn write_ics_method(
                     emitted.push(definition.tzid.as_str());
                     out.push_str(&write_vtimezone(definition));
                 }
+            } else if zone.kind == TzKind::NamedResolved && zone.id != "UTC" {
+                // Leap-29: Crabby-created named-zone events
+                // carry a generated VTIMEZONE so strict
+                // importers never guess the DST rules.
+                if !emitted.contains(&zone.id.as_str()) {
+                    if let Some(definition) = crate::tz_generate::generate_vtimezone(&zone.id) {
+                        emitted.push(zone.id.as_str());
+                        out.push_str(&write_vtimezone(&definition));
+                    }
+                }
             }
         }
     }

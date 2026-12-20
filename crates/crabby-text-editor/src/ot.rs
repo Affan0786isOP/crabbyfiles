@@ -100,7 +100,18 @@ impl OpBuilder {
         if c.is_empty() || self.error.is_some() {
             return;
         }
-        if self.components.len() > MAX_COMPONENTS {
+        // Refuse at the cap, not past it: `> MAX` here let
+        // the builder emit MAX+1 components, an operation
+        // `build` returned Ok but `validate`/`apply` then
+        // rejected (false-ready). Merging into the last
+        // component needs no new slot, so allow that.
+        let merges = matches!(
+            (self.components.last(), &c),
+            (Some(Component::Retain(_)), Component::Retain(_))
+                | (Some(Component::Delete(_)), Component::Delete(_))
+                | (Some(Component::Insert(_)), Component::Insert(_))
+        );
+        if self.components.len() >= MAX_COMPONENTS && !merges {
             self.fail("too many components");
             return;
         }
@@ -311,9 +322,10 @@ impl Operation {
         for c in &self.components {
             match c {
                 Component::Retain(n) => {
-                    for ch in chars.iter().skip(pos).take(*n) {
-                        out.push(*ch);
-                    }
+                    // Slice, never skip(pos): skip re-walks
+                    // from 0 per component, quadratic in
+                    // components x document length.
+                    out.extend(chars[pos..pos + n].iter());
                     pos += n;
                 }
                 Component::Insert(t) => out.push_str(t),
@@ -339,7 +351,7 @@ impl Operation {
                     b.delete(t.chars().count());
                 }
                 Component::Delete(n) => {
-                    let restored: String = chars.iter().skip(pos).take(*n).collect();
+                    let restored: String = chars[pos..pos + n].iter().collect();
                     b.insert(&restored);
                     pos += n;
                 }
@@ -388,8 +400,8 @@ impl Operation {
                         (Component::Retain(_), Component::Delete(_)) => {
                             out.delete(n);
                         }
-                        (Component::Insert(t), Component::Retain(_)) => {
-                            let part: String = t.chars().skip(a.offset).take(n).collect();
+                        (Component::Insert(_), Component::Retain(_)) => {
+                            let part = a.peek_text(n);
                             out.insert(&part);
                         }
                         (Component::Insert(_), Component::Delete(_)) => {
@@ -407,18 +419,29 @@ impl Operation {
 }
 
 /// Cursor over components with an intra-component char offset.
+///
+/// Char lengths are cached up front and the insert byte
+/// offset advances monotonically: recounting an insert's
+/// chars (`char_len`) and `chars().skip(offset)` on every
+/// step made compose/transform quadratic when one large
+/// insert met many small components on the other side.
 struct Cursor<'a> {
     comps: &'a [Component],
+    char_lens: Vec<usize>,
     idx: usize,
     offset: usize,
+    /// Byte offset of `offset` inside an Insert component.
+    byte_offset: usize,
 }
 
 impl<'a> Cursor<'a> {
     fn new(comps: &'a [Component]) -> Cursor<'a> {
         Cursor {
+            char_lens: comps.iter().map(|c| c.char_len()).collect(),
             comps,
             idx: 0,
             offset: 0,
+            byte_offset: 0,
         }
     }
     fn peek(&self) -> Option<&'a Component> {
@@ -426,8 +449,9 @@ impl<'a> Cursor<'a> {
     }
     /// Remaining chars in the current component.
     fn take_len(&self) -> usize {
-        self.peek()
-            .map(|c| c.char_len().saturating_sub(self.offset))
+        self.char_lens
+            .get(self.idx)
+            .map(|len| len.saturating_sub(self.offset))
             .unwrap_or(0)
     }
     fn advance(&mut self, mut n: usize) {
@@ -436,19 +460,40 @@ impl<'a> Cursor<'a> {
             if remaining == 0 {
                 break;
             }
-            if n < remaining {
-                self.offset += n;
-                n = 0;
-            } else {
-                n -= remaining;
+            let step = n.min(remaining);
+            if let Some(Component::Insert(t)) = self.peek() {
+                // Walk only the chars being consumed; each
+                // insert char is visited once per cursor.
+                for ch in t[self.byte_offset..].chars().take(step) {
+                    self.byte_offset += ch.len_utf8();
+                }
+            }
+            self.offset += step;
+            n -= step;
+            if self.offset >= self.char_lens[self.idx] {
                 self.idx += 1;
                 self.offset = 0;
+                self.byte_offset = 0;
             }
         }
     }
     fn remaining_text(&self) -> String {
         match self.peek() {
-            Some(Component::Insert(t)) => t.chars().skip(self.offset).collect(),
+            Some(Component::Insert(t)) => t[self.byte_offset..].to_string(),
+            _ => String::new(),
+        }
+    }
+    /// The next `n` chars of the current Insert component
+    /// without consuming them.
+    fn peek_text(&self, n: usize) -> String {
+        match self.peek() {
+            Some(Component::Insert(t)) => {
+                let rest = &t[self.byte_offset..];
+                match rest.char_indices().nth(n) {
+                    Some((end, _)) => rest[..end].to_string(),
+                    None => rest.to_string(),
+                }
+            }
             _ => String::new(),
         }
     }

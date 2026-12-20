@@ -54,6 +54,27 @@ pub struct ActionInfo {
     pub reason: String,
 }
 
+/// Audit entries retained; older entries are dropped so a
+/// caller looping refused launches cannot grow memory without
+/// bound. The most recent attempts are always kept.
+pub const MAX_AUDIT_ENTRIES: usize = 512;
+
+fn clean_detail(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .take(512)
+        .collect()
+}
+
 pub struct AgentApi {
     pub registry: Registry,
     pub permissions: AgentPermissions,
@@ -70,10 +91,13 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
-            detail,
+            detail: clean_detail(&detail),
             ok,
             undo_note: undo.to_string(),
         });
@@ -129,10 +153,17 @@ impl AgentApi {
         };
         let launch_reason = if !self.permissions.can_launch {
             "permission denied: agent may not launch apps".to_string()
-        } else if self.permissions.require_confirmation {
-            "allowed with explicit confirmation".to_string()
         } else {
-            "allowed".to_string()
+            let scope = if self.permissions.can_launch_discovered {
+                "suite and discovered apps"
+            } else {
+                "suite apps only"
+            };
+            if self.permissions.require_confirmation {
+                format!("allowed with explicit confirmation ({scope})")
+            } else {
+                format!("allowed ({scope})")
+            }
         };
         let pin_reason = if !self.permissions.can_pin {
             "permission denied: agent may not change pins".to_string()
@@ -218,7 +249,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err(format!("no app with id {app_id}"));
+            return Err(format!("no app with id {}", clean_detail(app_id)));
         };
         if app.source != AppSource::Suite && !self.permissions.can_launch_discovered {
             self.log(
@@ -290,7 +321,7 @@ impl AgentApi {
                 false,
                 "no state changed",
             );
-            return Err(format!("no app with id {app_id}"));
+            return Err(format!("no app with id {}", clean_detail(app_id)));
         }
         let before = self.registry.is_pinned(app_id);
         if before != pinned {
@@ -366,5 +397,42 @@ mod tests {
         // Action catalogue reflects permissions.
         let actions = api.actions();
         assert!(actions.iter().find(|a| a.name == "launch").unwrap().allowed);
+    }
+}
+
+#[cfg(test)]
+mod proof61_tests {
+    use super::*;
+
+    #[test]
+    fn proof61_audit_bounded_sanitized_and_action_reasons_honest() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_launch: true,
+            can_launch_discovered: false,
+            can_pin: false,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(Registry::with_suite(), perms);
+        let launch = api
+            .actions()
+            .into_iter()
+            .find(|a| a.name == "launch")
+            .unwrap();
+        assert!(launch.allowed);
+        assert!(
+            launch.reason.to_lowercase().contains("suite"),
+            "{}",
+            launch.reason
+        );
+        for i in 0..600 {
+            let _ = api.launch(&format!("missing:{i}"), &[], true, 100);
+        }
+        assert!(api.audit().len() <= 512, "{}", api.audit().len());
+        assert!(api.audit().last().unwrap().detail.contains("missing:599"));
+        let _ = api.launch("x\nFAKE\u{202e}line", &[], true, 100);
+        let detail = &api.audit().last().unwrap().detail;
+        assert!(!detail.contains('\n'), "{detail:?}");
+        assert!(!detail.contains('\u{202e}'), "{detail:?}");
     }
 }

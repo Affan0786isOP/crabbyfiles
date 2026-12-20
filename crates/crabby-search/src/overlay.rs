@@ -31,11 +31,7 @@ pub fn sanitize_query_text(raw: &str) -> String {
     raw.chars()
         .filter_map(|c| match c {
             '\t' => Some(' '),
-            c if c.is_control()
-                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}') =>
-            {
-                None
-            }
+            c if c.is_control() || crate::model::is_format_char(c) => None,
             c => Some(c),
         })
         .take(MAX_SEARCH_QUERY_CHARS)
@@ -464,11 +460,12 @@ impl RecentQueries {
             if line.chars().count() > MAX_SEARCH_QUERY_CHARS * 3 {
                 continue;
             }
-            let raw = line
-                .replace("%0A", "\n")
-                .replace("%0D", "\r")
-                .replace("%09", "\t")
-                .replace("%25", "%");
+            // Only the escapes `serialize` emits, decoded in
+            // one pass: a foreign %XX is corruption, and a
+            // decoded '%' never starts a second escape.
+            let Some(raw) = strict_percent_unescape(line) else {
+                continue;
+            };
             let q = sanitize_query_text(&raw);
             let q = q.trim();
             if !q.is_empty() && !out.queries.iter().any(|e| e.eq_ignore_ascii_case(q)) {
@@ -477,6 +474,25 @@ impl RecentQueries {
         }
         out
     }
+}
+
+fn strict_percent_unescape(line: &str) -> Option<String> {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match (chars.next()?, chars.next()?) {
+                ('2', '5') => out.push('%'),
+                ('0', '9') => out.push('\t'),
+                ('0', 'A') => out.push('\n'),
+                ('0', 'D') => out.push('\r'),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -596,5 +612,18 @@ mod tests {
         assert_eq!(back.list(), &["same".to_string()]);
         let msg = empty_state_message(&"z".repeat(5_000), 0, &ProviderHealth::default()).unwrap();
         assert!(msg.chars().count() < 120, "{msg}");
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_recents_strict_escapes_and_format_sanitize() {
+        let text =
+            "crabby-search-queries\t1\ngood%25query\nbad%0aescape\nforeign%2Fescape\ntrailing%\n";
+        let back = RecentQueries::deserialize(text);
+        assert_eq!(back.list(), &["good%query".to_string()]);
+        assert_eq!(sanitize_query_text("a\u{2061}b\u{fff9}c\u{3164}d"), "abcd");
     }
 }

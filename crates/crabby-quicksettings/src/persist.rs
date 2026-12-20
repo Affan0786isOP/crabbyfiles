@@ -54,20 +54,49 @@ fn esc_tray_id(s: &str) -> String {
 }
 
 fn unesc_tray_id(s: &str) -> Option<String> {
+    // Strict inverse of esc_tray_id: only uppercase %XX escapes
+    // of a character esc() would escape (`%`, whitespace,
+    // control) decode. A foreign escape (%41, %C3%A9, lowercase
+    // %2f) must not launder into a service/path identity the
+    // writer never recorded.
     let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut escaped: Vec<bool> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = s.get(i + 1..i + 3)?;
+            if !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+            {
+                return None;
+            }
             out.push(u8::from_str_radix(hex, 16).ok()?);
+            escaped.push(true);
             i += 3;
         } else {
             out.push(bytes[i]);
+            escaped.push(false);
             i += 1;
         }
     }
-    String::from_utf8(out).ok()
+    let text = String::from_utf8(out).ok()?;
+    let mut byte_idx = 0;
+    for c in text.chars() {
+        let n = c.len_utf8();
+        let esc_flags = &escaped[byte_idx..byte_idx + n];
+        let escapable = c == '%' || c.is_whitespace() || c.is_control();
+        if esc_flags.iter().all(|e| *e) {
+            if !escapable {
+                return None;
+            }
+        } else if esc_flags.iter().any(|e| *e) || escapable {
+            return None;
+        }
+        byte_idx += n;
+    }
+    Some(text)
 }
 
 fn clean_tray_pin(service: &str, path: &str) -> Option<(String, String)> {
@@ -76,10 +105,7 @@ fn clean_tray_pin(service: &str, path: &str) -> Option<(String, String)> {
             && v.chars().take(MAX_TRAY_ID_CHARS + 1).count() <= MAX_TRAY_ID_CHARS
             && !v.chars().any(|c| {
                 c.is_control()
-                    || matches!(
-                        c,
-                        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                    )
+                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}' | '\u{fff9}'..='\u{fffc}' | '\u{feff}')
             })
     };
     (ok(service) && ok(path) && path.starts_with('/'))
@@ -151,6 +177,19 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
     out
 }
 
+/// Canonical decimal as `serialize` writes it.
+fn canon_i64(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 fn parse_on_off(s: Option<&str>) -> Option<bool> {
     match s {
         Some("on") | Some("true") | Some("1") => Some(true),
@@ -198,11 +237,16 @@ pub fn deserialize_with_tray_pins(
     let mut repairs = Vec::new();
     let mut saw_header = false;
     let mut seen: Vec<String> = Vec::new();
-    let mut note_duplicate = |key: &str, repairs: &mut Vec<String>| {
+    // First value wins: an appended duplicate record must
+    // not override the value the store first declared (the
+    // repair note still surfaces the corruption).
+    let mut is_duplicate = |key: &str, repairs: &mut Vec<String>| -> bool {
         if seen.iter().any(|k| k == key) {
-            repairs.push(format!("duplicate {key} record; last value wins"));
+            repairs.push(format!("duplicate {key} record ignored; first value wins"));
+            true
         } else {
             seen.push(key.to_string());
+            false
         }
     };
     for (lineno, raw) in text.lines().enumerate() {
@@ -255,6 +299,12 @@ pub fn deserialize_with_tray_pins(
                         ));
                     }
                 }
+                if parts.len() > 2 {
+                    repairs.push(format!(
+                        "line {}: extra fields after store header ignored",
+                        lineno + 1
+                    ));
+                }
                 saw_header = true;
             }
             _ if !saw_header => {
@@ -267,8 +317,9 @@ pub fn deserialize_with_tray_pins(
                     parse_on_off(parts.get(2).copied()),
                 ) {
                     (Some(t), Some(on)) => {
-                        note_duplicate(&format!("toggle {}", t.id()), &mut repairs);
-                        state.set_persisted_toggle(t, on);
+                        if !is_duplicate(&format!("toggle {}", t.id()), &mut repairs) {
+                            state.set_persisted_toggle(t, on);
+                        }
                     }
                     _ => repairs.push(format!(
                         "line {}: malformed toggle record ignored",
@@ -280,10 +331,12 @@ pub fn deserialize_with_tray_pins(
                 trailing_note(3, &mut repairs);
                 match (
                     parts.get(1).and_then(|id| Slider::from_id(id)),
-                    parts.get(2).and_then(|v| v.parse::<i64>().ok()),
+                    parts.get(2).and_then(|v| canon_i64(v)),
                 ) {
                     (Some(s), Some(v)) => {
-                        note_duplicate(&format!("slider {}", s.id()), &mut repairs);
+                        if is_duplicate(&format!("slider {}", s.id()), &mut repairs) {
+                            continue;
+                        }
                         let clamped = s.clamp(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
                         if clamped as i64 != v {
                             repairs.push(format!(
@@ -305,8 +358,9 @@ pub fn deserialize_with_tray_pins(
                 trailing_note(2, &mut repairs);
                 match parse_on_off(parts.get(1).copied()) {
                     Some(m) => {
-                        note_duplicate("muted", &mut repairs);
-                        state.muted = m;
+                        if !is_duplicate("muted", &mut repairs) {
+                            state.muted = m;
+                        }
                     }
                     None => repairs.push(format!(
                         "line {}: malformed muted record ignored",
@@ -318,8 +372,9 @@ pub fn deserialize_with_tray_pins(
                 trailing_note(2, &mut repairs);
                 match parts.get(1).and_then(|id| PowerProfile::from_id(id)) {
                     Some(p) => {
-                        note_duplicate("profile", &mut repairs);
-                        state.power_profile = p;
+                        if !is_duplicate("profile", &mut repairs) {
+                            state.power_profile = p;
+                        }
                     }
                     None => repairs.push(format!(
                         "line {}: unknown power profile ignored",
@@ -334,8 +389,9 @@ pub fn deserialize_with_tray_pins(
                     parse_on_off(parts.get(2).copied()),
                 ) {
                     (Some(w), Some(b)) => {
-                        note_duplicate("saved-radios", &mut repairs);
-                        state.set_saved_radios(Some((w, b)));
+                        if !is_duplicate("saved-radios", &mut repairs) {
+                            state.set_saved_radios(Some((w, b)));
+                        }
                     }
                     _ => repairs.push(format!(
                         "line {}: malformed saved-radios record ignored",
@@ -365,11 +421,12 @@ pub fn deserialize_with_tray_pins(
                 match (target, parsed) {
                     (Some(id), Some(schedule)) => {
                         trailing_note(if schedule.is_some() { 4 } else { 3 }, &mut repairs);
-                        note_duplicate(&format!("schedule {id}"), &mut repairs);
-                        if id == "night-light" {
-                            state.night_schedule = schedule;
-                        } else {
-                            state.dnd_schedule = schedule;
+                        if !is_duplicate(&format!("schedule {id}"), &mut repairs) {
+                            if id == "night-light" {
+                                state.night_schedule = schedule;
+                            } else {
+                                state.dnd_schedule = schedule;
+                            }
                         }
                     }
                     _ => repairs.push(format!(
@@ -780,7 +837,10 @@ toggle dnd on extra fields here
 future-thing xyz
 ";
         let (state, repairs) = deserialize(text).unwrap();
-        assert!(state.wifi, "last duplicate wins");
+        assert!(
+            !state.wifi,
+            "first duplicate wins; appended record cannot override"
+        );
         assert_eq!(state.volume, 100, "huge slider clamps, not wraps");
         assert!(state.dnd, "valid record with trailing junk still applies");
         assert_eq!(state.night_schedule, None);
@@ -895,6 +955,24 @@ future-thing xyz
     }
 
     #[test]
+    fn proof41_tray_strict_escapes_slider_canonical_header_fields() {
+        let (_s, repairs, pins) = deserialize_with_tray_pins(
+            "crabby-quicksettings 1 junk\nslider brightness +72\nslider volume 072\n\
+             tray-pin %41pp /x\ntray-pin svc %2fetc\ntray-pin caf%C3%A9 /x\n\
+             tray-pin a\u{200b}b /x\ntray-pin a%20b /ok\n",
+        )
+        .unwrap();
+        assert_eq!(pins, vec![("a b".to_string(), "/ok".to_string())]);
+        let (state, repairs2) =
+            deserialize("crabby-quicksettings 1\nslider brightness +72\nslider volume 072\n")
+                .unwrap();
+        assert_eq!(state.brightness, 70);
+        assert_eq!(state.volume, 45);
+        assert!(repairs2.len() >= 2, "{repairs2:?}");
+        assert!(!repairs.is_empty(), "header trailing fields noted");
+    }
+
+    #[test]
     fn default_store_path_absolute_bases_only() {
         assert_eq!(
             default_store_path_from(
@@ -946,6 +1024,7 @@ future-thing xyz
         assert!(repairs.len() <= 64, "{}", repairs.len());
     }
 
+    #[cfg(unix)]
     #[test]
     fn guarded_load_and_save_symlink_fifo_oversize_and_mode() {
         use std::os::unix::fs::PermissionsExt;
@@ -996,5 +1075,19 @@ future-thing xyz
         drop(f);
         assert!(load_state(&big).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn duplicate_records_first_value_wins() {
+        let text = "crabby-quicksettings 1\ntoggle wifi on\ntoggle wifi off\nslider volume 30\nslider volume 90\nmuted on\nmuted off\n";
+        let (state, repairs) = deserialize(text).unwrap();
+        assert!(state.wifi, "first toggle stands");
+        assert_eq!(state.volume, 30, "first slider stands");
+        assert!(state.muted, "first muted stands");
+        assert!(repairs.iter().any(|r| r.contains("duplicate")));
     }
 }
