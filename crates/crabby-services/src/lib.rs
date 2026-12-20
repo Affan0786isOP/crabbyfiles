@@ -432,6 +432,10 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
         if !seen.insert(key) {
             continue;
         }
+        // Numeric fields are judged on the raw value: systemctl
+        // prints `MainPID=123` unpadded, so `MainPID= 123` is
+        // garbled evidence, not a pid. Text fields keep the trim.
+        let raw_value = value;
         let value = value.trim();
         let clean = |cap: usize| bundle::sanitize_text(value, cap);
         let deps = |value: &str| -> Vec<String> {
@@ -453,21 +457,21 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
             "SubState" => d.sub_state = clean(64),
             "UnitFileState" => d.unit_file_state = clean(64),
             "MainPID" => {
-                d.main_pid = parse_canonical_u64(value)
+                d.main_pid = parse_canonical_u64(raw_value)
                     .and_then(|p| u32::try_from(p).ok())
                     .filter(|p| *p != 0 && *p <= i32::MAX as u32)
             }
             "FragmentPath" => d.fragment_path = clean(1024),
             "User" => d.user = clean(64),
             "Result" => d.result = clean(64),
-            "NRestarts" => d.n_restarts = parse_canonical_u64(value),
+            "NRestarts" => d.n_restarts = parse_canonical_u64(raw_value),
             // systemd prints UINT64_MAX when cgroup accounting is
             // unset; that sentinel is not a memory/task figure.
             "MemoryCurrent" => {
-                d.memory_current = parse_canonical_u64(value).filter(|v| *v != u64::MAX)
+                d.memory_current = parse_canonical_u64(raw_value).filter(|v| *v != u64::MAX)
             }
             "TasksCurrent" => {
-                d.tasks_current = parse_canonical_u64(value).filter(|v| *v != u64::MAX)
+                d.tasks_current = parse_canonical_u64(raw_value).filter(|v| *v != u64::MAX)
             }
             "ActiveEnterTimestamp" => d.active_since = clean(128),
             "ExecStart" => d.exec_start = parse_exec_start(value),
@@ -3143,5 +3147,29 @@ mod proof81_tests {
         assert_eq!(files.get("short.service"), Some(&Startup::Disabled));
         assert!(!files.contains_key("junk.service"), "{files:?}");
         assert!(!files.contains_key("badpreset.service"), "{files:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof117_tests {
+    use super::*;
+
+    #[test]
+    fn proof117_systemctl_show_numeric_fields_unpadded() {
+        // systemctl prints `MainPID=123` with no padding; a padded
+        // numeric value is garbled evidence, not a pid/figure.
+        assert_eq!(parse_systemctl_show("MainPID=123\n").main_pid, Some(123));
+        assert_eq!(parse_systemctl_show("MainPID= 123\n").main_pid, None);
+        assert_eq!(parse_systemctl_show("MainPID=123 \n").main_pid, None);
+        assert_eq!(parse_systemctl_show("NRestarts=2\n").n_restarts, Some(2));
+        assert_eq!(parse_systemctl_show("NRestarts= 2\n").n_restarts, None);
+        assert_eq!(
+            parse_systemctl_show("MemoryCurrent=1024 \n").memory_current,
+            None
+        );
+        assert_eq!(
+            parse_systemctl_show("TasksCurrent= 3\n").tasks_current,
+            None
+        );
     }
 }

@@ -757,6 +757,15 @@ pub fn apply_proc_evidence(
     matched
 }
 
+/// A `/proc` entry name is a pid only in canonical spelling:
+/// `+123`/`0123`/`0` are not entries the kernel creates, and
+/// accepting them lets a planted directory mint Running evidence.
+fn proc_pid_from_name(name: &str) -> Option<u32> {
+    crate::parse_canonical_u64(name)
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|p| *p != 0 && *p <= i32::MAX as u32)
+}
+
 pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
     // Total byte budget across all cmdlines, not just per-file.
     const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
@@ -768,7 +777,7 @@ pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
                 break;
             }
             let name = e.file_name().to_string_lossy().into_owned();
-            if let Ok(pid) = name.parse::<u32>() {
+            if let Some(pid) = proc_pid_from_name(&name) {
                 use std::io::Read;
                 let bytes = std::fs::File::open(e.path().join("cmdline")).and_then(|mut f| {
                     let mut b = Vec::new();
@@ -1204,6 +1213,28 @@ mod proof81_tests {
             let red = redact_exec(exec);
             assert!(!red.contains("sekrit"), "{exec} -> {red}");
             assert!(!red.contains("tail"), "{exec} -> {red}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof117_tests {
+    use super::*;
+
+    #[test]
+    fn proof117_proc_pid_name_canonical() {
+        assert_eq!(proc_pid_from_name("123"), Some(123));
+        for bad in [
+            "+123",
+            "0123",
+            "0",
+            "",
+            " 123",
+            "123 ",
+            "self",
+            "9999999999",
+        ] {
+            assert_eq!(proc_pid_from_name(bad), None, "{bad:?}");
         }
     }
 }

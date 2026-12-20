@@ -550,6 +550,22 @@ fn strict_port(s: &str) -> Option<u16> {
     }
 }
 
+/// Canonical unsigned spelling for backend identities (ufw rule
+/// numbers, nft handles): digits only, no sign, no leading zeros,
+/// no padding. (`u64::from_str` alone accepts `+7` and `07`, which
+/// no backend prints; accepting them mints a delete identity from
+/// garbled evidence.)
+fn canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty()
+        || s.len() > 20
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 /// Hard caps for backend-output parsing. Capture is already bounded
 /// (4 MiB in `run_capture`), but the parsers are public and may be fed
 /// imported/pasted text: unbounded input, lines, rule counts and
@@ -755,7 +771,12 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
             }
             continue;
         }
-        let number: Option<u32> = line[1..close].trim().parse::<u32>().ok().filter(|n| *n > 0);
+        // ufw pads single digits to width 2 (`[ 1]`, `[10]`): one
+        // optional pad space, then canonical digits only.
+        let number: Option<u32> =
+            canonical_u64(line[1..close].strip_prefix(' ').unwrap_or(&line[1..close]))
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0);
         let body = line[close + 1..].trim();
         let cols: Vec<&str> = body.split_whitespace().collect();
         // Find the action column; everything before it is "To".
@@ -1348,12 +1369,28 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
             );
         }
         // Handle lives after the comment, so parse it from the
-        // original line, not the comment-stripped one.
-        let handle = orig_line
-            .rsplit("# handle ")
-            .next()
-            .and_then(|h| h.trim().parse::<u64>().ok())
-            .filter(|_| orig_line.contains("# handle "));
+        // original line, not the comment-stripped one. It must be
+        // the trailing ` # handle <canonical>` outside any quoted
+        // comment: a handle spelled inside `comment "# handle 99"`
+        // is comment text, and minting it would aim
+        // delete-by-handle at an unrelated rule.
+        let handle = orig_line.rfind(" # handle ").and_then(|pos| {
+            let mut in_quote = false;
+            let mut chars = orig_line[..pos].chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' if in_quote => {
+                        chars.next();
+                    }
+                    '"' => in_quote = !in_quote,
+                    _ => {}
+                }
+            }
+            if in_quote {
+                return None;
+            }
+            canonical_u64(&orig_line[pos + " # handle ".len()..])
+        });
         let chain_name = chain.name.clone();
         if action == Action::Block {
             chain.has_block = true;
@@ -6518,5 +6555,55 @@ mod proof106_tests {
             );
         }
         assert!(!(has_identity_format_char("a")));
+    }
+}
+
+#[cfg(test)]
+mod proof117_tests {
+    use super::*;
+
+    #[test]
+    fn proof117_ufw_rule_number_canonical_spelling() {
+        // ufw prints `[ 1]` / `[10]`: one optional pad space, then
+        // canonical digits. `+1`/`01`/extra padding is garbled
+        // evidence and must not mint a delete-by-number identity.
+        for (row, want) in [
+            ("[ 1] 22/tcp ALLOW IN Anywhere", Some(1)),
+            ("[10] 22/tcp ALLOW IN Anywhere", Some(10)),
+            ("[+1] 22/tcp ALLOW IN Anywhere", None),
+            ("[01] 22/tcp ALLOW IN Anywhere", None),
+            ("[1 ] 22/tcp ALLOW IN Anywhere", None),
+            ("[  1] 22/tcp ALLOW IN Anywhere", None),
+        ] {
+            let snap = parse_ufw_status(&format!("Status: active\n{row}\n"));
+            assert_eq!(snap.rules.len(), 1, "{row}: {:?}", snap.rules);
+            assert_eq!(snap.rules[0].number, want, "{row}");
+        }
+    }
+
+    #[test]
+    fn proof117_nft_handle_canonical_and_not_comment_spoofed() {
+        let wrap = |rule: &str| {
+            format!(
+                "table inet filter {{\n chain input {{\n  type filter hook input priority 0; policy accept;\n  {rule}\n }}\n}}\n"
+            )
+        };
+        for (rule, want) in [
+            ("tcp dport 22 accept # handle 7", Some(7)),
+            ("tcp dport 22 accept # handle +7", None),
+            ("tcp dport 22 accept # handle 07", None),
+            // A handle spelled inside the quoted comment is comment
+            // text, not `nft -a` evidence: minting it would aim
+            // delete-by-handle at an unrelated rule.
+            ("tcp dport 22 accept comment \"# handle 99\"", None),
+            (
+                "tcp dport 22 accept comment \"x # handle 99\" # handle 7",
+                Some(7),
+            ),
+        ] {
+            let snap = parse_nft_ruleset(&wrap(rule));
+            assert_eq!(snap.rules.len(), 1, "{rule}: {:?}", snap.rules);
+            assert_eq!(snap.rules[0].handle, want, "{rule}");
+        }
     }
 }
