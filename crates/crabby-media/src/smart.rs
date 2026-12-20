@@ -34,14 +34,21 @@ pub type StatsMap = HashMap<u64, TrackStats>;
 /// Build stats from recently-played history (play counts + last
 /// played) layered over add order = track id order.
 pub fn stats_from_recent(library: &Library, recent: &RecentlyPlayed) -> StatsMap {
+    // Index recent once: play_count/last_played are linear
+    // scans, so library x recent was quadratic.
+    let mut by_id: std::collections::HashMap<u64, (u32, u64)> = std::collections::HashMap::new();
+    for (id, ts, count) in recent.entries() {
+        by_id.entry(*id).or_insert((*count, *ts));
+    }
     let mut map = StatsMap::new();
     for track in library.tracks() {
+        let (play_count, last_played_secs) = by_id.get(&track.id).copied().unwrap_or((0, 0));
         map.insert(
             track.id,
             TrackStats {
                 rating: 0,
-                play_count: recent.play_count(track.id),
-                last_played_secs: recent.last_played(track.id).unwrap_or(0),
+                play_count,
+                last_played_secs,
                 added_seq: track.id,
             },
         );
@@ -204,17 +211,37 @@ impl Rule {
     }
 
     pub fn matches(&self, track: &Track, stats: &TrackStats, now_secs: u64) -> bool {
+        self.matches_prepared(track, stats, now_secs, None)
+    }
+
+    /// `needle_lower` is the rule's text value lowercased
+    /// once by the evaluator; lowercasing it per track made
+    /// a long needle an allocation multiplier over the
+    /// whole library.
+    fn matches_prepared(
+        &self,
+        track: &Track,
+        stats: &TrackStats,
+        now_secs: u64,
+        needle_lower: Option<&str>,
+    ) -> bool {
         if self.field.is_text() {
             let hay = self.text_of(track).to_ascii_lowercase();
-            let needle = match &self.value {
-                RuleValue::Text(t) if !t.is_empty() => t.to_ascii_lowercase(),
+            let owned;
+            let needle: &str = match (&self.value, needle_lower) {
+                (RuleValue::Text(t), _) if t.is_empty() => return false,
+                (_, Some(n)) => n,
+                (RuleValue::Text(t), None) => {
+                    owned = t.to_ascii_lowercase();
+                    &owned
+                }
                 // Empty text contains/is nothing: an empty
                 // Contains would match the whole library.
                 _ => return false,
             };
             return match self.op {
-                RuleOp::Contains => hay.contains(&needle),
-                RuleOp::DoesNotContain => !hay.contains(&needle),
+                RuleOp::Contains => hay.contains(needle),
+                RuleOp::DoesNotContain => !hay.contains(needle),
                 RuleOp::Is => hay == needle,
                 RuleOp::IsNot => hay != needle,
                 _ => false,
@@ -360,6 +387,16 @@ impl SmartPlaylist {
     /// sort + limit apply.
     pub fn evaluate(&self, library: &Library, stats: &StatsMap, now_secs: u64) -> Vec<u64> {
         let default_stats = TrackStats::default();
+        let needles: Vec<Option<String>> = self
+            .rules
+            .iter()
+            .map(|r| match &r.value {
+                RuleValue::Text(t) if r.field.is_text() && !t.is_empty() => {
+                    Some(t.to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
         let mut hits: Vec<&Track> = library
             .tracks()
             .iter()
@@ -369,8 +406,16 @@ impl SmartPlaylist {
                     return true;
                 }
                 match self.mode {
-                    MatchMode::All => self.rules.iter().all(|r| r.matches(track, s, now_secs)),
-                    MatchMode::Any => self.rules.iter().any(|r| r.matches(track, s, now_secs)),
+                    MatchMode::All => self
+                        .rules
+                        .iter()
+                        .zip(&needles)
+                        .all(|(r, n)| r.matches_prepared(track, s, now_secs, n.as_deref())),
+                    MatchMode::Any => self
+                        .rules
+                        .iter()
+                        .zip(&needles)
+                        .any(|(r, n)| r.matches_prepared(track, s, now_secs, n.as_deref())),
                 }
             })
             .collect();
