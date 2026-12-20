@@ -182,7 +182,9 @@ impl StartLayout {
         let name = name.trim();
         if name.is_empty()
             || name.chars().count() > MAX_GROUP_NAME_CHARS
-            || name.chars().any(|c| c.is_control())
+            || name.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{fff9}'..='\u{fffc}' | '\u{feff}'))
         {
             return None;
         }
