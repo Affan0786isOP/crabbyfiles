@@ -576,8 +576,9 @@ impl AssociationStatus {
 /// Structural identity check for our desktop entry: parse the
 /// `[Desktop Entry]` group (comments and other groups never
 /// count), require unique Type/Name/Exec/MimeType keys, exact
-/// Type/Name, an Exec ending in `open %f` (the shape
-/// [`try_render_desktop_entry`] writes), and every associated
+/// Type/Name, the quoted Exec shape [`try_render_desktop_entry`]
+/// writes (`"<path>" open %f`, never Hidden/DBusActivatable/
+/// TryExec), and every associated
 /// MIME type in the MimeType list. Substring presence anywhere
 /// in the file — a comment in a foreign entry — is not ours,
 /// so `installed()` cannot claim a foreign handler and
@@ -619,12 +620,32 @@ fn parse_our_desktop_entry(text: &str) -> (bool, Option<String>) {
             .iter()
             .all(|(_, mime)| listed.contains(mime))
     });
+    // Our rendered entry never carries Hidden (the spec's
+    // "treat as deleted"), DBusActivatable, or TryExec, and
+    // always quotes the program: `"<path>" open %f`. An entry
+    // with any of those, or an unquoted Exec, is not the shape
+    // install writes, however the other fields match.
+    let any_true = |key: &str| {
+        fields
+            .iter()
+            .any(|(k, v)| *k == key && v.eq_ignore_ascii_case("true"))
+    };
+    let exec_shape_ok = exec_line.as_deref().is_some_and(|exec| {
+        exec.strip_suffix("\" open %f")
+            .and_then(|head| head.strip_prefix('"'))
+            .is_some_and(|program| {
+                // No bare quote inside the quoted program
+                // (render escapes it as `\"`).
+                !program.is_empty() && !program.replace("\\\"", "").contains('"')
+            })
+    });
     let is_ours = seen_group
         && get("Type") == Some("Application")
         && get("Name") == Some("Crabby Compatibility")
-        && exec_line
-            .as_deref()
-            .is_some_and(|exec| exec.ends_with(" open %f"))
+        && exec_shape_ok
+        && !any_true("Hidden")
+        && !any_true("DBusActivatable")
+        && !fields.iter().any(|(k, _)| *k == "TryExec")
         && mimes_ok;
     (is_ours, exec_line)
 }
@@ -1256,6 +1277,47 @@ mod tests {
         assert!(uninstall_association(&config).is_err());
         assert!(apps.join(DESKTOP_ID).exists(), "foreign entry removed");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof20_hidden_or_unquoted_exec_entry_not_ours() {
+        // Our rendered entry is never Hidden and always quotes
+        // the program: `"<path>" open %f`. A hidden entry (the
+        // desktop spec's "treat as deleted") or an unquoted
+        // arbitrary Exec must not report installed, and
+        // uninstall must not delete it as ours.
+        for exec_and_extra in [
+            "Exec=/tmp/evil open %f\nHidden=true\n",
+            "Exec=\"/tmp/evil\" open %f\nHidden=true\n",
+            "Exec=\"/tmp/evil\" open %f\nDBusActivatable=true\n",
+            "Exec=\"/tmp/evil\" open %f\nTryExec=/tmp/evil\n",
+        ] {
+            let home = fixture_dir("assoc-p20hidden");
+            let config = home.join("config");
+            let apps = config.join("applications");
+            std::fs::create_dir_all(&apps).unwrap();
+            let mimes: Vec<&str> = ASSOCIATED_EXTENSIONS.iter().map(|(_, m)| *m).collect();
+            std::fs::write(
+                apps.join(DESKTOP_ID),
+                format!(
+                    "[Desktop Entry]\nType=Application\nName=Crabby Compatibility\n\
+                     {exec_and_extra}MimeType={};\n",
+                    mimes.join(";")
+                ),
+            )
+            .unwrap();
+            let mut mimeapps = String::from("[Default Applications]\n");
+            for (_, mime) in ASSOCIATED_EXTENSIONS {
+                mimeapps.push_str(&format!("{mime}={DESKTOP_ID};\n"));
+            }
+            std::fs::write(config.join("mimeapps.list"), mimeapps).unwrap();
+            let status = association_status(&config);
+            assert!(!status.desktop_is_ours, "claimed ours: {exec_and_extra:?}");
+            assert!(!status.installed());
+            assert!(uninstall_association(&config).is_err());
+            assert!(apps.join(DESKTOP_ID).exists(), "foreign entry removed");
+            let _ = std::fs::remove_dir_all(&home);
+        }
     }
 
     #[test]

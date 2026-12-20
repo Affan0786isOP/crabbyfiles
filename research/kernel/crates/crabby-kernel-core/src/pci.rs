@@ -774,9 +774,13 @@ fn scan_bus<C: ConfigSpace>(
                 let primary = (w & 0xFF) as u8;
                 let secondary = ((w >> 8) & 0xFF) as u8;
                 let subordinate = ((w >> 16) & 0xFF) as u8;
+                // Secondary must lie inside the parent window:
+                // above this bus (descendant buses are numbered
+                // past their ancestors; a secondary at or below
+                // the primary claims buses no bridge here
+                // routes to) and subordinate within the limit.
                 let ok = primary == bus
-                    && secondary != 0
-                    && secondary != bus
+                    && secondary > bus
                     && secondary <= subordinate
                     && subordinate <= subordinate_limit;
                 (secondary, subordinate, ok)
@@ -2328,6 +2332,24 @@ mod enum_audit_tests {
         assert_eq!(stats.devices, 4);
         assert_eq!(stats.buses_dropped, 2);
         assert_eq!(out[1].subordinate_bus, 0); // bus-5 NIC, scanned via bridge 1
+    }
+
+    #[test]
+    fn proof20_bridge_secondary_below_parent_window_dropped() {
+        // Root bridge claims buses 5..=10; the bridge on bus 5
+        // claims secondary 3, below/outside that window. No
+        // bridge routes config cycles to bus 3 from here, so
+        // its endpoint must not be inventoried (and bus 3 must
+        // not be poisoned in `visited`).
+        let mut cfg = Cfg::default();
+        bridge(&mut cfg, 0, 1, 5, 10);
+        bridge(&mut cfg, 5, 1, 3, 4);
+        cfg.add(3, 0, 0, &[(0x00, 0x100E_8086), (0x08, 0x0200_0000)]);
+        let mut out = [PciDevice::EMPTY; 16];
+        let stats = enumerate(&mut cfg, 0, 0, false, &mut out);
+        assert_eq!(stats.buses_scanned, 2, "buses 0 and 5 only");
+        assert!(stats.buses_dropped >= 1);
+        assert!(out[..stats.devices].iter().all(|d| d.address.bus != 3));
     }
 
     #[test]

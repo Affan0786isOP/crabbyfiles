@@ -322,6 +322,21 @@ pub fn map_page_4k<S: TableStore>(
         is_present(e3).then(|| entry_addr(e3)),
         (is_present(e2) && e2 & flags::HUGE == 0).then(|| entry_addr(e2)),
     ];
+    // A user leaf naming a page-table frame on this path hands
+    // ring 3 its own page tables. (Supervisor leaves naming
+    // tables are the identity/direct-map design; table frames
+    // off this path cannot be known from the store trait.)
+    if leaf_flags & flags::USER != 0 && in_use.iter().flatten().any(|&u| u == pa) {
+        return Err(PagingError::DuplicateFrame(pa));
+    }
+    // A user leaf naming a page-table frame on this path (or
+    // one about to be linked into it) hands ring 3 its own
+    // page tables. Supervisor leaves are a separate design
+    // (the identity map already covers table frames); a USER
+    // alias of a known table frame is never legitimate.
+    if leaf_flags & flags::USER != 0 && in_use.iter().flatten().any(|&u| u == pa) {
+        return Err(PagingError::DuplicateFrame(pa));
+    }
     for i in 0..needed {
         let f = store.alloc_table().ok_or(PagingError::OutOfFrames)?;
         if f & !ADDR_MASK != 0 {
@@ -329,6 +344,14 @@ pub fn map_page_4k<S: TableStore>(
         }
         if prealloc[..i].contains(&f) || in_use.iter().flatten().any(|&u| u == f) {
             return Err(PagingError::DuplicateFrame(f));
+        }
+        // Same rule for a table frame allocated by this call:
+        // the user leaf must not name the PT being linked.
+        if leaf_flags & flags::USER != 0 && f == pa {
+            return Err(PagingError::DuplicateFrame(pa));
+        }
+        if leaf_flags & flags::USER != 0 && f == pa {
+            return Err(PagingError::DuplicateFrame(pa));
         }
         prealloc[i] = f;
     }
@@ -924,6 +947,28 @@ mod tests {
         let t = translate(&store, stats.root_phys, va).unwrap();
         assert_eq!(t.phys, va);
         assert_eq!(t.flags & flags::USER, 0);
+    }
+
+    #[test]
+    fn proof20_user_leaf_must_not_alias_page_table_frame() {
+        // Mapping the PML4 frame itself user-writable would let
+        // ring 3 rewrite its own page tables.
+        let mut store = FakeStore::new();
+        let stats = build_identity(&mut store, 4).unwrap();
+        let va = 0x40_0000u64;
+        assert!(map_page_4k(
+            &mut store,
+            stats.root_phys,
+            va,
+            stats.root_phys,
+            flags::USER | flags::WRITABLE
+        )
+        .is_err());
+        assert!(!user_accessible(&store, stats.root_phys, va, true, false));
+        // The identity huge page is untouched by the refusal.
+        let t = translate(&store, stats.root_phys, va).unwrap();
+        assert_eq!(t.phys, va);
+        assert_eq!(t.page_size, HUGE_PAGE_SIZE);
     }
 }
 

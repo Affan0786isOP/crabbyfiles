@@ -1124,6 +1124,11 @@ struct UndoRecord {
 pub struct DispatchOutcome {
     pub value: i64,
     pub capability: Option<CapabilityToken>,
+    /// Open deduped to an identical grant the binding already
+    /// held: the token predates this call, so a caller doing
+    /// internal cleanup (the agent gateway) must not revoke
+    /// authority it did not mint here.
+    pub capability_preexisting: bool,
     pub handle: Option<ForeignHandle>,
     pub undo: Option<UndoToken>,
 }
@@ -1133,6 +1138,7 @@ impl DispatchOutcome {
         DispatchOutcome {
             value,
             capability: None,
+            capability_preexisting: false,
             handle: None,
             undo: None,
         }
@@ -2269,25 +2275,28 @@ impl PersonalityKernel {
                 // would hand back authority that dies with a
                 // parent the opener never presented (or is
                 // already ancestry-dead).
-                let capability = match self.grants.iter().enumerate().find(|(i, g)| {
-                    g.is_some_and(|g| {
-                        g.live
-                            && g.parent.is_none()
-                            && self.grant_chain_live(*i)
-                            && g.object == object_id
-                            && g.rights == rights
-                            && g.pid == binding.pid
-                            && g.personality == binding.personality
-                    })
-                }) {
-                    Some((i, Some(g))) => {
-                        self.token_for(i as u16, g.generation, object_id, rights, binding)
-                    }
-                    _ => self.install_grant(binding, object_id, rights, None)?,
-                };
+                let (capability, capability_preexisting) =
+                    match self.grants.iter().enumerate().find(|(i, g)| {
+                        g.is_some_and(|g| {
+                            g.live
+                                && g.parent.is_none()
+                                && self.grant_chain_live(*i)
+                                && g.object == object_id
+                                && g.rights == rights
+                                && g.pid == binding.pid
+                                && g.personality == binding.personality
+                        })
+                    }) {
+                        Some((i, Some(g))) => (
+                            self.token_for(i as u16, g.generation, object_id, rights, binding),
+                            true,
+                        ),
+                        _ => (self.install_grant(binding, object_id, rights, None)?, false),
+                    };
                 let handle = self.install_handle(binding, object_id)?;
                 let mut out = DispatchOutcome::value(handle.raw as i64);
                 out.capability = Some(capability);
+                out.capability_preexisting = capability_preexisting;
                 out.handle = Some(handle);
                 out.undo = undo.take();
                 Ok(out)
@@ -2825,7 +2834,11 @@ pub mod agent {
             // internal capability is revoked too, or every
             // file_op leaks a grant slot for the kernel's life.
             let _ = kernel.dispatch(self.binding, cap, CommonRequest::Close { handle }, sink);
-            if let Some(cap) = cap {
+            // Revoke only a grant minted for this call: Open
+            // dedupes to an identical pre-existing grant, and
+            // revoking that would kill authority the binding
+            // held before the gateway acted.
+            if let Some(cap) = cap.filter(|_| !opened.capability_preexisting) {
                 kernel.revoke(cap);
             }
             if result.is_err() {
@@ -3521,6 +3534,69 @@ mod tests {
                 .err(),
             Some(KernelError::NotFound)
         );
+    }
+
+    #[test]
+    fn proof20_gateway_read_must_not_revoke_preexisting_grant() {
+        // The agent binding already holds an identical READ
+        // grant (its own Open). Open dedupes to that token, so
+        // the gateway's internal cleanup must not revoke a
+        // capability it did not mint for this call.
+        let mut f = fixture();
+        let mut host = HostAuthority::new(0xA6E7);
+        let mut gateway = AgentGateway::new(AGENT, 0xA6E7);
+        let root = f
+            .kernel
+            .register_object(ObjectKind::Directory, None, Personality::Native, true)
+            .unwrap();
+        let dir = f.kernel.mint_capability(AGENT, root, DIR_RIGHTS).unwrap();
+        gateway.grant_directory(dir);
+        let write = SemanticAction::WriteFile {
+            name: b"agent.txt",
+            len: 4,
+        };
+        let confirmation = host.confirm_bound(write, AGENT, root);
+        gateway
+            .execute(&mut f.kernel, write, Some(confirmation), &mut f.sink)
+            .unwrap();
+        // Agent's own open: READ|QUERY grant + handle, kept.
+        let opened = f
+            .kernel
+            .dispatch(
+                AGENT,
+                Some(dir),
+                CommonRequest::Open {
+                    name: normalize_posix_path(b"agent.txt").unwrap(),
+                    access: AccessMode::Read,
+                    create: false,
+                    create_exclusive: false,
+                    truncate: false,
+                },
+                &mut f.sink,
+            )
+            .unwrap();
+        let (cap, handle) = (opened.capability.unwrap(), opened.handle.unwrap());
+        // Gateway read of the same file dedupes to `cap`.
+        let read = gateway
+            .execute(
+                &mut f.kernel,
+                SemanticAction::ReadFile {
+                    name: b"agent.txt",
+                    len: 100,
+                },
+                None,
+                &mut f.sink,
+            )
+            .unwrap();
+        assert_eq!(read.value, 4);
+        // The pre-existing grant and handle still work.
+        let again = f.kernel.dispatch(
+            AGENT,
+            Some(cap),
+            CommonRequest::Read { handle, len: 100 },
+            &mut f.sink,
+        );
+        assert_eq!(again.map(|o| o.value), Ok(4), "pre-existing grant revoked");
     }
 
     #[test]
