@@ -84,10 +84,10 @@ pub fn best_file_target<'a>(offered: &[&'a str]) -> Option<&'a str> {
         "STRING",
         "TEXT",
     ] {
-        if let Some(found) = offered
-            .iter()
-            .find(|o| o.split(';').next().unwrap_or("").trim() == want)
-        {
+        // Exact target identity: a padded or parameter-carrying
+        // second spelling is a different atom, and interpreting
+        // its payload as the canonical target is a false claim.
+        if let Some(found) = offered.iter().find(|&&o| o == want) {
             return Some(found);
         }
     }
@@ -371,12 +371,14 @@ impl OwnedClipboard {
         if target == "TARGETS" {
             return None;
         }
-        let essence = target.split(';').next().unwrap_or("").trim();
+        // Exact match only: essence matching served UTF-8 bytes
+        // under a foreign-charset claim (text/plain;charset=
+        // iso-8859-1) and under padded second spellings. Both
+        // text/plain and text/plain;charset=utf-8 are owned
+        // entries, so no aliasing is needed.
         self.entries
             .iter()
-            .find(|(name, _)| {
-                name.split(';').next().unwrap_or("").trim() == essence || *name == target
-            })
+            .find(|(name, _)| *name == target)
             .map(|(_, bytes)| bytes.clone())
     }
 }
@@ -765,5 +767,26 @@ mod proof52_tests {
             ok.clone(),
         ];
         assert_eq!(decode_cf_hdrop_paths(&encode_cf_hdrop(&paths)), vec![ok]);
+    }
+}
+
+#[cfg(test)]
+mod proof125_tests {
+    use super::*;
+    #[test]
+    fn proof125_clipboard_target_exact_identity() {
+        let mut c = OwnedClipboard::new();
+        c.set("hello".into());
+        // Exact offered targets still serve.
+        assert_eq!(c.serve("text/plain"), Some(b"hello".to_vec()));
+        assert_eq!(c.serve("text/plain;charset=utf-8"), Some(b"hello".to_vec()));
+        // Essence matching served UTF-8 bytes under a foreign
+        // charset claim and under padded second spellings.
+        assert_eq!(c.serve("text/plain;charset=iso-8859-1"), None);
+        assert_eq!(c.serve(" text/plain "), None);
+        assert_eq!(c.serve("text/plain;"), None);
+        assert_eq!(best_file_target(&[" text/uri-list"]), None);
+        assert_eq!(best_file_target(&["text/uri-list;charset=utf-8"]), None);
+        assert_eq!(best_file_target(&["text/uri-list"]), Some("text/uri-list"));
     }
 }

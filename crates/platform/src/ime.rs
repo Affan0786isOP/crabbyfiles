@@ -904,7 +904,11 @@ pub fn parse_xft_dpi(resources: &str) -> Option<f32> {
         let canonical = !value.is_empty()
             && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
             && value.matches('.').count() <= 1
-            && value.bytes().next().is_some_and(|b| b.is_ascii_digit());
+            && value.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            // No trailing-dot ("96.") or leading-zero ("096")
+            // second spellings; "96.0" stays valid.
+            && !value.ends_with('.')
+            && !(value.len() > 1 && value.starts_with('0') && !value.starts_with("0."));
         if !canonical {
             return None;
         }
@@ -1256,5 +1260,17 @@ mod proof52_tests {
         assert_eq!(imm_target_clause("\u{1F600}a", &[1, 0, 0]), None);
         assert_eq!(imm_target_clause("\u{1F600}a", &[1, 1, 0]), Some((0, 4)));
         assert_eq!(imm_target_clause("abc", &[0, 1, 1]), Some((1, 3)));
+    }
+}
+
+#[cfg(test)]
+mod proof125_tests {
+    use super::*;
+    #[test]
+    fn proof125_xft_dpi_canonical_decimal() {
+        assert_eq!(parse_xft_dpi("Xft.dpi: 96.\n"), None);
+        assert_eq!(parse_xft_dpi("Xft.dpi: 096\n"), None);
+        assert_eq!(parse_xft_dpi("Xft.dpi: 96.0\n"), Some(1.0));
+        assert_eq!(parse_xft_dpi("Xft.dpi: 144\n"), Some(1.5));
     }
 }
