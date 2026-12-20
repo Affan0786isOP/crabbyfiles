@@ -7,6 +7,67 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell host next7-depth legs: indexer rank/D-Bus variant/Wayland input/WASM globals/IPP finishing/logind schedule/a11y collection/kiosk allowlist (2026-12-19)
+- **Ninth depth layer** over the shell-next28..36 host
+  legs (new `host_next7` module, all eight next7-depth
+  candidates built, no substitution, no new dependency):
+  indexer ranking depth (generated 600-document scoped
+  corpus, labelled generated, no user files read; BM25
+  ranking execution with monotone top-10, positional
+  phrase-query execution, prefix expansion and bounded
+  edit-distance fuzzy expansion over the term dictionary;
+  summary 0600); D-Bus depth (variant/dict signature
+  depth: complete-type parsing with dict-entry placement
+  and basic-key rules, variant unwrap model with contents
+  redacted to lengths, match-rule parser/validator,
+  error-name classification; no live bus connection,
+  subscription or mutating call); Wayland depth (keyboard
+  repeat delay/rate schedule model, relative-pointer
+  accumulation, pointer-lock region clamping, layer-shell
+  anchor geometry model with margins/stretch; no
+  compositor binding or input injection); extension
+  runtime depth 8 (i64/f64 arithmetic and mutable globals
+  executed, memory.grow/size over a bounded 4-page cap,
+  table get/set and ref.null subset, atomics/threads
+  refusal; audit 0600; first-party checksum allowlist
+  only, third-party refused before any opcode); IPP depth
+  (finishing/media-source/document-format negotiation
+  with named substitutions, printer-state-reasons parsing
+  with severity tally and unknown counting,
+  Get-Printer-Attributes read-only roundtrip against a
+  loopback fake server; encoder refuses mutating ops and
+  non-loopback URIs, nothing prints/cancels/subscribes);
+  logind depth (inhibit delay/block/block-weak assessment
+  model, scheduled-shutdown assessment only, cgroup
+  session path shape validation, session class/type
+  model; summary 0600; no power/lock/switch/inhibit-take
+  /schedule execution); AT-SPI depth (collection
+  match-rule query execution over a fixture tree, table
+  cell/header model, hypertext link-span model by offsets
+  only, value/range clamp/step/percent model;
+  fixture-executed, contents never stored); kiosk/IME
+  depth (app allowlist policy execution in a scoped
+  registry with nothing launched, https-only URL filter
+  model with subdomain matching and spoof-suffix denial,
+  IME composition state machine over lengths only with
+  nothing retained, OSK layer model, allowlist audit
+  hash-chain verification with tamper detection, 0600
+  counts-only). Card buttons (Rank / D-Bus variant /
+  Wayland input / WASM globals / IPP finishing /
+  Inhibit/schedule / A11y collection / Kiosk allowlist;
+  chrome i18n en/es/fr/de/ar), CLI `surfaces hostexec
+  indexer rank|rank-counts | dbus variant | wayland input
+  | wasm global | ipp finish | session schedule | a11y
+  collection | kiosk allowlist`, agent verbs
+  `hostlegs10_state` (sensitive, counts/journal tails) and
+  `hostlegs10_assess` (host-confirmation-only, plan/assess
+  only; no credential/unlock/power/print/extension-execute
+  verb or CLI op exists). Catalog 863 to 865 measured
+  from the pin test. 24 screenshots (hostnext7 x
+  Light/Dark/Glass). No live enforcement beyond
+  scoped/generated/fixture/loopback-fake-server execution
+  is claimed; real-host proof owed per TESTING_BACKLOG.
+
 ### Shell host next6-depth legs: indexer scale/D-Bus fd/Wayland output/WASM vector/IPP progress/logind users/a11y action/kiosk watchdog (2026-12-19)
 - **Eighth depth layer** over the shell-next28..35 host
   legs (new `host_next6` module, all eight next6-depth

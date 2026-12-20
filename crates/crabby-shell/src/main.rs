@@ -66,7 +66,9 @@
 //!     wayland-dnd|wasm-simd|ipp-template|logind-session|
 //!     a11y-hyperlink|kiosk-multi|indexer-scale|dbus-fd|
 //!     wayland-output|wasm-vector|ipp-progress|logind-users|
-//!     a11y-action|kiosk-watchdog (render-only: run that non-destructive
+//!     a11y-action|kiosk-watchdog|indexer-rank|dbus-variant|
+//!     wayland-input|wasm-global|ipp-finish|logind-schedule|
+//!     a11y-collection|kiosk-allowlist (render-only: run that non-destructive
 //!     host leg in the scoped state dir and show its executed
 //!     rows on the matching card; destructive legs stay
 //!     host-confirmed CLI only)
@@ -12572,6 +12574,18 @@ fn hostexec_card_rows(leg: &str) -> Vec<String> {
         "logind-users" => crabby_shell::host_next6::logind_users_rows(&dir, now),
         "a11y-action" => crabby_shell::host_next6::a11y_action_rows(&dir, now),
         "kiosk-watchdog" => crabby_shell::host_next6::kiosk_watchdog_proof(&dir, now),
+        // Shell-next37 next7-depth legs: scoped/generated/
+        // fixture/loopback-fake-server execution; no power/
+        // print/third-party-code/compositor/session control,
+        // variant/match-rule model + fake server only.
+        "indexer-rank" => crabby_shell::host_next7::indexer_rank_proof(&dir, now),
+        "dbus-variant" => Ok(crabby_shell::host_next7::dbus_variant_rows(&dir, now)),
+        "wayland-input" => Ok(crabby_shell::host_next7::wayland_input_rows(&dir, now)),
+        "wasm-global" => crabby_shell::host_next7::wasm_global_proof(&dir, now),
+        "ipp-finish" => Ok(crabby_shell::host_next7::ipp_finish_rows(&dir, now)),
+        "logind-schedule" => crabby_shell::host_next7::logind_schedule_rows(&dir, now),
+        "a11y-collection" => crabby_shell::host_next7::a11y_collection_rows(&dir, now),
+        "kiosk-allowlist" => crabby_shell::host_next7::kiosk_allowlist_proof(&dir, now),
         _ => Err(format!("unknown host leg {leg}")),
     };
     match result {
@@ -12658,6 +12672,14 @@ fn group_card21(
             || r.starts_with("logind-users:")
             || r.starts_with("a11y-action:")
             || r.starts_with("kiosk-watchdog:")
+            || r.starts_with("indexer-rank:")
+            || r.starts_with("dbus-variant:")
+            || r.starts_with("wayland-input:")
+            || r.starts_with("wasm-global:")
+            || r.starts_with("ipp-finish:")
+            || r.starts_with("logind-schedule:")
+            || r.starts_with("a11y-collection:")
+            || r.starts_with("kiosk-allowlist:")
     }) {
         // Shell-next28 executor result view: real executed
         // rows (scan findings, probe outcomes incl.
@@ -13887,6 +13909,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("jobs_ipp").into(),
                 shell.locale.t("template_ipp").into(),
                 shell.locale.t("progress_ipp").into(),
+                shell.locale.t("finish_ipp").into(),
                 "Supplies plan".into(),
                 shell.locale.t("refresh").into(),
             ],
@@ -14016,6 +14039,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("persist_index").into(),
                 shell.locale.t("query_index").into(),
                 shell.locale.t("scale_index").into(),
+                shell.locale.t("rank_index").into(),
                 "Privacy plan".into(),
                 shell.locale.t("refresh").into(),
             ],
@@ -14035,6 +14059,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("inhibit_logind").into(),
                 shell.locale.t("class_logind").into(),
                 shell.locale.t("users_logind").into(),
+                shell.locale.t("schedule_logind").into(),
                 "Lock plan".into(),
                 shell.locale.t("refresh").into(),
             ],
@@ -14054,6 +14079,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("surface_wayland").into(),
                 shell.locale.t("dnd_wayland").into(),
                 shell.locale.t("output_wayland").into(),
+                shell.locale.t("input_wayland").into(),
                 "Apply plan".into(),
                 shell.locale.t("refresh").into(),
             ],
@@ -14097,6 +14123,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("policy_kiosk").into(),
                 shell.locale.t("multi_kiosk").into(),
                 shell.locale.t("watchdog_kiosk").into(),
+                shell.locale.t("allowlist_kiosk").into(),
                 "Lockdown plan".into(),
                 "Exit plan".into(),
                 shell.locale.t("refresh").into(),
@@ -14129,6 +14156,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("component_a11y").into(),
                 shell.locale.t("hyperlink_a11y").into(),
                 shell.locale.t("action_a11y").into(),
+                shell.locale.t("collection_a11y").into(),
                 "Conflicts plan".into(),
                 "Contrast plan".into(),
                 shell.locale.t("refresh").into(),
@@ -14150,6 +14178,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("bulk_wasm").into(),
                 shell.locale.t("simd_wasm").into(),
                 shell.locale.t("vector_wasm").into(),
+                shell.locale.t("global_wasm").into(),
                 shell.locale.t("refresh").into(),
             ],
             "Verify + sandbox + runtime gate + WASM depth execute; no third-party code runs, deny by default.",
@@ -14168,6 +14197,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("introspect_dbus").into(),
                 shell.locale.t("signal_dbus").into(),
                 shell.locale.t("fd_dbus").into(),
+                shell.locale.t("variant_dbus").into(),
                 "Journal plan".into(),
                 shell.locale.t("refresh").into(),
             ],
@@ -17467,6 +17497,11 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         "IPP progress polling executed; nothing printed".into();
                                 }
                                 ("print-queue-depth", 8) => {
+                                    shell.printqueue_lines = hostexec_card_rows("ipp-finish");
+                                    shell.status =
+                                        "IPP finishing negotiation executed; nothing printed".into();
+                                }
+                                ("print-queue-depth", 9) => {
                                     shell.printqueue_lines =
                                         shell.print_queue_depth.plan_rows("supplies-plan", "");
                                     shell.status = "Supplies: modelled levels".into();
@@ -17631,6 +17666,12 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 }
                                 ("search-provider-depth", 8) => {
                                     shell.searchproviders_lines =
+                                        hostexec_card_rows("indexer-rank");
+                                    shell.status =
+                                        "BM25 ranking executed in generated corpus".into();
+                                }
+                                ("search-provider-depth", 9) => {
+                                    shell.searchproviders_lines =
                                         shell.search_provider_depth.plan_rows("privacy-plan", "");
                                     shell.status = "Search privacy: queries never logged".into();
                                 }
@@ -17678,6 +17719,12 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 }
                                 ("session-power-depth", 8) => {
                                     shell.sessionpower_lines =
+                                        hostexec_card_rows("logind-schedule");
+                                    shell.status =
+                                        "Inhibit/schedule models executed; plans never execute".into();
+                                }
+                                ("session-power-depth", 9) => {
+                                    shell.sessionpower_lines =
                                         shell.session_power_depth.plan_rows("lock-plan", "");
                                     shell.status = "Lock: preview only".into();
                                 }
@@ -17718,6 +17765,12 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         "Wayland output models executed read-only".into();
                                 }
                                 ("window-rules-depth", 8) => {
+                                    shell.windowrules_lines =
+                                        hostexec_card_rows("wayland-input");
+                                    shell.status =
+                                        "Wayland input/layer models executed read-only".into();
+                                }
+                                ("window-rules-depth", 9) => {
                                     shell.windowrules_lines =
                                         shell.window_rules_depth.plan_rows("apply-plan", "");
                                     shell.status = "Window rules apply: preview only".into();
@@ -17785,11 +17838,16 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         "Kiosk watchdog policy executed; no lockdown".into();
                                 }
                                 ("kiosk-depth", 6) => {
+                                    shell.kiosk_lines = hostexec_card_rows("kiosk-allowlist");
+                                    shell.status =
+                                        "Kiosk allowlist policy executed; no lockdown".into();
+                                }
+                                ("kiosk-depth", 7) => {
                                     shell.kiosk_lines =
                                         shell.kiosk_assigned_access.plan_rows("lockdown-plan", "");
                                     shell.status = "Kiosk lockdown: preview only".into();
                                 }
-                                ("kiosk-depth", 7) => {
+                                ("kiosk-depth", 8) => {
                                     shell.kiosk_lines =
                                         shell.kiosk_assigned_access.plan_rows("exit-plan", "");
                                     shell.status = "Kiosk exit: admin plan only".into();
@@ -17845,10 +17903,15 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "A11y action model executed; counts only".into();
                                 }
                                 ("accessibility-shortcuts-depth", 7) => {
+                                    shell.a11yshortcuts_lines =
+                                        hostexec_card_rows("a11y-collection");
+                                    shell.status = "A11y collection model executed; counts only".into();
+                                }
+                                ("accessibility-shortcuts-depth", 8) => {
                                     shell.a11yshortcuts_lines = hostexec_card_rows("ime");
                                     shell.status = "Shortcut conflict re-check executed".into();
                                 }
-                                ("accessibility-shortcuts-depth", 8) => {
+                                ("accessibility-shortcuts-depth", 9) => {
                                     shell.a11yshortcuts_lines = shell
                                         .accessibility_shortcuts_depth
                                         .plan_rows("contrast-plan", "");
@@ -17897,6 +17960,11 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status =
                                         "WASM vector executed; first-party modules only".into();
                                 }
+                                ("extension-host-depth", 9) => {
+                                    shell.extensions_lines = hostexec_card_rows("wasm-global");
+                                    shell.status =
+                                        "WASM globals executed; first-party modules only".into();
+                                }
                                 ("host-leg-executor-depth", 0) => {
                                     shell.hostlegs_lines = hostexec_card_rows("probes");
                                     shell.status = "Allowlisted probes executed read-only".into();
@@ -17939,6 +18007,11 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         "D-Bus fd model executed read-only; counts only".into();
                                 }
                                 ("host-leg-executor-depth", 8) => {
+                                    shell.hostlegs_lines = hostexec_card_rows("dbus-variant");
+                                    shell.status =
+                                        "D-Bus variant model executed read-only; counts only".into();
+                                }
+                                ("host-leg-executor-depth", 9) => {
                                     shell.hostlegs_lines =
                                         shell.host_leg_executor.plan_rows("journal-plan", "");
                                     shell.status = "Executor journal: preview only".into();
@@ -21015,7 +21088,9 @@ fn surfaces_cli(args: &[String]) -> i32 {
         hostexec ipp template | hostexec session class | hostexec a11y hyperlink | hostexec kiosk multi | \
         hostexec indexer scale|scale-counts | hostexec dbus fd | hostexec wayland output | hostexec wasm vector | \
         hostexec ipp progress | hostexec session users | hostexec a11y action | hostexec kiosk watchdog | \
-        hostexec assess <repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan|session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan|indexer-deep-plan|dbus-plan|ipp-plan|ext-runtime-plan|compositor-deep-plan|session-deep-plan|a11y-deep-plan|indexer-watch-plan|dbus-props-plan|wayland-proto-plan|wasm-deep-plan|ipp-hardened-plan|session-inhibit-plan|a11y-tree-plan|indexer-inotify-plan|dbus-signals-plan|wayland-xdg-plan|wasm-interp-plan|ipp-localhost-plan|session-lockseat-plan|a11y-events-plan|kiosk-gate-plan|indexer-recursive-plan|dbus-live-plan|wayland-live-plan|wasm-control-plan|ipp-attrs-plan|session-logind-plan|a11y-registry-plan|kiosk-ime-plan|indexer-persist-plan|dbus-introspect-plan|wayland-surface-plan|wasm-bulk-plan|ipp-jobs-plan|logind-inhibit-plan|a11y-component-plan|kiosk-policy-plan|indexer-query-plan|dbus-signal-plan|wayland-dnd-plan|wasm-simd-plan|ipp-template-plan|logind-session-plan|a11y-hyperlink-plan|kiosk-multi-plan|indexer-scale-plan|dbus-fd-plan|wayland-output-plan|wasm-vector-plan|ipp-progress-plan|logind-users-plan|a11y-action-plan|kiosk-watchdog-plan>";
+        hostexec indexer rank|rank-counts | hostexec dbus variant | hostexec wayland input | hostexec wasm global | \
+        hostexec ipp finish | hostexec session schedule | hostexec a11y collection | hostexec kiosk allowlist | \
+        hostexec assess <repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan|session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan|indexer-deep-plan|dbus-plan|ipp-plan|ext-runtime-plan|compositor-deep-plan|session-deep-plan|a11y-deep-plan|indexer-watch-plan|dbus-props-plan|wayland-proto-plan|wasm-deep-plan|ipp-hardened-plan|session-inhibit-plan|a11y-tree-plan|indexer-inotify-plan|dbus-signals-plan|wayland-xdg-plan|wasm-interp-plan|ipp-localhost-plan|session-lockseat-plan|a11y-events-plan|kiosk-gate-plan|indexer-recursive-plan|dbus-live-plan|wayland-live-plan|wasm-control-plan|ipp-attrs-plan|session-logind-plan|a11y-registry-plan|kiosk-ime-plan|indexer-persist-plan|dbus-introspect-plan|wayland-surface-plan|wasm-bulk-plan|ipp-jobs-plan|logind-inhibit-plan|a11y-component-plan|kiosk-policy-plan|indexer-query-plan|dbus-signal-plan|wayland-dnd-plan|wasm-simd-plan|ipp-template-plan|logind-session-plan|a11y-hyperlink-plan|kiosk-multi-plan|indexer-scale-plan|dbus-fd-plan|wayland-output-plan|wasm-vector-plan|ipp-progress-plan|logind-users-plan|a11y-action-plan|kiosk-watchdog-plan|indexer-rank-plan|dbus-variant-plan|wayland-input-plan|wasm-global-plan|ipp-finish-plan|logind-schedule-plan|a11y-collection-plan|kiosk-allowlist-plan>";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -24010,7 +24085,49 @@ fn hostexec_cli(args: &[&str], now: i64) -> i32 {
             Ok(rows) => print(rows),
             Err(e) => fail(e),
         },
-        ["assess", op] => match crabby_shell::host_next6::agent_assess9(op) {
+        // Shell-next37 next7-depth legs (scoped/generated/fixture/loopback).
+        ["indexer", "rank"] => {
+            match crabby_shell::host_next7::indexer_rank_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "rank-counts"] => {
+            print(crabby_shell::host_next7::indexer_rank_counts(&dir))
+        }
+        ["dbus", "variant"] => {
+            print(crabby_shell::host_next7::dbus_variant_rows(&dir, now))
+        }
+        ["wayland", "input"] => {
+            print(crabby_shell::host_next7::wayland_input_rows(&dir, now))
+        }
+        ["wasm", "global"] => match crabby_shell::host_next7::wasm_global_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["ipp", "finish"] => print(crabby_shell::host_next7::ipp_finish_rows(&dir, now)),
+        ["session", "schedule"] => {
+            match crabby_shell::host_next7::logind_schedule_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["a11y", "collection"] => {
+            match crabby_shell::host_next7::a11y_collection_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["kiosk", "allowlist"] => match crabby_shell::host_next7::kiosk_allowlist_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["assess", op] => match crabby_shell::host_next7::agent_assess10(op) {
+            Some(result) => match result {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            },
+            None => match crabby_shell::host_next6::agent_assess9(op) {
             Some(result) => match result {
                 Ok(rows) => print(rows),
                 Err(e) => fail(e),
@@ -24051,6 +24168,7 @@ fn hostexec_cli(args: &[&str], now: i64) -> i32 {
                     Ok(rows) => print(rows),
                     Err(e) => fail(e),
                 },
+            },
             },
             },
             },
@@ -24499,6 +24617,39 @@ fn main() {
                     shell.settings_query = "accessibility-shortcuts-depth".into();
                 }
                 "kiosk-watchdog" => {
+                    shell.kiosk_lines = rows;
+                    shell.settings_query = "kiosk-depth".into();
+                }
+                // Shell-next37 next7-depth legs.
+                "indexer-rank" => {
+                    shell.searchproviders_lines = rows;
+                    shell.settings_query = "search-provider-depth".into();
+                }
+                "dbus-variant" => {
+                    shell.hostlegs_lines = rows;
+                    shell.settings_query = "host-leg-executor-depth".into();
+                }
+                "wayland-input" => {
+                    shell.windowrules_lines = rows;
+                    shell.settings_query = "window-rules-depth".into();
+                }
+                "wasm-global" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                "ipp-finish" => {
+                    shell.printqueue_lines = rows;
+                    shell.settings_query = "print-queue-depth".into();
+                }
+                "logind-schedule" => {
+                    shell.sessionpower_lines = rows;
+                    shell.settings_query = "session-power-depth".into();
+                }
+                "a11y-collection" => {
+                    shell.a11yshortcuts_lines = rows;
+                    shell.settings_query = "accessibility-shortcuts-depth".into();
+                }
+                "kiosk-allowlist" => {
                     shell.kiosk_lines = rows;
                     shell.settings_query = "kiosk-depth".into();
                 }

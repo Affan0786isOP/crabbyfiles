@@ -1529,6 +1529,14 @@ pub const CHROME_KEYS: &[&str] = &[
     "users_logind",
     "action_a11y",
     "watchdog_kiosk",
+    "rank_index",
+    "variant_dbus",
+    "input_wayland",
+    "global_wasm",
+    "finish_ipp",
+    "schedule_logind",
+    "collection_a11y",
+    "allowlist_kiosk",
     "add_tile",
     "remove_tile",
     "reset",
@@ -1723,6 +1731,14 @@ const EN: &[(&str, &str)] = &[
     ("users_logind", "Users/seat"),
     ("action_a11y", "A11y actions"),
     ("watchdog_kiosk", "Kiosk watchdog"),
+    ("rank_index", "Rank"),
+    ("variant_dbus", "D-Bus variant"),
+    ("input_wayland", "Wayland input"),
+    ("global_wasm", "WASM globals"),
+    ("finish_ipp", "IPP finishing"),
+    ("schedule_logind", "Inhibit/schedule"),
+    ("collection_a11y", "A11y collection"),
+    ("allowlist_kiosk", "Kiosk allowlist"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1931,6 +1947,14 @@ const FR: &[(&str, &str)] = &[
     ("users_logind", "Utilisateurs"),
     ("action_a11y", "Actions accès"),
     ("watchdog_kiosk", "Kiosque surveillance"),
+    ("rank_index", "Classement"),
+    ("variant_dbus", "D-Bus variante"),
+    ("input_wayland", "Wayland entrée"),
+    ("global_wasm", "WASM globales"),
+    ("finish_ipp", "IPP finition"),
+    ("schedule_logind", "Inhibition/planif."),
+    ("collection_a11y", "Collection accès"),
+    ("allowlist_kiosk", "Kiosque liste"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -2136,6 +2160,14 @@ const ES: &[(&str, &str)] = &[
     ("users_logind", "Usuarios"),
     ("action_a11y", "Acciones acceso"),
     ("watchdog_kiosk", "Quiosco vigilancia"),
+    ("rank_index", "Clasificación"),
+    ("variant_dbus", "D-Bus variante"),
+    ("input_wayland", "Wayland entrada"),
+    ("global_wasm", "WASM globales"),
+    ("finish_ipp", "IPP acabado"),
+    ("schedule_logind", "Inhibir/programar"),
+    ("collection_a11y", "Colección acceso"),
+    ("allowlist_kiosk", "Quiosco lista"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -2342,6 +2374,14 @@ const DE: &[(&str, &str)] = &[
     ("users_logind", "Benutzer/Sitz"),
     ("action_a11y", "A11y-Aktionen"),
     ("watchdog_kiosk", "Kiosk-Watchdog"),
+    ("rank_index", "Rangfolge"),
+    ("variant_dbus", "D-Bus-Variante"),
+    ("input_wayland", "Wayland-Eingabe"),
+    ("global_wasm", "WASM-Globale"),
+    ("finish_ipp", "IPP-Finishing"),
+    ("schedule_logind", "Inhibit/Zeitplan"),
+    ("collection_a11y", "A11y-Sammlung"),
+    ("allowlist_kiosk", "Kiosk-Allowlist"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -2522,6 +2562,14 @@ const AR: &[(&str, &str)] = &[
     ("users_logind", "المستخدمون"),
     ("action_a11y", "إجراءات الوصول"),
     ("watchdog_kiosk", "مراقبة الكشك"),
+    ("rank_index", "الترتيب"),
+    ("variant_dbus", "متغير D-Bus"),
+    ("input_wayland", "إدخال Wayland"),
+    ("global_wasm", "عموميات WASM"),
+    ("finish_ipp", "إنهاء IPP"),
+    ("schedule_logind", "المنع/الجدولة"),
+    ("collection_a11y", "مجموعة الوصول"),
+    ("allowlist_kiosk", "قائمة الكشك"),
 ];
 
 // ---------- shell accessibility tree ----------

@@ -2522,6 +2522,73 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell host next7-depth legs indexer-rank/D-Bus-variant/Wayland-input/WASM-global/IPP-finish/logind-schedule/a11y-collection/kiosk-allowlist (2026-12-19, chief/shell-next37)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered host_next 61 passed
+      (incl. 8 new shell_next37 tests: indexer rank
+      BM25/phrase/prefix/fuzzy + 0600; D-Bus variant
+      signature/match-rule/error; Wayland repeat/pointer/
+      lock/layer geometry; WASM i64=126/f64=3.75 globals,
+      memory.grow cap, table null, atomics/third-party
+      refusals, audit 0600; IPP finishing negotiation/
+      reasons + loopback Get-Printer-Attributes; logind
+      inhibit/schedule/cgroup + summary 0600; AT-SPI
+      collection/table/hypertext/value; kiosk allowlist/
+      URL/IME/OSK/audit 0600 + agent assess10 plan-only
+      with execute-shaped ops refused); shell bin 36
+      passed; crabby-agent shell 11 + catalog_pin 1 passed
+      (catalog pin 865 = 863 + 2); cargo check bin+agent
+      green; i18n parity 0 errors (40 pre-existing
+      unused-key warnings). Re-runs disclosed: lib
+      host_next7 first run 7 passed / 1 failed (test
+      asserted Some(..) where rows render Ok(..)), fixed
+      and re-run in the 61/61 host_next suite; one bin
+      test compile was OOM-killed (SIGKILL) under parallel
+      lane memory pressure, re-run with -j2 green; no code
+      change from the OOM. CLI smoke in an isolated HOME
+      only: indexer rank + rank-counts, dbus variant,
+      wayland input, wasm global, ipp finish, session
+      schedule, a11y collection, kiosk allowlist all exit
+      0 with executed rows; assess *-plan sampled exit 0,
+      assess ipp-cancel/poweroff exit 1, indexer bogus
+      exit 2 usage; summary/audit/registry/journal files
+      0600. What was really executed: everything above
+      inside isolated test HOME / explicitly scoped state
+      dirs and the 127.0.0.1 ephemeral fake IPP server;
+      what is modelled/fixture: see CORE_SUITE_GAPS
+      shell-next37 table (generated corpus labelled, no
+      session bus/compositor/CUPS/AT-SPI service on this
+      VM, no third-party code, no power/print/compositor/
+      session/kiosk execution). 24 screenshots (hostnext7
+      indexer-rank/dbus-variant/wayland-input/wasm-global/
+      ipp-finish/logind-schedule/a11y-collection/
+      kiosk-allowlist x Light/Dark/Glass, real executor
+      results from an isolated HOME via
+      CRABBY_HOSTEXEC_CARD) read visually (samples across
+      themes incl. Glass; opaque Glass, no overlap/tofu
+      beyond the card renderer's standard row/button
+      ellipsis); gallery header == refs == disk == 2604
+      (2589 ### headings, 15 pre-existing grouped entries
+      untouched, no missing/unindexed/duplicate refs).
+      Pre-existing warnings documented, not chased: unused
+      items in shell lib, one bin unreachable-pattern
+      warning.
+- [ ] Real-host proof owed (shell-next37 legs): indexer
+      ranking/phrase/fuzzy over a real-home corpus with
+      live inotify wiring; live session-bus variant/match
+      -rule subscription and method calls; real compositor
+      keyboard repeat/relative-pointer/pointer-lock/
+      layer-shell; third-party WASM under sandbox
+      enforcement with cryptographic verification (atomics/
+      threads/full proposals unimplemented); real CUPS
+      finishing/state-reasons/printer attributes; real
+      logind inhibitor taking/scheduled shutdown/cgroup/
+      display-manager lock; real AT-SPI registry/screen
+      reader; real kiosk lockdown + IME engine + OSK +
+      allowlist enforcement + exit gesture. No live
+      enforcement beyond scoped/generated/fixture/loopback
+      execution is claimed.
+
 ## Shell host next6-depth legs indexer-scale/D-Bus-fd/Wayland-output/WASM-vector/IPP-progress/logind-users/a11y-action/kiosk-watchdog (2026-12-19, chief/shell-next36)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered host_next 53 passed

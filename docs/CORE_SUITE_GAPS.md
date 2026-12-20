@@ -8,6 +8,60 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Shell host next7-depth legs, chief/shell-next37)
+
+Audit of base 92b7bde1 (shell-next36 next6-depth legs
+landed; remaining depth was indexer ranking/phrase/
+prefix/fuzzy, D-Bus variant/dict/match-rule/error,
+Wayland keyboard-repeat/relative-pointer/lock/layer,
+WASM i64/f64/globals/memory-grow/table/atomics, IPP
+finishing/reasons/attributes, logind inhibit/schedule/
+cgroup/class, AT-SPI collection/table/hypertext/value
+and kiosk allowlist/URL/IME-composition/OSK/audit):
+all eight next7-depth candidates built in the new
+`host_next7` module, no substitution, no new dependency
+(own-code wire subsets keep the pure-Rust audited-dep
+policy), existing panels not rebuilt. One honest
+substitution inside leg 1: the 600-document corpus is
+deterministically generated in scope (labelled generated,
+summary 0600) rather than files written to disk; no user
+files are read either way. Executed vs modelled/fixture
+per leg:
+
+| Leg | Executed for real | Modelled / fixture / owed |
+|---|---|---|
+| Indexer rank | generated 600 docs, BM25 top-10 monotone with deterministic tie-break, positional phrase hits, prefix expansion capped, fuzzy edit-distance<=1 exact-first, summary 0600 | real-home corpus ranking quality, live index interop |
+| D-Bus variant | signature parser (valid 7/7 incl. a{sa{sv}}, invalid refused 8/8, complete-types counted), variant dict unwrap redacted, match-rule validator (4 keys, bad refused 5/5), error classes=6 | live session-bus variant/match subscription |
+| Wayland input | keyboard repeat schedule (15 repeats by 1s at 400ms/25s, disabled rate=0), relative-pointer accumulation, lock clamp, layer anchor geometry (bottom panel + top-right toast exact, bad anchors refused) | real compositor seat/layer-shell/input |
+| Extension WASM globals | i64 (40+2)*3=126 and f64 1.5+2.25=3.75 via mutable globals, memory.grow 1->2 pages with over-cap -1, table null get, atomics + third-party refusals, audit 0600 | third-party WASM under sandbox enforcement, fuller proposals |
+| IPP finishing | finishing/source/format negotiation with named substitutions, state-reasons severity tally (e=1 w=1 r=2 unknown=1), Get-Printer-Attributes loopback roundtrip, mutating/non-loopback refused | real CUPS finishing/reasons/attributes |
+| Session logind schedule | inhibitor validate/assess (delay/block-weak/block, bad refused), scheduled-shutdown assessment (1800s remaining), cgroup path shape valid/malformed, summary 0600 | real logind inhibit/schedule/cgroup, display-manager lock |
+| AT-SPI collection | collection query matched indices [0,1], table cell/header + out-of-range refusal, hypertext link-at-offset + overlap refusal, value percent/step/clamp | real AT-SPI registry/screen reader |
+| Kiosk allowlist/IME | allowlist decisions 2/4, URL filter 2/5 (https-only, subdomain ok, spoof denied), IME composition candidate/commit/cancel by lengths, OSK layers, audit chain verified + tamper detected, 0600 | real kiosk lockdown + IME engine + OSK + exit gesture |
+
+Safety: scoped dirs only (absolute, no parent
+components, symlinks refused), fixed allowlists,
+caps/timeouts, network limited to the 127.0.0.1
+ephemeral fake IPP server, counts-only journal/agent
+forms, no credential/unlock/power/print/extension-execute
+verb or CLI op exists (asserted in tests). Card buttons
+run the legs (Rank / D-Bus variant / Wayland input /
+WASM globals / IPP finishing / Inhibit/schedule / A11y
+collection / Kiosk allowlist; chrome i18n en/es/fr/de/ar).
+Agent verbs `hostlegs10_state` (sensitive, counts/journal
+tails) and `hostlegs10_assess` (host-confirmation-only,
+plan/assess only). Catalog 863 to 865 measured from the
+pin test. Remaining shell backlog: real-host proof of
+every leg in TESTING_BACKLOG (real-home indexer ranking
++ live inotify, live session-bus variant/match calls,
+compositor input/layer-shell, CUPS/IPP finishing/
+reasons, logind inhibit/schedule/cgroup/display-manager
+lock, AT-SPI registry/screen reader, kiosk lockdown +
+IME engine + OSK, extension runtime with cryptographic
+verification and fuller WASM proposals). No live
+enforcement beyond the scoped/generated/fixture/loopback
+execution above is claimed.
+
 ## Closed 2026-12-18 (Mail/Calendar Leap-22, chief)
 
 - Calendar: Microsoft Graph delta sync (persisted
