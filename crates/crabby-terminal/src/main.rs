@@ -3693,6 +3693,47 @@ fn chord_from_event(key: Key, modifiers: Modifiers) -> Option<BindChord> {
     ))
 }
 
+/// `O_NONBLOCK` for the config open, per OS: the value is
+/// NOT portable across unix. Linux/Android (asm-generic)
+/// use `0o4000`; Darwin and the BSDs use `0x0004` — on
+/// macOS `0o4000` is `O_EXLOCK`, so passing the Linux value
+/// there would take an exclusive lock instead of opening
+/// non-blocking and the FIFO-swap protection would not
+/// exist. Linux alpha/mips/parisc/sparc also override the
+/// generic value, so they (and any other unix whose value
+/// is not pinned here) get `None`: a plain open behind the
+/// metadata gate, never a guessed flag that could mean
+/// something else.
+fn o_nonblock_flag() -> Option<i32> {
+    if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "alpha",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "parisc",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    )) {
+        Some(0o4000)
+    } else if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )) {
+        Some(0x0004)
+    } else {
+        None
+    }
+}
+
 /// Bounded config-file read for keybindings/scheme: regular
 /// files only (a FIFO would block), 256 KiB cap, lossy
 /// UTF-8 (the parsers report bad lines; invalid bytes must
@@ -3717,18 +3758,14 @@ fn read_config_text(path: &std::path::Path) -> Option<String> {
     // makes that open return at once, and the post-open
     // is_file re-check then refuses it. (Reading a regular
     // file is unaffected by the flag.)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
     #[cfg(unix)]
-    let file = {
+    if let Some(flag) = o_nonblock_flag() {
         use std::os::unix::fs::OpenOptionsExt;
-        const O_NONBLOCK: i32 = 0o4000;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NONBLOCK)
-            .open(path)
-            .ok()?
-    };
-    #[cfg(not(unix))]
-    let file = std::fs::File::open(path).ok()?;
+        options.custom_flags(flag);
+    }
+    let file = options.open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -6426,6 +6463,51 @@ mod tests {
         assert!(!app.find_open);
         assert!(app.notice.is_none());
     }
+    #[test]
+    fn o_nonblock_flag_matches_target_os() {
+        // Pin the per-OS value: a regression to one unix-wide
+        // constant (the Linux 0o4000 on macOS, where it is
+        // O_EXLOCK) must fail here on the affected target.
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "alpha",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "parisc",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ))]
+        assert_eq!(o_nonblock_flag(), Some(0o4000));
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        assert_eq!(o_nonblock_flag(), Some(0x0004));
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        assert_eq!(o_nonblock_flag(), None);
+    }
+
     #[test]
     fn read_config_text_refuses_non_regular_and_oversized() {
         let dir =

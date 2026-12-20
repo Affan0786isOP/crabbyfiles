@@ -128,12 +128,18 @@ pub fn valid_mouse_coord(value: u32) -> bool {
 /// marker 3, wheel 64/65, plus shift/alt/ctrl/motion bits
 /// (4/8/16/32). Any other bit — or a base no button produces
 /// (e.g. 5, 66, 128) — is not a report this terminal could
-/// have sent and is refused on decode.
+/// have sent and is refused on decode. Wheel+motion (64|32)
+/// is refused too: `encode_mouse` never emits it (a wheel
+/// tick is a press, not a held button that can move), and no
+/// terminal reports it, so decoder and encoder agree.
 pub fn valid_mouse_code(code: u32) -> bool {
     if code & !(64 | 32 | 16 | 8 | 4 | 3) != 0 {
         return false;
     }
     let base = code & (64 | 3);
+    if matches!(base, 64 | 65) && code & 32 != 0 {
+        return false;
+    }
     matches!(base, 0 | 1 | 2 | 3 | 64 | 65)
 }
 
@@ -407,6 +413,10 @@ mod tests {
             b"\x1b[<128;1;1M",    // stray bit
             b"\x1b[<67;1;1M",     // base no button produces
             b"\x1b[<66;1;1M",     // wheel base +2
+            b"\x1b[<96;1;1M",     // wheel-up + motion (64|32)
+            b"\x1b[<97;1;1M",     // wheel-down + motion
+            b"\x1b[<100;1;1M",    // wheel + motion + shift
+            b"\x1b[<64;1;1m",     // wheel release: never sent
             b"\x1b[<999;1;1M",    // huge code
             b"\x1b[32;0;1M",      // urxvt col 0
             b"\x1b[31;1;1M",      // urxvt code below +32

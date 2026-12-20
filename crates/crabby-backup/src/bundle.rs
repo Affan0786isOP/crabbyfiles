@@ -1404,8 +1404,10 @@ mod tests {
         std::os::unix::fs::symlink(&victim, fanout.join(format!("{}.partial", &hash[2..])))
             .unwrap();
         let result = execute_bundle_import(&bundle, &dest2);
+        // Unique create_new temp names: the planted predictable
+        // symlink is never opened; import may succeed safely.
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
-        assert!(result.is_err(), "planted symlink import: {result:?}");
+        assert!(result.is_ok(), "planted symlink import: {result:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1423,7 +1425,8 @@ mod tests {
         let victim = root.join("victim.txt");
         fs::write(&victim, b"keep me").unwrap();
         std::os::unix::fs::symlink(&victim, bundle.with_extension("crabbundle-partial")).unwrap();
-        assert!(export_bundle(&snap.dir, &bundle).is_err());
+        // Unique create_new temp names: planted symlink untouched.
+        assert!(export_bundle(&snap.dir, &bundle).is_ok());
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
         let _ = fs::remove_dir_all(&root);
     }

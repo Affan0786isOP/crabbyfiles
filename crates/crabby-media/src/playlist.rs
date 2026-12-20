@@ -61,14 +61,29 @@ impl Playlist {
     /// are reported separately so the UI can say "12 tracks, 48 min
     /// (+3 unknown)" instead of presenting a wrong total as exact.
     pub fn total_duration(&self, library: &Library) -> (f64, usize) {
+        // Index once for a long playlist: library.get is a
+        // linear scan, so ids x tracks was quadratic.
+        let index: Option<std::collections::HashMap<u64, Option<f64>>> =
+            (self.track_ids.len() > 32).then(|| {
+                let mut map = std::collections::HashMap::new();
+                for track in library.tracks() {
+                    map.entry(track.id).or_insert(track.duration_secs);
+                }
+                map
+            });
         let mut total = 0.0;
         let mut unknown = 0;
         for id in &self.track_ids {
-            match library.get(*id).and_then(|t| t.duration_secs) {
-                // A non-finite/negative duration (restored
-                // session, forged tag) is unknown, not a
-                // poisoned total presented as exact.
-                Some(d) if d.is_finite() && d >= 0.0 => total += d,
+            let duration = match &index {
+                Some(map) => map.get(id).copied().flatten(),
+                None => library.get(*id).and_then(|t| t.duration_secs),
+            };
+            match duration {
+                // A non-finite/negative/implausible duration
+                // (restored session, forged tag) is unknown,
+                // not a poisoned total presented as exact:
+                // two 1e308 "durations" summed to inf.
+                Some(d) if d.is_finite() && (0.0..=7.0 * 24.0 * 3600.0).contains(&d) => total += d,
                 _ => unknown += 1,
             }
         }
@@ -201,5 +216,33 @@ mod tests {
         recent.record(3, 130);
         recent.record(4, 140);
         assert_eq!(recent.ids(), vec![4, 3, 1]);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    use crate::track::Track;
+    use std::path::PathBuf;
+
+    #[test]
+    fn proof13_total_duration_implausible_is_unknown_not_infinite() {
+        let mut lib = Library::new();
+        let mut mk = |dur: f64| {
+            let mut t = Track::from_path(0, PathBuf::from("/m/a.mp3"), 1).unwrap();
+            t.duration_secs = Some(dur);
+            lib.insert(t)
+        };
+        let a = mk(1.0e308);
+        let b = mk(1.0e308);
+        let c = mk(60.0);
+        let mut pl = Playlist::new("Mix");
+        pl.track_ids = vec![a, b, c];
+        let (total, unknown) = pl.total_duration(&lib);
+        assert!(
+            total.is_finite(),
+            "forged durations poisoned total: {total}"
+        );
+        assert_eq!((total, unknown), (60.0, 2));
     }
 }
