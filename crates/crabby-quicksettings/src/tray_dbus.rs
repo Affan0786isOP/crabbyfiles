@@ -52,7 +52,6 @@ const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Registered-item strings / property dicts from a hostile app
 /// or watcher are capped before any allocation-heavy work.
-#[cfg(unix)]
 const MAX_REGISTERED: usize = 512;
 const MAX_PROPS: usize = 128;
 const MAX_MENU_DEPTH: u8 = 6;
@@ -83,13 +82,15 @@ pub fn valid_bus_name(name: &str) -> bool {
     }
     if let Some(unique) = name.strip_prefix(':') {
         let mut parts = unique.split('.');
+        // Canonical unique-name numbers: no leading zeros.
+        let canon = |s: &str| {
+            !s.is_empty()
+                && s.bytes().all(|c| c.is_ascii_digit())
+                && (s.len() == 1 || !s.starts_with('0'))
+        };
         return matches!(
             (parts.next(), parts.next(), parts.next()),
-            (Some(a), Some(b), None)
-                if !a.is_empty()
-                    && !b.is_empty()
-                    && a.bytes().all(|c| c.is_ascii_digit())
-                    && b.bytes().all(|c| c.is_ascii_digit())
+            (Some(a), Some(b), None) if canon(a) && canon(b)
         );
     }
     name.contains('.')
@@ -119,8 +120,13 @@ pub fn valid_object_path(path: &str) -> bool {
 /// (`service/path`, service may itself contain no `/`) into
 /// (service, path). A bare service means the default path.
 pub fn parse_registered(entry: &str) -> Option<(String, String)> {
-    let entry = entry.trim();
-    if entry.is_empty() || entry.len() > 512 || entry.chars().any(|c| c.is_control()) {
+    // No silent trim: surrounding whitespace/control is a
+    // malformed registration string, not a service name.
+    if entry.is_empty()
+        || entry.len() > 512
+        || entry.trim() != entry
+        || entry.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
     let (service, path) = match entry.find('/') {
@@ -384,7 +390,10 @@ fn walk_menu(
                 && !matches!(
                     c,
                     '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{feff}'
+                        | '\u{2060}'..='\u{206f}' | '\u{00ad}' | '\u{feff}'
+                        | '\u{061c}' | '\u{034f}' | '\u{180e}'
+                        | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
+                        | '\u{fff9}'..='\u{fffc}' | '\u{e0000}'..='\u{e007f}'
                 )
         })
         .collect();
@@ -1328,24 +1337,40 @@ impl SniTransport {
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
     pub fn fetch_item(&mut self, _service: &str, _path: &str) {}
+    fn check_coords(x: i32, y: i32) -> Result<(), String> {
+        if x.unsigned_abs() > 100_000 || y.unsigned_abs() > 100_000 {
+            return Err("refusing tray activation at implausible coordinates".into());
+        }
+        Ok(())
+    }
+    fn check_scroll_delta(delta: i32) -> Result<(), String> {
+        if delta == 0 || delta.unsigned_abs() > 10_000 {
+            return Err("refusing tray scroll with zero/implausible delta".into());
+        }
+        Ok(())
+    }
     pub fn poll(&mut self, _timeout: Duration) -> bool {
         false
     }
-    pub fn activate(&mut self, _item: &TrayItem, _x: i32, _y: i32) -> Result<(), String> {
+    pub fn activate(&mut self, _item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
-    pub fn secondary_activate(&mut self, _item: &TrayItem, _x: i32, _y: i32) -> Result<(), String> {
+    pub fn secondary_activate(&mut self, _item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
-    pub fn context_menu(&mut self, _item: &TrayItem, _x: i32, _y: i32) -> Result<(), String> {
+    pub fn context_menu(&mut self, _item: &TrayItem, x: i32, y: i32) -> Result<(), String> {
+        Self::check_coords(x, y)?;
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
     pub fn scroll(
         &mut self,
         _item: &TrayItem,
-        _delta: i32,
+        delta: i32,
         _horizontal: bool,
     ) -> Result<(), String> {
+        Self::check_scroll_delta(delta)?;
         Err("StatusNotifierItem D-Bus tray requires Unix".into())
     }
     pub fn menu_click(&mut self, _item: &TrayItem, _entry_id: i32) -> Result<(), String> {
@@ -2067,5 +2092,35 @@ mod proof2_tests {
         assert!(SniTransport::check_scroll_delta(-10_000).is_ok());
         assert!(SniTransport::check_scroll_delta(10_001).is_err());
         assert!(SniTransport::check_scroll_delta(-10_001).is_err());
+    }
+    #[test]
+    fn proof62_registered_no_trim_and_menu_label_format_free() {
+        assert_eq!(parse_registered(" org.example.App"), None);
+        assert_eq!(parse_registered("org.example.App\n"), None);
+        assert_eq!(parse_registered(":01.42/StatusNotifierItem"), None);
+        assert_eq!(parse_registered(":1.042/StatusNotifierItem"), None);
+        let entry = |id: i32, label: &str, kids: Vec<Value>| {
+            Value::Struct(vec![
+                Value::Int32(id),
+                Value::dict(
+                    "s",
+                    "v",
+                    vec![(
+                        Value::String("label".into()),
+                        variant(Value::String(label.into())),
+                    )],
+                ),
+                Value::array("v", kids.into_iter().map(variant).collect()),
+            ])
+        };
+        let layout = vec![
+            Value::UInt32(1),
+            entry(
+                0,
+                "",
+                vec![entry(1, "A\u{061c}B\u{206a}C\u{e0041}D\u{fe0f}E", vec![])],
+            ),
+        ];
+        assert_eq!(parse_menu_layout(&layout)[0].label, "ABCDE");
     }
 }

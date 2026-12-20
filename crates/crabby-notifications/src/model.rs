@@ -172,6 +172,11 @@ pub struct NewNotification {
     /// freedesktop `replaces_id`: update this live notification
     /// in place instead of stacking a new one.
     pub replaces_id: Option<u64>,
+    /// freedesktop `transient` hint: show live only. Never
+    /// written to the shared store and never kept in history
+    /// after close/suppression (senders use it for content
+    /// that must not linger, e.g. one-time codes).
+    pub transient: bool,
 }
 
 impl NewNotification {
@@ -193,7 +198,12 @@ impl NewNotification {
             expires_in_secs: None,
             source: Source::Local,
             replaces_id: None,
+            transient: false,
         }
+    }
+    pub fn transient(mut self, transient: bool) -> Self {
+        self.transient = transient;
+        self
     }
     pub fn urgency(mut self, u: Urgency) -> Self {
         self.urgency = u;
@@ -233,6 +243,9 @@ pub struct Notification {
     pub read: bool,
     pub snoozed_until_unix: Option<i64>,
     pub source: Source,
+    /// Live-only (freedesktop `transient`): excluded from the
+    /// persisted store and from history on close.
+    pub transient: bool,
 }
 
 impl Notification {
@@ -317,13 +330,17 @@ impl Default for QuietHours {
 impl QuietHours {
     pub fn is_active(&self, minute_of_day: u16) -> bool {
         // Public fields may hold out-of-range minutes from a
-        // hand-built/restored value; normalize before comparing.
-        let start = self.start_min % 1440;
-        let end = self.end_min % 1440;
-        if !self.enabled || start == end {
+        // hand-built/restored value; fail closed instead of
+        // modulo-coercing them into a real window.
+        if !self.enabled
+            || self.start_min >= 1440
+            || self.end_min >= 1440
+            || minute_of_day >= 1440
+            || self.start_min == self.end_min
+        {
             return false;
         }
-        let m = minute_of_day % 1440;
+        let (start, end, m) = (self.start_min, self.end_min, minute_of_day);
         if start < end {
             m >= start && m < end
         } else {
@@ -511,14 +528,24 @@ pub fn sanitize_text(s: &str, max: usize, allow_newlines: bool) -> String {
             // text past readers and filters (soft hyphen, word
             // joiner, invisible operators, language/tag chars).
             | '\u{00ad}'
+            | '\u{034f}'
             | '\u{061c}'
-            | '\u{180e}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200d}'
+            | '\u{2028}'..='\u{2029}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
             | '\u{fff9}'..='\u{fffb}'
-            | '\u{e0001}'
-            | '\u{e0020}'..='\u{e007f}' => None,
+            | '\u{fffc}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' => None,
             c => Some(c),
         })
         .collect();
@@ -842,6 +869,17 @@ impl Center {
         let actions = sanitize_actions(new.actions);
 
         if let Delivery::Suppressed(why) = &delivery {
+            // keep_history=false means closed is gone, including
+            // suppressed: a blocked app must not retain bodies
+            // in (or flood/evict) history it opted out of.
+            // Transient likewise never enters history.
+            if !perm.keep_history || new.transient {
+                return Ok(PostOutcome {
+                    id: None,
+                    delivery,
+                    replaced: false,
+                });
+            }
             let id = self.alloc_id();
             self.push_history(HistoryEntry {
                 id,
@@ -885,6 +923,7 @@ impl Center {
                 existing.read = false;
                 existing.snoozed_until_unix = None;
                 existing.source = new.source;
+                existing.transient = new.transient;
                 return Ok(PostOutcome {
                     id: Some(rid),
                     delivery,
@@ -893,6 +932,55 @@ impl Center {
             }
         }
 
+        // Make room BEFORE inserting, from existing items only.
+        // Insert-then-enforce could evict the just-posted item
+        // itself (the only non-critical in a critical-full
+        // inbox) while still reporting Banner + a live id.
+        while self.items.len() >= self.item_cap() {
+            let idx = self
+                .items
+                .iter()
+                .rposition(|n| n.read && n.urgency != Urgency::Critical)
+                .or_else(|| {
+                    self.items
+                        .iter()
+                        .rposition(|n| n.urgency != Urgency::Critical)
+                })
+                .or_else(|| {
+                    // All-critical inbox: only a new critical may
+                    // displace the oldest critical.
+                    (new.urgency == Urgency::Critical).then(|| self.items.len().saturating_sub(1))
+                });
+            match idx {
+                Some(idx) => {
+                    let dropped = self.items.remove(idx);
+                    self.record_closed(dropped, now_unix, CloseReason::Expired);
+                }
+                None => {
+                    let why = "inbox is full of critical notifications".to_string();
+                    if perm.keep_history && !new.transient {
+                        let id = self.alloc_id();
+                        self.push_history(HistoryEntry {
+                            id,
+                            app_id,
+                            app_name,
+                            title,
+                            body,
+                            urgency: new.urgency,
+                            created_unix: now_unix,
+                            closed_unix: now_unix,
+                            reason: CloseReason::Suppressed(why.clone()),
+                            source: new.source,
+                        });
+                    }
+                    return Ok(PostOutcome {
+                        id: None,
+                        delivery: Delivery::Suppressed(why),
+                        replaced: false,
+                    });
+                }
+            }
+        }
         let id = self.alloc_id();
         self.items.insert(
             0,
@@ -911,6 +999,7 @@ impl Center {
                 read: false,
                 snoozed_until_unix: None,
                 source: new.source,
+                transient: new.transient,
             },
         );
         self.enforce_cap(now_unix);
@@ -965,6 +1054,9 @@ impl Center {
     }
 
     fn record_closed(&mut self, n: Notification, now_unix: i64, reason: CloseReason) {
+        if n.transient {
+            return;
+        }
         let keep = self
             .permission(&n.app_id)
             .map(|p| p.keep_history)
@@ -1247,7 +1339,7 @@ impl Center {
             n.expires_unix = n.expires_unix.map(clamp_timestamp);
             n.snoozed_until_unix = n.snoozed_until_unix.map(clamp_timestamp);
         }
-        items.retain(|n| !n.app_id.is_empty() && !n.title.is_empty());
+        items.retain(|n| !n.app_id.is_empty() && !n.app_name.is_empty() && !n.title.is_empty());
         let mut seen_hist = std::collections::HashSet::new();
         let mut history: Vec<HistoryEntry> = history
             .into_iter()
@@ -1271,7 +1363,12 @@ impl Center {
                 other => other,
             };
         }
-        history.retain(|h| !h.app_id.is_empty() && !h.title.is_empty());
+        // One shared id space: a history row reusing a live
+        // item's id would duplicate when that item closes and
+        // shadow it in id lookups. Live wins; drop the copy.
+        let live_ids: std::collections::HashSet<u64> = items.iter().map(|n| n.id).collect();
+        history
+            .retain(|h| !h.app_id.is_empty() && !h.title.is_empty() && !live_ids.contains(&h.id));
         let mut seen_apps = std::collections::HashSet::new();
         let mut deduped: Vec<AppPermission> = Vec::new();
         for mut p in permissions.into_iter().take(MAX_PERMISSIONS) {
@@ -1299,6 +1396,12 @@ impl Center {
 /// "just now", "5m ago", "2h ago", "3d ago", else a day count.
 pub fn relative_label(now_unix: i64, then_unix: i64) -> String {
     let d = now_unix.saturating_sub(then_unix);
+    if d < -45 {
+        // A future timestamp (clock skew, restored store) is
+        // not "just now"; label it as future, symmetric with
+        // future_label.
+        return future_label(now_unix, then_unix);
+    }
     if d < 45 {
         "just now".into()
     } else if d < 3600 {
@@ -1836,7 +1939,8 @@ mod tests {
         );
         assert_eq!(relative_label(i64::MAX, i64::MIN).contains("w ago"), true);
         assert_eq!(future_label(i64::MIN, i64::MAX).contains("in "), true);
-        assert_eq!(relative_label(i64::MIN, i64::MAX), "just now");
+        // Far-future is labelled future, never "just now".
+        assert!(relative_label(i64::MIN, i64::MAX).starts_with("in "));
         // Oversized parse inputs are rejected, not allocated.
         assert_eq!(Urgency::parse(&"x".repeat(100_000)), None);
         assert_eq!(FocusMode::parse(&"x".repeat(100_000)), None);
@@ -1864,6 +1968,7 @@ mod tests {
             read: false,
             snoozed_until_unix: None,
             source: Source::Local,
+            transient: false,
         };
         let mut c = Center::default();
         c.max_items = usize::MAX; // public field cannot unbound us
@@ -1905,6 +2010,7 @@ mod tests {
             read: false,
             snoozed_until_unix: None,
             source: Source::Local,
+            transient: false,
         };
         assert_eq!(c.restore_items(vec![snap]), 1);
         let out = c.post(note("mail", "New"), NOW).unwrap();
@@ -1937,5 +2043,95 @@ mod tests {
         assert_ne!(second.id, first.id);
         assert!(!second.replaced);
         assert_eq!(c.get(first.id.unwrap()).unwrap().title, "Hi");
+    }
+
+    #[test]
+    fn proof25_relative_label_future_not_just_now() {
+        assert_eq!(relative_label(1_000, 1_000 + 86_400), "in 1d");
+        assert_eq!(relative_label(1_000, 1_000 + 3_600), "in 1h");
+        assert_eq!(relative_label(1_000, 990), "just now");
+    }
+
+    #[test]
+    fn proof25_cap_eviction_never_drops_just_posted_as_banner() {
+        let mut c = Center::default();
+        c.max_items = 1;
+        let crit = c
+            .post(
+                NewNotification::new("sys", "Sys", "Disk failing", "b").urgency(Urgency::Critical),
+                NOW,
+            )
+            .unwrap();
+        let normal = c
+            .post(NewNotification::new("mail", "Mail", "Hi", "b"), NOW + 1)
+            .unwrap();
+        // Inbox is full of critical items: the normal post must
+        // not report Banner + a live id for an item cap
+        // eviction immediately dropped.
+        assert_eq!(normal.id, None);
+        assert!(matches!(normal.delivery, Delivery::Suppressed(_)));
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.items()[0].id, crit.id.unwrap());
+        // A new critical does make room (oldest critical closes).
+        let crit2 = c
+            .post(
+                NewNotification::new("sys", "Sys", "Fire", "b").urgency(Urgency::Critical),
+                NOW + 2,
+            )
+            .unwrap();
+        assert!(crit2.id.is_some());
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.items()[0].title, "Fire");
+    }
+
+    #[test]
+    fn proof25_suppressed_post_honours_keep_history_off() {
+        let mut c = Center::default();
+        {
+            let perm = c.permission_mut("spam", "Spam");
+            perm.allowed = false;
+            perm.keep_history = false;
+        }
+        let out = c
+            .post(NewNotification::new("spam", "Spam", "Buy now", "body"), NOW)
+            .unwrap();
+        assert!(matches!(out.delivery, Delivery::Suppressed(_)));
+        assert!(c.history().is_empty(), "keep_history=false means gone");
+    }
+
+    #[test]
+    fn proof35_sanitize_strips_invisible_fillers() {
+        for c in [
+            '\u{034f}', '\u{115f}', '\u{1160}', '\u{17b4}', '\u{17b5}', '\u{3164}', '\u{ffa0}',
+            '\u{2800}',
+        ] {
+            assert_eq!(
+                sanitize_text(&format!("ma{c}il"), 128, false),
+                "mail",
+                "{c:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof63_quiet_hours_out_of_range_never_active() {
+        let q = QuietHours {
+            start_min: 22 * 60,
+            end_min: 7 * 60,
+            enabled: true,
+        };
+        assert!(q.is_active(23 * 60));
+        assert!(!q.is_active(1440 + 23 * 60), "minute wraps into window");
+        let bad = QuietHours {
+            start_min: 1440 + 22 * 60,
+            end_min: 7 * 60,
+            enabled: true,
+        };
+        assert!(!bad.is_active(23 * 60), "hand-built start wraps");
+        let bad = QuietHours {
+            start_min: 22 * 60,
+            end_min: 1440 + 7 * 60,
+            enabled: true,
+        };
+        assert!(!bad.is_active(3 * 60), "hand-built end wraps");
     }
 }

@@ -99,6 +99,20 @@ app, the testing still owed before the app can be called done.
 - [ ] Honest remaining limits written in the PR body and mirrored
       as unchecked boxes below
 
+## Explorer file-operations safety (2026-12-20, chief lane1)
+- [ ] Real-Windows/macOS proof: parallel copy/move replace over
+      destination symlinks and junctions, staged-replace restore
+      after a cross-device failure, batch-rename rollback when a
+      final name is claimed mid-batch, 255-byte unique-name and
+      rename-suffix truncation on NTFS/APFS (unit evidence only)
+- [ ] Real-volume proof: copy/move into own subfolder via
+      symlinked/junctioned destination parents on Windows/macOS,
+      trash restore into a destination inside the payload
+- [ ] Large-tree proof: parallel expansion depth/cycle bound and
+      trash payload-size entry bound on a 100k-entry tree
+      (latency + memory), prune revalidation against a trash
+      mutated between plan and apply
+
 ## Explorer operation journal/recovery (2026-12-19, chief lane next12)
 - [ ] Real-crash proof: kill/power-loss mid batch-rename and
       mid transfer on real Windows/macOS/Linux volumes, then

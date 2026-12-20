@@ -101,12 +101,8 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
         // sc.exe prints extra dependencies as bare ` : NAME`
         // continuation lines; dropping them hid real dependencies.
         if key.trim().is_empty() {
-            if in_dependencies
-                && !value.is_empty()
-                && cfg.dependencies.len() < 64
-                && !cfg.dependencies.iter().any(|d| d == value)
-            {
-                cfg.dependencies.push(value.to_string());
+            if in_dependencies {
+                push_sc_dependencies(&mut cfg.dependencies, value);
             }
             continue;
         }
@@ -165,18 +161,25 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
             "BINARY_PATH_NAME" => cfg.binary_path = value.to_string(),
             "DISPLAY_NAME" => cfg.display_name = value.to_string(),
             "SERVICE_START_NAME" => cfg.account = value.to_string(),
-            "DEPENDENCIES" => {
-                if !value.is_empty()
-                    && cfg.dependencies.len() < 64
-                    && !cfg.dependencies.iter().any(|d| d == value)
-                {
-                    cfg.dependencies.push(value.to_string());
-                }
-            }
+            "DEPENDENCIES" => push_sc_dependencies(&mut cfg.dependencies, value),
             _ => {}
         }
     }
     cfg
+}
+
+/// Dependency names from `sc.exe qc`: whitespace-separated, each a
+/// plausible service id. A path/flag-shaped token is dropped, never
+/// carried into the graph as a phantom dependency.
+fn push_sc_dependencies(deps: &mut Vec<String>, value: &str) {
+    for token in value.split_whitespace() {
+        if deps.len() >= 64 {
+            break;
+        }
+        if crate::validate_service_id(token).is_ok() && !deps.iter().any(|d| d == token) {
+            deps.push(token.to_string());
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -210,7 +213,9 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
         let tabs = raw.chars().take_while(|c| *c == '\t').count();
         let after_tabs = &raw[tabs..];
         let spaces = after_tabs.chars().take_while(|c| *c == ' ').count();
-        if tabs > 1 || (tabs == 1 && spaces > 0) || (tabs == 0 && spaces > 4) {
+        // Column-zero lines are outside the job dictionary: a
+        // spoofed `pid = 999` before the real block must not win.
+        if tabs > 1 || (tabs == 1 && spaces > 0) || (tabs == 0 && (spaces == 0 || spaces > 4)) {
             continue;
         }
         let line = raw.trim();
@@ -1056,5 +1061,28 @@ system/com.apple.sshd = {
         assert_eq!(p.pid, None);
         let p = parse_launchctl_print("system/x = {\n\tpid = +412\n}\n");
         assert_eq!(p.pid, None);
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_launchctl_print_column_zero_not_top_level() {
+        let p = parse_launchctl_print(
+            "pid = 999\nstate = running\nsystem/com.example = {\n\tstate = waiting\n\tpid = 412\n}\n",
+        );
+        assert_eq!(p.pid, Some(412));
+        assert_eq!(p.state, "waiting");
+    }
+
+    #[test]
+    fn proof49_sc_qc_dependencies_validated_and_split() {
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: A\n        DEPENDENCIES       : RPCSS ../../evil AFD\n                             : ../evil\n                             : SENS\n        START_TYPE         : 2   AUTO_START\n",
+        );
+        assert_eq!(cfg.dependencies, vec!["RPCSS", "AFD", "SENS"]);
+        assert_eq!(cfg.startup, Startup::Automatic);
     }
 }

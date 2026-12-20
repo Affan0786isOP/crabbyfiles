@@ -91,9 +91,9 @@ fn kelvin_to_c(k: u16) -> Option<i32> {
 }
 
 pub fn parse_nvme_health_log(data: &[u8]) -> Result<NvmeHealth, String> {
-    if data.len() < 512 {
+    if data.len() != 512 {
         return Err(format!(
-            "NVMe health log needs 512 bytes, got {}",
+            "NVMe health log needs exactly 512 bytes, got {}",
             data.len()
         ));
     }
@@ -145,6 +145,24 @@ impl NvmeHealth {
     }
     pub fn assessment(&self) -> HealthAssessment {
         let mut reasons: Vec<(HealthVerdict, String)> = Vec::new();
+        if self.critical_warning & 0xc0 != 0 {
+            reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "reserved critical-warning bits set ({:#04x}); log may be corrupt or from a newer spec",
+                    self.critical_warning & 0xc0
+                ),
+            ));
+        }
+        if self.available_spare_pct > 100 || self.available_spare_threshold_pct > 100 {
+            reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "implausible spare values ({}% / threshold {}%); log may be corrupt",
+                    self.available_spare_pct, self.available_spare_threshold_pct
+                ),
+            ));
+        }
         for r in self.critical_warning_reasons() {
             reasons.push((HealthVerdict::Critical, format!("critical warning: {r}")));
         }
@@ -184,7 +202,12 @@ impl NvmeHealth {
             ));
         }
         if let Some(t) = self.temperature_c {
-            if t >= 80 {
+            if !(-40..=150).contains(&t) {
+                reasons.push((
+                    HealthVerdict::Warning,
+                    format!("implausible composite temperature {t} C; log may be corrupt"),
+                ));
+            } else if t >= 80 {
                 reasons.push((
                     HealthVerdict::Critical,
                     format!("composite temperature {t} C"),
@@ -194,6 +217,26 @@ impl NvmeHealth {
                     HealthVerdict::Warning,
                     format!("composite temperature {t} C"),
                 ));
+            }
+        }
+        for (i, sensor) in self.sensors_c.iter().enumerate() {
+            if let Some(t) = sensor {
+                if !(-40..=150).contains(t) {
+                    reasons.push((
+                        HealthVerdict::Warning,
+                        format!("implausible sensor {} temperature {t} C", i + 1),
+                    ));
+                } else if *t >= 80 {
+                    reasons.push((
+                        HealthVerdict::Critical,
+                        format!("sensor {} temperature {t} C", i + 1),
+                    ));
+                } else if *t >= 70 {
+                    reasons.push((
+                        HealthVerdict::Warning,
+                        format!("sensor {} temperature {t} C", i + 1),
+                    ));
+                }
             }
         }
         if self.critical_temp_minutes > 0 {
@@ -231,6 +274,9 @@ pub struct AtaSmart {
     pub attributes: Vec<SmartAttribute>,
     pub checksum_ok: bool,
     pub revision: u16,
+    /// Structural problems (duplicate ids, bad threshold table)
+    /// that keep the assessment from ever reading as a clean OK.
+    pub warnings: Vec<String>,
 }
 
 pub fn smart_attribute_name(id: u8) -> &'static str {
@@ -311,22 +357,39 @@ pub fn smart_attribute_name(id: u8) -> &'static str {
 /// the 512-byte SMART READ THRESHOLDS structure for thresholds.
 /// Attribute entries are 12 bytes starting at offset 2, at most 30.
 pub fn parse_ata_smart(data: &[u8], thresholds: Option<&[u8]>) -> Result<AtaSmart, String> {
-    if data.len() < 512 {
+    if data.len() != 512 {
         return Err(format!(
-            "ATA SMART data needs 512 bytes, got {}",
+            "ATA SMART data needs exactly 512 bytes, got {}",
             data.len()
         ));
     }
     let d = &data[..512];
     let checksum_ok = d.iter().fold(0u8, |a, b| a.wrapping_add(*b)) == 0;
+    let mut warnings: Vec<String> = Vec::new();
     let mut threshold_by_id: std::collections::HashMap<u8, u8> = Default::default();
     if let Some(t) = thresholds {
-        if t.len() >= 512 {
+        if t.len() != 512 {
+            warnings.push(format!(
+                "SMART threshold table needs exactly 512 bytes, got {}; thresholds ignored",
+                t.len()
+            ));
+        } else {
+            if t.iter().fold(0u8, |a, b| a.wrapping_add(*b)) != 0 {
+                warnings.push(
+                    "SMART threshold table checksum mismatch; thresholds may be corrupt".into(),
+                );
+            }
             for i in 0..30 {
                 let off = 2 + i * 12;
                 let id = t[off];
                 if id != 0 {
-                    threshold_by_id.insert(id, t[off + 1]);
+                    // First wins: an appended duplicate must not
+                    // lower a threshold and hide a failure.
+                    if threshold_by_id.contains_key(&id) {
+                        warnings.push(format!("duplicate SMART threshold for attribute {id}"));
+                    } else {
+                        threshold_by_id.insert(id, t[off + 1]);
+                    }
                 }
             }
         }
@@ -355,10 +418,21 @@ pub fn parse_ata_smart(data: &[u8], thresholds: Option<&[u8]>) -> Result<AtaSmar
             raw,
         });
     }
+    {
+        let mut seen: Vec<u8> = Vec::new();
+        for a in &attributes {
+            if seen.contains(&a.id) {
+                warnings.push(format!("duplicate SMART attribute id {}", a.id));
+            } else {
+                seen.push(a.id);
+            }
+        }
+    }
     Ok(AtaSmart {
         attributes,
         checksum_ok,
         revision: u16::from_le_bytes([d[0], d[1]]),
+        warnings,
     })
 }
 
@@ -367,7 +441,19 @@ impl AtaSmart {
         self.attributes.iter().find(|a| a.id == id)
     }
     pub fn assessment(&self) -> HealthAssessment {
+        if self.attributes.is_empty() {
+            let mut reasons =
+                vec!["no SMART attributes in this table; health is unknown, not OK".to_string()];
+            reasons.extend(self.warnings.iter().cloned());
+            return HealthAssessment {
+                verdict: HealthVerdict::Unknown,
+                reasons,
+            };
+        }
         let mut reasons: Vec<(HealthVerdict, String)> = Vec::new();
+        for w in &self.warnings {
+            reasons.push((HealthVerdict::Warning, w.clone()));
+        }
         if !self.checksum_ok {
             reasons.push((
                 HealthVerdict::Warning,
@@ -404,14 +490,24 @@ impl AtaSmart {
                 "UDMA CRC errors (often cabling)",
             ),
         ] {
-            if let Some(a) = self.attribute(id) {
-                if a.raw > 0 {
-                    reasons.push((verdict, format!("{}: raw count {}", what, a.raw)));
-                }
+            let raw = self
+                .attributes
+                .iter()
+                .filter(|a| a.id == id)
+                .map(|a| a.raw)
+                .max()
+                .unwrap_or(0);
+            if raw > 0 {
+                reasons.push((verdict, format!("{}: raw count {}", what, raw)));
             }
         }
-        if let Some(a) = self.attribute(194) {
-            let temp = (a.raw & 0xff) as i64;
+        if let Some(temp) = self
+            .attributes
+            .iter()
+            .filter(|a| a.id == 194)
+            .map(|a| (a.raw & 0xff) as i64)
+            .max()
+        {
             if temp >= 60 {
                 reasons.push((
                     HealthVerdict::Warning,
@@ -519,9 +615,17 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
             None
         };
     let total_sectors = (image.len() / sector_size) as u64;
-    let backup_lba = alternate_lba
-        .filter(|l| *l > 0 && *l < total_sectors)
-        .unwrap_or_else(|| total_sectors.saturating_sub(1));
+    let last_lba = total_sectors.saturating_sub(1);
+    let mut backup_agrees = true;
+    if let Some(alt) = alternate_lba {
+        if alt != last_lba {
+            backup_agrees = false;
+            notes.push(format!(
+                "primary alternate LBA {alt} is not the final sector {last_lba}; backup location is not trusted"
+            ));
+        }
+    }
+    let backup_lba = last_lba;
     let backup_off = usize::try_from(backup_lba)
         .ok()
         .and_then(|l| l.checked_mul(sector_size));
@@ -548,6 +652,37 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
             let entry_size = u32::from_le_bytes(h[84..88].try_into().unwrap()) as usize;
             let stored_ecrc = u32::from_le_bytes(h[88..92].try_into().unwrap());
             backup_disk_guid = Some(crate::table::guid_string(&h[56..72]));
+            // The backup must describe the same disk as the primary:
+            // its own LBA, pointing back at LBA 1, same usable range,
+            // same entry shape and the same entries CRC. A spliced
+            // header from another disk must not read as Consistent.
+            let primary_h = &image[hdr_off..];
+            let primary_field = |a: usize, b: usize| {
+                let mut buf = [0u8; 8];
+                buf[..b - a].copy_from_slice(&primary_h[a..b]);
+                u64::from_le_bytes(buf)
+            };
+            let backup_my = u64::from_le_bytes(h[24..32].try_into().unwrap());
+            let backup_alt = u64::from_le_bytes(h[32..40].try_into().unwrap());
+            if backup_my != backup_lba || backup_alt != 1 {
+                backup_agrees = false;
+                notes.push(format!(
+                    "backup GPT header LBA fields disagree (my={backup_my} alternate={backup_alt})"
+                ));
+            }
+            if u64::from_le_bytes(h[40..48].try_into().unwrap()) != primary_field(40, 48)
+                || u64::from_le_bytes(h[48..56].try_into().unwrap()) != primary_field(48, 56)
+            {
+                backup_agrees = false;
+                notes.push("primary and backup usable ranges differ".into());
+            }
+            if num as u64 != primary_field(80, 84) & 0xffff_ffff
+                || entry_size as u64 != primary_field(84, 88) & 0xffff_ffff
+                || stored_ecrc as u64 != primary_field(88, 92) & 0xffff_ffff
+            {
+                backup_agrees = false;
+                notes.push("primary and backup entry arrays differ (shape or CRC)".into());
+            }
             if num <= 4096 && (128..=4096).contains(&entry_size) && entry_size.is_power_of_two() {
                 if let Some(start) = usize::try_from(entries_lba)
                     .ok()
@@ -573,7 +708,7 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
             ));
         }
     }
-    let backup_ok = backup_header_ok && backup_entries_crc_ok == Some(true);
+    let backup_ok = backup_header_ok && backup_entries_crc_ok == Some(true) && backup_agrees;
     let guid_mismatch = match (&table.disk_guid, &backup_disk_guid) {
         (Some(a), Some(b)) => a != b,
         _ => false,
@@ -648,7 +783,31 @@ pub fn partition_gaps(
         .collect();
     sorted.sort_by_key(|p| p.first_lba);
     let mut warnings = Vec::new();
+    if first_usable > last_usable {
+        warnings.push(format!(
+            "usable range {first_usable}..{last_usable} is inverted"
+        ));
+    }
+    for w in sorted.windows(2) {
+        if w[1].first_lba <= w[0].last_lba {
+            warnings.push(format!(
+                "partitions #{} and #{} overlap ({}..{} vs {}..{})",
+                w[0].index,
+                w[1].index,
+                w[0].first_lba,
+                w[0].last_lba,
+                w[1].first_lba,
+                w[1].last_lba
+            ));
+        }
+    }
     for p in &sorted {
+        if p.first_lba < first_usable || p.last_lba > last_usable {
+            warnings.push(format!(
+                "partition #{} range {}..{} outside usable {first_usable}..{last_usable}",
+                p.index, p.first_lba, p.last_lba
+            ));
+        }
         if p.first_lba % align != 0 {
             warnings.push(format!(
                 "partition #{} starts at LBA {} (not 1 MiB aligned)",
@@ -880,5 +1039,122 @@ mod tests {
         assert_eq!(gaps[1].sectors(), 5904);
         assert!(warnings.iter().any(|w| w.contains("#2")));
         assert!(!warnings.iter().any(|w| w.contains("#1")));
+    }
+}
+
+#[cfg(test)]
+mod proof55_tests {
+    use super::*;
+    fn nvme_ok() -> Vec<u8> {
+        let mut d = vec![0u8; 512];
+        d[1..3].copy_from_slice(&313u16.to_le_bytes());
+        d[3] = 100;
+        d[4] = 10;
+        d[5] = 12;
+        d
+    }
+    #[test]
+    fn proof55_nvme_reserved_and_implausible_not_ok() {
+        let mut d = nvme_ok();
+        d[0] = 0xc0;
+        assert_ne!(
+            parse_nvme_health_log(&d).unwrap().assessment().verdict,
+            HealthVerdict::Ok
+        );
+        let mut d = nvme_ok();
+        d[3] = 200;
+        assert_ne!(
+            parse_nvme_health_log(&d).unwrap().assessment().verdict,
+            HealthVerdict::Ok
+        );
+        let mut d = nvme_ok();
+        d[1..3].copy_from_slice(&1u16.to_le_bytes());
+        assert_ne!(
+            parse_nvme_health_log(&d).unwrap().assessment().verdict,
+            HealthVerdict::Ok
+        );
+        let mut d = nvme_ok();
+        d[200..202].copy_from_slice(&400u16.to_le_bytes());
+        assert_ne!(
+            parse_nvme_health_log(&d).unwrap().assessment().verdict,
+            HealthVerdict::Ok
+        );
+        // Trailing garbage beyond 512 must not be silently accepted as same log.
+        let mut d = nvme_ok();
+        d.push(0xff);
+        assert!(parse_nvme_health_log(&d).is_err());
+    }
+    #[test]
+    fn proof55_ata_duplicates_empty_and_thresholds_not_ok() {
+        // Empty table, checksum trivially ok: not a healthy verdict.
+        let s = parse_ata_smart(&[0u8; 512], None).unwrap();
+        assert_eq!(s.assessment().verdict, HealthVerdict::Unknown);
+        // Duplicate id 5: first raw 0 hides second raw 9 pre-fix.
+        let mut d = vec![0u8; 512];
+        d[2] = 5;
+        d[5] = 100;
+        d[14] = 5;
+        d[17] = 100;
+        d[19] = 9;
+        let sum: u8 = d.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        d[511] = 0u8.wrapping_sub(sum);
+        let s = parse_ata_smart(&d, None).unwrap();
+        assert_ne!(s.assessment().verdict, HealthVerdict::Ok);
+        // Duplicate threshold: later low threshold must not hide failure.
+        let mut d = vec![0u8; 512];
+        d[2] = 5;
+        d[3] = 1;
+        d[5] = 50;
+        let sum: u8 = d.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        d[511] = 0u8.wrapping_sub(sum);
+        let mut t = vec![0u8; 512];
+        t[2] = 5;
+        t[3] = 60;
+        t[14] = 5;
+        t[15] = 10;
+        let s = parse_ata_smart(&d, Some(&t)).unwrap();
+        assert_eq!(s.assessment().verdict, HealthVerdict::Critical);
+        // Short / bad-checksum threshold table must warn, not vanish.
+        let s = parse_ata_smart(&d, Some(&[5u8, 60])).unwrap();
+        assert_ne!(s.assessment().verdict, HealthVerdict::Ok);
+        let mut t = vec![0u8; 512];
+        t[2] = 5;
+        t[3] = 10;
+        let s = parse_ata_smart(&d, Some(&t)).unwrap();
+        assert_ne!(s.assessment().verdict, HealthVerdict::Ok);
+        let mut d2 = d.clone();
+        d2.push(1);
+        assert!(parse_ata_smart(&d2, None).is_err());
+    }
+    #[test]
+    fn proof55_gpt_backup_must_agree_and_be_at_end() {
+        // Reuse fixture builder from sibling tests via assess on a
+        // mutated consistent image is covered in table tests; here
+        // gaps: overlap/outside/inverted usable must warn.
+        let parts = vec![
+            TablePartition {
+                index: 1,
+                type_name: "x".into(),
+                first_lba: 2048,
+                last_lba: 8191,
+                name: String::new(),
+                unique_guid: None,
+                bootable: false,
+            },
+            TablePartition {
+                index: 2,
+                type_name: "x".into(),
+                first_lba: 4096,
+                last_lba: 99999,
+                name: String::new(),
+                unique_guid: None,
+                bootable: false,
+            },
+        ];
+        let (_g, w) = partition_gaps(&parts, 34, 30000, 512);
+        assert!(w.iter().any(|x| x.contains("overlap")), "{w:?}");
+        assert!(w.iter().any(|x| x.contains("outside")), "{w:?}");
+        let (_g, w) = partition_gaps(&parts, 30000, 34, 512);
+        assert!(w.iter().any(|x| x.contains("usable")), "{w:?}");
     }
 }

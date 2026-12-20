@@ -75,7 +75,9 @@ fn truthy(v: Option<&str>) -> Option<bool> {
 pub fn check_from_netsh_profiles(text: &str) -> Check {
     let text = bounded(text);
     let mut states: Vec<(String, Option<bool>)> = Vec::new();
-    let mut conflict = false;
+    // Evidence past the parse caps is unread, not absent: a
+    // profile/state beyond them must bar Protected.
+    let mut conflict = text.len() > 1024 * 1024 || text.lines().count() > 1000;
     for line in text.lines().take(1000) {
         let line = line.trim();
         let lower = line.to_ascii_lowercase();
@@ -260,7 +262,24 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
     let lower = bounded(text).to_ascii_lowercase();
     // Multi-volume output: one decrypted/protection-off volume
     // must not be masked by another volume that is encrypted.
-    if lower.contains("fully decrypted") || lower.contains("protection off") {
+    // Negated/unknown states contain the good substrings
+    // ("Not Fully Encrypted", "Protection Unknown"): they are
+    // findings, never Protected evidence.
+    let pct_partial = lower.match_indices("percentage encrypted:").any(|(i, _)| {
+        lower[i + "percentage encrypted:".len()..]
+            .trim_start()
+            .split('%')
+            .next()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .is_none_or(|v| v < 100.0)
+    });
+    if lower.contains("fully decrypted")
+        || lower.contains("protection off")
+        || lower.contains("not fully encrypted")
+        || lower.contains("protection unknown")
+        || lower.contains("conversion status: unknown")
+        || lower.contains("encryption method: none")
+    {
         return Check::new(
             "disk-encryption",
             Category::DiskEncryption,
@@ -271,7 +290,8 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
             Some("Turn on BitLocker for the system drive and back up the recovery key.".into()),
         );
     }
-    if lower.contains("encryption in progress")
+    if pct_partial
+        || lower.contains("encryption in progress")
         || lower.contains("used space only")
         || lower.contains("partially encrypted")
     {
@@ -285,7 +305,12 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
             Some("Let encryption finish, then confirm protection is on.".into()),
         );
     }
-    if lower.contains("fully encrypted") && lower.contains("protection on") {
+    // Every encrypted volume needs its own Protection On: a
+    // second volume with no protection line is unverified.
+    if lower.contains("fully encrypted")
+        && lower.contains("protection on")
+        && lower.matches("fully encrypted").count() == lower.matches("protection on").count()
+    {
         Check::new(
             "disk-encryption",
             Category::DiskEncryption,
@@ -345,6 +370,13 @@ pub fn latest_hotfix_epoch(text: &str) -> Option<i64> {
             || !b[..4].iter().all(|c| c.is_ascii_digit())
             || !b[5..7].iter().all(|c| c.is_ascii_digit())
             || !b[8..10].iter().all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        // Digit boundaries: 12026-12-01 / 2026-12-011 are not
+        // the embedded date; a trailing T (ISO time) is fine.
+        if (i > 0 && bytes[i - 1].is_ascii_digit())
+            || (i + 10 < bytes.len() && bytes[i + 10].is_ascii_digit())
         {
             continue;
         }
@@ -441,18 +473,38 @@ pub fn check_from_hotfix(text: &str, now_unix: u64) -> Check {
 /// `socketfilterfw --getglobalstate` -> firewall check.
 pub fn check_from_socketfilterfw(text: &str) -> Check {
     let lower = bounded(text).to_ascii_lowercase();
-    // Exact state values: "State = 10" is not "State = 1".
-    let state_value = lower.lines().find_map(|line| {
-        let (_, v) = line.split_once("state =")?;
-        let digits: String = v
-            .trim()
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        digits.parse::<i64>().ok()
-    });
-    let on = matches!(state_value, Some(1 | 2)) || lower.contains("firewall is enabled");
-    let off = state_value == Some(0) || lower.contains("firewall is disabled");
+    // Exact state values: "State = 10" is not "State = 1", and
+    // "State = 1junk" / "01" / "2.0" are malformed evidence,
+    // not state 1/2. Duplicate State lines are ambiguous.
+    let mut state_values: Vec<i64> = Vec::new();
+    let mut malformed_state = false;
+    for line in lower.lines() {
+        let Some((_, v)) = line.split_once("state =") else {
+            continue;
+        };
+        let v = v.trim();
+        let digits: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let rest = &v[digits.len()..];
+        let canonical = !digits.is_empty()
+            && (digits.len() == 1 || !digits.starts_with('0'))
+            && (rest.is_empty() || rest.starts_with([' ', '\t', ')']));
+        match canonical.then(|| digits.parse::<i64>().ok()).flatten() {
+            Some(n) => state_values.push(n),
+            None => malformed_state = true,
+        }
+    }
+    if state_values.len() > 1 {
+        malformed_state = true;
+    }
+    let state_value = if malformed_state {
+        None
+    } else {
+        state_values.first().copied()
+    };
+    let on = !malformed_state
+        && (matches!(state_value, Some(1 | 2)) || lower.contains("firewall is enabled"));
+    let off =
+        !malformed_state && (state_value == Some(0) || lower.contains("firewall is disabled"));
     if on && !off {
         Check::new(
             "firewall",
@@ -626,7 +678,14 @@ pub fn check_from_softwareupdate_history(text: &str, now_unix: u64) -> Check {
         .filter_map(|line| line.split_whitespace().last())
     {
         let parts: Vec<&str> = token.split('/').collect();
-        if parts.len() == 3 {
+        // Canonical MM/DD/YYYY digits only: signed or
+        // zero-padded-to-three fields are not tool output.
+        let canonical = parts.len() == 3
+            && (1..=2).contains(&parts[0].len())
+            && (1..=2).contains(&parts[1].len())
+            && parts[2].len() == 4
+            && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()));
+        if canonical {
             if let (Ok(m), Ok(d), Ok(y)) = (
                 parts[0].parse::<u32>(),
                 parts[1].parse::<u32>(),
@@ -1048,5 +1107,58 @@ mod hostile_tests {
             .status,
             Status::Attention
         );
+    }
+
+    #[test]
+    fn proof58_bitlocker_negated_unknown_partial_not_protected() {
+        for text in [
+            "Conversion Status: Not Fully Encrypted\nProtection Status: Protection On\n",
+            "Volume C: Fully Encrypted Protection On\nVolume D: Fully Encrypted Protection Unknown\n",
+            "Conversion Status: Fully Encrypted\nPercentage Encrypted: 50.0%\nProtection Status: Protection On\n",
+        ] {
+            assert_ne!(check_from_bitlocker_status(text).status, Status::Protected, "{text}");
+        }
+    }
+    #[test]
+    fn proof58_socketfilterfw_malformed_state_token_not_protected() {
+        for text in ["State = 1junk", "State = 01", "State = 2.0"] {
+            assert_ne!(
+                check_from_socketfilterfw(text).status,
+                Status::Protected,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            check_from_socketfilterfw("Firewall is enabled. (State = 1)").status,
+            Status::Protected
+        );
+    }
+    #[test]
+    fn proof58_hotfix_date_digit_boundaries() {
+        assert!(latest_hotfix_epoch("InstalledOn 12026-12-01").is_none());
+        assert!(latest_hotfix_epoch("InstalledOn 2026-12-011").is_none());
+        assert!(latest_hotfix_epoch("InstalledOn 2026-12-01T00:00:00").is_some());
+    }
+    #[test]
+    fn proof58_softwareupdate_noncanonical_date_not_protected() {
+        let now = (days_from_civil(2026, 12, 15) * 86_400) as u64;
+        for token in ["+12/+01/+2026", "012/001/02026", "12/01/2026"] {
+            let status =
+                check_from_softwareupdate_history(&format!("Update 1.0 {token}"), now).status;
+            if token == "12/01/2026" {
+                assert_eq!(status, Status::Protected);
+            } else {
+                assert_ne!(status, Status::Protected, "{token}");
+            }
+        }
+    }
+    #[test]
+    fn proof58_netsh_beyond_line_cap_not_protected() {
+        let mut text = "Domain Profile Settings:\nState ON\nPrivate Profile Settings:\nState ON\nPublic Profile Settings:\nState ON\n".to_string();
+        for _ in 0..1000 {
+            text.push_str("filler\n");
+        }
+        text.push_str("Public Profile Settings:\nState OFF\n");
+        assert_ne!(check_from_netsh_profiles(&text).status, Status::Protected);
     }
 }

@@ -59,13 +59,13 @@ pub fn confidentiality_limit(suite: rustls::CipherSuite) -> u64 {
         | TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
         | TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
         | TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => 1 << 24,
-        _ => 1 << 24,
+        _ => u64::MAX,
     }
 }
 
 /// The upstream provider's suites with corrected
 /// `confidentiality_limit`s. rustls-rustcrypto 0.1.0-pre.0 sets
-/// `1 << 24` on every suite, including AES-GCM, which would
+/// `u64::MAX` on every suite, including AES-GCM, which would
 /// let a long-lived connection encrypt past the AEAD limit
 /// under one key instead of KeyUpdating (TLS 1.3) or failing
 /// (TLS 1.2, which has no rekey). Suites are `&'static`, so the
@@ -126,7 +126,7 @@ fn corrected_suites() -> Vec<SupportedCipherSuite> {
 /// two deliberate changes from its defaults — TLS 1.3 suites
 /// are offered before TLS 1.2 suites (upstream lists TLS 1.2
 /// first), and AES-GCM suites carry the RFC 8446 §5.5
-/// confidentiality limit instead of `1 << 24` (see
+/// confidentiality limit instead of `u64::MAX` (see
 /// [`corrected_suites`]). Only ECDHE + AEAD suites exist in the
 /// provider at all; there is no RSA key exchange, no CBC, no
 /// static DH to accidentally enable. Key-exchange groups are

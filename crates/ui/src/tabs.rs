@@ -11,7 +11,7 @@ fn clean_title(title: impl Into<String>) -> String {
     let raw = title.into();
     let mut out: String = raw
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::accessibility::is_format_char(*c))
         .take(MAX_TAB_TITLE_CHARS)
         .collect();
     if out.trim().is_empty() {
@@ -389,5 +389,23 @@ mod tests {
             b.open("t");
         }
         assert_eq!(b.len(), MAX_TABS);
+    }
+    #[test]
+    fn proof62_open_after_pinned_keeps_pinned_first_and_format_chars_stripped() {
+        let mut b = TabBar::new();
+        let a = b.open("A");
+        let c = b.open("C");
+        b.set_pinned(a, true);
+        b.activate(a);
+        let d = b.open("Safe\u{202e}evil\u{200b}");
+        // New unpinned tab must not land inside/before unpinned group boundary:
+        // pinned group is exactly the leading pinned tabs, D after pinned zone.
+        assert_eq!(b.tabs()[0].id, a);
+        assert!(b.tabs()[1..].iter().all(|t| !t.pinned));
+        assert_eq!(
+            b.tabs().iter().find(|t| t.id == d).unwrap().title,
+            "Safeevil"
+        );
+        let _ = c;
     }
 }

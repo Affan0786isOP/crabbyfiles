@@ -7,6 +7,61 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Explorer file-operations safety (2026-12-20, chief lane1)
+- Parallel copy/move now routes files through the partial-file +
+  rename-over path (never writes through a destination symlink,
+  no torn file under the final name on cancel, fifo refusal,
+  broken-link recreation), refuses copy/move into its own
+  subfolder, bounds expansion depth and directory-link cycles,
+  and stages a replaced destination aside during parallel move
+  so a failed cross-device leg restores the old item.
+- Self-copy and trash-into-itself refusals create nothing;
+  unique/rename-suffix names fit the 255-byte component limit;
+  progress fraction is clamped.
+- Batch rename: bounded `{n:width}`, saturating sequence,
+  Unicode-expansion-safe case-insensitive replace, reserved
+  `CONIN$`/`CONOUT$`/`CLOCK$` and bidi/format name refusal,
+  squatter-proof temp names, phase-2 rollback.
+- Trash: saturating ages/prune sums, prune fingerprint binds
+  original path and apply revalidates the live set,
+  `directorysizes` stamp/traversal validation and create-new
+  temp, entry bound counted while queueing.
+- Transfer planner: confirmation token binds bandwidth, lanes,
+  schedule, checkpoints, verify plan and full summary;
+  source-equals-destination blocks; directory-over-file is
+  never scheduled for creation.
+
+### Community contributor: ezherulutas (2026-12-20)
+- **Three fix PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, AI:R + AI:W + AI:X, human-reviewed),
+  closing the follow-ups their earlier test PRs surfaced: Task
+  Manager history span now measures latest minus earliest sample
+  timestamp instead of last minus first arrival, so a backwards
+  wall-clock step no longer under-reports or clamps to zero
+  (PR #784, closes #783), and Clipboard punycode now ends
+  all-ASCII labels with the RFC 3492 delimiter so they round-trip
+  instead of decoding as digits (PR #785, closes #781; IDNA
+  behaviour unchanged), and Clipboard quoted-printable encode now
+  refuses only when the real encoded length exceeds the output
+  cap instead of a worst-case estimate, with byte-identical
+  output for previously accepted inputs (PR #786, closes #782). Chief integrator verified on the merged
+  tree: all touched crates compile offline, proof3/external
+  targeted tests pass (history, codec/punycode). Credited in
+  `CONTRIBUTORS.md`.
+- **Three test-only PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, AI:R + AI:W + AI:X, human-reviewed) —
+  the first merges through the agent-ready issue funnel, claimed and
+  landed the day the issues opened: Task Manager history
+  boundary/retention/non-finite tests (PR #778, closes #773),
+  Clipboard codec and history-store round-trip/truncation/cap sweeps
+  (PR #779, closes #770; surfaced ASCII-only punycode round-trip and
+  quoted-printable cap findings, filed as follow-ups), and Image
+  Viewer hostile EXIF cases in both byte orders (PR #780, closes
+  #757). Verified locally on main before merge: fmt clean;
+  crabby-clipboard 939+16, crabby-image-viewer 263+22,
+  crabby-task-manager 148+12 tests passing. Credited in
+  `CONTRIBUTORS.md`.
+
 ### Chief 09:11 EST integrator landing: five resumed lanes (2026-12-19)
 - **All five chief lanes landed on main** (merge commits, one
   push): Task Manager refuses reused-pid inspection and

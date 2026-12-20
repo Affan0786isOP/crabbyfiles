@@ -138,6 +138,16 @@ impl AuditEntry {
                 self.algorithm.key()
             ));
         }
+        if let Some(expected) = self.algorithm.expected_bits() {
+            if self.key_bits != expected {
+                return Err(format!(
+                    "encryption audit job {:?} claims {} with {} key bits (expected {expected}); refusing inconsistent facts",
+                    self.job,
+                    self.algorithm.key(),
+                    self.key_bits
+                ));
+            }
+        }
         if self.coverage_pct > 100 {
             return Err(format!(
                 "encryption audit job {:?} coverage {}% over 100; refusing, not clamping",
@@ -250,6 +260,11 @@ impl AuditEntry {
         if today_day > 0 {
             if self.last_verified_day == 0 {
                 out.push(format!("warn: {} encryption was never verified", self.job));
+            } else if self.last_verified_day > today_day {
+                out.push(format!(
+                    "critical: {} last verified day {} is in the future (today {today_day}); evidence is not trusted",
+                    self.job, self.last_verified_day
+                ));
             } else if today_day.saturating_sub(self.last_verified_day) > VERIFY_STALE_DAYS {
                 out.push(format!(
                     "warn: {} last verified {}d ago (over {VERIFY_STALE_DAYS}d)",
@@ -350,6 +365,13 @@ impl EncryptionAuditBook {
 
     /// Remediation plan naming exact jobs. Plan only.
     pub fn remediation_plan(&self, today_day: u64) -> Vec<String> {
+        if self.entries.is_empty() {
+            return vec![
+                "Remediation plan: no encryption posture recorded; nothing is proven strong."
+                    .into(),
+                "Plan only: nothing was re-encrypted or rotated.".into(),
+            ];
+        }
         let findings = self.all_findings(today_day);
         if findings.is_empty() {
             return vec![
@@ -490,27 +512,34 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of encryption audit file".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%2C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of encryption_audit file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%2C" => ',',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in encryption_audit file"
+                ))
             }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in encryption audit file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in encryption audit file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "encryption audit file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn encryption_audit_path(dir: &Path) -> PathBuf {
@@ -677,5 +706,25 @@ mod tests {
             assert!(save_encryption_audit(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_empty_book_and_future_verification_are_not_strong() {
+        let empty = EncryptionAuditBook::default();
+        let plan = empty.remediation_plan(21_000).join("\n");
+        assert!(!plan.contains("no findings"), "{plan}");
+        let book = EncryptionAuditBook::parse_spec("a|aes-256|256|10|100|99999|yes").unwrap();
+        let f = book.all_findings(21_000).join("\n");
+        assert!(f.contains("future"), "{f}");
+    }
+    #[test]
+    fn proof23_key_bits_must_match_algorithm() {
+        assert!(AuditEntry::parse_spec("a|aes-256|1|10|100|21000|yes").is_err());
+        assert!(AuditEntry::parse_spec("a|aes-128|256|10|100|21000|yes").is_err());
+        assert!(AuditEntry::parse_spec("a|des|256|10|100|21000|yes").is_err());
     }
 }

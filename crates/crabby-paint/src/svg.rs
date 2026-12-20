@@ -184,7 +184,7 @@ fn parse_paint(text: &str) -> Option<Option<u32>> {
             };
         }
         let alpha = if parts.len() == 4 {
-            (parse_number(parts[3].trim())?.clamp(0.0, 1.0) * 255.0).round() as u32
+            (parse_opacity(parts[3])?.clamp(0.0, 1.0) * 255.0).round() as u32
         } else {
             255
         };
@@ -219,7 +219,21 @@ fn parse_paint(text: &str) -> Option<Option<u32>> {
 
 fn apply_opacity(color: u32, opacity: f32) -> u32 {
     let a = ((color >> 24) as f32 * opacity.clamp(0.0, 1.0)).round() as u32;
-    (a << 24) | (color & 0x00ff_ffff)
+    if a == 0 {
+        0 // canonical transparent: no hidden RGB
+    } else {
+        (a << 24) | (color & 0x00ff_ffff)
+    }
+}
+
+/// Opacity value: plain number or CSS percentage (`50%`).
+fn parse_opacity(text: &str) -> Option<f32> {
+    let t = text.trim();
+    if let Some(pct) = t.strip_suffix('%') {
+        parse_number(pct).map(|v| v / 100.0)
+    } else {
+        parse_number(t)
+    }
 }
 
 /// Extract attributes from a tag body (`name="value"` /
@@ -265,7 +279,16 @@ fn parse_attributes(body: &str) -> Vec<(String, String)> {
                 while i < bytes.len() && bytes[i] != quote {
                     i += 1;
                 }
-                value = body[start..i.min(start + 8192)].to_string();
+                // Cap values, but never slice inside a
+                // multi-byte char (that panicked) and never
+                // silently truncate path/points data at a
+                // cap below its documented 256 KiB limit:
+                // a truncated path parses as different art.
+                let mut end = i.min(start + 262_144);
+                while end > start && !body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                value = body[start..end].to_string();
                 i = (i + 1).min(bytes.len());
             } else {
                 let start = i;
@@ -295,12 +318,14 @@ fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 fn shape_paint(attrs: &[(String, String)]) -> (Option<u32>, Option<u32>, f32) {
     let mut fill_s = attr(attrs, "fill").map(str::to_string);
     let mut stroke_s = attr(attrs, "stroke").map(str::to_string);
-    let mut opacity = attr(attrs, "opacity").and_then(parse_number).unwrap_or(1.0);
+    let mut opacity = attr(attrs, "opacity")
+        .and_then(parse_opacity)
+        .unwrap_or(1.0);
     let mut fill_opacity = attr(attrs, "fill-opacity")
-        .and_then(parse_number)
+        .and_then(parse_opacity)
         .unwrap_or(1.0);
     let mut stroke_opacity = attr(attrs, "stroke-opacity")
-        .and_then(parse_number)
+        .and_then(parse_opacity)
         .unwrap_or(1.0);
     let mut stroke_width = attr(attrs, "stroke-width")
         .and_then(parse_length)
@@ -311,9 +336,9 @@ fn shape_paint(attrs: &[(String, String)]) -> (Option<u32>, Option<u32>, f32) {
                 match k.trim() {
                     "fill" => fill_s = Some(v.trim().to_string()),
                     "stroke" => stroke_s = Some(v.trim().to_string()),
-                    "opacity" => opacity = parse_number(v).unwrap_or(opacity),
-                    "fill-opacity" => fill_opacity = parse_number(v).unwrap_or(fill_opacity),
-                    "stroke-opacity" => stroke_opacity = parse_number(v).unwrap_or(stroke_opacity),
+                    "opacity" => opacity = parse_opacity(v).unwrap_or(opacity),
+                    "fill-opacity" => fill_opacity = parse_opacity(v).unwrap_or(fill_opacity),
+                    "stroke-opacity" => stroke_opacity = parse_opacity(v).unwrap_or(stroke_opacity),
                     "stroke-width" => stroke_width = parse_length(v).unwrap_or(stroke_width),
                     _ => {}
                 }
@@ -815,6 +840,7 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
     let mut seen_svg = false;
     let mut width_attr: Option<f32> = None;
     let mut height_attr: Option<f32> = None;
+    let mut seen_view_box = false;
     loop {
         let Some(open) = rest.find('<') else { break };
         rest = &rest[open..];
@@ -866,6 +892,7 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                         })
                         .collect();
                     if vals.len() == 4 && vals[2] > 0.0 && vals[3] > 0.0 {
+                        seen_view_box = true;
                         doc.view_box = (vals[0], vals[1], vals[2], vals[3]);
                     } else {
                         return Err("SVG viewBox must be four numbers with positive size".into());
@@ -885,6 +912,54 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                     rest = &after[end..];
                 }
             }
+            "script" | "style" | "foreignobject" => {
+                // Content is not shapes: markup-looking text
+                // inside script/style must not be drawn.
+                doc.skipped_elements += 1;
+                if self_closing {
+                    rest = after;
+                } else {
+                    let close = format!("</{name}>");
+                    match after.to_ascii_lowercase().find(&close) {
+                        Some(end) => rest = &after[end + close.len()..],
+                        None => return Err(format!("unterminated SVG {name}")),
+                    }
+                }
+            }
+            "g" if attr(&attrs, "transform").is_some()
+                || attr(&attrs, "display") == Some("none")
+                || attr(&attrs, "visibility") == Some("hidden") =>
+            {
+                // A transformed/hidden group drawn untransformed
+                // (or at all) is wrong art; skip its subtree.
+                doc.skipped_elements += 1;
+                if self_closing {
+                    rest = after;
+                } else {
+                    // Skip to the matching </g>, counting nesting.
+                    let lower = after.to_ascii_lowercase();
+                    let mut depth = 1usize;
+                    let mut scan = 0usize;
+                    rest = loop {
+                        let open = lower[scan..].find("<g").map(|o| scan + o);
+                        let close = lower[scan..].find("</g>").map(|o| scan + o);
+                        match (open, close) {
+                            (_, None) => return Err("unterminated SVG g".into()),
+                            (Some(o), Some(c)) if o < c => {
+                                depth += 1;
+                                scan = o + 2;
+                            }
+                            (_, Some(c)) => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break &after[c + 4..];
+                                }
+                                scan = c + 4;
+                            }
+                        }
+                    };
+                }
+            }
             "g" | "defs" => {
                 // Descend; defs content is not rendered in
                 // real SVG, but our subset has no use/refs,
@@ -902,7 +977,14 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
                 }
             }
             "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path" => {
-                if attr(&attrs, "transform").is_some() {
+                if attr(&attrs, "transform").is_some()
+                    || attr(&attrs, "display") == Some("none")
+                    || attr(&attrs, "visibility") == Some("hidden")
+                    || attr(&attrs, "style").is_some_and(|st| {
+                        let st = st.replace(' ', "").to_ascii_lowercase();
+                        st.contains("display:none") || st.contains("visibility:hidden")
+                    })
+                {
                     doc.skipped_elements += 1;
                     rest = after;
                     continue;
@@ -932,7 +1014,7 @@ pub fn parse_svg(text: &str) -> Result<SvgDocument, String> {
     if !seen_svg {
         return Err("no <svg> element found".into());
     }
-    if doc.view_box == (0.0, 0.0, 100.0, 100.0) {
+    if !seen_view_box {
         if let (Some(w), Some(h)) = (width_attr, height_attr) {
             if w > 0.0 && h > 0.0 {
                 doc.view_box = (0.0, 0.0, w, h);
@@ -966,9 +1048,25 @@ pub fn rasterize_svg(
     if !(vw > 0.0 && vh > 0.0 && vw.is_finite() && vh.is_finite()) {
         return Err("SVG viewBox is degenerate".into());
     }
+    // Hand-built documents get the same caps as parsed
+    // ones: fill is O(height x points) and stroke stamps
+    // per segment, so uncapped shapes are a quadratic DoS.
+    if doc.shapes.len() > MAX_SVG_SHAPES
+        || doc.shapes.iter().map(|sh| sh.point_count()).sum::<usize>() > MAX_SVG_TOTAL_POINTS
+        || doc
+            .shapes
+            .iter()
+            .any(|sh| sh.point_count() > MAX_SVG_POINTS)
+    {
+        return Err("SVG document exceeds the shape/point caps".into());
+    }
+    if !vx.is_finite() || !vy.is_finite() {
+        return Err("SVG viewBox origin is not finite".into());
+    }
     let sx = width as f32 / vw;
     let sy = height as f32 / vh;
     let map = |p: (f32, f32)| ((p.0 - vx) * sx, (p.1 - vy) * sy);
+    let background = if background >> 24 == 0 { 0 } else { background };
     let mut canvas = Canvas::new(width, height, background);
     for shape in &doc.shapes {
         let contours: Vec<Vec<(f32, f32)>> = shape
@@ -980,7 +1078,12 @@ pub fn rasterize_svg(
             fill_contours_even_odd(&mut canvas, &contours, fill);
         }
         if let Some(stroke) = shape.stroke {
-            let radius = (shape.stroke_width * (sx + sy) / 2.0 / 2.0).max(0.5);
+            let sw = if shape.stroke_width.is_finite() {
+                shape.stroke_width.clamp(0.0, 10_000.0)
+            } else {
+                0.0
+            };
+            let radius = (sw * (sx + sy) / 2.0 / 2.0).clamp(0.5, 4096.0);
             for pts in &contours {
                 let n = pts.len();
                 if n < 2 {
@@ -1069,6 +1172,8 @@ fn escape_xml(text: &str) -> String {
 fn paint_attr(color: Option<u32>) -> String {
     match color {
         None => "none".to_string(),
+        // Fully transparent paint has no colour to export.
+        Some(c) if c >> 24 == 0 => "none".to_string(),
         Some(c) => format!("#{:06x}", c & 0x00ff_ffff),
     }
 }
@@ -1085,7 +1190,17 @@ fn opacity_attr(name: &str, color: Option<u32>) -> String {
 /// Serialise a document back to SVG text (polylines as
 /// paths). Round-trips through [`parse_svg`].
 pub fn export_svg(doc: &SvgDocument) -> String {
-    let (vx, vy, vw, vh) = doc.view_box;
+    // Hand-built documents may carry non-finite geometry;
+    // exporting `NaN`/`inf` would produce text our own
+    // parser (and every other) refuses. Sanitise to a
+    // finite viewBox and skip non-finite shapes below.
+    let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    let (vx, vy, vw, vh) = (
+        finite(doc.view_box.0, 0.0),
+        finite(doc.view_box.1, 0.0),
+        finite(doc.view_box.2, 100.0).max(1.0),
+        finite(doc.view_box.3, 100.0).max(1.0),
+    );
     let mut out = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{vx} {vy} {vw} {vh}\" width=\"{vw}\" height=\"{vh}\">\n"
     );
@@ -1093,7 +1208,13 @@ pub fn export_svg(doc: &SvgDocument) -> String {
         out.push_str(&format!("<title>{}</title>\n", escape_xml(title)));
     }
     for shape in &doc.shapes {
-        if shape.point_count() < 2 {
+        if shape.point_count() < 2
+            || shape
+                .contours
+                .iter()
+                .flatten()
+                .any(|p| !p.0.is_finite() || !p.1.is_finite())
+        {
             continue;
         }
         let mut d = String::new();
@@ -1115,7 +1236,11 @@ pub fn export_svg(doc: &SvgDocument) -> String {
             opacity_attr("fill-opacity", shape.fill),
             paint_attr(shape.stroke),
             opacity_attr("stroke-opacity", shape.stroke),
-            shape.stroke_width,
+            if shape.stroke_width.is_finite() {
+                shape.stroke_width.clamp(0.0, 10_000.0)
+            } else {
+                1.0
+            },
         ));
     }
     out.push_str("</svg>\n");

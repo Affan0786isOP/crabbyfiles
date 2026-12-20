@@ -70,6 +70,11 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
                     | '\u{FFFC}' | '\u{115F}' | '\u{1160}'
                     | '\u{3164}' | '\u{FFA0}'
+                    // Invisible operators, deprecated format
+                    // controls, braille blank, interlinear
+                    // annotation anchors.
+                    | '\u{2061}'..='\u{2065}' | '\u{206A}'..='\u{206F}'
+                    | '\u{2800}' | '\u{FFF9}'..='\u{FFFB}'
             );
         if c.is_whitespace() {
             pending_space = !out.is_empty();
@@ -799,5 +804,18 @@ mod tests {
         assert!(diags.iter().any(|d| d.code == "no-sessions"));
         // Diagnostics never carry account identifiers.
         assert!(!format!("{diags:?}").contains("roshan"));
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_sanitize_invisible_operators() {
+        assert_eq!(
+            sanitize_display_text("a\u{2061}b\u{2064}c\u{2800}d\u{fff9}e\u{206a}f", 80),
+            "abcdef"
+        );
+        assert!(!is_clean_label("a\u{2800}b", 80));
     }
 }

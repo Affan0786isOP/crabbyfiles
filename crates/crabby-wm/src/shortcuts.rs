@@ -50,24 +50,46 @@ impl Chord {
     /// "Win"/"Meta"/"Cmd" are accepted aliases for Super.
     pub fn parse(s: &str) -> Result<Chord, String> {
         let mut chord = Chord::new("");
-        let parts: Vec<&str> = s
-            .split('+')
-            .map(|p| p.trim())
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.is_empty() {
-            return Err("empty chord".into());
+        if s.len() > 64 {
+            return Err("chord too long".into());
+        }
+        // Empty segments ("Ctrl++T", "+T", "Ctrl+") are
+        // malformed, not silently dropped.
+        let parts: Vec<&str> = s.split('+').map(|p| p.trim()).collect();
+        if parts.iter().any(|p| p.is_empty()) {
+            return Err("empty chord segment".into());
         }
         for part in &parts[..parts.len() - 1] {
-            match part.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => chord.ctrl = true,
-                "alt" => chord.alt = true,
-                "shift" => chord.shift = true,
-                "super" | "win" | "meta" | "cmd" | "command" => chord.sup = true,
+            let slot = match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => &mut chord.ctrl,
+                "alt" => &mut chord.alt,
+                "shift" => &mut chord.shift,
+                "super" | "win" | "meta" | "cmd" | "command" => &mut chord.sup,
                 other => return Err(format!("unknown modifier {other:?}")),
+            };
+            if *slot {
+                return Err(format!("duplicate modifier {part:?}"));
             }
+            *slot = true;
         }
-        chord.key = canonical_key(parts[parts.len() - 1]);
+        let raw_key = parts[parts.len() - 1];
+        // A modifier alone is not a key, and the key must be a
+        // plain name: no spaces, controls or format chars.
+        if matches!(
+            raw_key.to_ascii_lowercase().as_str(),
+            "ctrl" | "control" | "alt" | "shift" | "super" | "win" | "meta" | "cmd" | "command"
+        ) || raw_key.len() > 24
+            || !raw_key.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        '-' | '_' | '[' | ']' | ';' | ',' | '.' | '/' | '\\' | '=' | '`' | '\''
+                    )
+            })
+        {
+            return Err(format!("bad chord key {raw_key:?}"));
+        }
+        chord.key = canonical_key(raw_key);
         if chord.key.is_empty() {
             return Err("chord has no key".into());
         }
@@ -332,5 +354,25 @@ mod tests {
         for (_, a) in r.entries() {
             assert!(!a.describe().is_empty());
         }
+    }
+    #[test]
+    fn proof62_chord_rejects_dup_empty_modifier_key_and_hostile_key() {
+        for bad in [
+            "Ctrl+Ctrl+T",
+            "Ctrl++T",
+            "+T",
+            "Ctrl+",
+            "Ctrl+Alt",
+            "Alt",
+            "Ctrl+\u{202e}evil",
+            "Ctrl+a b",
+            "Ctrl+\u{7}",
+            "Ctrl+Super",
+            "Win+Meta+T",
+            "Ctrl+Control+T",
+        ] {
+            assert!(Chord::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(Chord::parse(&format!("Ctrl+{}", "x".repeat(100))).is_err());
     }
 }

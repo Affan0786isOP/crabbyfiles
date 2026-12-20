@@ -120,7 +120,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
     }
     // Field-code stripping.
     let mut out: Vec<String> = Vec::new();
-    for arg in args {
+    for (index, arg) in args.into_iter().enumerate() {
         let mut cleaned = String::with_capacity(arg.len());
         let mut chars = arg.chars().peekable();
         while let Some(c) = chars.next() {
@@ -137,7 +137,13 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
                 cleaned.push(c);
             }
         }
-        if !cleaned.is_empty() {
+        if cleaned.is_empty() {
+            // An empty/field-code first token must not promote
+            // the next argument into the program position.
+            if index == 0 {
+                return Err("session Exec program is empty after field-code stripping".into());
+            }
+        } else {
             out.push(cleaned);
         }
     }
@@ -148,7 +154,20 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
         return Err("session Exec has too many arguments".into());
     }
     let program = &out[0];
-    let program_ok = !program.starts_with('-')
+    let program_ok = program
+        .rsplit('/')
+        .next()
+        .map(|base| {
+            base.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                && base
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+        })
+        .unwrap_or(false)
+        && !program.starts_with('-')
         && program.rsplit('/').next() != Some("env")
         && !program.contains('=')
         && program.split('/').enumerate().all(|(i, part)| {
@@ -195,6 +214,26 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
         })
     {
         return Err("session command argument is not clean".into());
+    }
+    // Same plain-program shape parse_exec_argv enforces, for
+    // hand-built argv too: `env` would inject variables around
+    // greetd's env validation, `-evil`/`a=b` are not programs.
+    let base = program.rsplit('/').next().unwrap_or("");
+    let shape_ok = base != "env"
+        && !program.contains('=')
+        && base
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && base
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && program
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'));
+    if !shape_ok {
+        return Err("session program is not a plain program/path".into());
     }
     if program.starts_with('/') {
         // Absolute is not ready: it must be a clean path to a
@@ -267,6 +306,16 @@ pub fn build_session_env(locale_code: &str, kind: SessionKind) -> Vec<String> {
     let mut env = Vec::new();
     if !locale_code.is_empty()
         && locale_code.len() <= 64
+        && locale_code
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        && locale_code
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && !locale_code.contains("..")
+        && locale_code.matches('@').count() <= 1
         && locale_code
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
@@ -1101,5 +1150,69 @@ mod proof4_tests {
         assert!(verify_xkb_readback("us-intl", "layout:     us\nvariant:    intl\n").is_ok());
         assert!(verify_xkb_readback("us", "layout:     us\nvariant:    intl\n").is_err());
         assert!(verify_xkb_readback("de", "no layout here\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_exec_program_cannot_be_promoted() {
+        // Empty/field-code first token must not promote the next arg to program.
+        for bad in [
+            "\"\" evil",
+            "%f evil",
+            "%u /bin/sh",
+            "x\u{a0}--flag",
+            "+ --flag",
+            "... --flag",
+            "a. --flag",
+        ] {
+            assert!(parse_exec_argv(bad).is_err(), "{bad:?} must refuse");
+        }
+        assert_eq!(
+            parse_exec_argv("crabby-shell --flag").unwrap(),
+            ["crabby-shell", "--flag"]
+        );
+        // Locale must be locale-shaped, not punctuation soup.
+        assert!(build_session_env("..", SessionKind::Wayland)
+            .iter()
+            .all(|e| !e.starts_with("LANG=")));
+        assert!(build_session_env("-", SessionKind::Wayland)
+            .iter()
+            .all(|e| !e.starts_with("LANG=")));
+        assert!(build_session_env("en_US.UTF-8", SessionKind::Wayland)
+            .contains(&"LANG=en_US.UTF-8".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_resolve_refuses_env_and_shape() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-resolve70-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["env", "-evil", "a=b", "crabby-shell"] {
+            let prog = dir.join(name);
+            std::fs::write(&prog, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(
+                resolve_program_in(&[name.to_string()], &[&dir]).is_err() || name == "crabby-shell",
+                "{name}"
+            );
+            assert!(
+                resolve_program_in(&[prog.to_string_lossy().into_owned()], &[&dir]).is_err()
+                    || name == "crabby-shell",
+                "abs {name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

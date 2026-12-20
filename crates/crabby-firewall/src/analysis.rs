@@ -153,7 +153,8 @@ pub fn canonical_remote(s: &str) -> Option<String> {
 }
 
 pub fn is_canonical_remote(s: &str) -> bool {
-    canonical_remote(s).is_some_and(|c| c == s.trim())
+    // Strict: padded text is not the canonical spelling.
+    canonical_remote(s).is_some_and(|c| c == s)
 }
 
 /// Does network `outer` fully contain network `inner`?
@@ -217,9 +218,20 @@ fn profile_overlaps(a: Profile, b: Profile) -> bool {
 /// port rules, an app rule only covers the same app. Cross-scope
 /// coverage (app rule vs port rule) depends on which process owns a
 /// socket, which a static list cannot know, so it is never claimed.
+/// App identity: exact, except Windows Defender rules where
+/// paths are case-insensitive. Case-folding on Linux would
+/// claim `/Bin/App` shadows the distinct `/bin/app`.
+fn same_app(a: &Rule, b: &Rule, x: &str, y: &str) -> bool {
+    if a.backend == Backend::WindowsDefender && b.backend == Backend::WindowsDefender {
+        x.eq_ignore_ascii_case(y)
+    } else {
+        x == y
+    }
+}
+
 fn scope_covers(a: &Rule, b: &Rule) -> bool {
     match (&a.app, &b.app) {
-        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        (Some(x), Some(y)) => same_app(a, b, x, y),
         (None, None) => match (a.ports, b.ports) {
             (Some((a1, a2)), Some((b1, b2))) => a1 <= b1 && b2 <= a2,
             (None, _) => true,
@@ -231,7 +243,7 @@ fn scope_covers(a: &Rule, b: &Rule) -> bool {
 
 fn scope_overlaps(a: &Rule, b: &Rule) -> bool {
     match (&a.app, &b.app) {
-        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        (Some(x), Some(y)) => same_app(a, b, x, y),
         (None, None) => match (a.ports, b.ports) {
             (Some((a1, a2)), Some((b1, b2))) => a1 <= b2 && b1 <= a2,
             _ => true,
@@ -244,7 +256,9 @@ fn scope_overlaps(a: &Rule, b: &Rule) -> bool {
 /// (assuming `a` comes first). Direction must be identical: an inbound
 /// rule never shadows an outbound one.
 pub fn rule_covers(a: &Rule, b: &Rule) -> bool {
-    a.direction == b.direction
+    // Different backends are different enforcement planes.
+    a.backend == b.backend
+        && a.direction == b.direction
         && profile_covers(a.profile, b.profile)
         && protocol_covers(a.protocol, b.protocol)
         && scope_covers(a, b)
@@ -257,7 +271,7 @@ fn same_scope(a: &Rule, b: &Rule) -> bool {
         && a.protocol == b.protocol
         && a.ports == b.ports
         && match (&a.app, &b.app) {
-            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            (Some(x), Some(y)) => same_app(a, b, x, y),
             (None, None) => true,
             _ => false,
         }
@@ -353,7 +367,8 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             if !earlier.enabled || earlier.action == Action::Log {
                 continue;
             }
-            if earlier.direction == later.direction
+            if earlier.backend == later.backend
+                && earlier.direction == later.direction
                 && profile_covers(earlier.profile, later.profile)
                 && protocol_covers(earlier.protocol, later.protocol)
                 && scope_covers(earlier, later)
@@ -395,6 +410,7 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             }
             if conflict.is_none()
                 && earlier.action != later.action
+                && earlier.backend == later.backend
                 && earlier.direction == later.direction
                 && profile_overlaps(earlier.profile, later.profile)
                 && protocol_overlaps(earlier.protocol, later.protocol)
@@ -449,6 +465,11 @@ pub fn effective_rule<'a>(rules: &'a [Rule], packet: &Packet) -> Option<&'a Rule
         Protocol::Tcp | Protocol::Udp | Protocol::Icmp
     ) {
         return None; // a real packet has one concrete protocol
+    }
+    if packet.profile == Profile::All || packet.port == Some(0) {
+        // Profile::All is a rule scope, not a concrete packet
+        // profile, and port 0 is not a real packet port.
+        return None;
     }
     rules.iter().find(|r| {
         r.enabled
@@ -645,15 +666,19 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
     };
     let mut id = None;
     let mut name = None;
-    let mut enabled = true;
+    let mut enabled = None;
     let mut action = None;
     let mut direction = None;
     let mut protocol = None;
     let mut ports = None;
     let mut app = None;
     let mut remote = None;
-    let mut profile = Profile::All;
-    let mut backend = Backend::None;
+    let mut profile = None;
+    let mut backend = None;
+    // Fields whose value may legitimately be null still must be
+    // present: a truncated import must not default to an enabled,
+    // all-profiles rule.
+    let (mut seen_ports, mut seen_app, mut seen_remote) = (false, false, false);
 
     r.expect(b'{')?;
     if r.peek() == Some(b'}') {
@@ -674,10 +699,10 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
                 "name" => name = Some(r.string()?),
                 "enabled" => {
                     if r.literal("true").is_ok() {
-                        enabled = true;
+                        enabled = Some(true);
                     } else {
                         r.literal("false")?;
-                        enabled = false;
+                        enabled = Some(false);
                     }
                 }
                 "action" => {
@@ -703,6 +728,7 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
                         Some(Protocol::parse(&s).ok_or_else(|| format!("unknown protocol {s:?}"))?);
                 }
                 "ports" => {
+                    seen_ports = true;
                     if r.literal("null").is_err() {
                         r.expect(b'[')?;
                         let a = r.number()?;
@@ -715,27 +741,30 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
                     }
                 }
                 "app" => {
+                    seen_app = true;
                     if r.literal("null").is_err() {
                         app = Some(r.string()?);
                     }
                 }
                 "remote" => {
+                    seen_remote = true;
                     if r.literal("null").is_err() {
                         remote = Some(r.string()?);
                     }
                 }
                 "profile" => {
-                    profile = match r.string()?.as_str() {
+                    profile = Some(match r.string()?.as_str() {
                         "Home" => Profile::Home,
                         "Public" => Profile::Public,
                         "All profiles" | "All" => Profile::All,
                         other => return Err(format!("unknown profile {other:?}")),
-                    }
+                    })
                 }
                 "backend" => {
                     let s = r.string()?;
-                    backend =
-                        backend_from_label(&s).ok_or_else(|| format!("unknown backend {s:?}"))?;
+                    backend = Some(
+                        backend_from_label(&s).ok_or_else(|| format!("unknown backend {s:?}"))?,
+                    );
                 }
                 other => return Err(format!("unknown rule field {other:?}")),
             }
@@ -757,19 +786,22 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
             return Err("rule id is too long or contains control characters".into());
         }
     }
+    if !(seen_ports && seen_app && seen_remote) {
+        return Err("rule JSON is missing ports/app/remote fields".into());
+    }
     let name = name.ok_or("rule JSON has no name")?;
     let rule = Rule {
-        id: id.unwrap_or_else(|| format!("imported:{name}")),
+        id: id.ok_or("rule JSON has no id")?,
         name,
-        enabled,
+        enabled: enabled.ok_or("rule JSON has no enabled field")?,
         action: action.ok_or("rule JSON has no action")?,
         direction: direction.ok_or("rule JSON has no direction")?,
         protocol: protocol.ok_or("rule JSON has no protocol")?,
         ports,
         app,
         remote,
-        profile,
-        backend,
+        profile: profile.ok_or("rule JSON has no profile")?,
+        backend: backend.ok_or("rule JSON has no backend")?,
         handle: None,
         number: None,
         raw: String::new(),
@@ -880,6 +912,32 @@ mod tests {
         let mut public_block = port_rule("public-block", Action::Block, (22, 22));
         public_block.profile = Profile::Public;
         assert!(analyze_rules(&[home, public_block]).is_empty());
+    }
+
+    #[test]
+    fn proof48_app_scope_case_sensitive_off_windows() {
+        let mut a = Rule::new_app(
+            "a",
+            Action::Block,
+            Direction::Inbound,
+            "/Bin/App",
+            Profile::All,
+            Backend::Ufw,
+        );
+        let mut b = Rule::new_app(
+            "b",
+            Action::Allow,
+            Direction::Inbound,
+            "/bin/app",
+            Profile::All,
+            Backend::Ufw,
+        );
+        assert!(!rule_covers(&a, &b), "distinct Linux paths must not shadow");
+        a.backend = Backend::WindowsDefender;
+        b.backend = Backend::WindowsDefender;
+        a.app = Some("C:\\Bin\\App.exe".into());
+        b.app = Some("c:\\bin\\app.exe".into());
+        assert!(rule_covers(&a, &b), "Windows paths are case-insensitive");
     }
 
     #[test]
@@ -1017,7 +1075,83 @@ mod tests {
         let bad = format!("{{\"name\":\"x\",\"action\":\"Allow\",\"direction\":\"Inbound\",\"protocol\":\"Any\",\"app\":\"/bin/a{}b\"}}", '\u{1}');
         assert!(rule_from_json(&bad).is_err());
         assert!(rule_from_json(r#"{"id":"a\nb","name":"x","action":"Allow","direction":"Inbound","protocol":"TCP","ports":[80,80]}"#).is_err());
-        let r = rule_from_json(r#"{"name":"x","action":"Allow","direction":"Inbound","protocol":"Any","app":"/bin/\ud83d\ude00"}"#).unwrap();
+        let r = rule_from_json(r#"{"id":"i","name":"x","enabled":true,"action":"Allow","direction":"Inbound","protocol":"Any","ports":null,"app":"/bin/\ud83d\ude00","remote":null,"profile":"All","backend":"ufw"}"#).unwrap();
         assert_eq!(r.app.as_deref(), Some("/bin/\u{1f600}"));
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_truncated_rule_json_does_not_default_enabled_all_profiles() {
+        // Missing enabled/profile/backend/ports/app/remote must not
+        // silently become an enabled, all-profiles rule.
+        let truncated = r#"{"name":"x","action":"Allow","direction":"Inbound","protocol":"TCP"}"#;
+        assert!(rule_from_json(truncated).is_err());
+        let no_enabled = r#"{"id":"i","name":"x","action":"Allow","direction":"Inbound","protocol":"TCP","ports":[80,80],"app":null,"remote":null,"profile":"Home","backend":"ufw"}"#;
+        assert!(rule_from_json(no_enabled).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof58_tests {
+    use super::*;
+
+    fn rule(name: &str, action: Action, backend: Backend) -> Rule {
+        Rule::new_port(
+            name,
+            action,
+            Direction::Inbound,
+            Protocol::Tcp,
+            (80, 80),
+            Profile::All,
+            backend,
+        )
+    }
+
+    #[test]
+    fn proof58_canonical_remote_whitespace_not_canonical() {
+        // Padded text is not the canonical spelling, even though the
+        // lenient network parser trims before parsing.
+        assert!(!is_canonical_remote(" 192.168.1.0/24"));
+        assert!(!is_canonical_remote("192.168.1.0/24 "));
+        assert!(!is_canonical_remote("\t192.168.1.1\n"));
+        assert!(is_canonical_remote("192.168.1.0/24"));
+    }
+
+    #[test]
+    fn proof58_effective_rule_nonconcrete_packet() {
+        let mut home = rule("home-web", Action::Allow, Backend::Ufw);
+        home.profile = Profile::Home;
+        home.ports = Some((0, 80));
+        let rules = vec![home];
+        // Profile::All is a rule scope, not a concrete packet profile:
+        // a Home-only rule must not decide an "all profiles" packet.
+        let pkt = Packet {
+            direction: Direction::Inbound,
+            protocol: Protocol::Tcp,
+            port: Some(80),
+            remote: None,
+            profile: Profile::All,
+        };
+        assert!(effective_rule(&rules, &pkt).is_none());
+        // Port 0 is not a real packet port.
+        let pkt = Packet {
+            profile: Profile::Home,
+            port: Some(0),
+            ..pkt
+        };
+        assert!(effective_rule(&rules, &pkt).is_none());
+    }
+
+    #[test]
+    fn proof58_cross_backend_rules_do_not_shadow() {
+        // Different backends are different enforcement planes: a ufw
+        // allow does not make an nftables block unreachable.
+        let a = rule("ufw-allow", Action::Allow, Backend::Ufw);
+        let b = rule("nft-block", Action::Block, Backend::Nftables);
+        assert!(!rule_covers(&a, &b));
+        assert!(analyze_rules(&[a, b]).is_empty());
     }
 }

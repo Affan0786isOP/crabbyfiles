@@ -36,6 +36,12 @@
 //!   models.
 //! - [`tools`]: duplicate detection with keeper recommendation,
 //!   batch export and contact sheets (Leap-3 library tools).
+//! - [`proof2`]: cross-surface consistency harness (audit vs
+//!   decoder vs metadata readers vs strip/embed vs colour
+//!   claims must agree; disagreement is a viewer bug).
+//! - [`proof3`]: hostile/false-ready depth round 3
+//!   (recursion-as-allocation, duplicate singletons,
+//!   container-flag disagreement, chunk/chain order).
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -64,6 +70,8 @@ pub mod jpeg_encode;
 pub mod library;
 pub mod metadata;
 pub mod prefs;
+pub mod proof2;
+pub mod proof3;
 pub mod recents;
 pub mod safeio;
 pub mod slideshow;
@@ -112,6 +120,7 @@ pub use metadata::{
     EmbedReport, IptcMetadata, StripReport, XmpMetadata,
 };
 pub use prefs::{default_prefs_path, ViewerPrefs};
+pub use proof2::{cross_check_sweep, hard_violations};
 pub use recents::{default_recents_path, Recents, MAX_RECENTS};
 pub use tiff::{
     decode_tiff, decode_tiff_page, encode_tiff, is_tiff, tiff_info, tiff_page_info, TiffInfo,

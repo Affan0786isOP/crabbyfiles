@@ -60,6 +60,9 @@ impl Playlist {
             return false;
         }
         let to = to.min(self.track_ids.len() - 1);
+        if to == from {
+            return false; // clamped no-op is not a move
+        }
         let id = self.track_ids.remove(from);
         self.track_ids.insert(to, id);
         true
@@ -287,5 +290,19 @@ mod proof19_tests {
             "add past playlist cap claimed success"
         );
         assert_eq!(pl.track_ids.len(), 100_000);
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_move_entry_noop_reports_false() {
+        let mut pl = Playlist::new("x");
+        pl.track_ids = vec![1, 2, 3];
+        assert!(!pl.move_entry(1, 1));
+        assert!(!pl.move_entry(2, 99), "clamped to same slot is no move");
+        assert_eq!(pl.track_ids, vec![1, 2, 3]);
+        assert!(pl.move_entry(2, 0));
     }
 }

@@ -327,26 +327,43 @@ pub fn start_plan(
         .blocked_by_failure(targets, &failed)?
         .into_iter()
         .collect();
-    Ok(order
-        .into_iter()
-        .map(|id| {
-            let skip_reason = if blocked.contains(&id) {
-                Some("a dependency failed; fix it before starting this".into())
-            } else {
-                match states.get(&id) {
-                    Some(ServiceState::Running) => Some("already running".into()),
-                    Some(ServiceState::Paused) => {
-                        Some("paused; resume it instead of starting".into())
-                    }
-                    Some(ServiceState::Failed) => {
-                        Some("failed; inspect its logs, then restart".into())
-                    }
-                    _ => None,
+    // Dependencies come first in `order`, so a dependency's skip
+    // is known before its dependents are planned. Any dependency
+    // that will not be running after this plan — paused, unknown,
+    // transitional, or missing from the state evidence — blocks
+    // dependents too; previously only failure propagated, so an
+    // app was planned to start on top of a paused/absent db.
+    let mut plan: Vec<PlannedStart> = Vec::with_capacity(order.len());
+    for id in order {
+        let dep_blocked = graph.dependencies_of(&id).iter().any(|dep| {
+            plan.iter().any(|p| {
+                &p.id == dep
+                    && p.skip_reason
+                        .as_deref()
+                        .is_some_and(|r| r != "already running")
+            })
+        });
+        let skip_reason = if blocked.contains(&id) {
+            Some("a dependency failed; fix it before starting this".into())
+        } else if dep_blocked {
+            Some("a dependency will not be running; resolve it before starting this".into())
+        } else {
+            match states.get(&id) {
+                Some(ServiceState::Running) => Some("already running".into()),
+                Some(ServiceState::Paused) => Some("paused; resume it instead of starting".into()),
+                Some(ServiceState::Failed) => Some("failed; inspect its logs, then restart".into()),
+                Some(ServiceState::Stopped | ServiceState::Exited) => None,
+                Some(ServiceState::Starting | ServiceState::Stopping) => {
+                    Some("state is transitional; wait for it to settle".into())
                 }
-            };
-            PlannedStart { id, skip_reason }
-        })
-        .collect())
+                Some(ServiceState::Unknown) | None => {
+                    Some("state is unknown; refresh before starting".into())
+                }
+            }
+        };
+        plan.push(PlannedStart { id, skip_reason });
+    }
+    Ok(plan)
 }
 
 // ------------------------------------------------------------ restart policy
@@ -818,5 +835,51 @@ mod tests {
         assert_eq!(parse_systemd_span_secs("+5s"), None);
         assert_eq!(parse_systemd_span_secs("05s"), None);
         assert_eq!(parse_systemd_span_secs("5s 5s"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_start_plan_dependency_skip_propagates() {
+        for dep_state in [
+            Some(ServiceState::Paused),
+            Some(ServiceState::Unknown),
+            Some(ServiceState::Starting),
+            Some(ServiceState::Stopping),
+            None,
+        ] {
+            let mut g = DependencyGraph::new();
+            g.add_dependency("app.service", "db.service").unwrap();
+            let mut states = HashMap::new();
+            states.insert("app.service".to_string(), ServiceState::Stopped);
+            if let Some(s) = dep_state {
+                states.insert("db.service".to_string(), s);
+            }
+            let plan = start_plan(&g, &["app.service"], &states).unwrap();
+            let app = plan.iter().find(|p| p.id == "app.service").unwrap();
+            assert!(
+                app.skip_reason.is_some(),
+                "dep state {dep_state:?} must block dependent start: {plan:?}"
+            );
+        }
+        // Running dependency does not block; stopped dependency is planned.
+        let mut g = DependencyGraph::new();
+        g.add_dependency("app.service", "db.service").unwrap();
+        for dep in [
+            ServiceState::Running,
+            ServiceState::Stopped,
+            ServiceState::Exited,
+        ] {
+            let states = HashMap::from([
+                ("app.service".to_string(), ServiceState::Stopped),
+                ("db.service".to_string(), dep),
+            ]);
+            let plan = start_plan(&g, &["app.service"], &states).unwrap();
+            let app = plan.iter().find(|p| p.id == "app.service").unwrap();
+            assert!(app.skip_reason.is_none(), "{dep:?}: {plan:?}");
+        }
     }
 }

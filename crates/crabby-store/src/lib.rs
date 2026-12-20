@@ -414,11 +414,19 @@ impl Ord for Version {
             (false, true) => Less,
             (false, false) => {
                 for (a, b) in self.prerelease.iter().zip(&other.prerelease) {
-                    let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
-                        (Ok(x), Ok(y)) => x.cmp(&y),
-                        (Ok(_), Err(_)) => Less,
-                        (Err(_), Ok(_)) => Greater,
-                        (Err(_), Err(_)) => a.cmp(b),
+                    // Numeric identifiers compare numerically
+                    // even wider than u64: no leading zeros are
+                    // allowed, so length then lexical order is
+                    // numeric order. (Parsing to u64 would demote
+                    // a huge numeric identifier to alphanumeric
+                    // and could rank a downgrade as an update.)
+                    let a_num = a.bytes().all(|c| c.is_ascii_digit());
+                    let b_num = b.bytes().all(|c| c.is_ascii_digit());
+                    let ord = match (a_num, b_num) {
+                        (true, true) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+                        (true, false) => Less,
+                        (false, true) => Greater,
+                        (false, false) => a.cmp(b),
                     };
                     if ord != Equal {
                         return ord;
@@ -1660,8 +1668,23 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, ManifestError> {
     Err(ManifestError::Invalid(msg.into()))
 }
 
+/// Unicode format/bidi characters that spoof displayed
+/// identity or verdict text (zero-width, bidi controls and
+/// isolates, BOM, soft hyphen, Arabic letter mark).
+pub(crate) fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{feff}')
+}
+
 fn field_ok(s: &str) -> bool {
-    !s.is_empty() && !s.contains(['|', '\n', '\r'])
+    !s.is_empty()
+        && !s.contains(['|', '\n', '\r'])
+        && !s.chars().any(|c| c.is_control() || is_format_char(c))
 }
 
 /// The strict app-id charset shared by `app:` ids and signed
@@ -1698,12 +1721,54 @@ fn artifact_url_ok(url: &str) -> bool {
     }
     if let Some(rest) = url.strip_prefix("https://") {
         // Authority must be a bare host[:port]: no userinfo (it
-        // would leak into markers/logs), no empty host.
+        // would leak into markers/logs), no empty host, and a
+        // canonical port/host spelling so the audited bytes
+        // name exactly one endpoint.
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        return !authority.is_empty()
-            && !authority.contains('@')
-            && authority.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+            match v6.split_once(']') {
+                Some((host, "")) => (host, None),
+                Some((host, rest)) => match rest.strip_prefix(':') {
+                    Some(port) => (host, Some(port)),
+                    None => return false,
+                },
+                None => return false,
+            }
+        } else {
+            match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            }
+        };
+        if let Some(port) = port {
+            let canonical = !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && (port.len() == 1 || !port.starts_with('0'))
+                && port.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n));
+            if !canonical {
+                return false;
+            }
+        }
+        if host.contains(':') {
+            // Bracketed IPv6 literal: hex groups and colons
+            // only, never empty.
+            return !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
+        }
+        return !host.is_empty()
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             });
     }
     if let Some(rest) = url.strip_prefix("http://") {
@@ -1768,24 +1833,14 @@ impl Manifest {
         // Fixed-width UTC so lexical comparison is chronological;
         // the agent facade uses it for anti-rollback (a replayed
         // older signed manifest must not downgrade anyone).
-        let stamp_ok = |stamp: &str| {
-            let g = stamp.as_bytes();
-            g.len() == 20
-                && g[4] == b'-'
-                && g[7] == b'-'
-                && g[10] == b'T'
-                && g[13] == b':'
-                && g[16] == b':'
-                && g[19] == b'Z'
-                && g.iter()
-                    .enumerate()
-                    .all(|(i, b)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || b.is_ascii_digit())
-        };
-        if !stamp_ok(&self.generated_at) {
+        // Real calendar stamps only: a shape-only check would
+        // sign/verify Feb 31 at 99:99:99 and leave freshness
+        // to refuse a manifest validate() called good.
+        if generated_at_epoch(&self.generated_at).is_none() {
             return invalid("generated-at must be YYYY-MM-DDTHH:MM:SSZ (UTC)");
         }
         if let Some(expires_at) = &self.expires_at {
-            if !stamp_ok(expires_at) {
+            if generated_at_epoch(expires_at).is_none() {
                 return invalid("expires-at must be YYYY-MM-DDTHH:MM:SSZ (UTC)");
             }
             let (Some(generated), Some(expires)) = (
@@ -1823,7 +1878,10 @@ impl Manifest {
             if !app_id_ok(&e.app_id) {
                 return invalid(format!("bad app id {:?}", e.app_id));
             }
-            if !seen.insert(e.app_id.clone()) {
+            // Case-insensitive: app ids become directory
+            // names, and case variants are one app on
+            // case-insensitive filesystems.
+            if !seen.insert(e.app_id.to_ascii_lowercase()) {
                 return invalid(format!("duplicate app id {}", e.app_id));
             }
             if e.size_bytes == 0 || e.size_bytes > MAX_ARTIFACT_BYTES {
@@ -1941,7 +1999,7 @@ impl Manifest {
                     e.app_id
                 ));
             }
-            let mut dep_seen: Vec<&str> = Vec::new();
+            let mut dep_seen: Vec<String> = Vec::new();
             for dep in &e.depends_on {
                 if !app_id_ok(&dep.app_id) {
                     return invalid(format!(
@@ -1949,35 +2007,35 @@ impl Manifest {
                         dep.app_id, e.app_id
                     ));
                 }
-                if dep.app_id == e.app_id {
+                if dep.app_id.eq_ignore_ascii_case(&e.app_id) {
                     return invalid(format!("{} depends on itself", e.app_id));
                 }
-                if dep_seen.contains(&dep.app_id.as_str()) {
+                if dep_seen.contains(&dep.app_id.to_ascii_lowercase()) {
                     return invalid(format!(
                         "duplicate dependency {} for {}",
                         dep.app_id, e.app_id
                     ));
                 }
-                dep_seen.push(dep.app_id.as_str());
+                dep_seen.push(dep.app_id.to_ascii_lowercase());
             }
-            let mut conflict_seen: Vec<&str> = Vec::new();
+            let mut conflict_seen: Vec<String> = Vec::new();
             for conflict in &e.conflicts_with {
                 if !app_id_ok(conflict) {
                     return invalid(format!("bad conflict id {conflict:?} for {}", e.app_id));
                 }
-                if conflict == &e.app_id {
+                if conflict.eq_ignore_ascii_case(&e.app_id) {
                     return invalid(format!("{} conflicts with itself", e.app_id));
                 }
-                if dep_seen.contains(&conflict.as_str()) {
+                if dep_seen.contains(&conflict.to_ascii_lowercase()) {
                     return invalid(format!(
                         "{} both depends on and conflicts with {conflict}",
                         e.app_id
                     ));
                 }
-                if conflict_seen.contains(&conflict.as_str()) {
+                if conflict_seen.contains(&conflict.to_ascii_lowercase()) {
                     return invalid(format!("duplicate conflict {conflict} for {}", e.app_id));
                 }
-                conflict_seen.push(conflict.as_str());
+                conflict_seen.push(conflict.to_ascii_lowercase());
             }
             if e.range_relations.len() > MAX_RANGE_RELATIONS_PER_APP {
                 return invalid(format!(
@@ -1985,7 +2043,7 @@ impl Manifest {
                     e.app_id
                 ));
             }
-            let mut range_seen: Vec<&str> = Vec::new();
+            let mut range_seen: Vec<String> = Vec::new();
             for rel in &e.range_relations {
                 if !app_id_ok(&rel.dependency) {
                     return invalid(format!(
@@ -1993,26 +2051,26 @@ impl Manifest {
                         rel.dependency, e.app_id
                     ));
                 }
-                if rel.dependency == e.app_id {
+                if rel.dependency.eq_ignore_ascii_case(&e.app_id) {
                     return invalid(format!("{} range-depends on itself", e.app_id));
                 }
-                if range_seen.contains(&rel.dependency.as_str()) {
+                if range_seen.contains(&rel.dependency.to_ascii_lowercase()) {
                     return invalid(format!(
                         "duplicate ranged relation {} for {}",
                         rel.dependency, e.app_id
                     ));
                 }
-                range_seen.push(rel.dependency.as_str());
+                range_seen.push(rel.dependency.to_ascii_lowercase());
                 // One relation per target: a plain depends or a
                 // conflict on the same app would make the
                 // signed intent ambiguous.
-                if dep_seen.contains(&rel.dependency.as_str()) {
+                if dep_seen.contains(&rel.dependency.to_ascii_lowercase()) {
                     return invalid(format!(
                         "{} both depends on and range-depends on {}",
                         e.app_id, rel.dependency
                     ));
                 }
-                if conflict_seen.contains(&rel.dependency.as_str()) {
+                if conflict_seen.contains(&rel.dependency.to_ascii_lowercase()) {
                     return invalid(format!(
                         "{} both conflicts with and range-depends on {}",
                         e.app_id, rel.dependency
@@ -2025,7 +2083,11 @@ impl Manifest {
                     ));
                 }
             }
-            if e.release_notes.contains(['|', '\n', '\r']) || e.release_notes.chars().count() > 500
+            if e.release_notes.contains(['|', '\n', '\r'])
+                || e.release_notes
+                    .chars()
+                    .any(|c| c.is_control() || is_format_char(c))
+                || e.release_notes.chars().count() > 500
             {
                 return invalid(format!(
                     "release notes for {} must be single-line, at most 500 chars",
@@ -3071,6 +3133,96 @@ mod tests {
         assert!(generated_at_epoch("2026/12/15T00:00:00Z").is_none());
         assert!(generated_at_epoch("2026-12-15T00:00:60Z").is_none());
         assert!(generated_at_epoch("1969-12-31T23:59:59Z").is_none());
+    }
+
+    #[test]
+    fn proof51_prerelease_huge_numeric_identifiers_order_numerically() {
+        // Numeric identifiers wider than u64 are still numeric:
+        // lexical order would rank the 21-digit value below the
+        // 20-digit one and could offer a downgrade as an update.
+        assert!(v("1.0.0-100000000000000000000") > v("1.0.0-99999999999999999999"));
+        assert!(v("1.0.0-99999999999999999999") > v("1.0.0-2"));
+        assert!(v("1.0.0-99999999999999999999") < v("1.0.0-alpha"));
+    }
+
+    #[test]
+    fn proof51_manifest_validate_rejects_impossible_generated_at() {
+        // Shape-only stamp validation would sign/verify a
+        // manifest dated Feb 31 at 99:99:99; freshness refuses
+        // it later, but validate() is the documented gate.
+        for stamp in [
+            "2026-02-31T00:00:00Z",
+            "2026-12-15T99:99:99Z",
+            "1969-12-31T23:59:59Z",
+        ] {
+            let mut m = demo_manifest();
+            m.generated_at = stamp.into();
+            assert!(m.validate().is_err(), "{stamp}");
+            assert!(SignedManifest::sign(m, &TEST_SEED).is_err(), "{stamp}");
+        }
+    }
+
+    #[test]
+    fn proof51_manifest_case_variant_app_ids_are_duplicates() {
+        // App ids become directory names; on case-insensitive
+        // filesystems Com.Example and com.example are one app,
+        // so a manifest must not carry both (or a case-variant
+        // self-dependency that evades the self check).
+        let mut m = demo_manifest();
+        let mut twin = m.entries[0].clone();
+        twin.app_id = "Com.CrabbyFiles.Files".into();
+        m.entries.push(twin);
+        assert!(m.validate().is_err());
+        let mut m = demo_manifest();
+        m.entries[0].depends_on = vec![deps::Dependency {
+            app_id: "COM.CRABBYFILES.FILES".into(),
+            min_version: None,
+        }];
+        assert!(m.validate().is_err());
+        let mut m = demo_manifest();
+        m.entries[0].conflicts_with = vec!["Com.Crabbyfiles.Terminal".into()];
+        m.entries[0].depends_on = vec![deps::Dependency {
+            app_id: "com.crabbyfiles.terminal".into(),
+            min_version: None,
+        }];
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn proof51_manifest_notes_and_reasons_reject_format_and_control_chars() {
+        // Release notes and revocation reasons are printed to
+        // terminals/dialogs: ESC sequences and bidi overrides
+        // must not ride inside a signed manifest.
+        for bad in ["Bug\u{1b}[2Jfixes", "Bug\u{202e}fixes", "Bug\u{200b}fixes"] {
+            let mut m = demo_manifest();
+            m.entries[0].release_notes = bad.into();
+            assert!(m.validate().is_err(), "{bad:?}");
+        }
+        let mut m = demo_manifest();
+        m.entries[0].revoked = vec![RevokedVersion {
+            version: v("0.1.3"),
+            reason: "yanked\u{202e}safe".into(),
+        }];
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn proof51_https_authority_port_and_host_are_canonical() {
+        for bad in [
+            "https://example.com:99999/a.zip",
+            "https://example.com:/a.zip",
+            "https://example.com:0443/a.zip",
+            "https://example.com:+443/a.zip",
+            "https://../a.zip",
+            "https://.example.com/a.zip",
+            "https://example..com/a.zip",
+            "https://-example.com/a.zip",
+            "https://example-.com/a.zip",
+        ] {
+            assert!(!artifact_url_ok(bad), "{bad}");
+        }
+        assert!(artifact_url_ok("https://example.com:443/a.zip"));
+        assert!(artifact_url_ok("https://sub.example.co.uk/a.zip"));
     }
 
     #[test]

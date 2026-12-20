@@ -75,13 +75,16 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
         let line = line.trim();
         let lower = line.to_ascii_lowercase();
         if lower.ends_with("profile settings:") {
-            let profile = if lower.starts_with("public") {
-                Profile::Public
-            } else if lower.starts_with("private") || lower.starts_with("domain") {
+            // Exact headings only: a lookalike ("PublicEvil ...") or
+            // unknown section must not mint a profile verdict.
+            let profile = match lower.as_str() {
+                "public profile settings:" => Profile::Public,
                 // Domain is the managed variant of Private for our model.
-                Profile::Home
-            } else {
-                Profile::All
+                "private profile settings:" | "domain profile settings:" => Profile::Home,
+                _ => {
+                    in_duplicate = true;
+                    continue;
+                }
             };
             if seen_headings.iter().any(|h| h == &lower) {
                 in_duplicate = true;
@@ -384,11 +387,17 @@ pub fn parse_socketfilterfw_apps(text: &str) -> Vec<Rule> {
         let lower = line.to_ascii_lowercase();
         if lower.contains("incoming connections") {
             if let Some(app) = pending_app.take() {
-                // Unknown or self-contradictory verdicts are
-                // skipped, never defaulted to Allow (or Block).
-                let action = match (lower.contains("block"), lower.contains("allow")) {
-                    (true, false) => Action::Block,
-                    (false, true) => Action::Allow,
+                // Exact verdict phrase only: substring matching
+                // read `Disallow`/`Not allowed` as Allow. Unknown
+                // or negated verdicts are skipped, never guessed.
+                let verdict = lower
+                    .trim()
+                    .trim_start_matches('(')
+                    .trim_end_matches(')')
+                    .trim();
+                let action = match verdict {
+                    "block incoming connections" => Action::Block,
+                    "allow incoming connections" => Action::Allow,
                     _ => continue,
                 };
                 let name = app.rsplit('/').next().unwrap_or(&app).to_string();
@@ -477,13 +486,35 @@ pub fn snapshot_from_macos(
         (None, Some(p)) => Some(p),
         (None, None) => None,
     };
+    let mut pf_available = false;
     let mut rules = listapps.map(parse_socketfilterfw_apps).unwrap_or_default();
-    if let Some(text) = pf_rules {
-        rules.extend(parse_pf_rules(text).rules);
+    // Rules from a layer that is off (or whose state is unknown)
+    // are configured, not in effect — same rule as inactive ufw.
+    if app_fw != Some(true) {
+        for r in &mut rules {
+            r.enabled = false;
+        }
     }
-    let available = global_state.is_some() || pf_info.is_some() || pf_rules.is_some();
+    if let Some(text) = pf_rules {
+        let pf = parse_pf_rules(text);
+        // pf parser warnings (partial/oversized/not-represented)
+        // are part of the verdict; dropping them presented a
+        // partial pf ruleset as complete.
+        pf_available = pf.status.available;
+        warnings.extend(pf.warnings);
+        let mut pf_rules_parsed = pf.rules;
+        if pf_on != Some(true) {
+            for r in &mut pf_rules_parsed {
+                r.enabled = false;
+            }
+        }
+        rules.extend(pf_rules_parsed);
+    }
+    // Available only on parsed evidence: supplied-but-ununderstood
+    // text is unavailable, not a readable-looking snapshot.
+    let available = app_fw.is_some() || pf_on.is_some() || pf_available;
     if !available && warnings.is_empty() {
-        warnings.push("Neither socketfilterfw nor pfctl could be read".into());
+        warnings.push("Neither socketfilterfw nor pfctl could be understood".into());
     }
     let detail = format!(
         "macOS Application Firewall {} / pf {} via socketfilterfw+pfctl (unverified on hardware)",
@@ -896,5 +927,80 @@ ALF: total number of apps = 2
         let rules = parse_socketfilterfw_apps(apps);
         assert_eq!(rules.len(), 1, "{rules:?}");
         assert_eq!(rules[0].name, "C.app");
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_socketfilterfw_disallow_is_never_allow() {
+        let apps = "1 :  /Applications/A.app\n     ( Disallow incoming connections )\n2 :  /Applications/B.app\n     ( Not allowed incoming connections )\n3 :  /Applications/C.app\n     ( Allow incoming connections )\n";
+        let rules = parse_socketfilterfw_apps(apps);
+        assert!(
+            rules.iter().all(|r| r.name == "C.app"),
+            "negated verdicts must not become Allow rules: {rules:?}"
+        );
+        assert_eq!(rules.len(), 1);
+    }
+
+    #[test]
+    fn proof29_macos_snapshot_keeps_pf_warnings_and_disabled_layer_rules_off() {
+        let long = "x".repeat(crate::MAX_BACKEND_LINE_BYTES + 10);
+        let pf = format!("pass in proto tcp from any to any port 22\n{long}\n");
+        let snap = snapshot_from_macos(
+            Some("Firewall is disabled. (State = 0)"),
+            Some("1 :  /Applications/A.app\n     ( Allow incoming connections )\n"),
+            Some(&pf),
+            Some("Status: Disabled"),
+            vec![],
+        );
+        assert_eq!(snap.status.enabled, Some(false));
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("pf")),
+            "pf parser warnings must survive: {:?}",
+            snap.warnings
+        );
+        assert!(
+            snap.rules.iter().all(|r| !r.enabled),
+            "rules from disabled layers are not in effect: {:?}",
+            snap.rules
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof58_tests {
+    use super::*;
+
+    #[test]
+    fn proof58_netsh_lookalike_profile_heading_not_a_profile() {
+        // Only the exact Domain/Private/Public headings are netsh
+        // profiles; a lookalike heading must not mint an ON verdict.
+        for text in [
+            "PublicEvil Profile Settings:\nState ON\n",
+            "Foo Profile Settings:\nState ON\n",
+            "Privatex Profile Settings:\nState ON\n",
+        ] {
+            assert!(parse_netsh_profiles(text).is_empty(), "{text:?}");
+            assert!(!snapshot_from_netsh(text, None).status.available);
+        }
+    }
+
+    #[test]
+    fn proof58_macos_garbage_sources_not_available() {
+        // Sources that were supplied but understood by no parser are
+        // unavailable, never a readable-looking snapshot.
+        let snap = snapshot_from_macos(
+            Some("total garbage"),
+            None,
+            Some("also garbage\n"),
+            Some("nonsense"),
+            vec![],
+        );
+        assert!(!snap.status.available, "{:?}", snap.status);
+        assert_eq!(snap.status.enabled, None);
+        assert!(!snap.warnings.is_empty(), "{:?}", snap.warnings);
     }
 }

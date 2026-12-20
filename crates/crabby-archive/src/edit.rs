@@ -41,9 +41,11 @@ use std::path::Path;
 
 use crabby_core::archive::{ArchiveError, ExtractionBudget};
 
+use crate::analysis::subtree_suffix;
 use crate::{
-    create_archive, format_size, preflight_create, ArchiveDoc, ArchiveFormat, CreateFormat,
-    CreateItem, CreateSpec, Encryption, Result, MAX_CREATE_BYTES, MAX_CREATE_ITEMS,
+    cap_problems, create_archive, format_size, preflight_create, ArchiveDoc, ArchiveFormat,
+    CreateFormat, CreateItem, CreateSpec, Encryption, PayloadCache, Result, MAX_CREATE_BYTES,
+    MAX_CREATE_ITEMS,
 };
 
 /// One editing operation against the opened archive.
@@ -282,9 +284,15 @@ impl ArchiveDoc {
                     };
                     deleted.insert(*index);
                     if entry.is_dir {
-                        let prefix = dir_prefix(&entry.name);
+                        // Destination-fold subtree: `./docs/`
+                        // owns `docs/a.txt` (the RPM/DEB
+                        // payload spelling) and `Docs/` owns
+                        // `docs/a.txt` (case/normalization
+                        // equivalence); a raw prefix match
+                        // left the children behind.
                         for other in &self.entries {
-                            if other.index != *index && other.name.starts_with(&prefix) {
+                            let in_subtree = subtree_suffix(&entry.name, &other.name).is_some();
+                            if other.index != *index && in_subtree {
                                 if targeted.contains(&other.index) {
                                     plan.problems.push(format!(
                                         "{} is inside deleted folder {} but also has its own edit operation",
@@ -314,23 +322,31 @@ impl ArchiveDoc {
                         continue;
                     }
                     if entry.is_dir {
-                        let prefix = dir_prefix(&entry.name);
                         let new_prefix = dir_prefix(&new_name);
                         renames.push((*index, new_prefix.clone()));
                         for other in &self.entries {
-                            if other.index != *index && other.name.starts_with(&prefix) {
-                                if targeted.contains(&other.index) {
-                                    plan.problems.push(format!(
-                                        "{} is inside renamed folder {} but also has its own edit operation",
-                                        other.name, entry.name
-                                    ));
+                            let suffix = subtree_suffix(&entry.name, &other.name);
+                            if other.index != *index {
+                                if let Some(suffix) = suffix {
+                                    if targeted.contains(&other.index) {
+                                        plan.problems.push(format!(
+                                            "{} is inside renamed folder {} but also has its own edit operation",
+                                            other.name, entry.name
+                                        ));
+                                    }
+                                    renames.push((other.index, format!("{new_prefix}{suffix}")));
                                 }
-                                renames.push((
-                                    other.index,
-                                    format!("{new_prefix}{}", &other.name[prefix.len()..]),
-                                ));
                             }
                         }
+                    } else if new_name.ends_with('/') || new_name.ends_with('\\') {
+                        // A file renamed to a directory shape
+                        // became a folder in the output,
+                        // silently for empty files.
+                        plan.problems.push(format!(
+                            "rename of {}: new name {new_name:?} is a folder shape; files cannot be renamed into folders",
+                            entry.name
+                        ));
+                        continue;
                     } else {
                         renames.push((*index, new_name));
                     }
@@ -418,6 +434,12 @@ impl ArchiveDoc {
                 plan.problems.push(format!(
                     "{} is a {kind} entry; special files are never carried into a new archive (delete it to edit the rest)",
                     entry.name
+                ));
+            }
+            if entry.is_dir && entry.size > 0 {
+                plan.problems.push(format!(
+                    "{} is a directory entry carrying {} data byte(s) editing would drop (delete it to edit the rest)",
+                    entry.name, entry.size
                 ));
             }
             // A replaced entry's old bytes are never decoded,
@@ -528,6 +550,7 @@ impl ArchiveDoc {
                 plan.problems.push(problem.to_string());
             }
         }
+        cap_problems(&mut plan.problems);
         (resulting, plan)
     }
 
@@ -563,6 +586,10 @@ impl ArchiveDoc {
             )));
         }
         let mut items: Vec<CreateItem> = Vec::with_capacity(resulting.len());
+        // One payload cache for the whole edit: DEB/RPM/LZ4/
+        // CAB kept entries decode/list once, not per entry
+        // (convert got this in round 1; edit was quadratic).
+        let mut cache = PayloadCache::default();
         for item in resulting {
             match item {
                 Resulting::Added(item) => items.push(item),
@@ -576,7 +603,7 @@ impl ArchiveDoc {
                         Some((data, mtime)) => (data, mtime),
                         None if entry.is_dir => (Vec::new(), entry.modified_unix),
                         None => (
-                            self.read_entry_with_password(index, password)?,
+                            self.read_entry_cached(index, password, &mut cache)?,
                             entry.modified_unix,
                         ),
                     };
@@ -593,11 +620,7 @@ impl ArchiveDoc {
         let reopened =
             ArchiveDoc::open_bytes(format!("edited.{}", spec.format.extension()), bytes.clone())
                 .map_err(|_| ArchiveError::Invalid("edited archive does not reopen"))?;
-        let integrity = reopened.test_integrity();
-        if !integrity.is_clean()
-            || reopened.entries.len() != items.len()
-            || reopened.total_unpacked() != plan.total_unpacked
-        {
+        if !crate::verify_reopened(&reopened, &items, plan.total_unpacked) {
             return Err(ArchiveError::Invalid(
                 "edited archive failed reopen verification",
             ));
@@ -612,7 +635,9 @@ impl ArchiveDoc {
             bytes_out: bytes.len() as u64,
             encrypted_decrypted: plan.encrypted,
             verified_entries: reopened.entries.len(),
-            warnings: Vec::new(),
+            // Package/container metadata the edit drops is
+            // named exactly as convert names it.
+            warnings: self.conversion_warnings(),
         };
         Ok((bytes, report))
     }

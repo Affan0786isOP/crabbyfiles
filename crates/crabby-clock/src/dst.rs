@@ -395,11 +395,16 @@ pub(crate) fn analytics_coverage_start(city: &WorldCity) -> Option<i64> {
     }
 }
 
-/// A real standard offset. Hand-built cities/rules outside
-/// this range are refused by the checked/resolution helpers
-/// instead of overflowing the +60 DST shift.
-pub(crate) fn valid_std_offset(std_min: i32) -> bool {
-    (-720..=840).contains(&std_min)
+/// A real standard offset for `rule`. Hand-built
+/// cities/rules outside this range are refused by the
+/// checked/resolution helpers instead of overflowing the
+/// +60 DST shift -- and a DST rule's standard offset is
+/// capped at +13:00 so daylight time cannot exceed the
+/// last real offset, +14:00 (proof round 3: a hand-built
+/// New Zealand city at std +840 reported checked UTC+15:00).
+pub(crate) fn valid_std_offset(rule: DstRule, std_min: i32) -> bool {
+    let max = if rule == DstRule::None { 840 } else { 780 };
+    (-720..=max).contains(&std_min)
 }
 
 /// A jurisdiction that adopted its daylight offset as the new
@@ -419,7 +424,7 @@ fn permanent_std_from(rule: DstRule, std_min: i32) -> Option<(i64, i32)> {
 
 /// Whether DST is in force at `unix` under `rule`.
 pub fn is_dst(rule: DstRule, std_min: i32, unix: i64) -> bool {
-    if rule == DstRule::None || !in_range(unix) || !valid_std_offset(std_min) {
+    if rule == DstRule::None || !in_range(unix) || !valid_std_offset(rule, std_min) {
         return false;
     }
     if let Some((from, _)) = permanent_std_from(rule, std_min) {
@@ -446,7 +451,7 @@ pub fn is_dst(rule: DstRule, std_min: i32, unix: i64) -> bool {
 /// inside coverage (Egypt 2015..=2022, Mexico after 2022,
 /// Brazil after February 2019) answer Some(false).
 pub fn is_dst_checked(rule: DstRule, std_min: i32, unix: i64) -> Option<bool> {
-    if !in_range(unix) || !valid_std_offset(std_min) || unix < coverage_start(rule, std_min) {
+    if !in_range(unix) || !valid_std_offset(rule, std_min) || unix < coverage_start(rule, std_min) {
         return None;
     }
     Some(is_dst(rule, std_min, unix))
@@ -475,7 +480,9 @@ pub fn effective_offset(city: &WorldCity, unix: i64) -> (i32, bool) {
 /// [`effective_offset`] with coverage honesty: None before
 /// the city's modelled era or beyond year 9999.
 pub fn effective_offset_checked(city: &WorldCity, unix: i64) -> Option<(i32, bool)> {
-    if !in_range(unix) || !valid_std_offset(city.offset_min) || unix < coverage_start_for_city(city)
+    if !in_range(unix)
+        || !valid_std_offset(rule_for_city(city), city.offset_min)
+        || unix < coverage_start_for_city(city)
     {
         return None;
     }
@@ -492,7 +499,7 @@ pub fn next_transition(city: &WorldCity, unix: i64) -> Option<(i64, bool)> {
     let rule = rule_for_city(city);
     if rule == DstRule::None
         || !in_range(unix)
-        || !valid_std_offset(city.offset_min)
+        || !valid_std_offset(rule, city.offset_min)
         || unix < coverage_start_for_city(city)
     {
         return None;
@@ -556,7 +563,10 @@ pub fn resolve_local(
     {
         return None;
     }
-    if day < 1 || day > days_in_month(year, month) || !valid_std_offset(city.offset_min) {
+    if day < 1
+        || day > days_in_month(year, month)
+        || !valid_std_offset(rule_for_city(city), city.offset_min)
+    {
         return None;
     }
     let wall = days_from_civil(year, month, day) * 86_400

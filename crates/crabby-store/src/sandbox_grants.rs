@@ -29,7 +29,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("sandbox grants {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("sandbox grants {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -316,21 +319,42 @@ impl SandboxGrantsBook {
         if let Some(existing) = self.grants.iter_mut().find(|g| {
             g.app_id.eq_ignore_ascii_case(&grant.app_id) && g.permission == grant.permission
         }) {
-            if existing.state == grant.state && existing.scope == grant.scope {
+            if existing.state == grant.state {
+                // Same-state is a duplicate refusal, including
+                // a wider scope or a later expiry smuggled in
+                // under the same state: widening goes through
+                // revoke/deny -> pending -> granted.
                 return Err(format!(
-                    "sandbox grant {} {} is already {}; refusing a duplicate",
+                    "sandbox grant {} {} is already {}; refusing a duplicate (scope/expiry changes need a fresh request)",
                     grant.app_id,
                     grant.permission.key(),
                     grant.state.key()
                 ));
             }
-            if existing.state != grant.state && !existing.state.can_transition_to(grant.state) {
+            if !existing.state.can_transition_to(grant.state) {
                 return Err(format!(
                     "sandbox grant {} {} cannot move {} -> {}; refusing an illegal transition",
                     grant.app_id,
                     grant.permission.key(),
                     existing.state.key(),
                     grant.state.key()
+                ));
+            }
+            // A decision grants the scope that was requested:
+            // pending -> granted/denied must name the recorded
+            // scope, and granted -> revoked/denied may only
+            // narrow to none. A new scope is a new request
+            // (the -> pending transitions).
+            if grant.state != GrantState::Pending
+                && grant.scope != existing.scope
+                && grant.scope != GrantScope::None
+            {
+                return Err(format!(
+                    "sandbox grant {} {} scope {} was not the requested {}; refusing to widen on transition",
+                    grant.app_id,
+                    grant.permission.key(),
+                    grant.scope.key(),
+                    existing.scope.key()
                 ));
             }
             let from = existing.state.key();
@@ -634,6 +658,34 @@ mod tests {
             .apply_record("com.example.new|camera|none|granted|0")
             .is_err());
         assert!(SandboxGrant::parse_spec("token=x|camera|read|pending|0").is_err());
+    }
+
+    #[test]
+    fn proof51_same_state_scope_or_expiry_escalation_refuses() {
+        let mut book = SandboxGrantsBook::default();
+        book.apply_record("com.example.app|camera|read|granted|100")
+            .unwrap();
+        // Same state, wider scope: not a transition, an
+        // escalation that must go through a fresh request.
+        assert!(book
+            .apply_record("com.example.app|camera|full|granted|100")
+            .is_err());
+        // Same state and scope, later expiry: likewise.
+        assert!(book
+            .apply_record("com.example.app|camera|read|granted|9999")
+            .is_err());
+        assert_eq!(book.grants[0].scope, GrantScope::Read);
+        assert_eq!(book.grants[0].expires_day, 100);
+        // Granting a wider scope than the pending request
+        // asked for refuses; granting the requested scope works.
+        let mut book = SandboxGrantsBook::default();
+        book.apply_record("com.example.app|camera|read|pending|0")
+            .unwrap();
+        assert!(book
+            .apply_record("com.example.app|camera|full|granted|0")
+            .is_err());
+        book.apply_record("com.example.app|camera|read|granted|0")
+            .unwrap();
     }
 
     #[test]
