@@ -63,26 +63,40 @@ pub fn outline_rows(outline: &[OutlineItem], page_count: usize) -> Vec<OutlineRo
     }
     let mut rows = Vec::new();
     walk(outline, &mut Vec::new(), &mut rows);
+    // Section ends in one pass (scanning forward from
+    // every row is quadratic on a deeply nested outline):
+    // a resolved row closes every still-open section at
+    // its depth or deeper, since it is the first resolved
+    // peer/ancestor for each of them. Unresolved rows
+    // close nothing. Ends clamp to the document's last
+    // page: a next destination outside the document must
+    // not stretch a section past the end.
+    let last_page = page_count.saturating_sub(1);
+    let mut open: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
     for i in 0..rows.len() {
-        let Some(start) = rows[i].page else { continue };
-        if start >= page_count {
-            // Destination outside the document: no span to
-            // claim (end_page stays None, like unresolved).
-            continue;
-        }
+        let Some(page) = rows[i].page else { continue };
         let depth = rows[i].depth;
-        let mut end = page_count.saturating_sub(1);
-        for next in &rows[i + 1..] {
-            if next.depth <= depth {
-                // Unresolved destinations do not end a section;
-                // keep looking for the next resolved peer/ancestor.
-                if let Some(next_page) = next.page {
-                    end = next_page.saturating_sub(1).max(start);
-                    break;
+        let closing: Vec<usize> = open.range(depth..).map(|(d, _)| *d).collect();
+        for d in closing {
+            if let Some(indices) = open.remove(&d) {
+                for idx in indices {
+                    let start = rows[idx].page.unwrap_or(0);
+                    rows[idx].end_page =
+                        Some(page.saturating_sub(1).clamp(start, last_page.max(start)));
                 }
             }
         }
-        rows[i].end_page = Some(end.max(start));
+        if page < page_count {
+            open.entry(depth).or_default().push(i);
+        }
+        // Destination outside the document: no span to
+        // claim (end_page stays None, like unresolved),
+        // but it still closes earlier sections above.
+    }
+    for indices in open.into_values() {
+        for idx in indices {
+            rows[idx].end_page = Some(last_page);
+        }
     }
     rows
 }
@@ -420,5 +434,42 @@ mod proof2_tests {
         assert_eq!(groups.len(), 5000);
         assert_eq!(groups[0].page, 0);
         assert_eq!(groups[4999].page, 4999);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    fn item(title: &str, page: Option<usize>, depth: usize) -> OutlineItem {
+        OutlineItem {
+            title: title.into(),
+            page,
+            depth,
+            children: Vec::new(),
+        }
+    }
+    #[test]
+    fn proof14_section_end_never_past_document_end() {
+        // Next section destination outside the document
+        // must not stretch this section past the last page.
+        let rows = outline_rows(&[item("A", Some(0), 0), item("B", Some(50), 0)], 10);
+        assert_eq!(rows[0].end_page, Some(9));
+        assert_eq!(rows[0].page_span_label().as_deref(), Some("pp. 1–10"));
+        // Unresolved peer does not end a section; the
+        // resolved ancestor after it does.
+        let rows = outline_rows(
+            &[
+                item("A", Some(0), 1),
+                item("B", None, 1),
+                item("C", Some(4), 0),
+            ],
+            10,
+        );
+        assert_eq!(rows[0].end_page, Some(3));
+        // Deeply nested rows all end before the closing peer.
+        let mut outline: Vec<OutlineItem> = (0..2000).map(|i| item("N", Some(0), i)).collect();
+        outline.push(item("End", Some(5), 0));
+        let rows = outline_rows(&outline, 10);
+        assert!(rows[..2000].iter().all(|r| r.end_page == Some(4)));
     }
 }

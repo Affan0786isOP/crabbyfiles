@@ -63,8 +63,9 @@ pub struct ScanReport {
     pub skipped_symlinks: usize,
     pub errors: usize,
     pub duplicates: usize,
-    /// True when a cap (`max_files` / entries) stopped
-    /// collection early; the catalog may be incomplete.
+    /// True when a cap (`max_files` / entries / depth)
+    /// stopped collection early; the catalog may be
+    /// incomplete.
     pub truncated: bool,
 }
 
@@ -95,7 +96,14 @@ impl Library {
     }
 
     pub fn get(&self, id: u64) -> Option<&Track> {
-        self.tracks.iter().find(|t| t.id == id)
+        // Ids are assigned monotonically by `insert` and
+        // `remove` retains order, so tracks stay id-sorted:
+        // binary search, not a linear scan per lookup
+        // (capture/restore look up every queued id).
+        self.tracks
+            .binary_search_by_key(&id, |t| t.id)
+            .ok()
+            .map(|i| &self.tracks[i])
     }
 
     pub fn count_kind(&self, kind: MediaKind) -> usize {
@@ -246,6 +254,10 @@ fn collect_media(
         }
     }
     if depth > options.max_depth {
+        // A directory past the depth cap may hold media
+        // this scan never saw: signal, never present the
+        // catalog as complete.
+        report.truncated = true;
         return;
     }
     if found.len() >= options.max_files || *entries_scanned >= MAX_SCAN_ENTRIES {
@@ -677,5 +689,46 @@ mod tests {
         assert_eq!(hits[0].title, "Feeling Good");
         assert_eq!(lib.artists().len(), 2);
         assert_eq!(lib.albums().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_depth_cap_truncation_is_signalled() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-media-proof14-depth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("top.mp3"), b"x").unwrap();
+        std::fs::write(dir.join("sub/deep.mp3"), b"x").unwrap();
+        let mut lib = Library::new();
+        let report = lib.scan(
+            &[dir.clone()],
+            &ScanOptions {
+                max_depth: 0,
+                ..ScanOptions::default()
+            },
+        );
+        assert_eq!(lib.len(), 1);
+        assert!(
+            report.truncated,
+            "depth cap stopped collection: catalog may be incomplete"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof14_get_after_remove_finds_remaining() {
+        let mut lib = Library::new();
+        let mut ids = Vec::new();
+        for i in 0..50 {
+            let t = Track::from_path(0, PathBuf::from(format!("/m/{i}.mp3")), 1).unwrap();
+            ids.push(lib.insert(t));
+        }
+        assert!(lib.remove(ids[25]));
+        assert!(lib.get(ids[25]).is_none());
+        assert_eq!(lib.get(ids[49]).unwrap().id, ids[49]);
+        assert_eq!(lib.get(ids[0]).unwrap().id, ids[0]);
     }
 }

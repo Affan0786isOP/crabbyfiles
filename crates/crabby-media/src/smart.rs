@@ -8,7 +8,10 @@
 //! injected for recency rules.
 //!
 //! Rules serialize to a compact text form for persistence; unknown
-//! lines are ignored on parse (forward compatibility).
+//! lines are ignored on parse (forward compatibility), but a
+//! malformed or duplicate known line fails the whole parse:
+//! silently dropping a rule would change the selection, and
+//! dropping the only rule would select the whole library.
 
 use std::collections::HashMap;
 
@@ -608,11 +611,25 @@ impl SmartPlaylist {
             return None;
         }
         let mut playlist = SmartPlaylist::new("Smart Playlist");
+        // Duplicate scalar lines are ambiguous (which value
+        // did the writer mean?); like malformed known lines
+        // they fail closed instead of last-wins.
+        let mut seen_scalars: Vec<&str> = Vec::new();
+        let mut scalar = |name: &'static str| -> Option<()> {
+            if seen_scalars.contains(&name) {
+                None
+            } else {
+                seen_scalars.push(name);
+                Some(())
+            }
+        };
         for line in lines {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("name ") {
+                scalar("name")?;
                 playlist.name = rest.chars().take(MAX_SMART_TEXT_CHARS).collect();
             } else if let Some(rest) = line.strip_prefix("mode ") {
+                scalar("mode")?;
                 // Known lines with malformed values fail
                 // closed; silently defaulting mode/sort, or
                 // turning a bad limit into "unlimited",
@@ -623,8 +640,10 @@ impl SmartPlaylist {
                     _ => return None,
                 };
             } else if let Some(rest) = line.strip_prefix("limit ") {
+                scalar("limit")?;
                 playlist.limit = Some(rest.parse::<usize>().ok()?.min(MAX_SMART_LIMIT));
             } else if let Some(rest) = line.strip_prefix("sort ") {
+                scalar("sort")?;
                 let mut parts = rest.split_whitespace();
                 playlist.sort = match parts.next() {
                     Some("Title") => SmartSort::Title,
@@ -647,11 +666,14 @@ impl SmartPlaylist {
                     return None;
                 }
             } else if let Some(rest) = line.strip_prefix("rule ") {
-                if playlist.rules.len() < MAX_SMART_RULES {
-                    if let Some(rule) = parse_rule(rest) {
-                        playlist.rules.push(rule);
-                    }
+                // A malformed or over-cap rule must not be
+                // silently dropped: dropping the only rule
+                // would select the whole library, and any
+                // drop changes the selection the file states.
+                if playlist.rules.len() >= MAX_SMART_RULES {
+                    return None;
                 }
+                playlist.rules.push(parse_rule(rest)?);
             }
             // Unknown lines ignored (forward compatibility).
         }
@@ -698,6 +720,9 @@ fn parse_rule(rest: &str) -> Option<Rule> {
         "range" => {
             let mut nums = value.split_whitespace();
             let (lo, hi) = (finite(nums.next()?)?, finite(nums.next()?)?);
+            if nums.next().is_some() {
+                return None;
+            }
             // Normalize like Rule::between; a reversed range
             // otherwise silently matches nothing.
             RuleValue::Range(lo.min(hi), lo.max(hi))
@@ -881,15 +906,19 @@ mod tests {
         let back = SmartPlaylist::from_text(&playlist.to_text()).unwrap();
         assert_eq!(back, playlist);
         assert!(SmartPlaylist::from_text("nope").is_none());
-        // Hostile persistence: NaN rules dropped, rule/limit
-        // caps enforced, name cannot inject records.
+        // Hostile persistence: a NaN rule or rules past the
+        // cap fail closed (proof14: a silently dropped rule
+        // changes the selection); limit clamps, name cannot
+        // inject records.
         let mut text = String::from("crabby-smart 1\nname x\nlimit 999999999\n");
         text.push_str("rule Year Is num NaN\n");
+        assert!(SmartPlaylist::from_text(&text).is_none());
+        let mut text = String::from("crabby-smart 1\nname x\nlimit 999999999\n");
         for _ in 0..(MAX_SMART_RULES + 10) {
             text.push_str("rule Genre Contains text jazz\n");
         }
-        let back = SmartPlaylist::from_text(&text).unwrap();
-        assert_eq!(back.rules.len(), MAX_SMART_RULES);
+        assert!(SmartPlaylist::from_text(&text).is_none());
+        let back = SmartPlaylist::from_text("crabby-smart 1\nname x\nlimit 999999999\n").unwrap();
         assert_eq!(back.limit, Some(MAX_SMART_LIMIT));
         let evil = SmartPlaylist::new("a\nrule Year Is num 1");
         let back = SmartPlaylist::from_text(&evil.to_text()).unwrap();
@@ -1021,9 +1050,9 @@ mod proof2_tests {
         let back = SmartPlaylist::from_text("crabby-smart 1\nrule Year Between range 1969 1950\n")
             .unwrap();
         assert_eq!(back.rules[0].value, RuleValue::Range(1950.0, 1969.0));
-        // Empty text rule is dropped, never matches-everything.
-        let back = SmartPlaylist::from_text("crabby-smart 1\nrule Title Contains text \n").unwrap();
-        assert!(back.rules.is_empty());
+        // Empty text rule fails closed: dropping it would
+        // leave an empty rule set, which matches everything.
+        assert!(SmartPlaylist::from_text("crabby-smart 1\nrule Title Contains text \n").is_none());
         let (lib, _) = demo_library();
         let rule = Rule::text(RuleField::Title, RuleOp::Contains, "");
         assert!(!rule.matches(&lib.tracks()[0], &TrackStats::default(), 0));
@@ -1034,5 +1063,29 @@ mod proof2_tests {
         assert!(r.describe().contains("NaN"), "{}", r.describe());
         let r = Rule::number(RuleField::Rating, RuleOp::AtLeast, f64::INFINITY);
         assert!(!r.describe().contains("4294967295"), "{}", r.describe());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_malformed_or_duplicate_known_lines_fail_closed() {
+        // A dropped rule changes the selection; dropping the
+        // only rule would silently select the whole library.
+        for bad in [
+            "crabby-smart 1\nrule Year Is num NaN\n",
+            "crabby-smart 1\nrule Bogus Contains text jazz\n",
+            "crabby-smart 1\nrule Title Contains text \n",
+            "crabby-smart 1\nrule Year Between range 1950 1969 1970\n",
+            "crabby-smart 1\nname one\nname two\n",
+            "crabby-smart 1\nmode all\nmode any\n",
+            "crabby-smart 1\nlimit 5\nlimit 6\n",
+            "crabby-smart 1\nsort Title asc\nsort Year desc\n",
+        ] {
+            assert!(SmartPlaylist::from_text(bad).is_none(), "accepted {bad:?}");
+        }
+        // Unknown future lines still ignored (forward compat).
+        assert!(SmartPlaylist::from_text("crabby-smart 1\nfuture thing\n").is_some());
     }
 }

@@ -234,6 +234,19 @@ impl PrintSettings {
     /// collation, duplex pairing, booklet imposition and N-up
     /// are all resolved here so the spooler slice only renders.
     pub fn job_plan(&self, page_count: usize) -> Result<Vec<SheetSide>, String> {
+        // The same layout rules validate() reports: a plan
+        // must not silently clamp an unsupported N-up or
+        // impose a booklet one-sided into a printable-
+        // looking job.
+        match self.layout {
+            PrintLayout::NUp(n) if !matches!(n, 2 | 4 | 6 | 9 | 16) => {
+                return Err(format!("{n}-up is not a supported layout"));
+            }
+            PrintLayout::Booklet if self.duplex == Duplex::OneSided => {
+                return Err("Booklet layout needs duplex (two-sided) printing".into());
+            }
+            _ => {}
+        }
         let pages = self.pages_to_print(page_count)?;
         let sides: Vec<Vec<Option<usize>>> = match self.layout {
             PrintLayout::Single => pages.iter().map(|p| vec![Some(*p)]).collect(),
@@ -291,15 +304,33 @@ impl PrintSettings {
     }
 
     /// Physical sheets the job consumes (all copies).
+    /// Arithmetic, not a materialised plan: counting
+    /// sheets for a 100k-page document at 99 copies must
+    /// not build ~10M sheet sides (the dialog summary
+    /// asks on every render).
     pub fn sheet_count(&self, page_count: usize) -> usize {
-        self.job_plan(page_count)
-            .map(|plan| {
-                plan.iter()
-                    .map(|s| (s.copy, s.sheet))
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-            })
-            .unwrap_or(0)
+        // Mirror job_plan's layout refusal.
+        match self.layout {
+            PrintLayout::NUp(n) if !matches!(n, 2 | 4 | 6 | 9 | 16) => return 0,
+            PrintLayout::Booklet if self.duplex == Duplex::OneSided => return 0,
+            _ => {}
+        }
+        let Ok(pages) = self.pages_to_print(page_count) else {
+            return 0;
+        };
+        let sides = match self.layout {
+            PrintLayout::Single => pages.len(),
+            PrintLayout::NUp(n) => pages.len().div_ceil(n as usize),
+            // Booklet pads to a multiple of 4, two sides
+            // per sheet of 4 pages.
+            PrintLayout::Booklet => pages.len().div_ceil(4) * 2,
+        };
+        let sides_per_sheet = if self.duplex == Duplex::OneSided {
+            1
+        } else {
+            2
+        };
+        sides.div_ceil(sides_per_sheet) * self.effective_copies() as usize
     }
 
     /// Validation problems for the dialog (empty = printable).
@@ -573,13 +604,18 @@ mod proof2_tests {
         s.copies = u32::MAX;
         assert_eq!(s.job_plan(1).unwrap().len(), 99);
         assert!(
-            s.validate(1).iter().any(|p| p.to_lowercase().contains("copies")),
+            s.validate(1)
+                .iter()
+                .any(|p| p.to_lowercase().contains("copies")),
             "{:?}",
             s.validate(1)
         );
         assert!(s.summary(1).contains("99 copies"), "{}", s.summary(1));
         s.copies = 0;
-        assert!(s.validate(1).iter().any(|p| p.to_lowercase().contains("copies")));
+        assert!(s
+            .validate(1)
+            .iter()
+            .any(|p| p.to_lowercase().contains("copies")));
         let mut s = PrintSettings::default();
         s.range = PageRange::Current(usize::MAX);
         assert!(s.pages_to_print(3).is_err());
@@ -607,5 +643,64 @@ mod proof2_tests {
             let v = s.scale_for(w, h, m);
             assert!(v.is_finite() && v > 0.0, "{w} {h} {m} -> {v}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_invalid_layout_has_no_job_plan() {
+        // validate() already calls these unprintable; a job
+        // plan must not silently clamp/ignore its way to a
+        // printable-looking plan.
+        let mut s = PrintSettings::default();
+        s.layout = PrintLayout::NUp(3);
+        assert!(s.job_plan(8).is_err(), "3-up is not supported");
+        s.layout = PrintLayout::NUp(0);
+        assert!(s.job_plan(8).is_err());
+        s.layout = PrintLayout::Booklet;
+        s.duplex = Duplex::OneSided;
+        assert!(s.job_plan(8).is_err(), "booklet needs duplex");
+        s.duplex = Duplex::LongEdge;
+        assert!(s.job_plan(8).is_ok());
+    }
+    #[test]
+    fn proof14_sheet_count_matches_plan_without_building_it() {
+        // Arithmetic sheet count must agree with the plan
+        // for every layout/duplex/collation combination.
+        for layout in [
+            PrintLayout::Single,
+            PrintLayout::NUp(2),
+            PrintLayout::NUp(4),
+            PrintLayout::NUp(16),
+            PrintLayout::Booklet,
+        ] {
+            for duplex in [Duplex::OneSided, Duplex::LongEdge] {
+                if layout == PrintLayout::Booklet && duplex == Duplex::OneSided {
+                    continue;
+                }
+                for collate in [true, false] {
+                    let mut s = PrintSettings::default();
+                    s.layout = layout;
+                    s.duplex = duplex;
+                    s.collate = collate;
+                    s.set_copies(3);
+                    let plan = s.job_plan(13).unwrap();
+                    let sheets: std::collections::BTreeSet<_> =
+                        plan.iter().map(|side| (side.copy, side.sheet)).collect();
+                    assert_eq!(
+                        s.sheet_count(13),
+                        sheets.len(),
+                        "{layout:?} {duplex:?} collate={collate}"
+                    );
+                }
+            }
+        }
+        // Max-size document x max copies: counting sheets
+        // must not materialise ~10M sheet sides.
+        let mut s = PrintSettings::default();
+        s.set_copies(99);
+        assert_eq!(s.sheet_count(100_000), 9_900_000);
     }
 }
