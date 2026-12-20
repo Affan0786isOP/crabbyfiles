@@ -104,8 +104,7 @@ impl SuiteA11y {
     /// overrides: `CRABBY_HIGH_CONTRAST=night-sky|aquatic|desert|
     /// dusk|off`, `CRABBY_REDUCE_MOTION=1|0`.
     pub fn load() -> Self {
-        let text =
-            std::fs::read_to_string(crate::density::shared_settings_path()).unwrap_or_default();
+        let text = crate::density::read_shared_settings_text();
         let mut settings = settings_from_shared_config(&text);
         if let Ok(v) = std::env::var("CRABBY_HIGH_CONTRAST") {
             if let Some(mode) = ContrastMode::from_id(&v) {
@@ -354,6 +353,9 @@ impl SuiteA11y {
             match &meta.group {
                 Some(group) => {
                     if let Some((_, g)) = group_nodes.iter_mut().find(|(name, _)| name == group) {
+                        // Group bounds cover every member, not
+                        // just the first one's rect.
+                        g.bounds = g.bounds.union(*rect);
                         g.children.push(node);
                     } else {
                         let role = match meta.role {
@@ -392,6 +394,10 @@ impl SuiteA11y {
 }
 
 fn opaque_palette(mut pal: Pal) -> Pal {
+    // Every token, not just chrome surfaces: selected rows,
+    // borders, pressed fills and accent-soft left translucent
+    // still let content bleed through under reduced
+    // transparency.
     let bg = pal.bg_bottom.with_alpha(255);
     let solid = |c: Color| c.blend_over(bg).with_alpha(255);
     pal.chrome = solid(pal.chrome);
@@ -401,17 +407,39 @@ fn opaque_palette(mut pal: Pal) -> Pal {
     pal.sidebar_top = solid(pal.sidebar_top);
     pal.sidebar_bottom = solid(pal.sidebar_bottom);
     pal.bg = solid(pal.bg);
+    pal.bg_top = solid(pal.bg_top);
+    pal.bg_bottom = solid(pal.bg_bottom);
     pal.card = solid(pal.card);
     pal.card_top = solid(pal.card_top);
+    pal.card_sel = solid(pal.card_sel);
+    pal.paper = solid(pal.paper);
+    pal.ink = solid(pal.ink);
+    pal.muted = solid(pal.muted);
+    pal.faint = solid(pal.faint);
+    pal.border = solid(pal.border);
+    pal.border_strong = solid(pal.border_strong);
     pal.chip = solid(pal.chip);
     pal.field = solid(pal.field);
     pal.key = solid(pal.key);
     pal.key_op = solid(pal.key_op);
     pal.hover = solid(pal.hover);
+    pal.pressed = solid(pal.pressed);
+    pal.accent = solid(pal.accent);
+    pal.accent_top = solid(pal.accent_top);
+    pal.accent_soft = solid(pal.accent_soft);
+    pal.on_accent = solid(pal.on_accent);
+    pal.info = solid(pal.info);
+    pal.on_chrome = solid(pal.on_chrome);
+    pal.on_chrome_muted = solid(pal.on_chrome_muted);
+    pal.good = solid(pal.good);
+    pal.warn = solid(pal.warn);
+    pal.danger = solid(pal.danger);
     pal.surface0 = solid(pal.surface0);
     pal.surface1 = solid(pal.surface1);
     pal.surface2 = solid(pal.surface2);
     pal.surface3 = solid(pal.surface3);
+    pal.selected = solid(pal.selected);
+    pal.stroke_strong = solid(pal.stroke_strong);
     pal.acrylic = solid(pal.acrylic);
     pal
 }
@@ -674,5 +702,101 @@ mod tests {
         // Garbage keeps defaults, never panics.
         let s3 = settings_from_shared_config("not toml {{{");
         assert_eq!(s3.contrast, ContrastMode::System);
+    }
+
+    #[test]
+    fn proof61_reduced_transparency_opaque_every_token() {
+        // Reduced transparency must opaque-ify the whole Glass
+        // token set, not just chrome surfaces: selected rows,
+        // borders, pressed fills and accent-soft were left
+        // translucent, so content still bled through them.
+        let settings = AccessibilitySettings {
+            reduced_transparency: Preference::On,
+            ..Default::default()
+        };
+        let a = SuiteA11y::new(settings, SystemPreferences::default());
+        let pal = a.palette(ThemeKind::Glass);
+        for c in [
+            pal.chrome,
+            pal.chrome_top,
+            pal.chrome_bottom,
+            pal.sidebar,
+            pal.sidebar_top,
+            pal.sidebar_bottom,
+            pal.bg,
+            pal.bg_top,
+            pal.bg_bottom,
+            pal.card,
+            pal.card_top,
+            pal.card_sel,
+            pal.paper,
+            pal.ink,
+            pal.muted,
+            pal.faint,
+            pal.border,
+            pal.border_strong,
+            pal.chip,
+            pal.field,
+            pal.key,
+            pal.key_op,
+            pal.hover,
+            pal.pressed,
+            pal.accent,
+            pal.accent_top,
+            pal.accent_soft,
+            pal.on_accent,
+            pal.info,
+            pal.on_chrome,
+            pal.on_chrome_muted,
+            pal.good,
+            pal.warn,
+            pal.danger,
+            pal.surface0,
+            pal.surface1,
+            pal.surface2,
+            pal.surface3,
+            pal.selected,
+            pal.stroke_strong,
+            pal.acrylic,
+        ] {
+            assert_eq!(c.a, 255, "reduced-transparency token translucent: {c:?}");
+        }
+    }
+
+    #[test]
+    fn proof61_semantic_group_bounds_cover_all_members() {
+        // The group node carried only the first member's rect,
+        // so AT highlight/bounds for the group missed every
+        // later member.
+        let mut h = Hits::default();
+        h.push_semantic(
+            Rect::new(16.0, 130.0, 180.0, 36.0),
+            "place:Home",
+            HitMeta::button("Home").role(Role::ListItem).group("Places"),
+        );
+        h.push_semantic(
+            Rect::new(16.0, 300.0, 220.0, 40.0),
+            "place:Documents",
+            HitMeta::button("Documents")
+                .role(Role::ListItem)
+                .group("Places"),
+        );
+        let mut a = SuiteA11y::default();
+        a.sync_hits(&h);
+        let tree = a.semantic_tree("Files", Rect::new(0.0, 0.0, 800.0, 600.0));
+        let group = tree
+            .children
+            .iter()
+            .find(|n| n.action_id.as_deref() == Some("group:Places"))
+            .expect("places group");
+        assert_eq!(
+            (
+                group.bounds.x(),
+                group.bounds.y(),
+                group.bounds.width(),
+                group.bounds.height()
+            ),
+            (16.0, 130.0, 220.0, 210.0)
+        );
     }
 }

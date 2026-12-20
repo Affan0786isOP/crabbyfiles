@@ -447,7 +447,23 @@ pub fn sanitize_html(input: &str) -> Result<String, String> {
         }
         out.push('<');
         out.push_str(tag);
+        // Duplicate attributes: first wins, as in browsers;
+        // emitting both is invalid HTML and lets a second
+        // href/title ride along for other parsers.
+        let mut seen_attrs: Vec<String> = Vec::new();
         for (attr, value) in parse_attributes(attr_body) {
+            if seen_attrs.contains(&attr) {
+                continue;
+            }
+            seen_attrs.push(attr.clone());
+            // Browsers strip tab/CR/LF from URLs before
+            // scheme parsing; emit the stripped form so the
+            // checked URL is the used URL.
+            let value = if attr == "href" {
+                value.replace(['\t', '\r', '\n'], "")
+            } else {
+                value
+            };
             let keep = match (tag, attr.as_str()) {
                 ("a", "href") => url_is_safe(&value),
                 (_, "title" | "lang") => value.len() <= 512,
@@ -608,6 +624,13 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
     let mut i = 0;
     let skipping = |stack: &[bool]| stack.iter().any(|s| *s);
     while i < bytes.len() {
+        // Hostile shapes (a backslash before a multibyte
+        // character, an over-long \bin skip) can land the
+        // cursor inside a character; never slice there.
+        if !input.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
         match bytes[i] {
             b'{' => {
                 if skip_stack.len() >= MAX_RTF_DEPTH {
@@ -695,7 +718,10 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
                             _ => {}
                         }
                     }
-                    i += 1;
+                    // A symbol control may be a multibyte
+                    // character (`\` + BOM/emoji); skip it
+                    // whole, not one byte into it.
+                    i += input[i..].chars().next().map_or(1, char::len_utf8);
                     group_fresh = false;
                     continue;
                 }
@@ -727,6 +753,20 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
                     }
                 }
                 group_fresh = false;
+                if word == "bin" {
+                    // \binN: N raw binary bytes follow. They
+                    // are not document text and must be
+                    // skipped whole — emitting them leaked
+                    // embedded payloads into plain text, and
+                    // braces inside them would corrupt group
+                    // tracking even in skipped destinations.
+                    let count = number.unwrap_or(0).clamp(0, bytes.len() as i64) as usize;
+                    i = (i + count).min(bytes.len());
+                    while i < bytes.len() && !input.is_char_boundary(i) {
+                        i += 1;
+                    }
+                    continue;
+                }
                 if skipping(&skip_stack) {
                     continue;
                 }
@@ -797,6 +837,10 @@ pub fn rtf_to_plain_text(input: &str) -> Result<String, String> {
             }
         }
     }
+    // Plain text must not carry C0 controls (NUL, ESC and
+    // friends from \'00 / \u0 escapes) into a paste or a
+    // terminal; tab and newline are the only survivors.
+    out.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
     // A trailing \par leaves a final newline; document text
     // conventionally does not end with one.
     while out.ends_with('\n') {

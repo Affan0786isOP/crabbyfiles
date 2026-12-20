@@ -1053,6 +1053,7 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn unit_check_matrix() {
         let home = PathBuf::from("/home/u");

@@ -73,7 +73,9 @@ impl Dialog {
         const MAX_BUTTONS: usize = 8;
         let bound = |s: String, max: usize| -> String {
             s.chars()
-                .filter(|c| !c.is_control() || *c == '\n')
+                .filter(|c| {
+                    (!c.is_control() || *c == '\n') && !crate::accessibility::is_format_char(*c)
+                })
                 .take(max)
                 .collect()
         };
@@ -400,5 +402,18 @@ mod tests {
         s.clear();
         assert!(!s.is_modal());
         assert_eq!(s.dismiss_top(), None);
+    }
+    #[test]
+    fn proof62_dialog_format_chars_stripped() {
+        let d = Dialog::new(
+            "x",
+            "Safe\u{202e}title",
+            "msg\u{200b}!",
+            vec![DialogButton::new("ok", "O\u{2066}K").default()],
+        );
+        assert_eq!(d.title, "Safetitle");
+        assert_eq!(d.message, "msg!");
+        assert_eq!(d.buttons[0].label, "OK");
+        assert!(!d.accessible_summary().contains('\u{202e}'));
     }
 }

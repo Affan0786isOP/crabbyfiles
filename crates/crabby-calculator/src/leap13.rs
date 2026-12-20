@@ -1430,7 +1430,13 @@ fn split_coeff(e: &Expr) -> (Rational, Expr) {
         Expr::Const(c) => (*c, Expr::int(1)),
         Expr::Neg(a) => {
             let (c, rest) = split_coeff(a);
-            (c.neg().unwrap_or(c), rest)
+            match c.neg() {
+                Some(neg) => (neg, rest),
+                // -(i128::MIN) is unrepresentable: keep the
+                // Neg node intact instead of silently keeping
+                // the un-negated coefficient.
+                None => (rat(1), e.clone()),
+            }
         }
         Expr::Mul(a, b) => {
             if let Some(c) = a.as_const() {
@@ -1475,8 +1481,23 @@ fn flatten_sum(e: &Expr, sign: i128, out: &mut Vec<(Rational, Expr)>) {
         Expr::Neg(a) => flatten_sum(a, -sign, out),
         _ => {
             let (c, rest) = split_coeff(e);
-            let c = if sign < 0 { c.neg().unwrap_or(c) } else { c };
-            out.push((c, rest));
+            if sign < 0 {
+                match c.neg() {
+                    Some(neg) => out.push((neg, rest)),
+                    // Unrepresentable negation: keep the whole
+                    // term under an explicit Neg node.
+                    None => {
+                        let term = if rest == Expr::int(1) {
+                            Expr::Const(c)
+                        } else {
+                            Expr::Mul(Box::new(Expr::Const(c)), Box::new(rest))
+                        };
+                        out.push((rat(1), Expr::Neg(Box::new(term))));
+                    }
+                }
+            } else {
+                out.push((c, rest));
+            }
         }
     }
 }

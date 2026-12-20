@@ -907,7 +907,10 @@ pub fn plan_duplicate_detection(
             continue;
         }
         let bytes = path_bytes(&candidate.path);
-        let reason = if bytes.contains(&0) {
+        // Not bytes.contains(&0): on Windows path_bytes is
+        // UTF-16LE, where every ASCII char carries a zero high
+        // byte and that check excluded every candidate.
+        let reason = if candidate.path.to_string_lossy().contains('\0') {
             Some(ExcludeReason::NulInPath)
         } else if bytes.len() > MAX_DETECT_PATH_BYTES {
             Some(ExcludeReason::PathTooLong)
