@@ -444,7 +444,10 @@ impl<'a> Tiff<'a> {
         let Some(e) = entries.iter().find(|e| e.tag == tag) else {
             return Vec::new();
         };
-        if e.count > MAX_ARRAY as u64 || !matches!(e.typ, 5 | 10) {
+        // Coefficient/reference tags carry 3/6 values; a
+        // count of a million is forged geometry that made
+        // header parsing allocate megabytes to read three.
+        if e.count > 64 || !matches!(e.typ, 5 | 10) {
             return Vec::new();
         }
         if e.value_at
@@ -471,20 +474,36 @@ impl<'a> Tiff<'a> {
         out
     }
 
-    /// Raw value bytes of an entry (JPEGTables), capped.
-    fn raw_bytes(&self, entries: &[Entry], tag: u16, cap: usize) -> Vec<u8> {
+    /// Raw value bytes of an entry (JPEGTables), capped. A
+    /// present-but-unreadable/oversized/wrong-type entry is
+    /// an error, not an absent tag: silently dropping the
+    /// tables made segments fail (or decode table-less)
+    /// with no named cause.
+    fn raw_bytes_checked(
+        &self,
+        entries: &[Entry],
+        tag: u16,
+        cap: usize,
+    ) -> Result<Vec<u8>, String> {
         let Some(e) = entries.iter().find(|e| e.tag == tag) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let size = type_size(e.typ).unwrap_or(1);
-        let total = size.saturating_mul(e.count);
+        if !matches!(e.typ, 1 | 7) {
+            return Err(format!(
+                "TIFF tag {tag} has type {}, not BYTE/UNDEFINED",
+                e.typ
+            ));
+        }
+        let total = e.count;
         if total > cap as u64 {
-            return Vec::new();
+            return Err(format!(
+                "TIFF tag {tag} is {total} bytes, over the {cap}-byte cap"
+            ));
         }
         self.data
             .get(e.value_at..e.value_at + total as usize)
             .map(|b| b.to_vec())
-            .unwrap_or_default()
+            .ok_or_else(|| format!("TIFF tag {tag} value is outside the file"))
     }
 
     /// IFD offsets of every page, in chain order. Cycle-safe: a
@@ -622,7 +641,12 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
     if bits.len() < spp || bits.iter().any(|&b| b == 0) {
         return Err("TIFF BitsPerSample does not cover every sample".into());
     }
-    bits.truncate(spp);
+    if bits.len() > spp {
+        return Err(format!(
+            "TIFF BitsPerSample has {} values for {spp} samples",
+            bits.len()
+        ));
+    }
     let compression = u16::try_from(t.tag1_checked(entries, 259)?.unwrap_or(1))
         .map_err(|_| "TIFF Compression value is out of range".to_string())?;
     let photometric = t
@@ -646,7 +670,14 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
     if sample_format.len() == 1 && spp > 1 {
         sample_format = vec![sample_format[0]; spp];
     }
-    sample_format.resize(spp, 1);
+    if sample_format.len() != spp {
+        // Padding a short SampleFormat with unsigned-int
+        // defaults fabricates the missing samples' meaning.
+        return Err(format!(
+            "TIFF SampleFormat has {} values for {spp} samples",
+            sample_format.len()
+        ));
+    }
     for (i, &fmt) in sample_format.iter().enumerate() {
         match fmt {
             1 | 2 | 4 => {}
@@ -660,18 +691,37 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
             other => return Err(format!("TIFF SampleFormat {other} is not supported")),
         }
     }
-    let extra_samples: Vec<u16> = t
-        .tag(entries, 338)
-        .map(|v| {
-            v.iter()
-                .map(|&x| u16::try_from(x).unwrap_or(u16::MAX))
+    let extra_samples: Vec<u16> = match t.tag_checked(entries, 338)? {
+        Some(v) => {
+            let mut out = Vec::with_capacity(v.len());
+            for &x in &v {
+                if !(0..=2).contains(&x) {
+                    return Err(format!(
+                        "TIFF ExtraSamples value {x} is not 0 (unspecified), 1 (associated alpha) or 2 (unassociated alpha)"
+                    ));
+                }
+                out.push(x as u16);
+            }
+            out
+        }
+        None => Vec::new(),
+    };
+    // ColorMap is SHORT by spec; a BYTE map read as u16
+    // values rendered every palette colour near-black
+    // (high byte), and clamping signed values hid the lie.
+    let color_map: Vec<u16> = match entries.iter().find(|e| e.tag == 320) {
+        Some(e) => {
+            if e.typ != 3 {
+                return Err(format!("TIFF ColorMap has type {}, not SHORT", e.typ));
+            }
+            t.tag_checked(entries, 320)?
+                .unwrap_or_default()
+                .iter()
+                .map(|&x| x.clamp(0, 65535) as u16)
                 .collect()
-        })
-        .unwrap_or_default();
-    let color_map: Vec<u16> = t
-        .tag(entries, 320)
-        .map(|v| v.iter().map(|&x| x.clamp(0, 65535) as u16).collect())
-        .unwrap_or_default();
+        }
+        None => Vec::new(),
+    };
     let tile = match (t.tag1_checked(entries, 322)?, t.tag1_checked(entries, 323)?) {
         (Some(w), Some(h)) => {
             if w <= 0 || h <= 0 {
@@ -727,28 +777,32 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
         return Err("TIFF segment byte count is negative".into());
     }
     let byte_counts: Vec<u64> = raw_counts.iter().map(|&x| x as u64).collect();
-    let rows_per_strip = t
-        .tag1(entries, 278)
-        .map(|v| {
-            if v <= 0 {
-                height
-            } else {
-                u32::try_from(v).unwrap_or(height)
-            }
-        })
-        .unwrap_or(height);
+    // RowsPerStrip present-but-unreadable/zero/negative is
+    // corrupt geometry, not "one strip for the whole image"
+    // (2^32-1, the spec's own default, stays valid).
+    let rows_per_strip = match t.tag1_checked(entries, 278)? {
+        None => height,
+        Some(v) if v > 0 => {
+            u32::try_from(v).map_err(|_| "TIFF RowsPerStrip is out of range".to_string())?
+        }
+        Some(v) => return Err(format!("TIFF RowsPerStrip {v} is not positive")),
+    };
     let subsampling = t.tag_checked(entries, 530)?.unwrap_or_default();
     let coefficients = t.rationals_checked(entries, 529)?;
     let reference = t.rationals_checked(entries, 532)?;
     // Reference defaults are stated for 8-bit samples; scale
     // them to this file's sample range when the tag is absent.
     let full = ((1u64 << bits[0].min(32)) - 1) as f64;
-    let reference_bw = if reference.len() >= 6
-        && reference[1] > reference[0]
-        && reference[3] > reference[2]
-        && reference[5] > reference[4]
-        && reference[..6].iter().all(|v| v.is_finite())
+    if !reference.is_empty()
+        && !(reference.len() == 6
+            && reference[1] > reference[0]
+            && reference[3] > reference[2]
+            && reference[5] > reference[4]
+            && reference.iter().all(|v| v.is_finite()))
     {
+        return Err("TIFF ReferenceBlackWhite is present but invalid".into());
+    }
+    let reference_bw = if reference.len() == 6 {
         [
             reference[0],
             reference[1],
@@ -789,26 +843,33 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
         offsets,
         byte_counts,
         byte_counts_present,
-        jpeg_tables: t.raw_bytes(entries, 347, 1024 * 1024),
+        jpeg_tables: t.raw_bytes_checked(entries, 347, 1024 * 1024)?,
         ycbcr_subsampling: if subsampling.is_empty() {
             (1, 1)
-        } else if subsampling.len() >= 2 && subsampling[..2].iter().all(|&v| matches!(v, 1 | 2 | 4))
-        {
+        } else if subsampling.len() == 2 && subsampling.iter().all(|&v| matches!(v, 1 | 2 | 4)) {
             (subsampling[0] as u16, subsampling[1] as u16)
         } else {
             // Clamping 0->1 or 5->4 would silently change
             // the block geometry and mis-decode every pixel.
+            // (Never format the whole attacker-sized vec
+            // into the error string.)
             return Err(format!(
-                "TIFF YCbCrSubSampling {subsampling:?} is not supported"
+                "TIFF YCbCrSubSampling ({} value(s), first {:?}) is not supported",
+                subsampling.len(),
+                subsampling.first()
             ));
         },
-        ycbcr_coefficients: if coefficients.len() >= 3
-            && coefficients[..3].iter().all(|c| *c > 0.0 && *c < 1.0)
-            && (coefficients[..3].iter().sum::<f64>() - 1.0).abs() < 0.05
+        ycbcr_coefficients: if coefficients.is_empty() {
+            [0.299, 0.587, 0.114]
+        } else if coefficients.len() == 3
+            && coefficients.iter().all(|c| *c > 0.0 && *c < 1.0)
+            && (coefficients.iter().sum::<f64>() - 1.0).abs() < 0.05
         {
             [coefficients[0], coefficients[1], coefficients[2]]
         } else {
-            [0.299, 0.587, 0.114]
+            // Present-but-invalid coefficients silently
+            // replaced with BT.601 recolours every pixel.
+            return Err("TIFF YCbCrCoefficients is present but invalid".into());
         },
         reference_bw,
     })
@@ -1436,8 +1497,20 @@ fn lab_to_rgb_icc(h: &Header, px: &[u16], icc: bool) -> (u16, u16, u16) {
 /// tolerant case: segments are bounded by expected size
 /// and EOF instead.)
 fn check_byte_counts(h: &Header, total_segments: usize) -> Result<(), String> {
+    if h.offsets.len() > total_segments {
+        return Err(format!(
+            "TIFF has {} segment offsets for {total_segments} segments",
+            h.offsets.len()
+        ));
+    }
     if !h.byte_counts_present {
         return Ok(());
+    }
+    if h.byte_counts.len() > total_segments {
+        return Err(format!(
+            "TIFF has {} segment byte counts for {total_segments} segments",
+            h.byte_counts.len()
+        ));
     }
     if h.byte_counts.len() < total_segments {
         return Err(format!(
@@ -1600,43 +1673,62 @@ fn jpeg_segment_stream(raw: &[u8], tables: &[u8]) -> Result<Vec<u8>, String> {
     if !raw.starts_with(&[0xff, 0xd8]) {
         return Err("TIFF JPEG segment does not start with a JPEG SOI marker".into());
     }
-    // A segment with its own DQT (FF DB) before SOS (FF DA)
-    // is self-contained.
+    // Walk markers properly (fill bytes, standalone markers):
+    // a segment is self-contained only with both DQT and DHT
+    // before SOS. The old scan stopped at the first DQT and
+    // called it table-complete, so a DQT-only segment was
+    // handed to the decoder without Huffman tables.
+    let (mut has_dqt, mut has_dht) = (false, false);
     let mut i = 2usize;
-    let mut has_tables = false;
-    while i + 3 < raw.len() {
-        if raw[i] != 0xff {
+    loop {
+        if raw.get(i) != Some(&0xff) {
             break;
         }
-        let marker = raw[i + 1];
-        if marker == 0xda {
-            break; // SOS: entropy data follows
+        let mut marker_at = i + 1;
+        while raw.get(marker_at) == Some(&0xff) {
+            marker_at += 1;
+        }
+        let Some(&marker) = raw.get(marker_at) else {
+            break;
+        };
+        if marker == 0xda || marker == 0xd9 {
+            break;
         }
         if marker == 0xdb {
-            has_tables = true;
-            break;
+            has_dqt = true;
+        }
+        if marker == 0xc4 {
+            has_dht = true;
         }
         if marker == 0xd8 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
-            i += 2;
+            i = marker_at + 1;
             continue;
         }
-        let len = u16::from_be_bytes([raw[i + 2], raw[i + 3]]) as usize;
+        let (Some(&hi), Some(&lo)) = (raw.get(marker_at + 1), raw.get(marker_at + 2)) else {
+            break;
+        };
+        let len = u16::from_be_bytes([hi, lo]) as usize;
         if len < 2 {
             break;
         }
-        i += 2 + len;
+        i = marker_at + 1 + len;
     }
-    if has_tables {
+    if has_dqt && has_dht {
         return Ok(raw.to_vec());
     }
     if tables.is_empty() {
         return Err("TIFF JPEG segment omits its tables and no JPEGTables tag is present".into());
     }
     // JPEGTables is an abbreviated stream: SOI, table
-    // segments, EOI. Splice its body between the segment's
-    // SOI and the rest of the segment.
-    let body = tables.strip_prefix(&[0xff, 0xd8]).unwrap_or(tables);
-    let body = body.strip_suffix(&[0xff, 0xd9]).unwrap_or(body);
+    // segments, EOI. Anything else spliced into the segment
+    // is forged table data.
+    let body = tables
+        .strip_prefix(&[0xff, 0xd8])
+        .and_then(|b| b.strip_suffix(&[0xff, 0xd9]))
+        .ok_or("TIFF JPEGTables is not an abbreviated JPEG stream (SOI..EOI)")?;
+    if body.windows(2).any(|w| w == [0xff, 0xda]) {
+        return Err("TIFF JPEGTables contains a scan (SOS)".into());
+    }
     let mut stream = Vec::with_capacity(2 + body.len() + raw.len() - 2);
     stream.extend_from_slice(&[0xff, 0xd8]);
     stream.extend_from_slice(body);
@@ -1769,7 +1861,15 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
         }
     }
     match h.predictor {
-        1 | 2 => {}
+        1 => {}
+        2 => {
+            // Horizontal differencing is defined on integer
+            // samples; on float bit patterns it is a corrupt
+            // tag, not a transform to apply blindly.
+            if h.sample_format.iter().any(|&f| f == 3) {
+                return Err("TIFF horizontal predictor (317=2) on float samples".into());
+            }
+        }
         3 => {
             // The floating-point predictor is defined on
             // float samples; anything else is a corrupt tag,
@@ -2022,6 +2122,16 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
                     continue;
                 }
                 let ch = channels[i % channels.len()];
+                if h.sample_format[ch] == 3 {
+                    let v = match h.bits[ch] {
+                        16 => half_to_f32(raw_v as u16) as f64,
+                        32 => f32::from_bits(raw_v as u32) as f64,
+                        _ => f64::from_bits(raw_v),
+                    };
+                    if v.is_nan() {
+                        return Err("TIFF float sample is NaN".into());
+                    }
+                }
                 samples[(y * w + x) * spp + ch] = normalize(raw_v, h.bits[ch], h.sample_format[ch]);
             }
         }
@@ -2034,11 +2144,15 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
         5 => 4,
         _ => unreachable!(),
     };
-    let alpha_at = if spp > color_channels {
-        Some(color_channels)
-    } else {
-        None
-    };
+    // ExtraSamples 0 = unspecified: that sample is not
+    // declared alpha and must not cut transparency into the
+    // picture. Absent tag keeps the tolerant alpha reading.
+    let alpha_at =
+        if spp > color_channels && h.extra_samples.first().is_none_or(|&v| v == 1 || v == 2) {
+            Some(color_channels)
+        } else {
+            None
+        };
     let premultiplied = h.extra_samples.first() == Some(&1);
     let mut pixels: Vec<u32> = Vec::new();
     pixels
@@ -2842,7 +2956,9 @@ mod tests {
     #[test]
     fn jpeg_segment_stream_splicing() {
         // Self-contained segment passes through.
-        let full = [0xff, 0xd8, 0xff, 0xdb, 0, 4, 0, 0, 0xff, 0xda];
+        let full = [
+            0xff, 0xd8, 0xff, 0xdb, 0, 4, 0, 0, 0xff, 0xc4, 0, 4, 0, 0, 0xff, 0xda,
+        ];
         assert_eq!(jpeg_segment_stream(&full, &[]).unwrap(), full);
         // Abbreviated segment + tables splice.
         let abbreviated = [0xff, 0xd8, 0xff, 0xc0, 0, 4, 8, 0];

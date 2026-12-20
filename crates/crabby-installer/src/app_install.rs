@@ -3050,7 +3050,10 @@ mod tests {
         assert!(
             text.contains(&format!(
                 "Exec=\"{}\"",
-                dst.join("crabby-terminal").display()
+                dst.join("crabby-terminal")
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
             )),
             "{text}"
         );
@@ -3122,14 +3125,22 @@ mod tests {
         };
         let ok = format!(
             "# crabby install journal v1\nfile\ta.txt\t{}\n",
-            backup.display()
+            backup.display().to_string().replace('\\', "\\\\")
         );
         assert!(journal(ok.clone()).is_ok());
         assert!(journal(format!("{ok}file\ta.txt\t-\n")).is_err());
-        assert!(journal(format!("{ok}file\tb.txt\t{}\n", backup.display())).is_err());
+        assert!(journal(format!(
+            "{ok}file\tb.txt\t{}\n",
+            backup.display().to_string().replace('\\', "\\\\")
+        ))
+        .is_err());
         assert!(journal(format!(
             "# crabby install journal v1\nfile\ta.txt\t{}\n",
-            meta.join("backup").join("001.bak").display()
+            meta.join("backup")
+                .join("001.bak")
+                .display()
+                .to_string()
+                .replace('\\', "\\\\")
         ))
         .is_err());
         let _ = fs::remove_dir_all(&base);

@@ -23,16 +23,32 @@
 //! All parsers are pure over text / injected roots so they are
 //! unit-tested without touching the host.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use platform::dbus::Value;
-use platform::dbus_client::{parse_bus_addresses, session_bus_addresses, Connection};
+#[cfg(unix)]
+use platform::dbus_client::{parse_bus_addresses, session_bus_addresses};
+
+/// D-Bus connection handle for the MPRIS/logind calls below.
+/// On Unix this is the real `platform::dbus_client` connection;
+/// elsewhere D-Bus is unavailable, so this is an opaque
+/// placeholder that is never constructed (`session_bus` /
+/// `system_bus` return `Err`) and every call taking one fails
+/// with an honest unavailable error rather than faking success.
+#[cfg(unix)]
+pub use platform::dbus_client::Connection;
+#[cfg(not(unix))]
+pub struct Connection {
+    _private: (),
+}
 
 use crate::model::{
-    wipe_bytes, AuthContext, AuthOutcome, BatteryState, BatteryStatus, LockNotification,
-    MediaSession, NetworkKind, NetworkStatus, PlaybackState, SecureAuthenticator, UserAccount,
+    notification_is_sensitive, wipe_bytes, AuthContext, AuthOutcome, BatteryState, BatteryStatus,
+    LockNotification, MediaSession, NetworkKind, NetworkStatus, PlaybackState, SecureAuthenticator,
+    UserAccount,
 };
 use crate::shell::sanitize_display_text;
 
@@ -41,6 +57,7 @@ const MAX_USERS: usize = 512;
 const MAX_NOTIFICATION_BYTES: u64 = 1024 * 1024;
 const MAX_NOTIFICATIONS: usize = 20;
 const MAX_SMALL_FILE_BYTES: u64 = 64 * 1024;
+#[cfg(unix)]
 const DBUS_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Bounded regular-file read: a fifo/device planted at a feed
@@ -131,7 +148,15 @@ fn is_login_shell(shell: &str) -> bool {
             || component == ".."
             || matches!(
                 component,
-                "nologin" | "false" | "sync" | "halt" | "shutdown"
+                "nologin"
+                    | "false"
+                    | "true"
+                    | "sync"
+                    | "halt"
+                    | "shutdown"
+                    | "git-shell"
+                    | "scponly"
+                    | "rssh"
             )
         {
             return false;
@@ -186,6 +211,9 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         if f.len() != 7 {
             continue;
         }
+        // No trim-canonicalisation: " alice :x:+1000:...:/bin/bash "
+        // is a malformed row, not alice. Fields are exact, and
+        // uid/gid must be canonical decimal spellings.
         let username = f[0];
         let (Some(uid), Some(_gid)) = (parse_canonical_id(f[2]), parse_canonical_id(f[3])) else {
             continue;
@@ -244,9 +272,19 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
     if content.len() as u64 > MAX_PASSWD_BYTES {
         return None;
     }
+    // Canonical resolution, shared with parse_passwd_users: for
+    // a login-range uid the row must be the one the user list
+    // would show (valid username, real login shell) — otherwise
+    // the signed-in list and the auth identity can name
+    // different accounts for the same uid. Two distinct such
+    // names for one uid is ambiguous identity evidence: fail
+    // closed, no first-wins. (A nologin alias is not a login
+    // identity and does not create that ambiguity; for
+    // non-login uids like root there is no shell requirement.)
     // Scan every line (content is byte-bounded above): an
     // alias row past any line cap would otherwise hide the
-    // ambiguity checked below.
+    // ambiguity.
+    let login_range = (1000..=59999).contains(&uid);
     let mut found: Option<&str> = None;
     for line in content.lines() {
         if line.len() > 4096 || line.chars().count() > 4096 {
@@ -257,16 +295,42 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
             && parse_canonical_id(f[2]) == Some(uid)
             && parse_canonical_id(f[3]).is_some()
             && is_valid_username(f[0])
+            && (!login_range || is_login_shell(f[6]))
         {
             match found {
-                // Two distinct names for one uid is ambiguous
-                // identity evidence: fail closed, no first-wins.
                 Some(prev) if prev != f[0] => return None,
                 _ => found = Some(f[0]),
             }
         }
     }
-    found.map(|name| name.to_string())
+    let found = found?;
+    if login_range {
+        // Must agree with the signed-in row the user list shows.
+        return parse_passwd_users(content, Some(uid))
+            .into_iter()
+            .find(|u| u.signed_in && u.id == found)
+            .map(|u| u.id);
+    }
+    Some(found.to_string())
+}
+
+/// Current username for auth identity: passwd resolution for
+/// the real uid only. `$USER` is spoofable environment, never
+/// an auth identity; it is consulted only when no uid is
+/// known at all (non-Unix), and even then only validated.
+fn current_username(
+    content: Option<&str>,
+    uid: Option<u32>,
+    env_user: Option<&str>,
+) -> Option<String> {
+    match (content, uid) {
+        (Some(content), Some(uid)) => username_for_uid(content, uid),
+        (_, Some(_)) => None,
+        (_, None) => env_user
+            .map(str::trim)
+            .filter(|u| is_valid_username(u))
+            .map(str::to_string),
+    }
 }
 
 /// Real users + source label + current username (from getuid via
@@ -276,22 +340,15 @@ pub fn discover_users() -> (Vec<UserAccount>, String, Option<String>) {
     match read_bounded(Path::new("/etc/passwd"), MAX_PASSWD_BYTES) {
         Ok(content) => {
             let users = parse_passwd_users(&content, uid);
-            let current = uid.and_then(|u| username_for_uid(&content, u)).or_else(|| {
-                std::env::var("USER")
-                    .ok()
-                    .filter(|u| is_valid_username(u.trim()))
-                    .map(|u| u.trim().to_string())
-            });
+            let current =
+                current_username(Some(&content), uid, std::env::var("USER").ok().as_deref());
             let label = format!("/etc/passwd: {} login user(s)", users.len());
             (users, label, current)
         }
         Err(e) => (
             Vec::new(),
             format!("/etc/passwd unreadable: {}", clean_error(&e)),
-            std::env::var("USER")
-                .ok()
-                .filter(|u| is_valid_username(u.trim()))
-                .map(|u| u.trim().to_string()),
+            current_username(None, uid, std::env::var("USER").ok().as_deref()),
         ),
     }
 }
@@ -322,7 +379,7 @@ pub fn battery_minutes(
     current_now: Option<i64>,
 ) -> Option<i64> {
     let estimate = |now: i64, full: i64, rate: i64| -> Option<i64> {
-        if rate <= 0 || now < 0 || full <= 0 || now > full.saturating_mul(2) {
+        if rate <= 0 || now < 0 || full <= 0 || now > full {
             return None;
         }
         let remaining = match state {
@@ -375,12 +432,23 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .collect();
     dirs.sort();
+    // Evaluate every system battery and keep the most
+    // informative: a peripheral (scope=Device) battery or a
+    // first entry with unreadable capacity/state must not
+    // shadow a real, readable system battery.
+    let mut best: Option<(u8, BatteryStatus, String)> = None;
     for dir in dirs {
         let kind = read_bounded(&dir.join("type"), 4096)
             .unwrap_or_default()
             .trim()
             .to_string();
         if kind != "Battery" {
+            continue;
+        }
+        if read_bounded(&dir.join("scope"), 4096)
+            .map(|v| v.trim().to_string())
+            .is_ok_and(|scope| scope == "Device")
+        {
             continue;
         }
         if read_sys_i64(&dir, "present") == Some(0) {
@@ -402,19 +470,23 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
             read_sys_i64(&dir, "charge_full"),
             read_sys_i64(&dir, "current_now"),
         );
-        // Missing capacity does not erase a known state or a
-        // counter-based estimate.
         let status = BatteryStatus {
             percent: capacity.map(|p| p as u8),
             state,
             minutes_remaining: minutes,
         };
-        return (status, format!("/sys/class/power_supply/{name}"));
+        let score = (capacity.is_some() as u8) * 2 + (state != BatteryState::Unknown) as u8;
+        if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+            best = Some((score, status, format!("/sys/class/power_supply/{name}")));
+        }
     }
-    (
-        BatteryStatus::no_battery(),
-        "/sys/class/power_supply: no battery".into(),
-    )
+    match best {
+        Some((_, status, label)) => (status, label),
+        None => (
+            BatteryStatus::no_battery(),
+            "/sys/class/power_supply: no battery".into(),
+        ),
+    }
 }
 
 pub fn read_battery() -> (BatteryStatus, String) {
@@ -425,25 +497,58 @@ pub fn read_battery() -> (BatteryStatus, String) {
 
 /// Default-route interface from `/proc/net/route` text.
 pub fn parse_default_route(content: &str) -> Option<String> {
+    // Canonical kernel spellings only: hex flags without sign,
+    // decimal metric without sign/leading zeros.
+    let canonical_metric = |v: &str| -> Option<u32> {
+        if v.is_empty()
+            || v.len() > 10
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok()
+    };
     let mut best: Option<(u32, String)> = None;
+    let mut ambiguous = false;
     for line in content.lines().skip(1).take(4096) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 4 {
+        if f.len() < 8 {
             continue;
         }
         // Iface Destination Gateway Flags RefCnt Use Metric ...;
         // destination 00000000 is the default route, flag 0x1 =
         // up. The kernel picks the lowest metric, not the
         // first line.
+        if f[3].is_empty() || !f[3].bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
         let flags = u32::from_str_radix(f[3], 16).unwrap_or(0);
-        if f[1] == "00000000" && flags & 0x1 != 0 && is_valid_iface(f[0]) {
-            let metric = f.get(6).and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
-            if best.as_ref().is_none_or(|(m, _)| metric < *m) {
-                best = Some((metric, f[0].to_string()));
+        // Destination 0 with a non-zero mask is not a default
+        // route, and a present-but-non-canonical metric is not
+        // metric 0 and must not win lowest-metric selection.
+        if f[1] == "00000000" && f[7] == "00000000" && flags & 0x1 != 0 && is_valid_iface(f[0]) {
+            let Some(metric) = canonical_metric(f[6]) else {
+                continue;
+            };
+            match &best {
+                None => best = Some((metric, f[0].to_string())),
+                Some((m, _)) if metric < *m => {
+                    best = Some((metric, f[0].to_string()));
+                    ambiguous = false;
+                }
+                // Equal-metric defaults via different ifaces are
+                // ambiguous (ECMP/spliced): claim neither.
+                Some((m, iface)) if metric == *m && iface != f[0] => ambiguous = true,
+                _ => {}
             }
         }
     }
-    best.map(|(_, iface)| iface)
+    if ambiguous {
+        None
+    } else {
+        best.map(|(_, iface)| iface)
+    }
 }
 
 fn is_valid_iface(name: &str) -> bool {
@@ -457,7 +562,8 @@ fn is_valid_iface(name: &str) -> bool {
 /// Wireless link quality per interface from `/proc/net/wireless`.
 /// The file carries no SSID, so none is ever produced here.
 pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(String, f64)> = Vec::new();
+    let mut conflicted: Vec<String> = Vec::new();
     for line in content.lines().take(4096) {
         let Some((iface, rest)) = line.split_once(':') else {
             continue;
@@ -471,12 +577,32 @@ pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
         if fields.len() < 2 {
             continue;
         }
-        if let Ok(link) = fields[1].trim_end_matches('.').parse::<f64>() {
+        // /proc spelling: plain decimal with optional trailing
+        // dot (`49.`), never signed/scientific (`+70`, `7e1`).
+        let raw = fields[1].trim_end_matches('.');
+        let plain = !raw.is_empty()
+            && raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && raw.matches('.').count() <= 1;
+        if !plain {
+            continue;
+        }
+        if let Ok(link) = raw.parse::<f64>() {
             if link.is_finite() && (0.0..=1000.0).contains(&link) {
-                out.push((iface.to_string(), link));
+                match out.iter().find(|(n, _)| n == iface) {
+                    // Conflicting duplicate rows drop the iface:
+                    // the first row must not spoof full signal.
+                    Some((_, prev)) if *prev != link => {
+                        if !conflicted.iter().any(|n| n == iface) {
+                            conflicted.push(iface.to_string());
+                        }
+                    }
+                    Some(_) => {}
+                    None => out.push((iface.to_string(), link)),
+                }
             }
         }
     }
+    out.retain(|(n, _)| !conflicted.iter().any(|c| c == n));
     out
 }
 
@@ -496,7 +622,23 @@ pub fn signal_bars(link: f64) -> u8 {
 fn is_vpn_iface(name: &str) -> bool {
     // Prefix plus a boundary (digit, '-', '_' or end): "wg0"
     // is WireGuard, "wgate0"/"tunnel9" are just names.
-    ["tun", "wg", "tap", "ppp", "tailscale"].iter().any(|p| {
+    [
+        "tun",
+        "wg",
+        "tap",
+        "ppp",
+        "tailscale",
+        "vpn",
+        "ovpn",
+        "nordlynx",
+        "utun",
+        "ipsec",
+        "wireguard",
+        "proton",
+        "mullvad",
+    ]
+    .iter()
+    .any(|p| {
         name.strip_prefix(p).is_some_and(|rest| {
             rest.is_empty()
                 || rest.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '_')
@@ -512,47 +654,56 @@ pub fn network_status(
     operstates: &[(String, String)],
 ) -> NetworkStatus {
     let wifi = parse_wireless(wireless);
-    let vpn_active = operstates
-        .iter()
-        .any(|(name, state)| is_vpn_iface(name) && matches!(state.trim(), "up" | "unknown"));
-    match parse_default_route(route) {
-        Some(iface)
-            if operstates.iter().any(|(name, state)| {
-                name == &iface && !matches!(state.trim(), "up" | "unknown")
-            }) =>
-        {
-            // A default route via a down interface is not
-            // connectivity; do not claim Ethernet/Wi-Fi.
-            NetworkStatus {
-                kind: NetworkKind::Offline,
-                ssid: None,
-                signal_bars: 0,
-                vpn_active,
-            }
+    let iface = parse_default_route(route);
+    // "VPN on" is a privacy claim: it is only true when the
+    // default route actually goes through the tunnel. A
+    // tunnel interface merely being up while traffic routes
+    // via Ethernet must not claim protection it is not giving.
+    let vpn_active = iface.as_deref().is_some_and(is_vpn_iface);
+    let offline = NetworkStatus {
+        kind: NetworkKind::Offline,
+        ssid: None,
+        signal_bars: 0,
+        vpn_active: false,
+    };
+    let Some(iface) = iface else {
+        return offline;
+    };
+    // Missing operstate (truncated listing, read failure) is
+    // unknown, not online; present-and-down is offline.
+    match operstates.iter().find(|(name, _)| name == &iface) {
+        Some((_, state)) if matches!(state.trim(), "up" | "unknown") => {}
+        _ => return offline,
+    }
+    if let Some((_, link)) = wifi.iter().find(|(n, _)| *n == iface) {
+        if *link <= 0.0 {
+            // A wireless interface with no link is not Wi-Fi
+            // connectivity.
+            return offline;
         }
-        Some(iface) => {
-            if let Some((_, link)) = wifi.iter().find(|(n, _)| *n == iface) {
-                NetworkStatus {
-                    kind: NetworkKind::Wifi,
-                    ssid: None, // not readable from /proc; never invented
-                    signal_bars: signal_bars(*link),
-                    vpn_active,
-                }
-            } else {
-                NetworkStatus {
-                    kind: NetworkKind::Ethernet,
-                    ssid: None,
-                    signal_bars: 0,
-                    vpn_active,
-                }
-            }
-        }
-        None => NetworkStatus {
-            kind: NetworkKind::Offline,
+        return NetworkStatus {
+            kind: NetworkKind::Wifi,
+            ssid: None, // not readable from /proc; never invented
+            signal_bars: signal_bars(*link),
+            vpn_active,
+        };
+    }
+    // A wl* interface absent from the wireless file is Wi-Fi
+    // with unknown signal, not Ethernet; a tunnel default
+    // route is likewise not Ethernet.
+    if iface.starts_with("wl") {
+        return NetworkStatus {
+            kind: NetworkKind::Wifi,
             ssid: None,
             signal_bars: 0,
             vpn_active,
-        },
+        };
+    }
+    NetworkStatus {
+        kind: NetworkKind::Ethernet,
+        ssid: None,
+        signal_bars: 0,
+        vpn_active,
     }
 }
 
@@ -589,22 +740,34 @@ pub fn read_network() -> (NetworkStatus, String) {
 /// `$XDG_DATA_HOME/crabby-shell/notifications.txt`, else
 /// `~/.local/share/crabby-shell/notifications.txt`.
 pub fn notifications_path() -> PathBuf {
-    if let Ok(p) = std::env::var("CRABBY_NOTIFICATIONS_FILE") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    notifications_path_from(
+        std::env::var("CRABBY_NOTIFICATIONS_FILE").ok().as_deref(),
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// Path resolution with absolute-path discipline: a relative
+/// env/XDG/HOME value would resolve against the lock
+/// process's cwd, letting a planted relative history file be
+/// read as the user's notifications. XDG also requires
+/// absolute paths and says relative ones are ignored.
+fn notifications_path_from(
+    env_file: Option<&str>,
+    xdg_data: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    if let Some(p) = env_file.filter(|p| Path::new(p).is_absolute()) {
+        return PathBuf::from(p);
     }
-    let data = std::env::var("XDG_DATA_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
+    let data = xdg_data
+        .filter(|s| Path::new(s).is_absolute())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .filter(|s| !s.is_empty())
+            home.filter(|h| Path::new(h).is_absolute())
                 .map(|h| PathBuf::from(h).join(".local/share"))
         })
-        .unwrap_or_else(|| PathBuf::from(".local/share"));
+        .unwrap_or_else(|| PathBuf::from("/nonexistent/.local/share"));
     data.join("crabby-shell").join("notifications.txt")
 }
 
@@ -637,6 +800,14 @@ fn unescape_field(s: &str) -> Option<String> {
 /// newest first, capped, deduplicated, fields sanitised/capped.
 /// Malformed rows are skipped, never guessed at.
 pub fn parse_notifications(content: &str) -> Vec<LockNotification> {
+    parse_notifications_at(content, crate::now_unix())
+}
+
+/// As [`parse_notifications`], with an injected clock so
+/// future-dated rows can be refused deterministically:
+/// rows created beyond small clock skew are hostile/stale
+/// and must not crowd real notifications out of the cap.
+pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotification> {
     if content.len() as u64 > MAX_NOTIFICATION_BYTES {
         return Vec::new();
     }
@@ -645,6 +816,13 @@ pub fn parse_notifications(content: &str) -> Vec<LockNotification> {
         return Vec::new();
     }
     let mut out: Vec<LockNotification> = Vec::new();
+    // Ids claimed by a read row or shown unread row: a read
+    // row suppresses a later unread duplicate of the same id,
+    // and for unread duplicates the newest row wins. Hash
+    // set/index, not Vec scans: rows are pub-input content,
+    // so per-row linear search made parsing O(rows^2).
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    let mut out_index: HashMap<u64, usize> = HashMap::new();
     for line in lines.take(4096) {
         if line.is_empty() || line.len() > 16384 {
             continue;
@@ -663,58 +841,75 @@ pub fn parse_notifications(content: &str) -> Vec<LockNotification> {
         {
             continue;
         }
+        // Canonical spellings only: `+1`/`01` are not ids/times
+        // the history writer emits.
+        let canonical = |v: &str| {
+            !v.is_empty()
+                && v.len() <= 19
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && !(v.len() > 1 && v.starts_with('0'))
+        };
+        if !canonical(f[0]) || !canonical(f[1]) {
+            continue;
+        }
         let (Ok(id), Ok(created)) = (f[0].parse::<u64>(), f[1].parse::<i64>()) else {
             continue;
         };
-        // Created must be a plausible unix time.
-        if !(0..=253_402_300_799).contains(&created) {
+        // Created must be a plausible, not future-dated time.
+        if created < 0 || created > now_unix.saturating_add(300) {
             continue;
         }
+        // A read row claims its id before field validation: an
+        // unread twin must not resurrect it on the lock screen.
+        // Unread duplicates are resolved below (newest wins).
         if f[3] == "1" {
+            seen_ids.insert(id);
             continue; // already read: not waiting on the lock screen
         }
-        if out.iter().any(|n| n.id == id) {
-            continue;
-        }
-        let (Some(app), Some(title), Some(body)) = (
+        // Every field must unescape cleanly — including
+        // category/icon/actions. A malformed category escape
+        // previously defaulted to "" and failed sensitivity
+        // open; now the row is malformed, full stop.
+        let (Some(app), Some(title), Some(body), Some(_icon), Some(category), Some(_actions)) = (
             unescape_field(f[5]),
             unescape_field(f[6]),
             unescape_field(f[7]),
+            unescape_field(f[8]),
+            unescape_field(f[9]),
+            unescape_field(f[10]),
         ) else {
             continue;
         };
-        let category = unescape_field(f[9]).unwrap_or_default().to_lowercase();
-        // Sensitivity is judged on the content too, not only
-        // the category an app chose: an OTP in the title is
-        // sensitive whatever category it arrived under. The
-        // bare "verification"/"security" terms are kept (not
-        // narrowed to "... code" phrases): a category-only
-        // `security` notification like "Sign-in attempt /
-        // Approve on your phone" must stay sensitive.
-        // Fail-closed on the lock screen.
-        let haystack = format!("{category} {} {} {}", app, title, body).to_lowercase();
-        let sensitive = [
-            "auth",
-            "otp",
-            "one-time",
-            "one time code",
-            "password",
-            "passcode",
-            "verification",
-            "security",
-            "2fa",
-            "two-factor",
-        ]
-        .iter()
-        .any(|k| haystack.contains(k));
-        out.push(LockNotification {
+        let app = sanitize_display_text(&app, 64);
+        let title = sanitize_display_text(&title, 120);
+        let body = sanitize_display_text(&body, 240);
+        if title.is_empty() && body.is_empty() {
+            continue; // nothing to show; a blank row is not a notification
+        }
+        // Sensitivity is judged on the content with the shared
+        // normalising classifier (zero-width/homoglyph/leet/
+        // spaced obfuscation and bare digit codes included),
+        // not only the category an app chose.
+        let sensitive = notification_is_sensitive(&app, &title, &body, &category);
+        let note = LockNotification {
             id,
-            app: sanitize_display_text(&app, 64),
-            title: sanitize_display_text(&title, 120),
-            body: sanitize_display_text(&body, 240),
+            app,
+            title,
+            body,
             at_unix: created,
             sensitive,
-        });
+        };
+        if let Some(&slot) = out_index.get(&id) {
+            if created >= out[slot].at_unix {
+                out[slot] = note;
+            }
+        } else if seen_ids.contains(&id) {
+            continue; // a read row already claimed this id
+        } else {
+            seen_ids.insert(id);
+            out_index.insert(id, out.len());
+            out.push(note);
+        }
     }
     out.sort_by(|a, b| b.at_unix.cmp(&a.at_unix).then(b.id.cmp(&a.id)));
     out.truncate(MAX_NOTIFICATIONS);
@@ -925,9 +1120,13 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         Some(Value::Array { items, .. }) => items.as_slice(),
         _ => &[],
     };
+    // Identity is the player's name, never a track title:
+    // a missing title is "Unknown title", not fabricated
+    // from the app name. (Identity is still accepted for
+    // API compatibility but does not invent metadata.)
+    let _ = identity;
     let title = as_str(dict_get(metadata, "xesam:title"))
         .filter(|t| !t.is_empty())
-        .or_else(|| identity.map(|i| sanitize_display_text(i, 80)))
         .unwrap_or_else(|| "Unknown title".into());
     let artist = match dict_get(metadata, "xesam:artist") {
         Some(Value::Array { items, .. }) => items
@@ -940,30 +1139,47 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
             .join(", "),
         other => as_str(other).unwrap_or_default(),
     };
+    let artist = sanitize_display_text(&artist, 160);
     let album = as_str(dict_get(metadata, "xesam:album")).unwrap_or_default();
+    // Out-of-range times are unknown (0), not clamped into
+    // plausible facts: a hostile length of i64::MAX is not a
+    // 7-day track, a negative position is not 0:00 of a real
+    // track, and a position past the duration is stale.
+    let plausible_secs = |us: i64| -> Option<i64> {
+        (0..=7 * 24 * 3600 * 1_000_000)
+            .contains(&us)
+            .then_some(us / 1_000_000)
+    };
     let duration_secs = as_i64(dict_get(metadata, "mpris:length"))
-        .map(|us| (us / 1_000_000).clamp(0, 7 * 24 * 3600))
+        .and_then(plausible_secs)
         .unwrap_or(0);
     let position_secs = as_i64(dict_get(items, "Position"))
-        .map(|us| {
-            let secs = (us / 1_000_000).clamp(0, 7 * 24 * 3600);
-            // Clamp to a known duration only; a missing
-            // duration must not zero a real position.
-            if duration_secs > 0 {
-                secs.min(duration_secs)
-            } else {
-                secs
-            }
-        })
+        .and_then(plausible_secs)
+        .filter(|pos| duration_secs == 0 || *pos <= duration_secs + 1)
         .unwrap_or(0);
+    // Volume is 0.0..=1.0 in MPRIS; outside that it is not a
+    // volume reading at all.
     let volume = match dict_get(items, "Volume") {
-        Some(Value::Double(v)) if v.is_finite() => Some((v.clamp(0.0, 1.0) * 100.0).round() as u8),
+        Some(Value::Double(v)) if v.is_finite() && (0.0..=1.0).contains(v) => {
+            Some((v * 100.0).round() as u8)
+        }
         _ => None,
     };
     // Capabilities are granted only when advertised, and
-    // CanControl=false disables transport entirely.
-    let can_control = as_bool(dict_get(items, "CanControl")).unwrap_or(true);
+    // CanControl=false (or a wrong-typed CanControl) disables
+    // transport entirely; absent defaults true per MPRIS.
+    let can_control = match dict_get(items, "CanControl") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => false,
+    };
     let cap = |key: &str| can_control && as_bool(dict_get(items, key)).unwrap_or(false);
+    // PlayPause needs the transition away from the current
+    // state: Playing needs CanPause, Paused/Stopped CanPlay.
+    let can_play_pause = match state {
+        PlaybackState::Playing => cap("CanPause"),
+        PlaybackState::Paused | PlaybackState::Stopped => cap("CanPlay"),
+    };
     Some(MediaSession {
         title,
         artist,
@@ -976,7 +1192,8 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         // false and also honours CanControl=false.
         can_next: cap("CanGoNext"),
         can_previous: cap("CanGoPrevious"),
-        can_play_pause: cap("CanPlay") || cap("CanPause"),
+        can_play_pause,
+        can_control,
     })
 }
 
@@ -987,6 +1204,11 @@ pub struct MprisPlayer {
 
 /// Find the best MPRIS player (playing first, then paused) and
 /// read its properties. `Ok(None)` = no player on the bus.
+#[cfg(not(unix))]
+pub fn mpris_refresh(_conn: &mut Connection) -> Result<Option<MprisPlayer>, String> {
+    Err("MPRIS unavailable: D-Bus session bus is Unix-only".into())
+}
+#[cfg(unix)]
 pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, String> {
     let names = conn
         .call_timeout(
@@ -1074,10 +1296,41 @@ fn valid_mpris_bus_name(name: &str) -> bool {
             })
 }
 
-/// Drive a player: `PlayPause` / `Next` / `Previous`.
-pub fn mpris_control(conn: &mut Connection, bus_name: &str, method: &str) -> Result<(), String> {
-    if !matches!(method, "PlayPause" | "Next" | "Previous") || !valid_mpris_bus_name(bus_name) {
-        return Err("refused: not an MPRIS transport method".into());
+/// Whether a transport method is advertised by this session.
+pub fn mpris_control_allowed(session: &MediaSession, method: &str) -> bool {
+    session.can_control
+        && match method {
+            "PlayPause" => session.can_play_pause,
+            "Next" => session.can_next,
+            "Previous" => session.can_previous,
+            _ => false,
+        }
+}
+
+/// Drive a player: `PlayPause` / `Next` / `Previous`. The
+/// session that advertised the capability is required — a
+/// bare bus name + method would bypass CanControl/Can*.
+#[cfg(not(unix))]
+pub fn mpris_control(
+    _conn: &mut Connection,
+    bus_name: &str,
+    session: &MediaSession,
+    method: &str,
+) -> Result<(), String> {
+    if !valid_mpris_bus_name(bus_name) || !mpris_control_allowed(session, method) {
+        return Err("refused: transport not advertised by this player".into());
+    }
+    Err("MPRIS unavailable: D-Bus session bus is Unix-only".into())
+}
+#[cfg(unix)]
+pub fn mpris_control(
+    conn: &mut Connection,
+    bus_name: &str,
+    session: &MediaSession,
+    method: &str,
+) -> Result<(), String> {
+    if !valid_mpris_bus_name(bus_name) || !mpris_control_allowed(session, method) {
+        return Err("refused: transport not advertised by this player".into());
     }
     conn.call_timeout(
         Some(bus_name),
@@ -1092,12 +1345,39 @@ pub fn mpris_control(conn: &mut Connection, bus_name: &str, method: &str) -> Res
 }
 
 /// Set player volume (0..=100) via the `Volume` property.
-pub fn mpris_set_volume(conn: &mut Connection, bus_name: &str, percent: u8) -> Result<(), String> {
-    if !valid_mpris_bus_name(bus_name) {
-        return Err("refused: not an MPRIS player".into());
+/// Requires a controllable session that reported a volume.
+#[cfg(not(unix))]
+pub fn mpris_set_volume(
+    _conn: &mut Connection,
+    bus_name: &str,
+    session: &MediaSession,
+    percent: u8,
+) -> Result<(), String> {
+    if !valid_mpris_bus_name(bus_name)
+        || !session.can_control
+        || session.volume.is_none()
+        || percent > 100
+    {
+        return Err("refused: volume not controllable on this player".into());
     }
-    let value = Value::variant(Value::Double(percent.min(100) as f64 / 100.0))
-        .map_err(|e| clean_error(&e))?;
+    Err("MPRIS unavailable: D-Bus session bus is Unix-only".into())
+}
+#[cfg(unix)]
+pub fn mpris_set_volume(
+    conn: &mut Connection,
+    bus_name: &str,
+    session: &MediaSession,
+    percent: u8,
+) -> Result<(), String> {
+    if !valid_mpris_bus_name(bus_name)
+        || !session.can_control
+        || session.volume.is_none()
+        || percent > 100
+    {
+        return Err("refused: volume not controllable on this player".into());
+    }
+    let value =
+        Value::variant(Value::Double(percent as f64 / 100.0)).map_err(|e| clean_error(&e))?;
     conn.call_timeout(
         Some(bus_name),
         "/org/mpris/MediaPlayer2",
@@ -1114,6 +1394,11 @@ pub fn mpris_set_volume(conn: &mut Connection, bus_name: &str, percent: u8) -> R
     .map_err(|e| clean_error(&e))
 }
 
+#[cfg(not(unix))]
+pub fn session_bus() -> Result<Connection, String> {
+    Err("D-Bus session bus unavailable on this platform (Unix-only)".into())
+}
+#[cfg(unix)]
 pub fn session_bus() -> Result<Connection, String> {
     let addresses = session_bus_addresses().map_err(|e| clean_error(&e))?;
     Connection::connect_any(&addresses).map_err(|e| clean_error(&e))
@@ -1121,6 +1406,11 @@ pub fn session_bus() -> Result<Connection, String> {
 
 // ---------- logind lock request (request-only) ----------
 
+#[cfg(not(unix))]
+pub fn system_bus() -> Result<Connection, String> {
+    Err("D-Bus system bus unavailable on this platform (Unix-only)".into())
+}
+#[cfg(unix)]
 pub fn system_bus() -> Result<Connection, String> {
     // Fixed address: honoring DBUS_SYSTEM_BUS_ADDRESS would let
     // the lock-screen environment point logind calls at a fake
@@ -1134,6 +1424,13 @@ pub fn system_bus() -> Result<Connection, String> {
 /// back to `Manager.LockSessions()`. This is a *request*: the OS
 /// owns the real lock surface, so the result is reported as a
 /// request outcome and never as "session locked by Crabby".
+#[cfg(not(unix))]
+pub fn request_system_lock() -> Result<String, String> {
+    Err("System lock request unavailable: logind is Unix-only; \
+         no lock was requested."
+        .into())
+}
+#[cfg(unix)]
 pub fn request_system_lock() -> Result<String, String> {
     let mut conn = system_bus()?;
     let pid = std::process::id();
@@ -1446,9 +1743,11 @@ roshan:x:1000:1000:Dup:/home/roshan:/bin/bash
         assert_eq!(net.kind, NetworkKind::Wifi);
         assert_eq!(net.ssid, None, "SSID is never invented");
         assert_eq!(net.signal_bars, 3);
-        assert!(net.vpn_active);
+        // wg0 is up but the default route is via wlan0: traffic
+        // is not in the tunnel, so no VPN claim.
+        assert!(!net.vpn_active);
         // Ethernet default route.
-        let route_eth = "Iface Destination Gateway Flags\neth0 00000000 0101A8C0 0003\n";
+        let route_eth = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 0101A8C0 0003 0 0 100 00000000\n";
         let net = network_status(route_eth, "", &[("eth0".into(), "up".into())]);
         assert_eq!(net.kind, NetworkKind::Ethernet);
         assert!(!net.vpn_active);
@@ -1475,7 +1774,8 @@ roshan:x:1000:1000:Dup:/home/roshan:/bin/bash
         let items = parse_notifications(text);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id, 3);
-        assert_eq!(items[0].title, "Hello there");
+        // Unread duplicates: the newest row for an id wins.
+        assert_eq!(items[0].title, "Duplicate id");
         assert!(!items[0].sensitive);
         assert!(items[1].sensitive, "auth category marks sensitive");
         assert!(parse_notifications("nope\n").is_empty());
@@ -1612,7 +1912,8 @@ roshan:x:1000:1000:Dup:/home/roshan:/bin/bash
         )])];
         let m = extract_mpris(&props, Some("VLC")).unwrap();
         assert_eq!(m.volume, None);
-        assert_eq!(m.title, "VLC");
+        // Player identity is not a track title.
+        assert_eq!(m.title, "Unknown title");
         assert_eq!(m.state, PlaybackState::Paused);
         assert!(extract_mpris(&[], None).is_none());
     }
@@ -1881,14 +2182,16 @@ bob:x:1001:1001:Bob:/home/bob:/bin/bash
              eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n",
             "",
             &[
+                ("eth0".into(), "up".into()),
                 ("wgate0".into(), "up".into()),
                 ("tunnel9".into(), "up".into()),
             ],
         );
         assert!(!status.vpn_active, "prefix lookalikes counted as VPN");
+        // Default route via the tunnel itself: VPN claim true.
         let status = network_status(
             "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
-             eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n",
+             wg0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n",
             "",
             &[("wg0".into(), "up".into())],
         );
@@ -1990,5 +2293,285 @@ bob:x:1001:1001:Bob:/home/bob:/bin/bash
                 assert!(n.at_unix >= 0);
             }
         }
+    }
+    #[test]
+    fn proof16_notifications_duplicate_and_malformed_fields() {
+        // First row for an id wins even when read: a second unread
+        // twin must not resurrect it on the lock screen.
+        let text = "crabby-shell-notifications 1\n1\t100\t1\t1\t0\tMail\tRead\tBody\t\tchat\t\n1\t200\t1\t0\t0\tMail\tUnread twin\tBody\t\tchat\t\n";
+        assert!(parse_notifications(text).is_empty());
+        // Non-canonical id/created and malformed escapes in any
+        // field (incl. category/icon/actions) skip the row.
+        for row in [
+            "+1\t100\t1\t0\t0\tMail\tT\tB\t\tchat\t",
+            "01\t100\t1\t0\t0\tMail\tT\tB\t\tchat\t",
+            "1\t+100\t1\t0\t0\tMail\tT\tB\t\tchat\t",
+            "1\t0100\t1\t0\t0\tMail\tT\tB\t\tchat\t",
+            "1\t100\t1\t0\t0\tMail\tT\tB\t\\q\tchat\t",
+            "1\t100\t1\t0\t0\tMail\tT\tB\t\t\\q\t",
+            "1\t100\t1\t0\t0\tMail\tT\tB\t\tchat\t\\q",
+        ] {
+            let text = format!("crabby-shell-notifications 1\n{row}\n");
+            assert!(parse_notifications(&text).is_empty(), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn proof16_route_and_wireless_conflicts_are_unknown() {
+        // Equal-metric default routes via different ifaces: ambiguous.
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 0101A8C0 0003 0 0 100 00000000\nwlan0 00000000 0101A8C0 0003 0 0 100 00000000\n";
+        assert_eq!(parse_default_route(route), None);
+        // Non-canonical metric/flags are not kernel spellings.
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 0101A8C0 +3 0 0 100 00000000\n";
+        assert_eq!(parse_default_route(route), None);
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 0101A8C0 0003 0 0 +100 00000000\n";
+        assert_eq!(parse_default_route(route), None);
+        // Conflicting duplicate wireless rows drop the iface rather
+        // than letting the first spoof full signal.
+        let wireless = "wlan0: 0000 70. -40. -256 0 0 0\nwlan0: 0000 1. -90. -256 0 0 0\n";
+        assert!(
+            parse_wireless(wireless).is_empty(),
+            "{:?}",
+            parse_wireless(wireless)
+        );
+        // Scientific-notation / signed link values are not /proc spellings.
+        assert!(parse_wireless("wlan0: 0000 7e1 -40. -256 0 0 0\n").is_empty());
+        assert!(parse_wireless("wlan0: 0000 +70. -40. -256 0 0 0\n").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    use crate::model::NotificationPrivacy;
+
+    #[test]
+    fn sensitivity_obfuscation_and_bare_codes() {
+        for (title, body) in [
+            ("pass\u{200b}word: 123456", ""),
+            ("pаssword", ""), // Cyrillic а
+            ("ｐａｓｓｗｏｒｄ", ""),
+            ("p455w0rd", ""),
+            ("0tp", ""),
+            ("p a s s w o r d", ""),
+            ("Your code is 123456", ""),
+            ("Login PIN 123456", ""),
+            ("Approve sign-in", ""),
+            ("123456", ""),
+            ("1 2 3 4 5 6", ""),
+            ("Meeting", "Reset your credential"),
+        ] {
+            assert!(
+                notification_is_sensitive("Mail", title, body, ""),
+                "{title:?}/{body:?} must be sensitive"
+            );
+        }
+        for (title, body) in [
+            ("Author visit", "The codec shipped in 2026"),
+            ("Shipping update", "Arrives Tuesday"),
+            ("Invoice", "Balance due"),
+        ] {
+            assert!(
+                !notification_is_sensitive("Mail", title, body, ""),
+                "{title:?} must stay non-sensitive"
+            );
+        }
+        // Category-only bare terms remain sensitive (proof fix).
+        assert!(notification_is_sensitive(
+            "Mail",
+            "Sign-in attempt",
+            "Approve on your phone",
+            "security"
+        ));
+        assert!(notification_is_sensitive(
+            "Mail",
+            "Hello",
+            "",
+            "verification"
+        ));
+    }
+
+    #[test]
+    fn notifications_future_read_duplicate_and_bad_category() {
+        let now = 1_700_000_000;
+        let text = format!(
+            "crabby-shell-notifications 1\n\
+             1\t{}\t1\t0\t0\tMail\tFuture\tbody\t\t\t\n\
+             2\t{}\t1\t1\t0\tMail\tRead\tbody\t\t\t\n\
+             2\t{}\t1\t0\t0\tMail\tUnread duplicate\tbody\t\t\t\n\
+             3\t{}\t1\t0\t0\tMail\tHello\tbody\t\tsecu\\x72ity\t\n\
+             4\t{}\t1\t0\t0\tMail\tReal\tbody\t\t\t\n\
+             4\t{}\t1\t0\t0\tMail\tReal updated\tbody\t\t\t\n",
+            now + 100_000,
+            now - 10,
+            now - 5,
+            now - 4,
+            now - 30,
+            now - 20,
+        );
+        let notes = parse_notifications_at(&text, now);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].title, "Real updated", "newest duplicate wins");
+        // Preview reclassifies even when the flag lies, and
+        // hides a secret-carrying app field under HideBody.
+        let forged = LockNotification {
+            id: 9,
+            app: "Your code is 123456".into(),
+            title: "Hello".into(),
+            body: "123456".into(),
+            at_unix: now,
+            sensitive: false,
+        };
+        let preview = crate::model::preview_notification(&forged, NotificationPrivacy::HideBody);
+        assert_eq!(preview.app, None);
+        assert_eq!(preview.title, None);
+        assert_eq!(preview.body, None);
+    }
+
+    #[test]
+    fn passwd_identity_canonical_and_env_not_trusted() {
+        let content = "alice:x:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n\
+                       bob:x:1000:1000:Bob:/home/bob:/bin/bash\n\
+                       carol:x:1001:1001:Carol:/home/carol:/bin/true\n\
+                       dave:x:+1002:1002:Dave:/home/dave:/bin/bash\n";
+        let users = parse_passwd_users(content, Some(1000));
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].id, "bob");
+        assert!(users[0].signed_in);
+        assert_eq!(username_for_uid(content, 1000).as_deref(), Some("bob"));
+        // $USER never overrides a known uid.
+        assert_eq!(
+            current_username(Some(content), Some(4242), Some("alice")),
+            None
+        );
+        assert_eq!(current_username(None, Some(1000), Some("alice")), None);
+    }
+
+    #[test]
+    fn route_mask_metric_and_missing_operstate() {
+        let header = "Iface Destination Gateway Flags RefCnt Use Metric Mask\n";
+        // Non-zero mask: not a default route.
+        assert_eq!(
+            parse_default_route(&format!(
+                "{header}eth0 00000000 0101A8C0 0003 0 0 100 FFFFFFFF\n"
+            )),
+            None
+        );
+        // Garbage metric must not win as metric 0.
+        let route = format!(
+            "{header}eth0 00000000 0101A8C0 0003 0 0 junk 00000000\n\
+             wlan0 00000000 0101A8C0 0003 0 0 600 00000000\n"
+        );
+        assert_eq!(parse_default_route(&route).as_deref(), Some("wlan0"));
+        // Missing operstate is offline, not online.
+        let route = format!("{header}eth0 00000000 0101A8C0 0003 0 0 100 00000000\n");
+        assert_eq!(network_status(&route, "", &[]).kind, NetworkKind::Offline);
+        // Tunnel up but default via Ethernet: no VPN claim.
+        let status = network_status(
+            &route,
+            "",
+            &[("eth0".into(), "up".into()), ("wg0".into(), "up".into())],
+        );
+        assert_eq!(status.kind, NetworkKind::Ethernet);
+        assert!(!status.vpn_active);
+        // Wireless link 0 is offline; wl* without wireless rows
+        // is Wi-Fi with unknown bars, not Ethernet.
+        let wroute = format!("{header}wlan0 00000000 0101A8C0 0003 0 0 100 00000000\n");
+        let wireless = "wlan0: 0000 0. -61. -256 0 0 0\n";
+        assert_eq!(
+            network_status(&wroute, wireless, &[("wlan0".into(), "up".into())]).kind,
+            NetworkKind::Offline
+        );
+        assert_eq!(
+            network_status(&wroute, "", &[("wlan0".into(), "up".into())]).kind,
+            NetworkKind::Wifi
+        );
+    }
+
+    #[test]
+    fn notifications_path_requires_absolute_bases() {
+        assert_eq!(
+            notifications_path_from(Some("relative.txt"), None, Some("/home/u")),
+            PathBuf::from("/home/u/.local/share/crabby-shell/notifications.txt")
+        );
+        assert_eq!(
+            notifications_path_from(None, Some("relative"), Some("/home/u")),
+            PathBuf::from("/home/u/.local/share/crabby-shell/notifications.txt")
+        );
+        assert_eq!(
+            notifications_path_from(Some("/tmp/n.txt"), None, None),
+            PathBuf::from("/tmp/n.txt")
+        );
+    }
+
+    fn mpris_props(state: &str, extra: Vec<(&str, Value)>) -> Vec<Value> {
+        let mut entries = vec![
+            (
+                Value::String("PlaybackStatus".into()),
+                Value::variant(Value::String(state.into())).unwrap(),
+            ),
+            (
+                Value::String("Metadata".into()),
+                Value::variant(Value::dict(
+                    "s",
+                    "v",
+                    vec![(
+                        Value::String("xesam:title".into()),
+                        Value::variant(Value::String("Song".into())).unwrap(),
+                    )],
+                ))
+                .unwrap(),
+            ),
+        ];
+        for (k, v) in extra {
+            entries.push((Value::String(k.into()), Value::variant(v).unwrap()));
+        }
+        vec![Value::dict("s", "v", entries)]
+    }
+
+    #[test]
+    fn mpris_state_gated_play_pause_and_hostile_values() {
+        // Playing + CanPlay but not CanPause: PlayPause refused.
+        let m = extract_mpris(
+            &mpris_props(
+                "Playing",
+                vec![
+                    ("CanPlay", Value::Bool(true)),
+                    ("CanPause", Value::Bool(false)),
+                    ("Volume", Value::Double(2.0)),
+                    ("Position", Value::Int64(-5_000_000)),
+                ],
+            ),
+            Some(""),
+        )
+        .unwrap();
+        assert!(!m.can_play_pause);
+        assert_eq!(m.volume, None, "out-of-range volume is unknown");
+        assert_eq!(m.position_secs, 0);
+        assert!(!mpris_control_allowed(&m, "PlayPause"));
+        // Wrong-typed CanControl disables everything.
+        let m = extract_mpris(
+            &mpris_props(
+                "Paused",
+                vec![
+                    ("CanControl", Value::Int32(0)),
+                    ("CanPlay", Value::Bool(true)),
+                ],
+            ),
+            None,
+        )
+        .unwrap();
+        assert!(!m.can_control && !m.can_play_pause);
+        // No title + identity: title is not fabricated.
+        let props = vec![Value::dict(
+            "s",
+            "v",
+            vec![(
+                Value::String("PlaybackStatus".into()),
+                Value::variant(Value::String("Paused".into())).unwrap(),
+            )],
+        )];
+        let m = extract_mpris(&props, Some("Spotify")).unwrap();
+        assert_eq!(m.title, "Unknown title");
     }
 }

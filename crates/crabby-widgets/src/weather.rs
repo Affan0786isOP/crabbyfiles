@@ -1190,7 +1190,7 @@ fn https_get_once(host: &str, path: &str, timeout: Duration) -> Result<HttpRespo
         if remaining.is_zero() {
             return Err(format!("timed out reading from {host}"));
         }
-        let _ = stream.set_read_timeout(Some(remaining));
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
         match stream.read(&mut chunk) {
             Ok(0) => {
                 return match parse_http_inner(&raw, true) {

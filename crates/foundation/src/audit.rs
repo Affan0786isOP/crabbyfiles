@@ -579,7 +579,7 @@ fn parse_entry_line(line: &str) -> Option<StoredEntry> {
     if seq == 0 {
         return None;
     }
-    Some(StoredEntry {
+    let entry = StoredEntry {
         seq,
         unix_time: field_int(&fields, "ts")?,
         session: field_str(&fields, "session")?.to_string(),
@@ -589,7 +589,26 @@ fn parse_entry_line(line: &str) -> Option<StoredEntry> {
         detail: field_str(&fields, "detail")?.to_string(),
         prev_hash: hash_from_hex(field_str(&fields, "prev")?)?,
         hash: hash_from_hex(field_str(&fields, "hash")?)?,
-    })
+    };
+    // Stored-field caps are part of the format: a foreign writer
+    // must not store oversized fields the genuine writer caps.
+    if entry.session.len() > 64
+        || entry.actor.len() > MAX_ACTOR_BYTES
+        || entry.action.len() > MAX_ACTION_BYTES
+        || entry.outcome.len() > MAX_OUTCOME_BYTES
+        || entry.detail.len() > MAX_DETAIL_BYTES
+    {
+        return None;
+    }
+    // Canonical form: the hash covers fields, not raw bytes, so
+    // without this a line could be reformatted (key order,
+    // spacing, escape spelling, leading-zero ints, uppercase
+    // hex) without breaking verification. Genuine lines are
+    // exactly entry_to_line's output.
+    if entry_to_line(&entry).trim_end_matches('\n') != line {
+        return None;
+    }
+    Some(entry)
 }
 
 fn parse_anchor(text: &str) -> Option<Anchor> {
@@ -600,10 +619,14 @@ fn parse_anchor(text: &str) -> Option<Anchor> {
     if field_int(&fields, "v")? != FORMAT_VERSION as i64 {
         return None;
     }
-    Some(Anchor {
+    let anchor = Anchor {
         seq: u64::try_from(field_int(&fields, "seq")?).ok()?,
         head: hash_from_hex(field_str(&fields, "head")?)?,
-    })
+    };
+    if anchor_to_json(&anchor).trim_end_matches('\n') != text.trim() {
+        return None;
+    }
+    Some(anchor)
 }
 
 /// Outcome of streaming a log segment. O(1) in the segment
@@ -691,7 +714,7 @@ fn scan_reader(
         if let Some(limit) = max_total_bytes {
             if scan.total_bytes > limit {
                 return Err(AuditError::Corrupt {
-                    seq: (scan.entries > 0).then_some(scan.head_seq + 1),
+                    seq: (scan.entries > 0).then_some(scan.head_seq.saturating_add(1)),
                     reason: format!(
                         "audit log exceeds the {limit}-byte verification limit; \
                          refusing it whole rather than accepting a partial trail"
@@ -701,7 +724,7 @@ fn scan_reader(
         }
         if line.len() > MAX_STORED_LINE_BYTES {
             return Err(AuditError::Corrupt {
-                seq: (scan.entries > 0).then_some(scan.head_seq + 1),
+                seq: (scan.entries > 0).then_some(scan.head_seq.saturating_add(1)),
                 reason: format!(
                     "stored line exceeds the {MAX_STORED_LINE_BYTES}-byte \
                      stored-line limit; refusing it whole rather than \
@@ -752,7 +775,7 @@ fn scan_reader(
                     break;
                 }
                 return Err(AuditError::Corrupt {
-                    seq: (scan.entries > 0).then_some(scan.head_seq + 1),
+                    seq: (scan.entries > 0).then_some(scan.head_seq.saturating_add(1)),
                     reason: "unparseable entry (edited, or a legacy pre-chain audit line; \
                              move the old file aside to start a chained log)"
                         .to_string(),
@@ -786,10 +809,9 @@ fn verify_chain_link(prev: Option<(u64, [u8; 32])>, entry: &StoredEntry) -> Audi
             }
         }
         Some((prev_seq, prev_hash)) => {
-            if entry.seq != prev_seq + 1 {
+            if prev_seq.checked_add(1) != Some(entry.seq) {
                 return Err(corrupt(&format!(
-                    "sequence discontinuity: expected {}, found {} (entry deleted or reordered)",
-                    prev_seq + 1,
+                    "sequence discontinuity after {prev_seq}, found {} (entry deleted or reordered)",
                     entry.seq
                 )));
             }
@@ -876,7 +898,7 @@ fn check_anchor(scan: &Scan, anchor: &Anchor, allow_anchor_behind: bool) -> Audi
     // anchor still names the prior segment's head, which the
     // rotation genesis commits to via prev_hash.
     if scan.first_is_rotate
-        && scan.first_seq == anchor.seq + 1
+        && scan.first_seq == anchor.seq.saturating_add(1)
         && scan.first_prev_hash == anchor.head
     {
         if allow_anchor_behind {
@@ -1376,7 +1398,7 @@ impl PersistentAuditLog {
                     // truncating it would silently discard them.
                     if scan.torn_bytes > MAX_TORN_TAIL_BYTES {
                         return Err(AuditError::Corrupt {
-                            seq: Some(scan.head_seq + 1),
+                            seq: Some(scan.head_seq.saturating_add(1)),
                             reason: format!(
                                 "unparseable tail is {} bytes, larger than one \
                                  torn audit entry can be ({MAX_TORN_TAIL_BYTES}); \
@@ -1407,7 +1429,7 @@ impl PersistentAuditLog {
                     }
                     if anchor.seq > complete_seq {
                         return Err(AuditError::Corrupt {
-                            seq: Some(complete_seq + 1),
+                            seq: Some(complete_seq.saturating_add(1)),
                             reason: "anchored entry is torn/unparseable".to_string(),
                         });
                     }
@@ -1548,7 +1570,11 @@ impl PersistentAuditLog {
                 actual_bytes: actual,
             });
         }
-        let entry = self.build_entry(record, self.seq + 1, self.head);
+        let next_seq = self.seq.checked_add(1).ok_or_else(|| AuditError::Corrupt {
+            seq: Some(self.seq),
+            reason: "audit sequence exhausted".to_string(),
+        })?;
+        let entry = self.build_entry(record, next_seq, self.head);
         let line = entry_to_line(&entry);
         if self.config.max_bytes > 0
             && self.bytes > 0
@@ -1556,7 +1582,11 @@ impl PersistentAuditLog {
         {
             self.rotate(record.unix_time)?;
             // Rotation consumed one seq for its genesis entry.
-            let entry = self.build_entry(record, self.seq + 1, self.head);
+            let next_seq = self.seq.checked_add(1).ok_or_else(|| AuditError::Corrupt {
+                seq: Some(self.seq),
+                reason: "audit sequence exhausted".to_string(),
+            })?;
+            let entry = self.build_entry(record, next_seq, self.head);
             return self.write_entry(entry);
         }
         self.write_entry(entry)
@@ -1628,6 +1658,13 @@ impl PersistentAuditLog {
     /// operator's policy.
     fn rotate(&mut self, unix_time: i64) -> AuditResult<()> {
         let prior = self.head();
+        let genesis_seq = prior
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| AuditError::Corrupt {
+                seq: Some(prior.seq),
+                reason: "audit sequence exhausted".to_string(),
+            })?;
         let genesis = self.build_entry(
             AuditRecord {
                 unix_time,
@@ -1636,7 +1673,7 @@ impl PersistentAuditLog {
                 outcome: "completed",
                 detail: &format!("prior_seq={} prior_head={}", prior.seq, to_hex(&prior.head)),
             },
-            prior.seq + 1,
+            genesis_seq,
             prior.head,
         );
         // Stage the new segment beside the log and make it durable
@@ -1796,14 +1833,18 @@ fn verify_file_inner(
     let scan = scan_reader(file, anchor.as_ref().map(|a| a.seq), max_bytes)?;
     if scan.torn_tail {
         return Err(AuditError::Corrupt {
-            seq: Some(scan.head_seq + 1),
+            seq: Some(scan.head_seq.saturating_add(1)),
             reason: "torn or unparseable tail".to_string(),
         });
     }
     if let Some(anchor_path) = anchor_path {
         match &anchor {
             Some(anchor) => check_anchor(&scan, anchor, false)?,
-            None if scan.is_empty() => {}
+            // An explicitly named anchor that is missing never
+            // verifies, even for an empty log: that state is
+            // indistinguishable from truncation-to-empty plus
+            // anchor deletion. (Chain-only archived-segment
+            // checks pass `None` for the anchor path itself.)
             None => {
                 return Err(AuditError::AnchorMismatch {
                     reason: format!("anchor file missing: {}", anchor_path.display()),
