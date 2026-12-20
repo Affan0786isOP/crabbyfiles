@@ -180,14 +180,27 @@ impl ScancodeDecoder {
         let ascii = if pressed && (alt || meta || (ctrl && extended)) {
             None
         } else if pressed && ctrl && !extended {
-            // Ctrl+letter is a control code, not the plain letter.
-            decode_ascii(code, false, false).and_then(|c| {
-                if c.is_ascii_alphabetic() {
-                    Some(c & 0x1F)
-                } else {
-                    None
-                }
-            })
+            // Ctrl+letter is a control code, not the plain
+            // letter; Ctrl+punctuation/space/enter/backspace/
+            // tab likewise (ESC, FS/GS/RS/US, NUL, LF, DEL).
+            match code {
+                0x01 | 0x1A => Some(0x1B), // Esc / Ctrl+[
+                0x1B => Some(0x1D),        // Ctrl+]
+                0x2B => Some(0x1C),        // Ctrl+\
+                0x07 => Some(0x1E),        // Ctrl+6 / Ctrl+^
+                0x0C | 0x35 => Some(0x1F), // Ctrl+- / Ctrl+/
+                0x39 => Some(0x00),        // Ctrl+Space
+                0x1C => Some(b'\n'),       // Ctrl+Enter
+                0x0E => Some(0x7F),        // Ctrl+Backspace
+                0x0F => Some(b'\t'),       // Ctrl+Tab
+                _ => decode_ascii(code, false, false).and_then(|c| {
+                    if c.is_ascii_alphabetic() {
+                        Some(c & 0x1F)
+                    } else {
+                        None
+                    }
+                }),
+            }
         } else if pressed && extended {
             // Extended Enter / keypad slash.
             match code {
@@ -648,5 +661,29 @@ mod proof28_tests {
         assert_eq!(d.feed(0xE1), None);
         assert_eq!(d.feed(0xFF), None);
         assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_ctrl_chords_emit_control_codes() {
+        // Ctrl+letter emitted a control code, but Ctrl+[/]/\/
+        // space/enter/backspace/tab emitted nothing: a shell
+        // consumer trusting ascii could never receive ESC,
+        // NUL, or DEL from the keyboard.
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x1D); // LCtrl down
+        assert_eq!(d.feed(0x1A).unwrap().ascii, Some(0x1B)); // Ctrl+[
+        assert_eq!(d.feed(0x1B).unwrap().ascii, Some(0x1D)); // Ctrl+]
+        assert_eq!(d.feed(0x2B).unwrap().ascii, Some(0x1C)); // Ctrl+\
+        assert_eq!(d.feed(0x39).unwrap().ascii, Some(0x00)); // Ctrl+Space
+        assert_eq!(d.feed(0x1C).unwrap().ascii, Some(b'\n')); // Ctrl+Enter
+        assert_eq!(d.feed(0x0E).unwrap().ascii, Some(0x7F)); // Ctrl+Backspace
+        assert_eq!(d.feed(0x0F).unwrap().ascii, Some(b'\t')); // Ctrl+Tab
+        assert_eq!(d.feed(0x35).unwrap().ascii, Some(0x1F)); // Ctrl+/ (Ctrl+?)
+        d.feed(0x9D); // LCtrl up
+        assert_eq!(d.feed(0x1A).unwrap().ascii, Some(b'['));
     }
 }

@@ -220,6 +220,8 @@ struct Component {
     /// Coefficients in zigzag order, one [i32; 64] per block, raster order.
     coeffs: Vec<[i32; 64]>,
     dc_pred: i32,
+    /// A DC-bearing scan has covered this component.
+    scanned: bool,
 }
 
 struct Frame {
@@ -257,6 +259,7 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
     };
     let mut pos = 2usize;
     let mut pending: Option<u8> = None;
+    let mut seen_eoi = false;
     loop {
         let marker = match pending.take() {
             Some(m) => m,
@@ -285,7 +288,10 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
             }
         };
         match marker {
-            0xD9 => break,           // EOI
+            0xD9 => {
+                seen_eoi = true;
+                break;
+            } // EOI
             0x01 | 0xD0..=0xD7 => {} // TEM / stray RSTn
             0xD8 => return corrupt("repeated SOI"),
             0xC0 | 0xC1 | 0xC2 => {
@@ -309,6 +315,9 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
                 if seg.len() < 2 {
                     return corrupt("short DRI segment");
                 }
+                if seg.len() != 2 {
+                    return corrupt("DRI segment is not 2 bytes");
+                }
                 dec.restart_interval = u16::from_be_bytes([seg[0], seg[1]]) as usize;
             }
             0xDA => {
@@ -320,7 +329,10 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
             0xEE => {
                 // APP14: Adobe transform flag lives at offset 11.
                 let seg = segment(data, &mut pos)?;
-                if seg.len() >= 12 && &seg[0..5] == b"Adobe" {
+                if seg.len() >= 5 && &seg[0..5] == b"Adobe" {
+                    if seg.len() != 12 || seg[11] > 2 {
+                        return corrupt("bad Adobe APP14 transform");
+                    }
                     dec.adobe_transform = Some(seg[11]);
                 }
             }
@@ -330,14 +342,30 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
             }
         }
     }
+    if !seen_eoi {
+        return corrupt("JPEG has no EOI marker");
+    }
+    if data[pos..].iter().any(|&b| b != 0xFF) {
+        return corrupt("garbage after JPEG EOI");
+    }
     if dec.scans_done == 0 {
         return corrupt("JPEG has no scans");
+    }
+    if let Some(frame) = &dec.frame {
+        ensure_all_scanned(frame)?;
     }
     let frame = dec
         .frame
         .take()
         .ok_or(ImageError::Corrupt("JPEG has no frame"))?;
     render(&frame, &dec.quant, dec.adobe_transform)
+}
+
+fn ensure_all_scanned(frame: &Frame) -> Result<()> {
+    if frame.components.iter().any(|c| !c.scanned) {
+        return corrupt("JPEG component never scanned");
+    }
+    Ok(())
 }
 
 fn segment<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
@@ -384,6 +412,9 @@ impl Decoder {
                     i += 128;
                 }
                 _ => return corrupt("bad quant precision"),
+            }
+            if table.contains(&0) {
+                return corrupt("zero JPEG quantizer value");
             }
             self.quant[tq] = Some(table);
         }
@@ -436,7 +467,10 @@ impl Decoder {
         if width > 16384 || height > 16384 || width * height > 64 * 1024 * 1024 {
             return unsupported("JPEG dimensions too large");
         }
-        if !(1..=4).contains(&ncomp) || seg.len() < 6 + 3 * ncomp {
+        if ncomp == 2 {
+            return unsupported("two-component JPEG");
+        }
+        if !(1..=4).contains(&ncomp) || seg.len() != 6 + 3 * ncomp {
             return corrupt("bad JPEG component count");
         }
         let mut components = Vec::with_capacity(ncomp);
@@ -448,6 +482,9 @@ impl Decoder {
             let tq = seg[8 + 3 * c] as usize;
             if !(1..=4).contains(&h) || !(1..=4).contains(&v) || tq > 3 {
                 return corrupt("bad JPEG sampling factor");
+            }
+            if components.iter().any(|c: &Component| c.id == id) {
+                return corrupt("duplicate JPEG component id");
             }
             hmax = hmax.max(h);
             vmax = vmax.max(v);
@@ -464,6 +501,7 @@ impl Decoder {
                 blocks_y: 0,
                 coeffs: Vec::new(),
                 dc_pred: 0,
+                scanned: false,
             });
         }
         for comp in &mut components {
@@ -500,7 +538,7 @@ impl Decoder {
             return corrupt("short SOS segment");
         }
         let ns = seg[0] as usize;
-        if ns == 0 || ns > 4 || seg.len() < 1 + 2 * ns + 3 {
+        if ns == 0 || ns > 4 || seg.len() != 1 + 2 * ns + 3 {
             return corrupt("bad scan component count");
         }
         let mut scan: Vec<usize> = Vec::with_capacity(ns);
@@ -516,6 +554,9 @@ impl Decoder {
                 .iter()
                 .position(|c| c.id == id)
                 .ok_or(ImageError::Corrupt("scan component not in frame"))?;
+            if scan.contains(&idx) {
+                return corrupt("duplicate scan component");
+            }
             frame.components[idx].dc_table = td;
             frame.components[idx].ac_table = ta;
             scan.push(idx);
@@ -533,6 +574,13 @@ impl Decoder {
             }
             if ss > 0 && ns != 1 {
                 return corrupt("progressive AC scan must be single-component");
+            }
+        } else if ss != 0 || se != 63 || ah != 0 || al != 0 {
+            return corrupt("bad sequential scan parameters");
+        }
+        if !frame.progressive || ss == 0 {
+            for &idx in &scan {
+                frame.components[idx].scanned = true;
             }
         }
 
@@ -951,6 +999,10 @@ fn render(
         )
     };
 
+    match (adobe_transform, frame.components.len()) {
+        (Some(0), 3 | 4) | (Some(1), 3) | (Some(2), 4) | (None, _) => {}
+        _ => return corrupt("Adobe transform/component count mismatch"),
+    }
     let ids: Vec<u8> = frame.components.iter().map(|c| c.id).collect();
     let mut pixels = Vec::with_capacity(frame.width * frame.height);
     for y in 0..frame.height {
@@ -1361,4 +1413,80 @@ mod tests {
         "c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00cf",
         "a28a2bf95cfed83fffd9",
     );
+
+    fn find_marker(data: &[u8], marker: u8) -> usize {
+        data.windows(2).position(|w| w == [0xFF, marker]).unwrap()
+    }
+    #[test]
+    fn proof44_jpeg_strictness() {
+        let base = unhex(JPEG_420);
+        assert!(decode_jpeg(&base).is_ok());
+        // Missing EOI: entropy padding must not false-ready a truncation.
+        assert!(decode_jpeg(&base[..base.len() - 2]).is_err(), "missing EOI");
+        // Garbage appended after EOI (polyglot tail).
+        let mut tail = base.clone();
+        tail.extend_from_slice(b"PK\x03\x04junk");
+        assert!(decode_jpeg(&tail).is_err(), "trailing garbage");
+        // Duplicate component id in SOF.
+        let mut dup = base.clone();
+        let sof = find_marker(&dup, 0xC0);
+        dup[sof + 4 + 6 + 3] = dup[sof + 4 + 6];
+        assert!(decode_jpeg(&dup).is_err(), "duplicate component id");
+        // SOF segment with a trailing extra byte.
+        // (length bump would shift parsing; instead SOS exactness below)
+        // Duplicate scan component + baseline Ss != 0.
+        let sos = find_marker(&base, 0xDA);
+        let mut dup_scan = base.clone();
+        dup_scan[sos + 4 + 3] = dup_scan[sos + 4 + 1];
+        assert!(decode_jpeg(&dup_scan).is_err(), "duplicate scan component");
+        let ns = base[sos + 4] as usize;
+        let mut bad_ss = base.clone();
+        bad_ss[sos + 4 + 1 + 2 * ns] = 1;
+        assert!(decode_jpeg(&bad_ss).is_err(), "baseline Ss=1");
+        let mut bad_se = base.clone();
+        bad_se[sos + 4 + 2 + 2 * ns] = 62;
+        assert!(decode_jpeg(&bad_se).is_err(), "baseline Se=62");
+        // Zero quantizer value.
+        let mut zero_q = base.clone();
+        let dqt = find_marker(&zero_q, 0xDB);
+        zero_q[dqt + 4 + 1] = 0;
+        assert!(decode_jpeg(&zero_q).is_err(), "zero quantizer");
+        // DRI with wrong segment length inserted after SOI.
+        let mut dri = base[..2].to_vec();
+        dri.extend_from_slice(&[0xFF, 0xDD, 0x00, 0x03, 0x00]);
+        dri.extend_from_slice(&base[2..]);
+        assert!(decode_jpeg(&dri).is_err(), "DRI length 3");
+        // Adobe APP14 with unknown transform.
+        let mut adobe = base[..2].to_vec();
+        adobe.extend_from_slice(&[0xFF, 0xEE, 0x00, 0x0E]);
+        adobe.extend_from_slice(b"Adobe\x00\x64\x00\x00\x00\x00\x03");
+        adobe.extend_from_slice(&base[2..]);
+        assert!(decode_jpeg(&adobe).is_err(), "Adobe transform 3");
+        // A component no DC scan covered must not render as
+        // zero-coefficient gray.
+        let comp = |scanned: bool| Component {
+            id: 1,
+            h: 1,
+            v: 1,
+            tq: 0,
+            dc_table: 0,
+            ac_table: 0,
+            width: 8,
+            height: 8,
+            blocks_x: 1,
+            blocks_y: 1,
+            coeffs: vec![[0; 64]],
+            dc_pred: 0,
+            scanned,
+        };
+        let frame = Frame {
+            width: 8,
+            height: 8,
+            progressive: true,
+            components: vec![comp(true), comp(false)],
+            hmax: 1,
+            vmax: 1,
+        };
+        assert!(ensure_all_scanned(&frame).is_err(), "unscanned component");
+    }
 }

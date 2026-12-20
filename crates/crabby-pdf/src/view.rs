@@ -133,7 +133,9 @@ impl ViewState {
         self.page.saturating_add(1) < self.page_count
     }
     pub fn can_prev(&self) -> bool {
-        self.page > 0
+        // No pages (or a forged page past the end clamped
+        // to the only page) has nowhere to go back to.
+        self.page_count > 0 && self.page.min(self.page_count - 1) > 0
     }
 
     /// Parse a 1-based page number typed by the user ("3" -> page
@@ -484,5 +486,17 @@ mod proof21_tests {
         let honest = v.effective_scale(800.0, 1000.0, 612.0, 792.0, 0.0);
         let forged = v.effective_scale(800.0, 1000.0, 612.0, 792.0, -10_000.0);
         assert_eq!(forged, honest, "negative padding inflated fit scale");
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_can_prev_false_with_no_pages() {
+        let mut v = ViewState::new(0);
+        v.page = 5;
+        assert!(!v.can_prev());
+        assert!(!v.can_next());
     }
 }

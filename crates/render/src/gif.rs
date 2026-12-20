@@ -78,6 +78,20 @@ impl<'a> Reader<'a> {
             out.extend_from_slice(self.bytes(n)?);
         }
     }
+    /// Read a sub-block chain keeping block boundaries: GCE and
+    /// application extensions have exact block shapes that a
+    /// concatenated payload would let a hostile file forge
+    /// across boundaries.
+    fn sub_block_list(&mut self) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        loop {
+            let n = self.u8()? as usize;
+            if n == 0 {
+                return Ok(out);
+            }
+            out.push(self.bytes(n)?.to_vec());
+        }
+    }
     fn skip_sub_blocks(&mut self) -> Result<()> {
         loop {
             let n = self.u8()? as usize;
@@ -208,18 +222,24 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
         return Err(ImageError::Unsupported("GIF exceeds the 100M-pixel cap"));
     }
     let packed = r.u8()?;
-    let _bg_index = r.u8()?;
+    let bg_index = r.u8()?;
     let _aspect = r.u8()?;
     let global_table = if packed & 0x80 != 0 {
         Some(read_color_table(&mut r, packed & 0x07)?)
     } else {
         None
     };
+    if let Some(table) = &global_table {
+        if bg_index as usize >= table.len() {
+            return Err(corrupt("GIF background index out of range"));
+        }
+    }
 
     let mut canvas = vec![0u32; canvas_pixels as usize];
     let mut frames: Vec<GifFrame> = Vec::new();
     let mut loop_count: Option<u16> = None;
     let mut gce = GraphicControl::default();
+    let mut gce_pending = false;
     // State needed to apply the previous frame's disposal before drawing
     // the next frame.
     let mut prev_rect: Option<(u32, u32, u32, u32)> = None;
@@ -227,10 +247,9 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
     let mut saved_canvas: Option<Vec<u32>> = None;
 
     loop {
-        let introducer = match r.u8() {
-            Ok(b) => b,
-            Err(_) => break, // tolerate missing trailer
-        };
+        // The trailer is required; EOF without it is a truncated
+        // stream, not a complete animation.
+        let introducer = r.u8()?;
         match introducer {
             0x3B => break, // trailer
             0x21 => {
@@ -238,25 +257,46 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
                 let label = r.u8()?;
                 match label {
                     0xF9 => {
-                        // Graphic control extension: one 4-byte block.
-                        let block = r.sub_blocks()?;
-                        if block.len() >= 4 {
-                            let p = block[0];
-                            gce = GraphicControl {
-                                disposal: (p >> 2) & 0x07,
-                                delay_ms: u16::from_le_bytes([block[1], block[2]]) as u32 * 10,
-                                transparent_index: if p & 1 != 0 { Some(block[3]) } else { None },
-                            };
+                        // Graphic control extension: exactly one
+                        // 4-byte block, one per image, disposal
+                        // 0-3 (4-7 are undefined), reserved bits 0.
+                        if gce_pending {
+                            return Err(corrupt("GIF duplicate graphic control"));
                         }
+                        let blocks = r.sub_block_list()?;
+                        if blocks.len() != 1 || blocks[0].len() != 4 {
+                            return Err(corrupt("GIF bad graphic control block"));
+                        }
+                        let block = &blocks[0];
+                        let p = block[0];
+                        if p & 0xE0 != 0 || (p >> 2) & 0x07 > 3 {
+                            return Err(corrupt("GIF bad graphic control flags"));
+                        }
+                        gce = GraphicControl {
+                            disposal: (p >> 2) & 0x07,
+                            delay_ms: u16::from_le_bytes([block[1], block[2]]) as u32 * 10,
+                            transparent_index: if p & 1 != 0 { Some(block[3]) } else { None },
+                        };
+                        gce_pending = true;
                     }
                     0xFF => {
-                        // Application extension: 11-byte identifier block,
-                        // then sub-blocks. NETSCAPE2.0 carries loop count.
-                        let app = r.sub_blocks()?;
-                        // sub_blocks concatenated identifier + data; the
-                        // identifier is the first 11 bytes when present.
-                        if app.len() >= 14 && &app[..11] == b"NETSCAPE2.0" && app[11] == 1 {
-                            loop_count = Some(u16::from_le_bytes([app[12], app[13]]));
+                        // Application extension: first block is the
+                        // exact 11-byte identifier, then sub-blocks.
+                        // NETSCAPE2.0 carries one 3-byte loop block
+                        // and may appear once.
+                        let blocks = r.sub_block_list()?;
+                        if blocks.is_empty() || blocks[0].len() != 11 {
+                            return Err(corrupt("GIF bad application extension"));
+                        }
+                        if &blocks[0][..] == b"NETSCAPE2.0" {
+                            if loop_count.is_some()
+                                || blocks.len() != 2
+                                || blocks[1].len() != 3
+                                || blocks[1][0] != 1
+                            {
+                                return Err(corrupt("GIF bad/duplicate looping extension"));
+                            }
+                            loop_count = Some(u16::from_le_bytes([blocks[1][1], blocks[1][2]]));
                         }
                     }
                     _ => r.skip_sub_blocks()?,
@@ -276,6 +316,9 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
                 let w = r.u16le()? as u32;
                 let h = r.u16le()? as u32;
                 let ipacked = r.u8()?;
+                if ipacked & 0x18 != 0 {
+                    return Err(corrupt("GIF image descriptor reserved bits"));
+                }
                 if w == 0 || h == 0 || left + w > width || top + h > height {
                     return Err(corrupt("GIF image rectangle outside canvas"));
                 }
@@ -288,6 +331,11 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
                     .as_ref()
                     .or(global_table.as_ref())
                     .ok_or(corrupt("GIF image without color table"))?;
+                if let Some(idx) = gce.transparent_index {
+                    if idx as usize >= table.len() {
+                        return Err(corrupt("GIF transparent index out of range"));
+                    }
+                }
                 let interlaced = ipacked & 0x40 != 0;
                 let min_code = r.u8()?;
                 let compressed = r.sub_blocks()?;
@@ -349,9 +397,13 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
                 prev_rect = Some((left, top, w, h));
                 prev_disposal = gce.disposal;
                 gce = GraphicControl::default();
+                gce_pending = false;
             }
             _ => return Err(corrupt("GIF unknown block introducer")),
         }
+    }
+    if r.pos != data.len() {
+        return Err(corrupt("GIF trailing data after trailer"));
     }
     if frames.is_empty() {
         return Err(corrupt("GIF has no image frames"));
@@ -478,5 +530,61 @@ mod tests {
         let mut d = unhex(SIMPLE);
         d.truncate(40);
         assert!(decode_gif(&d).is_err());
+    }
+
+    #[test]
+    fn proof42_gif_structure_strict() {
+        let good = unhex(SIMPLE);
+        assert!(decode_gif(&good).is_ok());
+        // Trailing junk after trailer, missing trailer refuse.
+        let mut trailing = good.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(decode_gif(&trailing).is_err(), "trailing");
+        assert!(decode_gif(&good[..good.len() - 1]).is_err(), "no trailer");
+        // Minimal 1x1 GIF builder: global table 2 entries.
+        let base = |mid: &[u8]| -> Vec<u8> {
+            let mut d = b"GIF89a".to_vec();
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&[0x80, 0, 0]); // GCT flag, size 2, bg 0
+            d.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+            d.extend_from_slice(mid);
+            // Image descriptor 1x1 at 0,0, min code 2, one pixel idx 0:
+            // LZW codes clear(4),0,eoi(5) at 3 bits = 0b101_000_100.
+            d.extend_from_slice(&[0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0b0100_0100, 0, 0x3b]);
+            d
+        };
+        assert!(decode_gif(&base(&[])).is_ok(), "minimal");
+        // GCE with disposal 7 (undefined), GCE block longer than 4,
+        // transparent index outside the color table refuse.
+        assert!(
+            decode_gif(&base(&[0x21, 0xf9, 4, 0b0001_1100, 0, 0, 0, 0])).is_err(),
+            "disposal 7"
+        );
+        assert!(
+            decode_gif(&base(&[0x21, 0xf9, 5, 0, 0, 0, 0, 9, 0])).is_err(),
+            "gce len 5"
+        );
+        assert!(
+            decode_gif(&base(&[0x21, 0xf9, 4, 1, 0, 0, 7, 0])).is_err(),
+            "transparent idx"
+        );
+        // NETSCAPE2.0 forged across a short first block, and a
+        // duplicate looping extension, refuse.
+        let forged = [
+            0x21, 0xff, 5, b'N', b'E', b'T', b'S', b'C', 6, b'A', b'P', b'E', b'2', b'.', b'0', 3,
+            1, 0, 0, 0,
+        ];
+        assert!(decode_gif(&base(&forged)).is_err(), "forged netscape");
+        let mut dup = vec![0x21, 0xff, 11];
+        dup.extend_from_slice(b"NETSCAPE2.0");
+        dup.extend_from_slice(&[3, 1, 0, 0, 0]);
+        let mut dup2 = dup.clone();
+        dup2.extend_from_slice(&dup);
+        assert!(decode_gif(&base(&dup2)).is_err(), "dup loop ext");
+        assert_eq!(
+            decode_gif_animation(&base(&dup)).unwrap().loop_count,
+            Some(0)
+        );
     }
 }

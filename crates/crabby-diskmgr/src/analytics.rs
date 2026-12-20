@@ -80,13 +80,19 @@ impl DiskIo {
     }
 }
 pub fn parse_diskstats(text: &str) -> Vec<DiskIo> {
-    let mut out = Vec::new();
-    for line in text.lines() {
+    let mut out: Vec<DiskIo> = Vec::new();
+    for line in text.lines().take(8192) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 14 {
+        if !(14..=20).contains(&f.len())
+            || crate::canonical_u64(f[0]).is_none()
+            || crate::canonical_u64(f[1]).is_none()
+            || !crate::clean_device_name(f[2])
+            || out.iter().any(|d| d.name == f[2])
+            || f[3..].iter().any(|v| crate::canonical_u64(v).is_none())
+        {
             continue;
         }
-        let num = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let num = |i: usize| crate::canonical_u64(f[i]).unwrap_or(0);
         out.push(DiskIo {
             name: f[2].to_string(),
             reads: num(3),
@@ -122,7 +128,7 @@ pub struct DiskIoRate {
     pub avg_queue: f32,
 }
 fn rate(now: u64, prev: u64, dt: f64) -> f64 {
-    if now < prev || dt <= 0.0 {
+    if now < prev || !dt.is_finite() || dt <= 0.0 {
         0.0
     } else {
         (now - prev) as f64 / dt
@@ -191,6 +197,9 @@ impl IoTracker {
     }
 }
 pub fn human_rate(bps: f64) -> String {
+    if !bps.is_finite() {
+        return "unknown".into();
+    }
     const UNITS: [&str; 5] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
     let mut v = bps.max(0.0);
     let mut i = 0;
@@ -228,19 +237,42 @@ impl MountInfo {
 /// Parse mountinfo. Optional fields sit between mount options and
 /// the ` - ` separator; paths use octal escapes (`\040` = space).
 pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
-    let mut out = Vec::new();
-    for line in text.lines() {
+    let mut out: Vec<MountInfo> = Vec::new();
+    for line in text.lines().take(8192) {
         let Some((head, tail)) = line.split_once(" - ") else {
             continue;
         };
         let h: Vec<&str> = head.split_whitespace().collect();
         let t: Vec<&str> = tail.split_whitespace().collect();
-        if h.len() < 6 || t.len() < 3 {
+        let ids = (
+            h.first()
+                .and_then(|v| crate::canonical_u64(v))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0),
+            h.get(1)
+                .and_then(|v| crate::canonical_u64(v))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0),
+        );
+        let major_minor_ok = h.get(2).is_some_and(|mm| {
+            mm.split_once(':').is_some_and(|(a, b)| {
+                crate::canonical_u64(a).is_some() && crate::canonical_u64(b).is_some()
+            })
+        });
+        if h.len() < 6
+            || t.len() != 3
+            || ids.0.is_none()
+            || ids.1.is_none()
+            || !major_minor_ok
+            || out.iter().any(|m| Some(m.mount_id) == ids.0)
+            || !crate::unescape_mount_field(h[4]).starts_with('/')
+            || !crate::unescape_mount_field(h[3]).starts_with('/')
+        {
             continue;
         }
         out.push(MountInfo {
-            mount_id: h[0].parse().unwrap_or(0),
-            parent_id: h[1].parse().unwrap_or(0),
+            mount_id: ids.0.unwrap_or(0),
+            parent_id: ids.1.unwrap_or(0),
             major_minor: h[2].to_string(),
             root: crate::unescape_mount_field(h[3]),
             mount_point: crate::unescape_mount_field(h[4]),
@@ -484,5 +516,26 @@ mod tests {
         r.push(2.0);
         assert_eq!(r.values(), [3.0, 2.0]);
         assert_eq!(human_rate(1536.0), "1.5 KB/s");
+    }
+}
+
+#[cfg(test)]
+mod proof39_tests {
+    use super::*;
+    #[test]
+    fn proof39_diskstats_mountinfo_strict() {
+        let good = "8 0 sda 1 0 2 0 3 0 4 0 0 5 6\n";
+        assert_eq!(parse_diskstats(good).len(), 1);
+        assert!(parse_diskstats("8 0 sda 1 0 x 0 3 0 4 0 0 5 6\n").is_empty());
+        assert!(parse_diskstats(&format!("{good}{good}")).len() == 1);
+        assert!(parse_diskstats("8 0 ../evil 1 0 2 0 3 0 4 0 0 5 6\n").is_empty());
+        assert_eq!(human_rate(f64::NAN), "unknown");
+        assert_eq!(human_rate(f64::INFINITY), "unknown");
+        let mi = "36 25 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n";
+        assert_eq!(parse_mountinfo(mi).len(), 1);
+        assert!(parse_mountinfo(&format!("{mi}{mi}")).len() == 1);
+        assert!(parse_mountinfo("x 25 8:1 / / rw - ext4 /dev/sda1 rw\n").is_empty());
+        assert!(parse_mountinfo("36 25 bogus / / rw - ext4 /dev/sda1 rw\n").is_empty());
+        assert!(parse_mountinfo("36 25 8:1 / relative rw - ext4 /dev/sda1 rw\n").is_empty());
     }
 }

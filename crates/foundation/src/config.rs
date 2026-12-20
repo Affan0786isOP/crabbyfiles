@@ -330,7 +330,7 @@ impl Config {
         let mut sealed_tables: HashSet<Vec<String>> = HashSet::new();
         for (line_no, raw_line) in &logical {
             let line_no = *line_no;
-            let line = raw_line.trim().to_string();
+            let line = trim_toml(raw_line).to_string();
             if line.is_empty() {
                 continue;
             }
@@ -338,10 +338,10 @@ impl Config {
                 let Some(inner) = rest.strip_suffix(']') else {
                     return Err(err(line_no, "unterminated section header"));
                 };
-                if inner.trim_start().starts_with('[') {
+                if inner.trim_start_matches([' ', '\t']).starts_with('[') {
                     return Err(err(line_no, "arrays of tables are not supported"));
                 }
-                current_path = parse_key_path(inner.trim())
+                current_path = parse_key_path(trim_toml(inner))
                     .ok_or_else(|| err(line_no, "invalid section name"))?;
                 if explicit_sections.contains(&current_path)
                     || dotted_tables.contains(&current_path)
@@ -361,8 +361,8 @@ impl Config {
             let Some(eq) = find_unquoted(&line, '=') else {
                 return Err(err(line_no, "expected `key = value`"));
             };
-            let key_part = line[..eq].trim();
-            let value_part = line[eq + 1..].trim();
+            let key_part = trim_toml(&line[..eq]);
+            let value_part = trim_toml(&line[eq + 1..]);
             let keys = parse_key_path(key_part).ok_or_else(|| err(line_no, "invalid key"))?;
             if value_part.is_empty() {
                 return Err(err(line_no, "missing value"));
@@ -744,6 +744,13 @@ fn format_value_depth(value: &Value, depth: usize) -> String {
     }
 }
 
+/// TOML whitespace is space/tab only (newline joins multi-line
+/// values); Unicode spaces (NBSP, FF, VT, NEL...) must not
+/// silently separate tokens in a settings file.
+fn trim_toml(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
 fn err(line: usize, message: &str) -> ConfigError {
     ConfigError {
         line,
@@ -855,7 +862,7 @@ fn parse_key_path(text: &str) -> Option<Vec<String>> {
     let mut keys = Vec::new();
     for part in &parts {
         let part = part.as_str();
-        let part = part.trim();
+        let part = trim_toml(part);
         if part.is_empty() {
             return None;
         }
@@ -885,6 +892,12 @@ fn parse_key_path(text: &str) -> Option<Vec<String>> {
         } else {
             return None;
         }
+    }
+    // Empty quoted keys (""/'') parse in TOML but are
+    // unreachable via get/set/remove and ambiguous in
+    // flatten's dotted form; refuse them in this subset.
+    if keys.iter().any(|k| k.is_empty()) {
+        return None;
     }
     Some(keys)
 }
@@ -939,7 +952,9 @@ struct ValueParser {
 
 impl ValueParser {
     fn skip_ws(&mut self) {
-        while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+        while self.pos < self.chars.len()
+            && matches!(self.chars[self.pos], ' ' | '\t' | '\r' | '\n')
+        {
             self.pos += 1;
         }
     }
@@ -1113,7 +1128,7 @@ impl ValueParser {
             }
             let key_text: String = self.chars[start..self.pos].iter().collect();
             self.pos += 1; // =
-            let keys = parse_key_path(key_text.trim())
+            let keys = parse_key_path(trim_toml(&key_text))
                 .ok_or_else(|| err(self.line, "invalid key in inline table"))?;
             let value = self.parse_value()?;
             // Insert with duplicate/conflict detection.
@@ -1176,7 +1191,7 @@ impl ValueParser {
     fn parse_scalar(&mut self) -> Result<Value, ConfigError> {
         let start = self.pos;
         while let Some(c) = self.peek() {
-            if c == ',' || c == ']' || c == '}' || c.is_whitespace() {
+            if c == ',' || c == ']' || c == '}' || matches!(c, ' ' | '\t' | '\r' | '\n') {
                 break;
             }
             self.pos += 1;
@@ -1250,8 +1265,23 @@ impl ValueParser {
                 if digits.is_empty() {
                     break;
                 }
-                if let Ok(i) = i64::from_str_radix(digits, radix) {
-                    return Ok(Value::Integer(sign.saturating_mul(i)));
+                // Magnitude in u64 so -0x8000...0 (i64::MIN,
+                // whose magnitude has no i64 spelling) parses;
+                // anything past the signed range still refuses.
+                if let Ok(mag) = u64::from_str_radix(digits, radix) {
+                    let limit = if sign < 0 {
+                        (i64::MAX as u64) + 1
+                    } else {
+                        i64::MAX as u64
+                    };
+                    if mag <= limit {
+                        let value = if sign < 0 {
+                            (mag as i128 * -1) as i64
+                        } else {
+                            mag as i64
+                        };
+                        return Ok(Value::Integer(value));
+                    }
                 }
                 return Err(err(
                     self.line,
@@ -1483,5 +1513,53 @@ mod tests {
         let c = Config::parse("s = \"\\U0001F600\\e\\b\\f\"\n").unwrap();
         assert_eq!(c.get_string("s"), Some("\u{1F600}\u{1b}\u{8}\u{c}"));
         assert_eq!(Config::parse("n = 3\n").unwrap().get_float("n"), Some(3.0));
+    }
+
+    #[test]
+    fn proof35_radix_min_toml_whitespace_and_empty_keys() {
+        assert_eq!(
+            Config::parse("x = -0x8000000000000000")
+                .unwrap()
+                .get_int("x"),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            Config::parse("x = -0o1000000000000000000000")
+                .unwrap()
+                .get_int("x"),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            Config::parse(&format!("x = -0b1{}", "0".repeat(63)))
+                .unwrap()
+                .get_int("x"),
+            Some(i64::MIN)
+        );
+        assert!(Config::parse("x = 0x8000000000000000").is_err());
+        assert!(Config::parse("x = -0x8000000000000001").is_err());
+        // TOML whitespace is space/tab (newline in arrays) only:
+        // NBSP/FF/VT/NEL must not silently separate tokens.
+        for bad in [
+            "x\u{a0}= 1",
+            "\u{a0}x = 1",
+            "x =\u{c}1",
+            "x = [1,\u{b}2]",
+            "x = 1\u{85}",
+            "[a\u{a0}]\nx = 1",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(Config::parse("x\t=\t[1,\n2]").is_ok());
+        // Empty quoted keys are unreachable via get/set/remove
+        // and ambiguous in flatten; refuse them at parse.
+        for bad in [
+            "\"\" = 1",
+            "a.\"\" = 1",
+            "'' = 1",
+            "[\"\"]\nx = 1",
+            "x = {\"\" = 1}",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 }

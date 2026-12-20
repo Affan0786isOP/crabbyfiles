@@ -803,6 +803,16 @@ pub fn translate_linux(req: LinuxRequest) -> Result<CommonRequest, KernelError> 
             if flags & !linux_flags::KNOWN != 0 {
                 return Err(KernelError::InvalidArgument);
             }
+            // Append/truncate semantics this subset cannot
+            // honour in the requested mode are refused, never
+            // silently dropped (O_APPEND on a read mode) or
+            // widened into a mutation (O_TRUNC on O_RDONLY).
+            if flags & linux_flags::O_APPEND != 0 && flags & 0b11 != linux_flags::O_WRONLY {
+                return Err(KernelError::InvalidArgument);
+            }
+            if flags & linux_flags::O_TRUNC != 0 && flags & 0b11 == linux_flags::O_RDONLY {
+                return Err(KernelError::InvalidArgument);
+            }
             let access = match flags & 0b11 {
                 linux_flags::O_RDONLY => AccessMode::Read,
                 linux_flags::O_WRONLY => {
@@ -1284,6 +1294,13 @@ impl PersonalityKernel {
         owner: Personality,
         shared: bool,
     ) -> Result<KernelObjectId, KernelError> {
+        // Process objects are born with a binding (register_process
+        // / spawn): a bare one carries the sentinel owner pid 0,
+        // no live process behind it, yet WAIT/QUERY would treat
+        // it as a child that can exit and be reaped.
+        if kind == ObjectKind::Process {
+            return Err(KernelError::InvalidArgument);
+        }
         self.check_no_duplicate_name(name, None)?;
         let id = self.alloc_object(Object {
             id: 0,
@@ -1349,6 +1366,9 @@ impl PersonalityKernel {
         owner: Personality,
         shared: bool,
     ) -> Result<KernelObjectId, KernelError> {
+        if kind == ObjectKind::Process {
+            return Err(KernelError::InvalidArgument);
+        }
         let dir = self.object(directory.0).ok_or(KernelError::NotFound)?;
         if dir.kind != ObjectKind::Directory {
             return Err(KernelError::WrongKind);
@@ -1471,6 +1491,23 @@ impl PersonalityKernel {
         let obj = self.object(object.0).ok_or(KernelError::NotFound)?;
         if obj.owner != binding.personality && !obj.shared {
             return Err(KernelError::AccessDenied);
+        }
+        // Rights must fit the object kind: WAIT on a file or
+        // SPAWN on anything but a directory mints a token no
+        // dispatch can honour -- false-ready authority.
+        let allowed = match obj.kind {
+            ObjectKind::Directory => Rights(
+                Rights::READ.0
+                    | Rights::WRITE.0
+                    | Rights::CREATE.0
+                    | Rights::SPAWN.0
+                    | Rights::QUERY.0,
+            ),
+            ObjectKind::File => Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::QUERY.0),
+            ObjectKind::Process => Rights(Rights::WAIT.0 | Rights::QUERY.0),
+        };
+        if !rights.is_subset_of(allowed) {
+            return Err(KernelError::InvalidArgument);
         }
         self.install_grant(binding, object.0, rights, None)
     }
@@ -2191,6 +2228,12 @@ impl PersonalityKernel {
                 create_exclusive,
                 truncate,
             } => {
+                // Exclusive is a creation disposition; without
+                // create it must not quietly open the existing
+                // file the caller demanded not exist.
+                if create_exclusive && !create {
+                    return Err(KernelError::InvalidArgument);
+                }
                 let grant = self.require_token(binding, token)?;
                 let dir = self.object(grant.object).ok_or(KernelError::NotFound)?;
                 if dir.kind != ObjectKind::Directory {
@@ -4537,5 +4580,122 @@ mod proof12_tests {
                 .is_ok(),
             "re-open handed back a dead deduped grant"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof30b_tests {
+    extern crate std;
+    use super::*;
+
+    const LINUX: ProcessBinding = ProcessBinding::new(10, Personality::Linux);
+    const DIR_RIGHTS: Rights =
+        Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::CREATE.0 | Rights::SPAWN.0);
+
+    fn setup() -> (PersonalityKernel, CapabilityToken, KernelObjectId) {
+        let mut kernel = PersonalityKernel::new(0x1234_5678_9abc_def0);
+        kernel.register_process(LINUX).unwrap();
+        let root = kernel
+            .register_object(ObjectKind::Directory, None, Personality::Native, true)
+            .unwrap();
+        let dir = kernel.mint_capability(LINUX, root, DIR_RIGHTS).unwrap();
+        (kernel, dir, root)
+    }
+
+    #[test]
+    fn proof30b_linux_append_trunc_mode_mismatch_refused() {
+        for flags in [
+            linux_flags::O_RDONLY | linux_flags::O_APPEND,
+            linux_flags::O_RDWR | linux_flags::O_APPEND,
+            linux_flags::O_RDONLY | linux_flags::O_TRUNC,
+        ] {
+            assert!(
+                translate_linux(LinuxRequest::Open {
+                    path: b"f.txt",
+                    flags
+                })
+                .is_err(),
+                "flags {flags:#o} translated with append/trunc silently dropped or widened"
+            );
+        }
+        assert!(matches!(
+            translate_linux(LinuxRequest::Open {
+                path: b"f.txt",
+                flags: linux_flags::O_WRONLY | linux_flags::O_APPEND,
+            }),
+            Ok(CommonRequest::Open {
+                access: AccessMode::Append,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn proof30b_open_exclusive_without_create_refused() {
+        let (mut kernel, dir, _root) = setup();
+        let mut sink = NullAuditSink;
+        let create = translate_linux(LinuxRequest::Open {
+            path: b"f.txt",
+            flags: linux_flags::O_RDWR | linux_flags::O_CREAT,
+        })
+        .unwrap();
+        kernel
+            .dispatch(LINUX, Some(dir), create, &mut sink)
+            .unwrap();
+        let forged = CommonRequest::Open {
+            name: normalize_posix_path(b"f.txt").unwrap(),
+            access: AccessMode::ReadWrite,
+            create: false,
+            create_exclusive: true,
+            truncate: false,
+        };
+        assert_eq!(
+            kernel.dispatch(LINUX, Some(dir), forged, &mut sink).err(),
+            Some(KernelError::InvalidArgument),
+            "exclusive-without-create opened the existing file"
+        );
+    }
+
+    #[test]
+    fn proof30b_register_bare_process_object_refused() {
+        let (mut kernel, _dir, root) = setup();
+        assert!(
+            kernel
+                .register_object(ObjectKind::Process, None, Personality::Linux, false)
+                .is_err(),
+            "bare process object registered with sentinel owner pid"
+        );
+        assert!(
+            kernel
+                .register_object_in(root, ObjectKind::Process, None, Personality::Linux, false)
+                .is_err(),
+            "bare process object registered in a directory"
+        );
+    }
+
+    #[test]
+    fn proof30b_mint_rights_must_fit_object_kind() {
+        let (mut kernel, _dir, root) = setup();
+        let file = kernel
+            .register_object(
+                ObjectKind::File,
+                Some(normalize_posix_path(b"f.txt").unwrap()),
+                Personality::Linux,
+                false,
+            )
+            .unwrap();
+        assert!(
+            kernel.mint_capability(LINUX, file, Rights::WAIT).is_err(),
+            "WAIT minted on a file"
+        );
+        assert!(
+            kernel.mint_capability(LINUX, file, Rights::SPAWN).is_err(),
+            "SPAWN minted on a file"
+        );
+        assert!(
+            kernel.mint_capability(LINUX, root, Rights::WAIT).is_err(),
+            "WAIT minted on a directory"
+        );
+        assert!(kernel.mint_capability(LINUX, file, Rights::READ).is_ok());
     }
 }

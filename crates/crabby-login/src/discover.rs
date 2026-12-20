@@ -176,7 +176,9 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         if users.len() >= MAX_PASSWD_USERS {
             break;
         }
-        let line = line.trim();
+        // No trimming: a leading/trailing space is not passwd
+        // shape, and trimming would mint a second spelling of
+        // an identity (or shell) the file did not declare.
         if line.is_empty() || line.starts_with('#') || line.chars().count() > MAX_LINE_CHARS {
             continue;
         }
@@ -199,6 +201,19 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         let Ok(uid) = f[2].parse::<u32>() else {
             continue;
         };
+        // Gid gets the same canonical treatment as uid, and
+        // home must be a clean absolute path even though it is
+        // not retained: a relative/empty home is not a login
+        // account shape a greeter should offer.
+        if f[3].is_empty()
+            || !f[3].bytes().all(|b| b.is_ascii_digit())
+            || (f[3].len() > 1 && f[3].starts_with('0'))
+            || f[3].parse::<u32>().is_err()
+            || !f[5].starts_with('/')
+            || f[5].chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            continue;
+        }
         let shell = f[6];
         if !is_valid_username(username)
             || !(UID_MIN..UID_MAX).contains(&uid)
@@ -744,6 +759,25 @@ leadzero:x:01003:1003:Lead:/home/lead:/bin/bash
         let users = parse_passwd(content);
         let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
         assert_eq!(names, ["alice"]);
+    }
+}
+
+#[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_passwd_gid_home_and_no_trim() {
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash
+badgid:x:1001:banana:Bad:/home/bad:/bin/bash
+leadgid:x:1002:01002:Lead:/home/lead:/bin/bash
+relhome:x:1003:1003:Rel:relative/home:/bin/bash
+emptyhome:x:1004:1004:Empty::/bin/bash
+ leadspace:x:1005:1005:Lead:/home/lead:/bin/bash
+trailspace:x:1006:1006:Trail:/home/trail:/bin/bash \n";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(names, ["good"]);
     }
 }
 

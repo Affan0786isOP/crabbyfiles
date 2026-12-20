@@ -95,16 +95,25 @@ impl FocusSchedule {
                 || matches!(
                     c,
                     '\u{00ad}'
+                        | '\u{034f}'
                         | '\u{061c}'
-                        | '\u{180e}'
+                        | '\u{115f}'..='\u{1160}'
+                        | '\u{17b4}'..='\u{17b5}'
+                        | '\u{180b}'..='\u{180f}'
                         | '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2028}'..='\u{202e}'
                         | '\u{2060}'..='\u{206f}'
+                        | '\u{2800}'
+                        | '\u{3164}'
                         | '\u{fe00}'..='\u{fe0f}'
                         | '\u{feff}'
+                        | '\u{ffa0}'
                         | '\u{fff9}'..='\u{fffb}'
-                        | '\u{e0001}'
-                        | '\u{e0020}'..='\u{e007f}'
+                        | '\u{fffc}'
+                        | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{1d173}'..='\u{1d17a}'
+                        | '\u{e0000}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}'
                 )
         }) {
             return Err("schedule name contains control/format characters".into());
@@ -295,9 +304,12 @@ pub fn weekday_minute_from_unix(unix_secs: i64, offset_min: i32) -> (u8, u16) {
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape).
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     let s = s.trim();
+    // Sign is required (`date +%z` always emits one); an
+    // unsigned value is a foreign/truncated spelling, and
+    // guessing + could shift quiet hours by hours.
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1, r),
-        None => (1, s.strip_prefix('+').unwrap_or(s)),
+        None => (1, s.strip_prefix('+')?),
     };
     if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -707,5 +719,19 @@ mod tests {
         let mut set = ScheduleSet::new();
         set.add(FocusSchedule::work_focus()).unwrap();
         assert!(set.add(padded).is_err());
+    }
+
+    #[test]
+    fn proof35_offset_requires_sign_and_schedule_name_fillers() {
+        assert_eq!(parse_offset_hhmm("+0530"), Some(330));
+        assert_eq!(parse_offset_hhmm("-0500\n"), Some(-300));
+        assert_eq!(parse_offset_hhmm("0530"), None);
+        assert_eq!(parse_offset_hhmm("++0530"), None);
+        for c in ['\u{034f}', '\u{115f}', '\u{3164}', '\u{ffa0}', '\u{2800}'] {
+            assert!(
+                FocusSchedule::new(format!("Ni{c}ght"), FocusMode::Focus, 1, 60, 120).is_err(),
+                "{c:?}"
+            );
+        }
     }
 }

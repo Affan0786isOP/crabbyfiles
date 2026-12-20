@@ -1515,31 +1515,39 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
 }
 
 fn backup_jobs_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("CRABBY_BACKUP_JOBS") {
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
-        }
+    backup_jobs_path_from(
+        std::env::var_os("CRABBY_BACKUP_JOBS"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("APPDATA"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// Absolute bases only (proof36): a relative env/XDG/HOME
+/// value resolves against the security app's cwd, letting a
+/// planted `backup-jobs.txt` report scheduled backups that
+/// do not exist. Same discipline as firewall/lock paths.
+fn backup_jobs_path_from(
+    env: Option<std::ffi::OsString>,
+    xdg: Option<std::ffi::OsString>,
+    appdata: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let abs = |v: Option<std::ffi::OsString>| {
+        v.filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    if let Some(p) = abs(env) {
+        return Some(p);
     }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("crabby").join("backup-jobs.txt"));
-        }
+    if let Some(x) = abs(xdg) {
+        return Some(x.join("crabby").join("backup-jobs.txt"));
     }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        if !appdata.is_empty() {
-            return Some(
-                PathBuf::from(appdata)
-                    .join("Crabby")
-                    .join("backup-jobs.txt"),
-            );
-        }
+    if let Some(a) = abs(appdata) {
+        return Some(a.join("Crabby").join("backup-jobs.txt"));
     }
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
-        PathBuf::from(h)
-            .join(".config")
-            .join("crabby")
-            .join("backup-jobs.txt")
-    })
+    abs(home).map(|h| h.join(".config").join("crabby").join("backup-jobs.txt"))
 }
 
 fn probe_backup() -> Check {
@@ -3045,9 +3053,8 @@ impl QuarantineStore {
                     i + 1
                 ));
             }
-            let id: u64 = f[0]
-                .parse()
-                .map_err(|_| format!("line {}: bad id", i + 1))?;
+            let id: u64 =
+                parse_u64_canonical(f[0]).ok_or_else(|| format!("line {}: bad id", i + 1))?;
             if id == 0 || id == u64::MAX {
                 return Err(format!("line {}: bad id", i + 1));
             }
@@ -3060,15 +3067,22 @@ impl QuarantineStore {
             if !seen_ids.insert(id) {
                 return Err(format!("line {}: duplicate quarantine id {id}", i + 1));
             }
-            if f[4].len() != 64 || !f[4].bytes().all(|b| b.is_ascii_hexdigit()) {
+            if f[4].len() != 64
+                || !f[4]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
                 return Err(format!("line {}: sha256 is not 64 hex digits", i + 1));
             }
-            let original_path = PathBuf::from(unesc(f[5]));
+            let original_path = PathBuf::from(
+                unesc(f[5]).ok_or_else(|| format!("line {}: bad path escape", i + 1))?,
+            );
             if !original_path.is_absolute() {
                 return Err(format!("line {}: original path is not absolute", i + 1));
             }
             let stored_path = {
-                let s = unesc(f[6]);
+                let s =
+                    unesc(f[6]).ok_or_else(|| format!("line {}: bad stored-path escape", i + 1))?;
                 (!s.is_empty()).then(|| PathBuf::from(s))
             };
             // State/path consistency: held bytes belong to Held
@@ -3092,16 +3106,17 @@ impl QuarantineStore {
             store.entries.push(QuarantineEntry {
                 id,
                 state,
-                quarantined_unix: f[2]
-                    .parse()
-                    .map_err(|_| format!("line {}: bad quarantined time", i + 1))?,
-                size: f[3]
-                    .parse()
-                    .map_err(|_| format!("line {}: bad size", i + 1))?,
-                sha256: f[4].to_ascii_lowercase(),
+                quarantined_unix: parse_u64_canonical(f[2])
+                    .ok_or_else(|| format!("line {}: bad quarantined time", i + 1))?,
+                size: parse_u64_canonical(f[3])
+                    .ok_or_else(|| format!("line {}: bad size", i + 1))?,
+                sha256: f[4].to_string(),
                 original_path,
                 stored_path,
-                reason: sanitize_display(&unesc(f[7]), 512),
+                reason: sanitize_display(
+                    &unesc(f[7]).ok_or_else(|| format!("line {}: bad reason escape", i + 1))?,
+                    512,
+                ),
             });
         }
         Ok(store)
@@ -3114,7 +3129,13 @@ fn esc(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
 }
-fn unesc(s: &str) -> String {
+/// Strict inverse of [`esc`]: only `\\`/`\t`/`\n`/`\r`
+/// decode. A foreign escape (`\q`, trailing backslash) is
+/// not a line this writer produced; loose decoding rewrote
+/// quarantine path identity (`/tmp/\qx` -> `/tmp/qx`, the
+/// path restore/delete then acts on) and let an audit line
+/// verify its hash over text never recorded (proof36).
+fn unesc(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -3123,14 +3144,32 @@ fn unesc(s: &str) -> String {
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+                Some('\\') => out.push('\\'),
+                _ => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
+}
+
+/// Writer-canonical unsigned: digits only, no sign, no
+/// leading zeros (`001`/`+1` are not lines this writer
+/// emitted, and audit hashes verify over the value, so
+/// non-canonical spellings must not slip through parse).
+fn parse_u64_canonical(s: &str) -> Option<u64> {
+    if s.is_empty()
+        || s.len() > 20
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+fn parse_i64_nonneg_canonical(s: &str) -> Option<i64> {
+    parse_u64_canonical(s).and_then(|v| i64::try_from(v).ok())
 }
 
 // ------------------------------------------------------------------ privacy toggles
@@ -3491,10 +3530,8 @@ impl AgentPolicy {
             if let Some(base) = id.strip_suffix(".expires") {
                 let scope =
                     AgentScope::from_id(base).ok_or_else(|| "unknown agent scope".to_string())?;
-                let expiry: i64 = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| "bad expiry value".to_string())?;
+                let expiry: i64 = parse_i64_nonneg_canonical(v.trim())
+                    .ok_or_else(|| "bad expiry value".to_string())?;
                 expiries.push((scope, expiry));
                 continue;
             }
@@ -3843,17 +3880,14 @@ impl AuditLog {
                 return Err(format!("audit line {}: bad hash", i + 1));
             }
             log.entries.push(AuditEntry {
-                seq: f[0]
-                    .parse()
-                    .map_err(|_| format!("line {}: bad seq", i + 1))?,
-                unix: f[1]
-                    .parse()
-                    .map_err(|_| format!("line {}: bad unix time", i + 1))?,
-                actor: unesc(f[2]),
-                action: unesc(f[3]),
-                target: unesc(f[4]),
+                seq: parse_u64_canonical(f[0]).ok_or_else(|| format!("line {}: bad seq", i + 1))?,
+                unix: parse_u64_canonical(f[1])
+                    .ok_or_else(|| format!("line {}: bad unix time", i + 1))?,
+                actor: unesc(f[2]).ok_or_else(|| format!("line {}: bad actor escape", i + 1))?,
+                action: unesc(f[3]).ok_or_else(|| format!("line {}: bad action escape", i + 1))?,
+                target: unesc(f[4]).ok_or_else(|| format!("line {}: bad target escape", i + 1))?,
                 decision: f[5].to_string(),
-                detail: unesc(f[6]),
+                detail: unesc(f[6]).ok_or_else(|| format!("line {}: bad detail escape", i + 1))?,
                 prev_hash: f[7].to_string(),
                 hash: f[8].to_string(),
             });
@@ -5704,6 +5738,45 @@ mod hostile_tests {
         assert_eq!(store.verify_held().tampered, vec![1]);
         assert!(store.restore(1).is_err());
         assert!(store.delete(1).is_err());
+    }
+
+    #[test]
+    fn proof36_security_stores_strict_escapes_and_canonical_numbers() {
+        // Foreign escape in audit actor decodes to the hashed text
+        // under loose unesc, so the chain verifies over a line the
+        // writer never emitted.
+        let mut log = AuditLog::new();
+        log.append("actor", "act", "target", &Decision::Allow, "ok");
+        let good = log.serialize();
+        assert!(AuditLog::parse(&good.replace("actor", r"act\or")).is_err());
+        assert!(AuditLog::parse(&good.replacen("\n1\t", "\n001\t", 1)).is_err());
+        // Quarantine path identity must not be rewritten by \q.
+        let sha = "a".repeat(64);
+        let row = |id: &str, t: &str, size: &str, sha: &str, orig: &str| {
+            format!(
+                "# crabby-security quarantine v1\n{id}\tHeld\t{t}\t{size}\t{sha}\t{orig}\t\ttest\n"
+            )
+        };
+        assert!(QuarantineStore::parse(&row("1", "1", "3", &sha, r"/tmp/\qx")).is_err());
+        assert!(QuarantineStore::parse(&row("001", "1", "3", &sha, "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("+1", "1", "3", &sha, "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("1", "-1", "3", &sha, "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("1", "1", "003", &sha, "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("1", "1", "3", &"A".repeat(64), "/tmp/x")).is_err());
+        assert!(QuarantineStore::parse(&row("1", "1", "3", &sha, "/tmp/x")).is_ok());
+        // Relative backup-jobs bases must not resolve in cwd.
+        let rel = |v: &str| Some(std::ffi::OsString::from(v));
+        assert_eq!(
+            backup_jobs_path_from(rel("jobs.txt"), rel("cfg"), rel("app"), rel("home")),
+            None
+        );
+        assert!(backup_jobs_path_from(rel("/x/jobs.txt"), None, None, None).is_some());
+        // Agent-policy expiry is writer-canonical too.
+        let scope = AgentScope::ALL.iter().find(|s| s.delegable()).unwrap();
+        for exp in ["+9999999999", "09999999999", "-1"] {
+            let text = format!("{0}=1\n{0}.expires={exp}\n", scope.id());
+            assert!(AgentPolicy::parse_serialized(&text).is_err(), "{exp}");
+        }
     }
 
     #[test]

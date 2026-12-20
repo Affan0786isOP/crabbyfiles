@@ -524,14 +524,24 @@ pub fn sanitize_text(s: &str, max: usize, allow_newlines: bool) -> String {
             // text past readers and filters (soft hyphen, word
             // joiner, invisible operators, language/tag chars).
             | '\u{00ad}'
+            | '\u{034f}'
             | '\u{061c}'
-            | '\u{180e}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200d}'
+            | '\u{2028}'..='\u{2029}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
             | '\u{fff9}'..='\u{fffb}'
-            | '\u{e0001}'
-            | '\u{e0020}'..='\u{e007f}' => None,
+            | '\u{fffc}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' => None,
             c => Some(c),
         })
         .collect();
@@ -2083,5 +2093,19 @@ mod tests {
             .unwrap();
         assert!(matches!(out.delivery, Delivery::Suppressed(_)));
         assert!(c.history().is_empty(), "keep_history=false means gone");
+    }
+
+    #[test]
+    fn proof35_sanitize_strips_invisible_fillers() {
+        for c in [
+            '\u{034f}', '\u{115f}', '\u{1160}', '\u{17b4}', '\u{17b5}', '\u{3164}', '\u{ffa0}',
+            '\u{2800}',
+        ] {
+            assert_eq!(
+                sanitize_text(&format!("ma{c}il"), 128, false),
+                "mail",
+                "{c:?}"
+            );
+        }
     }
 }

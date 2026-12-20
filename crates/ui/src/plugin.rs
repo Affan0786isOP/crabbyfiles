@@ -222,28 +222,98 @@ pub struct PluginManifest {
     pub commands: Vec<PluginCommand>,
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id.chars().all(|c| {
             c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.' || c == '_'
         })
         && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+        && !id.contains("..")
 }
 
 fn valid_version(v: &str) -> bool {
-    // MAJOR.MINOR.PATCH with optional -prerelease; numeric components.
-    let core = v.split('-').next().unwrap_or("");
+    // Canonical MAJOR.MINOR.PATCH with optional -prerelease:
+    // no leading zeros, bounded components, prerelease is
+    // dot-separated [0-9A-Za-z-] identifiers (numeric ones
+    // without leading zeros). Build metadata is not accepted.
+    let (core, prerelease) = match v.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (v, None),
+    };
+    let canonical_num = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 9
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && (p.len() == 1 || !p.starts_with('0'))
+    };
     let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    if parts.len() != 3 || !parts.iter().all(|p| canonical_num(p)) {
+        return false;
+    }
+    match prerelease {
+        None => true,
+        Some(pre) => {
+            !pre.is_empty()
+                && pre.len() <= 64
+                && pre.split('.').all(|part| {
+                    !part.is_empty()
+                        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        && (!part.bytes().all(|b| b.is_ascii_digit()) || canonical_num(part))
+                })
+        }
+    }
 }
 
-fn parse_capability_list(config: &Config, path: &str) -> Result<Vec<Capability>> {
+/// Display text shown in the consent prompt / menus: bounded,
+/// non-blank, and free of format/bidi/control forgery.
+fn valid_display_text(s: &str, max_len: usize, multiline: bool) -> bool {
+    !s.trim().is_empty()
+        && s.len() <= max_len
+        && s.chars().all(|c| {
+            !crate::accessibility::is_format_char(c)
+                && (!c.is_control() || (multiline && (c == '\n' || c == '\t')))
+        })
+}
+
+fn valid_shortcut(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('+')
+        && !s.ends_with('+')
+        && !s.contains("++")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '_'))
+}
+
+/// Entry wasm: a plain relative `.wasm` path inside the plugin
+/// directory, spelled the same on every OS (no backslash or
+/// drive/absolute forms that only escape on Windows).
+fn valid_entry(entry: &str) -> bool {
+    !entry.is_empty()
+        && entry.len() <= 256
+        && entry.ends_with(".wasm")
+        && !entry.contains('\\')
+        && !entry.contains(':')
+        && !entry
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || crate::accessibility::is_format_char(c))
+        && entry
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && !entry
+            .split('/')
+            .next()
+            .is_some_and(|first| first.len() == 2 && first.ends_with(':'))
+}
+
+fn parse_capability_items(
+    items: Option<&[foundation::config::Value]>,
+    path: &str,
+) -> Result<Vec<Capability>> {
     let mut caps = Vec::new();
-    if let Some(items) = config.get_array(path) {
+    if let Some(items) = items {
         for item in items {
             let Some(name) = item.as_str() else {
                 return Err(PluginError::InvalidManifest(format!(
@@ -259,6 +329,20 @@ fn parse_capability_list(config: &Config, path: &str) -> Result<Vec<Capability>>
         }
     }
     Ok(caps)
+}
+
+fn parse_capability_list(config: &Config, path: &str) -> Result<Vec<Capability>> {
+    // Present but not an array is an error, never silently
+    // "no capabilities required".
+    match config.get(path) {
+        None => Ok(Vec::new()),
+        Some(value) => match value.as_array() {
+            Some(items) => parse_capability_items(Some(items), path),
+            None => Err(PluginError::InvalidManifest(format!(
+                "{path} must be an array of strings"
+            ))),
+        },
+    }
 }
 
 impl PluginManifest {
@@ -285,9 +369,52 @@ impl PluginManifest {
         }
         let permissions =
             PermissionSet::from_caps(parse_capability_list(&config, "plugin.permissions")?);
+        let name = required("plugin.name")?;
+        if !valid_display_text(&name, 128, false) {
+            return Err(PluginError::InvalidManifest("invalid plugin name".into()));
+        }
+        // Optional fields, when present, must be strings: a
+        // wrong-typed value is not silently dropped.
+        let optional = |path: &str| -> Result<Option<String>> {
+            match config.get(path) {
+                None => Ok(None),
+                Some(value) => value.as_str().map(|s| Some(s.to_string())).ok_or_else(|| {
+                    PluginError::InvalidManifest(format!("{path} must be a string"))
+                }),
+            }
+        };
+        let author = optional("plugin.author")?;
+        if author
+            .as_deref()
+            .is_some_and(|s| !valid_display_text(s, 128, false))
+        {
+            return Err(PluginError::InvalidManifest("invalid plugin author".into()));
+        }
+        let description = optional("plugin.description")?;
+        if description
+            .as_deref()
+            .is_some_and(|s| !valid_display_text(s, 1024, true))
+        {
+            return Err(PluginError::InvalidManifest(
+                "invalid plugin description".into(),
+            ));
+        }
+        let entry = optional("plugin.entry")?;
+        if entry.as_deref().is_some_and(|s| !valid_entry(s)) {
+            return Err(PluginError::InvalidManifest(format!(
+                "invalid plugin entry: {}",
+                entry.as_deref().unwrap_or_default()
+            )));
+        }
 
         let mut commands = Vec::new();
-        if let Some(table) = config.get("command").and_then(|v| v.as_table()) {
+        let mut export_names: Vec<String> = Vec::new();
+        if let Some(command_value) = config.get("command") {
+            let Some(table) = command_value.as_table() else {
+                return Err(PluginError::InvalidManifest(
+                    "command must be a table".into(),
+                ));
+            };
             // BTreeMap: commands come out sorted by id, deterministically.
             for (command_id, value) in table {
                 if !valid_id(command_id) {
@@ -307,12 +434,55 @@ impl PluginManifest {
                         PluginError::InvalidManifest(format!("command.{command_id} missing title"))
                     })?
                     .to_string();
-                let shortcut = fields
-                    .get("shortcut")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let requires =
-                    parse_capability_list(&config, &format!("command.{command_id}.requires"))?;
+                if !valid_display_text(&title, 128, false) {
+                    return Err(PluginError::InvalidManifest(format!(
+                        "command.{command_id} invalid title"
+                    )));
+                }
+                let shortcut = match fields.get("shortcut") {
+                    None => None,
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .filter(|s| valid_shortcut(s))
+                            .ok_or_else(|| {
+                                PluginError::InvalidManifest(format!(
+                                    "command.{command_id} invalid shortcut"
+                                ))
+                            })?
+                            .to_string(),
+                    ),
+                };
+                // Read requires from the command's own table: a
+                // dotted command id would miss (or cross-read)
+                // through a dotted config path.
+                let requires = match fields.get("requires") {
+                    None => Vec::new(),
+                    Some(value) => match value.as_array() {
+                        Some(items) => parse_capability_items(
+                            Some(items),
+                            &format!("command.{command_id}.requires"),
+                        )?,
+                        None => {
+                            return Err(PluginError::InvalidManifest(format!(
+                                "command.{command_id}.requires must be an array of strings"
+                            )))
+                        }
+                    },
+                };
+                // Command ids that map to the same wasm export
+                // (`a-b` / `a_b` / `a.b`) would dispatch
+                // ambiguously under different requirements.
+                let export_name: String = command_id
+                    .chars()
+                    .map(|c| if c == '-' || c == '.' { '_' } else { c })
+                    .collect();
+                if export_names.contains(&export_name) {
+                    return Err(PluginError::InvalidManifest(format!(
+                        "command.{command_id} collides on wasm export command_{export_name}"
+                    )));
+                }
+                export_names.push(export_name);
                 for cap in &requires {
                     if !permissions.allows(*cap) {
                         return Err(PluginError::InvalidManifest(format!(
@@ -332,11 +502,11 @@ impl PluginManifest {
 
         Ok(PluginManifest {
             id,
-            name: required("plugin.name")?,
+            name,
             version,
-            author: config.get_string("plugin.author").map(str::to_string),
-            description: config.get_string("plugin.description").map(str::to_string),
-            entry: config.get_string("plugin.entry").map(str::to_string),
+            author,
+            description,
+            entry,
             permissions,
             commands,
         })
@@ -709,5 +879,88 @@ requires = ["ui.notify"]
         let result = runtime.invoke("c", vec![], &mut host, |_| Ok(PluginAction::ReadClipboard));
         assert!(matches!(result, Err(PluginError::PermissionDenied { .. })));
         assert!(host.actions.is_empty());
+    }
+
+    #[test]
+    fn proof43_manifest_strict_types_and_display_text() {
+        let base = "[plugin]\nid=\"x\"\nname=\"X\"\nversion=\"1.0.0\"\n";
+        // A non-array capability list must not silently become
+        // "no requirements" (false-ready command dispatch).
+        assert!(PluginManifest::parse(&format!(
+            "{base}permissions=[\"fs.read\"]\n[command.c]\ntitle=\"C\"\nrequires=\"fs.read\"\n"
+        ))
+        .is_err());
+        assert!(PluginManifest::parse(&format!("{base}permissions=\"fs.read\"\n")).is_err());
+        // Wrong-typed optional fields / command table are errors,
+        // not silently dropped.
+        assert!(PluginManifest::parse(&format!("{base}entry=42\n")).is_err());
+        assert!(PluginManifest::parse(&format!("{base}author=true\n")).is_err());
+        assert!(PluginManifest::parse(&format!("command=\"c\"\n{base}")).is_err());
+        assert!(
+            PluginManifest::parse(&format!("{base}[command.c]\ntitle=\"C\"\nshortcut=42\n"))
+                .is_err()
+        );
+        // Display forgery in the consent prompt / command title.
+        assert!(PluginManifest::parse(
+            "[plugin]\nid=\"x\"\nname=\"Safe\u{202e}evil\"\nversion=\"1.0.0\"\n"
+        )
+        .is_err());
+        assert!(
+            PluginManifest::parse(&format!("{base}[command.c]\ntitle=\"C\u{200b}opy\"\n")).is_err()
+        );
+        assert!(
+            PluginManifest::parse("[plugin]\nid=\"x\"\nname=\"   \"\nversion=\"1.0.0\"\n").is_err()
+        );
+        // Entry must be a plain in-directory .wasm path.
+        for entry in [
+            "../evil.wasm",
+            "..\\\\evil.wasm",
+            "/abs/evil.wasm",
+            "",
+            ".",
+            "plugin.txt",
+        ] {
+            assert!(
+                PluginManifest::parse(&format!("{base}entry=\"{entry}\"\n")).is_err(),
+                "entry {entry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof43_manifest_version_dotted_command_and_export_collision() {
+        for version in [
+            "01.0.0",
+            "1.0.0-",
+            "1.0.0-alpha..1",
+            "1.0.0-alpha_1",
+            "99999999999.0.0",
+        ] {
+            assert!(
+                PluginManifest::parse(&format!(
+                    "[plugin]\nid=\"x\"\nname=\"X\"\nversion=\"{version}\"\n"
+                ))
+                .is_err(),
+                "version {version}"
+            );
+        }
+        assert!(PluginManifest::parse(
+            "[plugin]\nid=\"x\"\nname=\"X\"\nversion=\"1.0.0-alpha.1\"\n"
+        )
+        .is_ok());
+        // A dotted command id's requires must be read from its own
+        // table, not via a dotted config path that misses it.
+        let m = PluginManifest::parse(
+            "[plugin]\nid=\"x\"\nname=\"X\"\nversion=\"1.0.0\"\npermissions=[\"fs.read\"]\n\
+             [command.\"a.b\"]\ntitle=\"AB\"\nrequires=[\"fs.read\"]\n",
+        )
+        .unwrap();
+        assert_eq!(m.command("a.b").unwrap().requires, vec![Capability::FsRead]);
+        // a-b and a_b map to the same wasm export: ambiguous dispatch.
+        assert!(PluginManifest::parse(
+            "[plugin]\nid=\"x\"\nname=\"X\"\nversion=\"1.0.0\"\n\
+             [command.a-b]\ntitle=\"A\"\n[command.a_b]\ntitle=\"B\"\n"
+        )
+        .is_err());
     }
 }

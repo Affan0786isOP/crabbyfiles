@@ -2081,19 +2081,52 @@ pub fn is_privileged() -> bool {
 }
 
 fn which(prog: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let cand = dir.join(prog);
-        if cand.is_file() {
-            return Some(cand);
-        }
+    // A bare program name only: a slash would let a caller
+    // (or a planted PATH entry) point the privileged
+    // firewall tool at an arbitrary path.
+    if prog.is_empty() || prog.contains('/') || prog.contains('\\') {
+        return None;
     }
-    // Firewall tools often live in sbin, which may not be on a user PATH.
-    for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
-        let cand = std::path::Path::new(dir).join(prog);
-        if cand.is_file() {
-            return Some(cand);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+    which_in(prog, &dirs).or_else(|| {
+        // Firewall tools often live in sbin, which may not be
+        // on a user PATH.
+        which_in(
+            prog,
+            &["/usr/sbin", "/sbin", "/usr/bin", "/bin"]
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>(),
+        )
+    })
+}
+
+/// First executable `prog` in `dirs`. Relative/empty PATH
+/// entries (which mean "current directory") are skipped: a
+/// planted `./nft` in the working directory must never be
+/// picked up as the system firewall tool. Non-executable
+/// files are skipped, not reported as found.
+fn which_in(prog: &str, dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    for dir in dirs {
+        if !dir.is_absolute() {
+            continue;
         }
+        let cand = dir.join(prog);
+        let Ok(meta) = std::fs::metadata(&cand) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return Some(cand);
     }
     None
 }
@@ -5465,5 +5498,32 @@ mod proof29_tests {
         }
         r.remote = Some("10.0.0.0/8".into());
         assert!(!r.warnings().iter().any(|w| w.contains("SSH")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof32_which_skips_relative_and_nonexecutable() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("crabby-fw-proof32-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let tool = base.join("nft");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        // Non-executable file is not "found".
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(which_in("nft", std::slice::from_ref(&base)), None);
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(which_in("nft", std::slice::from_ref(&base)), Some(tool));
+        // Relative/empty PATH entries mean cwd: never searched.
+        assert_eq!(
+            which_in(
+                "nft",
+                &[std::path::PathBuf::from("."), std::path::PathBuf::new()]
+            ),
+            None
+        );
+        assert_eq!(which("../nft"), None);
+        assert_eq!(which(""), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

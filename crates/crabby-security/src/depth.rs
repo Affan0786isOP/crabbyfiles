@@ -851,6 +851,80 @@ fn validate_privacy_text(state: &PersistedState, text: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// Exclusive save lock for [`PersistedState::save`]: a
+/// `create_new` `.save.lock` file held across the
+/// verify-then-rename sequence so two writers cannot
+/// interleave generations (each passing the prefix check
+/// against the same on-disk state, then renaming over each
+/// other). A pre-existing lock — live writer or crash
+/// leftover — refuses the save and is never stolen or
+/// removed by the refused writer; the error names the file
+/// so an operator can clear a proven-stale lock by hand.
+/// The holder removes its own lock on drop, success or not.
+struct SaveLock {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+}
+
+impl SaveLock {
+    fn acquire(dir: &Path) -> Result<Self, String> {
+        use std::io::Write;
+        let path = dir.join(".save.lock");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                let _ = writeln!(file, "pid {}", std::process::id());
+                #[cfg(unix)]
+                let identity = {
+                    use std::os::unix::fs::MetadataExt;
+                    file.metadata().ok().map(|m| (m.dev(), m.ino()))
+                };
+                Ok(Self {
+                    path,
+                    #[cfg(unix)]
+                    identity,
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+                "security state save lock {} already exists (another writer, or a stale lock from a crashed save); refusing to overwrite state until it is cleared",
+                path.display()
+            )),
+            Err(e) => Err(format!(
+                "cannot create security state save lock {}: {e}",
+                path.display()
+            )),
+        }
+    }
+}
+
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        // Remove only the lock we created: if an operator
+        // cleared it and another writer acquired its own at
+        // the same path, deleting by path would strip that
+        // writer's exclusion mid-save.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ours = match (self.identity, std::fs::metadata(&self.path)) {
+                (Some((dev, ino)), Ok(m)) => m.dev() == dev && m.ino() == ino,
+                _ => false,
+            };
+            if !ours {
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 impl PersistedState {
     /// Load state from `dir`. Missing files = defaults for that
     /// piece. A present file that is oversized, a symlink, not
@@ -952,15 +1026,31 @@ impl PersistedState {
                 dir.display()
             ));
         }
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            // Only chmod a real directory: following a symlinked
+            // state dir to chmod its target would be a surprise.
+            let is_real_dir = std::fs::symlink_metadata(dir)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_real_dir {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("cannot make {} private: {e}", dir.display()))?;
+            }
+        }
+        let _save_lock = SaveLock::acquire(dir)?;
         // Never clobber state this writer did not load: if the
         // on-disk generation fails verification, overwriting it
         // would destroy exactly the evidence load refuses to
         // reset; if its audit chain is not a prefix of ours,
         // another writer saved since we loaded and this save
         // would roll the audit (and grants/privacy) back.
-        // (No lock is held across load/save, so a writer racing
-        // this exact check can still interleave; that needs a
-        // lock file and is not claimed here.)
+        // The save lock is held across this check and the
+        // renames below, so no cooperating writer can
+        // interleave between verification and replacement.
         match Self::load(dir) {
             Ok(existing) => {
                 let on_disk: Vec<&str> = existing
@@ -986,21 +1076,6 @@ impl PersistedState {
                 return Err(format!(
                     "existing security state failed verification ({e}); refusing to overwrite it"
                 ));
-            }
-        }
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        #[cfg(unix)]
-        {
-            // Only chmod a real directory: following a symlinked
-            // state dir to chmod its target would be a surprise.
-            let is_real_dir = std::fs::symlink_metadata(dir)
-                .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                .unwrap_or(false);
-            if is_real_dir {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("cannot make {} private: {e}", dir.display()))?;
             }
         }
         // Refuse to persist a broken chain over good evidence.
@@ -1504,6 +1579,50 @@ mod hostile_tests {
         state.save(&dir).unwrap();
         std::fs::remove_file(dir.join("audit-head.txt")).unwrap();
         assert!(PersistedState::load(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof31_persisted_save_lock_refuses_concurrent_writer() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof31-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Another writer holds the save lock: this save must
+        // refuse rather than interleave generations, and must
+        // not steal/remove the other writer's lock.
+        std::fs::write(dir.join(".save.lock"), "pid 999999\n").unwrap();
+        let mut state = PersistedState::default();
+        state.audit.append_local("act", "t", "one");
+        assert!(state.save(&dir).is_err(), "locked save must refuse");
+        assert!(!dir.join("audit.txt").exists(), "nothing written");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".save.lock")).unwrap(),
+            "pid 999999\n"
+        );
+        // Once released, save succeeds and cleans its own lock.
+        std::fs::remove_file(dir.join(".save.lock")).unwrap();
+        state.save(&dir).unwrap();
+        assert!(!dir.join(".save.lock").exists(), "own lock removed");
+        assert_eq!(PersistedState::load(&dir).unwrap().audit.entries().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof32_save_lock_drop_never_removes_replaced_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-security-proof32-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = SaveLock::acquire(&dir).unwrap();
+        // Operator clears our lock and another writer acquires
+        // its own at the same path: our drop must not delete
+        // the other writer's lock.
+        std::fs::remove_file(dir.join(".save.lock")).unwrap();
+        std::fs::write(dir.join(".save.lock"), "pid other\n").unwrap();
+        drop(lock);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".save.lock")).unwrap(),
+            "pid other\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

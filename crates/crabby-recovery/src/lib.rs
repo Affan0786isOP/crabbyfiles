@@ -535,9 +535,10 @@ pub fn sanitize_text(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             c if c.is_control()
                 || matches!(c,
-                    '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
                     | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
+                    | '\u{2066}'..='\u{206f}' | '\u{feff}') =>
             {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32))
             }

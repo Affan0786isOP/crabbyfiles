@@ -40,9 +40,33 @@ pub fn clean_app_id(id: &str) -> Option<String> {
             c.is_whitespace()
                 || c.is_control()
                 || c == ','
-                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{feff}')
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{fff9}'..='\u{fffc}' | '\u{feff}')
         });
     ok.then(|| id.to_string())
+}
+
+/// Canonical decimal as `serialize` writes it: no sign on
+/// unsigned, no `+`, no leading zeros, no `-0`.
+fn canon_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn canon_i64(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 
 fn cleaned_layout(layout: &StartLayout) -> StartLayout {
@@ -55,7 +79,9 @@ fn cleaned_layout(layout: &StartLayout) -> StartLayout {
         let name = group.name.trim();
         if name.is_empty()
             || name.chars().count() > crate::start::MAX_GROUP_NAME_CHARS
-            || name.chars().any(|c| c.is_control())
+            || name.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{fff9}'..='\u{fffc}' | '\u{feff}'))
             || out.groups.iter().any(|g| g.name.eq_ignore_ascii_case(name))
         {
             continue;
@@ -247,11 +273,30 @@ impl LauncherPrefs {
         }
         let mut prefs = LauncherPrefs::default();
         let mut saw_header = false;
-        for raw in text.lines().take(MAX_STORE_LINES) {
+        let mut line_count = 0usize;
+        for raw in text.lines() {
+            line_count += 1;
+            if line_count > MAX_STORE_LINES {
+                return Err(format!(
+                    "launcher store too many lines (limit {MAX_STORE_LINES})"
+                ));
+            }
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if !saw_header {
+                // The header must be the first record, exactly as
+                // written: records before it (or a second header,
+                // or trailing fields) are not a store we trust.
+                if line.split_whitespace().collect::<Vec<_>>() != ["crabby-launcher", "1"] {
+                    return Err("not a crabby-launcher store (header must come first)".into());
+                }
+                saw_header = true;
+                continue;
+            }
             if raw.starts_with("group\t") {
                 if let Some(mut group) = StartLayout::parse_line(raw) {
-                    // Ids validated/deduped across groups and
-                    // capped, exactly as serialize writes them.
                     let existing: Vec<String> = prefs
                         .layout
                         .groups
@@ -282,52 +327,45 @@ impl LauncherPrefs {
                 }
                 continue;
             }
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut parts = line.split_whitespace();
-            match parts.next() {
-                Some("crabby-launcher") => {
-                    let version = parts.next().unwrap_or("");
-                    if version != "1" {
-                        return Err(format!("unsupported launcher store version {version:?}"));
-                    }
-                    saw_header = true;
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            match parts[0] {
+                "crabby-launcher" => {
+                    return Err("duplicate launcher store header".into());
                 }
-                Some("style") => {
-                    if let Some(style) = parts.next().and_then(StartStyle::from_slug) {
+                // Known records: exact field count, canonical
+                // numbers; anything else is ignored, never
+                // partially applied.
+                "style" if parts.len() == 2 => {
+                    if let Some(style) = StartStyle::from_slug(parts[1]) {
                         prefs.style = style;
                     }
                 }
-                Some("pin") => {
-                    if let Some(id) = parts.next().and_then(clean_app_id) {
+                "pin" if parts.len() == 2 => {
+                    if let Some(id) = clean_app_id(parts[1]) {
                         if prefs.pinned.len() < MAX_PINS && !prefs.pinned.iter().any(|p| p == &id) {
                             prefs.pinned.push(id);
                         }
                     }
                 }
-                Some("usage") => {
-                    if let (Some(id), Some(n), Some(t)) = (parts.next(), parts.next(), parts.next())
-                    {
-                        if let (Some(id), Ok(launches), Ok(last)) =
-                            (clean_app_id(id), n.parse::<u32>(), t.parse::<i64>())
-                        {
-                            // Duplicate rows: last wins, one row kept.
-                            if let Some(row) = prefs.usage.iter_mut().find(|(u, _)| u == &id) {
-                                row.1 = Usage {
+                "usage" if parts.len() == 4 => {
+                    if let (Some(id), Some(launches), Some(last)) = (
+                        clean_app_id(parts[1]),
+                        canon_u32(parts[2]),
+                        canon_i64(parts[3]),
+                    ) {
+                        if let Some(row) = prefs.usage.iter_mut().find(|(u, _)| u == &id) {
+                            row.1 = Usage {
+                                launches,
+                                last_launched_unix: last,
+                            };
+                        } else if prefs.usage.len() < MAX_USAGE_ROWS {
+                            prefs.usage.push((
+                                id,
+                                Usage {
                                     launches,
                                     last_launched_unix: last,
-                                };
-                            } else if prefs.usage.len() < MAX_USAGE_ROWS {
-                                prefs.usage.push((
-                                    id,
-                                    Usage {
-                                        launches,
-                                        last_launched_unix: last,
-                                    },
-                                ));
-                            }
+                                },
+                            ));
                         }
                     }
                 }
@@ -649,6 +687,31 @@ mod tests {
             vec!["ok:app"]
         );
         assert!(LauncherPrefs::deserialize(&"x".repeat(MAX_STORE_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn proof41_header_exact_fields_canonical_and_format_ids() {
+        // Records before the header, a duplicate header, and a
+        // header with trailing fields are not a store we wrote.
+        assert!(LauncherPrefs::deserialize("pin a\ncrabby-launcher 1\n").is_err());
+        assert!(LauncherPrefs::deserialize("group\tG\ta\ncrabby-launcher 1\n").is_err());
+        assert!(LauncherPrefs::deserialize("crabby-launcher 1\ncrabby-launcher 1\n").is_err());
+        assert!(LauncherPrefs::deserialize("crabby-launcher 1 junk\n").is_err());
+        let prefs = LauncherPrefs::deserialize(
+            "crabby-launcher 1\nstyle windows junk\npin good extra\npin ok\n\
+             usage a +9 100\nusage b 009 100\nusage c 9 -0\nusage d 9 0100\n\
+             usage e 9 100 extra\npin a\u{200b}b\npin a\u{2060}b\npin a\u{00ad}b\n",
+        )
+        .unwrap();
+        assert_eq!(prefs.style, StartStyle::host_default());
+        assert_eq!(prefs.pinned, vec!["ok"]);
+        assert!(prefs.usage.is_empty(), "{:?}", prefs.usage);
+        // Silent truncation past the line cap is false-complete.
+        let mut big = String::from("crabby-launcher 1\n");
+        for _ in 0..MAX_STORE_LINES {
+            big.push_str("# filler\n");
+        }
+        assert!(LauncherPrefs::deserialize(&big).is_err());
     }
 
     #[test]

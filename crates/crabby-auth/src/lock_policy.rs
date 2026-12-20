@@ -93,6 +93,41 @@ impl Default for EnforcedLockPolicy {
     }
 }
 
+/// Canonical unsigned decimal as the shell writer emits:
+/// digits only, no sign, no leading zeros except `0` itself.
+/// `-1`/`+0`/`00` are not writer output; clamping `-1` to 0
+/// would turn a corrupt idle row into idle-lock disabled.
+fn parse_canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Canonical signed decimal (dynamic-lock RSSI): optional `-`
+/// on a non-zero magnitude, no `+`, no leading zeros.
+fn parse_canonical_i64(s: &str) -> Option<i64> {
+    let mag = s.strip_prefix('-').unwrap_or(s);
+    let v = parse_canonical_u64(mag)?;
+    if s.starts_with('-') {
+        if v == 0 {
+            return None;
+        }
+        i64::try_from(v).ok().map(|v| -v)
+    } else {
+        i64::try_from(v).ok()
+    }
+}
+
+fn parse_flag(s: &str) -> Option<bool> {
+    match s {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
 impl EnforcedLockPolicy {
     pub fn from_text(text: &str) -> EnforcedLockPolicy {
         let mut lines = text.lines();
@@ -105,15 +140,41 @@ impl EnforcedLockPolicy {
             from_file: true,
             ..EnforcedLockPolicy::default()
         };
+        // First value wins per key, even when malformed: an
+        // appended forged row must not override the policy
+        // the writer first declared (idle-off, previews shown).
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
         for line in lines.take(256) {
             let parts: Vec<&str> = line.split('\t').collect();
+            let Some(key) = parts.first().copied() else {
+                continue;
+            };
+            if !matches!(
+                key,
+                "idle"
+                    | "lock_on_sleep"
+                    | "require"
+                    | "dynamic"
+                    | "attempts"
+                    | "methods"
+                    | "preview"
+                    | "media"
+                    | "widgets"
+            ) || !seen.insert(key)
+            {
+                continue;
+            }
             match parts.as_slice() {
                 ["idle", v] => {
-                    if let Ok(n) = v.parse::<i64>() {
-                        p.idle_timeout_secs = n.clamp(0, MAX_IDLE_TIMEOUT_SECS);
+                    if let Some(n) = parse_canonical_u64(v) {
+                        p.idle_timeout_secs = n.min(MAX_IDLE_TIMEOUT_SECS as u64) as i64;
                     }
                 }
-                ["lock_on_sleep", v] => p.lock_on_sleep = *v != "0",
+                ["lock_on_sleep", v] => {
+                    if let Some(on) = parse_flag(v) {
+                        p.lock_on_sleep = on;
+                    }
+                }
                 ["require", v] => {
                     p.require_sign_in_after_sleep = match *v {
                         "always" => RequireSignIn::Always,
@@ -122,19 +183,37 @@ impl EnforcedLockPolicy {
                         _ => RequireSignIn::Always,
                     };
                 }
-                ["dynamic", on, _rssi, _grace] => p.dynamic_lock = *on == "1",
-                ["attempts", max, base] => {
-                    if let Ok(n) = max.parse::<u32>() {
-                        p.max_attempts = n.clamp(1, 20);
+                ["dynamic", on, rssi, grace] => {
+                    // The whole row must be writer-shaped; a
+                    // garbage RSSI/grace is not a dynamic-lock
+                    // policy anyone configured.
+                    if let (Some(on), Some(rssi), Some(grace)) = (
+                        parse_flag(on),
+                        parse_canonical_i64(rssi).filter(|n| (-120..=-30).contains(n)),
+                        parse_canonical_u64(grace).filter(|n| *n <= 3600),
+                    ) {
+                        let _ = (rssi, grace);
+                        p.dynamic_lock = on;
                     }
-                    if let Ok(n) = base.parse::<i64>() {
-                        p.base_lockout_secs = n.clamp(1, MAX_LOCKOUT_SECS);
+                }
+                ["attempts", max, base] => {
+                    if let (Some(max), Some(base)) =
+                        (parse_canonical_u64(max), parse_canonical_u64(base))
+                    {
+                        p.max_attempts = (max.clamp(1, 20)) as u32;
+                        p.base_lockout_secs = base.clamp(1, MAX_LOCKOUT_SECS as u64) as i64;
                     }
                 }
                 ["methods", v] => {
-                    let set: BTreeSet<String> = v
-                        .split(',')
-                        .filter(|m| {
+                    // Exact token list: empty elements, unknown
+                    // tokens, or duplicates are not writer
+                    // output; keep the default method set whole
+                    // rather than honouring a subset.
+                    let tokens: Vec<&str> = v.split(',').collect();
+                    let set: BTreeSet<String> = tokens.iter().map(|m| m.to_string()).collect();
+                    if !tokens.is_empty()
+                        && set.len() == tokens.len()
+                        && tokens.iter().all(|m| {
                             matches!(
                                 *m,
                                 "password"
@@ -144,9 +223,7 @@ impl EnforcedLockPolicy {
                                     | "picture-password"
                             )
                         })
-                        .map(str::to_string)
-                        .collect();
-                    if !set.is_empty() {
+                    {
                         p.configured_methods = set;
                     }
                 }
@@ -158,8 +235,16 @@ impl EnforcedLockPolicy {
                         _ => PreviewMode::HideAll,
                     };
                 }
-                ["media", v] => p.media_controls_on_lock = *v == "1",
-                ["widgets", v] => p.widgets_on_lock = *v == "1",
+                ["media", v] => {
+                    if let Some(on) = parse_flag(v) {
+                        p.media_controls_on_lock = on;
+                    }
+                }
+                ["widgets", v] => {
+                    if let Some(on) = parse_flag(v) {
+                        p.widgets_on_lock = on;
+                    }
+                }
                 _ => {}
             }
         }
@@ -167,15 +252,46 @@ impl EnforcedLockPolicy {
     }
 
     pub fn load_from(path: &std::path::Path) -> EnforcedLockPolicy {
-        // Bounded read: a policy file is a few hundred bytes; a
-        // huge file is not one and must not be slurped whole.
-        let Ok(meta) = std::fs::metadata(path) else {
+        // Guarded bounded read (family-gate pattern): no-follow,
+        // non-blocking open so a symlinked policy or a fifo at
+        // the policy path refuses instead of redirecting or
+        // blocking the greeter; regular files only; group/world-
+        // writable is forgeable by others, so defaults win;
+        // cap+1 bytes so oversize is proven, never truncated
+        // into a parseable prefix or slurped unbounded.
+        use std::io::Read;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let flags = 0o400000 | 0o4000;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let flags = 0x0100 | 0x0004;
+            options.custom_flags(flags);
+        }
+        let Ok(file) = options.open(path) else {
             return EnforcedLockPolicy::default();
         };
-        if meta.len() > 64 * 1024 {
+        let Ok(meta) = file.metadata() else {
+            return EnforcedLockPolicy::default();
+        };
+        if !meta.is_file() {
             return EnforcedLockPolicy::default();
         }
-        std::fs::read_to_string(path)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o022 != 0 {
+                return EnforcedLockPolicy::default();
+            }
+        }
+        let mut buf = Vec::new();
+        if file.take(64 * 1024 + 1).read_to_end(&mut buf).is_err() || buf.len() > 64 * 1024 {
+            return EnforcedLockPolicy::default();
+        }
+        String::from_utf8(buf)
             .map(|t| EnforcedLockPolicy::from_text(&t))
             .unwrap_or_default()
     }
@@ -266,28 +382,40 @@ impl EnforcedLockPolicy {
 /// `$CRABBY_SHELL_DATA_DIR/lock-policy.txt`, else the shell
 /// data dir under XDG/HOME (mirrors crabby-shell::data_dir).
 pub fn lock_policy_path() -> PathBuf {
-    if let Ok(p) = std::env::var("CRABBY_LOCK_POLICY_FILE") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    lock_policy_path_from(
+        std::env::var("CRABBY_LOCK_POLICY_FILE").ok().as_deref(),
+        std::env::var("CRABBY_SHELL_DATA_DIR").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+    )
+}
+
+/// Pure core of [`lock_policy_path`]. Absolute bases only: a
+/// relative env/XDG/HOME value would resolve the enforced
+/// policy into the greeter's cwd, where a planted file could
+/// weaken locking; with no absolute base the path is under
+/// `/nonexistent`, so defaults apply (lock live.rs pattern).
+pub fn lock_policy_path_from(
+    env_file: Option<&str>,
+    shell_data_dir: Option<&str>,
+    home: Option<&str>,
+    xdg_data: Option<&str>,
+) -> PathBuf {
+    if let Some(p) = env_file.filter(|p| std::path::Path::new(p).is_absolute()) {
+        return PathBuf::from(p);
     }
-    if let Ok(p) = std::env::var("CRABBY_SHELL_DATA_DIR") {
-        if !p.is_empty() {
-            return PathBuf::from(p).join("lock-policy.txt");
-        }
+    if let Some(dir) = shell_data_dir.filter(|p| std::path::Path::new(p).is_absolute()) {
+        return PathBuf::from(dir).join("lock-policy.txt");
     }
-    std::env::var("XDG_DATA_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
+    let data = xdg_data
+        .filter(|s| std::path::Path::new(s).is_absolute())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var("HOME")
-                .ok()
+            home.filter(|h| std::path::Path::new(h).is_absolute())
                 .map(|h| PathBuf::from(h).join(".local/share"))
         })
-        .unwrap_or_else(|| PathBuf::from(".local/share"))
-        .join("crabby-shell")
-        .join("lock-policy.txt")
+        .unwrap_or_else(|| PathBuf::from("/nonexistent/.local/share"));
+    data.join("crabby-shell").join("lock-policy.txt")
 }
 
 pub fn load_enforced() -> EnforcedLockPolicy {
@@ -343,5 +471,41 @@ mod tests {
         assert_eq!(p.preview_mode, PreviewMode::HideAll);
         assert_eq!(p.max_attempts, 1);
         assert!(p.method_allowed("password"));
+    }
+
+    #[test]
+    fn proof37_appended_rows_cannot_weaken_policy() {
+        // Duplicate keys: first wins, an appended forged row
+        // cannot disable idle/sleep locking or show previews.
+        let p = EnforcedLockPolicy::from_text(
+            "crabby-lock-policy\t1\nidle\t300\nlock_on_sleep\t1\nrequire\talways\npreview\thide\nmethods\tpassword\nidle\t0\nlock_on_sleep\t0\nrequire\tnever\npreview\tshow\nmethods\tpin\n",
+        );
+        assert_eq!(p.idle_timeout_secs, 300);
+        assert!(p.lock_on_sleep);
+        assert_eq!(p.require_sign_in_after_sleep, RequireSignIn::Always);
+        assert_eq!(p.preview_mode, PreviewMode::HideAll);
+        assert!(p.method_allowed("password") && !p.method_allowed("pin"));
+        // Non-canonical numerics keep restrictive defaults:
+        // -1 must not clamp to idle-off, +0/00 are not writer output.
+        for bad in ["-1", "+0", "00", " 0"] {
+            let p = EnforcedLockPolicy::from_text(&format!("crabby-lock-policy\t1\nidle\t{bad}\n"));
+            assert_eq!(p.idle_timeout_secs, 900, "idle {bad:?}");
+        }
+        let p = EnforcedLockPolicy::from_text(
+            "crabby-lock-policy\t1\nattempts\t-1\t-5\nlock_on_sleep\tbanana\nmedia\tbanana\ndynamic\t1\tbanana\t30\nmethods\tpassword,,pin\n",
+        );
+        assert_eq!((p.max_attempts, p.base_lockout_secs), (5, 30));
+        assert!(p.lock_on_sleep && p.media_controls_on_lock);
+        assert!(!p.dynamic_lock, "garbage rssi row is not dynamic lock");
+        assert!(p.method_allowed("password") && !p.method_allowed("pin"));
+        // Relative env/XDG/HOME never resolve into the cwd.
+        let path = lock_policy_path_from(
+            Some("relative/policy.txt"),
+            Some("relative-data"),
+            Some("relative-home"),
+            Some("relative-xdg"),
+        );
+        assert!(path.is_absolute(), "{path:?}");
+        assert!(!path.starts_with("relative"));
     }
 }

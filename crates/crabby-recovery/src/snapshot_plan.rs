@@ -143,30 +143,70 @@ pub fn valid_sha256_hex(h: &str) -> bool {
 }
 
 fn path_alias_key(path: &str) -> String {
-    // Lower-case, strip combining marks, and fold common
-    // precomposed Latin letters to their base letter, so NFC
-    // and NFD spellings of one name alias.
-    fn base(c: char) -> char {
-        match c {
-            '\u{e0}'..='\u{e5}' => 'a',
-            '\u{e8}'..='\u{eb}' => 'e',
-            '\u{ec}'..='\u{ef}' => 'i',
-            '\u{f2}'..='\u{f6}' | '\u{f8}' => 'o',
-            '\u{f9}'..='\u{fc}' => 'u',
-            '\u{fd}' | '\u{ff}' => 'y',
-            '\u{f1}' => 'n',
-            '\u{e7}' => 'c',
-            _ => c,
+    // Fold spellings that collide on case-insensitive /
+    // normalization-insensitive filesystems a restore may land
+    // on: case, precomposed vs decomposed accents (Latin-1 and
+    // Latin Extended-A), ß/ss, æ/ae, œ/oe, ligatures, and
+    // fullwidth ASCII. Two entries that would write the same
+    // file are duplicates, however spelled.
+    fn fold(c: char, out: &mut String) {
+        // Fullwidth ASCII folds to ASCII (incl. separators,
+        // handled by the split below via their folded form).
+        let c = if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+            char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+        } else {
+            c
+        };
+        for c in c.to_lowercase() {
+            match c {
+                // Combining marks: decomposed accents alias the
+                // precomposed spelling folded below.
+                '\u{300}'..='\u{36f}'
+                | '\u{1ab0}'..='\u{1aff}'
+                | '\u{1dc0}'..='\u{1dff}'
+                | '\u{20d0}'..='\u{20ff}'
+                | '\u{fe20}'..='\u{fe2f}' => {}
+                '\u{df}' => out.push_str("ss"),
+                '\u{e6}' => out.push_str("ae"),
+                '\u{153}' => out.push_str("oe"),
+                '\u{133}' => out.push_str("ij"),
+                '\u{fe}' => out.push_str("th"),
+                '\u{fb00}' => out.push_str("ff"),
+                '\u{fb01}' => out.push_str("fi"),
+                '\u{fb02}' => out.push_str("fl"),
+                '\u{fb03}' => out.push_str("ffi"),
+                '\u{fb04}' => out.push_str("ffl"),
+                '\u{fb05}' | '\u{fb06}' => out.push_str("st"),
+                '\u{e0}'..='\u{e5}' | '\u{100}'..='\u{105}' => out.push('a'),
+                '\u{e7}' | '\u{106}'..='\u{10d}' => out.push('c'),
+                '\u{f0}' | '\u{10e}'..='\u{111}' => out.push('d'),
+                '\u{e8}'..='\u{eb}' | '\u{112}'..='\u{11b}' => out.push('e'),
+                '\u{11c}'..='\u{123}' => out.push('g'),
+                '\u{124}'..='\u{127}' => out.push('h'),
+                '\u{ec}'..='\u{ef}' | '\u{128}'..='\u{131}' => out.push('i'),
+                '\u{134}' | '\u{135}' => out.push('j'),
+                '\u{136}'..='\u{138}' => out.push('k'),
+                '\u{139}'..='\u{142}' => out.push('l'),
+                '\u{f1}' | '\u{143}'..='\u{14b}' => out.push('n'),
+                '\u{f2}'..='\u{f6}' | '\u{f8}' | '\u{14c}'..='\u{151}' => out.push('o'),
+                '\u{154}'..='\u{159}' => out.push('r'),
+                '\u{15a}'..='\u{161}' | '\u{17f}' => out.push('s'),
+                '\u{162}'..='\u{167}' => out.push('t'),
+                '\u{f9}'..='\u{fc}' | '\u{168}'..='\u{173}' => out.push('u'),
+                '\u{174}' | '\u{175}' => out.push('w'),
+                '\u{fd}' | '\u{ff}' | '\u{176}'..='\u{178}' => out.push('y'),
+                '\u{179}'..='\u{17e}' => out.push('z'),
+                c => out.push(c),
+            }
         }
     }
-    path.split(['/', '\\'])
+    path.split(['/', '\\', '\u{ff0f}', '\u{ff3c}'])
         .map(|part| {
-            part.trim_end_matches(['.', ' '])
-                .chars()
-                .flat_map(|c| c.to_lowercase())
-                .filter(|c| !matches!(c, '\u{300}'..='\u{36f}'))
-                .map(base)
-                .collect::<String>()
+            let mut key = String::new();
+            for c in part.trim_end_matches(['.', ' ']).chars() {
+                fold(c, &mut key);
+            }
+            key
         })
         .collect::<Vec<_>>()
         .join("/")
@@ -181,8 +221,10 @@ pub fn manifest_path_ok(path: &str) -> bool {
     }
     if path.chars().any(|c| {
         c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2028}' | '\u{2029}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}'
+                | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}' | '\u{feff}')
     }) {
         return false;
     }
@@ -200,6 +242,7 @@ pub fn manifest_path_ok(path: &str) -> bool {
                 part.split('.')
                     .next()
                     .unwrap_or("")
+                    .trim_end_matches(['.', ' '])
                     .to_ascii_uppercase()
                     .as_str(),
                 "CON"
@@ -490,7 +533,9 @@ pub fn plan_retention(
         .map(|(i, _)| i)
         .collect();
     dated.sort_by_key(|&i| std::cmp::Reverse(points[i].created_unix.unwrap()));
-    let newest_idx = dated.first().copied();
+    // Newest *sane* point: a future-dated point is kept by its
+    // own rule and must not displace the newest real point
+    // (parity with crabby-backup retention).
     // Every point sharing a duplicated id is kept: pruning the
     // first occurrence while keeping a later one would emit
     // keep+prune decisions for the same point_id.
@@ -504,6 +549,21 @@ pub fn plan_retention(
         .filter(|(_, p)| id_counts.get(p.id.as_str()).copied().unwrap_or(0) > 1)
         .map(|(i, _)| i)
         .collect();
+    let newest_idx = dated
+        .iter()
+        .copied()
+        .find(|&i| points[i].created_unix.unwrap() <= now_unix);
+    // keep_last rank counts only eligible points: future-dated
+    // and duplicate-id points are kept by their own rules and
+    // must not shrink the window for real points.
+    let mut eligible_rank: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
+    for &i in &dated {
+        if points[i].created_unix.unwrap() <= now_unix && !duplicate_idx.contains(&i) {
+            let rank = eligible_rank.len();
+            eligible_rank.insert(i, rank);
+        }
+    }
     let daily_window = policy.keep_daily_days;
     let weekly_window = policy
         .keep_daily_days
@@ -511,7 +571,8 @@ pub fn plan_retention(
     let mut kept_days: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
     let mut kept_weeks: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
     let mut decisions: Vec<Option<RetentionDecision>> = vec![None; points.len()];
-    for (rank, &idx) in dated.iter().enumerate() {
+    for &idx in &dated {
+        let rank = eligible_rank.get(&idx).copied().unwrap_or(usize::MAX);
         let point = &points[idx];
         let created = point.created_unix.unwrap();
         let age_days = now_unix.saturating_sub(created) / day;
@@ -651,6 +712,12 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
          cannot be executed from Crabby Recovery"
             .to_string(),
     ];
+    if target.snapshot_id.trim().is_empty() {
+        blockers.push(
+            "Snapshot manifest has an empty snapshot id; which snapshot this is cannot be verified"
+                .to_string(),
+        );
+    }
     if target.entries.is_empty() {
         blockers.push(
             "Snapshot manifest is empty: restoring it would write nothing and proves no coverage"
@@ -691,6 +758,12 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
         if !current.invalid_paths().is_empty() || !current.duplicate_paths().is_empty() {
             blockers.push(
                 "Current-state manifest has escaping or duplicate paths; diff cannot be trusted"
+                    .to_string(),
+            );
+        }
+        if !current.malformed_checksum_paths().is_empty() {
+            blockers.push(
+                "Current-state manifest has malformed checksum(s); which files actually changed cannot be proven"
                     .to_string(),
             );
         }
@@ -1032,5 +1105,87 @@ mod hostile_audit_tests {
         assert!(plan_retention(&pts, &bad_policy, now)
             .iter()
             .all(|d| d.keep));
+    }
+
+    #[test]
+    fn proof33_future_and_duplicate_do_not_displace_retention() {
+        let now = 1_800_000_000;
+        let day = 86_400;
+        let policy = RetentionPolicy {
+            keep_last: 1,
+            keep_daily_days: 0,
+            keep_weekly_weeks: 0,
+        };
+        let pts = vec![
+            point("future", Some(now + 400 * day), SnapshotKind::Scheduled),
+            point(
+                "sane-newest",
+                Some(now - 400 * day),
+                SnapshotKind::Scheduled,
+            ),
+            point("older", Some(now - 401 * day), SnapshotKind::Scheduled),
+        ];
+        let d = plan_retention(&pts, &policy, now);
+        assert!(d[0].keep && d[1].keep && !d[2].keep, "{d:?}");
+        let pts = vec![
+            point("dup", Some(now - day), SnapshotKind::Scheduled),
+            point("dup", Some(now - 2 * day), SnapshotKind::Scheduled),
+            point("sane", Some(now - 400 * day), SnapshotKind::Scheduled),
+        ];
+        let d = plan_retention(&pts, &policy, now);
+        assert!(d.iter().all(|x| x.keep), "{d:?}");
+    }
+
+    #[test]
+    fn proof33_alias_and_path_format_depth() {
+        let m = Manifest {
+            snapshot_id: "s".into(),
+            created_unix: 1_800_000_000,
+            entries: vec![
+                entry("\u{101}.txt", 1, None),
+                entry("a\u{304}.txt", 1, None),
+                entry("stra\u{df}e.txt", 1, None),
+                entry("strasse.txt", 1, None),
+                entry("\u{ff21}.txt", 1, None),
+                entry("a.txt", 1, None),
+            ],
+        };
+        assert_eq!(m.duplicate_paths().len(), 6, "{:?}", m.duplicate_paths());
+        for bad in [
+            "CON .txt",
+            "con..txt",
+            "a\u{61c}b",
+            "a\u{206a}b",
+            "a\u{180e}b",
+        ] {
+            assert!(!manifest_path_ok(bad), "{bad:?}");
+        }
+        // Current-state malformed checksum + empty target id block.
+        let target = Manifest {
+            snapshot_id: String::new(),
+            created_unix: 1_800_000_000,
+            entries: vec![ManifestEntry::from_contents("a", b"x", 1)],
+        };
+        let mut current = Manifest {
+            snapshot_id: "cur".into(),
+            created_unix: 1_800_000_000,
+            entries: vec![ManifestEntry::from_contents("a", b"x", 1)],
+        };
+        current.entries[0].sha256_hex = Some("ZZZ".into());
+        let plan = plan_restore(&target, Some(&current));
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|b| b.contains("Current-state") && b.contains("malformed")),
+            "{:?}",
+            plan.blockers
+        );
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|b| b.contains("empty snapshot id")),
+            "{:?}",
+            plan.blockers
+        );
     }
 }

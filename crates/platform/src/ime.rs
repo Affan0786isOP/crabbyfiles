@@ -858,16 +858,23 @@ pub fn parse_xft_dpi(resources: &str) -> Option<f32> {
         };
         let rest = rest.trim_start();
         let Some(value) = rest.strip_prefix(':') else {
-            continue;
+            continue; // a different resource (Xft.dpix etc.)
         };
-        if let Ok(dpi) = value.trim().parse::<f32>() {
-            // Finite and physically plausible only: `1e999` parses
-            // to +inf and previously returned an infinite scale.
-            let scale = dpi / 96.0;
-            if dpi.is_finite() && (0.25..=8.0).contains(&scale) {
-                return Some(scale);
-            }
+        // First Xft.dpi declaration wins: an appended duplicate
+        // must not override it, and a bogus first value is not
+        // rescued by a later one. Canonical decimal only
+        // (no sign, no exponent).
+        let value = value.trim();
+        let canonical = !value.is_empty()
+            && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && value.matches('.').count() <= 1
+            && value.bytes().next().is_some_and(|b| b.is_ascii_digit());
+        if !canonical {
+            return None;
         }
+        let dpi: f32 = value.parse().ok()?;
+        let scale = dpi / 96.0;
+        return (dpi.is_finite() && (0.25..=8.0).contains(&scale)).then_some(scale);
     }
     None
 }
@@ -1145,5 +1152,20 @@ mod tests {
         for len in 0..buf.len() {
             let _ = parse_candidate_list(&buf[..len]);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    #[test]
+    fn proof40_xft_dpi_first_wins_and_canonical() {
+        // Appended duplicate must not override the first declaration,
+        // and a bogus first value is not rescued by a later one.
+        assert_eq!(parse_xft_dpi("Xft.dpi: 96\nXft.dpi: 192\n"), Some(1.0));
+        assert_eq!(parse_xft_dpi("Xft.dpi: bogus\nXft.dpi: 192\n"), None);
+        assert_eq!(parse_xft_dpi("Xft.dpi: +96\n"), None);
+        assert_eq!(parse_xft_dpi("Xft.dpi: 9.6e1\n"), None);
+        assert_eq!(parse_xft_dpi("Xft.dpi: 120\n"), Some(1.25));
     }
 }

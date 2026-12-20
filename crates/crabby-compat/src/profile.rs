@@ -16,7 +16,9 @@
 
 use crate::launch::{DesktopSpec, LaunchRequest, RuntimeChoice};
 use crate::learning::program_key;
-use crate::textfmt::{esc, open_store_file, parse_tri, refuse_symlinked_store_parent, tri, unesc};
+use crate::textfmt::{
+    esc, open_store_file, parse_tri, refuse_symlinked_store_parent, tri, unesc_strict,
+};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -643,19 +645,27 @@ impl ProfileStore {
                 }
                 ["A", id, name, kind, pattern, notes] => {
                     seen_keys.clear();
-                    let matcher = match *kind {
-                        "path" => Some(ProfileMatch::ExactPath(unesc(pattern))),
-                        "name" => Some(ProfileMatch::FileName(unesc(pattern))),
-                        "ext" => Some(ProfileMatch::Extension(unesc(pattern))),
+                    let matcher = match (*kind, unesc_strict(pattern)) {
+                        ("path", Some(pattern)) => Some(ProfileMatch::ExactPath(pattern)),
+                        ("name", Some(pattern)) => Some(ProfileMatch::FileName(pattern)),
+                        ("ext", Some(pattern)) => Some(ProfileMatch::Extension(pattern)),
                         _ => None,
                     };
-                    let profile = matcher.map(|matcher| AppProfile {
-                        id: unesc(id),
-                        name: unesc(name),
+                    let profile = match (
                         matcher,
-                        settings: CompatSettings::default(),
-                        notes: unesc(notes),
-                    });
+                        unesc_strict(id),
+                        unesc_strict(name),
+                        unesc_strict(notes),
+                    ) {
+                        (Some(matcher), Some(id), Some(name), Some(notes)) => Some(AppProfile {
+                            id,
+                            name,
+                            matcher,
+                            settings: CompatSettings::default(),
+                            notes,
+                        }),
+                        _ => None,
+                    };
                     match profile {
                         Some(profile)
                             if store.profiles.len() < MAX_PROFILES
@@ -674,10 +684,22 @@ impl ProfileStore {
                 ["K", key, value] | ["D", key, value] | ["E", key, value] => {
                     // DLL and env keys are case-insensitive on
                     // Windows; scalar keys are exact.
+                    // A D/E key with a non-canonical escape is
+                    // corrupt: skip without consuming the
+                    // duplicate slot a later valid line needs.
+                    let decoded_key = if f[0] == "K" {
+                        Some((*key).to_string())
+                    } else {
+                        unesc_strict(key)
+                    };
+                    let Some(decoded_key) = decoded_key else {
+                        skipped += 1;
+                        continue;
+                    };
                     let identity = if f[0] == "K" {
                         format!("K\t{key}")
                     } else {
-                        format!("{}\t{}", f[0], unesc(key).to_ascii_lowercase())
+                        format!("{}\t{}", f[0], decoded_key.to_ascii_lowercase())
                     };
                     if seen_keys.contains(&identity) {
                         skipped += 1;
@@ -706,13 +728,17 @@ impl ProfileStore {
                         continue;
                     }
                     let ok = match (f[0], *key) {
-                        ("K", "runtime") => ProfileRuntime::from_text(&unesc(value))
+                        ("K", "runtime") => unesc_strict(value)
+                            .and_then(|v| ProfileRuntime::from_text(&v))
                             .map(|r| settings.runtime = Some(r))
                             .is_some(),
-                        ("K", "prefix") => {
-                            settings.prefix_id = Some(unesc(value));
-                            true
-                        }
+                        ("K", "prefix") => match unesc_strict(value) {
+                            Some(prefix_id) => {
+                                settings.prefix_id = Some(prefix_id);
+                                true
+                            }
+                            None => false,
+                        },
                         ("K", "dxvk") => parse_tri(value).map(|v| settings.dxvk = v).is_some(),
                         ("K", "vkd3d") => parse_tri(value).map(|v| settings.vkd3d = v).is_some(),
                         ("K", "esync") => parse_tri(value).map(|v| settings.esync = v).is_some(),
@@ -730,18 +756,21 @@ impl ProfileStore {
                             },
                             None => false,
                         },
-                        ("D", dll) => DllMode::from_token(value)
+                        ("D", _) => DllMode::from_token(value)
                             .map(|mode| {
                                 settings.dll_overrides.push(DllOverride {
-                                    dll: unesc(dll),
+                                    dll: decoded_key.clone(),
                                     mode,
                                 })
                             })
                             .is_some(),
-                        ("E", env_key) => {
-                            settings.env.push((unesc(env_key), unesc(value)));
-                            true
-                        }
+                        ("E", _) => match unesc_strict(value) {
+                            Some(env_value) => {
+                                settings.env.push((decoded_key.clone(), env_value));
+                                true
+                            }
+                            None => false,
+                        },
                         _ => false,
                     };
                     if !ok {
@@ -757,10 +786,11 @@ impl ProfileStore {
                             continue;
                         }
                     };
-                    if settings.args.len() >= MAX_PROFILE_ARGS {
-                        skipped += 1;
-                    } else {
-                        settings.args.push(unesc(arg));
+                    match unesc_strict(arg) {
+                        Some(arg) if settings.args.len() < MAX_PROFILE_ARGS => {
+                            settings.args.push(arg);
+                        }
+                        _ => skipped += 1,
                     }
                 }
                 _ => skipped += 1,
@@ -1645,5 +1675,26 @@ mod tests {
         assert_eq!(store.global.prefix_id.as_deref(), Some("safe"));
         assert_eq!(store.global.dll_overrides.len(), 1);
         assert_eq!(store.global.env.len(), 1);
+    }
+    #[test]
+    fn proof31_unknown_escapes_skip_header_and_settings() {
+        // Header with \q in notes: whole profile dead, its
+        // settings must not leak. Setting lines with \q in
+        // prefix/env/arg values skip individually.
+        let text = "G\n\
+                    K\tprefix\tpfx\\q1\n\
+                    E\tGOOD\tva\\ql\n\
+                    R\t--bad\\qarg\n\
+                    A\tp1\tName\tname\tgame.exe\tnotes\\qhere\n\
+                    K\tprefix\tleaked\n\
+                    A\tp2\tName\tname\tgame2.exe\tfine\n";
+        let (store, skipped) = ProfileStore::parse(text);
+        assert_eq!(skipped, 5, "{store:?}");
+        assert!(store.global.prefix_id.is_none());
+        assert!(store.global.env.is_empty());
+        assert!(store.global.args.is_empty());
+        assert_eq!(store.profiles.len(), 1);
+        assert_eq!(store.profiles[0].id, "p2");
+        assert!(store.profiles[0].settings.prefix_id.is_none());
     }
 }

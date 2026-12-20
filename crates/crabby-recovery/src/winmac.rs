@@ -361,10 +361,17 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
             // other path is not a recovery store to report.
             let lower = v.to_ascii_lowercase();
             let vb = v.as_bytes();
-            let absolute =
-                (vb.len() >= 3 && vb[0].is_ascii_alphabetic() && vb[1] == b':' && vb[2] == b'\\')
-                    || lower.starts_with("\\\\?\\")
-                    || lower.starts_with("\\\\");
+            // Local stores only: a drive path or the
+            // \\?\GLOBALROOT / \\?\Volume device forms reagentc
+            // prints. A UNC/network location (\\server\share or
+            // \\?\UNC\...) is not a local WinRE store, however
+            // well-formed its tail looks.
+            let absolute = (vb.len() >= 3
+                && vb[0].is_ascii_alphabetic()
+                && vb[1] == b':'
+                && (vb[2] == b'\\' || vb[2] == b'/'))
+                || lower.starts_with("\\\\?\\globalroot\\")
+                || lower.starts_with("\\\\?\\volume{");
             let parsed = if absolute
                 && v.len() <= 512
                 && !v.chars().any(|c| c.is_control())
@@ -505,7 +512,10 @@ pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
         if !is_backup_leaf && !path.split('/').any(|part| part == "Backups.backupdb") {
             continue;
         }
-        if seen_paths.contains(path) {
+        // APFS/Time Machine volumes are case-insensitive by
+        // default: a case-variant spelling is the same backup,
+        // not a second verified point.
+        if seen_paths.contains(&path.to_lowercase()) {
             continue;
         }
         let stamp = leaf.strip_suffix(".backup").unwrap_or(leaf);
@@ -540,7 +550,7 @@ pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
             continue;
         };
         let verified = sane_point_time(created, now_unix());
-        seen_paths.insert(path.to_string());
+        seen_paths.insert(path.to_lowercase());
         points.push(RestorePoint {
             id: format!("time-machine:{path}"),
             provider_id: "time-machine".into(),
@@ -1066,5 +1076,23 @@ mod hostile_audit_tests {
         let mut text = "junk\n".repeat(70_000);
         text.push_str("/Volumes/Backup/2026-12-15-101500.backup\n");
         assert!(parse_tmutil_listbackups(&text).is_empty());
+    }
+
+    #[test]
+    fn proof33_tm_case_dedup_and_reagentc_local_only() {
+        assert_eq!(parse_tmutil_listbackups(
+            "/Volumes/Backup/2026-12-15-101500.backup\n/Volumes/backup/2026-12-15-101500.backup\n").len(), 1);
+        for loc in [
+            r"\\server\share\Recovery\WindowsRE",
+            r"\\?\UNC\server\share\Recovery\WindowsRE",
+        ] {
+            let info = parse_reagentc_info(&format!("Windows RE location: {loc}\n"));
+            assert_eq!(info.winre_location, None, "{loc}");
+        }
+        assert!(parse_reagentc_info(
+            r"Windows RE location: \\?\GLOBALROOT\device\harddisk0\partition4\Recovery\WindowsRE"
+        )
+        .winre_location
+        .is_some());
     }
 }

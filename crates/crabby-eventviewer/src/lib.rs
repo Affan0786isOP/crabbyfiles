@@ -670,7 +670,7 @@ fn parse_json_value(s: &str) -> JsonValue<'_> {
 /// closing quote.
 fn parse_json_string(s: &str) -> (String, usize) {
     let mut out = String::new();
-    let mut chars = s.char_indices();
+    let mut chars = s.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         match c {
             '"' => return (out, i + 1),
@@ -685,28 +685,58 @@ fn parse_json_string(s: &str) -> (String, usize) {
                 Some((_, 'f')) => out.push('\u{000c}'),
                 Some((_, 'u')) => {
                     let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
-                    let mut cp = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
-                    // Surrogate pair: \uD83D\uDE00
+                    let cp = if hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        u32::from_str_radix(&hex, 16).unwrap_or(0xfffd)
+                    } else {
+                        0xfffd
+                    };
                     if (0xd800..0xdc00).contains(&cp) {
-                        let rest: String = chars.by_ref().take(6).map(|(_, c)| c).collect();
-                        if let Some(low) = rest
+                        // Consume a following \uXXXX only when it is a
+                        // real low surrogate; a lone high surrogate
+                        // must not eat the text after it.
+                        let mut look = chars.clone();
+                        let rest: String = look.by_ref().take(6).map(|(_, c)| c).collect();
+                        let low = rest
                             .strip_prefix("\\u")
+                            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
                             .and_then(|h| u32::from_str_radix(h, 16).ok())
-                        {
-                            if (0xdc00..0xe000).contains(&low) {
-                                cp = 0x1_0000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                            .filter(|l| (0xdc00..0xe000).contains(l));
+                        match low {
+                            Some(low) => {
+                                chars = look;
+                                let cp = 0x1_0000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                                out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
                             }
+                            None => out.push('\u{fffd}'),
                         }
+                    } else {
+                        out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
                     }
-                    out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
                 }
-                Some((_, other)) => out.push(other),
+                // Invalid escape: replacement char, never identity
+                // laundering of the escaped character.
+                Some((_, _)) => out.push('\u{fffd}'),
                 None => break,
             },
             other => out.push(other),
         }
     }
     (out, s.len())
+}
+
+/// Canonical decimal for journal numeric fields: digits only (a
+/// leading `-` for signed), no `+`, no leading zeros, no `-0`.
+/// journald writes exactly this form.
+fn canonical_num(s: &str, signed: bool) -> bool {
+    let digits = if signed {
+        s.strip_prefix('-').unwrap_or(s)
+    } else {
+        s
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !(digits.len() > 1 && digits.starts_with('0'))
+        && s != "-0"
 }
 
 fn json_string(line: &str, key: &str) -> Option<String> {
@@ -727,9 +757,11 @@ pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
         }
         let message = json_string(line, "MESSAGE").unwrap_or_default();
         let priority: u8 = json_string(line, "PRIORITY")
+            .filter(|v| canonical_num(v, false))
             .and_then(|v| v.parse().ok())
             .unwrap_or(6);
         let micros: i64 = json_string(line, "__REALTIME_TIMESTAMP")
+            .filter(|v| canonical_num(v, true))
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         let provider = json_string(line, "_SYSTEMD_UNIT")
@@ -738,6 +770,7 @@ pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
             .unwrap_or_else(|| "system".into());
         let pid = json_string(line, "_PID")
             .or_else(|| json_string(line, "SYSLOG_PID"))
+            .filter(|v| canonical_num(v, false))
             .and_then(|v| v.parse().ok());
         let id = out.len() as u64;
         out.push(Event {
@@ -1830,7 +1863,8 @@ pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
                 && !matches!(
                     c,
                     '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-                        | '\u{feff}'
+                        | '\u{feff}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{00ad}'
+                        | '\u{180e}' | '\u{061c}'
                 )
         })
         .take(max_chars)
@@ -2782,5 +2816,25 @@ mod chunk3_defect_tests {
         assert_eq!(super::civil_from_days(i64::MAX), (9999, 12, 31));
         assert_eq!(super::civil_from_days(i64::MIN), (0, 1, 1));
         assert!(super::format_epoch_utc(i64::MAX).starts_with("9999-12-31"));
+    }
+    #[test]
+    fn proof38_journal_json_strict_escapes_and_numbers() {
+        // Invalid escape is not identity-laundered; lone surrogate does
+        // not eat following text.
+        let e = super::parse_journal_json(r#"{"MESSAGE":"a\qb"}"#, "j");
+        assert_eq!(e[0].message, "a\u{fffd}b");
+        let e = super::parse_journal_json(r#"{"MESSAGE":"\ud83dhello!"}"#, "j");
+        assert_eq!(e[0].message, "\u{fffd}hello!");
+        let e = super::parse_journal_json(r#"{"MESSAGE":"\ud83d\ude00"}"#, "j");
+        assert_eq!(e[0].message, "\u{1f600}");
+        // Non-canonical priority/pid/timestamp fall back, never parse.
+        let e = super::parse_journal_json(
+            r#"{"PRIORITY":"+3","_PID":"001","__REALTIME_TIMESTAMP":"+1797370413000000","MESSAGE":"x"}"#,
+            "j",
+        );
+        assert_eq!(e[0].level, super::Level::Info);
+        assert_eq!(e[0].pid, None);
+        assert_eq!(e[0].time, "");
+        assert_eq!(super::sanitize_untrusted("a\u{200b}b\u{2060}c", 99), "abc");
     }
 }

@@ -209,10 +209,15 @@ pub fn format_offset(offset_min: i32) -> String {
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape) to offset minutes.
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     let s = s.trim();
+    // Sign is required (`date +%z` always emits one); unsigned
+    // `0530` and negative zero are not that writer's output.
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1, r),
-        None => (1, s.strip_prefix('+').unwrap_or(s)),
+        None => (1, s.strip_prefix('+')?),
     };
+    if sign < 0 && rest == "0000" {
+        return None;
+    }
     if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -272,7 +277,9 @@ impl OffsetSource {
 pub fn discover_offset_min() -> (i32, OffsetSource) {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
         if let Ok(secs) = v.trim().parse::<i64>() {
-            if (-14 * 3600..=14 * 3600).contains(&secs) {
+            // Whole minutes only; truncating 90s to +1min would
+            // silently shift every displayed time.
+            if secs % 60 == 0 && (-12 * 3600..=14 * 3600).contains(&secs) {
                 return ((secs / 60) as i32, OffsetSource::Env);
             }
         }
@@ -384,5 +391,17 @@ mod tests {
         assert_eq!(parse_offset_hhmm("+1430"), None);
         assert_eq!(parse_offset_hhmm("-1300"), None);
         assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+    }
+}
+
+#[cfg(test)]
+mod proof39_tests {
+    use super::*;
+    #[test]
+    fn proof39_offset_sign_required() {
+        assert_eq!(parse_offset_hhmm("0530"), None);
+        assert_eq!(parse_offset_hhmm("-0000"), None);
+        assert_eq!(parse_offset_hhmm("+0530"), Some(330));
+        assert_eq!(parse_offset_hhmm("-0500"), Some(-300));
     }
 }

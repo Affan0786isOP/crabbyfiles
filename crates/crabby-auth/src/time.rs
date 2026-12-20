@@ -142,9 +142,11 @@ pub fn format_date_long(c: &Civil) -> String {
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape) to offset minutes.
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     let s = s.trim();
+    // Sign is required: `date +%z` always emits one, and an
+    // unsigned `0500` is not that shape.
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1, r),
-        None => (1, s.strip_prefix('+').unwrap_or(s)),
+        None => (1, s.strip_prefix('+')?),
     };
     if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -179,16 +181,35 @@ impl OffsetSource {
     }
 }
 
+/// Parse `CRABBY_TZ_OFFSET_SECS`: canonical signed decimal
+/// (no `+`, no leading zeros, no surrounding space), a whole
+/// number of minutes, inside the real offset range
+/// -12:00..=+14:00. Truncating 3599s to 59 minutes would
+/// silently invent an offset nobody configured.
+pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
+    let mag = v.strip_prefix('-').unwrap_or(v);
+    if mag.is_empty()
+        || !mag.bytes().all(|b| b.is_ascii_digit())
+        || (mag.len() > 1 && mag.starts_with('0'))
+    {
+        return None;
+    }
+    if v == "-0" {
+        return None;
+    }
+    let secs: i64 = v.parse().ok()?;
+    if secs % 60 != 0 || !(-12 * 3600..=14 * 3600).contains(&secs) {
+        return None;
+    }
+    Some((secs / 60) as i32)
+}
+
 /// Discover the local fixed offset; the returned source lets the
 /// UI label it honestly.
 pub fn discover_offset_min() -> (i32, OffsetSource) {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
-        if let Ok(secs) = v.trim().parse::<i64>() {
-            // Reject absurd env offsets instead of truncating a
-            // huge value into a plausible-looking one.
-            if (-14 * 3600..=14 * 3600).contains(&secs) {
-                return ((secs / 60) as i32, OffsetSource::Env);
-            }
+        if let Some(min) = parse_env_offset_secs(&v) {
+            return (min, OffsetSource::Env);
         }
     }
     #[cfg(unix)]
@@ -291,5 +312,22 @@ mod tests {
             days_from_civil(1900, 2, 28) + 1,
             days_from_civil(1900, 3, 1)
         );
+    }
+}
+
+#[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_offset_sign_and_env_canonical() {
+        assert_eq!(parse_offset_hhmm("0500"), None, "sign is required");
+        assert_eq!(parse_offset_hhmm("+0500"), Some(300));
+        assert_eq!(parse_env_offset_secs("3600"), Some(60));
+        assert_eq!(parse_env_offset_secs("-18000"), Some(-300));
+        for bad in [
+            "+3600", "03600", "3599", "-3599", "50460", "-46800", " 3600",
+        ] {
+            assert_eq!(parse_env_offset_secs(bad), None, "{bad:?}");
+        }
     }
 }
