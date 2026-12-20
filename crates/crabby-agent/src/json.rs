@@ -14,6 +14,9 @@ use std::fmt::Write as _;
 pub const MAX_JSON_BYTES: usize = 1 << 20;
 /// Deepest accepted nesting.
 pub const MAX_JSON_DEPTH: usize = 64;
+/// Largest accepted node count: a 1 MiB frame of `0,0,0,...`
+/// would otherwise amplify into ~500k heap nodes.
+pub const MAX_JSON_NODES: usize = 262_144;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
@@ -88,7 +91,11 @@ impl Json {
             return Err(format!("json frame exceeds {MAX_JSON_BYTES} bytes"));
         }
         let bytes = input.as_bytes();
-        let mut p = Parser { bytes, pos: 0 };
+        let mut p = Parser {
+            bytes,
+            pos: 0,
+            nodes: 0,
+        };
         p.ws();
         let v = p.value(0)?;
         p.ws();
@@ -105,42 +112,60 @@ impl Json {
     }
 
     fn write(&self, out: &mut String) {
-        match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Json::Num(n) => {
-                if !n.is_finite() {
-                    // JSON has no NaN/Infinity; emit null rather
-                    // than invalid JSON.
-                    out.push_str("null");
-                } else if n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 {
-                    let _ = write!(out, "{}", *n as i64);
-                } else {
-                    let _ = write!(out, "{n:?}");
-                }
-            }
-            Json::Str(s) => write_escaped(out, s),
-            Json::Arr(items) => {
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    item.write(out);
-                }
-                out.push(']');
-            }
-            Json::Obj(map) => {
-                out.push('{');
-                for (i, (k, v)) in map.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
+        // Iterative: parsed values are depth-capped, but a
+        // programmatically constructed Json is not, and the
+        // serializer (plan hashing / audit rendering) must not
+        // stack-overflow on it. (Drop/Clone/PartialEq remain
+        // recursive in std derive; that is a documented limit.)
+        enum Act<'a> {
+            Val(&'a Json),
+            Key(&'a str),
+            Text(&'static str),
+        }
+        let mut stack = vec![Act::Val(self)];
+        while let Some(act) = stack.pop() {
+            match act {
+                Act::Text(t) => out.push_str(t),
+                Act::Key(k) => {
                     write_escaped(out, k);
                     out.push(':');
-                    v.write(out);
                 }
-                out.push('}');
+                Act::Val(Json::Null) => out.push_str("null"),
+                Act::Val(Json::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
+                Act::Val(Json::Num(n)) => {
+                    if !n.is_finite() {
+                        out.push_str("null");
+                    } else if *n == 0.0 && n.is_sign_negative() {
+                        out.push_str("-0");
+                    } else if n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 {
+                        let _ = write!(out, "{}", *n as i64);
+                    } else {
+                        let _ = write!(out, "{n:?}");
+                    }
+                }
+                Act::Val(Json::Str(s)) => write_escaped(out, s),
+                Act::Val(Json::Arr(items)) => {
+                    out.push('[');
+                    stack.push(Act::Text("]"));
+                    for (i, item) in items.iter().enumerate().rev() {
+                        stack.push(Act::Val(item));
+                        if i > 0 {
+                            stack.push(Act::Text(","));
+                        }
+                    }
+                }
+                Act::Val(Json::Obj(map)) => {
+                    out.push('{');
+                    stack.push(Act::Text("}"));
+                    for (i, (k, v)) in map.iter().enumerate().collect::<Vec<_>>().into_iter().rev()
+                    {
+                        stack.push(Act::Val(v));
+                        stack.push(Act::Key(k));
+                        if i > 0 {
+                            stack.push(Act::Text(","));
+                        }
+                    }
+                }
             }
         }
     }
@@ -224,6 +249,7 @@ fn write_escaped(out: &mut String, s: &str) {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    nodes: usize,
 }
 
 impl Parser<'_> {
@@ -257,6 +283,10 @@ impl Parser<'_> {
         }
     }
     fn value(&mut self, depth: usize) -> Result<Json, String> {
+        self.nodes += 1;
+        if self.nodes > MAX_JSON_NODES {
+            return Err("json node count too large".into());
+        }
         if depth > MAX_JSON_DEPTH {
             return Err("json nesting too deep".into());
         }
@@ -418,29 +448,77 @@ impl Parser<'_> {
         }
     }
     fn number(&mut self) -> Result<Json, String> {
+        // Strict JSON grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+        // The previous consume-anything-then-parse accepted
+        // non-JSON forms (01, 1., 1.e3) that other readers in
+        // the chain reject or read differently.
         let start = self.pos;
+        let err = |start: usize| format!("invalid number at offset {start}");
         if self.peek()? == b'-' {
             self.pos += 1;
         }
-        while self.pos < self.bytes.len()
-            && matches!(
-                self.bytes[self.pos],
-                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
-            )
-        {
-            self.pos += 1;
+        match self.bytes.get(self.pos) {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(err(start)),
         }
-        if start == self.pos {
-            return Err(format!("invalid json at offset {start}"));
+        let int_end = self.pos;
+        let mut is_integer_form = true;
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            is_integer_form = false;
+            self.pos += 1;
+            if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                return Err(err(start));
+            }
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            is_integer_form = false;
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                return Err(err(start));
+            }
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap();
-        // Reject overflow to infinity (1e999): Num(inf) would
-        // serialize back as null, silently changing the value's
-        // type between plan, hash, and execution.
+        if is_integer_form {
+            // An integer literal beyond 2^53 cannot be named
+            // exactly by the f64 storage: 9007199254740993
+            // would silently become ...992 and collide in
+            // plan hashes / arguments. Refuse, do not round.
+            let digits = &text[text.starts_with('-') as usize..];
+            if digits.len() > 16 || (digits.len() == 16 && digits > "9007199254740992") {
+                return Err(format!(
+                    "integer literal beyond exact range at offset {start}"
+                ));
+            }
+            let _ = int_end;
+        }
         match text.parse::<f64>() {
-            Ok(n) if n.is_finite() => Ok(Json::Num(n)),
-            // Do not reflect an unbounded hostile token into
-            // the error reply / logs.
+            Ok(n) if n.is_finite() => {
+                // Nonzero mantissa underflowing to 0 (1e-999)
+                // silently changes the value; refuse.
+                if n == 0.0 && text.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+                    // ...but only if a nonzero digit is in the
+                    // mantissa, not merely the exponent (0e999).
+                    let mantissa = text.split(['e', 'E']).next().unwrap_or(text);
+                    if mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+                        return Err(format!("number underflows to zero at offset {start}"));
+                    }
+                }
+                Ok(Json::Num(n))
+            }
             _ => Err(format!(
                 "invalid number at offset {start} ({} bytes)",
                 text.len()

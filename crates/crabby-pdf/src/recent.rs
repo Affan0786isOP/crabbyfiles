@@ -313,8 +313,11 @@ impl RecentFiles {
 /// conventions (no registry, plain files).
 fn env_nonempty(name: &str) -> Option<std::ffi::OsString> {
     // An empty XDG_CONFIG_HOME/HOME/APPDATA is unset per
-    // spec, not a relative config root.
-    std::env::var_os(name).filter(|v| !v.is_empty())
+    // spec, not a relative config root. A relative value
+    // is invalid too (XDG basedir spec): honouring it
+    // would scatter reading history into whatever
+    // directory the app happened to launch from.
+    std::env::var_os(name).filter(|v| Path::new(v).is_absolute())
 }
 
 pub fn default_recent_path() -> PathBuf {
