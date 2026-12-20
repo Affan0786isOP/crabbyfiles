@@ -133,7 +133,12 @@ fn is_slug(s: &str) -> bool {
 /// Relative path or `~/...`, never absolute, never escaping via `..`
 /// (mirrors the Settings model's `is_safe_rel_path`).
 fn is_safe_rel_path(s: &str) -> bool {
-    if s.is_empty() || s.len() > 256 || s.contains('\\') || s.contains('\0') {
+    if s.is_empty()
+        || s.len() > 256
+        || s.contains('\\')
+        || s.chars()
+            .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
+    {
         return false;
     }
     let body = s.strip_prefix("~/").unwrap_or(s);
@@ -149,9 +154,10 @@ fn is_basename(s: &str) -> bool {
         && s.len() <= 128
         && s != "."
         && s != ".."
-        && !s.contains('/')
-        && !s.contains('\\')
-        && !s.contains('\0')
+        && !s.contains(['/', '\\', '<', '>', ':', '"', '|', '?', '*'])
+        && !s
+            .chars()
+            .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
 }
 
 fn is_valid_env_key(key: &str) -> bool {
@@ -219,13 +225,23 @@ fn validate_profile(p: &GamingCompatProfile) -> Result<(), String> {
     if !is_slug(&p.id) {
         return Err(at("id must be a lowercase slug (a-z, 0-9, -, _)"));
     }
-    if p.name.trim().is_empty() || p.name.len() > 64 || p.name.chars().any(char::is_control) {
+    if p.name.trim().is_empty()
+        || p.name.len() > 64
+        || p.name
+            .chars()
+            .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
+    {
         return Err(at("name must be 1..=64 characters, no controls"));
     }
-    let version_ok = p.version.len() <= 32
-        && p.version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
+    // A version pin must name something: punctuation-only
+    // (`...`, `---`, `+`) contains no digit or letter and
+    // can never match a detected runtime.
+    let version_ok = p.version.is_empty()
+        || (p.version.len() <= 32
+            && p.version.bytes().any(|b| b.is_ascii_alphanumeric())
+            && p.version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')));
     if !version_ok {
         return Err(at(
             "version: letters, digits, '.', '-', '_', '+' only, max 32",
@@ -290,7 +306,12 @@ fn parse_game_line(v: &str) -> Result<GamingGameAssignment, String> {
     if !is_slug(f[0]) {
         return Err(format!("game {:?}: id must be a lowercase slug", f[0]));
     }
-    if f[1].trim().is_empty() || f[1].len() > 96 || f[1].chars().any(char::is_control) {
+    if f[1].trim().is_empty()
+        || f[1].len() > 96
+        || f[1]
+            .chars()
+            .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
+    {
         return Err(format!("game {:?}: title must be 1..=96 characters", f[0]));
     }
     if !is_basename(f[2]) {
@@ -1146,6 +1167,42 @@ compat=wine-staging|Wine Staging|wine|staging|true|false|esync|pfx-wine||\n";
                 .default_profile_id
                 .as_deref(),
             Some("wine-staging")
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    fn compat(version: &str, name: &str, prefix: &str) -> String {
+        format!("compat=p1|{name}|proton|{version}|true|false|esync|{prefix}||\n")
+    }
+    #[test]
+    fn proof89_gaming_version_name_prefix_executable_strictness() {
+        for bad in [
+            compat("...", "Name", "pfx"),
+            compat("---", "Name", "pfx"),
+            compat("+", "Name", "pfx"),
+            compat("9.0", "Evil\u{202e}Name", "pfx"),
+            compat("9.0", "Name", "pfx/\u{2060}evil"),
+            compat("9.0", "Name", "pfx/\tevil"),
+        ] {
+            assert!(parse_gaming_compat(&bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(parse_gaming_compat(&compat("9.0-4", "Name", "pfx")).is_ok());
+        let game = "compat=p1|Name|proton|9.0|true|false|esync|pfx||\n\
+                    game=g1|Title|a|b.exe|discrete||p1|\n";
+        // '|' splits fields, so use a windows-invalid char that stays in-field:
+        let game = game.replace("a|b.exe", "a<b>.exe");
+        assert!(
+            parse_gaming_compat(&game).is_err(),
+            "windows-invalid exe accepted"
+        );
+        let game2 = "compat=p1|Name|proton|9.0|true|false|esync|pfx||\n\
+                     game=g1|Evil\u{2028}Title|game.exe|discrete||p1|\n";
+        assert!(
+            parse_gaming_compat(game2).is_err(),
+            "format-char title accepted"
         );
     }
 }

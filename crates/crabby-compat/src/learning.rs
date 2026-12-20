@@ -33,7 +33,11 @@ fn program_key_ok(key: &str) -> bool {
 }
 
 fn runtime_id_ok(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_RUNTIME_ID_LEN && !id.chars().any(char::is_control)
+    !id.is_empty()
+        && id.len() <= MAX_RUNTIME_ID_LEN
+        && !id
+            .chars()
+            .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
 }
 
 /// Cap on a store file read from disk: 512 records with bounded
@@ -1341,5 +1345,16 @@ mod tests {
         assert_eq!(store.excluded_programs(), &["good.exe".to_string()]);
         assert!(store.records().is_empty());
         assert_eq!(store.success_entries(), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_runtime_id_format_chars_refused() {
+        assert!(!runtime_id_ok("proton\u{202e}9"));
+        assert!(runtime_id_ok("proton:Proton 9.0"));
+        assert!(runtime_id_ok("proton:GE-Proton9-20"));
     }
 }

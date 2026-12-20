@@ -270,7 +270,12 @@ pub fn parse_lnk_target(bytes: &[u8]) -> Option<String> {
     }
     // A target is a plain path: no control characters (a
     // newline could forge log/desktop lines downstream).
-    let sane = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
+    let sane = |s: &str| {
+        !s.is_empty()
+            && !s
+                .chars()
+                .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
+    };
     // Unicode LocalBasePath offset exists when header >= 0x24.
     // A present-but-invalid Unicode offset (into the header,
     // unterminated, control-bearing) refuses the shortcut
@@ -335,11 +340,23 @@ pub fn try_render_desktop_entry(exec_path: &Path) -> Result<String, String> {
     if exec.is_empty() {
         return Err("exec path is empty".to_string());
     }
-    if exec.chars().any(char::is_control) {
+    if exec
+        .chars()
+        .any(|c| c.is_control() || crate::textfmt::is_format_char(c))
+    {
         return Err(
-            "exec path contains control characters; refusing to write a desktop entry for it"
+            "exec path contains control or bidi/format characters; refusing to write a desktop entry for it"
                 .to_string(),
         );
+    }
+    // A relative Exec resolves through PATH at click time:
+    // whichever `crabby-compat` (or planted namesake) is
+    // first there would run, not the binary this entry was
+    // rendered for.
+    if !exec_path.is_absolute() {
+        return Err(format!(
+            "exec path {exec:?} is not absolute; refusing a desktop entry              whose handler would resolve through PATH"
+        ));
     }
     let mut quoted = String::with_capacity(exec.len() + 2);
     quoted.push('"');
@@ -390,6 +407,22 @@ pub fn render_desktop_entry(exec_path: &Path) -> String {
 /// `[Default Applications]` section only. `[Added Associations]`
 /// merely registers a handler as available; it does not make it
 /// the default, so it never counts here.
+/// A desktop-file id is one file name ending in `.desktop`
+/// (`org.example.App.desktop`): no path separators or `..`
+/// (a handler id is resolved inside applications dirs, so a
+/// traversal spelling names a file outside them), no
+/// leading dot, and no whitespace/control/format characters.
+fn is_desktop_id(id: &str) -> bool {
+    id.len() > ".desktop".len()
+        && id.len() <= 255
+        && id.ends_with(".desktop")
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
 pub fn parse_mimeapps(text: &str) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     let mut in_section = false;
@@ -407,7 +440,7 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, Vec<String>)> {
                 mime.trim().to_string(),
                 ids.split(';')
                     .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| is_desktop_id(s))
                     .collect(),
             ));
         }
@@ -1353,5 +1386,56 @@ mod tests {
         let pos = b.windows(5).position(|w| w == b"Games").unwrap();
         b[pos] = 0xe9;
         assert_eq!(parse_lnk_target(&b), None, "lossy ANSI target accepted");
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    fn lnk(target: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 76];
+        b[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        b[4..20].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46,
+        ]);
+        b[0x14..0x18].copy_from_slice(&0x2u32.to_le_bytes());
+        let mut info = vec![0u8; 0x1C];
+        info.extend_from_slice(target.as_bytes());
+        info.push(0);
+        let size = info.len() as u32;
+        info[0..4].copy_from_slice(&size.to_le_bytes());
+        info[4..8].copy_from_slice(&0x1Cu32.to_le_bytes());
+        info[8..12].copy_from_slice(&1u32.to_le_bytes());
+        info[0x10..0x14].copy_from_slice(&0x1Cu32.to_le_bytes());
+        b.extend_from_slice(&info);
+        b
+    }
+    #[test]
+    fn proof89_lnk_target_format_chars_refused() {
+        assert_eq!(
+            parse_lnk_target(&lnk("C:\\Games\\evil\u{202e}exe.txt")),
+            None
+        );
+        assert_eq!(
+            parse_lnk_target(&lnk("C:\\Games\\evil\u{2028}Exec=x")),
+            None
+        );
+        assert!(parse_lnk_target(&lnk("C:\\Games\\Starfall.exe")).is_some());
+    }
+    #[test]
+    fn proof89_desktop_exec_absolute_and_format_free() {
+        assert!(try_render_desktop_entry(Path::new("crabby-compat")).is_err());
+        assert!(try_render_desktop_entry(Path::new("../../evil")).is_err());
+        assert!(try_render_desktop_entry(Path::new("/opt/evil\u{202e}crabby")).is_err());
+        assert!(try_render_desktop_entry(Path::new("/opt/crabby-compat")).is_ok());
+    }
+    #[test]
+    fn proof89_mimeapps_handler_ids_validated() {
+        let text = "[Default Applications]\n\
+            application/x-msi=../evil.desktop;good.desktop;\n\
+            text/plain=notadesktop;also/bad.desktop;fine.desktop;\n";
+        let parsed = parse_mimeapps(text);
+        assert_eq!(parsed[0].1, vec!["good.desktop".to_string()]);
+        assert_eq!(parsed[1].1, vec!["fine.desktop".to_string()]);
     }
 }

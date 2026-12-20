@@ -25,6 +25,27 @@ pub(crate) fn esc(field: &str) -> String {
 /// through this can neither forge extra verdict lines nor drive
 /// the terminal. This is stricter than [`esc`], which is only a
 /// store-format escaper.
+/// Invisible format/bidi/separator characters that spoof
+/// displayed text without being control characters: soft
+/// hyphen, combining grapheme joiner, Arabic letter mark,
+/// Khmer inherent vowels, Mongolian vowel separator, zero
+/// width/bidi marks and embeddings/isolates, line/paragraph
+/// separators, word joiner and deprecated format controls,
+/// Braille blank, Hangul filler, variation selectors, BOM,
+/// halfwidth Hangul filler, interlinear annotation anchors,
+/// and tag characters. One shared set so every display
+/// escaper and name/title/id validator refuses the same
+/// spoofing alphabet.
+pub(crate) fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{ffa0}' | '\u{fff9}'..='\u{fffc}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+
 pub fn esc_display(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -33,17 +54,7 @@ pub fn esc_display(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control()
-                || matches!(
-                    c,
-                    '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{feff}'
-                ) =>
-            {
+            c if c.is_control() || is_format_char(c) => {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32));
             }
             c => out.push(c),
@@ -445,5 +456,35 @@ mod parent_guard_tests {
         std::fs::write(dir.join("afile"), "x").unwrap();
         assert!(refuse_symlinked_store_parent(&dir.join("afile/store.txt"), "store").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof89_tests {
+    use super::*;
+    #[test]
+    fn proof89_esc_display_extended_format_set() {
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{17b4}',
+            '\u{180e}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2065}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fffc}',
+            '\u{e0001}',
+            '\u{e0020}',
+        ] {
+            let out = esc_display(&format!("x{c}ready"));
+            assert!(!out.contains(c), "U+{:04X} leaked raw: {out:?}", c as u32);
+        }
     }
 }
