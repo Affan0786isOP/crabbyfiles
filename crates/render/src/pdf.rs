@@ -80,14 +80,14 @@ impl Obj {
     fn as_f32(&self) -> Option<f32> {
         match self {
             Obj::Int(i) => Some(*i as f32),
-            Obj::Real(r) => Some(*r as f32),
+            Obj::Real(r) if r.is_finite() => Some(*r as f32),
             _ => None,
         }
     }
     fn as_i64(&self) -> Option<i64> {
         match self {
             Obj::Int(i) => Some(*i),
-            Obj::Real(r) => Some(*r as i64),
+            Obj::Real(r) if r.is_finite() && r.abs() <= 9.0e15 => Some(*r as i64),
             _ => None,
         }
     }
@@ -124,6 +124,25 @@ fn is_delim(b: u8) -> bool {
         b,
         b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
     )
+}
+
+/// PDF number token: `[+-]digits[.digits]` or `[+-].digits`.
+/// No exponent, no inf/NaN (those are not PDF numbers).
+fn parse_pdf_number(tok: &str) -> Option<Obj> {
+    let body = tok.strip_prefix(['+', '-']).unwrap_or(tok);
+    if body.is_empty()
+        || !body.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || body.matches('.').count() > 1
+        || !body.bytes().any(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if body.contains('.') {
+        let r: f64 = tok.parse().ok()?;
+        r.is_finite().then_some(Obj::Real(r))
+    } else {
+        tok.parse::<i64>().ok().map(Obj::Int)
+    }
 }
 
 impl<'a> Lexer<'a> {
@@ -196,6 +215,9 @@ impl<'a> Lexer<'a> {
                             _ => return Err(corrupt("pdf dict key not a name")),
                         };
                         let value = self.parse_object(depth + 1)?;
+                        if dict.len() >= 100_000 {
+                            return Err(corrupt("pdf dict too large"));
+                        }
                         dict.push((key, value));
                     }
                     Ok(Obj::Dict(dict))
@@ -203,14 +225,23 @@ impl<'a> Lexer<'a> {
                     // Hex string.
                     self.pos += 1;
                     let mut nibbles: Vec<u8> = Vec::new();
-                    while self.pos < self.data.len() && self.data[self.pos] != b'>' {
-                        let c = self.data[self.pos];
-                        if let Some(v) = (c as char).to_digit(16) {
-                            nibbles.push(v as u8);
-                        }
+                    loop {
+                        let c = *self
+                            .data
+                            .get(self.pos)
+                            .ok_or(corrupt("pdf hex string truncated"))?;
                         self.pos += 1;
+                        if c == b'>' {
+                            break;
+                        }
+                        if is_ws(c) {
+                            continue;
+                        }
+                        let v = (c as char)
+                            .to_digit(16)
+                            .ok_or(corrupt("pdf hex string has non-hex byte"))?;
+                        nibbles.push(v as u8);
                     }
-                    self.pos += 1; // '>'
                     if nibbles.len() % 2 == 1 {
                         nibbles.push(0);
                     }
@@ -230,7 +261,12 @@ impl<'a> Lexer<'a> {
                             break;
                         }
                         None => return Err(corrupt("pdf array truncated")),
-                        _ => arr.push(self.parse_object(depth + 1)?),
+                        _ => {
+                            if arr.len() >= 1_000_000 {
+                                return Err(corrupt("pdf array too large"));
+                            }
+                            arr.push(self.parse_object(depth + 1)?)
+                        }
                     }
                 }
                 Ok(Obj::Array(arr))
@@ -242,11 +278,13 @@ impl<'a> Lexer<'a> {
                     && !is_ws(self.data[self.pos])
                     && !is_delim(self.data[self.pos])
                 {
-                    if self.data[self.pos] == b'#'
-                        && self.pos + 2 < self.data.len()
-                        && (self.data[self.pos + 1] as char).is_ascii_hexdigit()
-                        && (self.data[self.pos + 2] as char).is_ascii_hexdigit()
-                    {
+                    if self.data[self.pos] == b'#' {
+                        if !(self.pos + 2 < self.data.len()
+                            && (self.data[self.pos + 1] as char).is_ascii_hexdigit()
+                            && (self.data[self.pos + 2] as char).is_ascii_hexdigit())
+                        {
+                            return Err(corrupt("pdf name has bad # escape"));
+                        }
                         let hi = (self.data[self.pos + 1] as char).to_digit(16).unwrap();
                         let lo = (self.data[self.pos + 2] as char).to_digit(16).unwrap();
                         name.push((hi * 16 + lo) as u8);
@@ -262,12 +300,16 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 let mut out = Vec::new();
                 let mut nest = 1i32;
+                let mut terminated = false;
                 while self.pos < self.data.len() {
                     let c = self.data[self.pos];
                     self.pos += 1;
                     match c {
                         b'\\' => {
-                            let e = *self.data.get(self.pos).unwrap_or(&b' ');
+                            let e = *self
+                                .data
+                                .get(self.pos)
+                                .ok_or(corrupt("pdf string truncated"))?;
                             self.pos += 1;
                             match e {
                                 b'n' => out.push(b'\n'),
@@ -305,12 +347,16 @@ impl<'a> Lexer<'a> {
                         b')' => {
                             nest -= 1;
                             if nest == 0 {
+                                terminated = true;
                                 break;
                             }
                             out.push(c);
                         }
                         _ => out.push(c),
                     }
+                }
+                if !terminated {
+                    return Err(corrupt("pdf string truncated"));
                 }
                 Ok(Obj::Str(out))
             }
@@ -323,13 +369,17 @@ impl<'a> Lexer<'a> {
                     "null" => return Ok(Obj::Null),
                     _ => {}
                 }
-                if let Ok(i) = tok.parse::<i64>() {
-                    // Look ahead for "g R".
+                if let Some(Obj::Int(i)) = parse_pdf_number(&tok) {
                     let save = self.pos;
                     if let Some(tok2) = self.keyword() {
-                        if let Ok(g) = tok2.parse::<i64>() {
+                        if let Some(Obj::Int(g)) = parse_pdf_number(&tok2) {
                             let save2 = self.pos;
-                            if self.keyword().as_deref() == Some("R") && i >= 0 && g >= 0 {
+                            if self.keyword().as_deref() == Some("R") {
+                                if !(1..=u32::MAX as i64).contains(&i)
+                                    || !(0..=u16::MAX as i64).contains(&g)
+                                {
+                                    return Err(corrupt("pdf indirect reference out of range"));
+                                }
                                 return Ok(Obj::Ref(i as u32, g as u16));
                             }
                             self.pos = save2;
@@ -338,8 +388,8 @@ impl<'a> Lexer<'a> {
                     self.pos = save;
                     return Ok(Obj::Int(i));
                 }
-                if let Ok(r) = tok.parse::<f64>() {
-                    return Ok(Obj::Real(r));
+                if let Some(obj) = parse_pdf_number(&tok) {
+                    return Ok(obj);
                 }
                 Err(corrupt("pdf token not an object"))
             }
@@ -456,7 +506,7 @@ pub struct PdfDocument {
     trailer: Vec<(String, Obj)>,
     pages: Vec<PageInfo>,
     /// Decoded object-stream cache: objstm number -> objects by index.
-    objstm_cache: std::cell::RefCell<HashMap<u32, Vec<Obj>>>,
+    objstm_cache: std::cell::RefCell<HashMap<u32, Vec<(u32, Obj)>>>,
     version: String,
     optional_content: OptionalContentState,
     oc_warnings: std::cell::RefCell<Vec<String>>,
@@ -467,9 +517,15 @@ impl PdfDocument {
     pub fn open(data: &[u8]) -> Result<PdfDocument> {
         let header = find_subslice(&data[..data.len().min(1024)], b"%PDF-")
             .ok_or(corrupt("not a pdf file"))?;
-        let version = String::from_utf8_lossy(&data[header + 5..(header + 8).min(data.len())])
-            .trim()
-            .to_string();
+        let version_bytes = data.get(header + 5..header + 8).unwrap_or(&[]);
+        let version_ok = version_bytes.len() == 3
+            && version_bytes[1] == b'.'
+            && version_bytes[2].is_ascii_digit()
+            && (version_bytes[0] == b'1' || version_bytes == b"2.0");
+        if !version_ok {
+            return Err(corrupt("pdf header version not recognised"));
+        }
+        let version = String::from_utf8_lossy(version_bytes).into_owned();
         let mut doc = PdfDocument {
             data: data.to_vec(),
             xref: HashMap::new(),
@@ -504,8 +560,10 @@ impl PdfDocument {
             doc.scan_objects();
             doc.expand_object_streams_fallback();
         }
-        if dict_get(&doc.trailer, "Encrypt").is_some() {
-            return Err(unsupported("encrypted pdf"));
+        if let Some(encrypt) = dict_get(&doc.trailer, "Encrypt") {
+            if !matches!(doc.resolve(encrypt), Obj::Null) {
+                return Err(unsupported("encrypted pdf"));
+            }
         }
         let first_collect = doc.collect_pages();
         if first_collect.is_err() || doc.pages.is_empty() {
@@ -563,7 +621,10 @@ impl PdfDocument {
             .get(index)
             .ok_or(corrupt("pdf page out of range"))?;
         let (pw, ph) = self.page_size(index).unwrap();
-        if !(pw > 0.0 && ph > 0.0) || !scale.is_finite() || scale <= 0.0 {
+        if !(pw.is_finite() && ph.is_finite() && pw > 0.0 && ph > 0.0)
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
             return Err(corrupt("pdf page has no size"));
         }
         let scale = scale.min(16.0);
@@ -593,21 +654,33 @@ impl PdfDocument {
             .unwrap_or(Obj::Dict(Vec::new()));
         let mut state = GState::new(ctm);
         if let Some(contents) = dict_get(&page.dict, "Contents").cloned() {
+            // A present-but-corrupt content stream is not a blank
+            // page: refuse rather than render white as success.
             let mut streams = Vec::new();
             match self.resolve(&contents) {
                 Obj::Array(items) => {
+                    if items.is_empty() {
+                        return Err(corrupt("pdf page contents array is empty"));
+                    }
                     for item in &items {
-                        if let Obj::Stream(d, raw) = self.resolve(item) {
-                            streams.push((d, raw));
+                        match self.resolve(item) {
+                            Obj::Stream(d, raw) => streams.push((d, raw)),
+                            // A freed/deleted content object is
+                            // absent, not corrupt.
+                            Obj::Null => {}
+                            _ => return Err(corrupt("pdf page contents is not a stream")),
                         }
                     }
                 }
                 Obj::Stream(d, raw) => streams.push((d, raw)),
-                _ => {}
+                Obj::Null => {}
+                _ => return Err(corrupt("pdf page contents is not a stream")),
             }
             for (dict, raw) in streams {
-                if let Ok(bytes) = self.decode_stream(&dict, &raw) {
-                    interp.run(&bytes, &resources, &mut state, 0, 0, false);
+                let bytes = self.decode_stream(&dict, &raw)?;
+                interp.run(&bytes, &resources, &mut state, 0, 0, false);
+                if interp.failed {
+                    return Err(corrupt("pdf content stream is malformed or too large"));
                 }
             }
         }
@@ -617,6 +690,9 @@ impl PdfDocument {
     /// Render a page scaled to fit within `max_w` x `max_h` (never above
     /// 2 px/pt, so thumbnails stay cheap).
     pub fn render_page_fit(&self, index: usize, max_w: u32, max_h: u32) -> Result<Image> {
+        if max_w == 0 || max_h == 0 {
+            return Err(corrupt("pdf render fit box is empty"));
+        }
         let (pw, ph) = self
             .page_size(index)
             .ok_or(corrupt("pdf page out of range"))?;
@@ -746,18 +822,31 @@ impl PdfDocument {
                     .keyword()
                     .and_then(|t| t.parse().ok())
                     .ok_or(corrupt("bad xref section"))?;
+                if first < 0
+                    || count < 0
+                    || first + count > 10_000_000
+                    || count as usize > (self.data.len() - lex.pos) / 4 + 1
+                {
+                    return Err(corrupt("xref section range out of bounds"));
+                }
                 for i in 0..count {
-                    // Entries are fixed 20-byte lines; parse leniently.
                     lex.skip_ws();
-                    let off_tok = lex.keyword().unwrap_or_default();
-                    let _gen = lex.keyword().unwrap_or_default();
-                    let kind = lex.keyword().unwrap_or_default();
+                    let off_tok = lex.keyword().ok_or(corrupt("xref entry truncated"))?;
+                    let gen_tok = lex.keyword().ok_or(corrupt("xref entry truncated"))?;
+                    let kind = lex.keyword().ok_or(corrupt("xref entry truncated"))?;
+                    let off: usize = off_tok
+                        .parse()
+                        .map_err(|_| corrupt("bad xref entry offset"))?;
+                    let _gen: u32 = gen_tok
+                        .parse()
+                        .map_err(|_| corrupt("bad xref entry generation"))?;
                     let num = (first + i) as u32;
                     match kind.as_str() {
                         "n" => {
-                            if let Ok(off) = off_tok.parse::<usize>() {
-                                entries.entry(num).or_insert(XrefEntry::Normal(off));
+                            if off >= self.data.len() {
+                                return Err(corrupt("xref entry offset past end of file"));
                             }
+                            entries.entry(num).or_insert(XrefEntry::Normal(off));
                         }
                         // Free entries are recorded, not skipped:
                         // they shadow older revisions (and, in a
@@ -766,7 +855,7 @@ impl PdfDocument {
                         "f" => {
                             entries.entry(num).or_insert(XrefEntry::Free);
                         }
-                        _ => {}
+                        _ => return Err(corrupt("bad xref entry type")),
                     }
                 }
             }
@@ -777,34 +866,77 @@ impl PdfDocument {
         } else {
             // Cross-reference stream: an indirect stream object.
             let obj = self
-                .parse_indirect_at(offset)
+                .parse_indirect_at(offset, None)
                 .ok_or(corrupt("bad xref stream"))?;
             let (dict, raw) = match obj {
                 Obj::Stream(d, r) => (d, r),
                 _ => return Err(corrupt("xref is not a stream")),
             };
+            if dict_get(&dict, "Type")
+                .and_then(|o| self.resolve(o).as_name().map(|n| n.to_string()))
+                .as_deref()
+                != Some("XRef")
+            {
+                return Err(corrupt("xref stream missing /Type /XRef"));
+            }
             let decoded = self.decode_stream(&dict, &raw)?;
             let w = match dict_get(&dict, "W").map(|o| self.resolve(o)) {
-                Some(Obj::Array(a)) if a.len() == 3 => [
-                    a[0].as_i64().unwrap_or(0) as usize,
-                    a[1].as_i64().unwrap_or(0) as usize,
-                    a[2].as_i64().unwrap_or(0) as usize,
-                ],
+                Some(Obj::Array(a)) if a.len() == 3 => {
+                    let mut w = [0usize; 3];
+                    for (i, o) in a.iter().enumerate() {
+                        let v = o.as_i64().ok_or(corrupt("bad xref stream /W"))?;
+                        if !(0..=8).contains(&v) {
+                            return Err(corrupt("bad xref stream /W"));
+                        }
+                        w[i] = v as usize;
+                    }
+                    w
+                }
                 _ => return Err(corrupt("xref stream missing /W")),
             };
             let size = dict_get(&dict, "Size")
                 .and_then(|o| self.resolve(o).as_i64())
-                .unwrap_or(0);
+                .ok_or(corrupt("xref stream missing /Size"))?;
+            if !(0..=10_000_000).contains(&size) {
+                return Err(corrupt("xref stream /Size out of range"));
+            }
             let index = match dict_get(&dict, "Index").map(|o| self.resolve(o)) {
-                Some(Obj::Array(a)) => a
-                    .chunks(2)
-                    .filter_map(|p| Some((p.first()?.as_i64()?, p.get(1)?.as_i64()?)))
-                    .collect::<Vec<_>>(),
-                _ => vec![(0, size)],
+                None => vec![(0, size)],
+                Some(Obj::Array(a)) => {
+                    if a.len() % 2 != 0 {
+                        return Err(corrupt("bad xref stream /Index"));
+                    }
+                    let mut out = Vec::with_capacity(a.len() / 2);
+                    for pair in a.chunks(2) {
+                        let first = pair[0].as_i64().ok_or(corrupt("bad xref stream /Index"))?;
+                        let count = pair[1].as_i64().ok_or(corrupt("bad xref stream /Index"))?;
+                        out.push((first, count));
+                    }
+                    out
+                }
+                Some(_) => return Err(corrupt("bad xref stream /Index")),
             };
             let entry_len = w[0] + w[1] + w[2];
             if entry_len == 0 {
                 return Err(corrupt("xref stream zero-width entries"));
+            }
+            let mut total_entries: i64 = 0;
+            let mut ranges: Vec<(i64, i64)> = Vec::new();
+            for &(first, count) in &index {
+                if first < 0 || count < 0 || first + count > size {
+                    return Err(corrupt("xref stream /Index out of range"));
+                }
+                if ranges
+                    .iter()
+                    .any(|&(f, c)| first < f + c && f < first + count)
+                {
+                    return Err(corrupt("xref stream /Index ranges overlap"));
+                }
+                ranges.push((first, count));
+                total_entries += count;
+            }
+            if total_entries as usize * entry_len != decoded.len() {
+                return Err(corrupt("xref stream data length mismatch"));
             }
             let mut pos = 0usize;
             let read_field = |bytes: &[u8], width: usize, default: u64| -> u64 {
@@ -819,9 +951,6 @@ impl PdfDocument {
             };
             for (first, count) in index {
                 for i in 0..count {
-                    if pos + entry_len > decoded.len() {
-                        break;
-                    }
                     let e = &decoded[pos..pos + entry_len];
                     pos += entry_len;
                     let kind = read_field(e, w[0], 1);
@@ -830,8 +959,18 @@ impl PdfDocument {
                     let num = (first + i) as u32;
                     let entry = match kind {
                         0 => XrefEntry::Free,
-                        1 => XrefEntry::Normal(f2 as usize),
-                        2 => XrefEntry::Compressed(f2 as u32, f3 as u32),
+                        1 => {
+                            if f2 as usize >= self.data.len() || f3 > u16::MAX as u64 {
+                                return Err(corrupt("xref stream entry out of range"));
+                            }
+                            XrefEntry::Normal(f2 as usize)
+                        }
+                        2 => {
+                            if f2 == 0 || f2 > u32::MAX as u64 || f3 > 1_000_000 {
+                                return Err(corrupt("xref stream entry out of range"));
+                            }
+                            XrefEntry::Compressed(f2 as u32, f3 as u32)
+                        }
                         _ => return Err(corrupt("xref stream entry has unknown type")),
                     };
                     entries.entry(num).or_insert(entry);
@@ -971,18 +1110,34 @@ impl PdfDocument {
     }
 
     /// Parse an indirect object at a byte offset (`n g obj ... endobj`).
-    fn parse_indirect_at(&self, offset: usize) -> Option<Obj> {
+    /// When `expected` is given, the header number (and generation,
+    /// if given) must match: an xref entry pointing at a different
+    /// object is not that object.
+    fn parse_indirect_at(
+        &self,
+        offset: usize,
+        expected: Option<(u32, Option<u16>)>,
+    ) -> Option<Obj> {
         let mut lex = Lexer::new(&self.data, offset);
-        let _num: i64 = lex.keyword()?.parse().ok()?;
-        let _gen: i64 = lex.keyword()?.parse().ok()?;
+        let num: i64 = lex.keyword()?.parse().ok()?;
+        let gen: i64 = lex.keyword()?.parse().ok()?;
+        if num < 1 || num > u32::MAX as i64 || !(0..=u16::MAX as i64).contains(&gen) {
+            return None;
+        }
+        if let Some((want_num, want_gen)) = expected {
+            if num as u32 != want_num || want_gen.is_some_and(|g| gen as u16 != g) {
+                return None;
+            }
+        }
         if lex.keyword().as_deref() != Some("obj") {
             return None;
         }
         let obj = lex.parse_object(0).ok()?;
         if let Obj::Dict(dict) = obj {
-            let save = lex.pos;
             lex.skip_ws();
-            if self.data[lex.pos..].starts_with(b"stream") {
+            if self.data[lex.pos..].starts_with(b"stream")
+                && matches!(self.data.get(lex.pos + 6), Some(b'\r') | Some(b'\n'))
+            {
                 lex.pos += 6;
                 // EOL after stream keyword: CRLF or LF (a lone CR is data).
                 if self.data.get(lex.pos) == Some(&b'\r')
@@ -994,79 +1149,136 @@ impl PdfDocument {
                 }
                 let start = lex.pos;
                 let declared = dict_get(&dict, "Length").and_then(|o| match o {
-                    Obj::Int(i) => Some(*i as usize),
-                    Obj::Ref(n, _) => match self.get_object(*n) {
-                        Obj::Int(i) => Some(i as usize),
+                    Obj::Int(i) if *i >= 0 => Some(*i as usize),
+                    Obj::Ref(n, g) => match self.get_object_ref(*n, Some(*g)) {
+                        Obj::Int(i) if i >= 0 => Some(i as usize),
                         _ => None,
                     },
                     _ => None,
                 });
-                let raw = match declared {
+                let (raw, endstream_at) = match declared {
                     Some(len)
-                        if start + len <= self.data.len()
-                            && self.data[start + len..]
-                                .trim_ascii_start()
-                                .starts_with(b"endstream") =>
+                        if start.checked_add(len).is_some_and(|end| {
+                            end <= self.data.len()
+                                && self.data[end..]
+                                    .trim_ascii_start()
+                                    .starts_with(b"endstream")
+                        }) =>
                     {
-                        self.data[start..start + len].to_vec()
+                        let end = start + len;
+                        let skip =
+                            self.data[end..].len() - self.data[end..].trim_ascii_start().len();
+                        (self.data[start..end].to_vec(), end + skip)
                     }
                     _ => {
                         // Search for endstream; trim one trailing EOL.
-                        let end = find_subslice(&self.data[start..], b"endstream")
-                            .map(|p| start + p)
-                            .unwrap_or(self.data.len());
+                        let end =
+                            find_subslice(&self.data[start..], b"endstream").map(|p| start + p)?;
                         let mut raw = &self.data[start..end];
                         if raw.ends_with(b"\r\n") {
                             raw = &raw[..raw.len() - 2];
                         } else if raw.ends_with(b"\n") || raw.ends_with(b"\r") {
                             raw = &raw[..raw.len() - 1];
                         }
-                        raw.to_vec()
+                        (raw.to_vec(), end)
                     }
                 };
+                let mut tail = Lexer::new(&self.data, endstream_at + "endstream".len());
+                if tail.keyword().as_deref() != Some("endobj") {
+                    return None;
+                }
                 return Some(Obj::Stream(dict, raw));
             }
-            let _ = save;
+            if lex.keyword().as_deref() != Some("endobj") {
+                return None;
+            }
             return Some(Obj::Dict(dict));
+        }
+        if lex.keyword().as_deref() != Some("endobj") {
+            return None;
         }
         Some(obj)
     }
 
     fn get_object(&self, num: u32) -> Obj {
+        self.get_object_ref(num, None)
+    }
+
+    fn get_object_ref(&self, num: u32, gen: Option<u16>) -> Obj {
         match self.xref.get(&num) {
             Some(XrefEntry::Free) => Obj::Null,
-            Some(XrefEntry::Normal(off)) => self.parse_indirect_at(*off).unwrap_or(Obj::Null),
+            Some(XrefEntry::Normal(off)) => self
+                .parse_indirect_at(*off, Some((num, gen)))
+                .unwrap_or(Obj::Null),
             Some(XrefEntry::Compressed(stm, index)) => {
+                // Compressed objects have generation 0.
+                if gen.is_some_and(|g| g != 0) {
+                    return Obj::Null;
+                }
                 let (stm, index) = (*stm, *index);
-                let mut cache = self.objstm_cache.borrow_mut();
-                let objects = cache
-                    .entry(stm)
-                    .or_insert_with(|| self.load_object_stream(stm).unwrap_or_default());
-                objects.get(index as usize).cloned().unwrap_or(Obj::Null)
+                if !self.objstm_cache.borrow().contains_key(&stm) {
+                    // Load without holding the cache borrow: loading
+                    // itself resolves objects.
+                    let objects = self.load_object_stream(stm).unwrap_or_default();
+                    self.objstm_cache.borrow_mut().insert(stm, objects);
+                }
+                let cache = self.objstm_cache.borrow();
+                match cache.get(&stm).and_then(|o| o.get(index as usize)) {
+                    // The object-stream header must name this object
+                    // at this index.
+                    Some((header_num, obj)) if *header_num == num => obj.clone(),
+                    _ => Obj::Null,
+                }
             }
             None => Obj::Null,
         }
     }
 
-    fn load_object_stream(&self, num: u32) -> Option<Vec<Obj>> {
+    fn load_object_stream(&self, num: u32) -> Option<Vec<(u32, Obj)>> {
         let (dict, raw) = match self.get_object(num) {
-            Obj::Stream(d, r) => (d, r),
+            Obj::Stream(d, r)
+                if dict_get(&d, "Type").and_then(|o| o.as_name()) == Some("ObjStm") =>
+            {
+                (d, r)
+            }
             _ => return None,
         };
         let decoded = self.decode_stream(&dict, &raw).ok()?;
-        let count = dict_get(&dict, "N")?.as_i64()? as usize;
-        let first = dict_get(&dict, "First")?.as_i64()? as usize;
-        let mut lex = Lexer::new(&decoded, 0);
-        let mut offsets = Vec::new();
-        for _ in 0..count {
-            let _n: i64 = lex.keyword()?.parse().ok()?;
-            let off: usize = lex.keyword()?.parse().ok()?;
-            offsets.push(off);
+        let count = dict_get(&dict, "N")?.as_i64()?;
+        let first = dict_get(&dict, "First")?.as_i64()?;
+        if !(0..=1_000_000).contains(&count) || first < 0 || first as usize > decoded.len() {
+            return None;
         }
-        let mut objects = Vec::new();
-        for off in offsets {
+        let (count, first) = (count as usize, first as usize);
+        let mut lex = Lexer::new(&decoded, 0);
+        let mut header: Vec<(u32, usize)> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let n: i64 = lex.keyword()?.parse().ok()?;
+            let off: i64 = lex.keyword()?.parse().ok()?;
+            if !(1..=u32::MAX as i64).contains(&n) || off < 0 {
+                return None;
+            }
+            if header
+                .last()
+                .is_some_and(|&(_, prev)| (off as usize) < prev)
+            {
+                return None;
+            }
+            if first
+                .checked_add(off as usize)
+                .is_none_or(|at| at > decoded.len())
+            {
+                return None;
+            }
+            header.push((n as u32, off as usize));
+        }
+        if lex.pos > first {
+            return None;
+        }
+        let mut objects = Vec::with_capacity(count);
+        for (n, off) in header {
             let mut lex = Lexer::new(&decoded, first + off);
-            objects.push(lex.parse_object(0).unwrap_or(Obj::Null));
+            objects.push((n, lex.parse_object(0).ok()?));
         }
         Some(objects)
     }
@@ -1075,7 +1287,7 @@ impl PdfDocument {
         let mut cur = obj.clone();
         for _ in 0..16 {
             match cur {
-                Obj::Ref(n, _) => cur = self.get_object(n),
+                Obj::Ref(n, g) => cur = self.get_object_ref(n, Some(g)),
                 other => return other,
             }
         }
@@ -1097,10 +1309,17 @@ impl PdfDocument {
             .as_dict()
             .cloned()
             .ok_or(corrupt("pdf catalog missing"))?;
+        if let Some(kind) = self.dict_resolved(&catalog, "Type") {
+            if kind.as_name() != Some("Catalog") {
+                return Err(corrupt("pdf root is not a catalog"));
+            }
+        }
         let pages_ref = dict_get(&catalog, "Pages")
             .cloned()
             .ok_or(corrupt("pdf catalog has no /Pages"))?;
         let mut pages = Vec::new();
+        let mut visits = 0usize;
+        let mut ancestors: Vec<u32> = Vec::new();
         self.walk_pages(
             &pages_ref,
             Inherited {
@@ -1111,71 +1330,152 @@ impl PdfDocument {
             },
             &mut pages,
             0,
-        );
+            &mut visits,
+            &mut ancestors,
+        )?;
+        // The root page-tree /Count must agree with the leaves
+        // actually walked; a mismatch is a truncated/extra tree,
+        // not a page count to silently invent.
+        if let Some(pages_dict) = self.resolve(&pages_ref).as_dict().cloned() {
+            if let Some(count) = self.dict_resolved(&pages_dict, "Count") {
+                if count.as_i64() != Some(pages.len() as i64) {
+                    return Err(corrupt("pdf page tree /Count mismatch"));
+                }
+            }
+        }
         self.pages = pages;
         Ok(())
     }
 
-    fn walk_pages(&self, node: &Obj, inherited: Inherited, out: &mut Vec<PageInfo>, depth: u32) {
-        if depth > 32 || out.len() > 10_000 {
-            return;
+    fn walk_pages(
+        &self,
+        node: &Obj,
+        inherited: Inherited,
+        out: &mut Vec<PageInfo>,
+        depth: u32,
+        visits: &mut usize,
+        ancestors: &mut Vec<u32>,
+    ) -> Result<()> {
+        *visits += 1;
+        if *visits > 20_000 || depth > 64 {
+            return Err(corrupt("pdf page tree too large or cyclic"));
+        }
+        let node_num = match node {
+            Obj::Ref(n, _) => Some(*n),
+            _ => None,
+        };
+        if node_num.is_some_and(|n| ancestors.contains(&n)) {
+            return Err(corrupt("pdf page tree cycle"));
         }
         let resolved = self.resolve(node);
-        let Some(dict) = resolved.as_dict().cloned() else {
-            return;
-        };
+        let dict = resolved
+            .as_dict()
+            .cloned()
+            .ok_or(corrupt("pdf page tree node missing"))?;
         let mut inh = inherited.clone();
-        if let Some(b) = self.box_of(&dict, "MediaBox") {
+        if let Some(b) = self.box_of(&dict, "MediaBox")? {
             inh.media_box = Some(b);
         }
-        if let Some(b) = self.box_of(&dict, "CropBox") {
+        if let Some(b) = self.box_of(&dict, "CropBox")? {
             inh.crop_box = Some(b);
         }
         if let Some(r) = dict_get(&dict, "Resources") {
+            if self.resolve(r).as_dict().is_none() {
+                return Err(corrupt("pdf page resources not a dict"));
+            }
             inh.resources = Some(r.clone());
         }
-        if let Some(r) = self.dict_resolved(&dict, "Rotate").and_then(|o| o.as_i64()) {
-            inh.rotate = r as i32;
+        if let Some(r) = self.dict_resolved(&dict, "Rotate") {
+            let r = r
+                .as_i64()
+                .ok_or(corrupt("pdf page rotate not an integer"))?;
+            if r % 90 != 0 {
+                return Err(corrupt("pdf page rotate not a multiple of 90"));
+            }
+            inh.rotate = (((r % 360) + 360) % 360) as i32;
         }
-        let kind = self
-            .dict_resolved(&dict, "Type")
-            .and_then(|o| o.as_name().map(|s| s.to_string()));
-        if kind.as_deref() == Some("Page")
-            || dict_get(&dict, "Contents").is_some() && kind.as_deref() != Some("Pages")
-        {
+        let kind = match self.dict_resolved(&dict, "Type") {
+            None => None,
+            Some(o) => Some(
+                o.as_name()
+                    .map(|s| s.to_string())
+                    .ok_or(corrupt("pdf page tree /Type not a name"))?,
+            ),
+        };
+        let is_page = match kind.as_deref() {
+            Some("Page") => true,
+            Some("Pages") => false,
+            None => dict_get(&dict, "Contents").is_some(),
+            Some(_) => return Err(corrupt("pdf page tree node has wrong /Type")),
+        };
+        if is_page {
+            if out.len() >= 10_000 {
+                return Err(corrupt("pdf has too many pages"));
+            }
             let media = inh.media_box.unwrap_or([0.0, 0.0, 612.0, 792.0]);
-            let crop = inh.crop_box.unwrap_or(media);
+            let mut crop = inh.crop_box.unwrap_or(media);
+            // Effective crop box is its intersection with MediaBox.
+            crop = [
+                crop[0].max(media[0]),
+                crop[1].max(media[1]),
+                crop[2].min(media[2]),
+                crop[3].min(media[3]),
+            ];
+            if crop[2] <= crop[0] || crop[3] <= crop[1] {
+                return Err(corrupt("pdf page crop box is empty"));
+            }
             out.push(PageInfo {
                 dict,
                 crop_box: crop,
                 rotate: inh.rotate,
                 resources: inh.resources.clone(),
             });
-            return;
+            return Ok(());
         }
-        if let Some(Obj::Array(kids)) = self.dict_resolved(&dict, "Kids") {
-            for kid in &kids {
-                self.walk_pages(kid, inh.clone(), out, depth + 1);
+        let kids = match self.dict_resolved(&dict, "Kids") {
+            Some(Obj::Array(kids)) => kids,
+            _ => return Err(corrupt("pdf page tree node has no /Kids")),
+        };
+        if let Some(n) = node_num {
+            ancestors.push(n);
+        }
+        let mut result = Ok(());
+        for kid in &kids {
+            result = self.walk_pages(kid, inh.clone(), out, depth + 1, visits, ancestors);
+            if result.is_err() {
+                break;
             }
         }
+        if node_num.is_some() {
+            ancestors.pop();
+        }
+        result
     }
 
-    fn box_of(&self, dict: &[(String, Obj)], key: &str) -> Option<[f32; 4]> {
+    fn box_of(&self, dict: &[(String, Obj)], key: &str) -> Result<Option<[f32; 4]>> {
         match self.dict_resolved(dict, key) {
-            Some(Obj::Array(a)) if a.len() >= 4 => {
-                let v: Vec<f32> = a
-                    .iter()
-                    .take(4)
-                    .map(|o| self.resolve(o).as_f32().unwrap_or(0.0))
-                    .collect();
-                Some([
+            None => Ok(None),
+            Some(Obj::Array(a)) if a.len() == 4 => {
+                let mut v = [0f32; 4];
+                for (i, o) in a.iter().enumerate() {
+                    v[i] = self
+                        .resolve(o)
+                        .as_f32()
+                        .filter(|x| x.is_finite() && x.abs() <= 100_000.0)
+                        .ok_or(corrupt("pdf page box has non-number"))?;
+                }
+                let box_ = [
                     v[0].min(v[2]),
                     v[1].min(v[3]),
                     v[0].max(v[2]),
                     v[1].max(v[3]),
-                ])
+                ];
+                if box_[2] <= box_[0] || box_[3] <= box_[1] {
+                    return Err(corrupt("pdf page box is empty"));
+                }
+                Ok(Some(box_))
             }
-            _ => None,
+            Some(_) => Err(corrupt("pdf page box is not a 4-number array")),
         }
     }
 
@@ -1872,27 +2172,52 @@ impl PdfDocument {
     // ---- stream filters -------------------------------------------------
 
     fn decode_stream(&self, dict: &[(String, Obj)], raw: &[u8]) -> Result<Vec<u8>> {
+        // A malformed Filter/DecodeParms entry must not silently
+        // degrade to "unfiltered" or "no parameters".
         let filters: Vec<String> = match self.dict_resolved(dict, "Filter") {
+            None => Vec::new(),
             Some(Obj::Name(n)) => vec![n],
-            Some(Obj::Array(a)) => a
-                .iter()
-                .filter_map(|o| self.resolve(o).as_name().map(|s| s.to_string()))
-                .collect(),
-            _ => Vec::new(),
+            Some(Obj::Array(a)) => {
+                if a.is_empty() {
+                    return Err(corrupt("pdf stream filter array is empty"));
+                }
+                let mut out = Vec::with_capacity(a.len());
+                for o in &a {
+                    match self.resolve(o) {
+                        Obj::Name(n) => out.push(n),
+                        _ => return Err(corrupt("pdf stream filter is not a name")),
+                    }
+                }
+                out
+            }
+            Some(_) => return Err(corrupt("pdf stream filter is not a name")),
         };
         let parms: Vec<Option<Vec<(String, Obj)>>> = match self
             .dict_resolved(dict, "DecodeParms")
             .or_else(|| self.dict_resolved(dict, "DP"))
         {
-            Some(Obj::Dict(d)) => vec![Some(d)],
-            Some(Obj::Array(a)) => a
-                .iter()
-                .map(|o| match self.resolve(o) {
-                    Obj::Dict(d) => Some(d),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
+            None => vec![None; filters.len()],
+            Some(Obj::Dict(d)) => {
+                if filters.len() != 1 {
+                    return Err(corrupt("pdf decode parms do not match filters"));
+                }
+                vec![Some(d)]
+            }
+            Some(Obj::Array(a)) => {
+                if a.len() != filters.len() {
+                    return Err(corrupt("pdf decode parms do not match filters"));
+                }
+                let mut out = Vec::with_capacity(a.len());
+                for o in &a {
+                    match self.resolve(o) {
+                        Obj::Dict(d) => out.push(Some(d)),
+                        Obj::Null => out.push(None),
+                        _ => return Err(corrupt("pdf decode parms entry is not a dict")),
+                    }
+                }
+                out
+            }
+            Some(_) => return Err(corrupt("pdf decode parms is not a dict")),
         };
         let mut data = raw.to_vec();
         for (i, filter) in filters.iter().enumerate() {
@@ -2012,6 +2337,14 @@ fn linearized_sections(data: &[u8]) -> [Option<usize>; 2] {
     [None, None]
 }
 
+fn parm_int(parms: Option<&[(String, Obj)]>, key: &str, default: i64) -> Result<i64> {
+    match parms.and_then(|p| dict_get(p, key)) {
+        None => Ok(default),
+        Some(Obj::Int(i)) => Ok(*i),
+        Some(_) => Err(corrupt("pdf decode parm is not an integer")),
+    }
+}
+
 fn apply_filter(filter: &str, data: &[u8], parms: Option<&[(String, Obj)]>) -> Result<Vec<u8>> {
     match filter {
         "FlateDecode" | "Fl" => {
@@ -2020,21 +2353,31 @@ fn apply_filter(filter: &str, data: &[u8], parms: Option<&[(String, Obj)]>) -> R
             apply_predictor(out, parms)
         }
         "LZWDecode" | "LZW" => {
-            let early = parms
-                .and_then(|p| dict_get(p, "EarlyChange"))
-                .and_then(|o| o.as_i64())
-                .unwrap_or(1);
+            let early = parm_int(parms, "EarlyChange", 1)?;
+            if early != 0 && early != 1 {
+                return Err(corrupt("pdf LZW EarlyChange is not 0 or 1"));
+            }
             let out = lzw_decode(data, early != 0)?;
             apply_predictor(out, parms)
         }
         "ASCIIHexDecode" | "AHx" => {
             let mut nibbles = Vec::new();
+            let mut ended = false;
             for &b in data {
-                if b == b'>' {
-                    break;
+                if ended {
+                    if !is_ws(b) {
+                        return Err(corrupt("data after ASCIIHex end-of-data"));
+                    }
+                    continue;
                 }
-                if let Some(v) = (b as char).to_digit(16) {
+                if b == b'>' {
+                    ended = true;
+                } else if is_ws(b) {
+                    continue;
+                } else if let Some(v) = (b as char).to_digit(16) {
                     nibbles.push(v as u8);
+                } else {
+                    return Err(corrupt("bad ASCIIHex data"));
                 }
             }
             if nibbles.len() % 2 == 1 {
@@ -2050,17 +2393,23 @@ fn apply_filter(filter: &str, data: &[u8], parms: Option<&[(String, Obj)]>) -> R
                 let len = data[i];
                 i += 1;
                 if len == 128 {
+                    if data[i..].iter().any(|&b| !is_ws(b)) {
+                        return Err(corrupt("data after RunLength end-of-data"));
+                    }
                     break;
                 } else if len < 128 {
                     let n = len as usize + 1;
-                    let end = (i + n).min(data.len());
-                    out.extend_from_slice(&data[i..end]);
+                    if i + n > data.len() {
+                        return Err(corrupt("RunLength literal run truncated"));
+                    }
+                    out.extend_from_slice(&data[i..i + n]);
                     i += n;
                 } else {
-                    if i < data.len() {
-                        out.extend(std::iter::repeat_n(data[i], 257 - len as usize));
-                        i += 1;
-                    }
+                    let b = *data
+                        .get(i)
+                        .ok_or(corrupt("RunLength repeat run truncated"))?;
+                    out.extend(std::iter::repeat_n(b, 257 - len as usize));
+                    i += 1;
                 }
                 if out.len() > MAX_STREAM {
                     return Err(unsupported("pdf stream too large"));
@@ -2079,49 +2428,75 @@ fn apply_filter(filter: &str, data: &[u8], parms: Option<&[(String, Obj)]>) -> R
 
 fn apply_predictor(data: Vec<u8>, parms: Option<&[(String, Obj)]>) -> Result<Vec<u8>> {
     let Some(parms) = parms else { return Ok(data) };
-    let predictor = dict_get(parms, "Predictor")
-        .and_then(|o| o.as_i64())
-        .unwrap_or(1);
-    if predictor <= 1 {
+    let predictor = parm_int(Some(parms), "Predictor", 1)?;
+    if predictor == 1 {
         return Ok(data);
     }
-    let columns = dict_get(parms, "Columns")
-        .and_then(|o| o.as_i64())
-        .unwrap_or(1)
-        .max(1) as usize;
-    let colors = dict_get(parms, "Colors")
-        .and_then(|o| o.as_i64())
-        .unwrap_or(1)
-        .max(1) as usize;
-    let bpc = dict_get(parms, "BitsPerComponent")
-        .and_then(|o| o.as_i64())
-        .unwrap_or(8)
-        .max(1) as usize;
-    let row_bytes = (columns * colors * bpc).div_ceil(8);
+    if predictor != 2 && !(10..=15).contains(&predictor) {
+        return Err(corrupt("unknown pdf predictor"));
+    }
+    let columns = parm_int(Some(parms), "Columns", 1)?;
+    let colors = parm_int(Some(parms), "Colors", 1)?;
+    let bpc = parm_int(Some(parms), "BitsPerComponent", 8)?;
+    if !(1..=1_000_000).contains(&columns)
+        || !(1..=4).contains(&colors)
+        || ![1, 2, 4, 8, 16].contains(&bpc)
+    {
+        return Err(corrupt("pdf predictor geometry out of range"));
+    }
+    let (columns, colors, bpc) = (columns as usize, colors as usize, bpc as usize);
+    let row_bytes = columns
+        .checked_mul(colors)
+        .and_then(|v| v.checked_mul(bpc))
+        .map(|v| v.div_ceil(8))
+        .ok_or(corrupt("pdf predictor row overflow"))?;
+    if row_bytes == 0 || row_bytes > MAX_STREAM {
+        return Err(corrupt("pdf predictor row too large"));
+    }
     let bpp = (colors * bpc).div_ceil(8).max(1);
     if predictor == 2 {
-        // TIFF horizontal differencing (8-bit components assumed common).
+        // TIFF horizontal differencing. Other component depths
+        // are refused rather than returned still-differenced.
+        if bpc != 8 {
+            return Err(unsupported("TIFF predictor component depth"));
+        }
+        if data.len() % row_bytes != 0 {
+            return Err(corrupt("pdf predictor row truncated"));
+        }
         let mut out = data;
-        if bpc == 8 {
-            for row in out.chunks_mut(row_bytes) {
-                for i in bpp..row.len() {
-                    row[i] = row[i].wrapping_add(row[i - bpp]);
-                }
+        for row in out.chunks_mut(row_bytes) {
+            for i in bpp..row.len() {
+                row[i] = row[i].wrapping_add(row[i - bpp]);
             }
         }
         return Ok(out);
     }
     // PNG predictors: each row prefixed with a filter byte.
+    // A partial final row is truncation, not zero padding.
+    if data.len() % (row_bytes + 1) != 0 {
+        return Err(corrupt("pdf predictor row truncated"));
+    }
     let mut out = Vec::with_capacity(data.len());
     let mut prev = vec![0u8; row_bytes];
     let mut pos = 0;
     while pos < data.len() {
         let filter = data[pos];
         pos += 1;
-        let end = (pos + row_bytes).min(data.len());
-        let mut row = data[pos..end].to_vec();
-        row.resize(row_bytes, 0);
-        pos = end;
+        // Predictors 10-14 name one fixed PNG algorithm;
+        // 15 allows any per row.
+        let expected = match predictor {
+            10 => Some(0),
+            11 => Some(1),
+            12 => Some(2),
+            13 => Some(3),
+            14 => Some(4),
+            _ => None,
+        };
+        if expected.is_some_and(|e| e != filter) {
+            return Err(corrupt("png predictor row filter mismatch"));
+        }
+        let mut row = data[pos..pos + row_bytes].to_vec();
+        pos += row_bytes;
         match filter {
             0 => {}
             1 => {
@@ -2184,6 +2559,12 @@ fn ascii85_decode(data: &[u8]) -> Result<Vec<u8>> {
             continue;
         }
         if b == b'~' {
+            if data.get(i) != Some(&b'>') {
+                return Err(corrupt("bad ascii85 terminator"));
+            }
+            if data[i + 1..].iter().any(|&b| !is_ws(b)) {
+                return Err(corrupt("data after ascii85 end-of-data"));
+            }
             break;
         }
         if b == b'z' && group.is_empty() {
@@ -2195,24 +2576,36 @@ fn ascii85_decode(data: &[u8]) -> Result<Vec<u8>> {
         }
         group.push(b - 33);
         if group.len() == 5 {
-            let mut val: u32 = 0;
+            let mut val: u64 = 0;
             for &g in &group {
-                val = val.wrapping_mul(85).wrapping_add(g as u32);
+                val = val * 85 + g as u64;
             }
-            out.extend_from_slice(&val.to_be_bytes());
+            if val > u32::MAX as u64 {
+                return Err(corrupt("ascii85 group overflow"));
+            }
+            out.extend_from_slice(&(val as u32).to_be_bytes());
             group.clear();
         }
+        if out.len() > MAX_STREAM {
+            return Err(unsupported("pdf stream too large"));
+        }
+    }
+    if group.len() == 1 {
+        return Err(corrupt("ascii85 final group of one character"));
     }
     if !group.is_empty() {
         let n = group.len();
         while group.len() < 5 {
             group.push(84);
         }
-        let mut val: u32 = 0;
+        let mut val: u64 = 0;
         for &g in &group {
-            val = val.wrapping_mul(85).wrapping_add(g as u32);
+            val = val * 85 + g as u64;
         }
-        out.extend_from_slice(&val.to_be_bytes()[..n - 1]);
+        if val > u32::MAX as u64 {
+            return Err(corrupt("ascii85 group overflow"));
+        }
+        out.extend_from_slice(&(val as u32).to_be_bytes()[..n - 1]);
     }
     Ok(out)
 }
@@ -2227,6 +2620,7 @@ fn lzw_decode(data: &[u8], early_change: bool) -> Result<Vec<u8>> {
     let total_bits = data.len() * 8;
     let mut prev: Option<Vec<u8>> = None;
     let mut out = Vec::new();
+    let mut saw_eod = false;
     let read_code = |bit_pos: &mut usize, len: u32| -> Option<u32> {
         if *bit_pos + len as usize > total_bits {
             return None;
@@ -2248,6 +2642,7 @@ fn lzw_decode(data: &[u8], early_change: bool) -> Result<Vec<u8>> {
             continue;
         }
         if code == 257 {
+            saw_eod = true;
             break;
         }
         let entry: Vec<u8> = if (code as usize) < table.len() && !table[code as usize].is_empty() {
@@ -2260,24 +2655,35 @@ fn lzw_decode(data: &[u8], early_change: bool) -> Result<Vec<u8>> {
         } else {
             return Err(corrupt("bad lzw code"));
         };
+        if entry.len() > 65_536 {
+            return Err(corrupt("lzw dictionary string too long"));
+        }
         out.extend_from_slice(&entry);
         if out.len() > MAX_STREAM {
             return Err(unsupported("pdf stream too large"));
         }
         if let Some(p) = &prev {
-            let mut new_entry = p.clone();
-            new_entry.push(entry[0]);
-            table.push(new_entry);
-            let limit = if early_change {
-                (1usize << code_len) - 1
-            } else {
-                1usize << code_len
-            };
-            if table.len() >= limit && code_len < 12 {
-                code_len += 1;
+            if table.len() < 4096 {
+                let mut new_entry = p.clone();
+                new_entry.push(entry[0]);
+                table.push(new_entry);
+                let limit = if early_change {
+                    (1usize << code_len) - 1
+                } else {
+                    1usize << code_len
+                };
+                if table.len() >= limit && code_len < 12 {
+                    code_len += 1;
+                }
             }
         }
         prev = Some(entry);
+    }
+    if !saw_eod {
+        return Err(corrupt("lzw stream ends without end-of-data"));
+    }
+    if bit_pos.div_ceil(8) < data.len() {
+        return Err(corrupt("data after lzw end-of-data"));
     }
     Ok(out)
 }
@@ -2730,10 +3136,17 @@ fn dash_split(
     pattern: &[f32],
     phase: f32,
 ) -> Vec<(Vec<(f32, f32)>, bool)> {
-    if pattern.is_empty() || pattern.iter().all(|&v| v <= 0.0) {
+    if pattern.is_empty()
+        || pattern.iter().any(|&v| !v.is_finite() || v < 0.0)
+        || pattern.iter().all(|&v| v <= 0.0)
+        || !phase.is_finite()
+    {
         return vec![(pts.to_vec(), closed)];
     }
     let total: f32 = pattern.iter().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return vec![(pts.to_vec(), closed)];
+    }
     let mut idx = 0usize;
     let mut remaining = pattern[0];
     let mut on = true;
@@ -2766,6 +3179,13 @@ fn dash_split(
             current.push(cursor);
         }
         while travelled < len {
+            // A tiny pattern over a long line must not explode
+            // into unbounded segments; past the cap the rest of
+            // the line is left undashed by the caller-visible
+            // truncation of this segment list.
+            if segments.len() >= 10_000 {
+                return segments;
+            }
             let step = remaining.min(len - travelled);
             travelled += step;
             remaining -= step;
@@ -3352,6 +3772,9 @@ struct Interp<'a> {
     /// Marked-content visibility stack (cumulative AND),
     /// persisted across a page's Contents array pieces.
     marked: Vec<bool>,
+    /// Content was malformed or exceeded a work cap: the page
+    /// render must refuse instead of returning a partial image.
+    failed: bool,
 }
 
 impl<'a> Interp<'a> {
@@ -3362,6 +3785,7 @@ impl<'a> Interp<'a> {
             fonts: HashMap::new(),
             ops: 0,
             marked: Vec::new(),
+            failed: false,
         }
     }
 
@@ -3804,6 +4228,7 @@ impl<'a> Interp<'a> {
         restore_marked: bool,
     ) {
         if depth > 12 {
+            self.failed = true;
             return;
         }
         let mut lex = Lexer::new(content, 0);
@@ -3818,6 +4243,7 @@ impl<'a> Interp<'a> {
         loop {
             self.ops += 1;
             if self.ops > 4_000_000 {
+                self.failed = true;
                 return;
             }
             lex.skip_ws();
@@ -3828,8 +4254,17 @@ impl<'a> Interp<'a> {
             // Operands: numbers, names, strings, arrays, dicts, booleans.
             if b == b'/' || b == b'(' || b == b'[' || b == b'<' {
                 match lex.parse_object(0) {
-                    Ok(obj) => stack.push(obj),
-                    Err(_) => break,
+                    Ok(obj) => {
+                        if stack.len() >= 10_000 {
+                            self.failed = true;
+                            return;
+                        }
+                        stack.push(obj)
+                    }
+                    Err(_) => {
+                        self.failed = true;
+                        return;
+                    }
                 }
                 continue;
             }
@@ -3838,16 +4273,9 @@ impl<'a> Interp<'a> {
                 continue;
             };
             // Numeric operand?
-            if let Ok(v) = op.parse::<f64>() {
-                if op
-                    .chars()
-                    .next()
-                    .map(|c| c.is_ascii_digit() || c == '-' || c == '+' || c == '.')
-                    .unwrap_or(false)
-                {
-                    stack.push(Obj::Real(v));
-                    continue;
-                }
+            if let Some(obj) = parse_pdf_number(&op) {
+                stack.push(obj);
+                continue;
             }
             if op == "true" || op == "false" {
                 stack.push(Obj::Bool(op == "true"));
@@ -3866,7 +4294,13 @@ impl<'a> Interp<'a> {
             let visible = self.marked.last().copied().unwrap_or(true);
             match op.as_str() {
                 // ---- graphics state
-                "q" => saved.push(state.clone()),
+                "q" => {
+                    if saved.len() >= 1024 {
+                        self.failed = true;
+                        return;
+                    }
+                    saved.push(state.clone())
+                }
                 "Q" => {
                     if let Some(s) = saved.pop() {
                         *state = s;
@@ -4392,6 +4826,7 @@ impl<'a> Interp<'a> {
             "Image" => self.draw_image(&dict, &raw, resources, state),
             "Form" => {
                 let Ok(bytes) = self.doc.decode_stream(&dict, &raw) else {
+                    self.failed = true;
                     return;
                 };
                 let mut form_state = state.clone();
@@ -4524,6 +4959,11 @@ impl<'a> Interp<'a> {
         if end == lex.data.len() {
             lex.pos = lex.data.len();
         }
+        if end == lex.data.len() {
+            // No EI terminator: the image data is truncated.
+            self.failed = true;
+            return;
+        }
         let raw = lex.data[start..end].to_vec();
         if visible {
             self.draw_image(&dict, &raw, resources, state);
@@ -4542,7 +4982,12 @@ impl<'a> Interp<'a> {
             .dict_resolved(dict, "Height")
             .and_then(|o| o.as_i64())
             .unwrap_or(0);
-        if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+        if width <= 0
+            || height <= 0
+            || width > 16384
+            || height > 16384
+            || width as u64 * height as u64 > MAX_PIXELS
+        {
             return;
         }
         let (width, height) = (width as u32, height as u32);
@@ -4559,19 +5004,24 @@ impl<'a> Interp<'a> {
             _ => Vec::new(),
         };
         // Decode to RGBA pixels (alpha 255 unless mask/SMask).
-        let pixels: Option<Vec<u32>> = if filters.iter().any(|f| f == "DCTDecode" || f == "DCT") {
-            crate::jpeg::decode_jpeg(raw).ok().map(|img| img.pixels)
-        } else {
-            match self.doc.decode_stream(dict, raw) {
-                Ok(samples) => {
-                    self.samples_to_pixels(dict, &samples, width, height, is_mask, resources, state)
+        let pixels: Option<Vec<u32>> =
+            if filters.len() == 1 && (filters[0] == "DCTDecode" || filters[0] == "DCT") {
+                // The JPEG's own dimensions must match the image dict;
+                // otherwise pixels would be silently cropped/padded.
+                crate::jpeg::decode_jpeg(raw).ok().and_then(|img| {
+                    (img.width == width && img.height == height).then_some(img.pixels)
+                })
+            } else {
+                match self.doc.decode_stream(dict, raw) {
+                    Ok(samples) => self.samples_to_pixels(
+                        dict, &samples, width, height, is_mask, resources, state,
+                    ),
+                    Err(_) => None,
                 }
-                Err(_) => None,
-            }
-        };
+            };
         let Some(mut pixels) = pixels else { return };
-        if pixels.len() < (width * height) as usize {
-            pixels.resize((width * height) as usize, 0);
+        if pixels.len() != (width * height) as usize {
+            return;
         }
         // SMask alpha.
         if let Some(Obj::Stream(sdict, sraw)) = self.doc.dict_resolved(dict, "SMask") {
@@ -4631,18 +5081,37 @@ impl<'a> Interp<'a> {
     }
 
     fn decode_gray_image(&self, dict: &[(String, Obj)], raw: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-        let width = self.doc.dict_resolved(dict, "Width")?.as_i64()? as u32;
-        let height = self.doc.dict_resolved(dict, "Height")?.as_i64()? as u32;
+        let width = self.doc.dict_resolved(dict, "Width")?.as_i64()?;
+        let height = self.doc.dict_resolved(dict, "Height")?.as_i64()?;
+        if width <= 0
+            || height <= 0
+            || width > 16384
+            || height > 16384
+            || width as u64 * height as u64 > MAX_PIXELS
+        {
+            return None;
+        }
+        let (width, height) = (width as u32, height as u32);
+        let bpc = match self.doc.dict_resolved(dict, "BitsPerComponent") {
+            None => 8,
+            Some(o) => o.as_i64()?,
+        };
+        if ![1, 2, 4, 8, 16].contains(&bpc) {
+            return None;
+        }
+        let bpc = bpc as u32;
         let samples = self.doc.decode_stream(dict, raw).ok()?;
-        let bpc = self
-            .doc
-            .dict_resolved(dict, "BitsPerComponent")
-            .and_then(|o| o.as_i64())
-            .unwrap_or(8) as u32;
+        let row_bytes = (width as usize * bpc as usize).div_ceil(8);
+        if samples.len() < row_bytes * height as usize {
+            return None;
+        }
         let mut out = Vec::with_capacity((width * height) as usize);
         let mut reader = SampleReader::new(&samples, bpc);
-        for _ in 0..width * height {
-            out.push(reader.next_scaled());
+        for _y in 0..height {
+            reader.align_row(width as usize);
+            for _x in 0..width {
+                out.push(reader.next_scaled());
+            }
         }
         Some((width, height, out))
     }
@@ -4657,19 +5126,45 @@ impl<'a> Interp<'a> {
         resources: &Obj,
         state: &GState,
     ) -> Option<Vec<u32>> {
-        let bpc = self
-            .doc
-            .dict_resolved(dict, "BitsPerComponent")
-            .and_then(|o| o.as_i64())
-            .unwrap_or(if is_mask { 1 } else { 8 }) as u32;
-        let decode: Vec<f32> = match self.doc.dict_resolved(dict, "Decode") {
-            Some(Obj::Array(a)) => a
-                .iter()
-                .map(|o| self.doc.resolve(o).as_f32().unwrap_or(0.0))
-                .collect(),
-            _ => Vec::new(),
+        let bpc = match self.doc.dict_resolved(dict, "BitsPerComponent") {
+            None => {
+                if is_mask {
+                    1
+                } else {
+                    8
+                }
+            }
+            Some(o) => o.as_i64()?,
         };
         if is_mask {
+            if bpc != 1 {
+                return None;
+            }
+        } else if ![1, 2, 4, 8, 16].contains(&bpc) {
+            return None;
+        }
+        let bpc = bpc as u32;
+        let decode: Vec<f32> = match self.doc.dict_resolved(dict, "Decode") {
+            None => Vec::new(),
+            Some(Obj::Array(a)) => {
+                let mut out = Vec::with_capacity(a.len());
+                for o in &a {
+                    out.push(self.doc.resolve(o).as_f32().filter(|v| v.is_finite())?);
+                }
+                out
+            }
+            Some(_) => return None,
+        };
+        if width as u64 * height as u64 > MAX_PIXELS {
+            return None;
+        }
+        if is_mask {
+            if !decode.is_empty() && decode.len() != 2 {
+                return None;
+            }
+            if samples.len() < (width as usize).div_ceil(8) * height as usize {
+                return None;
+            }
             // Stencil: sample 1 (or Decode [1 0] inverted) paints fill color.
             let invert = decode.first().copied().unwrap_or(0.0) > 0.5;
             let rgb = state.fill_rgb();
@@ -4691,6 +5186,13 @@ impl<'a> Interp<'a> {
             None => ColorSpace::Gray,
         };
         let components = space.components();
+        if !decode.is_empty() && decode.len() != components * 2 {
+            return None;
+        }
+        let row_bytes = (width as usize * components * bpc as usize).div_ceil(8);
+        if samples.len() < row_bytes * height as usize {
+            return None;
+        }
         let mut reader = SampleReader::new(samples, bpc);
         let row_samples = width as usize * components;
         let mut out = Vec::with_capacity((width * height) as usize);
@@ -4842,7 +5344,13 @@ pub fn render_pdf_first_page(data: &[u8], max_w: u32, max_h: u32) -> Result<Imag
 
 /// True if the bytes look like a PDF.
 pub fn is_pdf(data: &[u8]) -> bool {
-    find_subslice(&data[..data.len().min(1024)], b"%PDF-").is_some()
+    match find_subslice(&data[..data.len().min(1024)], b"%PDF-") {
+        Some(header) => {
+            let v = data.get(header + 5..header + 8).unwrap_or(&[]);
+            v.len() == 3 && v[1] == b'.' && v[2].is_ascii_digit() && (v[0] == b'1' || v == b"2.0")
+        }
+        None => false,
+    }
 }
 
 #[cfg(test)]
@@ -5496,5 +6004,247 @@ mod tests {
         );
         assert_eq!(winansi_char(0x93), '\u{201C}');
         assert_eq!(winansi_char(0xE9), 'é');
+    }
+
+    #[test]
+    fn proof87_pdf_hostile_false_ready() {
+        let mut fails: Vec<String> = Vec::new();
+        macro_rules! check {
+            ($cond:expr, $msg:expr) => {
+                if !($cond) {
+                    fails.push(format!($msg));
+                }
+            };
+        }
+        fn replace_once(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+            assert_eq!(from.len(), to.len());
+            let at = data
+                .windows(from.len())
+                .position(|w| w == from)
+                .expect("fixture pattern");
+            let mut out = data.to_vec();
+            out[at..at + from.len()].copy_from_slice(to);
+            out
+        }
+        // Lexer: invalid/unterminated strings, non-PDF numbers,
+        // overflowing indirect references.
+        for bad in [
+            &b"<zz>"[..],
+            b"<4142",
+            b"(abc",
+            b"1e5",
+            b"inf",
+            b"NaN",
+            b"4294967297 0 R",
+            b"1 65536 R",
+            b"/A#zz",
+        ] {
+            let mut lex = Lexer::new(bad, 0);
+            check!(lex.parse_object(0).is_err(), "lexer accepts {bad:?}");
+        }
+        // Stream filters: invalid chars, trailing data after EOD,
+        // overflow, truncated runs, missing LZW end-of-data.
+        for (filter, data, label) in [
+            ("ASCIIHexDecode", &b"41zz42>"[..], "hex invalid char"),
+            ("ASCIIHexDecode", b"41>42", "hex trailing data"),
+            ("ASCII85Decode", b"uuuuu", "ascii85 overflow"),
+            ("ASCII85Decode", b"!", "ascii85 single-char group"),
+            ("ASCII85Decode", b"87cUR~x", "ascii85 bad terminator"),
+            ("ASCII85Decode", b"87cUR~>junk", "ascii85 trailing data"),
+            (
+                "RunLengthDecode",
+                &[5u8, b'a'][..],
+                "runlength truncated literal",
+            ),
+            (
+                "RunLengthDecode",
+                &[254u8][..],
+                "runlength truncated repeat",
+            ),
+            (
+                "RunLengthDecode",
+                &[128u8, b'x'][..],
+                "runlength trailing data",
+            ),
+        ] {
+            check!(apply_filter(filter, data, None).is_err(), "{label}");
+        }
+        // LZW codes 256, 'a', 'b' with no 257 end-of-data.
+        let mut bits: Vec<bool> = Vec::new();
+        for c in [256u32, 97, 98] {
+            for i in (0..9).rev() {
+                bits.push((c >> i) & 1 == 1);
+            }
+        }
+        while bits.len() % 8 != 0 {
+            bits.push(false);
+        }
+        let lzw: Vec<u8> = bits
+            .chunks(8)
+            .map(|chunk| chunk.iter().fold(0u8, |acc, &b| (acc << 1) | b as u8))
+            .collect();
+        check!(
+            apply_filter("LZWDecode", &lzw, None).is_err(),
+            "lzw missing EOD"
+        );
+        // Predictor parameters: unknown predictor, overflowing/huge
+        // row geometry, truncated PNG row, unsupported TIFF depth
+        // must not silently produce wrong bytes.
+        let parms = |pairs: &[(&str, i64)]| -> Vec<(String, Obj)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), Obj::Int(*v)))
+                .collect()
+        };
+        check!(
+            apply_predictor(
+                vec![0, 1],
+                Some(&parms(&[("Predictor", 99), ("Columns", 1)]))
+            )
+            .is_err(),
+            "predictor 99"
+        );
+        check!(
+            std::panic::catch_unwind(|| {
+                apply_predictor(
+                    vec![0, 1],
+                    Some(&parms(&[
+                        ("Predictor", 15),
+                        ("Columns", i64::MAX),
+                        ("Colors", 4),
+                        ("BitsPerComponent", 16),
+                    ])),
+                )
+            })
+            .map(|r| r.is_err())
+            .unwrap_or(false),
+            "predictor row overflow"
+        );
+        check!(
+            apply_predictor(
+                vec![0, 1, 2],
+                Some(&parms(&[("Predictor", 15), ("Columns", 4)]))
+            )
+            .is_err(),
+            "predictor truncated row"
+        );
+        check!(
+            apply_predictor(
+                vec![1, 2, 3, 4],
+                Some(&parms(&[
+                    ("Predictor", 2),
+                    ("Columns", 2),
+                    ("BitsPerComponent", 16),
+                ]))
+            )
+            .is_err(),
+            "tiff predictor bpc 16 unprocessed"
+        );
+        // Filter array with a non-name entry is not "no filter".
+        let doc = PdfDocument::open(&basic()).unwrap();
+        let dict = vec![("Filter".to_string(), Obj::Array(vec![Obj::Int(123)]))];
+        check!(doc.decode_stream(&dict, b"hi").is_err(), "non-name filter");
+        // Header version, object number/generation identity, page
+        // rotation and MediaBox coherence.
+        check!(
+            PdfDocument::open(&replace_once(&basic(), b"%PDF-1.7", b"%PDF-XYZ")).is_err(),
+            "bogus pdf version"
+        );
+        check!(
+            PdfDocument::open(&replace_once(&basic(), b"1 0 obj", b"9 0 obj")).is_err(),
+            "object number mismatch"
+        );
+        check!(
+            PdfDocument::open(&replace_once(&basic(), b"1 0 obj", b"1 7 obj")).is_err(),
+            "object generation mismatch"
+        );
+        check!(
+            PdfDocument::open(&replace_once(&basic(), b"/Rotate 90", b"/Rotate 45")).is_err(),
+            "rotate not multiple of 90"
+        );
+        check!(
+            PdfDocument::open(&replace_once(&basic(), b"[0 0 ", b"[/A  ")).is_err(),
+            "mediabox non-number"
+        );
+        // Corrupt content stream must not render as a blank page.
+        let bad_content = replace_once(&basic(), b"/FlateDecode", b"/FlateDecodX");
+        let doc = PdfDocument::open(&bad_content).unwrap();
+        check!(
+            doc.render_page(0, 0.25).is_err(),
+            "corrupt contents blank page"
+        );
+        check!(doc.render_page_fit(0, 0, 0).is_err(), "fit into zero box");
+        // More pages than the cap must refuse, not silently truncate.
+        let mut many = String::from(
+            "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [",
+        );
+        for _ in 0..10_002 {
+            many.push_str("3 0 R ");
+        }
+        many.push_str(
+            "] /Count 10002 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n",
+        );
+        check!(
+            PdfDocument::open(many.as_bytes()).is_err(),
+            "page cap truncation"
+        );
+        // Image samples: truncated data and invalid bit depth are
+        // not zero-padded into a picture; SMask geometry is checked.
+        let doc = PdfDocument::open(&basic()).unwrap();
+        let mut canvas = Canvas::new(4, 4);
+        let interp = Interp::new(&doc, &mut canvas);
+        let img_dict = vec![
+            ("Width".to_string(), Obj::Int(2)),
+            ("Height".to_string(), Obj::Int(2)),
+            ("BitsPerComponent".to_string(), Obj::Int(8)),
+            ("ColorSpace".to_string(), Obj::Name("DeviceRGB".into())),
+        ];
+        let state = GState::new(Matrix::IDENTITY);
+        check!(
+            interp
+                .samples_to_pixels(
+                    &img_dict,
+                    &[0u8],
+                    2,
+                    2,
+                    false,
+                    &Obj::Dict(Vec::new()),
+                    &state
+                )
+                .is_none(),
+            "truncated image samples"
+        );
+        let mut bad_bpc = img_dict.clone();
+        bad_bpc[2].1 = Obj::Int(3);
+        check!(
+            interp
+                .samples_to_pixels(
+                    &bad_bpc,
+                    &[0u8; 64],
+                    2,
+                    2,
+                    false,
+                    &Obj::Dict(Vec::new()),
+                    &state
+                )
+                .is_none(),
+            "image bpc 3"
+        );
+        let gray_dict = vec![
+            ("Width".to_string(), Obj::Int(-2)),
+            ("Height".to_string(), Obj::Int(-2)),
+        ];
+        check!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                interp.decode_gray_image(&gray_dict, &[0u8; 4])
+            }))
+            .map(|r| r.is_none())
+            .unwrap_or(false),
+            "smask negative geometry"
+        );
+        // Tiny dash pattern must not explode into unbounded segments.
+        let segs = dash_split(&[(0.0, 0.0), (100.0, 0.0)], false, &[0.001], 0.0);
+        check!(segs.len() <= 10_000, "dash segment explosion");
+        assert!(fails.is_empty(), "proof87 failures: {fails:?}");
     }
 }

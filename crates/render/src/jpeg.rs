@@ -40,7 +40,7 @@ struct HuffTable {
 impl HuffTable {
     fn new(counts: &[u8; 16], symbols: Vec<u8>) -> Result<HuffTable> {
         let total: usize = counts.iter().map(|&c| c as usize).sum();
-        if total != symbols.len() || total > 256 {
+        if total == 0 || total != symbols.len() || total > 256 {
             return corrupt("bad Huffman table size");
         }
         let mut maxcode = [-1i32; 17];
@@ -58,6 +58,11 @@ impl HuffTable {
                     return corrupt("over-subscribed Huffman code");
                 }
                 maxcode[len] = code - 1;
+                // The all-ones codeword is reserved (it would be
+                // indistinguishable from marker/padding bits).
+                if maxcode[len] == (1 << len) - 1 {
+                    return corrupt("all-ones Huffman codeword");
+                }
             }
             code <<= 1;
         }
@@ -98,6 +103,9 @@ struct BitReader<'a> {
     bitcnt: u32,
     /// Marker code (byte after 0xFF) already consumed from the stream.
     marker: Option<u8>,
+    /// Padding bits past the entropy data (marker or EOF) were
+    /// consumed: the scan is truncated, however well they decode.
+    padded: bool,
 }
 
 impl<'a> BitReader<'a> {
@@ -108,11 +116,13 @@ impl<'a> BitReader<'a> {
             bitbuf: 0,
             bitcnt: 0,
             marker: None,
+            padded: false,
         }
     }
 
     fn next_byte(&mut self) -> u8 {
         if self.marker.is_some() || self.pos >= self.data.len() {
+            self.padded = true;
             return 0xFF; // padding bits
         }
         let b = self.data[self.pos];
@@ -127,6 +137,7 @@ impl<'a> BitReader<'a> {
         }
         if i >= self.data.len() {
             self.pos = self.data.len();
+            self.padded = true;
             return 0xFF;
         }
         let m = self.data[i];
@@ -136,6 +147,7 @@ impl<'a> BitReader<'a> {
         } else {
             self.marker = Some(m);
             self.pos = i + 1;
+            self.padded = true;
             0xFF // padding; the marker ends the entropy segment
         }
     }
@@ -178,6 +190,9 @@ impl<'a> BitReader<'a> {
 
     /// At a restart boundary: drop partial-byte bits and consume RSTn.
     fn restart(&mut self, expected: u8) -> Result<()> {
+        if self.padded {
+            return corrupt("entropy data truncated before restart marker");
+        }
         self.bitbuf = 0;
         self.bitcnt = 0;
         if let Some(m) = self.marker.take() {
@@ -222,6 +237,9 @@ struct Component {
     dc_pred: i32,
     /// A DC-bearing scan has covered this component.
     scanned: bool,
+    /// Successive-approximation state per coefficient: -1 = not
+    /// yet sent, otherwise the Al of the last scan covering it.
+    coeff_al: [i16; 64],
 }
 
 struct Frame {
@@ -264,27 +282,27 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
         let marker = match pending.take() {
             Some(m) => m,
             None => {
-                // Find next marker: 0xFF, skipping fill bytes and any
-                // stray padding between segments.
-                let mut found = None;
-                while pos + 1 < data.len() {
-                    if data[pos] == 0xFF && data[pos + 1] != 0x00 {
-                        let mut i = pos + 1;
-                        while i < data.len() && data[i] == 0xFF {
-                            i += 1;
-                        }
-                        if i < data.len() {
-                            found = Some(data[i]);
-                            pos = i + 1;
-                        }
-                        break;
-                    }
-                    pos += 1;
+                // Strict framing: the next bytes must be a marker.
+                // Stray bytes between segments are not skipped over
+                // to find a later valid marker (polyglot/spoof).
+                if pos + 1 >= data.len() {
+                    break; // ran out of data
                 }
-                match found {
-                    Some(m) => m,
-                    None => break, // ran out of data
+                if data[pos] != 0xFF {
+                    return corrupt("stray bytes between JPEG segments");
                 }
+                let mut i = pos + 1;
+                while i < data.len() && data[i] == 0xFF {
+                    i += 1; // fill bytes
+                }
+                if i >= data.len() {
+                    break;
+                }
+                if data[i] == 0x00 {
+                    return corrupt("stuffed byte outside entropy data");
+                }
+                pos = i + 1;
+                data[i]
             }
         };
         match marker {
@@ -292,7 +310,7 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
                 seen_eoi = true;
                 break;
             } // EOI
-            0x01 | 0xD0..=0xD7 => {} // TEM / stray RSTn
+            0x01 | 0xD0..=0xD7 => return corrupt("stray standalone JPEG marker"),
             0xD8 => return corrupt("repeated SOI"),
             0xC0 | 0xC1 | 0xC2 => {
                 let seg = segment(data, &mut pos)?;
@@ -307,6 +325,11 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
             }
             0xCC => return unsupported("arithmetic-coded JPEG"),
             0xDB => {
+                if dec.scans_done > 0 {
+                    // Coefficients are dequantized at render time;
+                    // a late DQT would retroactively requantize them.
+                    return corrupt("quant table after JPEG scan");
+                }
                 let seg = segment(data, &mut pos)?;
                 dec.parse_dqt(seg)?;
             }
@@ -330,15 +353,23 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image> {
                 // APP14: Adobe transform flag lives at offset 11.
                 let seg = segment(data, &mut pos)?;
                 if seg.len() >= 5 && &seg[0..5] == b"Adobe" {
+                    if dec.scans_done > 0 {
+                        return corrupt("Adobe transform after JPEG scan");
+                    }
                     if seg.len() != 12 || seg[11] > 2 {
                         return corrupt("bad Adobe APP14 transform");
                     }
                     dec.adobe_transform = Some(seg[11]);
                 }
             }
-            _ => {
-                // APPn, COM, DNL, JPGn, RES: length-prefixed, skip.
+            0xE0..=0xEF | 0xFE => {
+                // APPn / COM: length-prefixed, skip.
                 segment(data, &mut pos)?;
+            }
+            _ => {
+                // Reserved markers, DNL (height is already required
+                // in SOF), EXP, JPGn: not a stream we can honour.
+                return unsupported("JPEG marker");
             }
         }
     }
@@ -383,6 +414,9 @@ fn segment<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
 
 impl Decoder {
     fn parse_dqt(&mut self, seg: &[u8]) -> Result<()> {
+        if seg.is_empty() {
+            return corrupt("empty quant table segment");
+        }
         let mut i = 0;
         while i < seg.len() {
             let pq = seg[i] >> 4;
@@ -422,6 +456,9 @@ impl Decoder {
     }
 
     fn parse_dht(&mut self, seg: &[u8]) -> Result<()> {
+        if seg.is_empty() {
+            return corrupt("empty Huffman table segment");
+        }
         let mut i = 0;
         while i < seg.len() {
             let class = seg[i] >> 4;
@@ -502,13 +539,37 @@ impl Decoder {
                 coeffs: Vec::new(),
                 dc_pred: 0,
                 scanned: false,
+                coeff_al: [-1; 64],
             });
         }
+        // Colour interpretation is by component id set; an
+        // unrecognised set must not silently render in YCbCr order.
+        let ids: Vec<u8> = components.iter().map(|c| c.id).collect();
+        let ids_ok = match ncomp {
+            1 => true,
+            3 => ids == [1, 2, 3] || ids == [0, 1, 2] || ids == *b"RGB",
+            _ => ids == [1, 2, 3, 4] || ids == *b"CMYK",
+        };
+        if !ids_ok {
+            return unsupported("JPEG component id set");
+        }
+        // Bound total coefficient storage before allocating it: a
+        // header alone must not force unbounded planes (each block
+        // is 256 bytes of coefficients).
+        let mut total_blocks: usize = 0;
         for comp in &mut components {
             comp.width = (width * comp.h).div_ceil(hmax);
             comp.height = (height * comp.v).div_ceil(vmax);
             comp.blocks_x = comp.width.div_ceil(8);
             comp.blocks_y = comp.height.div_ceil(8);
+            total_blocks = total_blocks
+                .checked_add(comp.blocks_x * comp.blocks_y)
+                .ok_or(ImageError::Unsupported("JPEG dimensions too large"))?;
+        }
+        if total_blocks > 1_000_000 {
+            return unsupported("JPEG coefficient planes too large");
+        }
+        for comp in &mut components {
             comp.coeffs = vec![[0i32; 64]; comp.blocks_x * comp.blocks_y];
         }
         self.frame = Some(Frame {
@@ -578,9 +639,44 @@ impl Decoder {
         } else if ss != 0 || se != 63 || ah != 0 || al != 0 {
             return corrupt("bad sequential scan parameters");
         }
-        if !frame.progressive || ss == 0 {
-            for &idx in &scan {
-                frame.components[idx].scanned = true;
+        if ns > 1 {
+            // Interleaved MCU block limit (T.81): sum of Hi*Vi.
+            let mcu_blocks: usize = scan
+                .iter()
+                .map(|&idx| frame.components[idx].h * frame.components[idx].v)
+                .sum();
+            if mcu_blocks > 10 {
+                return corrupt("JPEG MCU has too many blocks");
+            }
+        }
+        // Scan coherence: no coefficient may be sent twice, and a
+        // refinement scan must refine exactly the approximation
+        // level the previous scan left (Ah = previous Al,
+        // Al = Ah - 1). A duplicate or out-of-order scan would
+        // silently overwrite/shift coefficients.
+        for &idx in &scan {
+            let comp = &frame.components[idx];
+            if !frame.progressive {
+                if comp.scanned {
+                    return corrupt("duplicate JPEG scan component");
+                }
+            } else if ah == 0 {
+                if comp.coeff_al[ss..=se].iter().any(|&a| a >= 0) {
+                    return corrupt("duplicate progressive JPEG scan band");
+                }
+            } else {
+                if al + 1 != ah || comp.coeff_al[ss..=se].iter().any(|&a| a != ah as i16) {
+                    return corrupt("progressive refinement without matching first scan");
+                }
+            }
+        }
+        for &idx in &scan {
+            let comp = &mut frame.components[idx];
+            for a in &mut comp.coeff_al[ss..=se] {
+                *a = al as i16;
+            }
+            if !frame.progressive || ss == 0 {
+                comp.scanned = true;
             }
         }
 
@@ -665,6 +761,12 @@ impl Decoder {
                     }
                 }
             }
+        }
+        if br.padded {
+            return corrupt("JPEG entropy data truncated");
+        }
+        if eobrun > 0 {
+            return corrupt("progressive EOB run past end of scan");
         }
         self.scans_done += 1;
         Ok((br.pos, br.marker))
@@ -762,10 +864,13 @@ fn decode_coeffs(
             .as_ref()
             .ok_or(ImageError::Corrupt("missing AC Huffman table"))?;
         let cat = dc.decode(br)? as u32;
-        if cat > 15 {
+        if cat > 11 {
             return corrupt("DC category too large");
         }
         *dc_pred += br.receive_extend(cat);
+        if dc_pred.abs() > 2048 {
+            return corrupt("DC coefficient out of range");
+        }
         block[0] = *dc_pred;
         let mut k = 1usize;
         while k < 64 {
@@ -775,9 +880,12 @@ fn decode_coeffs(
                 if run < 15 {
                     break; // EOB
                 }
+                if k + 16 > 64 {
+                    return corrupt("ZRL run past end of block");
+                }
                 k += 16; // ZRL
             } else {
-                if size > 15 {
+                if size > 10 {
                     return corrupt("AC size too large");
                 }
                 k += run;
@@ -798,11 +906,18 @@ fn decode_coeffs(
                 .as_ref()
                 .ok_or(ImageError::Corrupt("missing DC Huffman table"))?;
             let cat = dc.decode(br)? as u32;
-            if cat > 15 {
+            if cat > 11 {
                 return corrupt("DC category too large");
             }
             *dc_pred += br.receive_extend(cat);
-            block[0] = *dc_pred << al;
+            if dc_pred.abs() > 2048 {
+                return corrupt("DC coefficient out of range");
+            }
+            let shifted = (*dc_pred as i64) << al;
+            if shifted.abs() > 8192 {
+                return corrupt("DC coefficient out of range");
+            }
+            block[0] = shifted as i32;
         } else {
             // Refinement bit is the next two's-complement bit.
             if br.bit() == 1 {
@@ -850,9 +965,12 @@ fn decode_ac_first(
                 *eobrun -= 1;
                 break;
             }
+            if k + 16 > se + 1 {
+                return corrupt("ZRL run past end of scan band");
+            }
             k += 16; // ZRL
         } else {
-            if size > 15 {
+            if size > 10 {
                 return corrupt("AC size too large");
             }
             k += run;
@@ -861,7 +979,11 @@ fn decode_ac_first(
             }
             // First scan sends the full magnitude category of the
             // coefficient shifted right by Al (T.81 F.12).
-            block[k] = br.receive_extend(size) << al;
+            let shifted = (br.receive_extend(size) as i64) << al;
+            if shifted.abs() > 8192 {
+                return corrupt("AC coefficient out of range");
+            }
+            block[k] = shifted as i32;
             k += 1;
         }
     }
@@ -1478,6 +1600,7 @@ mod tests {
             coeffs: vec![[0; 64]],
             dc_pred: 0,
             scanned,
+            coeff_al: [-1; 64],
         };
         let frame = Frame {
             width: 8,
@@ -1488,5 +1611,201 @@ mod tests {
             vmax: 1,
         };
         assert!(ensure_all_scanned(&frame).is_err(), "unscanned component");
+    }
+
+    #[test]
+    fn proof87_jpeg_hostile_false_ready() {
+        let mut fails: Vec<String> = Vec::new();
+        macro_rules! check {
+            ($cond:expr, $msg:expr) => {
+                if !($cond) {
+                    fails.push(format!($msg));
+                }
+            };
+        }
+        let base = unhex(JPEG_420);
+        assert!(decode_jpeg(&base).is_ok());
+        // Stray bytes / stray RST / reserved marker / DNL between segments
+        // must not be skipped over to find a later valid marker.
+        let mut stray = base[..2].to_vec();
+        stray.extend_from_slice(b"GARBAGE");
+        stray.extend_from_slice(&base[2..]);
+        check!(decode_jpeg(&stray).is_err(), "stray bytes between segments");
+        for marker in [0xD0u8, 0x01] {
+            let mut v = base[..2].to_vec();
+            v.extend_from_slice(&[0xFF, marker]);
+            v.extend_from_slice(&base[2..]);
+            check!(
+                decode_jpeg(&v).is_err(),
+                "stray standalone marker {marker:#x}"
+            );
+        }
+        for seg in [
+            vec![0xFF, 0x02, 0x00, 0x02],             // reserved marker
+            vec![0xFF, 0xDC, 0x00, 0x04, 0x00, 0x18], // DNL, height already in SOF
+            vec![0xFF, 0xDB, 0x00, 0x02],             // empty DQT
+            vec![0xFF, 0xC4, 0x00, 0x02],             // empty DHT
+        ] {
+            let mut v = base[..2].to_vec();
+            v.extend_from_slice(&seg);
+            v.extend_from_slice(&base[2..]);
+            check!(decode_jpeg(&v).is_err(), "incoherent segment {seg:02x?}");
+        }
+        // Garbage between the end of entropy data and EOI.
+        let mut tail = base[..base.len() - 2].to_vec();
+        tail.extend_from_slice(b"XYZ");
+        tail.extend_from_slice(&base[base.len() - 2..]);
+        check!(decode_jpeg(&tail).is_err(), "garbage before EOI");
+        // Entropy truncated after a progressive DC code, EOI
+        // present: the category bit comes from all-ones padding
+        // past the marker, which must not complete the block.
+        let mut trunc: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        trunc.extend_from_slice(&[1u8; 64]);
+        trunc.extend_from_slice(&[
+            0xFF, 0xC2, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, // SOF2 8x8 gray
+            0xFF, 0xC4, 0x00, 0x14, 0x00, // DHT DC
+            0, 0, 0, 0, 0, 0, 0, 1, // one len-8 code: 00000000
+            0, 0, 0, 0, 0, 0, 0, 0, 1, // symbol: category 1
+            0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 0, 0, 0,    // SOS, DC scan
+            0x00, // DC code byte; category bit is missing
+            0xFF, 0xD9,
+        ]);
+        check!(
+            decode_jpeg(&trunc).is_err(),
+            "entropy padding completes scan"
+        );
+        // Duplicate baseline scan re-decodes the same components.
+        let sos = find_marker(&base, 0xDA);
+        let mut dup = base[..base.len() - 2].to_vec();
+        dup.extend_from_slice(&base[sos..base.len() - 2]);
+        dup.extend_from_slice(&[0xFF, 0xD9]);
+        check!(decode_jpeg(&dup).is_err(), "duplicate baseline scan");
+        // DQT after the scan would retroactively requantize coefficients.
+        let dqt = find_marker(&base, 0xDB);
+        let dqt_len = u16::from_be_bytes([base[dqt + 2], base[dqt + 3]]) as usize;
+        let mut late = base[..base.len() - 2].to_vec();
+        late.extend_from_slice(&base[dqt..dqt + 2 + dqt_len]);
+        late.extend_from_slice(&[0xFF, 0xD9]);
+        check!(decode_jpeg(&late).is_err(), "DQT after scan");
+        // Duplicate progressive DC initial scan.
+        let prog = unhex(JPEG_PROG);
+        let sos = find_marker(&prog, 0xDA);
+        let next = prog[sos + 2..]
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC4])
+            .map(|i| sos + 2 + i)
+            .unwrap();
+        let mut dup = prog[..next].to_vec();
+        dup.extend_from_slice(&prog[sos..next]);
+        dup.extend_from_slice(&prog[next..]);
+        check!(decode_jpeg(&dup).is_err(), "duplicate progressive DC scan");
+        // Reversed component ids: colour order is not YCbCr any more.
+        let mut ids = base.clone();
+        let sof = find_marker(&ids, 0xC0);
+        ids[sof + 10] = 3;
+        ids[sof + 16] = 1;
+        let sos = find_marker(&ids, 0xDA);
+        ids[sos + 5] = 3;
+        ids[sos + 9] = 1;
+        check!(decode_jpeg(&ids).is_err(), "reversed component ids");
+        // Huffman table: empty, and all-ones codeword.
+        check!(
+            HuffTable::new(&[0; 16], Vec::new()).is_err(),
+            "empty Huffman"
+        );
+        let mut counts = [0u8; 16];
+        counts[0] = 2;
+        check!(
+            HuffTable::new(&counts, vec![0, 1]).is_err(),
+            "all-ones code"
+        );
+        // DC category 12 / AC size 11 exceed 8-bit coefficient ranges;
+        // ZRL run past coefficient 63 is an overrun, not end of block.
+        let table = |sym: u8| {
+            let mut c = [0u8; 16];
+            c[0] = 1;
+            HuffTable::new(&c, vec![sym]).unwrap()
+        };
+        for (dc_sym, ac_sym, label) in [(12u8, 0u8, "DC category 12"), (0, 0xF0, "ZRL overrun")] {
+            let dc = [Some(table(dc_sym)), None, None, None];
+            let ac = [Some(table(ac_sym)), None, None, None];
+            let data = [0u8; 32];
+            let mut br = BitReader::new(&data, 0);
+            let mut block = [0i32; 64];
+            let mut pred = 0i32;
+            let mut eobrun = 0usize;
+            check!(
+                decode_coeffs(
+                    &mut block,
+                    &mut pred,
+                    &dc,
+                    &ac,
+                    0,
+                    0,
+                    &mut br,
+                    false,
+                    0,
+                    63,
+                    0,
+                    0,
+                    &mut eobrun
+                )
+                .is_err(),
+                "{label}"
+            );
+        }
+        {
+            // AC size 11 followed by a real EOB.
+            let mut c = [0u8; 16];
+            c[1] = 2;
+            let ac = [
+                Some(HuffTable::new(&c, vec![0x0B, 0x00]).unwrap()),
+                None,
+                None,
+                None,
+            ];
+            let dc = [Some(table(0)), None, None, None];
+            let data = [0u8, 0x01];
+            let mut br = BitReader::new(&data, 0);
+            let mut block = [0i32; 64];
+            let mut pred = 0i32;
+            let mut eobrun = 0usize;
+            check!(
+                decode_coeffs(
+                    &mut block,
+                    &mut pred,
+                    &dc,
+                    &ac,
+                    0,
+                    0,
+                    &mut br,
+                    false,
+                    0,
+                    63,
+                    0,
+                    0,
+                    &mut eobrun
+                )
+                .is_err(),
+                "AC size 11"
+            );
+        }
+        // SOF alone must not allocate unbounded coefficient planes:
+        // 4096x4096, four 4x4-sampled components.
+        let mut dec = Decoder {
+            quant: [None, None, None, None],
+            dc_tables: [None, None, None, None],
+            ac_tables: [None, None, None, None],
+            restart_interval: 0,
+            adobe_transform: None,
+            frame: None,
+            scans_done: 0,
+        };
+        let mut seg = vec![8u8, 0x10, 0x00, 0x10, 0x00, 4];
+        for id in 1..=4u8 {
+            seg.extend_from_slice(&[id, 0x44, 0]);
+        }
+        check!(dec.parse_sof(&seg, false).is_err(), "coefficient plane cap");
+        assert!(fails.is_empty(), "proof87 failures: {fails:?}");
     }
 }
