@@ -14,6 +14,16 @@
 /// [`SearchSession::status_label`].
 pub const MAX_SEARCH_HITS: usize = 10_000;
 pub const MAX_MATCH_RECTS: usize = 10_000;
+/// Query length cap: a flood query is signalled capped
+/// (`truncated`), never a silent "no results" and never an
+/// unbounded needle/failure-table allocation.
+pub const MAX_SEARCH_QUERY_CHARS: usize = 4096;
+
+fn query_over_cap(query: &str) -> bool {
+    // Byte length first: >4 bytes/char max, so a huge query
+    // is rejected without counting every char.
+    query.len() > MAX_SEARCH_QUERY_CHARS * 4 || query.chars().count() > MAX_SEARCH_QUERY_CHARS
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchOptions {
@@ -55,7 +65,7 @@ pub struct SearchSession {
 
 impl SearchSession {
     pub fn run(&mut self, page_texts: &[String], query: &str, options: SearchOptions) {
-        self.query = query.to_string();
+        self.query = query.chars().take(MAX_SEARCH_QUERY_CHARS + 1).collect();
         self.options = options;
         let (hits, truncated) = find_all_capped(page_texts, query, options);
         self.hits = hits;
@@ -105,6 +115,8 @@ impl SearchSession {
     pub fn status_label(&self) -> String {
         if self.query.trim().is_empty() {
             String::new()
+        } else if self.hits.is_empty() && self.truncated {
+            "Search capped (query too long)".into()
         } else if self.hits.is_empty() {
             "No results".into()
         } else if self.truncated {
@@ -146,6 +158,9 @@ pub fn find_all_capped(
     let query = query.trim();
     if query.is_empty() {
         return (Vec::new(), false);
+    }
+    if query_over_cap(query) {
+        return (Vec::new(), true);
     }
     let needle = normalize_mapped(query, options).0;
     let mut hits = Vec::new();
@@ -262,6 +277,9 @@ pub fn match_rects_capped(
     if query.is_empty() {
         return (Vec::new(), false);
     }
+    if query_over_cap(query) {
+        return (Vec::new(), true);
+    }
     let needle = normalize_mapped(query, options).0;
     let mut out = Vec::new();
     for (page, runs) in page_runs.iter().enumerate() {
@@ -324,107 +342,95 @@ pub fn match_rects_capped(
             if needle.len() > hay.len() {
                 continue;
             }
-            let mut match_starts: Vec<usize> = Vec::new();
-            let mut starts_capped = false;
-            {
-                let mut next_allowed = 0usize;
-                for_each_match(&hay, &needle, &mut |start| {
-                    if start < next_allowed {
-                        return true;
-                    }
-                    if options.whole_word && !is_whole_word(&hay, start, needle.len()) {
-                        return true;
-                    }
-                    match_starts.push(start);
-                    next_allowed = start + needle.len();
-                    // Rect cap is enforced below; collecting
-                    // starts past it only wastes memory, but
-                    // stopping must be signalled, not silent.
-                    if match_starts.len() > MAX_MATCH_RECTS {
-                        starts_capped = true;
-                        return false;
-                    }
-                    true
-                });
-            }
-            for norm_start in match_starts {
+            // Emit rectangles as matches stream in, stopping
+            // only when a match would actually emit past the
+            // cap. Collecting starts first and signalling on
+            // count alone reported truncation for floods of
+            // matches in invalid geometry that emit no rects
+            // at all — and allocated the starts Vec.
+            let mut truncated = false;
+            let mut next_allowed = 0usize;
+            for_each_match(&hay, &needle, &mut |norm_start| {
+                if norm_start < next_allowed {
+                    return true;
+                }
+                if options.whole_word && !is_whole_word(&hay, norm_start, needle.len()) {
+                    return true;
+                }
+                next_allowed = norm_start + needle.len();
                 // Map the normalized span back to text chars
                 // (lowercase expansion, as in find_all).
                 let i = hay_map[norm_start];
                 let match_end = hay_map[norm_start + needle.len() - 1] + 1;
-                {
-                    let needle_len = match_end - i;
-                    // Emit one rect per contiguous run portion.
-                    let mut j = i;
-                    while j < i + needle_len {
-                        let (ri, li) = map[j];
-                        let mut k = j;
-                        while k < i + needle_len && map[k].0 == ri {
-                            k += 1;
-                        }
-                        let run = &runs[ri];
-                        if ![run.x, run.y, run.width, run.font_size]
-                            .iter()
-                            .all(|v| v.is_finite())
-                            || run.font_size <= 0.0
-                        {
-                            j = k;
-                            continue;
-                        }
-                        let (run_chars, prefix) = run_cache.entry(ri).or_insert_with(|| {
-                            let chars: Vec<char> = run.text.chars().collect();
-                            let mut prefix = Vec::with_capacity(chars.len() + 1);
-                            prefix.push(0.0f32);
-                            for c in &chars {
-                                prefix.push(prefix.last().unwrap() + char_weight(*c));
-                            }
-                            (chars, prefix)
-                        });
-                        // Effective geometry is clamped before
-                        // any arithmetic: a font size of 1e38 is
-                        // finite yet every product overflows.
-                        let font_size = clamp_component(run.font_size, 0.0, 10_000.0);
-                        let run_w = if run.width > 0.0 {
-                            clamp_component(run.width, 0.0, 1_000_000.0)
-                        } else {
-                            clamp_component(
-                                font_size * 0.5 * run_chars.len() as f32,
-                                0.0,
-                                1_000_000.0,
-                            )
-                        };
-                        let local_len = (k - j).min(run_chars.len().saturating_sub(li));
-                        if local_len > 0 {
-                            if out.len() >= MAX_MATCH_RECTS {
-                                return (out, true);
-                            }
-                            let total = *prefix.last().unwrap_or(&0.0);
-                            let (dx, w) = if total > 0.0 {
-                                let unit = run_w / total;
-                                (
-                                    prefix[li] * unit,
-                                    (prefix[li + local_len] - prefix[li]) * unit,
-                                )
-                            } else {
-                                (0.0, 0.0)
-                            };
-                            out.push(MatchRect {
-                                page,
-                                x: clamp_component(run.x + dx, -1_000_000.0, 1_000_000.0),
-                                y: clamp_component(
-                                    page_h - run.y - font_size * 0.85,
-                                    -1_000_000.0,
-                                    1_000_000.0,
-                                ),
-                                w: clamp_component(w, 0.0, 1_000_000.0),
-                                h: clamp_component(font_size * 1.15, 0.0, 1_000_000.0),
-                            });
-                        }
-                        j = k;
+                let needle_len = match_end - i;
+                // Emit one rect per contiguous run portion.
+                let mut j = i;
+                while j < i + needle_len {
+                    let (ri, li) = map[j];
+                    let mut k = j;
+                    while k < i + needle_len && map[k].0 == ri {
+                        k += 1;
                     }
+                    let run = &runs[ri];
+                    if ![run.x, run.y, run.width, run.font_size]
+                        .iter()
+                        .all(|v| v.is_finite())
+                        || run.font_size <= 0.0
+                    {
+                        j = k;
+                        continue;
+                    }
+                    let (run_chars, prefix) = run_cache.entry(ri).or_insert_with(|| {
+                        let chars: Vec<char> = run.text.chars().collect();
+                        let mut prefix = Vec::with_capacity(chars.len() + 1);
+                        prefix.push(0.0f32);
+                        for c in &chars {
+                            prefix.push(prefix.last().unwrap() + char_weight(*c));
+                        }
+                        (chars, prefix)
+                    });
+                    // Effective geometry is clamped before
+                    // any arithmetic: a font size of 1e38 is
+                    // finite yet every product overflows.
+                    let font_size = clamp_component(run.font_size, 0.0, 10_000.0);
+                    let run_w = if run.width > 0.0 {
+                        clamp_component(run.width, 0.0, 1_000_000.0)
+                    } else {
+                        clamp_component(font_size * 0.5 * run_chars.len() as f32, 0.0, 1_000_000.0)
+                    };
+                    let local_len = (k - j).min(run_chars.len().saturating_sub(li));
+                    if local_len > 0 {
+                        if out.len() >= MAX_MATCH_RECTS {
+                            truncated = true;
+                            return false;
+                        }
+                        let total = *prefix.last().unwrap_or(&0.0);
+                        let (dx, w) = if total > 0.0 {
+                            let unit = run_w / total;
+                            (
+                                prefix[li] * unit,
+                                (prefix[li + local_len] - prefix[li]) * unit,
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        out.push(MatchRect {
+                            page,
+                            x: clamp_component(run.x + dx, -1_000_000.0, 1_000_000.0),
+                            y: clamp_component(
+                                page_h - run.y - font_size * 0.85,
+                                -1_000_000.0,
+                                1_000_000.0,
+                            ),
+                            w: clamp_component(w, 0.0, 1_000_000.0),
+                            h: clamp_component(font_size * 1.15, 0.0, 1_000_000.0),
+                        });
+                    }
+                    j = k;
                 }
-            }
-            if starts_capped {
+                true
+            });
+            if truncated {
                 return (out, true);
             }
         }
@@ -815,5 +821,32 @@ mod proof2_tests {
             hits.iter().map(|h| h.offset).collect::<Vec<_>>(),
             vec![0, 2]
         );
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_rect_cap_not_signalled_when_matches_emit_no_rects() {
+        // Flood of matches in non-finite geometry: zero rects
+        // exist, so nothing was truncated.
+        let runs = vec![vec![crate::extract::TextRun {
+            text: "a ".repeat(MAX_MATCH_RECTS + 100),
+            x: f32::NAN,
+            y: 700.0,
+            width: 100_000.0,
+            font_size: 10.0,
+        }]];
+        let (rects, truncated) = match_rects_capped(&runs, &[792.0], "a", SearchOptions::default());
+        assert!(rects.is_empty());
+        assert!(!truncated, "false truncation signal");
+        // A flood query past the query cap is signalled capped,
+        // never a silent "no results".
+        let pages = vec!["hello".to_string()];
+        let (hits, truncated) =
+            find_all_capped(&pages, &"h".repeat(100_000), SearchOptions::default());
+        assert!(hits.is_empty());
+        assert!(truncated);
     }
 }
