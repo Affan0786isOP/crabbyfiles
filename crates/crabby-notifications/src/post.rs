@@ -74,6 +74,12 @@ pub fn post_coalescing(
                     && n.group_key.as_deref() == Some(group.as_str())
                     && n.title == title
                     && (0..=COALESCE_WINDOW_SECS).contains(&now_unix.saturating_sub(n.created_unix))
+                    // Coalescing replaces in place and resets
+                    // read/snooze: folding into a snoozed item
+                    // un-snoozes it, and folding into an expired
+                    // one resurrects it. Those stack fresh.
+                    && !n.is_snoozed(now_unix)
+                    && !n.is_expired(now_unix)
             });
             if let Some(existing) = hit {
                 new.replaces_id = Some(existing.id);
@@ -319,5 +325,39 @@ mod tests {
             None
         );
         assert_eq!(default_store_path_from(None, None, None), None);
+    }
+
+    #[test]
+    fn proof25_coalescing_does_not_unsnooze_or_resurrect_expired() {
+        let mut center = Center::default();
+        let first = post_coalescing(
+            &mut center,
+            NewNotification::new("mail", "Mail", "Syncing", "10%").group("job"),
+            NOW,
+        )
+        .unwrap();
+        center.snooze(first.id.unwrap(), 60, NOW).unwrap();
+        let second = post_coalescing(
+            &mut center,
+            NewNotification::new("mail", "Mail", "Syncing", "90%").group("job"),
+            NOW + 30,
+        )
+        .unwrap();
+        assert!(!second.replaced, "snoozed item must not be coalesced into");
+        assert_ne!(second.id, first.id);
+        assert!(center.get(first.id.unwrap()).unwrap().is_snoozed(NOW + 30));
+
+        let mut center = Center::default();
+        let mut expiring = NewNotification::new("mail", "Mail", "Syncing", "10%").group("job");
+        expiring.expires_in_secs = Some(10);
+        let first = post_coalescing(&mut center, expiring, NOW).unwrap();
+        let second = post_coalescing(
+            &mut center,
+            NewNotification::new("mail", "Mail", "Syncing", "90%").group("job"),
+            NOW + 30,
+        )
+        .unwrap();
+        assert!(!second.replaced, "expired item must not be resurrected");
+        assert_ne!(second.id, first.id);
     }
 }

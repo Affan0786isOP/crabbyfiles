@@ -1500,7 +1500,13 @@ impl RateWindow {
     }
 
     pub fn admit(&mut self, now_unix: i64) -> Result<(), AgentError> {
-        if now_unix >= self.window_start_unix.saturating_add(self.window_secs) {
+        // Elapsed-time form, not `now >= start + window` with
+        // saturating addition: near i64::MAX the saturated
+        // expiry equals `now` on every call, which reset the
+        // window (fresh budget) on every admit. i128 diff also
+        // keeps a backwards clock inside the window.
+        if i128::from(now_unix) - i128::from(self.window_start_unix) >= i128::from(self.window_secs)
+        {
             self.window_start_unix = now_unix;
             self.count = 0;
         }

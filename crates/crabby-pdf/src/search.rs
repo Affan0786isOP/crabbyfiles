@@ -450,7 +450,7 @@ pub fn match_rects_capped(
 /// Lowercasing is not length-preserving (İ expands to two
 /// chars), so offsets computed on the normalized text must
 /// be mapped back before they are reported or sliced with.
-fn normalize_mapped(s: &str, options: SearchOptions) -> (Vec<char>, Vec<usize>) {
+pub(crate) fn normalize_mapped(s: &str, options: SearchOptions) -> (Vec<char>, Vec<usize>) {
     let mut chars = Vec::new();
     let mut map = Vec::new();
     for (orig_idx, c) in s.chars().enumerate() {
@@ -511,7 +511,11 @@ fn normalize_mapped(s: &str, options: SearchOptions) -> (Vec<char>, Vec<usize>) 
 /// scan. Linear in hay + needle, unlike slice-compare at
 /// every offset, which a repeated-char needle makes
 /// quadratic.
-fn for_each_match(hay: &[char], needle: &[char], on_match: &mut impl FnMut(usize) -> bool) {
+pub(crate) fn for_each_match(
+    hay: &[char],
+    needle: &[char],
+    on_match: &mut impl FnMut(usize) -> bool,
+) {
     if needle.is_empty() || needle.len() > hay.len() {
         return;
     }
