@@ -239,6 +239,12 @@ pub fn fully_shown(original: &str, shown_lines: &[String]) -> bool {
     if shown_lines.is_empty() {
         return original.is_empty();
     }
+    // An empty drawn line is not a wrap point: it must not
+    // vouch for a dropped leading space (`" copy"` shown as
+    // `["", "copy"]`).
+    if !original.is_empty() && shown_lines.iter().any(|line| line.is_empty()) {
+        return false;
+    }
     // Set of byte offsets in `original` reachable after each line.
     let mut reachable = vec![0usize];
     for (idx, line) in shown_lines.iter().enumerate() {
@@ -414,6 +420,43 @@ impl RequestView {
             || self.plan.trim().is_empty()
         {
             blockers.push("request fields empty");
+        }
+        // Actor padding / double spacing impersonates another
+        // actor in the prompt; a malformed action id is not a
+        // catalog action the human can verify.
+        if self.actor.trim() != self.actor || self.actor.contains("  ") {
+            blockers.push("actor label malformed");
+        }
+        let action_shape_ok = !self.action_id.is_empty()
+            && self.action_id.split('.').all(|segment| {
+                !segment.is_empty()
+                    && segment.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                    })
+                    && segment
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && segment
+                        .bytes()
+                        .last()
+                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            });
+        if !action_shape_ok {
+            blockers.push("action id malformed");
+        }
+        // Arguments are the exact JSON the host will execute;
+        // a manually built view carrying non-JSON (or trailing
+        // junk) must not be approvable as if it were that JSON.
+        // Structural only: the sanitized display escapes format
+        // characters as `\\u{...}`, which is deliberately not
+        // re-parseable JSON, so a full parse would block every
+        // legitimate request whose arguments contain one.
+        let args = self.arguments.trim();
+        let args_shape_ok = (args.starts_with('{') && args.ends_with('}'))
+            || (args.starts_with('[') && args.ends_with(']'));
+        if !args_shape_ok {
+            blockers.push("request arguments not valid JSON");
         }
         if self.arguments_truncated {
             blockers.push("arguments truncated");
@@ -1088,10 +1131,16 @@ impl AuditRow {
             outcome: entry.outcome,
             detail: sanitize_display_bounded(&entry.detail, AUDIT_DETAIL_DISPLAY_LIMIT).0,
             undo_id: entry.undo_id.as_ref().map(|u| {
-                if u.trim().is_empty() {
-                    "<invalid>".into()
+                // Only the canonical undo_+32-lower-hex shape is
+                // a real undo id; anything else is not vouched
+                // for as one in the audit viewer.
+                let canonical = u
+                    .strip_prefix("undo_")
+                    .is_some_and(|rest| rest.len() == 32 && is_lower_hex(rest));
+                if canonical {
+                    u.clone()
                 } else {
-                    sanitize_display_bounded(u, 128).0
+                    "<invalid>".into()
                 }
             }),
             hash_short: entry.hash.as_ref().map(|h| {
@@ -1631,5 +1680,48 @@ mod proof66_tests {
     fn proof66_demo_audit_entries_saturate_hostile_now() {
         assert_eq!(demo_audit_entries(i64::MIN).len(), 16);
         assert_eq!(demo_audit_entries(i64::MAX).len(), 16);
+    }
+}
+
+#[cfg(test)]
+mod proof86_tests {
+    use super::*;
+
+    #[test]
+    fn proof86_approval_view_shape_blockers() {
+        let mut view = demo_requests(1_000).remove(0);
+        assert!(view.approvable_at(1_000));
+        view.actor = " agent".into();
+        assert!(!view.approvable_at(1_000), "padded actor");
+        view.actor = "agent  x".into();
+        assert!(!view.approvable_at(1_000), "double-spaced actor");
+        view.actor = "agent".into();
+        view.action_id = "not an id!!".into();
+        assert!(!view.approvable_at(1_000), "malformed action id");
+        view.action_id = "notes.create_note".into();
+        view.arguments = "not json".into();
+        assert!(!view.approvable_at(1_000), "non-JSON arguments");
+        view.arguments = "{\"title\":\"x\"} trailing".into();
+        assert!(!view.approvable_at(1_000), "trailing junk after JSON");
+    }
+
+    #[test]
+    fn proof86_display_and_audit_row_shapes() {
+        for c in ['\u{17b4}', '\u{17b5}'] {
+            let shown = sanitize_display(&format!("a{c}b"));
+            assert!(!shown.contains(c), "{c:?} -> {shown:?}");
+        }
+        assert!(!fully_shown(" copy", &["".into(), "copy".into()]));
+        let mut entry = demo_audit_entries(1_000_000).remove(4);
+        entry.undo_id = Some("undo_NOTHEX".into());
+        assert_eq!(
+            AuditRow::from_entry(&entry).undo_id.as_deref(),
+            Some("<invalid>")
+        );
+        entry.undo_id = Some(format!("undo_{}", "A".repeat(32)));
+        assert_eq!(
+            AuditRow::from_entry(&entry).undo_id.as_deref(),
+            Some("<invalid>")
+        );
     }
 }

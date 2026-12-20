@@ -290,6 +290,21 @@ impl ActionInfo {
                 ),
             });
         }
+        if self.allowed && self.level == PermissionLevel::Deny {
+            return Err(AgentError::InvalidInput {
+                reason: format!("allowed action {} has level denied", self.name),
+            });
+        }
+        if self.description.trim().is_empty() {
+            return Err(AgentError::InvalidInput {
+                reason: format!("action {} has no description", self.name),
+            });
+        }
+        if !self.allowed && self.requires_confirmation {
+            return Err(AgentError::InvalidInput {
+                reason: format!("denied action {} is marked confirmation-gated", self.name),
+            });
+        }
         if !self.allowed && self.reason.is_empty() {
             return Err(AgentError::InvalidInput {
                 reason: format!("denied action {} has no reason", self.name),
@@ -562,27 +577,48 @@ impl AgentError {
 impl std::fmt::Display for AgentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            // Display reaches logs and agent-visible errors just
+            // like Debug: redact/bound every interpolated value
+            // (home paths, secret-shaped reasons) the same way.
             AgentError::OutsideRoot { path } => {
-                write!(f, "outside granted roots: {}", path.display())
+                write!(f, "outside granted roots: {}", shown_path(path))
             }
-            AgentError::PermissionDenied { reason } => write!(f, "permission denied: {reason}"),
+            AgentError::PermissionDenied { reason } => {
+                write!(f, "permission denied: {}", shown_text(reason))
+            }
             AgentError::ConfirmationRequired { action } => {
-                write!(f, "confirmation required: {action}")
+                write!(f, "confirmation required: {}", shown_text(action))
             }
-            AgentError::NotFound { path } => write!(f, "not found: {}", path.display()),
+            AgentError::NotFound { path } => write!(f, "not found: {}", shown_path(path)),
             AgentError::Conflict { path } => {
-                write!(f, "destination already exists: {}", path.display())
+                write!(f, "destination already exists: {}", shown_path(path))
             }
-            AgentError::InvalidInput { reason } => write!(f, "invalid input: {reason}"),
-            AgentError::LimitExceeded { reason } => write!(f, "limit exceeded: {reason}"),
-            AgentError::QuotaExceeded { reason } => write!(f, "quota exceeded: {reason}"),
+            AgentError::InvalidInput { reason } => {
+                write!(f, "invalid input: {}", shown_text(reason))
+            }
+            AgentError::LimitExceeded { reason } => {
+                write!(f, "limit exceeded: {}", shown_text(reason))
+            }
+            AgentError::QuotaExceeded { reason } => {
+                write!(f, "quota exceeded: {}", shown_text(reason))
+            }
             AgentError::Expired => write!(f, "agent session grant has expired"),
-            AgentError::NotImplemented { reason } => write!(f, "not implemented: {reason}"),
+            AgentError::NotImplemented { reason } => {
+                write!(f, "not implemented: {}", shown_text(reason))
+            }
             AgentError::NothingToUndo => write!(f, "nothing to undo"),
             AgentError::NothingToRedo => write!(f, "nothing to redo"),
-            AgentError::Io { reason } => write!(f, "io error: {reason}"),
+            AgentError::Io { reason } => write!(f, "io error: {}", shown_text(reason)),
         }
     }
+}
+
+fn shown_text(text: &str) -> String {
+    security::truncate_labelled(&security::redact_secrets(text), 512).0
+}
+
+fn shown_path(path: &std::path::Path) -> String {
+    shown_text(&path.to_string_lossy())
 }
 
 impl std::error::Error for AgentError {}
@@ -708,6 +744,24 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
         return name
             .split(':')
             .any(|segment| !segment.is_empty() && is_sensitive_file_name(segment));
+    }
+    // Fullwidth spellings (`credentials．json`, `id＿rsa`,
+    // `．env`) render as the ASCII name and some filesystems /
+    // sync tools fold them: judge the folded spelling.
+    if name.chars().any(|c| ('\u{ff01}'..='\u{ff5e}').contains(&c)) {
+        let folded: String = name
+            .chars()
+            .map(|c| {
+                if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+                    char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+                } else {
+                    c
+                }
+            })
+            .collect();
+        if folded != name {
+            return is_sensitive_file_name(&folded);
+        }
     }
     // Invisible/format/control characters and Unicode spaces
     // must not split or pad a sensitive name past the lists
@@ -853,6 +907,8 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
         "master_key",
         ".git",
         "web data",
+        "hosts.yml",
+        ".s3cfg",
         ".bash_history",
         ".zsh_history",
         ".mysql_history",
@@ -914,6 +970,36 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
         {
             return true;
         }
+    }
+    // Segment spellings carry the same secrets as the exact
+    // names: `my-credentials.json`, `aws_credentials`,
+    // `prod-secret.txt`, `app_password.txt`,
+    // `ssh_host_rsa_key`. Whole segments only, so
+    // `secretary.txt` / `tokenizer.rs` stay benign.
+    let segments: Vec<&str> = lower
+        .split(['-', '_', '.'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.iter().any(|s| {
+        matches!(
+            *s,
+            "credential"
+                | "credentials"
+                | "secret"
+                | "secrets"
+                | "password"
+                | "passwords"
+                | "passwd"
+                | "passphrase"
+        )
+    }) || segments
+        .windows(2)
+        .any(|w| w == ["private", "key"] || w == ["api", "key"] || w == ["access", "token"])
+        || (segments.first() == Some(&"ssh")
+            && segments.contains(&"host")
+            && segments.last() == Some(&"key"))
+    {
+        return true;
     }
     const SUFFIXES: &[&str] = &[
         ".pem",
@@ -989,6 +1075,16 @@ pub fn windows_unsafe_name_reason(name: &str) -> Option<&'static str> {
     // aliases (COM¹ == COM1) and reserves the $-suffixed device
     // names CONIN$, CONOUT$, and CLOCK$.
     let upper: String = stem
+        .chars()
+        .map(|c| {
+            // Fullwidth `ＣＯＮ` folds to the reserved name.
+            if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+                char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
         .to_ascii_uppercase()
         .chars()
         .map(|c| match c {
@@ -1262,5 +1358,79 @@ mod tests {
         assert!(j.contains("\"unix_time\":7"), "{j}");
         assert!(j.contains("\"kind\":\"read_text\""), "{j}");
         assert!(j.contains("a\\\"b"), "{j}");
+    }
+}
+
+#[cfg(test)]
+mod proof86_tests {
+    use super::*;
+
+    #[test]
+    fn proof86_sensitive_segment_and_fullwidth_names() {
+        for n in [
+            "my-credentials.json",
+            "aws_credentials",
+            "prod-secret.txt",
+            "client-secret.json",
+            "app_password.txt",
+            "ssh_host_rsa_key",
+            "hosts.yml",
+            ".s3cfg",
+            "credentials．json",
+            "server．pem",
+            "id＿rsa",
+            "．env",
+        ] {
+            assert!(is_sensitive_file_name(n), "{n:?}");
+        }
+        for n in ["secretary.txt", "tokenizer.rs", "notes.md", "monkey.txt"] {
+            assert!(!is_sensitive_file_name(n), "{n:?}");
+        }
+    }
+
+    #[test]
+    fn proof86_windows_fullwidth_and_noncharacters() {
+        for n in ["ＣＯＮ.txt", "a\u{fffe}b", "a\u{fdd0}b", "a\u{fff0}b"] {
+            assert!(windows_unsafe_name_reason(n).is_some(), "{n:?}");
+        }
+    }
+
+    #[test]
+    fn proof86_action_info_coherence_and_error_display() {
+        let mut info = ActionInfo::new("files.list", "List", true, false, String::new());
+        info.level = PermissionLevel::Deny;
+        assert!(info.validate().is_err(), "allowed at Deny level");
+        let blank = ActionInfo::new("files.list", "  ", true, false, String::new());
+        assert!(blank.validate().is_err(), "blank description");
+        let denied = ActionInfo::new("files.list", "List", false, true, "no".into());
+        assert!(denied.validate().is_err(), "denied but confirmation-gated");
+        let e = AgentError::Io {
+            reason: "open /home/alice/x password=hunter2".into(),
+        };
+        let shown = e.to_string();
+        assert!(
+            !shown.contains("alice") && !shown.contains("hunter2"),
+            "{shown}"
+        );
+        let e = AgentError::OutsideRoot {
+            path: PathBuf::from("/home/alice/.ssh/id_rsa"),
+        };
+        assert!(!e.to_string().contains("alice"), "{}", e);
+    }
+
+    #[test]
+    fn proof86_audit_json_escapes_format_chars() {
+        let e = AuditEntry::new(
+            7,
+            "files.copy",
+            "a\u{202e}b\u{7f}c\u{2028}d".into(),
+            true,
+            "",
+        );
+        let j = e.to_json();
+        assert!(
+            !j.contains('\u{202e}') && !j.contains('\u{7f}') && !j.contains('\u{2028}'),
+            "{j}"
+        );
     }
 }
