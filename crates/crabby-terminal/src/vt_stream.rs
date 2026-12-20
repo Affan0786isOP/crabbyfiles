@@ -945,25 +945,17 @@ impl VtStream {
 /// so `00052;c;…` is still the clipboard command and cannot
 /// be padded into a lower-risk classification.
 pub fn parse_osc_command(payload: &[u8]) -> Option<u32> {
-    let mut value: u32 = 0;
-    let mut digits = 0usize;
-    for &b in payload {
-        if !b.is_ascii_digit() {
-            break;
-        }
-        digits += 1;
-        value = value.saturating_mul(10).saturating_add(u32::from(b - b'0'));
-    }
-    if digits == 0 {
-        return None;
-    }
-    match payload.get(digits) {
-        None | Some(b';') => Some(value),
-        Some(_) => None,
-    }
+    crate::proof3::split_osc_bytes(payload).map(|(value, _)| value)
 }
 
 fn osc_kind(command: Option<u32>, payload: &[u8]) -> SequenceKind {
+    // Sub-command checks read the rest after the command
+    // number, so leading-zero spellings (`09;09;…`,
+    // `01337;CurrentDir=…`) classify as the command they are
+    // instead of failing an exact byte-prefix match.
+    let rest = crate::proof3::split_osc_bytes(payload)
+        .map(|(_, rest)| rest)
+        .unwrap_or(&[]);
     match command {
         Some(0 | 1 | 2) => SequenceKind::Title,
         Some(7) => SequenceKind::WorkingDirectory,
@@ -971,7 +963,7 @@ fn osc_kind(command: Option<u32>, payload: &[u8]) -> SequenceKind {
         Some(9) => {
             // OSC 9;9;<cwd> is ConEmu cwd; OSC 9;99;… is a
             // notification whose text starts with "99;".
-            if payload.starts_with(b"9;9;") || payload == b"9;9" {
+            if crate::proof3::rest_is_subcommand(rest, 9) {
                 SequenceKind::WorkingDirectory
             } else {
                 SequenceKind::Notification
@@ -985,7 +977,7 @@ fn osc_kind(command: Option<u32>, payload: &[u8]) -> SequenceKind {
         ) => SequenceKind::Color,
         Some(99 | 777) => SequenceKind::Notification,
         Some(1337) => {
-            if payload.starts_with(b"1337;CurrentDir=") {
+            if rest.starts_with(b"CurrentDir=") {
                 SequenceKind::WorkingDirectory
             } else {
                 SequenceKind::OscOther
