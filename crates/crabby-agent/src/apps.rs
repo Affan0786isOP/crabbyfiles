@@ -7849,7 +7849,7 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 949; // PROVISIONAL union pin 949 = 772 (main+Browser+Explorer+MailCal provisional) + 81 incoming office descriptors + 96 incoming P1 verbs (backup +40, store +56; P1 union 542 = 446 provisional + 96); Store batch counted once (Leap-26 canonical, Leap-32 duplicates dropped); integrator must recount measured after Shell/full merge and update apps/bus/host/ttev pins together; Shell union (chief/shell-next37) adds 161 shell/settings verbs on top of this 949 provisional (incoming shell pin was 865 on its own base) -- pin intentionally left provisional, integrator must measured-recount after Shell/full merge and update apps/bus/host/ttev pins together
+    const CATALOG_PIN: usize = 1292; // MEASURED 2026-12-19 five-branch union (Browser+Explorer+MailCal+BOS+Shell into main 59721153) 1288 + 4 wired P1 facade verbs (archive.package_info, browser.reading_snapshot/export_reading_snapshot/clear_reading_snapshot); bus suite_actions_and_registry_listing measured 1292
 }
 
 #[cfg(test)]

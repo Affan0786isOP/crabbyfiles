@@ -416,7 +416,11 @@ fn every_facade_action_registered_exactly_once() {
     // on theirs, 288+2=290 at base. Union static count:
     // 441 rows + 5 extras = 446. PROVISIONAL pin:
     // integrator recounts measured after all merges.
-    assert_eq!(actual.len(), 446);
+    // Five-branch union measured 2026-12-19: 542 unique P1 verbs (duplicate backup.rotation_plan facade entry deduped).
+    // +4 facade verbs wired in apps_p1 (archive.package_info,
+    // browser.reading_snapshot/export_reading_snapshot/
+    // clear_reading_snapshot): 542 + 4 = 546.
+    assert_eq!(actual.len(), 546);
 }
 
 #[test]

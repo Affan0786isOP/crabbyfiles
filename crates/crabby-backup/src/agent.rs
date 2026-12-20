@@ -3178,13 +3178,6 @@ impl AgentApi {
                 },
             ),
             mk(
-                "rotation_plan",
-                "Signing-key rotation plan for a job (snapshots, current keys, blockers, confirmation fingerprint; plan only, execution is CLI with the seed file)",
-                self.permissions.can_read,
-                false,
-                read_reason.clone(),
-            ),
-            mk(
                 "apply_retention",
                 "Prune old snapshots (deletes directories)",
                 self.permissions.can_control && self.permissions.can_prune,

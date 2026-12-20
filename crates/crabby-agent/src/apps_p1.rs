@@ -265,6 +265,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "list_downloads"
                 | "list_reading_list"
                 | "export_reading_list"
+                // Offline snapshot reads carry the captured
+                // page title/URL and paragraph text (export is
+                // the bulk HTML form): sensitive like
+                // export_reading_list. (clear_reading_snapshot
+                // is a destructive mutation, always confirmed.)
+                | "reading_snapshot"
+                | "export_reading_snapshot"
                 // Suggestion rows are bookmark/reading/history
                 // URLs+titles (history only with its facade
                 // grant, but the rows are sensitive either way).
@@ -588,7 +595,11 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "list_pages"
         ) | (
             "archive",
-            "read_entry" | "list" | "test_integrity" | "health"
+            // package_info lines name the package identity,
+            // description and member/script names: archive
+            // content metadata like list/health. (probe is
+            // structural counts/warnings only.)
+            "read_entry" | "list" | "test_integrity" | "health" | "package_info"
         ) | (
             "backup",
             "list_jobs" | "list_snapshots" | "history" | "verify" | "plan_restore"
@@ -1194,6 +1205,12 @@ impl SemanticApp for BrowserApp {
                     ],
                 ),
                 verb("export_reading_list", false, &[]),
+                // Leap-19 offline snapshots: reads are
+                // sensitive (captured text); clear is
+                // destructive, always confirmed.
+                verb("reading_snapshot", false, &[("id", "integer", true)]),
+                verb("export_reading_snapshot", false, &[("id", "integer", false)]),
+                destructive("clear_reading_snapshot", &[("id", "integer", true)]),
                 destructive("import_reading_list", &[("html", "string", true)]),
                 destructive("clear_read_reading_items", &[]),
                 destructive("remove_bookmark", &[("id", "integer", true)]),
@@ -2052,6 +2069,51 @@ impl SemanticApp for BrowserApp {
                     ("items", Json::Num(self.api.reading_list.len() as f64)),
                     ("html", Json::s(html)),
                 ]))
+            }
+            "reading_snapshot" => {
+                let view = self
+                    .api
+                    .reading_snapshot(arg_u64(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("id", Json::Num(view.id as f64)),
+                    ("title", Json::s(view.title)),
+                    ("url", Json::s(view.url)),
+                    ("captured_unix", Json::Num(view.captured_unix as f64)),
+                    ("word_count", Json::Num(view.word_count as f64)),
+                    ("reading_minutes", Json::Num(view.reading_minutes as f64)),
+                    ("sha256", Json::s(view.sha256)),
+                    ("has_favicon", Json::Bool(view.has_favicon)),
+                    (
+                        "paragraphs",
+                        Json::Arr(view.paragraphs.iter().map(Json::s).collect()),
+                    ),
+                ]))
+            }
+            "export_reading_snapshot" => {
+                let id = opt_u64(args, "id")?;
+                let html = self
+                    .api
+                    .export_reading_snapshot(id, now)
+                    .map_err(classify)?;
+                let snapshots = match id {
+                    Some(_) => 1,
+                    None => self.api.reading_list.snapshot_count(),
+                };
+                ok_read(Json::obj(vec![
+                    ("snapshots", Json::Num(snapshots as f64)),
+                    ("html", Json::s(html)),
+                ]))
+            }
+            "clear_reading_snapshot" => {
+                let id = arg_u64(args, "id")?;
+                self.api
+                    .clear_reading_snapshot(id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("id", Json::Num(id as f64))]),
+                    "deleted snapshot cannot be restored; re-save the loaded page to capture a new one",
+                )
             }
             "import_reading_list" => {
                 let added = self
@@ -15286,6 +15348,7 @@ impl SemanticApp for ArchiveApp {
                 verb("list", false, &[("query", "string", false)]),
                 verb("probe", false, &[]),
                 verb("health", false, &[]),
+                verb("package_info", false, &[]),
                 verb("test_integrity", false, &[]),
                 verb("read_entry", false, &[("index", "integer", true)]),
                 verb(
@@ -15442,6 +15505,13 @@ impl SemanticApp for ArchiveApp {
                         Json::Arr(health.windows_hostile.iter().map(Json::s).collect()),
                     ),
                 ]))
+            }
+            "package_info" => {
+                let lines = self.api.package_info().map_err(classify)?;
+                ok_read(Json::obj(vec![(
+                    "lines",
+                    Json::Arr(lines.iter().map(Json::s).collect()),
+                )]))
             }
             "test_integrity" => {
                 let report = self.api.test_integrity().map_err(classify)?;
