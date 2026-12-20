@@ -249,9 +249,10 @@ mod tests {
             classify_in_chunks(b"\x1b]052;c;?\x07", 3),
             vec![SequenceKind::Clipboard]
         );
+        // The query form is Query, not Color (proof4).
         assert_eq!(
             classify_in_chunks(b"\x1b]010;?\x07", 3),
-            vec![SequenceKind::Color]
+            vec![SequenceKind::Query]
         );
     }
 

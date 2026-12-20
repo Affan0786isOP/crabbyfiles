@@ -178,6 +178,9 @@ impl StreamEvent {
     pub fn kind(&self) -> SequenceKind {
         match self {
             StreamEvent::Text(_) => SequenceKind::Text,
+            // ENQ elicits the answerback: a query, mirroring
+            // the one-shot scanner.
+            StreamEvent::Control(0x05) => SequenceKind::Query,
             StreamEvent::Control(_) => SequenceKind::Control,
             StreamEvent::InvalidBytes(_) => SequenceKind::InvalidBytes,
             StreamEvent::Csi { kind, .. } => *kind,
@@ -189,8 +192,10 @@ impl StreamEvent {
     pub fn risk(&self) -> Risk {
         match self {
             StreamEvent::Oversized { .. } | StreamEvent::Aborted { .. } => Risk::Malformed,
-            StreamEvent::Text(_) | StreamEvent::Control(_) => Risk::Benign,
-            StreamEvent::InvalidBytes(_) => Risk::Stateful,
+            StreamEvent::Text(_) => Risk::Benign,
+            StreamEvent::Control(0x05) => Risk::Sensitive,
+            StreamEvent::Control(_) => Risk::Benign,
+            StreamEvent::InvalidBytes(_) => Risk::Malformed,
             // A truncated unit is Malformed-risk however
             // benign its surviving prefix looks, mirroring
             // `vt::Sequence::risk`: the dropped tail is
@@ -209,33 +214,12 @@ impl StreamEvent {
     }
 }
 
-/// Risk of a sequence kind, mirroring `vt::Sequence::risk`.
+/// Risk of a sequence kind: the shared table in
+/// [`crate::vt::kind_risk`]. (This used to be a second,
+/// divergent copy — DCS/APC read stateful here and
+/// sensitive there; proof round 4.)
 pub fn kind_risk(kind: SequenceKind) -> Risk {
-    match kind {
-        SequenceKind::Text
-        | SequenceKind::Control
-        | SequenceKind::Sgr
-        | SequenceKind::Cursor
-        | SequenceKind::Edit => Risk::Benign,
-        SequenceKind::InvalidBytes
-        | SequenceKind::Mode
-        | SequenceKind::Title
-        | SequenceKind::WorkingDirectory
-        | SequenceKind::Hyperlink
-        | SequenceKind::ShellIntegration
-        | SequenceKind::Color
-        | SequenceKind::Charset
-        | SequenceKind::EscapeOther
-        | SequenceKind::OscOther
-        | SequenceKind::Dcs
-        | SequenceKind::Apc
-        | SequenceKind::StringOther => Risk::Stateful,
-        SequenceKind::Query
-        | SequenceKind::Window
-        | SequenceKind::Clipboard
-        | SequenceKind::Notification => Risk::Sensitive,
-        SequenceKind::Malformed => Risk::Malformed,
-    }
+    crate::vt::kind_risk(kind)
 }
 
 /// Running totals for the life of a stream. All saturating.
@@ -661,15 +645,7 @@ impl VtStream {
                     self.state = State::EscIntermediates { buf, oversized };
                 }
                 0x30..=0x7E => {
-                    let kind = if buf.first() == Some(&b'(')
-                        || buf.first() == Some(&b')')
-                        || buf.first() == Some(&b'*')
-                        || buf.first() == Some(&b'+')
-                    {
-                        SequenceKind::Charset
-                    } else {
-                        SequenceKind::EscapeOther
-                    };
+                    let kind = crate::vt::classify_escape(&buf, byte);
                     self.emit(
                         StreamEvent::Escape {
                             kind,
@@ -878,7 +854,7 @@ impl VtStream {
             0x30..=0x7E => {
                 self.emit(
                     StreamEvent::Escape {
-                        kind: SequenceKind::EscapeOther,
+                        kind: crate::vt::classify_escape(&[], byte),
                         intermediates: Vec::new(),
                         final_byte: byte,
                         truncated: false,
@@ -949,76 +925,25 @@ pub fn parse_osc_command(payload: &[u8]) -> Option<u32> {
 }
 
 fn osc_kind(command: Option<u32>, payload: &[u8]) -> SequenceKind {
-    // Sub-command checks read the rest after the command
-    // number, so leading-zero spellings (`09;09;…`,
-    // `01337;CurrentDir=…`) classify as the command they are
-    // instead of failing an exact byte-prefix match.
-    let rest = crate::proof3::split_osc_bytes(payload)
-        .map(|(_, rest)| rest)
-        .unwrap_or(&[]);
-    match command {
-        Some(0 | 1 | 2) => SequenceKind::Title,
-        Some(7) => SequenceKind::WorkingDirectory,
-        Some(8) => SequenceKind::Hyperlink,
-        Some(9) => {
-            // OSC 9;9;<cwd> is ConEmu cwd; OSC 9;99;… is a
-            // notification whose text starts with "99;".
-            if crate::proof3::rest_is_subcommand(rest, 9) {
-                SequenceKind::WorkingDirectory
-            } else {
-                SequenceKind::Notification
-            }
-        }
-        Some(52) => SequenceKind::Clipboard,
-        Some(133 | 633) => SequenceKind::ShellIntegration,
-        Some(
-            4 | 5 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 104 | 105 | 110 | 111 | 112
-            | 113 | 114 | 115 | 116 | 117 | 118 | 119,
-        ) => SequenceKind::Color,
-        Some(99 | 777) => SequenceKind::Notification,
-        Some(1337) => {
-            if rest.starts_with(b"CurrentDir=") {
-                SequenceKind::WorkingDirectory
-            } else {
-                SequenceKind::OscOther
-            }
-        }
-        _ => SequenceKind::OscOther,
-    }
+    // The shared OSC table in `vt` (proof round 4): this
+    // used to be a second copy that knew neither the
+    // leap-era numbers nor query forms.
+    let (kind, parsed) = crate::vt::classify_osc_payload(payload);
+    debug_assert_eq!(parsed, command);
+    kind
 }
 
-/// Classify a completed CSI by final byte + private marker,
-/// mirroring the one-shot scanner's vocabulary (`vt.rs`):
-/// queries first, because several share finals with benign
-/// operations and the distinction is exactly the
-/// response-injection risk.
+/// Classify a completed CSI by final byte + private marker:
+/// delegates to the shared table in `vt` so streaming and
+/// one-shot verdicts cannot diverge (proof round 4).
+/// `params` includes the private marker when present.
 pub fn classify_csi(params: &[u8], intermediates: &[u8], final_byte: u8) -> SequenceKind {
     let private = params
         .first()
         .copied()
         .filter(|b| matches!(b, b'?' | b'>' | b'=' | b'<'));
-    match (private, intermediates, final_byte) {
-        // DA1/DA2/DA3, DSR, DECRQM ($p), DECRPM ($r), CPR (R).
-        (_, _, b'c') | (_, _, b'n') | (_, _, b'R') => return SequenceKind::Query,
-        (_, [b'$'], b'p') | (_, [b'$'], b'r') => return SequenceKind::Query,
-        // Kitty keyboard query CSI ? flags u; CSI > … u pushes.
-        (Some(b'?'), _, b'u') => return SequenceKind::Query,
-        _ => {}
-    }
-    match final_byte {
-        // A private marker means the final is not ECMA SGR
-        // (CSI > … m is modifyOtherKeys).
-        b'm' if private.is_none() => SequenceKind::Sgr,
-        b'm' => SequenceKind::Mode,
-        b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'f' | b'`' | b'a' | b'd'
-        | b'e' => SequenceKind::Cursor,
-        b'J' | b'K' | b'L' | b'M' | b'P' | b'S' | b'T' | b'X' | b'@' | b'b' | b'r' | b's'
-        | b'u' => SequenceKind::Edit,
-        b'h' | b'l' => SequenceKind::Mode,
-        b't' => SequenceKind::Window,
-        b'q' if intermediates == [b' '] => SequenceKind::Cursor, // DECSCUSR
-        _ => SequenceKind::EscapeOther,
-    }
+    let body = &params[usize::from(private.is_some())..];
+    crate::vt::classify_csi(private, body, intermediates, final_byte)
 }
 
 /// Counts-only summary, safe for agent/audit surfaces: no payload
@@ -1421,8 +1346,10 @@ mod tests {
             (&b"\x1b]9;9;/tmp\x07"[..], SequenceKind::WorkingDirectory),
             (&b"\x1b]9;9\x07"[..], SequenceKind::WorkingDirectory),
             (
+                // Unknown 1337 sub-command: host command,
+                // never stateful-by-default (proof4).
                 &b"\x1b]1337;CurrentDirEvil=/tmp\x07"[..],
-                SequenceKind::OscOther,
+                SequenceKind::HostCommand,
             ),
             (
                 &b"\x1b]1337;CurrentDir=/tmp\x07"[..],
