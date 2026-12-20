@@ -118,6 +118,11 @@ fn throttle_state_path(state_dir: &Path, entry_id: u64) -> PathBuf {
 /// parameters (otpauth defaults for legacy secret-only
 /// entries). Errors never echo the secret.
 fn account_for_entry(entry: &VaultEntry) -> Result<TotpAccount, String> {
+    // Id 0 is the unassigned sentinel: every unsaved entry
+    // would share the same state files.
+    if entry.id == 0 {
+        return Err("vault entry has no assigned id; save it before TOTP enrollment".into());
+    }
     let mut secret_b32 = entry
         .totp_secret_base32
         .clone()
@@ -842,5 +847,15 @@ mod tests {
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn proof29_unassigned_entry_id_zero_refused() {
+        let dir = temp_dir("idzero");
+        let mut e = entry();
+        e.id = 0;
+        assert!(enroll_entry(&dir, &e).is_err());
+        assert!(verify_entry(&dir, &e, &code_at(NOW), NOW).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

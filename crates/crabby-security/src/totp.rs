@@ -450,10 +450,25 @@ impl TotpAccount {
     ) -> TotpResult<Self> {
         validate_digits(digits)?;
         for (what, value) in [("issuer", issuer), ("account", account)] {
-            if value.len() > 256 || value.chars().any(|c| {
-                c.is_control()
-                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{feff}')
-            }) {
+            if value.len() > 256
+                || value.chars().any(|c| {
+                    c.is_control()
+                        || matches!(
+                            c,
+                            '\u{00ad}'
+                                | '\u{061c}'
+                                | '\u{180e}'
+                                | '\u{200b}'..='\u{200f}'
+                                | '\u{202a}'..='\u{202e}'
+                                | '\u{2060}'..='\u{206f}'
+                                | '\u{fe00}'..='\u{fe0f}'
+                                | '\u{feff}'
+                                | '\u{fff9}'..='\u{fffb}'
+                                | '\u{e0001}'
+                                | '\u{e0020}'..='\u{e007f}'
+                        )
+                })
+            {
                 return Err(TotpError::Validation(format!(
                     "{what} is oversized or contains control/format characters"
                 )));
@@ -521,14 +536,18 @@ impl TotpAccount {
         // forgery with padding, so refuse it here too (the
         // decoded check after parsing covers %20 shapes).
         let (label_issuer, account) = match label.split_once(':') {
+            // No trimming: padding is a second spelling of the
+            // binding identity; `new` refuses it, and trimming
+            // here would silently enroll the trimmed identity
+            // the QR label did not show.
             Some((issuer, account)) => (
-                Some(percent_decode_plus(issuer, false)?.trim().to_string()),
-                percent_decode_plus(account, false)?.trim().to_string(),
+                Some(percent_decode_plus(issuer, false)?),
+                percent_decode_plus(account, false)?,
             ),
-            None => (None, percent_decode_plus(label, false)?.trim().to_string()),
+            None => (None, percent_decode_plus(label, false)?),
         };
         let mut secret_b32: Option<String> = None;
-        let mut seen_keys: Vec<&str> = Vec::new();
+        let mut seen_keys: Vec<String> = Vec::new();
         let mut issuer: Option<String> = None;
         // Key URI Format default is SHA1 when `algorithm` is
         // absent; defaulting to SHA256 silently enrolls a
@@ -539,9 +558,13 @@ impl TotpAccount {
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             // Never echo the pair: a malformed secret parameter
             // would leak the secret into logs via this error.
-            let (key, value) = pair
+            let (raw_key, value) = pair
                 .split_once('=')
                 .ok_or_else(|| TotpError::InvalidUri("bad parameter".into()))?;
+            // Decode the name before matching: "%64igits=8" is
+            // the digits parameter, not an unknown parameter to
+            // ignore while defaults enroll instead.
+            let key = percent_decode(raw_key)?;
             if seen_keys.contains(&key) {
                 return Err(TotpError::InvalidUri("duplicate otpauth parameter".into()));
             }
@@ -549,15 +572,15 @@ impl TotpAccount {
             // ignored while defaults enroll instead.
             if ["secret", "issuer", "algorithm", "digits", "period"]
                 .iter()
-                .any(|k| k.eq_ignore_ascii_case(key) && *k != key)
+                .any(|k| k.eq_ignore_ascii_case(&key) && *k != key)
             {
                 return Err(TotpError::InvalidUri(
                     "otpauth parameter name has wrong case".into(),
                 ));
             }
-            seen_keys.push(key);
+            seen_keys.push(key.clone());
             let value = percent_decode(value)?;
-            match key {
+            match key.as_str() {
                 "secret" => secret_b32 = Some(value),
                 "issuer" => issuer = Some(value),
                 "algorithm" => {
@@ -637,10 +660,18 @@ impl TotpAccount {
                 percent_encode(&self.account)
             )
         };
+        // Omit the issuer parameter entirely when there is no
+        // issuer: "issuer=" is (rightly) rejected on parse as an
+        // empty-issuer forgery shape, so emitting it would make
+        // our own URI unparseable.
+        let issuer_param = if self.issuer.is_empty() {
+            String::new()
+        } else {
+            format!("&issuer={}", percent_encode(&self.issuer))
+        };
         format!(
-            "otpauth://totp/{label}?secret={}&issuer={}&algorithm={}&digits={}&period={}",
+            "otpauth://totp/{label}?secret={}{issuer_param}&algorithm={}&digits={}&period={}",
             base32_encode(&self.secret).trim_end_matches('='),
-            percent_encode(&self.issuer),
             self.algorithm.otpauth_name(),
             self.digits,
             self.period_secs,
@@ -1529,5 +1560,59 @@ mod tests {
             "otpauth://totp/alice?secret={secret}&issuer=%20Bank%20"
         ))
         .is_err());
+    }
+
+    #[test]
+    fn proof29_otpauth_roundtrip_encoded_keys_label_padding_format_chars() {
+        // Empty-issuer account must round-trip through its own URI.
+        let acct =
+            TotpAccount::new("", "alice", vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).unwrap();
+        let reparsed = TotpAccount::from_otpauth_uri(&acct.to_otpauth_uri()).unwrap();
+        assert_eq!(reparsed.issuer, "");
+        assert_eq!(reparsed.account, "alice");
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        // Percent-encoded parameter names are the same parameters:
+        // ignoring them enrolls defaults the issuer did not intend.
+        let enc = TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/Bank:alice?secret={secret}&issuer=Bank&%64igits=8&period=60"
+        ))
+        .unwrap();
+        assert_eq!(enc.digits, 8);
+        assert_eq!(enc.period_secs, 60);
+        // Encoded duplicate of a plain key is still a duplicate.
+        assert!(TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/Bank:alice?secret={secret}&digits=6&%64igits=8"
+        ))
+        .is_err());
+        // Label padding must not silently trim into the binding identity.
+        for uri in [
+            format!("otpauth://totp/%20Bank:alice?secret={secret}"),
+            format!("otpauth://totp/Bank%20:alice?secret={secret}"),
+            format!("otpauth://totp/Bank:%20alice?secret={secret}"),
+            format!("otpauth://totp/Bank:alice%20?secret={secret}"),
+            format!("otpauth://totp/%20alice?secret={secret}"),
+        ] {
+            assert!(TotpAccount::from_otpauth_uri(&uri).is_err(), "{uri}");
+        }
+        // Bidi isolates / format / tag chars are display-spoofing in
+        // issuer/account, same list the vault enforces.
+        for bad in [
+            "\u{2066}Bank",
+            "Bank\u{2069}",
+            "\u{061c}Bank",
+            "Bank\u{00ad}",
+            "\u{180e}Bank",
+            "Bank\u{fe0f}",
+            "Bank\u{e0020}",
+        ] {
+            assert!(
+                TotpAccount::new(bad, "alice", vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                TotpAccount::new("Bank", bad, vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 }
