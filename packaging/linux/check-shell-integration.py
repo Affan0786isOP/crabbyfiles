@@ -214,13 +214,23 @@ def main():
         check_file("desktop", LINUX / "crabbyfiles.desktop", desktop)
 
     install = read_text_bounded(INSTALL_SH)
+    # Non-comment lines only, and each dest needs an actual
+    # rm line (uninstall) plus a non-rm line (install): a
+    # commented-out rm kept the raw substring count >= 2
+    # while --uninstall silently left the file behind.
+    code_lines = [line for line in install.splitlines()
+                  if not line.lstrip().startswith("#")]
     for dest in ("share/nautilus/scripts/Open in CrabbyFiles",
                  "share/kio/servicemenus/crabbyfiles.desktop",
                  "share/nemo/actions/crabbyfiles.nemo_action"):
-        # Installed and removed by --uninstall.
-        if install.count(dest) < 2:
+        removed = any(dest in line and re.search(r"\brm\b", line)
+                      for line in code_lines)
+        installed = any(dest in line
+                        and not re.search(r"\brm\b", line)
+                        for line in code_lines)
+        if not (removed and installed):
             err(f"install.sh: {dest} must appear in install and "
-                f"uninstall paths")
+                f"uninstall (rm) paths")
 
     if errors:
         for e in errors:

@@ -81,7 +81,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
 def field(text, name):
-    m = re.search(rf"^{name}:\s*(\S+)\s*$", text, re.M)
+    # Quoted keys/values and trailing comments are the same
+    # YAML field; requiring the bare form let a quoted or
+    # comment-suffixed duplicate hide from every count below.
+    m = re.search(rf"^[\"']?{name}[\"']?:\s*[\"']?(\S+?)[\"']?"
+                  rf"\s*(?:#.*)?$", text, re.M)
     return m.group(1) if m else None
 
 
@@ -156,16 +160,18 @@ def check_set(directory, problems):
     # "# InstallerUrl: REPLACE_WITH..." line in front of a
     # real URL (the search was unanchored). Anchored,
     # non-comment occurrences only, and all of them checked.
-    archs = re.findall(r"^\s*-?\s*Architecture:\s*(\S+)\s*$",
-                       installer, re.M)
+    def entry_values(key):
+        return re.findall(
+            rf"^\s*-?\s*[\"']?{key}[\"']?:\s*[\"']?(\S+?)[\"']?"
+            rf"\s*(?:#.*)?$", installer, re.M)
+
+    archs = entry_values("Architecture")
     if not archs or any(a != "x64" for a in archs):
         problems.append(f"{directory.name}: every installer "
                         f"entry must be Architecture: x64 "
                         f"(got {archs})")
-    urls = re.findall(r"^\s*-?\s*InstallerUrl:\s*(\S+)\s*$",
-                      installer, re.M)
-    shas = re.findall(r"^\s*-?\s*InstallerSha256:\s*(\S+)\s*$",
-                      installer, re.M)
+    urls = entry_values("InstallerUrl")
+    shas = entry_values("InstallerSha256")
     if len(urls) != len(archs) or len(shas) != len(archs):
         problems.append(f"{directory.name}: {len(archs)} "
                         f"installer entries but {len(urls)} "
@@ -202,11 +208,28 @@ def check_set(directory, problems):
             problems.append(f"{directory.name}: InstallModes "
                             f"missing {mode}")
     # No unchecked opt-in task may be forced via
-    # InstallerSwitches.Custom (or anywhere else).
+    # InstallerSwitches.Custom (or anywhere else). YAML
+    # double-quoted escapes decode before winget sees them
+    # ("/TASKS=\x66olderassoc" is folderassoc), so decode
+    # \xNN/\uNNNN/\UNNNNNNNN before the substring search.
+    decoded = re.sub(
+        r"\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})"
+        r"|\\U([0-9a-fA-F]{8})",
+        lambda m: chr(int(next(g for g in m.groups() if g), 16)),
+        installer)
     for task in ("folderassoc", "fileassoc", "desktopicon"):
-        if task in installer.lower():
+        if task in decoded.lower():
             problems.append(f"{directory.name}: installer forces "
                             f"the opt-in {task} task")
+    # Elevation/dependency fields contradict the pinned
+    # Scope: user, placeholder-quarantine shape.
+    for key in ("ElevationRequirement", "Dependencies",
+                "PackageDependencies", "WindowsFeatures",
+                "WindowsLibraries"):
+        if re.search(rf"^\s*-?\s*[\"']?{key}[\"']?:",
+                     installer, re.M):
+            problems.append(f"{directory.name}: installer "
+                            f"declares unchecked {key}")
     return {
         "locale_text": parsed["defaultLocale"][1],
         "version": field(parsed["version"][1], "PackageVersion"),
