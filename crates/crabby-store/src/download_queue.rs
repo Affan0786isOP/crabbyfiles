@@ -423,9 +423,8 @@ impl DownloadQueue {
                 if parts.len() != 3 {
                     return Err("enqueue needs enqueue:<app-id>:<version>:<bytes>".into());
                 }
-                let bytes: u64 = parts[2]
-                    .parse()
-                    .map_err(|_| format!("enqueue bytes {:?} is not a count", parts[2]))?;
+                let bytes: u64 = crate::parse_canonical_u64(parts[2])
+                    .ok_or_else(|| format!("enqueue bytes {:?} is not a count", parts[2]))?;
                 self.enqueue(parts[0], parts[1], bytes, 0, 3, at_unix)
             }
             "start" => self.start(rest, 2),
@@ -436,9 +435,8 @@ impl DownloadQueue {
                 let (app, bytes) = rest
                     .rsplit_once(':')
                     .ok_or("progress needs progress:<app-id>:<bytes>")?;
-                let bytes: u64 = bytes
-                    .parse()
-                    .map_err(|_| format!("progress bytes {bytes:?} is not a count"))?;
+                let bytes: u64 = crate::parse_canonical_u64(bytes)
+                    .ok_or_else(|| format!("progress bytes {bytes:?} is not a count"))?;
                 self.progress(app, bytes)
             }
             "fail" => {
