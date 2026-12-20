@@ -326,7 +326,8 @@ pub fn weekday_minute_from_unix(unix_secs: i64, offset_min: i32) -> (u8, u16) {
 
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape).
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
-    let s = s.trim();
+    // ASCII trim only: NBSP padding is not `date +%z` output.
+    let s = s.trim_ascii();
     // Sign is required (`date +%z` always emits one); an
     // unsigned value is a foreign/truncated spelling, and
     // guessing + could shift quiet hours by hours.
@@ -339,10 +340,33 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     }
     let hh: i32 = rest[..2].parse().ok()?;
     let mm: i32 = rest[2..].parse().ok()?;
-    if hh > 14 || mm > 59 || (hh == 14 && mm > 0) || (sign < 0 && hh > 12) {
+    // Real offsets run -12:00..=+14:00 as a total: -12:01 is
+    // not a zone, and -0000 means "unknown", not UTC.
+    let total = sign * (hh * 60 + mm);
+    if mm > 59 || (sign < 0 && total == 0) || !(-12 * 60..=14 * 60).contains(&total) {
         return None;
     }
-    Some(sign * (hh * 60 + mm))
+    Some(total)
+}
+
+/// Parse `CRABBY_TZ_OFFSET_SECS`: canonical signed decimal
+/// (no `+`, leading zeros, `-0` or surrounding space), whole
+/// minutes, real range -12:00..=+14:00. Truncating 3599s to
+/// 59 minutes would invent an offset nobody configured.
+pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
+    let mag = v.strip_prefix('-').unwrap_or(v);
+    if mag.is_empty()
+        || !mag.bytes().all(|b| b.is_ascii_digit())
+        || (mag.len() > 1 && mag.starts_with('0'))
+        || v == "-0"
+    {
+        return None;
+    }
+    let secs: i64 = v.parse().ok()?;
+    if secs % 60 != 0 || !(-12 * 3600..=14 * 3600).contains(&secs) {
+        return None;
+    }
+    Some((secs / 60) as i32)
 }
 
 /// Discover the local fixed UTC offset in minutes (suite
@@ -352,10 +376,8 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
 /// may override with `--offset-min`.
 pub fn discover_offset_min() -> i32 {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
-        if let Ok(secs) = v.trim().parse::<i64>() {
-            if (-14 * 3600..=14 * 3600).contains(&secs) {
-                return (secs / 60) as i32;
-            }
+        if let Some(min) = parse_env_offset_secs(&v) {
+            return min;
         }
     }
     #[cfg(unix)]
@@ -789,5 +811,20 @@ mod tests {
         assert_eq!(set.next_transition(7, 600), None);
         assert_eq!(set.next_transition(0, 1440), None);
         assert!(set.next_transition(0, 600).is_some());
+    }
+    #[test]
+    fn proof93_offset_and_env_canonical() {
+        assert_eq!(parse_offset_hhmm("-1201"), None);
+        assert_eq!(parse_offset_hhmm("-1259"), None);
+        assert_eq!(parse_offset_hhmm("-0000"), None);
+        assert_eq!(parse_offset_hhmm("\u{a0}-0500\u{a0}"), None);
+        assert_eq!(parse_offset_hhmm("-1200"), Some(-720));
+        assert_eq!(parse_env_offset_secs("3600"), Some(60));
+        assert_eq!(parse_env_offset_secs("-18000"), Some(-300));
+        for bad in [
+            "+3600", "03600", "-0", " 3600", "3600 ", "3599", "90", "-46800", "54000", "",
+        ] {
+            assert_eq!(parse_env_offset_secs(bad), None, "{bad:?}");
+        }
     }
 }

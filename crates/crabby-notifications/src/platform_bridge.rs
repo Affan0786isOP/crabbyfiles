@@ -308,9 +308,19 @@ pub fn slugify_app_id(app_name: &str) -> String {
 pub fn parse_session_bus_address(addr: &str) -> Option<String> {
     if addr.len() > 4096
         || addr.chars().any(|c| {
+            // Same extended set as the decoded-value check:
+            // non-unix parts and key names never reach
+            // pct_decode, so a narrower raw check let
+            // U+061C/U+E0041 ride in on them.
             c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+                    | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
         })
     {
         return None;
@@ -728,5 +738,15 @@ mod tests {
             parse_session_bus_address("tcp:host=localhost;unix:path=/run/bus"),
             Some("/run/bus".into())
         );
+    }
+    #[test]
+    fn proof93_bus_address_raw_extended_format_refused() {
+        for bad in [
+            "tcp:host=evil\u{61c};unix:path=/run/bus",
+            "unix:path=/run/bus,guid\u{e0041}=abc",
+            "unix:path=/run/bus,foo=bar\u{180b}",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
     }
 }

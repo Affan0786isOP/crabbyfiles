@@ -208,7 +208,8 @@ pub fn format_offset(offset_min: i32) -> String {
 
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape) to offset minutes.
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
-    let s = s.trim();
+    // ASCII trim only: NBSP padding is not `date +%z` output.
+    let s = s.trim_ascii();
     // Sign is required (`date +%z` always emits one); unsigned
     // `0530` and negative zero are not that writer's output.
     let (sign, rest) = match s.strip_prefix('-') {
@@ -223,10 +224,32 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     }
     let hh: i32 = rest[..2].parse().ok()?;
     let mm: i32 = rest[2..].parse().ok()?;
-    if hh > 14 || mm > 59 || (hh == 14 && mm > 0) || (sign < 0 && hh > 12) {
+    // Real offsets run -12:00..=+14:00 as a total: -12:01
+    // is not a zone however the hours/minutes split.
+    let total = sign * (hh * 60 + mm);
+    if mm > 59 || !(-12 * 60..=14 * 60).contains(&total) {
         return None;
     }
-    Some(sign * (hh * 60 + mm))
+    Some(total)
+}
+
+/// Parse `CRABBY_TZ_OFFSET_SECS`: canonical signed decimal
+/// (no `+`, leading zeros, `-0` or surrounding space), whole
+/// minutes, real range -12:00..=+14:00.
+pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
+    let mag = v.strip_prefix('-').unwrap_or(v);
+    if mag.is_empty()
+        || !mag.bytes().all(|b| b.is_ascii_digit())
+        || (mag.len() > 1 && mag.starts_with('0'))
+        || v == "-0"
+    {
+        return None;
+    }
+    let secs: i64 = v.parse().ok()?;
+    if secs % 60 != 0 || !(-12 * 3600..=14 * 3600).contains(&secs) {
+        return None;
+    }
+    Some((secs / 60) as i32)
 }
 
 /// Human duration: `3 d 4 h`, `2 h 5 min`, `45 min`, `30 s`.
@@ -276,12 +299,8 @@ impl OffsetSource {
 /// chain; the returned source lets the UI label it honestly.
 pub fn discover_offset_min() -> (i32, OffsetSource) {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
-        if let Ok(secs) = v.trim().parse::<i64>() {
-            // Whole minutes only; truncating 90s to +1min would
-            // silently shift every displayed time.
-            if secs % 60 == 0 && (-12 * 3600..=14 * 3600).contains(&secs) {
-                return ((secs / 60) as i32, OffsetSource::Env);
-            }
+        if let Some(min) = parse_env_offset_secs(&v) {
+            return (min, OffsetSource::Env);
         }
     }
     #[cfg(unix)]
@@ -403,5 +422,15 @@ mod proof39_tests {
         assert_eq!(parse_offset_hhmm("-0000"), None);
         assert_eq!(parse_offset_hhmm("+0530"), Some(330));
         assert_eq!(parse_offset_hhmm("-0500"), Some(-300));
+    }
+    #[test]
+    fn proof93_offset_and_env_canonical() {
+        assert_eq!(parse_offset_hhmm("-1201"), None);
+        assert_eq!(parse_offset_hhmm("-1259"), None);
+        assert_eq!(parse_offset_hhmm("\u{a0}-0500\u{a0}"), None);
+        assert_eq!(parse_env_offset_secs("3600"), Some(60));
+        for bad in ["+3600", "03600", "-0", " 3600", "3599", "-46800", ""] {
+            assert_eq!(parse_env_offset_secs(bad), None, "{bad:?}");
+        }
     }
 }

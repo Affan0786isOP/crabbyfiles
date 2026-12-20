@@ -28,6 +28,21 @@ pub struct CpuTimes {
     pub steal: u64,
 }
 
+/// Extended invisible/format set (same as model/scheduler):
+/// interface/battery names and status are displayed, so a
+/// narrower hand list let U+061C/U+180B/U+E0041 spoof them.
+fn is_format_spoof(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 fn canonical_u64(s: &str) -> Option<u64> {
     if s.is_empty()
         || s.len() > 20
@@ -276,8 +291,9 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
             || name == ".."
             || name.len() > 64
             || name.contains(['/', '\\'])
-            || name.chars().any(|c| c.is_control() || c.is_whitespace()
-                || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+            || name
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || is_format_spoof(c))
             || out.iter().any(|i| i.name == name)
         {
             continue;
@@ -348,12 +364,9 @@ pub fn parse_battery(
         || name == ".."
         || name.len() > 64
         || name.contains(['/', '\\'])
-        || name.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}' | '\u{feff}')
-        })
+        || name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_format_spoof(c))
     {
         return None;
     }
@@ -361,10 +374,11 @@ pub fn parse_battery(
     let percent =
         canonical_u64(capacity_text.trim_end_matches(['\n', '\r'])).filter(|v| *v <= 100)? as u8;
     let status = status_text.trim();
-    if status.is_empty() || status.len() > 64
-        || status.chars().any(|c| c.is_control()
-            || (c.is_whitespace() && c != ' ')
-            || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+    if status.is_empty()
+        || status.len() > 64
+        || status
+            .chars()
+            .any(|c| c.is_control() || (c.is_whitespace() && c != ' ') || is_format_spoof(c))
     {
         return None;
     }
@@ -701,5 +715,25 @@ mod proof3_tests {
         assert!(parse_uptime("-5 1").is_none());
         let dev = "  eth0: 1 garbage 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n";
         assert!(parse_net_dev(dev).is_empty());
+    }
+    #[test]
+    fn proof93_system_names_extended_format_refused() {
+        let counters = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16";
+        for bad in [
+            "eth\u{61c}0",
+            "eth\u{180b}0",
+            "eth\u{e0041}0",
+            "eth\u{3164}0",
+        ] {
+            assert!(
+                parse_net_dev(&format!("  {bad}: {counters}\n")).is_empty(),
+                "{bad:?}"
+            );
+            assert!(
+                parse_battery(bad, "Battery\n", "50\n", "Charging\n").is_none(),
+                "{bad:?}"
+            );
+        }
+        assert!(parse_battery("BAT0", "Battery\n", "50\n", "Charg\u{61c}ing\n").is_none());
     }
 }

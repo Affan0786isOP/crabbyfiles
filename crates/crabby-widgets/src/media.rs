@@ -52,7 +52,7 @@ pub(crate) fn is_format_spoof(c: char) -> bool {
                 | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{034f}'
                 | '\u{180e}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
                 | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
-                | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{fffc}'
+                | '\u{e0000}'..='\u{e007f}' | '\u{fffc}'
                 | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
                 | '\u{17b4}' | '\u{17b5}' | '\u{2028}' | '\u{2029}'
                 | '\u{206a}'..='\u{206f}' | '\u{2800}'
@@ -2043,5 +2043,9 @@ mod proof2_tests {
             ]),
             vec!["org.mpris.MediaPlayer2.vlc".to_string()]
         );
+    }
+    #[test]
+    fn proof93_media_format_spoof_e0000() {
+        assert_eq!(sanitize_media_text("So\u{e0000}ng", 200), "Song");
     }
 }

@@ -195,15 +195,11 @@ fn fold_for_sensitivity(text: &str) -> String {
             '\u{1040}'..='\u{1049}' => char::from_u32('0' as u32 + c as u32 - 0x1040).unwrap_or(c),
             _ => c,
         };
-        if c.is_control()
-            || matches!(
-                c,
-                '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{034f}'
-                    | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-            )
-        {
+        // Same extended format set the display sanitiser
+        // strips: a narrower fold let a code/short term split
+        // by U+206A/U+180B past the classifiers while
+        // rendering as the plain sensitive text.
+        if c.is_control() || crabby_auth::is_format_spoof(c) {
             continue;
         }
         out.extend(c.to_lowercase());
@@ -723,13 +719,10 @@ impl SecureEntry {
     pub fn push(&mut self, kind: CredentialKind, c: char) -> bool {
         let ok = match kind {
             CredentialKind::Pin => c.is_ascii_digit(),
-            CredentialKind::Password => {
-                !c.is_control()
-                    && !matches!(c,
-                        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}')
-            }
+            // Parity with login SecureEntry / CredentialEntry:
+            // one shared format-spoof set, not a narrower
+            // hand list a lock-only password could slip past.
+            CredentialKind::Password => !c.is_control() && !crabby_auth::is_format_spoof(c),
         };
         if !ok || self.chars >= kind.max_len() {
             return false;
@@ -2594,6 +2587,55 @@ mod proof29_tests {
             "Mail",
             "Lunch?",
             "See you at 1230 by the door",
+            ""
+        ));
+    }
+    #[test]
+    fn proof93_secure_entry_and_sensitivity_parity() {
+        // Lock SecureEntry must reject exactly what login/auth reject.
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{115f}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{2028}',
+            '\u{206a}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e0100}',
+            '\u{00a0}',
+        ] {
+            let mut e = SecureEntry::new();
+            assert!(!e.push(CredentialKind::Password, c), "{c:?} accepted");
+        }
+        // Extended format chars must not split a code / short term
+        // past the sensitivity classifier.
+        assert!(notification_is_sensitive(
+            "Chat",
+            "Hi",
+            "123\u{206a}456",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Chat",
+            "Hi",
+            "o\u{180b}tp inside",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Chat",
+            "Hi",
+            "12\u{e0041}3456",
             ""
         ));
     }

@@ -57,12 +57,14 @@ pub fn is_format_spoof(c: char) -> bool {
     matches!(c,
         '\u{00a0}' | '\u{00ad}' | '\u{034f}' | '\u{061c}'
         | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-        | '\u{180e}' | '\u{2000}'..='\u{200f}'
+        | '\u{180b}'..='\u{180f}' | '\u{2000}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}'
         | '\u{202a}'..='\u{202e}' | '\u{202f}' | '\u{205f}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3000}'
         | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
         | '\u{fff9}'..='\u{fffc}' | '\u{ffa0}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}'
         | '\u{e0100}'..='\u{e01ef}')
 }
 
@@ -643,5 +645,23 @@ mod proof57_tests {
             AuthOutcome::Rejected
         );
         assert_eq!(initials_for("!!! ??? ### $$$ Roshan Kumar", ""), "RK");
+    }
+    #[test]
+    fn proof93_format_spoof_extended_set() {
+        for c in [
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+        ] {
+            assert!(is_format_spoof(c), "{c:?} must be spoof kit");
+            let mut e = CredentialEntry::new(CredentialKind::Password);
+            assert!(!e.push(c), "{c:?} accepted as password char");
+        }
     }
 }

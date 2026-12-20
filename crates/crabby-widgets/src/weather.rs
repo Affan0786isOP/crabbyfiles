@@ -723,8 +723,14 @@ pub fn redirect_path(host: &str, location: &str) -> Result<String, String> {
             c.is_control()
                 || c.is_whitespace()
                 || c == '\\'
-                || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+                    | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
         })
         || location.len() > 2048
     {
@@ -1849,5 +1855,16 @@ mod tests {
         );
         assert_eq!(format_temp(1.0e30, true), "--\u{b0}C");
         assert_eq!(format_temp(-500.0, false), "--\u{b0}F");
+    }
+    #[test]
+    fn proof93_redirect_extended_format_refused() {
+        for bad in [
+            "/path\u{61c}",
+            "/path\u{180b}",
+            "https://example.com/a\u{e0041}b",
+            "/a\u{3164}b",
+        ] {
+            assert!(redirect_path("example.com", bad).is_err(), "{bad:?}");
+        }
     }
 }
