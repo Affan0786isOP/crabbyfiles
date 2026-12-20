@@ -19,6 +19,17 @@ version (currently 0.2.0, pre-release; packaging prep on
   counting (PR #801, closes #758). Twelve merged PRs in one day;
   credited in `CONTRIBUTORS.md` and `README.md`.
 
+### Terminal VT stream chunk-boundary equivalence (#766)
+- `vt_stream` tests feed a 30-entry corpus (CSI incl. C1/private/
+  flood/DEL padding, OSC/DCS/APC/PM/SOS with BEL/ST/C1 ST, ESC
+  intermediates, CAN/SUB/ESC aborts, UTF-8 of every length and
+  grapheme clusters) split at every byte offset, byte-at-a-time, and
+  at seeded multi-cut points, and assert identical events (text runs
+  coalesced), stats and pending parser state.
+- Invalid UTF-8 inside OSC payloads, CSI parameters and ESC
+  intermediates has asserted behaviour; every truncated prefix
+  finishes without panic and reports exactly one end-of-stream abort.
+
 ### Browser public-suffix test vectors (#761)
 - `public_suffix` tests now embed 53 canonical Public Suffix List
   vectors (publicsuffix/list `tests/test_psl.txt`) plus 16
