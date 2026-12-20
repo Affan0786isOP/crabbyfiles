@@ -87,7 +87,7 @@ pub(crate) fn sanitize_display(text: &str, max_chars: usize) -> String {
         .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+                && !matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
         })
         .take(max_chars)
         .collect();
@@ -639,6 +639,20 @@ impl Score {
 /// the denominator (we do not punish or reward what we cannot see),
 /// but they are counted and can force an "Incomplete" grade.
 pub fn score_checks(checks: &[Check]) -> Score {
+    // Duplicate (id, category) rows are one check, worst status
+    // wins: repeating a Protected row must not dilute an AtRisk
+    // finding into a Strong grade.
+    let mut deduped: Vec<&Check> = Vec::new();
+    for c in checks {
+        match deduped
+            .iter_mut()
+            .find(|d| d.id == c.id && d.category == c.category)
+        {
+            Some(d) if c.status.severity() < d.status.severity() => *d = c,
+            Some(_) => {}
+            None => deduped.push(c),
+        }
+    }
     let (mut earned, mut possible) = (0.0f32, 0.0f32);
     let mut s = Score {
         value: 0,
@@ -646,9 +660,9 @@ pub fn score_checks(checks: &[Check]) -> Score {
         attention: 0,
         at_risk: 0,
         unverified: 0,
-        total: checks.len(),
+        total: deduped.len(),
     };
-    for c in checks {
+    for c in deduped {
         match c.status {
             Status::Protected => s.protected += 1,
             Status::Attention => s.attention += 1,
@@ -1746,7 +1760,17 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
     let mut aslr_off = false;
     for (path, label, strong) in int_checks {
         if let Some(raw) = read(path) {
-            if let Ok(v) = raw.trim().parse::<i64>() {
+            let trimmed = raw.trim();
+            // /proc/sys emits canonical decimals; "+2"/"02" is
+            // not kernel output and must not verify as strong.
+            let canonical = !trimmed.is_empty()
+                && trimmed.bytes().all(|b| b.is_ascii_digit())
+                && (trimmed.len() == 1 || !trimmed.starts_with('0'));
+            if let Ok(v) = trimmed.parse::<i64>() {
+                if !canonical {
+                    weak.push(format!("{label} has non-canonical value {trimmed}"));
+                    continue;
+                }
                 if !(0..=3).contains(&v) {
                     weak.push(format!("{label} has implausible value {v}"));
                     continue;
@@ -1764,10 +1788,15 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
     }
     // Kernel lockdown mode: "none [integrity] confidentiality".
     if let Some(raw) = read("sys/kernel/security/lockdown") {
-        if let Some(mode) = raw
+        let modes: Vec<&str> = raw
             .split_whitespace()
-            .find_map(|w| w.strip_prefix('[').and_then(|w| w.strip_suffix(']')))
-        {
+            .filter_map(|w| w.strip_prefix('[').and_then(|w| w.strip_suffix(']')))
+            .collect();
+        if modes.len() > 1 {
+            // "[integrity] [none]" is contradictory evidence,
+            // not first-bracket-wins.
+            weak.push("kernel lockdown mode is ambiguous (multiple bracketed modes)".into());
+        } else if let Some(mode) = modes.first().copied() {
             match mode {
                 "none" => weak.push("kernel lockdown is off (none)".into()),
                 "integrity" | "confidentiality" => verified.push(format!("lockdown {mode}")),
@@ -4164,8 +4193,9 @@ pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
             !c.is_control()
                 && !matches!(
                     c,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-                        | '\u{feff}'
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
                 )
         })
         .take(max_chars)
@@ -5784,6 +5814,75 @@ mod hostile_tests {
         let text = "export A=1\nA=2 # note\n# B=3\nB='x y'\n";
         assert_eq!(parse_kv(text, "A").as_deref(), Some("2"));
         assert_eq!(parse_kv(text, "B").as_deref(), Some("x y"));
+    }
+    #[test]
+    fn proof58_kernel_lockdown_duplicate_and_noncanonical_int_not_protected() {
+        let strong = |lockdown: &str, aslr: &str| {
+            let lockdown = lockdown.to_string();
+            let aslr = aslr.to_string();
+            kernel_hardening_check(&move |rel| match rel {
+                "proc/sys/kernel/randomize_va_space" => Some(aslr.clone()),
+                "proc/sys/kernel/kptr_restrict" => Some("1".into()),
+                "proc/sys/kernel/dmesg_restrict" => Some("1".into()),
+                "proc/sys/kernel/unprivileged_bpf_disabled" => Some("2".into()),
+                "proc/sys/kernel/yama/ptrace_scope" => Some("1".into()),
+                "sys/kernel/security/lockdown" => Some(lockdown.clone()),
+                "sys/kernel/security/lsm" => Some("lockdown,capability,apparmor".into()),
+                _ => None,
+            })
+            .status
+        };
+        assert_ne!(
+            strong("none [integrity] [none] confidentiality", "2"),
+            Status::Protected
+        );
+        assert_ne!(
+            strong("none [integrity] confidentiality", "+2"),
+            Status::Protected
+        );
+        assert_ne!(
+            strong("none [integrity] confidentiality", "02"),
+            Status::Protected
+        );
+        assert_eq!(
+            strong("none [integrity] confidentiality", "2"),
+            Status::Protected
+        );
+    }
+    #[test]
+    fn proof58_score_duplicate_check_ids_do_not_inflate() {
+        let mut checks: Vec<Check> = (0..20)
+            .map(|_| {
+                Check::new(
+                    "firewall",
+                    Category::Firewall,
+                    "t",
+                    Status::Protected,
+                    "d",
+                    "e",
+                    None,
+                )
+            })
+            .collect();
+        checks.push(Check::new(
+            "updates",
+            Category::Updates,
+            "t",
+            Status::AtRisk,
+            "d",
+            "e",
+            None,
+        ));
+        let s = score_checks(&checks);
+        assert_eq!((s.protected, s.at_risk, s.total), (1, 1, 2));
+        assert_ne!(s.grade(), "Strong");
+    }
+    #[test]
+    fn proof58_sanitize_strips_more_format_chars() {
+        assert_eq!(
+            sanitize_display("a\u{2060}b\u{00ad}c\u{061c}d\u{180e}e", 64),
+            "abcde"
+        );
     }
 }
 
