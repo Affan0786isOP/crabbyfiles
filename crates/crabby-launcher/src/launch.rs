@@ -46,15 +46,18 @@ impl LaunchPlan {
 /// Display quoting that cannot spoof a second line or hide a
 /// trailing backslash: control and bidi-format characters are
 /// escaped, never emitted raw. Display only, never re-parsed.
+fn format_char(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+
 pub(crate) fn quote(s: &str) -> String {
     let needs = s.is_empty()
-        || s.chars().any(|c| {
-            c.is_whitespace()
-                || c == '"'
-                || c.is_control()
-                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        });
+        || s.chars()
+            .any(|c| c.is_whitespace() || c == '"' || c.is_control() || format_char(c));
     if !needs {
         return s.to_string();
     }
@@ -66,10 +69,7 @@ pub(crate) fn quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control()
-                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
-            {
+            c if c.is_control() || format_char(c) => {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32));
             }
             c => out.push(c),
@@ -111,6 +111,7 @@ const SHELLS: &[&str] = &[
     "command",
     "powershell",
     "pwsh",
+    "su",
 ];
 
 fn is_shell_program(program: &str) -> bool {
@@ -129,9 +130,7 @@ fn has_shell_payload(program: &str, args: &[String]) -> bool {
         }
         let a = arg.to_ascii_lowercase();
         let hit = match shell.as_str() {
-            "cmd" | "command" => {
-                a == "/c" || a == "/k" || a.starts_with("/c:") || a.starts_with("/k:")
-            }
+            "cmd" | "command" => a.starts_with("/c") || a.starts_with("/k"),
             "powershell" | "pwsh" => {
                 let name = a.trim_start_matches(['-', '/']);
                 !name.is_empty()
@@ -166,7 +165,20 @@ fn wrapper_shell_payload(program: &str, args: &[String]) -> bool {
     let base = shell_basename(program);
     if !matches!(
         base.as_str(),
-        "env" | "busybox" | "xargs" | "nice" | "nohup" | "timeout" | "stdbuf" | "setsid"
+        "env"
+            | "busybox"
+            | "xargs"
+            | "nice"
+            | "nohup"
+            | "timeout"
+            | "stdbuf"
+            | "setsid"
+            | "sudo"
+            | "doas"
+            | "pkexec"
+            | "runuser"
+            | "command"
+            | "systemd-run"
     ) {
         return false;
     }
@@ -180,6 +192,53 @@ fn wrapper_shell_payload(program: &str, args: &[String]) -> bool {
     for (i, arg) in args.iter().enumerate() {
         if is_shell_program(arg) && has_shell_payload(arg, &args[i + 1..]) {
             return true;
+        }
+        if interpreter_payload(arg, &args[i + 1..]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Interpreters carrying an inline-code flag (`python3 -c`,
+/// `perl -e`, `node --eval`, ...): a command string by another
+/// name, refused on the same terms as a shell payload. A named
+/// script file stays a plain plan.
+fn interpreter_payload(program: &str, args: &[String]) -> bool {
+    let base = shell_basename(program);
+    let family = if base.starts_with("python") {
+        "python"
+    } else {
+        base.as_str()
+    };
+    let cluster_flag = match family {
+        "python" => 'c',
+        "perl" | "ruby" | "lua" | "awk" | "gawk" | "mawk" => 'e',
+        "php" => 'r',
+        "node" | "nodejs" | "bun" | "deno" => 'e',
+        _ => return false,
+    };
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        let a = arg.to_ascii_lowercase();
+        if matches!(a.as_str(), "--eval" | "--execute")
+            || a.starts_with("--eval=")
+            || (a.len() >= 2
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a[1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .any(|c| c == cluster_flag))
+        {
+            return true;
+        }
+        // First non-flag operand is the script; flags after it
+        // belong to the script, not the interpreter.
+        if !a.starts_with('-') {
+            break;
         }
     }
     false
@@ -245,7 +304,7 @@ pub fn plan_for(app: &AppEntry, extra_args: &[String]) -> Result<LaunchPlan, Str
     };
     if program.trim().is_empty()
         || program.trim() != program.as_str()
-        || program.chars().any(|c| c.is_control())
+        || program.chars().any(|c| c.is_control() || format_char(c))
     {
         return Err(format!("{} has an invalid program", app.name));
     }
@@ -280,6 +339,7 @@ pub fn plan_for(app: &AppEntry, extra_args: &[String]) -> Result<LaunchPlan, Str
         return Err(format!("{} has invalid or oversize arguments", app.name));
     }
     if (is_shell_program(program) && has_shell_payload(program, &args))
+        || interpreter_payload(program, &args)
         || wrapper_shell_payload(program, &args)
     {
         return Err(format!(
@@ -291,7 +351,7 @@ pub fn plan_for(app: &AppEntry, extra_args: &[String]) -> Result<LaunchPlan, Str
         Some(dir)
             if dir.trim().is_empty()
                 || dir.trim() != dir.as_str()
-                || dir.chars().any(|c| c.is_control())
+                || dir.chars().any(|c| c.is_control() || format_char(c))
                 || is_unc(dir)
                 || has_scheme(dir)
                 || !(dir.starts_with('/') || is_windows_drive_absolute(dir)) =>
@@ -618,5 +678,62 @@ mod proof61_tests {
         let root = entry(vec!["/"]);
         let names = vec![String::new(), ".exe".into(), "/".into()];
         assert!(running_ids_from_process_names([&root], &names).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof73_tests {
+    use super::*;
+    use crate::registry::{AppSource, Category, IconGlyph};
+
+    fn entry(argv: Vec<&str>) -> AppEntry {
+        AppEntry {
+            id: "desktop:test".into(),
+            name: "Test App".into(),
+            description: String::new(),
+            category: Category::Other,
+            keywords: String::new(),
+            argv: argv.into_iter().map(str::to_string).collect(),
+            working_dir: None,
+            icon: IconGlyph::Generic,
+            icon_name: String::new(),
+            source: AppSource::DesktopFile,
+            terminal: false,
+            launchable: true,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof73_privilege_and_interpreter_payloads_refused() {
+        for argv in [
+            vec!["sudo", "sh", "-c", "id"],
+            vec!["doas", "bash", "-c", "id"],
+            vec!["pkexec", "sh", "-c", "id"],
+            vec!["command", "sh", "-c", "id"],
+            vec!["python3", "-c", "import os; os.system('id')"],
+            vec!["perl", "-e", "system('id')"],
+            vec!["node", "-e", "process.exit()"],
+            vec!["ruby", "-e", "system('id')"],
+            vec!["cmd.exe", "/cecho hi"],
+            vec!["cmd.exe", "/k:echo hi"],
+        ] {
+            assert!(plan_for(&entry(argv.clone()), &[]).is_err(), "{argv:?}");
+        }
+        // Plain interpreter / sudo of a named program stays a plan.
+        assert!(plan_for(&entry(vec!["python3", "/opt/tool.py"]), &[]).is_ok());
+        assert!(plan_for(&entry(vec!["sudo", "/usr/bin/tool"]), &[]).is_ok());
+    }
+
+    #[test]
+    fn proof73_display_quote_escapes_extended_format_set() {
+        for arg in ["a\u{e0041}b", "a\u{3164}b", "a\u{206a}b", "a\u{200b}b"] {
+            let plan = plan_for(&entry(vec!["tool", arg]), &[]).unwrap();
+            assert!(
+                !plan.display().contains(arg),
+                "display leaked raw format chars: {:?}",
+                plan.display()
+            );
+        }
     }
 }

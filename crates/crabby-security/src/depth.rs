@@ -16,6 +16,19 @@ use std::path::{Path, PathBuf};
 
 use crate::{AgentPolicy, AuditLog, Category, Check, PrivacySettings, QuarantineStore, Status};
 
+/// Invisible/format characters that can split a keyword for a
+/// human reader while the real parser sees a different token
+/// (or rejects the file). Their presence in judged config text
+/// bars a Protected claim.
+fn format_char(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffc}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+
 // ------------------------------------------------------------ SSH server
 
 fn sshd_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
@@ -233,7 +246,31 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
     // Protected requires every password path explicitly off:
     // absent KbdInteractiveAuthentication defaults to yes on
     // common OpenSSH builds (PAM password by another name).
+    // Directives that decide who may sign in, or run a command
+    // at sign-in, are not evaluated here: an AuthorizedKeysCommand
+    // or trusted CA can admit keys this check never saw, and a
+    // nonstandard AuthorizedKeysFile moves the key list somewhere
+    // unvouched. Their presence bars Protected.
+    let standard_key_files = [".ssh/authorized_keys", ".ssh/authorized_keys2"];
+    let auth_deciding_unverified = text.chars().any(format_char)
+        || [
+            "AuthorizedKeysCommand",
+            "AuthorizedKeysCommandUser",
+            "AuthorizedPrincipalsCommand",
+            "AuthorizedPrincipalsCommandUser",
+            "AuthorizedPrincipalsFile",
+            "TrustedUserCAKeys",
+            "ForceCommand",
+        ]
+        .iter()
+        .any(|k| sshd_value(text, k).is_some())
+        || matches!(sshd_value(text, "PermitUserEnvironment"), Some(v) if !v.eq_ignore_ascii_case("no"))
+        || sshd_value(text, "AuthorizedKeysFile").is_some_and(|v| {
+            !standard_key_files.contains(&v)
+                && !standard_key_files.iter().any(|f| v == format!("%h/{f}"))
+        });
     let explicitly_key_only = !has_match
+        && !auth_deciding_unverified
         && alt_auth_off
         && !malformed_relevant
         && matches!(password, Some(v) if v.eq_ignore_ascii_case("no"))
@@ -285,6 +322,28 @@ pub fn check_from_ssh_key_perms(dir_mode: Option<u32>, private_keys: &[(String, 
             "~/.ssh absent".to_string(), None,
         );
     };
+    // Type bits, when present, must say what the caller claims:
+    // a regular-file mode is not a private directory, a symlink
+    // mode is not a key file, and duplicate/empty/spoofed names
+    // cannot vouch for distinct key files.
+    let dir_type = dir_mode & 0o170000;
+    let mut names: Vec<&str> = private_keys.iter().map(|(n, _)| n.as_str()).collect();
+    names.sort_unstable();
+    if (dir_type != 0 && dir_type != 0o040000)
+        || names.windows(2).any(|w| w[0] == w[1])
+        || private_keys.iter().any(|(name, mode)| {
+            name.is_empty() || name.chars().any(format_char) || {
+                let t = mode & 0o170000;
+                t != 0 && t != 0o100000
+            }
+        })
+    {
+        return Check::new(
+            "ssh-keys", cat, "SSH keys", Status::Unknown,
+            "The observed ~/.ssh entries do not have the file types or distinct names expected of a key directory, so SSH key permissions are not verified.",
+            "~/.ssh permission bits".to_string(), None,
+        );
+    }
     let loose_dir = dir_mode & 0o077 != 0;
     let loose_keys: Vec<String> = private_keys
         .iter()
@@ -445,6 +504,12 @@ fn probe_ssh_keys() -> Check {
                         };
                         keys.push((name, mode));
                     }
+                    Ok(m) if m.is_dir() => {
+                        // config.d / key subdirectories can hold
+                        // login-deciding files this probe does not
+                        // read; do not vouch past them.
+                        return unknown("~/.ssh contains a subdirectory whose contents were not verified, so SSH key permissions are not verified.");
+                    }
                     Ok(_) => {}
                     Err(_) => {
                         return unknown("A file in ~/.ssh could not be stat-ed, so SSH key permissions are not verified.");
@@ -539,7 +604,17 @@ pub fn check_from_sudoers(text: &str, evidence: &str) -> Check {
             grants.push(crate::sanitize_display(who, 64));
         }
     }
-    if grants.is_empty() && has_include {
+    if grants.is_empty() && text.chars().any(|c| c != '\n' && format_char(c)) {
+        // A format/control character can split a tag for the
+        // reader while sudo rejects (or reads differently) the
+        // line: malformed evidence, not verified absence.
+        Check::new(
+            "sudo-nopasswd", cat, "Passwordless sudo", Status::Unknown,
+            "The readable sudoers text contains invisible or control characters, so passwordless-sudo grants are not verified.",
+            evidence.to_string(),
+            Some("Review with sudo visudo and remove invisible characters.".into()),
+        )
+    } else if grants.is_empty() && has_include {
         Check::new(
             "sudo-nopasswd", cat, "Passwordless sudo", Status::Unknown,
             "The readable sudoers text includes other files whose grants were not evaluated, so passwordless sudo is not verified.",
@@ -645,8 +720,16 @@ pub fn check_from_path_entries(entries: &[(String, Option<u32>)]) -> Check {
         let shown = crate::sanitize_display(entry, 128);
         if entry.is_empty() || entry == "." {
             bad.push(format!("{shown:?} (current directory)"));
-        } else if !entry.starts_with('/') {
-            bad.push(format!("{shown} (relative path)"));
+        } else if !entry.starts_with('/')
+            || entry.starts_with("//")
+            || (entry.len() > 1 && entry.ends_with('/'))
+            || entry
+                .split('/')
+                .skip(1)
+                .any(|c| c == "." || c == ".." || c.is_empty())
+            || entry.chars().any(format_char)
+        {
+            bad.push(format!("{shown} (relative or unclean path)"));
         } else if let Some(mode) = mode {
             if mode & 0o022 != 0 {
                 bad.push(format!(
@@ -1671,5 +1754,108 @@ mod hostile_tests {
             );
         }
         assert_eq!(check_from_sshd_config(Some(&format!("{hard}GSSAPIAuthentication no\nHostbasedAuthentication no\nAuthenticationMethods publickey\n")), "t").status, Status::Protected);
+    }
+}
+
+#[cfg(test)]
+mod proof73_tests {
+    use super::*;
+
+    const HARD: &str = "PermitRootLogin prohibit-password\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitEmptyPasswords no\nPubkeyAuthentication yes\n";
+
+    #[test]
+    fn proof73_sshd_auth_deciding_directives_bar_protected() {
+        // Directives that decide who may sign in (or run a command
+        // at sign-in) are not evaluated here, so their presence
+        // must bar a Protected claim over the password settings.
+        for extra in [
+            "AuthorizedKeysCommand /tmp/keys.sh\n",
+            "AuthorizedKeysCommandUser nobody\n",
+            "TrustedUserCAKeys /tmp/ca.pub\n",
+            "AuthorizedPrincipalsFile /tmp/principals\n",
+            "AuthorizedKeysFile /tmp/keys\n",
+            "PermitUserEnvironment yes\n",
+            "ForceCommand /tmp/forced\n",
+        ] {
+            assert_ne!(
+                check_from_sshd_config(Some(&format!("{HARD}{extra}")), "t").status,
+                Status::Protected,
+                "{extra}"
+            );
+        }
+        // The standard key file location stays Protected.
+        assert_eq!(
+            check_from_sshd_config(
+                Some(&format!("{HARD}AuthorizedKeysFile .ssh/authorized_keys\n")),
+                "t"
+            )
+            .status,
+            Status::Protected
+        );
+    }
+
+    #[test]
+    fn proof73_sudoers_format_char_split_is_not_protected() {
+        // A format character inside the tag makes the config
+        // malformed for sudo; it must not read as verified
+        // absence of passwordless grants.
+        for text in [
+            "alice ALL=(ALL) NOPASSWD\u{200b}: ALL\n",
+            "alice ALL=(ALL) NOPASSWD\u{e0041}: ALL\n",
+            "Defaults !auth\u{3164}enticate\n",
+        ] {
+            assert_ne!(
+                check_from_sudoers(text, "t").status,
+                Status::Protected,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof73_path_unclean_absolute_entries_are_not_protected() {
+        for entry in [
+            "//server/bin",
+            "/usr/bin/",
+            "/usr/./bin",
+            "/usr/../bin",
+            "/usr//bin",
+            "/usr/bi\u{200b}n",
+            "/usr/bin\u{3164}",
+        ] {
+            assert_ne!(
+                check_from_path_entries(&[(entry.to_string(), Some(0o755))]).status,
+                Status::Protected,
+                "{entry:?}"
+            );
+        }
+        assert_eq!(
+            check_from_path_entries(&[("/usr/bin".to_string(), Some(0o755))]).status,
+            Status::Protected
+        );
+    }
+
+    #[test]
+    fn proof73_ssh_key_type_bits_and_duplicate_names() {
+        // A regular-file mode is not a private directory, and a
+        // duplicated key name cannot vouch for two files.
+        assert_ne!(
+            check_from_ssh_key_perms(Some(0o100700), &[("id".into(), 0o600)]).status,
+            Status::Protected
+        );
+        assert_ne!(
+            check_from_ssh_key_perms(Some(0o700), &[("id".into(), 0o600), ("id".into(), 0o600)])
+                .status,
+            Status::Protected
+        );
+        assert_ne!(
+            check_from_ssh_key_perms(Some(0o700), &[("".into(), 0o600)]).status,
+            Status::Protected
+        );
+        // Real stat modes (with type bits) still pass.
+        assert_eq!(
+            check_from_ssh_key_perms(Some(0o40700), &[("id".into(), 0o100600)]).status,
+            Status::Protected
+        );
     }
 }
