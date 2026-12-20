@@ -254,7 +254,13 @@ pub fn parse_days(spec: &str) -> Option<u8> {
         "weekend" | "weekends" => return Some(DAYS_WEEKEND),
         _ => {}
     }
-    if let Ok(mask) = s.parse::<u8>() {
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        // Canonical mask only: `+31` / `031` are foreign
+        // spellings of a hand-edited store, not the writer's.
+        if s.len() > 1 && s.starts_with('0') {
+            return None;
+        }
+        let mask: u8 = s.parse().ok()?;
         return (mask != 0 && mask & !DAYS_EVERY_DAY == 0).then_some(mask);
     }
     let day_index = |token: &str| -> Option<u8> {
@@ -272,18 +278,25 @@ pub fn parse_days(spec: &str) -> Option<u8> {
     let mut mask = 0u8;
     for part in s.split(',') {
         let part = part.trim();
+        // A day named twice (directly or via a range) is a
+        // contradictory spec, not a union to guess at.
+        let mut part_mask = 0u8;
         if let Some((from, to)) = part.split_once('-') {
             let (mut d, end) = (day_index(from)?, day_index(to)?);
             loop {
-                mask |= 1 << d;
+                part_mask |= 1 << d;
                 if d == end {
                     break;
                 }
                 d = (d + 1) % 7;
             }
         } else {
-            mask |= 1 << day_index(part)?;
+            part_mask |= 1 << day_index(part)?;
         }
+        if mask & part_mask != 0 {
+            return None;
+        }
+        mask |= part_mask;
     }
     (mask != 0).then_some(mask)
 }
@@ -733,5 +746,14 @@ mod tests {
                 "{c:?}"
             );
         }
+    }
+
+    #[test]
+    fn proof53_parse_days_canonical_mask() {
+        assert_eq!(parse_days("31"), Some(31));
+        assert_eq!(parse_days("+31"), None);
+        assert_eq!(parse_days("031"), None);
+        assert_eq!(parse_days("mon,mon"), None);
+        assert_eq!(parse_days("mon-fri,wed"), None);
     }
 }
