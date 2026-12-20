@@ -476,6 +476,26 @@ fn parse_pdf_string_value(dict: &str, key: &str) -> Option<String> {
 
 // -------------------------------------------------------------- import
 
+/// The annotation `/Subtype` name value, as a whole name
+/// token with `#xx` escapes decoded: `/HighlightX` is not a
+/// highlight, `/High#6cight` is, and a subtype mentioned
+/// inside a `/Contents` string is not a subtype at all.
+fn annot_subtype(adict: &str) -> Option<String> {
+    let rest = crate::scan::key_value_rest(adict, "Subtype")?.trim_start();
+    let name = rest.strip_prefix('/')?;
+    let token: String = name
+        .chars()
+        .take_while(|c| {
+            !c.is_whitespace()
+                && !matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | '{' | '}' | '/' | '%')
+        })
+        .collect();
+    if token.is_empty() {
+        return None;
+    }
+    Some(crate::scan::unescape_name(&token))
+}
+
 /// Read existing Highlight/Text annotations into the editable
 /// model. Other subtypes are skipped (counted in the returned
 /// store's absence, not silently converted).
@@ -504,11 +524,13 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
             let Some(adict) = objects.get(&annot_ref) else {
                 continue;
             };
-            let subtype = ["Highlight", "Underline", "StrikeOut", "FreeText", "Text"]
-                .iter()
-                .find(|name| adict.contains(&format!("/Subtype /{name}")))
-                .copied();
-            let Some(subtype) = subtype else {
+            let subtype = annot_subtype(adict);
+            let Some(subtype) = subtype.as_deref().filter(|name| {
+                matches!(
+                    *name,
+                    "Highlight" | "Underline" | "StrikeOut" | "FreeText" | "Text"
+                )
+            }) else {
                 continue;
             };
             let rect = dict_numbers_resolved(adict, "Rect", &objects).unwrap_or_default();
@@ -1237,6 +1259,46 @@ mod tests {
         // The form field that shared the page's /Annots survives.
         let form = crate::forms::parse_form(&baked).unwrap();
         assert!(form.field("full_name").is_some());
+    }
+
+    #[test]
+    fn proof11_import_subtype_is_a_name_token_not_a_substring() {
+        // The highlight's /Contents text mentions a subtype
+        // and its real /Subtype is /Link: substring matching
+        // imported it as an editable highlight anyway. The
+        // escaped spelling of a real subtype is the same
+        // name and must still import.
+        let baked = bake_annotations(&sample_pdf(), &demo_store(), BakeMode::Append).unwrap();
+        let text = String::from_utf8_lossy(&baked).into_owned();
+        let forged = text
+            .replacen("/Subtype /Highlight", "/Subtype /Link     ", 1)
+            .replacen("(Highlighted passage)", "(/Subtype /Highlight)", 1);
+        assert_eq!(forged.len(), text.len());
+        let imported = import_pdf_annotations(forged.as_bytes()).unwrap();
+        assert!(
+            !imported.items.iter().any(|a| a.is_highlight()),
+            "{:?}",
+            imported.items.iter().map(|a| a.label()).collect::<Vec<_>>()
+        );
+        assert_eq!(imported.items.len(), 3);
+        // /High#6cight is /Highlight (name #xx escapes).
+        // Same-length splice so xref offsets stay true.
+        let escaped = text.replacen(
+            "/Type /Annot /Subtype /Highlight",
+            "/Type/Annot/Subtype/High#6cight ",
+            1,
+        );
+        assert_eq!(escaped.len(), text.len());
+        let imported = import_pdf_annotations(escaped.as_bytes()).unwrap();
+        assert_eq!(
+            imported.items.iter().filter(|a| a.is_highlight()).count(),
+            1
+        );
+        // A lookalike longer name is not the subtype.
+        let lookalike = text.replacen("/Subtype /Highlight", "/Subtype/HighlightX", 1);
+        assert_eq!(lookalike.len(), text.len());
+        let imported = import_pdf_annotations(lookalike.as_bytes()).unwrap();
+        assert!(!imported.items.iter().any(|a| a.is_highlight()));
     }
 
     #[test]

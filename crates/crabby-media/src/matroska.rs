@@ -111,6 +111,8 @@ mod id {
     pub const EDITION_ENTRY: u32 = 0x45B9;
     pub const CHAPTER_ATOM: u32 = 0xB6;
     pub const CHAPTER_TIME_START: u32 = 0x91;
+    pub const CHAPTER_FLAG_HIDDEN: u32 = 0x98;
+    pub const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
     pub const CHAPTER_DISPLAY: u32 = 0x80;
     pub const CHAP_STRING: u32 = 0x85;
     pub const CLUSTER: u32 = 0x1F43_B675;
@@ -1125,11 +1127,20 @@ fn parse_chapter_atom(
         return invalid(format!("more than {MAX_CHAPTERS} chapters"));
     }
     let mut title: Option<String> = None;
-    let mut start_ticks: u64 = 0;
+    let mut start_ticks: Option<u64> = None;
+    let mut hidden = false;
+    let mut enabled = true;
     let mut nested: Vec<(usize, usize)> = Vec::new();
     parser.children(start, end, |p, elem_id, s, e| {
         match elem_id {
-            id::CHAPTER_TIME_START => start_ticks = p.uint(s, e)?,
+            id::CHAPTER_TIME_START => {
+                if start_ticks.is_some() {
+                    return invalid("ChapterAtom has duplicate ChapterTimeStart");
+                }
+                start_ticks = Some(p.uint(s, e)?);
+            }
+            id::CHAPTER_FLAG_HIDDEN => hidden = p.uint(s, e)? != 0,
+            id::CHAPTER_FLAG_ENABLED => enabled = p.uint(s, e)? != 0,
             id::CHAPTER_DISPLAY => {
                 if title.is_none() {
                     p.children(s, e, |p2, child_id, cs, ce| {
@@ -1145,6 +1156,15 @@ fn parse_chapter_atom(
         }
         Ok(())
     })?;
+    // ChapterTimeStart is mandatory: defaulting a missing
+    // one to 0 invents a chapter at the start of the file.
+    let Some(start_ticks) = start_ticks else {
+        return invalid("ChapterAtom has no ChapterTimeStart");
+    };
+    if hidden || !enabled {
+        // Not shown by players, and neither is its subtree.
+        return Ok(());
+    }
     acc.chapters.push((title, start_ticks));
     if depth < MAX_CHAPTER_DEPTH {
         for (s, e) in nested {
@@ -3153,5 +3173,52 @@ mod tests {
         assert_eq!(codec_label(""), "unknown codec");
         assert!(looks_like_ebml(&sample_mkv()));
         assert!(!looks_like_ebml(b"RIFF....AVI "));
+    }
+
+    #[test]
+    fn proof11_chapter_hidden_disabled_and_missing_start() {
+        // ChapterFlagHidden (0x98) / ChapterFlagEnabled
+        // (0x4598) chapters are not shown by players; listing
+        // them as ordinary chapters misstates the file. A
+        // ChapterAtom without the mandatory ChapterTimeStart
+        // must not default to a chapter at 0.
+        let atom = |title: &str, extra: &[Vec<u8>]| {
+            let mut parts: Vec<Vec<u8>> = extra.to_vec();
+            parts.push(elem(id::CHAPTER_DISPLAY, &str_elem(id::CHAP_STRING, title)));
+            elem(id::CHAPTER_ATOM, &concat(&parts))
+        };
+        let chapters = elem(
+            id::CHAPTERS,
+            &elem(
+                id::EDITION_ENTRY,
+                &concat(&[
+                    atom("Visible", &[uint_elem(id::CHAPTER_TIME_START, 0)]),
+                    atom(
+                        "Hidden",
+                        &[
+                            uint_elem(id::CHAPTER_TIME_START, 60_000),
+                            uint_elem(0x98, 1),
+                        ],
+                    ),
+                    atom(
+                        "Disabled",
+                        &[
+                            uint_elem(id::CHAPTER_TIME_START, 120_000),
+                            uint_elem(0x4598, 0),
+                        ],
+                    ),
+                ]),
+            ),
+        );
+        let info = parse_matroska(&mkv(&[chapters])).unwrap();
+        assert_eq!(info.chapters.len(), 1, "{:?}", info.chapters);
+        assert_eq!(info.chapters[0].title.as_deref(), Some("Visible"));
+
+        let chapters = elem(
+            id::CHAPTERS,
+            &elem(id::EDITION_ENTRY, &atom("No start", &[])),
+        );
+        let err = parse_matroska(&mkv(&[chapters])).unwrap_err();
+        assert!(format!("{err}").contains("ChapterTimeStart"), "{err}");
     }
 }
