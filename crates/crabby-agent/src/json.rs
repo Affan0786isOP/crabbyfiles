@@ -15,14 +15,26 @@ use std::fmt::Write as _;
 /// spaces. Identity/display fields on this bus refuse or strip
 /// them so a hostile string cannot visually impersonate another.
 pub(crate) fn is_display_forgery(c: char) -> bool {
+    // Aligned with the canonical invisible-format list in
+    // crabby-agent-types (grapheme joiner, Hangul/Khmer and
+    // Mongolian fillers, Egyptian/shorthand/musical format
+    // controls, noncharacters, specials, object replacement,
+    // tag plane), plus non-ASCII spaces. A hand-copied subset
+    // here let the rest ride raw into ids, methods, client
+    // info and audit reflections.
     let u = c as u32;
     c.is_control()
+        || (u & 0xffff) >= 0xfffe
         || matches!(u,
-            0x00ad | 0x061c | 0x180e | 0x200b..=0x200f | 0x202a..=0x202e
-            | 0x2060..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0x3164 | 0xffa0
-            | 0x2800 | 0x17b4..=0x17b5 | 0xfe00..=0xfe0f | 0xe0100..=0xe01ef
-            | 0xe0001 | 0xe0020..=0xe007f
-            | 0x00a0 | 0x1680 | 0x2000..=0x200a | 0x2028 | 0x2029 | 0x202f
+            0x00ad | 0x034f | 0x061c | 0x115f..=0x1160
+            | 0x17b4..=0x17b5 | 0x180b..=0x180f | 0x13430..=0x1343f
+            | 0xfdd0..=0xfdef | 0xfff0..=0xfff8
+            | 0x200b..=0x200f | 0x2028..=0x202e
+            | 0x2060..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0xfffc
+            | 0x3164 | 0xffa0 | 0x2800 | 0xfe00..=0xfe0f
+            | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a
+            | 0xe0000..=0xe007f | 0xe0100..=0xe01ef
+            | 0x00a0 | 0x1680 | 0x2000..=0x200a | 0x202f
             | 0x205f | 0x3000)
 }
 
@@ -562,6 +574,11 @@ impl Parser<'_> {
             .get(self.pos..self.pos + 4)
             .ok_or("truncated \\u escape")?;
         let text = std::str::from_utf8(s).map_err(|_| "bad \\u escape")?;
+        // from_str_radix accepts a leading '+': "\\u+123" is
+        // not a JSON escape and must not decode to U+0123.
+        if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("bad \\u escape".into());
+        }
         let v = u32::from_str_radix(text, 16).map_err(|_| "bad \\u escape")?;
         self.pos += 4;
         Ok(v)
@@ -717,6 +734,52 @@ impl Parser<'_> {
                 if n != 0.0 && n.abs() < f64::MIN_POSITIVE {
                     return Err(format!("number underflows to subnormal at offset {start}"));
                 }
+                // Integer-valued results at/above 2^53 (but
+                // below 1e17, where exact decimal comparison
+                // is meaningful): a non-integer form like
+                // 9007199254740993.0 or 9.007199254740993e15
+                // rounds to a neighbouring integer and would
+                // collide with a different argument. Refuse
+                // unless the literal denotes exactly the f64
+                // value. (Scientific magnitudes like 1e30 are
+                // approximate by convention and exempt.)
+                if n.abs() >= 9_007_199_254_740_992.0 && n.abs() < 1e17 {
+                    let exact = format!("{:.0}", n.abs());
+                    let body = text.strip_prefix('-').unwrap_or(text);
+                    let (mantissa, exp) = match body.split_once(['e', 'E']) {
+                        Some((m, e)) => (m, e.parse::<i64>().unwrap_or(0)),
+                        None => (body, 0),
+                    };
+                    let (int_part, frac_part) = match mantissa.split_once('.') {
+                        Some((i, f)) => (i, f),
+                        None => (mantissa, ""),
+                    };
+                    let digits = format!("{int_part}{frac_part}");
+                    let digits = digits.trim_start_matches('0');
+                    let shift = exp - frac_part.len() as i64;
+                    let literal = if digits.is_empty() {
+                        "0".to_string()
+                    } else if shift >= 0 {
+                        format!("{digits}{}", "0".repeat(shift as usize))
+                    } else {
+                        let cut = digits.len() as i64 + shift;
+                        if cut <= 0 {
+                            String::new() // fractional: never exact here
+                        } else {
+                            let (head, tail) = digits.split_at(cut as usize);
+                            if tail.bytes().all(|b| b == b'0') {
+                                head.to_string()
+                            } else {
+                                String::new()
+                            }
+                        }
+                    };
+                    if literal != exact {
+                        return Err(format!(
+                            "number beyond exact integer range at offset {start}"
+                        ));
+                    }
+                }
                 if n == 0.0 && text.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
                     // ...but only if a nonzero digit is in the
                     // mantissa, not merely the exponent (0e999).
@@ -825,6 +888,44 @@ mod tests {
         assert_eq!(Json::Num(f64::NAN).as_f64(), None);
         assert_eq!(Json::Num(f64::INFINITY).as_f64(), None);
         assert_ne!(Json::Num(-0.0), Json::Num(0.0));
+    }
+
+    #[test]
+    fn proof88_canonical_escapes_numbers_and_forgery_set() {
+        // from_str_radix accepts a leading '+': "\u+123" is not
+        // a JSON escape and must not decode to U+0123.
+        assert!(Json::parse(r#""\u+123""#).is_err());
+        assert!(Json::parse(r#""\u 123""#).is_err());
+        // Integer-valued non-integer forms beyond 2^53 round
+        // silently (9007199254740993.0 -> ...992), colliding
+        // with a different argument in plan hashes.
+        assert!(Json::parse("9007199254740993.0").is_err());
+        assert!(Json::parse("-9007199254740993.0").is_err());
+        assert!(Json::parse("9.007199254740993e15").is_err());
+        assert!(Json::parse("9007199254740992.0").is_ok());
+        assert!(Json::parse("1e30").is_ok());
+        // Forgery set must match the canonical invisible-format
+        // list (agent-types): grapheme joiner, Hangul fillers,
+        // Mongolian VS, Egyptian format controls, noncharacters,
+        // specials, object replacement, shorthand/musical format.
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{180b}',
+            '\u{13430}',
+            '\u{fdd0}',
+            '\u{fff0}',
+            '\u{fffc}',
+            '\u{fffe}',
+            '\u{1fffe}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+        ] {
+            assert!(is_display_forgery(c), "U+{:04X}", c as u32);
+            assert!(!sanitized_reflection(&format!("a{c}b"), 8).contains(c));
+        }
     }
 
     #[test]

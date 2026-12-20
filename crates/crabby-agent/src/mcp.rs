@@ -130,7 +130,18 @@ pub fn handle_message(
         _ => false,
     };
     let method = msg.get("method").and_then(Json::as_str);
-    if !id_ok
+    // Exact envelope shape: a response-shaped frame carrying
+    // result/error (or any authority-flavoured extra member)
+    // alongside method/params is not a request and must not
+    // reach dispatch.
+    let envelope_shape_ok = match msg {
+        Json::Obj(map) => map
+            .keys()
+            .all(|k| matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params")),
+        _ => false,
+    };
+    if !envelope_shape_ok
+        || !id_ok
         || msg.get("jsonrpc").and_then(Json::as_str) != Some("2.0")
         || method.is_none_or(|m| m.is_empty() || m.len() > 128 || m.chars().any(is_display_forgery))
     {
@@ -669,5 +680,22 @@ mod tests {
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("-32700"), "{text}");
         assert!(text.contains("\"id\":7"), "{text}");
+    }
+
+    #[test]
+    fn proof88_response_shaped_envelope_does_not_execute() {
+        let (mut host, session, calls) = host();
+        for frame in [
+            // A response-shaped frame (result/error member) that
+            // also carries method+params is not a request.
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"clock__add_alarm","arguments":{}},"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"clock__add_alarm","arguments":{}},"error":{"code":0}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"clock__add_alarm","arguments":{}},"actor":"admin"}"#,
+        ] {
+            let msg = Json::parse(frame).unwrap();
+            let reply = handle_message(&mut host, &session, &msg, 100).unwrap();
+            assert!(is_error(&reply), "{frame}: {reply:?}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }
