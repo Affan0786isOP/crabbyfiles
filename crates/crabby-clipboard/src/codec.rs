@@ -25,6 +25,20 @@ pub const MAX_CODEC_INPUT_BYTES: usize = 1_048_576;
 pub const MAX_CODEC_OUTPUT_BYTES: usize = 2_097_152;
 /// Cap on a punycode label (DNS label limit).
 pub const MAX_PUNYCODE_LABEL_BYTES: usize = 63;
+/// Work cap for base58, whose big-number conversion is
+/// quadratic: at the generic 1 MiB codec cap a single
+/// encode/decode would run for minutes-to-hours. 8 KiB
+/// keeps one call to tens of millions of inner steps.
+pub const MAX_BASE58_BYTES: usize = 8_192;
+
+fn check_base58_len(len: usize) -> Result<(), String> {
+    if len > MAX_BASE58_BYTES {
+        return Err(format!(
+            "base58 input too large: {len} bytes (work cap {MAX_BASE58_BYTES})"
+        ));
+    }
+    Ok(())
+}
 
 fn check_input(input: &[u8]) -> Result<(), String> {
     if input.len() > MAX_CODEC_INPUT_BYTES {
@@ -159,6 +173,7 @@ const B58: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvw
 /// Bitcoin-alphabet base58; leading zero bytes become '1's.
 pub fn base58_encode(data: &[u8]) -> Result<String, String> {
     check_input(data)?;
+    check_base58_len(data.len())?;
     if data.is_empty() {
         return Ok(String::new());
     }
@@ -193,6 +208,7 @@ pub fn base58_encode(data: &[u8]) -> Result<String, String> {
 /// Strict base58 decode; '0', 'O', 'I', 'l' are invalid.
 pub fn base58_decode(text: &str) -> Result<Vec<u8>, String> {
     check_input(text.as_bytes())?;
+    check_base58_len(text.len())?;
     if text.is_empty() {
         return Ok(Vec::new());
     }
@@ -261,6 +277,9 @@ pub fn ascii85_decode(text: &str) -> Result<Vec<u8>, String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'z' {
+            // `z` expands 1 byte to 4, so it must hit the
+            // same output cap as a normal group.
+            check_output(out.len() + 4)?;
             out.extend_from_slice(&[0, 0, 0, 0]);
             i += 1;
             continue;
