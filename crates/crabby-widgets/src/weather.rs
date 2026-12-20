@@ -40,35 +40,46 @@ const MAX_JSON_STRING: usize = 4096;
 const MAX_PLACE_CHARS: usize = 80;
 const MAX_REASON_CHARS: usize = 200;
 
+/// Canonical invisible/format set (proof106-115 parity):
+/// Egyptian format controls, specials, plane noncharacters
+/// included. One predicate for display sanitizing, redirect
+/// refusal, and HTTP head/trailer refusal.
+fn is_invisible_format_char(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{fffc}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{fdd0}'..='\u{fdef}'
+                | '\u{fff0}'..='\u{fff8}'
+        )
+}
+
 /// Strip control/bidi characters, collapse whitespace, cap.
 pub fn sanitize_weather_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut last_space = true; // also trims leading space
     for c in text.chars() {
-        let invisible = (c as u32 & 0xffff) >= 0xfffe
-            || matches!(
-                c,
-                '\u{00ad}'
-                    | '\u{034f}'
-                    | '\u{061c}'
-                    | '\u{115f}'..='\u{1160}'
-                    | '\u{17b4}'..='\u{17b5}'
-                    | '\u{180b}'..='\u{180f}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}'
-                    | '\u{2800}'
-                    | '\u{3164}'
-                    | '\u{fe00}'..='\u{fe0f}'
-                    | '\u{feff}'
-                    | '\u{ffa0}'
-                    | '\u{fff9}'..='\u{fffb}'
-                    | '\u{fffc}'
-                    | '\u{1bca0}'..='\u{1bca3}'
-                    | '\u{1d173}'..='\u{1d17a}'
-                    | '\u{e0000}'..='\u{e007f}'
-                    | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-            );
+        let invisible = is_invisible_format_char(c);
         // Directional/line-separator controls separate words
         // ("Evil\u{202e}Town" -> "Evil Town"); other invisible
         // format characters join ("Os\u{200b}lo" -> "Oslo").
@@ -425,6 +436,39 @@ pub fn parse_http_response(bytes: &[u8]) -> Result<HttpResponse, String> {
     }
 }
 
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Strip at most one trailing CR from a `\n`-split line.
+/// A doubled CR (or a bare CR inside the line) is a second
+/// line-ending spelling, not a line this parser accepts.
+fn strip_one_cr(line: &str) -> Option<&str> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.contains('\r') {
+        None
+    } else {
+        Some(line)
+    }
+}
+
+/// Header/trailer field value after OWS (SP/HTAB only, never
+/// Unicode whitespace) trimming: no control, no invisible
+/// format, no whitespace other than plain spaces.
+fn clean_field_value(raw: &str) -> Option<&str> {
+    let value = raw.trim_matches([' ', '\t']);
+    if value
+        .chars()
+        .any(|c| c.is_control() || is_invisible_format_char(c) || (c.is_whitespace() && c != ' '))
+    {
+        None
+    } else {
+        Some(value)
+    }
+}
+
 fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
     let invalid = |m: &str| HttpParse::Invalid(m.to_string());
     // Header block ends at CRLFCRLF (bare LFLF tolerated).
@@ -448,14 +492,31 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         Ok(h) => h,
         Err(_) => return invalid("HTTP headers are not UTF-8"),
     };
-    let mut lines = head.split('\n').map(|l| l.trim_end_matches('\r'));
-    let status_line = lines.next().unwrap_or("");
+    let mut raw_lines = head.split('\n');
+    let Some(status_line) = raw_lines.next().and_then(strip_one_cr) else {
+        return invalid("malformed HTTP status line ending");
+    };
     let mut parts = status_line.splitn(3, ' ');
     let version = parts.next().unwrap_or("");
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return invalid("not an HTTP/1.x response");
     }
-    let status: u16 = match parts.next().and_then(|s| {
+    let code = parts.next();
+    // Reason phrase is optional, but when present it is one
+    // non-empty, unpadded, visible-text field: a control or
+    // bidi/format character there is a smuggled second
+    // spelling of the status line, not a reason.
+    if let Some(reason) = parts.next() {
+        if reason.is_empty()
+            || reason != reason.trim_matches(' ')
+            || reason.chars().any(|c| {
+                c.is_control() || is_invisible_format_char(c) || (c.is_whitespace() && c != ' ')
+            })
+        {
+            return invalid("malformed HTTP reason phrase");
+        }
+    }
+    let status: u16 = match code.and_then(|s| {
         if s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()) {
             s.parse::<u16>().ok().filter(|v| (100..=599).contains(v))
         } else {
@@ -466,9 +527,12 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         None => return invalid("malformed HTTP status code"),
     };
     let mut headers: Vec<(String, String)> = Vec::new();
-    for line in lines {
+    for raw_line in raw_lines {
+        let Some(line) = strip_one_cr(raw_line) else {
+            return invalid("malformed HTTP header line ending");
+        };
         if line.is_empty() {
-            continue;
+            return invalid("blank line inside HTTP header block");
         }
         if line.starts_with([' ', '\t']) {
             return invalid("folded HTTP header rejected");
@@ -481,18 +545,12 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         if name != name.trim() {
             return invalid("malformed HTTP header name");
         }
-        let name = name.trim();
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-        {
+        if !is_http_token(name) {
             return invalid("malformed HTTP header name");
         }
-        let value = value.trim();
-        if value.chars().any(|c| c.is_control()) {
-            return invalid("control character in HTTP header value");
-        }
+        let Some(value) = clean_field_value(value) else {
+            return invalid("control or format character in HTTP header value");
+        };
         if headers.len() >= MAX_HEADERS {
             return invalid("too many HTTP headers");
         }
@@ -519,17 +577,26 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
     }
     let transfer = get_all("transfer-encoding");
     let lengths = get_all("content-length");
-    let chunked = transfer.iter().any(|v| {
-        v.split(',')
-            .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
-    });
-    if transfer.iter().any(|v| {
-        v.split(',').any(|t| {
-            !t.trim().eq_ignore_ascii_case("chunked") && !t.trim().eq_ignore_ascii_case("identity")
-        })
-    }) {
+    // Codings apply in list order: chunked is only framing
+    // when it is the final coding, and no coding repeats.
+    // `chunked, identity` or `chunked, chunked` would leave
+    // two readers disagreeing about where the body ends.
+    let codings: Vec<String> = transfer
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim_matches([' ', '\t']).to_ascii_lowercase())
+        .collect();
+    if codings.iter().any(|t| t != "chunked" && t != "identity")
+        || codings.iter().filter(|t| *t == "chunked").count() > 1
+        || codings.iter().filter(|t| *t == "identity").count() > 1
+        || codings
+            .iter()
+            .position(|t| t == "chunked")
+            .is_some_and(|i| i + 1 != codings.len())
+    {
         return invalid("unsupported Transfer-Encoding");
     }
+    let chunked = codings.iter().any(|t| t == "chunked");
     if chunked && !lengths.is_empty() {
         // Ambiguous framing is a smuggling vector; refuse.
         return invalid("both Content-Length and chunked encoding");
@@ -613,6 +680,40 @@ fn find_header_end(bytes: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
+fn valid_chunk_extension(ext: &str) -> bool {
+    let (name, value) = match ext.split_once('=') {
+        Some((n, v)) => (n, Some(v)),
+        None => (ext, None),
+    };
+    if !is_http_token(name) {
+        return false;
+    }
+    match value {
+        None => true,
+        Some(v) if is_http_token(v) => true,
+        Some(v) => {
+            // Quoted-string: printable/space/tab inside,
+            // `"` and `\\` only as quoted pairs.
+            let Some(inner) = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+                return false;
+            };
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => match chars.next() {
+                        Some(q) if q == '\t' || q == ' ' || ('!'..='~').contains(&q) => {}
+                        _ => return false,
+                    },
+                    '"' => return false,
+                    c if c == '\t' || c == ' ' || ('!'..='~').contains(&c) => {}
+                    _ => return false,
+                }
+            }
+            true
+        }
+    }
+}
+
 /// `Ok(None)` = need more bytes (only when `!eof`).
 fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
     let mut out: Vec<u8> = Vec::new();
@@ -630,15 +731,23 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
             };
         };
         let line = std::str::from_utf8(&bytes[pos..pos + nl])
-            .map_err(|_| "chunk-size line is not UTF-8".to_string())?
-            .trim_end_matches('\r');
+            .map_err(|_| "chunk-size line is not UTF-8".to_string())?;
+        let Some(line) = strip_one_cr(line) else {
+            return Err("malformed chunk-size line ending".into());
+        };
         if line.chars().any(|c| c.is_control()) {
             return Err("control character in chunk-size line".into());
         }
-        let size_text = line.split(';').next().unwrap_or("").trim();
+        // Canonical size spelling (no padding, no leading
+        // zeros) and a real extension grammar: `;name` or
+        // `;name=token` / `;name="quoted"`, nothing else.
+        let mut fields = line.split(';');
+        let size_text = fields.next().unwrap_or("");
         if size_text.is_empty()
             || size_text.len() > 8
             || !size_text.bytes().all(|b| b.is_ascii_hexdigit())
+            || (size_text.len() > 1 && size_text.starts_with('0'))
+            || !fields.all(valid_chunk_extension)
         {
             return Err("malformed chunk size".into());
         }
@@ -647,6 +756,7 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
         pos += nl + 1;
         if size == 0 {
             // Optional trailers, then a blank line.
+            let mut trailer_count = 0usize;
             loop {
                 let Some(nl) = bytes[pos..].iter().position(|b| *b == b'\n') else {
                     return if eof {
@@ -657,25 +767,42 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
                 };
                 let trailer = &bytes[pos..pos + nl];
                 pos += nl + 1;
-                if trailer != b"\r" && !trailer.is_empty() {
-                    // Trailers are headers: same shape rules.
-                    let text = std::str::from_utf8(trailer)
-                        .map_err(|_| "chunked trailer is not UTF-8".to_string())?;
-                    let text = text.trim_end_matches('\r');
+                let text = std::str::from_utf8(trailer)
+                    .map_err(|_| "chunked trailer is not UTF-8".to_string())?;
+                let Some(text) = strip_one_cr(text) else {
+                    return Err("malformed chunked trailer line ending".into());
+                };
+                if !text.is_empty() {
+                    // Trailers are headers: same shape rules,
+                    // same count cap, and never framing,
+                    // routing, or representation fields — a
+                    // trailer must not restate how the body
+                    // was framed or what it is.
+                    trailer_count += 1;
                     let Some((tname, tvalue)) = text.split_once(':') else {
                         return Err("malformed chunked trailer".into());
                     };
-                    if tname.is_empty()
-                        || tname != tname.trim()
-                        || !tname
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-                        || tvalue.chars().any(|c| c.is_control())
+                    const FORBIDDEN_TRAILERS: [&str; 8] = [
+                        "content-length",
+                        "transfer-encoding",
+                        "trailer",
+                        "host",
+                        "content-type",
+                        "content-encoding",
+                        "content-language",
+                        "content-location",
+                    ];
+                    if trailer_count > MAX_HEADERS
+                        || !is_http_token(tname)
+                        || FORBIDDEN_TRAILERS
+                            .iter()
+                            .any(|f| tname.eq_ignore_ascii_case(f))
+                        || clean_field_value(tvalue).is_none()
                     {
                         return Err("malformed chunked trailer".into());
                     }
                 }
-                if trailer == b"\r" || trailer.is_empty() {
+                if text.is_empty() {
                     if pos != bytes.len() {
                         return Err("trailing bytes after chunked body".into());
                     }
@@ -721,17 +848,7 @@ pub fn redirect_path(host: &str, location: &str) -> Result<String, String> {
     let location = location.trim();
     if location.is_empty()
         || location.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || c == '\\' || (c as u32 & 0xffff) >= 0xfffe
-                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
-                    | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
-                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-                    | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                    | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+            c.is_control() || c.is_whitespace() || c == '\\' || is_invisible_format_char(c)
         })
         || location.len() > 2048
     {
@@ -1821,6 +1938,73 @@ mod tests {
             "https://api.open-meteo.com/\\x",
         ] {
             assert!(redirect_path(FORECAST_HOST, bad).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn proof120_http_framing_canonical() {
+        // Pins: identity coding, chunked last, quoted chunk
+        // extension, ordinary trailer, LF-only head.
+        for good in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nContent-Length: 2\r\n\r\n{}"[..],
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\r\n2\r\n{}\r\n0\r\nX-T: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=\"a b\"\r\n{}\r\n0;done\r\n\r\n",
+            b"HTTP/1.1 200 OK\nContent-Length: 2\n\n{}",
+        ] {
+            assert!(parse_http_response(good).is_ok(), "{:?}", String::from_utf8_lossy(good));
+        }
+        let mut bad: Vec<Vec<u8>> = vec![
+            // Doubled CR is a second line-ending spelling.
+            b"HTTP/1.1 200 OK\r\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nX-A: b\r\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            // Reason phrase: control, doubled space, trailing space.
+            b"HTTP/1.1 200 O\x0bK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200  OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 \r\nContent-Length: 0\r\n\r\n".to_vec(),
+            // Transfer-Encoding: chunked must be final and unique.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, identity\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            // Chunk-size canonical spelling + extension grammar.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n02\r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n 2\r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2 \r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;\r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2; ext=1\r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=\r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;=x\r\n{}\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=a b\r\n{}\r\n0\r\n\r\n".to_vec(),
+            // Framing/routing/representation trailers are refused.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 5\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nTransfer-Encoding: identity\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nHost: evil.example\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Type: text/html\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: 1\r\r\n\r\n".to_vec(),
+        ];
+        // Invisible format characters in reason/header/trailer.
+        bad.push(format!("HTTP/1.1 200 O\u{202e}K\r\nContent-Length: 0\r\n\r\n").into_bytes());
+        bad.push(
+            format!("HTTP/1.1 200 OK\r\nLocation: /v1\u{13430}\r\nContent-Length: 0\r\n\r\n")
+                .into_bytes(),
+        );
+        bad.push(
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: \u{202e}1\r\n\r\n"
+            )
+            .into_bytes(),
+        );
+        // Trailer count is capped like the header count.
+        let mut many = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec();
+        for i in 0..=MAX_HEADERS {
+            many.extend_from_slice(format!("X-T{i}: 1\r\n").as_bytes());
+        }
+        many.extend_from_slice(b"\r\n");
+        bad.push(many);
+        for case in &bad {
+            assert!(
+                parse_http_response(case).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(case)
+            );
         }
     }
     #[test]
