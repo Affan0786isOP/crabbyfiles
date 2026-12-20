@@ -7,6 +7,24 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Clock DST rules vs system tzdata (#769)
+- `dst.rs` tests now check 2024-2027 DST transitions for 10 catalogue
+  zones (Europe/London, America/New_York, Africa/Cairo,
+  Australia/Sydney, Australia/Adelaide, Pacific/Auckland,
+  Asia/Jerusalem, America/Santiago, America/Havana, America/St_Johns):
+  78 instants to the second with offsets before/after and the DST
+  flag, plus 312 wall-time probes that pin the gap/fold policy
+  (`Nonexistent` names the spring-forward instant, `Ambiguous` lists
+  the daylight occurrence first, one hour apart). Expected values were
+  generated with Python `zoneinfo` against system tzdata 2026f.
+- Fix: Havana no longer falls back on 2026-11-01. tzdata 2026f keeps
+  Cuba on -04 until 2027-11-07; the engine had it back on -05 from
+  November 2026 to March 2027.
+- Known gaps, documented in the tests: Australia/Lord_Howe (30-minute
+  DST), Pacific/Chatham (+12:45) and Asia/Beirut (no Lebanon rule
+  family) are not in the catalogue and cannot be represented by this
+  rule engine.
+
 ### Community contributor: ezherulutas, second round (2026-12-20)
 - **Six more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
   (with Claude / Claude Code, human-reviewed), each claimed from the
