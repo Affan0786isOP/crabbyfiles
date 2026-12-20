@@ -247,7 +247,7 @@ pub(crate) fn is_format_char(c: char) -> bool {
             | '\u{1160}'
             | '\u{17b4}'
             | '\u{17b5}'
-            | '\u{180e}'
+            | '\u{180b}'..='\u{180f}'
             | '\u{200b}'
             | '\u{200e}'
             | '\u{200f}'
@@ -255,10 +255,15 @@ pub(crate) fn is_format_char(c: char) -> bool {
             | '\u{2029}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}'
             | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d182}'
+            | '\u{e0000}'..='\u{e007f}'
             | '\u{e0100}'..='\u{e01ef}'
     )
 }
@@ -1115,5 +1120,33 @@ mod tests {
             assert!(is_format_char(c), "{c:?}");
             assert_eq!(clean_display_text(&format!("a{c}b"), false), "ab");
         }
+    }
+
+    #[test]
+    fn proof97_canonical_extended_format_set_stripped_zwj_kept() {
+        for c in [
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e007f}',
+        ] {
+            assert!(is_format_char(c), "{c:?}");
+            assert_eq!(clean_display_text(&format!("a{c}b"), false), "ab");
+            assert!(!valid_action_id(&format!("nav{c}.open")), "{c:?}");
+        }
+        // ZWJ/ZWNJ deliberately kept in display, never in identities.
+        assert_eq!(
+            clean_display_text("a\u{200d}b\u{200c}c", false),
+            "a\u{200d}b\u{200c}c"
+        );
+        assert!(!valid_action_id("nav\u{200d}.open"));
     }
 }
