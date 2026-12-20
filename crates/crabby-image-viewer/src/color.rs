@@ -1113,7 +1113,18 @@ fn profile_applicable(profile: &Profile) -> bool {
 /// Conversion reported is what `apply_color_profile` would do.
 pub fn color_info(data: &[u8]) -> Option<ColorInfo> {
     if data.starts_with(b"qoif") {
-        // QOI colorspace byte: 0 = sRGB, 1 = linear.
+        // QOI colorspace byte: 0 = sRGB, 1 = linear. The
+        // claim needs a QOI header to attach to: magic +
+        // a colorspace byte on a stub (or zero dimensions)
+        // is not a linear image that was converted.
+        if data.len() < 14 + 8 {
+            return None;
+        }
+        let w = u32::from_be_bytes(data[4..8].try_into().ok()?);
+        let h = u32::from_be_bytes(data[8..12].try_into().ok()?);
+        if w == 0 || h == 0 || !matches!(data[12], 3 | 4) {
+            return None;
+        }
         return match data.get(13) {
             Some(1) => Some(ColorInfo {
                 name: "QOI linear".into(),
@@ -1658,6 +1669,8 @@ mod tests {
         // QOI linear reported + converted (mid linear -> brighter sRGB).
         let mut qoi = b"qoif".to_vec();
         qoi.extend([0, 0, 0, 1, 0, 0, 0, 1, 3, 1]);
+        qoi.push(0xC0); // RUN of 1 pixel
+        qoi.extend([0, 0, 0, 0, 0, 0, 0, 1]); // end marker
         let info = color_info(&qoi).unwrap();
         assert_eq!(info.conversion, Conversion::ConvertedToSrgb);
         let (out, _) = apply_color_profile(&qoi, Image::new(1, 1, vec![0xFF80_8080]));
