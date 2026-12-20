@@ -44,7 +44,7 @@ use crate::analysis::{analyze, ImageAnalysis};
 use crate::color::{color_info, ColorInfo};
 use crate::edit::EditStack;
 use crate::exif::{format_name, parse_exif_fields, Fields};
-use crate::gallery::{scan_gallery_capped, Gallery};
+use crate::gallery::{is_image_path, scan_gallery_capped, Gallery};
 use crate::hostile::{audit_image, AuditReport};
 use crate::library::{PhotoEntry, PhotoLibrary};
 use crate::metadata::{
@@ -349,6 +349,9 @@ impl AgentApi {
             return Err("search query has too many tokens (16 max)".into());
         }
         let limit = limit.min(MAX_RESULTS);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         for (i, path) in self.gallery.paths.iter().enumerate() {
             // Match on the path text only; summary() stats the
@@ -801,6 +804,80 @@ impl AgentApi {
             .collect())
     }
 
+    /// Resolve a batch scope to paths, enforcing the scope's
+    /// EXIF gate. Shared by batch export and contact sheet:
+    /// the sheet used to ignore `settings.scope` entirely,
+    /// so a Favorites/Keepers sheet silently contained the
+    /// whole gallery and walked around the gate batch
+    /// export enforces. Returns (paths, scan-failure notes).
+    fn scoped_paths(
+        &mut self,
+        action: &str,
+        settings: &BatchSettings,
+        now: i64,
+    ) -> Result<(Vec<std::path::PathBuf>, Vec<String>), String> {
+        if settings.scope != BatchScope::All && !self.permissions.can_read_exif {
+            // Keepers runs the duplicate scan and Favorites
+            // reads curation: both are the content-metadata
+            // surface find_duplicates gates behind EXIF.
+            self.log(
+                now,
+                action,
+                "refused: keepers/favorites scope needs the EXIF grant".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: keepers/favorites scope needs the EXIF grant".into());
+        }
+        match settings.scope {
+            BatchScope::Favorites => match self.favorite_paths() {
+                Ok(paths) if !paths.is_empty() => Ok((paths, Vec::new())),
+                Ok(_) => {
+                    self.log(
+                        now,
+                        action,
+                        "refused: no favorite photos in the library sidecar".into(),
+                        false,
+                        "no state changed",
+                    );
+                    Err("no favorite photos (mark favorites in the GUI first)".into())
+                }
+                Err(e) => {
+                    self.log(
+                        now,
+                        action,
+                        format!("refused: {e}"),
+                        false,
+                        "no state changed",
+                    );
+                    Err(e)
+                }
+            },
+            BatchScope::Keepers => {
+                let scan = scan_paths(&self.gallery.paths, DEFAULT_MAX_DISTANCE);
+                // Incomplete scan (cap/budget/unreadable) must
+                // not silently claim keepers-only: unscanned
+                // photos are included, and the notes say so.
+                let failures = scan
+                    .failures
+                    .iter()
+                    .map(|f| format!("duplicate scan incomplete: {f}"))
+                    .collect();
+                let non = scan.non_keepers();
+                let paths = self
+                    .gallery
+                    .paths
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !non.contains(i))
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                Ok((paths, failures))
+            }
+            BatchScope::All => Ok((self.gallery.paths.clone(), Vec::new())),
+        }
+    }
+
     /// Batch-export the gallery (all photos, duplicate
     /// keepers, or favorites) into `crabby-export/` beside the
     /// photos. Always-confirm; writes new files only,
@@ -817,50 +894,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<BatchReport, String> {
         self.always_confirm_gate("batch_export", confirmed, now)?;
-        if settings.scope != BatchScope::All && !self.permissions.can_read_exif {
-            // Keepers runs the duplicate scan and Favorites
-            // reads curation: both are the content-metadata
-            // surface find_duplicates gates behind EXIF.
-            self.log(
-                now,
-                "batch_export",
-                "refused: keepers/favorites scope needs the EXIF grant".into(),
-                false,
-                "no state changed",
-            );
-            return Err(
-                "permission denied: keepers/favorites batch scope needs the EXIF grant".into(),
-            );
-        }
-        let favorite_paths = if settings.scope == BatchScope::Favorites {
-            match self.favorite_paths() {
-                Ok(paths) if !paths.is_empty() => Some(paths),
-                Ok(_) => {
-                    self.log(
-                        now,
-                        "batch_export",
-                        "refused: no favorite photos in the library sidecar".into(),
-                        false,
-                        "no state changed",
-                    );
-                    return Err(
-                        "batch export: no favorite photos (mark favorites in the GUI first)".into(),
-                    );
-                }
-                Err(e) => {
-                    self.log(
-                        now,
-                        "batch_export",
-                        format!("refused: {e}"),
-                        false,
-                        "no state changed",
-                    );
-                    return Err(e);
-                }
-            }
-        } else {
-            None
-        };
+        let (paths, scan_failures) = self.scoped_paths("batch_export", &settings, now)?;
         let dir = match self.export_dir() {
             Ok(dir) => dir,
             Err(e) => {
@@ -873,30 +907,6 @@ impl AgentApi {
                 );
                 return Err(e);
             }
-        };
-        let mut scan_failures: Vec<String> = Vec::new();
-        let paths: Vec<std::path::PathBuf> = if let Some(favorites) = favorite_paths {
-            favorites
-        } else if settings.scope == BatchScope::Keepers {
-            let scan = scan_paths(&self.gallery.paths, DEFAULT_MAX_DISTANCE);
-            // Incomplete scan (cap/budget/unreadable) must
-            // not silently claim keepers-only: unscanned
-            // photos are exported, and the report says so.
-            scan_failures = scan
-                .failures
-                .iter()
-                .map(|f| format!("duplicate scan incomplete: {f}"))
-                .collect();
-            let non = scan.non_keepers();
-            self.gallery
-                .paths
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !non.contains(i))
-                .map(|(_, p)| p.clone())
-                .collect()
-        } else {
-            self.gallery.paths.clone()
         };
         let mut report = export_batch_paths(&paths, &dir, &settings.clamped());
         report.failures.splice(0..0, scan_failures);
@@ -914,8 +924,10 @@ impl AgentApi {
         Ok(report)
     }
 
-    /// Write a labelled contact sheet of the gallery (first
-    /// 120 photos) into `crabby-export/`. Always-confirm.
+    /// Write a labelled contact sheet of the scoped gallery
+    /// (first 120 photos in scope) into `crabby-export/`.
+    /// Always-confirm; Keepers/Favorites scope needs the
+    /// EXIF grant, exactly like batch export.
     pub fn contact_sheet(
         &mut self,
         settings: BatchSettings,
@@ -923,6 +935,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<std::path::PathBuf, String> {
         self.always_confirm_gate("contact_sheet", confirmed, now)?;
+        let (paths, scan_failures) = self.scoped_paths("contact_sheet", &settings, now)?;
         let dir = match self.export_dir() {
             Ok(dir) => dir,
             Err(e) => {
@@ -938,7 +951,7 @@ impl AgentApi {
         };
         let mut entries = Vec::new();
         let mut unreadable = 0usize;
-        for path in self.gallery.paths.iter().take(120) {
+        for path in paths.iter().take(120) {
             match load_for_export(path) {
                 Ok(img) => entries.push((
                     path.file_name()
@@ -966,10 +979,11 @@ impl AgentApi {
             now,
             "contact_sheet",
             format!(
-                "contact sheet of {} photos written{}{}",
+                "contact sheet ({}) of {} photos written{}{}{}",
+                settings.scope.label(),
                 entries.len(),
-                if self.gallery.paths.len() > 120 {
-                    format!(" (first 120 of {})", self.gallery.paths.len())
+                if paths.len() > 120 {
+                    format!(" (first 120 of {})", paths.len())
                 } else {
                     String::new()
                 },
@@ -977,9 +991,14 @@ impl AgentApi {
                     format!("; {unreadable} unreadable skipped")
                 } else {
                     String::new()
+                },
+                if scan_failures.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {}", scan_failures.join("; "))
                 }
             ),
-            unreadable == 0,
+            unreadable == 0 && scan_failures.is_empty(),
             "delete the contact sheet to undo",
         );
         Ok(out)
@@ -1356,8 +1375,10 @@ impl AgentApi {
                 "Open a photo/folder as the gallery (scans the filesystem)",
                 p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1374,8 +1395,10 @@ impl AgentApi {
                 "Batch-export gallery photos (all, duplicate keepers, or favorites from .crabby-library) to a crabby-export subfolder; new files only, originals untouched",
                 p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1385,8 +1408,10 @@ impl AgentApi {
                 "Write a labelled contact-sheet image of the gallery to a crabby-export subfolder; new file only",
                 p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1396,8 +1421,10 @@ impl AgentApi {
                 "Write a metadata-stripped copy (EXIF/XMP/IPTC removed) of one photo to crabby-export; new file only, original untouched",
                 p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1407,8 +1434,10 @@ impl AgentApi {
                 "Write a copy of one photo with XMP title/description/keywords/rating embedded to crabby-export; new file only, original untouched",
                 p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1425,8 +1454,10 @@ impl AgentApi {
                 "Rename an image file within its own directory (never overwrites)",
                 p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1436,8 +1467,10 @@ impl AgentApi {
                 "Apply a non-destructive edit (crop/turns/flips/adjustments) via the .crabbyedit sidecar; original never modified",
                 p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1454,8 +1487,10 @@ impl AgentApi {
                 "Undo an agent edit by restoring the previous .crabbyedit sidecar text exactly",
                 p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1465,8 +1500,10 @@ impl AgentApi {
                 "Copy the image path text to the host clipboard history",
                 p.can_control && p.can_read,
                 true,
-                if p.can_control {
+                if p.can_control && p.can_read {
                     "allowed with explicit confirmation on every call".into()
+                } else if p.can_control {
+                    "permission denied: file verbs need the read grant".into()
                 } else {
                     control_reason.clone()
                 },
@@ -1580,7 +1617,14 @@ impl AgentApi {
     pub fn rotate_view(&mut self, confirmed: bool, now: i64) -> Result<u16, String> {
         self.gate("rotate_view", confirmed, now)?;
         self.transform.rotation = self.transform.rotation.turned();
-        let degrees = self.view_state().map(|s| s.rotation_degrees).unwrap_or(0);
+        // Report the rotation actually applied, not 0 when
+        // the read grant (which view_state needs) is absent.
+        let degrees = match self.transform.rotation {
+            Rotation::Deg0 => 0,
+            Rotation::Deg90 => 90,
+            Rotation::Deg180 => 180,
+            Rotation::Deg270 => 270,
+        };
         self.log(
             now,
             "rotate_view",
@@ -1684,6 +1728,49 @@ impl AgentApi {
             );
             return Err(format!("no such photo or folder: {}", target.display()));
         }
+        if target.is_file() && !is_image_path(target) {
+            // The GUI honours an explicit open of an unusual
+            // extension, but the agent facade must not turn
+            // an arbitrary regular file (a key, a sidecar)
+            // into a gallery its file verbs then rename/edit.
+            self.log(
+                now,
+                "open_gallery",
+                "refused: target is not an image file".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!("not an image file: {}", target.display()));
+        }
+        // An unreadable folder (or unreadable parent of a
+        // file) scans as an empty/shrunk gallery; replacing
+        // the current gallery with that false success hid
+        // the error. Refuse and preserve instead.
+        let scan_dir = if target.is_dir() {
+            Some(target.to_path_buf())
+        } else if target.is_file() {
+            Some(
+                target
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map(|d| d.to_path_buf())
+                    .unwrap_or_else(|| std::path::PathBuf::from(".")),
+            )
+        } else {
+            None
+        };
+        if let Some(dir) = scan_dir {
+            if let Err(e) = std::fs::read_dir(&dir) {
+                self.log(
+                    now,
+                    "open_gallery",
+                    "refused: folder is not readable".into(),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("cannot scan folder {}: {e}", dir.display()));
+            }
+        }
         if !target.is_dir() && !target.is_file() {
             // FIFO/device/socket: scan would yield an empty
             // gallery and Ok((0,0)), replacing the previous
@@ -1775,6 +1862,24 @@ impl AgentApi {
                 format!("no image with index {index}"),
             ));
         };
+        // Rename must not become a sidecar-injection or
+        // format-relabelling vector: the source must be an
+        // image and the new name must keep its extension
+        // (so `victim.jpg.crabbyedit`, `.crabby-library`
+        // and `photo.png` for a JPEG all refuse).
+        let old_ext = old
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase());
+        let new_ext = std::path::Path::new(new_name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase());
+        if !is_image_path(&old) || old_ext.is_none() || old_ext != new_ext {
+            return Err(refuse(
+                self,
+                format!("refused rename of image {index}: not an image rename"),
+                "rename must keep the image format extension".into(),
+            ));
+        }
         let new = old.with_file_name(new_name);
         if new == old {
             return Err(refuse(
@@ -1847,21 +1952,26 @@ impl AgentApi {
     }
 
     /// Current non-destructive edit stack for one image, parsed
-    /// from its sidecar (identity when absent or unparsable).
+    /// from its sidecar (identity when absent). A present but
+    /// corrupt/unreadable sidecar is an error, not the
+    /// identity edit: reporting "no edit" hid exactly the
+    /// corruption `edit_image` refuses to clobber.
     pub fn current_edit(&self, index: usize) -> Result<EditStack, String> {
         self.read_gate()?;
         let Some(path) = self.gallery.paths.get(index) else {
             return Err(format!("no image with index {index}"));
         };
         let sidecar = Self::sidecar_path(path);
-        Ok(safeio::read_text_bounded_nofollow(
+        match safeio::read_text_bounded_nofollow(
             &sidecar,
             safeio::MAX_EDIT_SIDECAR_BYTES,
             "edit sidecar",
-        )
-        .ok()
-        .and_then(|text| EditStack::from_sidecar(&text))
-        .unwrap_or_default())
+        ) {
+            Ok(text) => EditStack::from_sidecar(&text)
+                .ok_or_else(|| "existing edit sidecar is corrupt/unsupported".to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(EditStack::default()),
+            Err(e) => Err(format!("edit sidecar unreadable: {e}")),
+        }
     }
 
     /// Apply a non-destructive edit: writes the clamped stack
@@ -1931,6 +2041,17 @@ impl AgentApi {
                 format!("no image with index {index}"),
             ));
         };
+        // No orphan sidecars: editing a missing (or
+        // non-image) gallery entry wrote `<path>.crabbyedit`
+        // for a photo that does not exist, and an identity
+        // edit on it reported success.
+        if !is_image_path(&path) || !path.is_file() {
+            return Err(refuse(
+                self,
+                format!("refused edit of image {index}: photo file missing"),
+                "photo file does not exist; refusing to write an orphan edit sidecar".into(),
+            ));
+        }
         let stack = stack.clamped();
         let sidecar = Self::sidecar_path(&path);
         // No-clobber: a present-but-corrupt/oversized/symlinked

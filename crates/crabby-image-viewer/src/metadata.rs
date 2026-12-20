@@ -494,15 +494,19 @@ fn unique_value(values: Vec<String>) -> Option<String> {
 /// order), plain text is the fallback, and occurrences
 /// that disagree make the field ambiguous.
 fn field_value(xml: &str, tag: &str) -> Option<String> {
+    let inners = element_inners(xml, tag);
+    if inners.len() > 128 {
+        return None; // too many occurrences: ambiguous
+    }
     let mut values = Vec::new();
-    for inner in element_inners(xml, tag) {
+    for inner in inners {
         let entries = li_entries(inner);
         let value = entries
             .iter()
             .find(|(lang, _)| lang.as_deref() == Some("x-default"))
             .or_else(|| entries.first())
             .map(|(_, text)| text.clone())
-            .or_else(|| clean(&strip_tags(inner)));
+            .or_else(|| clean_markup(inner));
         if let Some(value) = value {
             values.push(value);
         }
@@ -517,28 +521,63 @@ fn field_value(xml: &str, tag: &str) -> Option<String> {
 /// Unterminated constructs drop the rest of the packet
 /// rather than leaking their contents as fields.
 fn normalize_xml(xml: &str) -> String {
+    // Single forward scan (the old two-find version was
+    // quadratic on comment/CDATA-dense packets: each
+    // iteration searched for the absent construct to EOF).
+    // CDATA becomes entity-escaped text; comments,
+    // processing instructions and declarations/doctype are
+    // removed — a field mentioned inside `<?pi ...?>` or a
+    // doctype internal subset is not a packet field.
+    // Unterminated constructs drop the rest of the packet
+    // rather than leaking their contents as fields.
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
     loop {
-        let cdata = rest.find("<![CDATA[");
-        let comment = rest.find("<!--");
-        let next = match (cdata, comment) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let Some(at) = next else {
+        let Some(at) = rest.find('<') else {
             out.push_str(rest);
             return out;
         };
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        if rest.starts_with("<![CDATA[") {
-            let body = &rest[9..];
-            let Some(end) = body.find("]]>") else {
-                return out;
+        let tail = &rest[at..];
+        let (terminator, is_cdata) = if tail.starts_with("<![CDATA[") {
+            ("]]>", true)
+        } else if tail.starts_with("<!--") {
+            ("-->", false)
+        } else if tail.starts_with("<?") {
+            ("?>", false)
+        } else if tail.starts_with("<!") {
+            // Declaration/doctype: an internal subset
+            // `[...]` may itself contain '>'.
+            let end = match (tail.find('['), tail.find('>')) {
+                (Some(open), Some(gt)) if open < gt => tail.find("]>").map(|e| e + 2),
+                (_, Some(gt)) => Some(gt + 1),
+                _ => None,
             };
+            out.push_str(&rest[..at]);
+            match end {
+                Some(end) => {
+                    rest = &tail[end..];
+                    continue;
+                }
+                None => return out,
+            }
+        } else {
+            out.push_str(&rest[..=at]);
+            rest = &rest[at + 1..];
+            continue;
+        };
+        out.push_str(&rest[..at]);
+        let body_start = if is_cdata {
+            9
+        } else if terminator == "-->" {
+            4
+        } else {
+            2
+        };
+        let body = &tail[body_start..];
+        let Some(end) = body.find(terminator) else {
+            return out;
+        };
+        if is_cdata {
             for c in body[..end].chars() {
                 match c {
                     '&' => out.push_str("&amp;"),
@@ -547,14 +586,8 @@ fn normalize_xml(xml: &str) -> String {
                     _ => out.push(c),
                 }
             }
-            rest = &body[end + 3..];
-        } else {
-            let body = &rest[4..];
-            let Some(end) = body.find("-->") else {
-                return out;
-            };
-            rest = &body[end + 3..];
         }
+        rest = &body[end + terminator.len()..];
     }
 }
 
@@ -593,6 +626,18 @@ fn clean(raw: &str) -> Option<String> {
     }
 }
 
+/// clean(strip_tags(..)) over a bounded prefix: fields cap
+/// at MAX_FIELD_CHARS, so stripping tags from a megabyte
+/// element body (repeatedly, for nested rdf:li opens
+/// sharing one close) was quadratic work for 512 chars.
+fn clean_markup(s: &str) -> Option<String> {
+    let mut cap = s.len().min(MAX_FIELD_CHARS * 32);
+    while cap > 0 && !s.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    clean(&strip_tags(&s[..cap]))
+}
+
 fn decode_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -602,7 +647,14 @@ fn decode_entities(s: &str) -> String {
         // Search only the entity window: find(';') over the whole
         // tail is quadratic on '&'-dense hostile packets with no
         // semicolons.
-        let window = &tail[..tail.len().min(11)];
+        // Window end must land on a char boundary: a
+        // multibyte char after '&' straddling byte 11
+        // panicked the slice.
+        let mut window_end = tail.len().min(11);
+        while window_end > 0 && !tail.is_char_boundary(window_end) {
+            window_end -= 1;
+        }
+        let window = &tail[..window_end];
         let Some(semi) = window.find(';') else {
             out.push('&');
             rest = &tail[1..];
@@ -637,9 +689,16 @@ fn decode_entities(s: &str) -> String {
 
 /// Inner XML of every `<tag ...>...</tag>` occurrence.
 fn element_inners<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    // Occurrence cap (+1 so callers can tell "too many"
+    // from "exactly at cap"): a packet of 50k duplicate
+    // title elements materialized 50k values to decide
+    // uniqueness.
     let mut out = Vec::new();
     let mut rest = xml;
-    while let Some((inner, after)) = element_inner_from(rest, tag) {
+    while out.len() <= 128 {
+        let Some((inner, after)) = element_inner_from(rest, tag) else {
+            break;
+        };
         out.push(inner);
         rest = after;
     }
@@ -682,7 +741,7 @@ fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(&'a str, &'a str)>
 fn element_texts(xml: &str, tag: &str) -> Vec<String> {
     element_inners(xml, tag)
         .into_iter()
-        .filter_map(|inner| clean(&strip_tags(inner)))
+        .filter_map(|inner| clean_markup(inner))
         .collect()
 }
 
@@ -734,7 +793,7 @@ fn li_entries(inner: &str) -> Vec<(Option<String>, String)> {
         let Some(end) = body.find("</rdf:li>") else {
             break;
         };
-        if let Some(text) = clean(&strip_tags(&body[..end])) {
+        if let Some(text) = clean_markup(&body[..end]) {
             out.push((lang, text));
         }
         rest = &body[end + 9..];
@@ -787,6 +846,13 @@ fn attr_values(xml: &str, name: &str) -> Vec<String> {
                     let body = &v[quote.len_utf8()..];
                     if let Some(end) = body.find(quote) {
                         if let Some(value) = clean(&body[..end]) {
+                            if out.len() > 128 {
+                                // Past the occurrence cap the
+                                // field is ambiguous, not
+                                // first-128-wins.
+                                out.push(String::new());
+                                return out;
+                            }
                             out.push(value);
                         }
                         rest = &body[end + quote.len_utf8()..];
@@ -1500,18 +1566,36 @@ fn xml_escape(text: &str) -> String {
     out
 }
 
-fn bounded_field(value: &Option<String>) -> Option<String> {
-    let v = value.as_deref()?.trim();
+fn bounded_field(value: Option<&str>, name: &str) -> Result<Option<String>, String> {
+    let Some(v) = value else {
+        return Ok(None);
+    };
+    let v = v.trim();
     if v.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(v.chars().take(MAX_FIELD_CHARS).collect())
+    // Never silently truncate/drop: a packet that claims
+    // the caller's metadata while carrying a shortened
+    // title or fewer keywords is a false-ready write.
+    if v.chars().count() > MAX_FIELD_CHARS {
+        return Err(format!("XMP embed: {name} exceeds {MAX_FIELD_CHARS} chars"));
+    }
+    if v.chars().any(|c| {
+        matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{FFFE}' | '\u{FFFF}')
+            || (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    }) {
+        return Err(format!(
+            "XMP embed: {name} contains control/bidi characters"
+        ));
+    }
+    Ok(Some(v.to_string()))
 }
 
 /// Serialize metadata as a standard XMP packet (the same shape
 /// [`parse_xmp`] and Lightroom/Bridge read). Fields are capped
-/// like the parser caps them; an out-of-range rating is a named
-/// error rather than a silently clamped lie.
+/// like the parser caps them; an out-of-range rating or an
+/// over-cap field is a named error rather than a silently
+/// clamped/truncated lie.
 pub fn build_xmp_packet(meta: &XmpMetadata) -> Result<String, String> {
     if let Some(rating) = meta.rating {
         if !(-1..=5).contains(&rating) {
@@ -1522,33 +1606,45 @@ pub fn build_xmp_packet(meta: &XmpMetadata) -> Result<String, String> {
     if let Some(rating) = meta.rating {
         attrs.push_str(&format!(" xmp:Rating=\"{rating}\""));
     }
-    if let Some(label) = bounded_field(&meta.label) {
+    if let Some(label) = bounded_field(meta.label.as_deref(), "label")? {
         attrs.push_str(&format!(" xmp:Label=\"{}\"", xml_escape(&label)));
     }
     let mut body = String::new();
-    let alt = |tag: &str, value: &Option<String>, body: &mut String| {
-        if let Some(v) = bounded_field(value) {
+    let mut alt = |tag: &str, value: &Option<String>, name: &str| -> Result<(), String> {
+        if let Some(v) = bounded_field(value.as_deref(), name)? {
             body.push_str(&format!(
                 "   <{tag}><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></{tag}>\n",
                 xml_escape(&v)
             ));
         }
+        Ok(())
     };
-    alt("dc:title", &meta.title, &mut body);
-    alt("dc:description", &meta.description, &mut body);
-    alt("dc:rights", &meta.rights, &mut body);
-    if let Some(creator) = bounded_field(&meta.creator) {
+    alt("dc:title", &meta.title, "title")?;
+    alt("dc:description", &meta.description, "description")?;
+    alt("dc:rights", &meta.rights, "rights")?;
+    if let Some(creator) = bounded_field(meta.creator.as_deref(), "creator")? {
         body.push_str(&format!(
             "   <dc:creator><rdf:Seq><rdf:li>{}</rdf:li></rdf:Seq></dc:creator>\n",
             xml_escape(&creator)
         ));
     }
-    let keywords: Vec<String> = meta
-        .keywords
-        .iter()
-        .filter_map(|k| bounded_field(&Some(k.clone())))
-        .take(MAX_KEYWORDS)
-        .collect();
+    if meta.keywords.len() > MAX_KEYWORDS {
+        return Err(format!(
+            "XMP embed: {} keywords exceeds {MAX_KEYWORDS}",
+            meta.keywords.len()
+        ));
+    }
+    let mut keywords: Vec<String> = Vec::new();
+    for keyword in &meta.keywords {
+        // By reference: cloning each keyword to check it
+        // copied unbounded caller strings.
+        if let Some(k) = bounded_field(Some(keyword.as_str()), "keyword")? {
+            if keywords.contains(&k) {
+                return Err(format!("XMP embed: duplicate keyword {k:?}"));
+            }
+            keywords.push(k);
+        }
+    }
     if !keywords.is_empty() {
         body.push_str("   <dc:subject><rdf:Bag>");
         for k in &keywords {
@@ -1556,7 +1652,7 @@ pub fn build_xmp_packet(meta: &XmpMetadata) -> Result<String, String> {
         }
         body.push_str("</rdf:Bag></dc:subject>\n");
     }
-    if let Some(date) = bounded_field(&meta.create_date) {
+    if let Some(date) = bounded_field(meta.create_date.as_deref(), "create_date")? {
         body.push_str(&format!(
             "   <xmp:CreateDate>{}</xmp:CreateDate>\n",
             xml_escape(&date)
@@ -1626,6 +1722,41 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
         let marker = *data.get(marker_at).ok_or("embed XMP: truncated JPEG")?;
         if marker == 0xD9 {
             seen_eoi = true;
+            if marker_at + 1 < data.len() {
+                // Appended data after EOI: old XMP APP1
+                // segments there are replaced (proof2
+                // contract), anything else was silently
+                // dropped while embed reported success.
+                let mut tail = marker_at + 1;
+                while tail < data.len() {
+                    if data.get(tail) != Some(&0xFF) {
+                        return Err("embed XMP: trailing data after JPEG EOI".into());
+                    }
+                    let mut m_at = tail + 1;
+                    while data.get(m_at) == Some(&0xFF) {
+                        m_at += 1;
+                    }
+                    let Some(&m) = data.get(m_at) else {
+                        return Err("embed XMP: trailing data after JPEG EOI".into());
+                    };
+                    let len_at = m_at + 1;
+                    let (Some(&hi), Some(&lo)) = (data.get(len_at), data.get(len_at + 1)) else {
+                        return Err("embed XMP: trailing data after JPEG EOI".into());
+                    };
+                    let seg_len = u16::from_be_bytes([hi, lo]) as usize;
+                    if seg_len < 2 {
+                        return Err("embed XMP: trailing data after JPEG EOI".into());
+                    }
+                    let Some(seg) = data.get(len_at + 2..len_at + seg_len) else {
+                        return Err("embed XMP: trailing data after JPEG EOI".into());
+                    };
+                    if m != 0xE1 || !(seg.starts_with(NS) || seg.starts_with(EXT_NS)) {
+                        return Err("embed XMP: trailing data after JPEG EOI".into());
+                    }
+                    replaced = true;
+                    tail = len_at + seg_len;
+                }
+            }
             if !inserted {
                 out.extend_from_slice(&app1);
                 inserted = true;
@@ -1775,6 +1906,9 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
         }
         pos = end;
         if kind == b"IEND" {
+            if pos < data.len() {
+                return Err("embed XMP: trailing data after PNG IEND".into());
+            }
             break;
         }
     }
@@ -1834,6 +1968,17 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
             chunks.extend_from_slice(&data[pos..end]);
         }
         pos = end;
+    }
+    if pos < end_limit {
+        // Partial trailing chunk inside the RIFF bounds
+        // was silently dropped.
+        return Err("embed XMP: WebP has a partial trailing chunk".into());
+    }
+    if end_limit < data.len() {
+        return Err("embed XMP: trailing data past WebP RIFF size".into());
+    }
+    if riff_len != 0 && 8usize.saturating_add(riff_len) > data.len() {
+        return Err("embed XMP: WebP RIFF size exceeds the file".into());
     }
     if !seen_image {
         return Err("embed XMP: WebP has no image chunk".into());

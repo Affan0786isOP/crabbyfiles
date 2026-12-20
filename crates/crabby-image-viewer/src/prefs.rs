@@ -166,7 +166,7 @@ impl ViewerPrefs {
             p.batch_scope.name(),
             p.contact_cols,
         ));
-        for line in &p.preserved {
+        for line in p.preserved.iter().take(256) {
             // Preserved lines are emitted verbatim, so a
             // line carrying a newline or a known key could
             // inject settings on reload; only single-line
@@ -257,7 +257,14 @@ impl ViewerPrefs {
                         p.contact_cols = n;
                     }
                 }
-                _ => p.preserved.push(line.to_string()),
+                _ => {
+                    // Cap preserved lines: unbounded unknown
+                    // keys made to_text() emit a file the
+                    // 64 KiB load rejects whole.
+                    if p.preserved.len() < 256 && line.len() <= 1024 {
+                        p.preserved.push(line.to_string());
+                    }
+                }
             }
         }
         p.clamped()

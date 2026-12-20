@@ -153,7 +153,13 @@ pub fn scan_gallery_capped(target: &Path) -> (Vec<PathBuf>, usize, bool) {
         return (paths, 0, truncated);
     }
     if target.is_file() {
-        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        // A bare filename's parent is "" (not None):
+        // read_dir("") fails and the gallery silently
+        // shrank to just the opened file.
+        let parent = target
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let (mut paths, mut truncated) = scan_dir_sorted(parent);
         let canon = target
             .canonicalize()

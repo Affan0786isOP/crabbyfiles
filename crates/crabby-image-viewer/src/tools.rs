@@ -653,7 +653,24 @@ pub fn scan_paths(paths: &[PathBuf], max_distance: u32) -> DuplicateScan {
     }
     let total = paths.len().min(MAX_TOOL_PHOTOS);
     let (mut bytes_seen, mut pixels_seen) = (0u64, 0u64);
+    // Same-inode aliases (hardlink/symlink to a photo
+    // already scanned) are one file, not a reclaimable
+    // copy: deleting the alias frees nothing.
+    let mut seen_files: std::collections::HashSet<(u64, u64)> = Default::default();
     for (index, path) in paths.iter().take(MAX_TOOL_PHOTOS).enumerate() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                if !seen_files.insert((meta.dev(), meta.ino())) {
+                    scan.failures.push(format!(
+                        "{}: same file as an earlier gallery entry (alias skipped)",
+                        path.display()
+                    ));
+                    continue;
+                }
+            }
+        }
         // Pre-check the aggregate byte budget from metadata so
         // an over-budget file is not even read; the pixel budget
         // is checked on the decoded facts (one photo of overshoot
