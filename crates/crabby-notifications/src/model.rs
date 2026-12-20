@@ -172,6 +172,11 @@ pub struct NewNotification {
     /// freedesktop `replaces_id`: update this live notification
     /// in place instead of stacking a new one.
     pub replaces_id: Option<u64>,
+    /// freedesktop `transient` hint: show live only. Never
+    /// written to the shared store and never kept in history
+    /// after close/suppression (senders use it for content
+    /// that must not linger, e.g. one-time codes).
+    pub transient: bool,
 }
 
 impl NewNotification {
@@ -193,7 +198,12 @@ impl NewNotification {
             expires_in_secs: None,
             source: Source::Local,
             replaces_id: None,
+            transient: false,
         }
+    }
+    pub fn transient(mut self, transient: bool) -> Self {
+        self.transient = transient;
+        self
     }
     pub fn urgency(mut self, u: Urgency) -> Self {
         self.urgency = u;
@@ -233,6 +243,9 @@ pub struct Notification {
     pub read: bool,
     pub snoozed_until_unix: Option<i64>,
     pub source: Source,
+    /// Live-only (freedesktop `transient`): excluded from the
+    /// persisted store and from history on close.
+    pub transient: bool,
 }
 
 impl Notification {
@@ -845,7 +858,8 @@ impl Center {
             // keep_history=false means closed is gone, including
             // suppressed: a blocked app must not retain bodies
             // in (or flood/evict) history it opted out of.
-            if !perm.keep_history {
+            // Transient likewise never enters history.
+            if !perm.keep_history || new.transient {
                 return Ok(PostOutcome {
                     id: None,
                     delivery,
@@ -895,6 +909,7 @@ impl Center {
                 existing.read = false;
                 existing.snoozed_until_unix = None;
                 existing.source = new.source;
+                existing.transient = new.transient;
                 return Ok(PostOutcome {
                     id: Some(rid),
                     delivery,
@@ -929,7 +944,7 @@ impl Center {
                 }
                 None => {
                     let why = "inbox is full of critical notifications".to_string();
-                    if perm.keep_history {
+                    if perm.keep_history && !new.transient {
                         let id = self.alloc_id();
                         self.push_history(HistoryEntry {
                             id,
@@ -970,6 +985,7 @@ impl Center {
                 read: false,
                 snoozed_until_unix: None,
                 source: new.source,
+                transient: new.transient,
             },
         );
         self.enforce_cap(now_unix);
@@ -1024,6 +1040,9 @@ impl Center {
     }
 
     fn record_closed(&mut self, n: Notification, now_unix: i64, reason: CloseReason) {
+        if n.transient {
+            return;
+        }
         let keep = self
             .permission(&n.app_id)
             .map(|p| p.keep_history)
@@ -1935,6 +1954,7 @@ mod tests {
             read: false,
             snoozed_until_unix: None,
             source: Source::Local,
+            transient: false,
         };
         let mut c = Center::default();
         c.max_items = usize::MAX; // public field cannot unbound us
@@ -1976,6 +1996,7 @@ mod tests {
             read: false,
             snoozed_until_unix: None,
             source: Source::Local,
+            transient: false,
         };
         assert_eq!(c.restore_items(vec![snap]), 1);
         let out = c.post(note("mail", "New"), NOW).unwrap();

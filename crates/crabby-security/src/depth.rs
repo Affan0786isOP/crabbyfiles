@@ -41,6 +41,26 @@ fn sshd_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+fn sshd_value_any<'a>(text: &'a str, keys: &[&str]) -> Option<&'a str> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (k, v) = match line.split_once(['=', ' ', '\t']) {
+            Some((k, v)) => (k, v.trim_start_matches(['=', ' ', '\t'])),
+            None => continue,
+        };
+        if k.eq_ignore_ascii_case("match") {
+            break;
+        }
+        if keys.iter().any(|key| k.eq_ignore_ascii_case(key)) {
+            return Some(v.split_whitespace().next().unwrap_or(""));
+        }
+    }
+    None
+}
+
 /// Judge an sshd_config's global section. `None` text = file not
 /// readable / not present; the caller decides which that was.
 pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
@@ -97,16 +117,21 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
     // Relevant directives must be syntactically single-valued:
     // `PasswordAuthentication no extra`, a bare first occurrence,
     // or duplicates make the effective config unverified.
-    let relevant = [
-        "PermitRootLogin",
-        "PasswordAuthentication",
-        "PermitEmptyPasswords",
-        "KbdInteractiveAuthentication",
-        "ChallengeResponseAuthentication",
-        "PubkeyAuthentication",
+    // Alias spellings form one group: KbdInteractive + its
+    // deprecated ChallengeResponse alias together are a
+    // duplicate, not two independent settings.
+    let relevant: &[&[&str]] = &[
+        &["PermitRootLogin"],
+        &["PasswordAuthentication"],
+        &["PermitEmptyPasswords"],
+        &[
+            "KbdInteractiveAuthentication",
+            "ChallengeResponseAuthentication",
+        ],
+        &["PubkeyAuthentication"],
     ];
     let mut malformed_relevant = false;
-    for key in relevant {
+    for keys in relevant {
         let mut seen = 0;
         for line in text.lines() {
             let line = line.trim();
@@ -114,7 +139,7 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
                 continue;
             }
             let Some((k, v)) = line.split_once(['=', ' ', '\t']) else {
-                if line.eq_ignore_ascii_case(key) {
+                if keys.iter().any(|key| line.eq_ignore_ascii_case(key)) {
                     malformed_relevant = true;
                 }
                 continue;
@@ -122,7 +147,7 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
             if k.eq_ignore_ascii_case("match") {
                 break;
             }
-            if k.eq_ignore_ascii_case(key) {
+            if keys.iter().any(|key| k.eq_ignore_ascii_case(key)) {
                 seen += 1;
                 if v.trim_start_matches(['=', ' ', '\t'])
                     .split_whitespace()
@@ -140,8 +165,17 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
     let root = sshd_value(text, "PermitRootLogin");
     let password = sshd_value(text, "PasswordAuthentication");
     let empty_pw = sshd_value(text, "PermitEmptyPasswords");
-    let kbd = sshd_value(text, "KbdInteractiveAuthentication")
-        .or_else(|| sshd_value(text, "ChallengeResponseAuthentication"));
+    // ChallengeResponseAuthentication is the deprecated alias
+    // of KbdInteractiveAuthentication, not a separate setting:
+    // whichever spelling appears first is the effective value,
+    // so an early alias `yes` is not undone by a later `no`.
+    let kbd = sshd_value_any(
+        text,
+        &[
+            "KbdInteractiveAuthentication",
+            "ChallengeResponseAuthentication",
+        ],
+    );
     let pubkey = sshd_value(text, "PubkeyAuthentication");
     let root_bad = matches!(root, Some(v) if v.eq_ignore_ascii_case("yes"));
     let empty_bad = matches!(empty_pw, Some(v) if v.eq_ignore_ascii_case("yes"));
@@ -269,6 +303,15 @@ pub fn check_from_ssh_key_perms(dir_mode: Option<u32>, private_keys: &[(String, 
     )
 }
 
+/// A login-deciding file in `~/.ssh` (`config`,
+/// `authorized_keys`, `known_hosts`) is loose when it is a
+/// symlink (its target's directory writability is not vouched
+/// for here), owned by someone else (they can rewrite it
+/// whatever the mode says), or group/other-writable.
+fn ssh_login_file_loose(is_symlink: bool, owner_matches: bool, mode: u32) -> bool {
+    is_symlink || !owner_matches || mode & 0o022 != 0
+}
+
 #[cfg(unix)]
 fn probe_ssh_keys() -> Check {
     use std::os::unix::fs::PermissionsExt;
@@ -324,19 +367,36 @@ fn probe_ssh_keys() -> Check {
                     return unknown("An entry in ~/.ssh could not be read, so SSH key permissions are not verified.");
                 };
                 let name = e.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".pub")
-                    || matches!(name.as_str(), "known_hosts" | "known_hosts.old")
-                {
+                if name.ends_with(".pub") {
                     continue;
                 }
-                // authorized_keys/config are not key material, but
-                // group/other WRITE access to them is login-equivalent
-                // (add a key / ProxyCommand), so they are judged by
-                // the same loose-permission rule.
-                if matches!(name.as_str(), "config" | "authorized_keys") {
-                    if let Ok(m) = e.metadata() {
-                        if m.is_file() && m.permissions().mode() & 0o022 != 0 {
-                            keys.push((name, m.permissions().mode() | 0o077));
+                // authorized_keys/config/known_hosts are not key
+                // material, but write access to them is
+                // login-equivalent (add a key / ProxyCommand /
+                // forged host key). Judge symlink and owner as
+                // well as mode: a symlinked or other-owned
+                // authorized_keys at mode 644 is still writable
+                // by whoever controls the target.
+                if matches!(
+                    name.as_str(),
+                    "config" | "authorized_keys" | "known_hosts" | "known_hosts.old"
+                ) {
+                    use std::os::unix::fs::MetadataExt;
+                    match std::fs::symlink_metadata(e.path()) {
+                        Ok(m) if m.is_file() || m.file_type().is_symlink() => {
+                            let home_uid = std::fs::metadata(&home).map(|h| h.uid()).ok();
+                            let loose = ssh_login_file_loose(
+                                m.file_type().is_symlink(),
+                                Some(m.uid()) == home_uid,
+                                m.permissions().mode(),
+                            );
+                            if loose {
+                                keys.push((name, m.permissions().mode() | 0o077));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            return unknown("A file in ~/.ssh could not be stat-ed, so SSH key permissions are not verified.");
                         }
                     }
                     continue;
@@ -345,7 +405,23 @@ fn probe_ssh_keys() -> Check {
                     Ok(m) if m.is_file() => {
                         use std::os::unix::fs::MetadataExt;
                         let home_uid = std::fs::metadata(&home).map(|h| h.uid()).ok();
-                        let mode = if Some(m.uid()) != home_uid {
+                        // A symlinked key is only as private as
+                        // its target's directory: a 600 target in
+                        // a group/world-writable (or other-owned)
+                        // directory can be swapped by others.
+                        let target_dir_loose = std::fs::symlink_metadata(e.path())
+                            .map(|lm| lm.file_type().is_symlink())
+                            .unwrap_or(false)
+                            && std::fs::canonicalize(e.path())
+                                .ok()
+                                .and_then(|target| target.parent().map(|p| p.to_path_buf()))
+                                .and_then(|parent| std::fs::metadata(parent).ok())
+                                .map(|pm| {
+                                    pm.permissions().mode() & 0o022 != 0
+                                        || !(pm.uid() == 0 || Some(pm.uid()) == home_uid)
+                                })
+                                .unwrap_or(true);
+                        let mode = if Some(m.uid()) != home_uid || target_dir_loose {
                             m.permissions().mode() | 0o077
                         } else {
                             m.permissions().mode()
@@ -399,11 +475,27 @@ pub fn check_from_sudoers(text: &str, evidence: &str) -> Check {
     let mut has_include = false;
     for line in &logical {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
             continue;
         }
-        if line.starts_with("@include") || line.starts_with("#include") {
-            has_include = true;
+        // Include directives first: the legacy spelling starts
+        // with '#', so checking comments first would swallow
+        // `#include`/`#includedir` and report Protected over
+        // grants that were never read.
+        let include_rest = line
+            .strip_prefix('#')
+            .or_else(|| line.strip_prefix('@'))
+            .and_then(|rest| {
+                rest.strip_prefix("includedir")
+                    .or_else(|| rest.strip_prefix("include"))
+            });
+        if let Some(rest) = include_rest {
+            if rest.is_empty() || rest.starts_with([' ', '\t']) {
+                has_include = true;
+                continue;
+            }
+        }
+        if line.starts_with('#') {
             continue;
         }
         // `Defaults !authenticate` (optionally scoped) is
@@ -860,6 +952,42 @@ impl PersistedState {
                 dir.display()
             ));
         }
+        // Never clobber state this writer did not load: if the
+        // on-disk generation fails verification, overwriting it
+        // would destroy exactly the evidence load refuses to
+        // reset; if its audit chain is not a prefix of ours,
+        // another writer saved since we loaded and this save
+        // would roll the audit (and grants/privacy) back.
+        // (No lock is held across load/save, so a writer racing
+        // this exact check can still interleave; that needs a
+        // lock file and is not claimed here.)
+        match Self::load(dir) {
+            Ok(existing) => {
+                let on_disk: Vec<&str> = existing
+                    .audit
+                    .entries()
+                    .iter()
+                    .map(|e| e.hash.as_str())
+                    .collect();
+                let ours: Vec<&str> = self
+                    .audit
+                    .entries()
+                    .iter()
+                    .map(|e| e.hash.as_str())
+                    .collect();
+                if ours.len() < on_disk.len() || ours[..on_disk.len()] != on_disk[..] {
+                    return Err(
+                        "security state on disk has audit entries this writer did not load; refusing to overwrite it (reload and retry)"
+                            .into(),
+                    );
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "existing security state failed verification ({e}); refusing to overwrite it"
+                ));
+            }
+        }
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         #[cfg(unix)]
@@ -1290,6 +1418,80 @@ mod hostile_tests {
             .collect();
         entries.push(("/tmp/evil".into(), Some(0o777)));
         assert_ne!(check_from_path_entries(&entries).status, Status::Protected);
+    }
+
+    #[test]
+    fn proof26_sshd_alias_first_wins_and_sudoers_hash_include() {
+        // ChallengeResponseAuthentication is the deprecated alias
+        // of KbdInteractiveAuthentication: first obtained wins, so
+        // an early `yes` is not undone by a later `no` under the
+        // modern name (and vice versa the pair is a duplicate).
+        for text in [
+            "ChallengeResponseAuthentication yes\nKbdInteractiveAuthentication no\nPasswordAuthentication no\nPermitEmptyPasswords no\nPubkeyAuthentication yes\nPermitRootLogin no\n",
+            "KbdInteractiveAuthentication no\nChallengeResponseAuthentication no\nPasswordAuthentication no\nPermitEmptyPasswords no\nPubkeyAuthentication yes\nPermitRootLogin no\n",
+        ] {
+            assert_ne!(
+                check_from_sshd_config(Some(text), "ev").status,
+                Status::Protected,
+                "{text}"
+            );
+        }
+        // Legacy sudoers include directives start with '#', which
+        // must not be swallowed as a comment.
+        for text in [
+            "#include /etc/sudoers.d/extra\nroot ALL=(ALL) ALL\n",
+            "#includedir /etc/sudoers.d\nroot ALL=(ALL) ALL\n",
+            "@include /etc/sudoers.d/extra\nroot ALL=(ALL) ALL\n",
+        ] {
+            assert_eq!(
+                check_from_sudoers(text, "ev").status,
+                Status::Unknown,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            check_from_sudoers("# NOPASSWD: was removed\nroot ALL=(ALL) ALL\n", "ev").status,
+            Status::Protected
+        );
+    }
+
+    #[test]
+    fn proof26_ssh_login_files_symlink_or_foreign_owner_loose() {
+        assert!(ssh_login_file_loose(true, true, 0o644));
+        assert!(ssh_login_file_loose(false, false, 0o600));
+        assert!(ssh_login_file_loose(false, true, 0o664));
+        assert!(!ssh_login_file_loose(false, true, 0o644));
+        assert!(!ssh_login_file_loose(false, true, 0o600));
+    }
+
+    #[test]
+    fn proof26_persisted_save_refuses_stale_or_corrupt_clobber() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof26-clobber-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut first = PersistedState::default();
+        first.audit.append_local("act", "t", "one");
+        first.save(&dir).unwrap();
+        let mut stale = PersistedState::load(&dir).unwrap();
+        let mut newer = PersistedState::load(&dir).unwrap();
+        newer.audit.append_local("act", "t", "two");
+        newer.save(&dir).unwrap();
+        // The stale writer must not roll the audit back to one
+        // entry (or resurrect the grants/privacy it loaded).
+        stale.privacy.set("agent-api", true).unwrap();
+        assert!(stale.save(&dir).is_err(), "stale save must refuse");
+        let loaded = PersistedState::load(&dir).unwrap();
+        assert_eq!(loaded.audit.entries().len(), 2);
+        assert!(!loaded.privacy.get("agent-api").unwrap().enabled);
+        // Nor may a fresh default state overwrite corrupt state
+        // that load would refuse: that destroys the evidence.
+        std::fs::write(dir.join("privacy.txt"), "not-a-setting\n").unwrap();
+        assert!(PersistedState::default().save(&dir).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("privacy.txt")).unwrap(),
+            "not-a-setting\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

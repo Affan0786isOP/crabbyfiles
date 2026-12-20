@@ -222,7 +222,15 @@ pub fn serialize(center: &Center) -> String {
     // The store format itself is capped (deserialize enforces
     // the same counts): serializing a hand-grown center must
     // not produce a file `load` would then refuse.
-    for n in center.items().iter().take(DEFAULT_MAX_ITEMS) {
+    // Transient items are live-only: never written to the
+    // shared store, so a merge/save cannot resurrect content
+    // the sender asked not to persist.
+    for n in center
+        .items()
+        .iter()
+        .filter(|n| !n.transient)
+        .take(DEFAULT_MAX_ITEMS)
+    {
         let actions = n
             .actions
             .iter()
@@ -428,6 +436,8 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         read,
                         snoozed_until_unix: parse_ts(f[13]),
                         source,
+                        // Stored items are by definition not transient.
+                        transient: false,
                     });
                 }
             }
@@ -1779,6 +1789,7 @@ mod tests {
             read,
             snoozed_until_unix: snoozed,
             source: Source::Local,
+            transient: false,
         };
         let center = |n: Notification| {
             let mut c = Center::default();
