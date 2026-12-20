@@ -344,7 +344,9 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
     let mut codes: Vec<(i32, usize)> = exit_counts.into_iter().collect();
     codes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     if codes.len() > MAX_EXIT_CODES {
-        report.other_exit_codes = codes[MAX_EXIT_CODES..].iter().map(|(_, n)| n).sum();
+        report.other_exit_codes = codes[MAX_EXIT_CODES..]
+            .iter()
+            .fold(0usize, |a, (_, n)| a.saturating_add(*n));
         codes.truncate(MAX_EXIT_CODES);
     }
     report.exit_codes = codes;
@@ -352,7 +354,7 @@ pub fn analyse_with(blocks: &[BlockRecord], slow_ms: u64) -> CommandReport {
     if !durations.is_empty() {
         durations.sort_unstable();
         let count = durations.len();
-        let total: u64 = durations.iter().sum();
+        let total: u64 = durations.iter().fold(0u64, |a, &d| a.saturating_add(d));
         let quantile = |permille: usize| -> u64 {
             // Nearest-rank, clamped into range.
             let rank = (permille * count).div_ceil(1000).max(1).min(count);
