@@ -629,8 +629,14 @@ impl VaultForm {
             VaultFormField::Username => (&mut self.username, MAX_USERNAME_BYTES),
             VaultFormField::Secret => (&mut self.secret, MAX_SECRET_BYTES),
         };
+        // Canonical crate set, not a local hand-list: the vault
+        // entry validator refuses the full invisible/format set
+        // (incl. U+13430..=U+1343F, U+FDD0..=U+FDEF,
+        // U+FFF0..=U+FFF8 and plane noncharacters), so the form
+        // must refuse the same chars at typing time instead of
+        // accepting a title/username submit then rejects.
         if matches!(self.focus, VaultFormField::Title | VaultFormField::Username)
-            && matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{feff}')
+            && crate::is_invisible_format_char(c)
         {
             return false;
         }
@@ -2433,5 +2439,45 @@ mod tests {
         );
         assert!(form.vault_lock.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof111_tests {
+    use super::*;
+
+    const EXTRA: [char; 10] = [
+        '\u{13430}',
+        '\u{1343f}',
+        '\u{fdd0}',
+        '\u{fdef}',
+        '\u{fff0}',
+        '\u{fff8}',
+        '\u{fffe}',
+        '\u{ffff}',
+        '\u{1fffe}',
+        '\u{10ffff}',
+    ];
+
+    #[test]
+    fn proof111_title_refuses_canonical_extra_format_set() {
+        let mut form = VaultForm::new(VaultFormMode::Unlock);
+        form.focus = VaultFormField::Title;
+        for c in EXTRA {
+            assert!(!form.type_char(c), "title accepted {c:?}");
+        }
+        assert_eq!(form.title(), "");
+        assert!(form.type_char('B'));
+    }
+
+    #[test]
+    fn proof111_username_refuses_canonical_extra_format_set() {
+        let mut form = VaultForm::new(VaultFormMode::Unlock);
+        form.focus = VaultFormField::Username;
+        for c in EXTRA {
+            assert!(!form.type_char(c), "username accepted {c:?}");
+        }
+        assert_eq!(form.username(), "");
+        assert!(form.type_char('a'));
     }
 }
