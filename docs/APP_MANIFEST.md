@@ -22,13 +22,15 @@ python3 tools/app-manifest/app_manifest.py generate files
 `check` is validate + roster pin + drift gate + claims audit +
 README table; `check-generated` is the same minus the README table.
 The seeded suite (`tools/app-manifest/test_app_manifest.py`, also
-`app_manifest.py test`) is **not yet wired** into
-`.github/workflows/packaging.yml` (which runs only
-`app_manifest.py check`) or `packaging/test-packaging.py` (which has
-its own older app-manifest subset): adding
-`python3 tools/app-manifest/test_app_manifest.py` to both is owed
-release-lane wiring, recorded here precisely so the suite does not
-rot unwired a second time.
+`app_manifest.py test`) is wired into both
+`.github/workflows/packaging.yml` (same step as
+`app_manifest.py check`) and `packaging/test-packaging.py` (proof19;
+it previously ran nowhere and could rot unwired). Both wirings pin
+a test-count floor (53) and a skip-free OK, because an emptied or
+all-skipped suite still exits 0 under unittest — rc0 alone would be
+false-green. `test-packaging.py` additionally pins every
+packaging.yml checker step as an exact uncommented `run:` command,
+so commenting a step out or suffixing `|| true` fails the pin.
 
 `generate <slug>` writes `apps/<slug>/generated/website-page.json` and
 `listing-metadata.json`. Generated output is never hand-edited; change
@@ -254,7 +256,7 @@ owed before the pipeline is called done:
   the signing/store-identity decision, as with Files today.
 - Owner fill-ins in each `[owner] todo` and `[listing]
   long_description_status` (archive, files, media, office).
-- Wiring `tools/app-manifest/test_app_manifest.py` into
-  `.github/workflows/packaging.yml` and `packaging/test-packaging.py`
-  (release lane; until then `app_manifest.py test` is the entry and
-  `check` alone does not run the seeded suite).
+- ~~Wiring `tools/app-manifest/test_app_manifest.py` into
+  `.github/workflows/packaging.yml` and `packaging/test-packaging.py`~~
+  done proof19, with test-count/skip floors; `check` alone still
+  does not run the seeded suite.

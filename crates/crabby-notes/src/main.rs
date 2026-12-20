@@ -54,17 +54,16 @@ use std::time::{Duration, Instant};
 
 use crabby_notes::markdown::Block;
 use crabby_notes::{
-    audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
-    export_all_markdown_with_attachments, export_note_markdown_to_new_file,
-    apply_tag_merge, checklist_rollup, export_enex,
-    export_notebook_markdown_with_attachments, hub_notes, import_enex_to_dir,
-    import_markdown_dir_with_attachments, link_summary, MAX_ENEX_BYTES, load_or_create_store,
-    load_sync_state, note_health, now_unix, orphan_notes, outgoing_links, parse_markdown,
-    tag_merge_suggestions,
-    related_notes, relative_date, rename_note, restore_revision_rewriting_links,
-    rewrite_inbound_links, save_store, save_sync_state, slugify, sync_with_folder, tr_chrome,
-    ChromeKey, EditorBuffer, Id, Locale, NoteTemplate, ReminderFreq, ReminderRepeat, ReminderState,
-    Resolution, SearchIndex, SortOrder, Span, Store, View,
+    apply_tag_merge, audit_attachments, backlinks, broken_links, checklist_rollup,
+    cooccurring_tags, demo_store, encode_png_argb, export_all_markdown_with_attachments,
+    export_enex, export_note_markdown_to_new_file, export_notebook_markdown_with_attachments,
+    hub_notes, import_enex_to_dir, import_markdown_dir_with_attachments, link_summary,
+    load_or_create_store, load_sync_state, note_health, now_unix, orphan_notes, outgoing_links,
+    parse_markdown, related_notes, relative_date, rename_note, restore_revision_rewriting_links,
+    rewrite_inbound_links, save_store, save_sync_state, slugify, sync_with_folder,
+    tag_merge_suggestions, tr_chrome, ChromeKey, EditorBuffer, Id, Locale, NoteTemplate,
+    ReminderFreq, ReminderRepeat, ReminderState, Resolution, SearchIndex, SortOrder, Span, Store,
+    View, MAX_ENEX_BYTES,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -769,7 +768,10 @@ fn editor_action_rect(i: usize, editor: Rect) -> Rect {
 fn read_enex_file(path: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if meta.len() > MAX_ENEX_BYTES as u64 {
-        return Err(format!("{} exceeds the {MAX_ENEX_BYTES}-byte ENEX cap", path.display()));
+        return Err(format!(
+            "{} exceeds the {MAX_ENEX_BYTES}-byte ENEX cap",
+            path.display()
+        ));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 ENEX text", path.display()))
@@ -1633,8 +1635,7 @@ impl App {
             _ if id.starts_with("tagmerge:") => {
                 let rest = &id["tagmerge:".len()..];
                 if let Some((from, to)) = rest.split_once('>') {
-                    if self.health_merge_armed.as_ref()
-                        == Some(&(from.to_string(), to.to_string()))
+                    if self.health_merge_armed.as_ref() == Some(&(from.to_string(), to.to_string()))
                     {
                         self.health_merge_armed = None;
                         match apply_tag_merge(&mut self.store, from, to) {
@@ -1649,8 +1650,7 @@ impl App {
                             Err(e) => self.status = e,
                         }
                     } else {
-                        self.health_merge_armed =
-                            Some((from.to_string(), to.to_string()));
+                        self.health_merge_armed = Some((from.to_string(), to.to_string()));
                         self.status = format!(
                             "Merge #{from} into #{to}? Click the same suggestion again to confirm."
                         );
@@ -5272,12 +5272,28 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
             // confirm), hub notes, checklist/reminder rollup.
             let now = now_unix();
             let health = note_health(&app.store, now);
-            panel_heading(text, p, x, y, &format!("Health score {}/100", health.score()), pal);
+            panel_heading(
+                text,
+                p,
+                x,
+                y,
+                &format!("Health score {}/100", health.score()),
+                pal,
+            );
             y += 20.0;
             for line in [
-                format!("{} live, {} orphan, {} broken target(s)", health.live_notes, health.orphan_notes, health.broken_link_targets),
-                format!("{} duplicate group(s), {} stale, {} untagged", health.duplicate_title_groups, health.stale_notes, health.untagged_notes),
-                format!("{} empty, {} unfiled", health.empty_notes, health.unfiled_notes),
+                format!(
+                    "{} live, {} orphan, {} broken target(s)",
+                    health.live_notes, health.orphan_notes, health.broken_link_targets
+                ),
+                format!(
+                    "{} duplicate group(s), {} stale, {} untagged",
+                    health.duplicate_title_groups, health.stale_notes, health.untagged_notes
+                ),
+                format!(
+                    "{} empty, {} unfiled",
+                    health.empty_notes, health.unfiled_notes
+                ),
             ] {
                 text.draw(p, &text.fit(&line, 11.5, inner_w), x, y, 11.5, pal.muted);
                 y += 16.0;
@@ -5312,7 +5328,10 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     p,
                     Rect::new(x, y, inner_w, 34.0),
                     &if armed {
-                        format!("Confirm merge #{} into #{}", suggestion.from_tag, suggestion.to_tag)
+                        format!(
+                            "Confirm merge #{} into #{}",
+                            suggestion.from_tag, suggestion.to_tag
+                        )
                     } else {
                         suggestion.summary()
                     },
@@ -6815,7 +6834,8 @@ mod gui_wiring_tests {
         let before = app.store.notes.len();
         app.panel_action("import-dir");
         assert!(
-            app.status.starts_with("Imported 1 notes and 0 attachment files"),
+            app.status
+                .starts_with("Imported 1 notes and 0 attachment files"),
             "{}",
             app.status
         );
@@ -6831,7 +6851,11 @@ mod gui_wiring_tests {
         )
         .unwrap();
         app.panel_action("import-dir");
-        assert!(app.status.starts_with("ENEX import failed"), "{}", app.status);
+        assert!(
+            app.status.starts_with("ENEX import failed"),
+            "{}",
+            app.status
+        );
         assert_eq!(app.store.notes.len(), before + 1);
         // Export: new file beside the store, never overwritten.
         app.panel_action("export-enex");

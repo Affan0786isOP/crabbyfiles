@@ -5418,6 +5418,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn image_dest_symlinked_parent_and_dangling_dest_refused() {
         let dir = fixture_dir("image-dest-guard");

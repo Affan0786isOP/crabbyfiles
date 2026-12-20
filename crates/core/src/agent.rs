@@ -4480,9 +4480,9 @@ impl Agent {
         let mut excluded_entries = 0usize;
         let mut truncated = false;
         let walk = |base: &PathBuf,
-                        visited: &mut usize,
-                        excluded: &mut usize,
-                        truncated: &mut bool|
+                    visited: &mut usize,
+                    excluded: &mut usize,
+                    truncated: &mut bool|
          -> Vec<(
             PathBuf,
             PathBuf,

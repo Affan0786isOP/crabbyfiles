@@ -18,7 +18,7 @@
 //! sidecars. Streaming paths (WAV) are not capped here.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::path::Path;
 
 /// Whole-file cap for audio decoded from an in-memory image
@@ -67,7 +67,31 @@ pub fn regular_file_len(path: &Path) -> io::Result<u64> {
 /// opened handle in case the path was swapped in between.
 pub fn open_regular_file(path: &Path) -> io::Result<File> {
     regular_file_len(path)?;
-    let file = File::open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // O_NONBLOCK closes the metadata/open race on Unix (same
+    // guard as crabby-pdf's capped read): if the path was
+    // swapped for a FIFO after the metadata check, the open
+    // returns instead of blocking until a writer appears,
+    // and the fstat below refuses it. Harmless for regular
+    // files, which never block on read.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(0o4000);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(0x0004);
+    }
+    let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(not_regular(path));
     }
@@ -83,11 +107,19 @@ pub fn read_open_file_capped(file: &mut File, path: &Path, cap: u64) -> io::Resu
     if !meta.is_file() {
         return Err(not_regular(path));
     }
-    if meta.len() > cap {
-        return Err(too_large(path, meta.len(), cap));
+    // The cap applies to the bytes this call would read
+    // (from the current position), not the whole file: a
+    // caller that seeked near the end of a large file is
+    // not refused for bytes it never asked for.
+    let pos = file.stream_position()?;
+    let remaining = meta.len().saturating_sub(pos);
+    if remaining > cap {
+        return Err(too_large(path, remaining, cap));
     }
     let mut buf = Vec::new();
-    file.take(cap + 1).read_to_end(&mut buf)?;
+    // saturating: cap == u64::MAX must not overflow (panic
+    // in debug, take(0) false-empty in release).
+    file.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
         return Err(too_large(path, buf.len() as u64, cap));
     }
@@ -168,5 +200,37 @@ mod tests {
             assert_eq!(read_file_capped(&link, 1024).unwrap(), b"data");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+
+    fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "crabby-media-bounded-proof19-{}-{name}",
+            std::process::id()
+        ));
+        let mut f = File::create(&path).unwrap();
+        f.write_all(bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn proof19_cap_u64_max_does_not_overflow() {
+        let path = temp_file("maxcap", b"hello");
+        assert_eq!(read_file_capped(&path, u64::MAX).unwrap(), b"hello");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn proof19_open_file_cap_applies_to_remaining_bytes() {
+        let path = temp_file("seeked", b"0123456789");
+        let mut f = open_regular_file(&path).unwrap();
+        f.seek(SeekFrom::Start(8)).unwrap();
+        assert_eq!(read_open_file_capped(&mut f, &path, 2).unwrap(), b"89");
+        let _ = std::fs::remove_file(path);
     }
 }

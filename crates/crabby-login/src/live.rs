@@ -15,21 +15,33 @@
 //!   argv commands; keyboard changes apply via `setxkbmap` and
 //!   are read back. Demo mode stays model-only (the binary
 //!   enforces that; nothing here is called from demo).
+//! - greetd, logind/D-Bus, the accessibility launchers and
+//!   `setxkbmap` are Unix-only. On non-Unix targets the pure
+//!   parsers/models still compile, but the live entry points
+//!   (`GreetdSession::connect_env`, `logind_power`,
+//!   `A11yLauncher::set`, `apply_keyboard`) return an honest
+//!   unavailable error and never fake success.
 
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::time::Duration;
 
 use crabby_auth::greetd::{
     AuthAnswer, AuthMessageKind, ConversationEvent, ConversationState, GreetdClient, SecretAnswer,
 };
+#[cfg(unix)]
 use platform::dbus::Value;
+#[cfg(unix)]
 use platform::dbus_client::{parse_bus_addresses, Connection};
 
 use crate::model::{PowerAction, SecureEntry, SessionKind};
 use crate::shell::sanitize_display_text;
 
+#[cfg(unix)]
 const DBUS_TIMEOUT: Duration = Duration::from_millis(5000);
 
 fn clean_error(e: &dyn std::fmt::Display) -> String {
@@ -301,6 +313,47 @@ fn step_from(event: ConversationEvent) -> GreetdStep {
     }
 }
 
+/// Stream a live greetd conversation runs over: a Unix socket
+/// on Unix. On non-Unix there is no greetd socket, so this is
+/// a stub stream whose I/O always errors; `connect_env`
+/// refuses before one is ever handed out, and no conversation
+/// over it can fake success.
+#[cfg(unix)]
+pub type GreetdStream = std::os::unix::net::UnixStream;
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct UnavailableGreetdStream;
+
+#[cfg(not(unix))]
+impl Read for UnavailableGreetdStream {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "greetd is unavailable on this platform (Unix only)",
+        ))
+    }
+}
+
+#[cfg(not(unix))]
+impl Write for UnavailableGreetdStream {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "greetd is unavailable on this platform (Unix only)",
+        ))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "greetd is unavailable on this platform (Unix only)",
+        ))
+    }
+}
+
+#[cfg(not(unix))]
+pub type GreetdStream = UnavailableGreetdStream;
+
 /// One greetd conversation. Generic over the stream so tests can
 /// drive it against a fixture greetd over a socketpair.
 pub struct GreetdSession<S: Read + Write> {
@@ -373,18 +426,30 @@ impl<S: Read + Write> GreetdSession<S> {
     }
 }
 
-impl GreetdSession<std::os::unix::net::UnixStream> {
+impl GreetdSession<GreetdStream> {
     /// Connect to `$GREETD_SOCK` (validated by the transport:
     /// absolute path, real non-world-writable socket, sane owner).
+    /// On non-Unix there is no greetd socket: always an honest
+    /// unavailable error, never a fake session.
+    #[cfg(unix)]
     pub fn connect_env() -> Result<Self, String> {
         GreetdClient::connect_env()
             .map(|client| Self { client })
             .map_err(|e| clean_error(&e))
     }
+
+    #[cfg(not(unix))]
+    pub fn connect_env() -> Result<Self, String> {
+        Err("greetd is unavailable on this platform (Unix only); no session was started".into())
+    }
 }
 
 // ---------- logind power (greetd mode only) ----------
 
+/// System-bus connection for logind. Unix-only: the D-Bus
+/// client transport is a Unix socket, so there is no
+/// non-Unix counterpart type to return.
+#[cfg(unix)]
 pub fn system_bus() -> Result<Connection, String> {
     // Fixed address: honoring DBUS_SYSTEM_BUS_ADDRESS would let
     // the greeter environment point logind power calls at a
@@ -396,7 +461,17 @@ pub fn system_bus() -> Result<Connection, String> {
 
 /// Ask logind to power off / reboot / suspend with
 /// `interactive=false` (no polkit prompt from the greeter; a
-/// refusal is reported honestly).
+/// refusal is reported honestly). On non-Unix there is no
+/// logind: always an unavailable error, nothing executed.
+#[cfg(not(unix))]
+pub fn logind_power(action: PowerAction) -> Result<String, String> {
+    Err(format!(
+        "logind {} is unavailable on this platform (Unix only); nothing was executed",
+        action.label().to_lowercase()
+    ))
+}
+
+#[cfg(unix)]
 pub fn logind_power(action: PowerAction) -> Result<String, String> {
     let mut conn = system_bus()?;
     conn.call_timeout(
@@ -470,6 +545,7 @@ impl A11yLauncher {
         Self::default()
     }
 
+    #[cfg(unix)]
     fn spawn_checked(program: &str, args: &[&str]) -> Result<Child, String> {
         let mut child = Command::new(program)
             .args(args)
@@ -489,6 +565,7 @@ impl A11yLauncher {
         }
     }
 
+    #[cfg(unix)]
     fn stop(slot: &mut Option<Child>, label: &str) -> String {
         match slot.take() {
             Some(mut child) => {
@@ -500,7 +577,19 @@ impl A11yLauncher {
         }
     }
 
-    /// Apply one toggle. Returns an honest status line.
+    /// Apply one toggle. Returns an honest status line. The
+    /// allowlisted tools are Unix programs, so on non-Unix
+    /// this always returns an unavailable error and launches
+    /// or stops nothing.
+    #[cfg(not(unix))]
+    pub fn set(&mut self, _tool: A11yTool, on: bool) -> Result<String, String> {
+        Err(format!(
+            "accessibility tools are unavailable on this platform (Unix only); nothing was {}",
+            if on { "launched" } else { "stopped" }
+        ))
+    }
+
+    #[cfg(unix)]
     pub fn set(&mut self, tool: A11yTool, on: bool) -> Result<String, String> {
         match tool {
             A11yTool::ScreenReader => {
@@ -605,7 +694,19 @@ pub fn parse_xkb_query(output: &str) -> Option<String> {
 
 /// Apply a keyboard layout now (explicit user change, live mode
 /// only) and read it back. Honest failure when `setxkbmap` is
-/// missing or refuses (e.g. a pure Wayland session).
+/// missing or refuses (e.g. a pure Wayland session). On
+/// non-Unix there is no `setxkbmap`: unavailable error, and
+/// the layout is not applied.
+#[cfg(not(unix))]
+pub fn apply_keyboard(code: &str) -> Result<String, String> {
+    let _args =
+        xkb_args(code).ok_or_else(|| format!("no setxkbmap mapping for keyboard {code}"))?;
+    Err(format!(
+        "keyboard layout via setxkbmap is unavailable on this platform (Unix only); layout {code} was not applied"
+    ))
+}
+
+#[cfg(unix)]
 pub fn apply_keyboard(code: &str) -> Result<String, String> {
     let args = xkb_args(code).ok_or_else(|| format!("no setxkbmap mapping for keyboard {code}"))?;
     let output = Command::new("/usr/bin/setxkbmap")
@@ -641,6 +742,7 @@ pub fn apply_keyboard(code: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::model::CredentialKind;
 
     #[test]
@@ -695,6 +797,7 @@ mod tests {
         assert_eq!(resolved[0], prog.to_string_lossy());
         assert_eq!(resolved[1], "--flag");
         // Absolute stays; relative paths and missing programs refuse.
+        #[cfg(unix)]
         assert!(resolve_program_in(&["/bin/true".into()], &[&dir]).is_ok());
         assert!(resolve_program_in(&["bin/true".into()], &[&dir]).is_err());
         assert!(resolve_program_in(&["no-such-prog-xyz".into()], &[&dir]).is_err());
@@ -879,6 +982,21 @@ mod tests {
         assert!(parse_exec_argv("/usr/bin/env FOO=bar crabby-shell").is_err());
         assert!(parse_exec_argv("crabby-shell --name \u{202e}evil").is_err());
         assert!(parse_exec_argv("crabby-shell").is_ok());
+    }
+
+    /// Non-Unix live entry points refuse honestly instead of
+    /// faking a greetd session, a logind action, a launched
+    /// accessibility tool or an applied keyboard layout.
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_live_stubs_refuse() {
+        assert!(GreetdSession::connect_env().is_err());
+        assert!(logind_power(PowerAction::ShutDown).is_err());
+        assert!(apply_keyboard("us").is_err());
+        assert!(A11yLauncher::new()
+            .set(A11yTool::ScreenReader, true)
+            .is_err());
+        assert!(A11yLauncher::new().set(A11yTool::Magnifier, false).is_err());
     }
 
     #[test]

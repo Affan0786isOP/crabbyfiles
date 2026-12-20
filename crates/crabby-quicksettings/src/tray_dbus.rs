@@ -31,7 +31,10 @@
 
 use std::time::Duration;
 
-use platform::dbus::{Message, MessageType, Value};
+use platform::dbus::Value;
+#[cfg(unix)]
+use platform::dbus::{Message, MessageType};
+#[cfg(unix)]
 use platform::dbus_client::{session_bus_addresses, Connection};
 
 use crate::tray::{
@@ -39,12 +42,17 @@ use crate::tray::{
     MAX_MENU_ITEMS, MENU_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
 };
 
+#[cfg(unix)]
 const PROPS: &str = "org.freedesktop.DBus.Properties";
+#[cfg(unix)]
 const DBUS: &str = "org.freedesktop.DBus";
+#[cfg(unix)]
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
+#[cfg(unix)]
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Registered-item strings / property dicts from a hostile app
 /// or watcher are capped before any allocation-heavy work.
+#[cfg(unix)]
 const MAX_REGISTERED: usize = 512;
 const MAX_PROPS: usize = 128;
 const MAX_MENU_DEPTH: u8 = 6;
@@ -419,6 +427,7 @@ pub fn menu_click_allowed(item: &TrayItem, entry_id: i32) -> bool {
             .any(|e| e.id == entry_id && e.clickable())
 }
 
+#[cfg(unix)]
 pub struct SniTransport {
     conn: Connection,
     pub role: TrayRole,
@@ -428,6 +437,7 @@ pub struct SniTransport {
     pub last_event: String,
 }
 
+#[cfg(unix)]
 impl SniTransport {
     /// Connect to the session bus and take the watcher or host
     /// role. Errors are returned verbatim for the status line;
@@ -953,6 +963,47 @@ impl SniTransport {
     }
 }
 
+/// Non-Unix stub: D-Bus session transport is Unix-only, so
+/// connect refuses honestly and the tray stays empty/demo.
+#[cfg(not(unix))]
+pub struct SniTransport {
+    pub role: TrayRole,
+    pub registry: TrayRegistry,
+    pub last_event: String,
+}
+
+#[cfg(not(unix))]
+impl SniTransport {
+    pub fn connect() -> Result<SniTransport, String> {
+        Err("StatusNotifierItem D-Bus tray requires Unix".into())
+    }
+    pub fn fetch_item(&mut self, _service: &str, _path: &str) {}
+    pub fn poll(&mut self, _timeout: Duration) -> bool {
+        false
+    }
+    pub fn activate(&mut self, _item: &TrayItem, _x: i32, _y: i32) -> Result<(), String> {
+        Err("StatusNotifierItem D-Bus tray requires Unix".into())
+    }
+    pub fn secondary_activate(&mut self, _item: &TrayItem, _x: i32, _y: i32) -> Result<(), String> {
+        Err("StatusNotifierItem D-Bus tray requires Unix".into())
+    }
+    pub fn context_menu(&mut self, _item: &TrayItem, _x: i32, _y: i32) -> Result<(), String> {
+        Err("StatusNotifierItem D-Bus tray requires Unix".into())
+    }
+    pub fn scroll(
+        &mut self,
+        _item: &TrayItem,
+        _delta: i32,
+        _horizontal: bool,
+    ) -> Result<(), String> {
+        Err("StatusNotifierItem D-Bus tray requires Unix".into())
+    }
+    pub fn menu_click(&mut self, _item: &TrayItem, _entry_id: i32) -> Result<(), String> {
+        Err("StatusNotifierItem D-Bus tray requires Unix".into())
+    }
+}
+
+#[cfg(unix)]
 const WATCHER_INTROSPECT: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node><interface name="org.kde.StatusNotifierWatcher">
 <method name="RegisterStatusNotifierItem"><arg name="service" type="s" direction="in"/></method>

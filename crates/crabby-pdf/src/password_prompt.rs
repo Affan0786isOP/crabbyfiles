@@ -127,14 +127,18 @@ impl<A> PasswordPrompt<A> {
     /// newlines from a paste) are dropped, so Enter/Tab can
     /// never sneak into the password; length is capped.
     pub fn push_str(&mut self, text: &str) {
+        // Count once: recounting per pushed char made a
+        // large paste quadratic in the cap.
+        let mut count = self.char_count();
         for ch in text.chars() {
             if ch.is_control() {
                 continue;
             }
-            if self.char_count() >= MAX_PASSWORD_CHARS {
+            if count >= MAX_PASSWORD_CHARS {
                 break;
             }
             self.input.push(ch);
+            count += 1;
         }
     }
 
@@ -177,7 +181,7 @@ impl<A> PasswordPrompt<A> {
     /// attempt count for status text.
     pub fn reject(&mut self, message: impl Into<String>) -> u32 {
         self.scrub_input();
-        self.attempts += 1;
+        self.attempts = self.attempts.saturating_add(1);
         self.error = Some(message.into());
         self.attempts
     }

@@ -5301,10 +5301,20 @@ table ip6 filter {
 ";
         let snap = parse_nft_ruleset(text);
         assert!(snap.status.available, "{:?}", snap.status);
-        assert_eq!(snap.status.enabled, Some(true), "{:?} {:?}", snap.status, snap.warnings);
+        assert_eq!(
+            snap.status.enabled,
+            Some(true),
+            "{:?} {:?}",
+            snap.status,
+            snap.warnings
+        );
         assert_eq!(snap.status.default_inbound, Some(Action::Block));
         assert!(snap.rules.iter().any(|r| r.ports == Some((22, 22))));
         // The custom-chain warning is present but no partial verdict.
-        assert!(snap.warnings.iter().any(|w| w.contains("custom chain")), "{:?}", snap.warnings);
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("custom chain")),
+            "{:?}",
+            snap.warnings
+        );
     }
 }

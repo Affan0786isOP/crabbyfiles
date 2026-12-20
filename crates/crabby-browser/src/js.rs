@@ -122,19 +122,17 @@ use crate::css_anim::{AnimationDirection, FillMode, TimingFunction};
 use crate::engine::{
     collapse_ws, document_cookie, element_referrer_policy, escape_html, fetch_api,
     fetch_subresource_with_referrer, fetch_worker_script, hsts_upgraded_url, parse_html,
-    resolve_url,
-    set_document_cookie, set_fetch_interceptor,
-    status_text_for, CredentialsMode, Document, Element, HttpRequest, InterceptedResponse, Node,
-    RedirectMode, Selector,
+    resolve_url, set_document_cookie, set_fetch_interceptor, status_text_for, CredentialsMode,
+    Document, Element, HttpRequest, InterceptedResponse, Node, RedirectMode, Selector,
 };
-use crate::transport_security::{nosniff_block, NosniffKind, ReferrerPolicy};
-use crate::web_security::ResourceKind;
 use crate::message_clone::{CloneData, CloneGraph, CloneNode};
 use crate::service_worker as sw;
+use crate::transport_security::{nosniff_block, NosniffKind, ReferrerPolicy};
 use crate::web_anim::{
     Composite, EffectTiming, IterationComposite, KeyframeEffectModel, PlayState, RawKeyframe,
     SharedEffect, WebAnimEvent, WebAnimation, MAX_ANIM_ID_CHARS, MAX_WEB_ANIMATIONS,
 };
+use crate::web_security::ResourceKind;
 
 /// Hard execution bounds (labeled limit, see module docs).
 pub const MAX_STEPS: u64 = 5_000_000;
@@ -15979,23 +15977,18 @@ impl<'d> Interp<'d> {
                 // not same-origin with the document (and not
                 // about:client) is a TypeError, as in browsers.
                 let document_url_early = interp.doc.source_url.clone();
-                let referrer_init = init_prop("referrer")
-                    .map(|v| v.to_js_string())
-                    .or_else(|| {
-                        request_arg
-                            .and_then(|req| object_get_own(req, "referrer"))
-                            .map(|v| v.to_js_string())
-                    });
+                let referrer_init = init_prop("referrer").map(|v| v.to_js_string()).or_else(|| {
+                    request_arg
+                        .and_then(|req| object_get_own(req, "referrer"))
+                        .map(|v| v.to_js_string())
+                });
                 let referrer_url = match referrer_init.as_deref() {
                     None | Some("about:client") => Some(document_url_early.clone()),
                     Some("") => Some(String::new()),
                     Some(raw) => {
                         let resolved = resolve_url(&document_url_early, raw)
                             .unwrap_or_else(|| raw.to_string());
-                        if crate::web_security::is_cross_origin(
-                            &document_url_early,
-                            &resolved,
-                        ) {
+                        if crate::web_security::is_cross_origin(&document_url_early, &resolved) {
                             return reject(format!(
                                 "fetch: referrer {resolved} is not same-origin with the document"
                             ));
@@ -16015,17 +16008,16 @@ impl<'d> Interp<'d> {
                     None | Some("") => interp.doc.referrer_policy,
                     Some(raw) => match ReferrerPolicy::parse_token(raw) {
                         Some(policy) => policy,
-                        None => {
-                            return reject(format!(
-                                "fetch: invalid referrerPolicy {raw}"
-                            ))
-                        }
+                        None => return reject(format!("fetch: invalid referrerPolicy {raw}")),
                     },
                 };
                 let mode = init_prop("mode")
                     .map(|v| v.to_js_string())
                     .unwrap_or_else(|| "cors".into());
-                if !matches!(mode.as_str(), "cors" | "same-origin" | "no-cors" | "navigate") {
+                if !matches!(
+                    mode.as_str(),
+                    "cors" | "same-origin" | "no-cors" | "navigate"
+                ) {
                     return reject(format!("fetch: invalid mode {mode}"));
                 }
                 let document_url = interp.doc.source_url.clone();
@@ -16041,34 +16033,30 @@ impl<'d> Interp<'d> {
                     Ok(url) => url,
                     Err(e) => return reject(e),
                 };
-                let cross_origin =
-                    crate::web_security::is_cross_origin(&document_url, &url);
+                let cross_origin = crate::web_security::is_cross_origin(&document_url, &url);
                 if cross_origin && mode == "same-origin" {
                     return reject(format!(
                         "fetch: mode same-origin forbids cross-origin request to {url}"
                     ));
                 }
-                let origin = crate::web_security::origin_of(&document_url)
-                    .unwrap_or_else(|| "null".into());
+                let origin =
+                    crate::web_security::origin_of(&document_url).unwrap_or_else(|| "null".into());
                 let credentialed = credentials == CredentialsMode::Include;
                 if cross_origin && mode == "cors" {
                     // CORS preflight for non-simple requests.
                     // No preflight cache (correct, just slower;
                     // labeled in web_security).
-                    let request_headers =
-                        crate::web_security::non_safelisted_headers(
-                            &headers,
-                            content_type.as_deref(),
-                        );
+                    let request_headers = crate::web_security::non_safelisted_headers(
+                        &headers,
+                        content_type.as_deref(),
+                    );
                     if crate::web_security::needs_preflight(
                         &method,
                         &headers,
                         content_type.as_deref(),
                     ) {
-                        let mut preflight_headers = vec![(
-                            "access-control-request-method".into(),
-                            method.clone(),
-                        )];
+                        let mut preflight_headers =
+                            vec![("access-control-request-method".into(), method.clone())];
                         if !request_headers.is_empty() {
                             preflight_headers.push((
                                 "access-control-request-headers".into(),
@@ -16088,15 +16076,13 @@ impl<'d> Interp<'d> {
                         };
                         match fetch_api(&url, &document_url, &preflight) {
                             Ok(fetched) if (200..300).contains(&fetched.status) => {
-                                if let Err(e) =
-                                    crate::web_security::check_preflight_response(
-                                        &fetched.headers,
-                                        &origin,
-                                        credentialed,
-                                        &method,
-                                        &request_headers,
-                                    )
-                                {
+                                if let Err(e) = crate::web_security::check_preflight_response(
+                                    &fetched.headers,
+                                    &origin,
+                                    credentialed,
+                                    &method,
+                                    &request_headers,
+                                ) {
                                     return reject(e);
                                 }
                             }
@@ -16106,9 +16092,7 @@ impl<'d> Interp<'d> {
                                     fetched.status
                                 ))
                             }
-                            Err(e) => {
-                                return reject(format!("CORS preflight failed: {e}"))
-                            }
+                            Err(e) => return reject(format!("CORS preflight failed: {e}")),
                         }
                     }
                 }
@@ -16120,9 +16104,7 @@ impl<'d> Interp<'d> {
                     redirect,
                     // Origin goes on cross-origin requests and
                     // same-origin non-GET/HEAD, as in browsers.
-                    origin: if cross_origin
-                        || !matches!(method.as_str(), "GET" | "HEAD")
-                    {
+                    origin: if cross_origin || !matches!(method.as_str(), "GET" | "HEAD") {
                         Some(origin.clone())
                     } else {
                         None
@@ -16146,13 +16128,11 @@ impl<'d> Interp<'d> {
                             )));
                         }
                         if cross_origin && mode == "cors" {
-                            if let Err(e) =
-                                crate::web_security::check_actual_response(
-                                    &fetched.headers,
-                                    &origin,
-                                    credentialed,
-                                )
-                            {
+                            if let Err(e) = crate::web_security::check_actual_response(
+                                &fetched.headers,
+                                &origin,
+                                credentialed,
+                            ) {
                                 return reject(e);
                             }
                             let visible = crate::web_security::filter_exposed_headers(
@@ -16744,9 +16724,7 @@ impl<'d> Interp<'d> {
                                 format!("importScripts {url} returned HTTP {}", fetched.status),
                             ));
                         }
-                        if let Some(reason) =
-                            nosniff_block(&fetched.headers, NosniffKind::Script)
-                        {
+                        if let Some(reason) = nosniff_block(&fetched.headers, NosniffKind::Script) {
                             return Err(throw_error(
                                 "NetworkError",
                                 format!("importScripts {url}: {reason}"),
@@ -17243,8 +17221,7 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                             continue;
                         }
                     };
-                    let policy =
-                        script.referrer_policy.unwrap_or(interp.doc.referrer_policy);
+                    let policy = script.referrer_policy.unwrap_or(interp.doc.referrer_policy);
                     match fetch_subresource_with_referrer(
                         &url,
                         &interp.doc.source_url.clone(),
@@ -17259,10 +17236,9 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                                 continue;
                             }
                             if let Some(integrity) = &script.integrity {
-                                if let Err(e) = crate::web_security::verify_integrity(
-                                    integrity,
-                                    &fetched.bytes,
-                                ) {
+                                if let Err(e) =
+                                    crate::web_security::verify_integrity(integrity, &fetched.bytes)
+                                {
                                     report.skipped += 1;
                                     report.errors.push(format!("script {url}: {e}"));
                                     continue;
@@ -21861,13 +21837,19 @@ mod tests {
         let (doc, report) = run(html);
         assert_eq!(report.ran, 1, "{:?}", report.errors);
         assert_eq!(report.skipped, 1, "{:?}", report.errors);
-        assert!(doc.plain_text().contains("nonce-ran"), "{}", doc.plain_text());
+        assert!(
+            doc.plain_text().contains("nonce-ran"),
+            "{}",
+            doc.plain_text()
+        );
         let h1 = doc.root.find_first("h1").unwrap();
         assert!(h1.attr("onclick").is_none(), "handler stripped by CSP");
         assert!(h1.attr("style").is_none(), "style attr stripped by CSP");
         // Header CSP applied after parse gates the same way.
-        let mut doc = parse_html(&page("document.getElementById('h').textContent='ran';"),
-            "https://example.com/page.html");
+        let mut doc = parse_html(
+            &page("document.getElementById('h').textContent='ran';"),
+            "https://example.com/page.html",
+        );
         assert_eq!(
             doc.apply_csp_headers(&[(
                 "content-security-policy".into(),
@@ -21879,8 +21861,10 @@ mod tests {
         assert_eq!(report.ran, 0, "{:?}", report.errors);
         assert!(doc.plain_text().contains("before"));
         // Sandbox without allow-scripts: nothing runs.
-        let mut doc = parse_html(&page("document.getElementById('h').textContent='ran';"),
-            "https://example.com/page.html");
+        let mut doc = parse_html(
+            &page("document.getElementById('h').textContent='ran';"),
+            "https://example.com/page.html",
+        );
         doc.apply_csp_headers(&[(
             "content-security-policy".into(),
             "sandbox allow-forms".into(),
@@ -21906,7 +21890,8 @@ mod tests {
         let (doc, report) = run(html);
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         assert!(
-            doc.plain_text().contains("Content Security Policy blocked connection"),
+            doc.plain_text()
+                .contains("Content Security Policy blocked connection"),
             "{}",
             doc.plain_text()
         );
@@ -21953,7 +21938,8 @@ mod tests {
                 } else if request.starts_with("PUT") {
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: http://127.0.0.1:9\r\nAccess-Control-Expose-Headers: x-total\r\nX-Total: 42\r\nX-Secret: no\r\nContent-Length: 2\r\n\r\nok".to_string()
                 } else {
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nsecret".to_string()
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nsecret"
+                        .to_string()
                 };
                 stream.write_all(response.as_bytes()).unwrap();
                 requests.push(request);
@@ -21987,7 +21973,9 @@ mod tests {
         let requests = server.join().unwrap();
         assert!(requests[0].starts_with("OPTIONS /thing"), "{}", requests[0]);
         assert!(
-            requests[0].to_ascii_lowercase().contains("origin: http://127.0.0.1:9"),
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("origin: http://127.0.0.1:9"),
             "{}",
             requests[0]
         );
