@@ -1106,7 +1106,7 @@ fn xml_field_scan(xml: &str, tag: &str, direct_only: bool) -> Option<String> {
         let text = decode_xml_entities(&xml[content..close_lt])?
             .trim()
             .to_string();
-        if text.chars().any(|c| c.is_control()) {
+        if text.chars().any(|c| c.is_control() || is_format_char(c)) {
             return None;
         }
         result = if text.is_empty() { None } else { Some(text) };
@@ -1145,7 +1145,7 @@ fn decode_xml_entities(raw: &str) -> Option<String> {
                 } else {
                     return None;
                 };
-                char::from_u32(cp).filter(|c| !c.is_control())?
+                char::from_u32(cp).filter(|c| !c.is_control() && !is_format_char(*c))?
             }
         };
         out.push(ch);
@@ -1333,8 +1333,19 @@ fn snapper_config_names(dir: &Path) -> Vec<String> {
                 // Regular files only: a directory or symlink in
                 // the configs dir is not a snapper config.
                 .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-                .take(MAX_SNAPPER_CONFIGS)
                 .map(|e| e.file_name().to_string_lossy().to_string())
+                // Config names are joined into the provider detail:
+                // a planted name carrying control/format chars (or
+                // path punctuation) must not spoof that detail.
+                // Snapper config names are plain identifiers.
+                .filter(|n| {
+                    !n.is_empty()
+                        && n.len() <= 64
+                        && n.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                        && !n.starts_with('.')
+                })
+                .take(MAX_SNAPPER_CONFIGS)
                 .collect()
         })
         .unwrap_or_default()
@@ -1344,11 +1355,38 @@ fn snapper_config_names(dir: &Path) -> Vec<String> {
 /// backup-device choice. A garbage or empty file is not a
 /// configuration, however it got there.
 pub fn timeshift_config_valid(text: &str) -> bool {
+    // Shape, not mere presence: a planted "x" uuid or a relative
+    // / traversing device path is not a backup-device choice,
+    // however valid the JSON around it. UUID spellings timeshift
+    // records: filesystem GUID, FAT XXXX-XXXX, NTFS 16-hex.
+    let uuid_ok = |v: &str| {
+        let v = v.trim();
+        let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let parts: Vec<&str> = v.split('-').collect();
+        match parts.len() {
+            5 => [8, 4, 4, 4, 12]
+                .iter()
+                .zip(&parts)
+                .all(|(w, p)| p.len() == *w && hex(p)),
+            2 => parts.iter().all(|p| p.len() == 4 && hex(p)),
+            1 => v.len() == 16 && hex(v),
+            _ => false,
+        }
+    };
+    let path_ok = |v: &str| {
+        let v = v.trim();
+        v.starts_with('/')
+            && v.len() <= 512
+            && !v.chars().any(|c| c.is_control() || is_format_char(c))
+            && v.split('/')
+                .skip(1)
+                .all(|p| !p.is_empty() && p != "." && p != "..")
+    };
     json_string_field(text, "backup_device_uuid")
-        .map(|v| !v.trim().is_empty())
+        .map(|v| uuid_ok(&v))
         .unwrap_or(false)
         || json_string_field(text, "backup_device_path")
-            .map(|v| !v.trim().is_empty())
+            .map(|v| path_ok(&v))
             .unwrap_or(false)
 }
 
@@ -3889,7 +3927,7 @@ mod tests {
         }
         assert!(super::snapper_point("x", xml, now).is_none());
         assert!(super::timeshift_config_valid(
-            "{\"backup_device_uuid\":\"abc\"}"
+            "{\"backup_device_uuid\":\"12345678-1234-1234-1234-1234567890ab\"}"
         ));
         assert!(!super::timeshift_config_valid("garbage"));
         assert!(!super::timeshift_config_valid("{}"));
@@ -4450,7 +4488,7 @@ mod hostile_audit_tests {
             "{\"x\":{\"backup_device_uuid\":\"u\"}}"
         ));
         assert!(timeshift_config_valid(
-            "{\"backup_device_uuid\":\"u\",\"n\":[1,true,null]}"
+            "{\"backup_device_uuid\":\"12345678-1234-1234-1234-1234567890ab\",\"n\":[1,true,null]}"
         ));
         // XML: comment-hidden, duplicate and nested fields refuse;
         // entities decode.
@@ -4661,5 +4699,59 @@ mod proof49_tests {
             filesystem: "FAT32".into(),
         });
         assert!(!plan.ready);
+    }
+}
+
+#[cfg(test)]
+mod proof81_tests {
+    use super::*;
+    #[test]
+    fn proof81_xml_format_chars_refused() {
+        for bad in [
+            "<snapshot><description>a\u{202e}b</description></snapshot>",
+            "<snapshot><description>a&#x202e;b</description></snapshot>",
+            "<snapshot><description>a\u{34f}b</description></snapshot>",
+            "<snapshot><description>a&#xe0020;b</description></snapshot>",
+        ] {
+            assert_eq!(xml_field(bad, "description"), None, "{bad:?}");
+        }
+        assert_eq!(
+            xml_field(
+                "<snapshot><description>ok</description></snapshot>",
+                "description"
+            ),
+            Some("ok".to_string())
+        );
+    }
+    #[test]
+    fn proof81_timeshift_config_shape() {
+        for bad in [
+            r#"{"backup_device_uuid":"x"}"#,
+            r#"{"backup_device_uuid":"not-a-uuid-at-all"}"#,
+            r#"{"backup_device_path":"relative/path"}"#,
+            r#"{"backup_device_path":"/dev/../etc/passwd"}"#,
+            "{\"backup_device_path\":\"/dev/sda1\\u202e\"}",
+        ] {
+            assert!(!timeshift_config_valid(bad), "{bad}");
+        }
+        for good in [
+            r#"{"backup_device_uuid":"12345678-1234-1234-1234-1234567890ab"}"#,
+            r#"{"backup_device_uuid":"ABCD-1234"}"#,
+            r#"{"backup_device_path":"/dev/sda1"}"#,
+        ] {
+            assert!(timeshift_config_valid(good), "{good}");
+        }
+    }
+    #[test]
+    fn proof81_snapper_config_names_sanitised() {
+        let dir = std::env::temp_dir().join(format!("crabby-proof81-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("root"), b"x").unwrap();
+        std::fs::write(dir.join("evil\u{202e}name"), b"x").unwrap();
+        std::fs::write(dir.join("bad\nname"), b"x").unwrap();
+        let names = snapper_config_names(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, vec!["root".to_string()], "{names:?}");
     }
 }

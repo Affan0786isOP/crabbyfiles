@@ -171,11 +171,15 @@ pub fn parse_filter(s: &str) -> Option<StateFilter> {
 pub(crate) fn is_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{00ad}' | '\u{061c}' | '\u{17b4}'..='\u{17b5}' | '\u{180e}'
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                        | '\u{17b4}'..='\u{17b5}' | '\u{180e}'
                         | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                        | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{206f}'
+                        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
                         | '\u{ffa0}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+                        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
                         | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}'
     )
 }
 
@@ -600,5 +604,18 @@ mod proof64_tests {
         svcs[0].description = "\u{061c}\u{2061}=cmd".into();
         assert!(export_csv(&svcs).contains("'=cmd"), "{}", export_csv(&svcs));
         assert_eq!(crate::sanitize_untrusted(s, 64), "abcdefghijkl");
+    }
+}
+
+#[cfg(test)]
+mod proof81_tests {
+    use super::*;
+    #[test]
+    fn proof81_extended_format_set_parity() {
+        let s =
+            "a\u{34f}b\u{115f}c\u{1160}d\u{2028}e\u{2029}f\u{fe0f}g\u{1bca0}h\u{1d173}i\u{e0100}j";
+        assert_eq!(sanitize_text(s, 64), "abcdefghij");
+        let p = parse_prefs(&format!("query={s}\n"));
+        assert_eq!(p.query, "abcdefghij");
     }
 }

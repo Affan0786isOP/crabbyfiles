@@ -216,7 +216,13 @@ pub fn manifest_path_ok(path: &str) -> bool {
     if path.is_empty() || path.len() > 4096 {
         return false;
     }
-    if path.starts_with('/') || path.starts_with('\\') || path.contains(':') {
+    // ':' (ADS/drive) and the rest of the Windows-invalid set:
+    // a restore landing on Windows cannot create these names,
+    // so the manifest entry is invalid, not merely unusual.
+    if path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains([':', '<', '>', '"', '|', '?', '*'])
+    {
         return false;
     }
     if path
@@ -1328,5 +1334,19 @@ mod proof65_tests {
             "{:?}",
             plan.blockers
         );
+    }
+}
+
+#[cfg(test)]
+mod proof81_tests {
+    use super::*;
+    #[test]
+    fn proof81_manifest_windows_invalid_chars() {
+        for bad in [
+            "a<b.txt", "a>b.txt", "a\"b.txt", "a|b.txt", "a?b.txt", "a*b.txt", "dir/a|b",
+        ] {
+            assert!(!manifest_path_ok(bad), "{bad}");
+        }
+        assert!(manifest_path_ok("dir/ok-name_1.txt"));
     }
 }

@@ -362,7 +362,17 @@ pub fn parse_unit_files(text: &str) -> HashMap<String, Startup> {
     for line in text.lines().take(8192) {
         let mut it = line.split_whitespace();
         if let (Some(unit), Some(state)) = (it.next(), it.next()) {
-            if unit.contains('.') && validate_service_id(unit).is_ok() && map.len() < 8192 {
+            // Exactly UNIT STATE [PRESET]: a fourth column or a
+            // preset systemctl never prints is garbled/spoofed
+            // evidence, not an enabled-at-boot verdict.
+            let preset = it.next();
+            let shape_ok = it.next().is_none()
+                && preset.is_none_or(|p| matches!(p, "enabled" | "disabled" | "-"));
+            if shape_ok
+                && unit.contains('.')
+                && validate_service_id(unit).is_ok()
+                && map.len() < 8192
+            {
                 // First wins: a duplicate line must not flip startup.
                 map.entry(unit.to_string())
                     .or_insert_with(|| parse_startup(state));
@@ -3118,5 +3128,20 @@ mod proof49_tests {
         let inst = svcs.iter().find(|s| s.id == "getty@tty1.service").unwrap();
         assert_eq!(inst.state, ServiceState::Stopped);
         assert!(svcs.iter().all(|s| s.id != "autovt@.service"));
+    }
+}
+
+#[cfg(test)]
+mod proof81_tests {
+    use super::*;
+    #[test]
+    fn proof81_unit_files_extra_columns_refused() {
+        let files = parse_unit_files(
+            "good.service enabled enabled\njunk.service enabled enabled extra\nbadpreset.service enabled bogus\nshort.service disabled\n",
+        );
+        assert_eq!(files.get("good.service"), Some(&Startup::Enabled));
+        assert_eq!(files.get("short.service"), Some(&Startup::Disabled));
+        assert!(!files.contains_key("junk.service"), "{files:?}");
+        assert!(!files.contains_key("badpreset.service"), "{files:?}");
     }
 }

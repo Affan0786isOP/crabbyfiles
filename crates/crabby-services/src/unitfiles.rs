@@ -177,7 +177,7 @@ fn split_list(v: &str) -> Vec<String> {
 /// unit files routinely carry `--password=...` / `--token ...`.
 /// Environment= lines are never parsed at all.
 pub(crate) fn redact_exec(exec: &str) -> String {
-    const KEYS: [&str; 11] = [
+    const KEYS: [&str; 17] = [
         "password",
         "passwd",
         "token",
@@ -189,11 +189,37 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         "credential",
         "private-key",
         "private_key",
+        "passphrase",
+        "pwd",
+        "pass",
+        "access-key",
+        "session",
+        "cookie",
     ];
     let mut out: Vec<String> = Vec::new();
     let mut redact_next = false;
+    // A quoted credential containing spaces splits into several
+    // whitespace args: keep redacting until the closing quote.
+    let mut redact_quote: Option<char> = None;
     for arg in exec.split_whitespace() {
         if redact_next {
+            if let Some(q) = redact_quote {
+                out.push("[redacted]".into());
+                if arg.contains(q) {
+                    redact_quote = None;
+                    redact_next = false;
+                }
+                continue;
+            }
+            if let Some(q) = arg.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                out.push("[redacted]".into());
+                if arg.len() < 2 || !arg[1..].contains(q) {
+                    redact_quote = Some(q);
+                } else {
+                    redact_next = false;
+                }
+                continue;
+            }
             // `Authorization: Bearer <token>`: the scheme word is
             // not the credential; keep waiting for the token.
             if arg.eq_ignore_ascii_case("bearer") || arg.eq_ignore_ascii_case("basic") {
@@ -214,7 +240,9 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         }
         if let Some((scheme, rest)) = arg.split_once("://") {
             if let Some((userinfo, host)) = rest.split_once('@') {
-                if userinfo.contains(':') {
+                // user:pass or a bare token as userinfo: either
+                // way the userinfo is credential material.
+                if !userinfo.is_empty() {
                     out.push(format!("{scheme}://[redacted]@{host}"));
                     continue;
                 }
@@ -229,19 +257,30 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                 .trim_end_matches(['"', '\''])
                 .to_string()
         };
+        // Segment-wise: `?token=`, `;password=` and
+        // `https://host/x?token=` carry the key after URL /
+        // punctuation separators, not at the arg start.
         let is_cred = |k: &str| {
-            let k = norm(k);
-            !k.is_empty()
-                && k.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                && KEYS.iter().any(|s| k.contains(s))
+            k.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+                .any(|seg| {
+                    let seg = norm(seg);
+                    !seg.is_empty() && KEYS.iter().any(|s| seg.contains(s))
+                })
         };
-        if let Some((k, _)) = lower.split_once('=') {
+        if let Some((k, v)) = lower.split_once('=') {
             if is_cred(k) {
                 out.push(format!(
                     "{}=[redacted]",
                     &arg[..arg.len() - arg.split_once('=').unwrap().1.len() - 1]
                 ));
+                // `--password="two words"`: the tail arg is
+                // still credential until the closing quote.
+                if let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                    if v.len() < 2 || !v[1..].contains(q) {
+                        redact_next = true;
+                        redact_quote = Some(q);
+                    }
+                }
                 continue;
             }
         } else if let Some((k, v)) = lower.split_once(':') {
@@ -1145,5 +1184,26 @@ mod proof49_tests {
         // A >512-byte arg is blanked, never truncated into a match.
         let long = format!("/{}daemon", "x/".repeat(300));
         assert_eq!(parse_proc_cmdline(long.as_bytes()), vec![String::new()]);
+    }
+}
+
+#[cfg(test)]
+mod proof81_tests {
+    use super::*;
+    #[test]
+    fn proof81_redact_more_credential_forms() {
+        for exec in [
+            "/bin/app https://host/x?token=sekrit1&y=2",
+            "/bin/app ;password=sekrit2",
+            "/bin/app --passphrase sekrit3",
+            "/bin/app --pwd=sekrit4",
+            "/bin/app https://sekrit5@host/x",
+            "/bin/app --password \"sekrit6 tail\"",
+            "/bin/app --password=\"sekrit7 tail\"",
+        ] {
+            let red = redact_exec(exec);
+            assert!(!red.contains("sekrit"), "{exec} -> {red}");
+            assert!(!red.contains("tail"), "{exec} -> {red}");
+        }
     }
 }
