@@ -408,9 +408,11 @@ fn pc_value(b: u8) -> Option<u32> {
 }
 
 /// RFC 3492 punycode-encode one label (without `xn--`).
-/// Pure-ASCII labels are returned unchanged (no trailing
-/// hyphen added; callers add `xn--` only when the result
-/// differs / input was non-ASCII — see
+/// As the RFC specifies, the basic (ASCII) code points are
+/// followed by a `-` delimiter whenever there are any, so a
+/// pure-ASCII label encodes to itself plus a trailing `-`
+/// and `punycode_decode` returns it unchanged. IDNA callers
+/// do not use this path for ASCII labels (see
 /// `idna_label_encode`).
 pub fn punycode_encode(label: &str) -> Result<String, String> {
     check_input(label.as_bytes())?;
@@ -423,14 +425,14 @@ pub fn punycode_encode(label: &str) -> Result<String, String> {
     let chars: Vec<char> = label.chars().collect();
     let mut out: String = chars.iter().filter(|c| c.is_ascii()).collect();
     let basic = out.len();
+    if basic > 0 {
+        out.push('-');
+    }
     if basic == chars.len() {
         if out.len() > MAX_PUNYCODE_LABEL_BYTES {
             return Err("punycode label exceeds 63 bytes".into());
         }
         return Ok(out);
-    }
-    if basic > 0 {
-        out.push('-');
     }
     let mut n = PC_INITIAL_N;
     let mut delta: u32 = 0;
@@ -1039,7 +1041,10 @@ mod tests {
         assert_eq!(punycode_decode("bcher-kva").unwrap(), "bücher");
         assert_eq!(punycode_encode("münchen").unwrap(), "mnchen-3ya");
         assert_eq!(punycode_decode("mnchen-3ya").unwrap(), "münchen");
-        assert_eq!(punycode_encode("example").unwrap(), "example");
+        // RFC 3492 writes the delimiter after the basic code points
+        // whenever there are any, so an all-ASCII label ends in `-`.
+        assert_eq!(punycode_encode("example").unwrap(), "example-");
+        assert_eq!(punycode_decode("example-").unwrap(), "example");
         assert_eq!(idna_label_encode("Bücher").unwrap(), "xn--bcher-kva");
         assert_eq!(idna_label_encode("Example").unwrap(), "example");
         assert_eq!(idna_label_decode("xn--bcher-kva").unwrap(), "bücher");
@@ -1068,6 +1073,37 @@ mod tests {
             punycode_decode(&punycode_encode(label).unwrap()).unwrap(),
             label
         );
+    }
+
+    #[test]
+    fn punycode_roundtrips_ascii_mixed_and_non_ascii_labels() {
+        for label in [
+            "example",
+            "a",
+            "a-b",
+            "ends-with-",
+            "-starts",
+            "x--y",
+            "UPPER",
+            "0123456789",
+            &"a".repeat(62),
+            "bücher",
+            "münchen",
+            "日本語テスト",
+            "☃",
+        ] {
+            let encoded = punycode_encode(label).unwrap();
+            assert!(encoded.is_ascii(), "{label:?} -> {encoded:?}");
+            assert_eq!(
+                punycode_decode(&encoded).unwrap(),
+                label,
+                "{label:?} -> {encoded:?}"
+            );
+        }
+        // With the delimiter an all-ASCII label grows by one byte, so a
+        // 63-byte ASCII label no longer fits the 63-byte cap, and the
+        // decoder would refuse its 64-byte encoding anyway.
+        assert!(punycode_encode(&"a".repeat(63)).is_err());
     }
 
     #[test]
