@@ -585,7 +585,10 @@ role in [`CONTRIBUTORS.md`](CONTRIBUTORS.md) — including our first
 real-user tester, who found and verified the fix for the Arch
 Linux blank-text bug, and Rutonzu, our first community
 contributor, whose keyboard-shortcuts verification
-(issue #6) merged as PR #8. Merged contributors are also named in `CHANGELOG.md` and
+(issue #6) merged as PR #8, and ezherulutas (with Claude),
+first contributor through the agent-ready issue funnel, whose
+three mutation-checked test PRs (#778, #779, #780) merged the
+day the issues opened. Merged contributors are also named in `CHANGELOG.md` and
 release notes.
 
 Want your avatar here? Claim a

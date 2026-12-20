@@ -213,12 +213,23 @@ pub enum Criterion {
     ContentContains(String),
 }
 
+fn bounded_label(v: &str) -> String {
+    // Labels are built during validation, before length checks
+    // pass: a hostile value must not make the label (or an
+    // error carrying it) unbounded.
+    let mut out: String = v.chars().take(80).collect();
+    if v.chars().count() > 80 {
+        out.push_str("...");
+    }
+    out
+}
+
 impl Criterion {
     /// Short human label for match explanations / rule chips.
     pub fn label(&self) -> String {
         match self {
-            Criterion::NameContains(v) => format!("name contains {v:?}"),
-            Criterion::NameStartsWith(v) => format!("name starts with {v:?}"),
+            Criterion::NameContains(v) => format!("name contains {:?}", bounded_label(v)),
+            Criterion::NameStartsWith(v) => format!("name starts with {:?}", bounded_label(v)),
             // Labels are built during validation, before length
             // checks pass, so they must stay bounded even for a
             // hostile definition with a huge list/value.
@@ -226,7 +237,7 @@ impl Criterion {
                 "extension in [{}{}]",
                 v.iter()
                     .take(MAX_EXTENSIONS)
-                    .cloned()
+                    .map(|e| e.chars().take(24).collect::<String>())
                     .collect::<Vec<_>>()
                     .join(", "),
                 if v.len() > MAX_EXTENSIONS {
@@ -249,12 +260,12 @@ impl Criterion {
             Criterion::ModifiedWithinDays(d) => format!("modified within {d} day(s)"),
             Criterion::ModifiedBefore(t) => format!("modified before {t}"),
             Criterion::CreatedWithinDays(d) => format!("created within {d} day(s)"),
-            Criterion::PathContains(v) => format!("path contains {v:?}"),
-            Criterion::PathUnder(v) => format!("under {v:?}"),
-            Criterion::Tag(v) => format!("tagged {v:?}"),
+            Criterion::PathContains(v) => format!("path contains {:?}", bounded_label(v)),
+            Criterion::PathUnder(v) => format!("under {:?}", bounded_label(v)),
+            Criterion::Tag(v) => format!("tagged {:?}", bounded_label(v)),
             Criterion::Hidden(true) => "hidden".to_string(),
             Criterion::Hidden(false) => "not hidden".to_string(),
-            Criterion::ContentContains(v) => format!("content contains {v:?}"),
+            Criterion::ContentContains(v) => format!("content contains {:?}", bounded_label(v)),
         }
     }
     fn kind_id(&self) -> &'static str {
@@ -372,7 +383,7 @@ impl SmartFolderResult {
     pub fn summary(&self, folder_name: &str) -> String {
         let shown: String = folder_name
             .chars()
-            .filter(|c| !c.is_control())
+            .filter(|c| !c.is_control() && !crate::model::is_format_char(*c))
             .take(MAX_NAME_CHARS)
             .collect();
         if !self.valid {
@@ -399,14 +410,46 @@ impl SmartFolderResult {
 fn bad_text(v: &str, max: usize) -> bool {
     v.trim().is_empty()
         || v.chars().count() > max
-        || v.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
+        || v.chars()
+            .any(|c| c.is_control() || crate::model::is_format_char(c))
 }
 
 fn valid_extension(ext: &str) -> bool {
-    let e = ext.trim().trim_start_matches('.');
+    // One optional leading dot, no padding: '..pdf' and
+    // ' pdf' are not extensions however they normalise.
+    let e = ext.strip_prefix('.').unwrap_or(ext);
     !e.is_empty() && e.chars().count() <= 16 && e.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn criterion_key(c: &Criterion) -> String {
+    let text = |v: &String| v.trim().to_ascii_lowercase();
+    match c {
+        Criterion::NameContains(v) => format!("name-contains:{}", text(v)),
+        Criterion::NameStartsWith(v) => format!("name-starts-with:{}", text(v)),
+        Criterion::PathContains(v) => format!("path-contains:{}", text(v)),
+        Criterion::PathUnder(v) => format!("path-under:{}", text(v)),
+        Criterion::Tag(v) => format!("tag:{}", text(v)),
+        Criterion::ContentContains(v) => format!("content-contains:{}", text(v)),
+        Criterion::ExtensionIn(v) => {
+            let mut exts: Vec<String> = v
+                .iter()
+                .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                .collect();
+            exts.sort();
+            format!("extension-in:{}", exts.join(","))
+        }
+        Criterion::KindIn(v) => {
+            let mut kinds: Vec<&str> = v.iter().map(|k| k.id()).collect();
+            kinds.sort_unstable();
+            format!("kind-in:{}", kinds.join(","))
+        }
+        Criterion::SizeAtLeast(n) => format!("size-at-least:{n}"),
+        Criterion::SizeAtMost(n) => format!("size-at-most:{n}"),
+        Criterion::ModifiedWithinDays(d) => format!("modified-within-days:{d}"),
+        Criterion::CreatedWithinDays(d) => format!("created-within-days:{d}"),
+        Criterion::ModifiedBefore(t) => format!("modified-before:{t}"),
+        Criterion::Hidden(b) => format!("hidden:{b}"),
+    }
 }
 
 /// All definition problems at once. Empty = valid.
@@ -418,7 +461,10 @@ pub fn validate_smart_folder(folder: &SmartFolder) -> Vec<String> {
         ));
     }
     if folder.description.chars().count() > MAX_DESCRIPTION_CHARS
-        || folder.description.chars().any(|c| c.is_control())
+        || folder
+            .description
+            .chars()
+            .any(|c| c.is_control() || crate::model::is_format_char(c))
     {
         errors.push("description is too long or contains control characters".into());
     }
@@ -444,12 +490,24 @@ pub fn validate_smart_folder(folder: &SmartFolder) -> Vec<String> {
     // invalid; walking (and labelling) a million criteria to
     // say so would be the denial of service validation exists
     // to prevent.
+    let mut hidden_seen: Option<bool> = None;
     for c in folder.criteria.iter().take(MAX_CRITERIA) {
+        // Duplicates are judged on the normalised criterion
+        // evaluation actually uses (' PDF ' == 'pdf'), not on
+        // the display label spelling.
         let label = c.label();
-        if seen.contains(&label) {
+        let key = criterion_key(c);
+        if seen.contains(&key) {
             errors.push(format!("duplicate criterion: {label}"));
         } else {
-            seen.push(label);
+            seen.push(key);
+        }
+        if let Criterion::Hidden(want) = c {
+            if folder.match_mode == MatchMode::All && hidden_seen.is_some_and(|prev| prev != *want)
+            {
+                errors.push("contradictory hidden criteria in all mode".into());
+            }
+            hidden_seen = Some(*want);
         }
         match c {
             Criterion::NameContains(v)
@@ -474,7 +532,7 @@ pub fn validate_smart_folder(folder: &SmartFolder) -> Vec<String> {
                 let mut seen_ext: Vec<String> = Vec::new();
                 for e in exts.iter().take(MAX_EXTENSIONS) {
                     if !valid_extension(e) {
-                        errors.push(format!("invalid extension {e:?}"));
+                        errors.push(format!("invalid extension {:?}", bounded_label(e)));
                     }
                     let key = e.trim().trim_start_matches('.').to_ascii_lowercase();
                     if seen_ext.contains(&key) {
@@ -529,19 +587,29 @@ pub fn validate_smart_folder(folder: &SmartFolder) -> Vec<String> {
 fn entry_is_valid(e: &FileEntry) -> bool {
     !e.path.trim().is_empty()
         && e.path.chars().count() <= MAX_PATH_CHARS
-        && !e.path.chars().any(|c| c.is_control())
+        && !e
+            .path
+            .chars()
+            .any(|c| c.is_control() || crate::model::is_format_char(c))
         && !e.name.trim().is_empty()
         && e.name.chars().count() <= MAX_PATH_CHARS
-        && !e.name.chars().any(|c| c.is_control())
+        && !e
+            .name
+            .chars()
+            .any(|c| c.is_control() || crate::model::is_format_char(c))
         && e.tags.len() <= MAX_TAGS_PER_ENTRY
-        && e.tags
-            .iter()
-            .all(|t| t.chars().count() <= MAX_VALUE_CHARS && !t.chars().any(|c| c.is_control()))
+        && e.tags.iter().all(|t| {
+            t.chars().count() <= MAX_VALUE_CHARS
+                && !t
+                    .chars()
+                    .any(|c| c.is_control() || crate::model::is_format_char(c))
+        })
         && e.content_excerpt.as_ref().is_none_or(|x| {
             x.chars().count() <= MAX_EXCERPT_CHARS
-                && !x
-                    .chars()
-                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+                && !x.chars().any(|c| {
+                    (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+                        || crate::model::is_format_char(c)
+                })
         })
 }
 
@@ -842,6 +910,10 @@ pub fn smart_folder_from_text(text: &str) -> Result<SmartFolder, String> {
     }
     let (mut name, mut description) = (None, String::new());
     let (mut mode, mut sort, mut limit) = (MatchMode::All, SmartSort::ModifiedDesc, DEFAULT_LIMIT);
+    // Singleton keys appear at most once: a duplicate is
+    // ambiguous evidence, never last-wins.
+    let (mut seen_description, mut seen_match, mut seen_sort, mut seen_limit) =
+        (false, false, false, false);
     let mut criteria = Vec::new();
     for line in lines {
         if line.is_empty() {
@@ -856,16 +928,34 @@ pub fn smart_folder_from_text(text: &str) -> Result<SmartFolder, String> {
                 name = Some(unescape(v).ok_or("bad escape in name")?);
             }
             ["description", v] => {
+                if seen_description {
+                    return Err("duplicate description".into());
+                }
+                seen_description = true;
                 description = unescape(v).ok_or("bad escape in description")?;
             }
             ["match", v] => {
+                if seen_match {
+                    return Err("duplicate match".into());
+                }
+                seen_match = true;
                 mode = MatchMode::from_id(v).ok_or_else(|| format!("unknown match mode {v:?}"))?;
             }
             ["sort", v] => {
+                if seen_sort {
+                    return Err("duplicate sort".into());
+                }
+                seen_sort = true;
                 sort = SmartSort::from_id(v).ok_or_else(|| format!("unknown sort {v:?}"))?;
             }
             ["limit", v] => {
-                limit = v.parse().map_err(|_| format!("bad limit {v:?}"))?;
+                if seen_limit {
+                    return Err("duplicate limit".into());
+                }
+                seen_limit = true;
+                limit = crate::model::canonical_u64(v)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| format!("bad limit {v:?}"))?;
             }
             ["criterion", kind, v] => {
                 if criteria.len() >= MAX_CRITERIA {
@@ -880,32 +970,37 @@ pub fn smart_folder_from_text(text: &str) -> Result<SmartFolder, String> {
                     "tag" => Criterion::Tag(text_val(v)?),
                     "content-contains" => Criterion::ContentContains(text_val(v)?),
                     "extension-in" => {
-                        Criterion::ExtensionIn(v.split(',').map(|e| e.trim().to_string()).collect())
+                        Criterion::ExtensionIn(v.split(',').map(|e| e.to_string()).collect())
                     }
                     "kind-in" => {
                         let mut kinds = Vec::new();
                         for id in v.split(',') {
                             kinds.push(
-                                FileKind::from_id(id.trim())
+                                FileKind::from_id(id)
                                     .ok_or_else(|| format!("unknown kind {id:?}"))?,
                             );
                         }
                         Criterion::KindIn(kinds)
                     }
-                    "size-at-least" => {
-                        Criterion::SizeAtLeast(v.parse().map_err(|_| format!("bad size {v:?}"))?)
-                    }
-                    "size-at-most" => {
-                        Criterion::SizeAtMost(v.parse().map_err(|_| format!("bad size {v:?}"))?)
-                    }
+                    "size-at-least" => Criterion::SizeAtLeast(
+                        crate::model::canonical_u64(v).ok_or_else(|| format!("bad size {v:?}"))?,
+                    ),
+                    "size-at-most" => Criterion::SizeAtMost(
+                        crate::model::canonical_u64(v).ok_or_else(|| format!("bad size {v:?}"))?,
+                    ),
                     "modified-within-days" => Criterion::ModifiedWithinDays(
-                        v.parse().map_err(|_| format!("bad days {v:?}"))?,
+                        crate::model::canonical_u64(v)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| format!("bad days {v:?}"))?,
                     ),
                     "created-within-days" => Criterion::CreatedWithinDays(
-                        v.parse().map_err(|_| format!("bad days {v:?}"))?,
+                        crate::model::canonical_u64(v)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| format!("bad days {v:?}"))?,
                     ),
                     "modified-before" => Criterion::ModifiedBefore(
-                        v.parse().map_err(|_| format!("bad timestamp {v:?}"))?,
+                        crate::model::canonical_i64(v)
+                            .ok_or_else(|| format!("bad timestamp {v:?}"))?,
                     ),
                     "hidden" => {
                         Criterion::Hidden(v.parse().map_err(|_| format!("bad boolean {v:?}"))?)
@@ -1266,5 +1361,41 @@ mod tests {
         assert_eq!(result.invalid_entries, 1);
         assert_eq!(result.matched_total, 1);
         assert_eq!(result.matches[0].name, "b.pdf");
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_smart_format_duplicates_import_and_label_bounds() {
+        let folder = SmartFolder::new("x\u{2061}y", vec![Criterion::Tag("a\u{fff9}b".into())]);
+        assert!(!validate_smart_folder(&folder).is_empty());
+        let dup = SmartFolder::new(
+            "x",
+            vec![
+                Criterion::NameContains(" PDF ".into()),
+                Criterion::NameContains("pdf".into()),
+            ],
+        );
+        assert!(validate_smart_folder(&dup)
+            .iter()
+            .any(|e| e.contains("duplicate")));
+        let contra = SmartFolder::new("x", vec![Criterion::Hidden(true), Criterion::Hidden(false)]);
+        assert!(!validate_smart_folder(&contra).is_empty());
+        for text in [
+            format!("{EXPORT_HEADER}\nname\tX\ndescription\ta\ndescription\tb\ncriterion\thidden\tfalse\n"),
+            format!("{EXPORT_HEADER}\nname\tX\nlimit\t010\ncriterion\thidden\tfalse\n"),
+            format!("{EXPORT_HEADER}\nname\tX\nlimit\t+10\ncriterion\thidden\tfalse\n"),
+            format!("{EXPORT_HEADER}\nname\tX\ncriterion\textension-in\tpdf, txt\n"),
+        ] {
+            assert!(smart_folder_from_text(&text).is_err(), "{text}");
+        }
+        let huge = Criterion::NameContains("x".repeat(100_000));
+        assert!(huge.label().chars().count() < 400);
+        let huge_ext = Criterion::ExtensionIn(vec!["y".repeat(100_000)]);
+        assert!(huge_ext.label().chars().count() < 400);
+        assert!(!valid_extension("..pdf"));
+        assert!(!valid_extension(" pdf"));
     }
 }
