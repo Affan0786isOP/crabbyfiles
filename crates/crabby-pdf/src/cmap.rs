@@ -149,9 +149,10 @@ impl ToUnicode {
                         // one glyph of the longest declared
                         // length, not one replacement per byte.
                         .or_else(|| {
-                            self.code_lengths.iter().copied().find(|&len| {
-                                len > 0 && i + len as usize <= bytes.len()
-                            })
+                            self.code_lengths
+                                .iter()
+                                .copied()
+                                .find(|&len| len > 0 && i + len as usize <= bytes.len())
                         })
                         .unwrap_or(1);
                     out.push('\u{fffd}');
