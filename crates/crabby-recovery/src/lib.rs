@@ -928,7 +928,24 @@ pub fn json_string_field(json: &str, key: &str) -> Option<String> {
 /// ambiguous and refuse, nested markup inside the field refuses,
 /// and entities are decoded (invalid entities refuse). Text is
 /// trimmed; empty is `None`.
+///
+/// The scan is tag-aware, not substring search: a field spelled
+/// inside another element's attribute value
+/// (`<x note="<date>...</date>">`) is not an element and must
+/// never verify a restore point. Unbalanced/malformed markup
+/// refuses whole.
 pub fn xml_field(xml: &str, tag: &str) -> Option<String> {
+    xml_field_scan(xml, tag, false)
+}
+
+/// Like [`xml_field`], but only a direct child of the fragment
+/// counts: snapper fields nested inside a wrapper element are
+/// not the `<snapshot>` children snapper itself would read.
+fn xml_direct_child_field(xml: &str, tag: &str) -> Option<String> {
+    xml_field_scan(xml, tag, true)
+}
+
+fn xml_field_scan(xml: &str, tag: &str, direct_only: bool) -> Option<String> {
     if tag.is_empty()
         || !tag
             .bytes()
@@ -936,102 +953,135 @@ pub fn xml_field(xml: &str, tag: &str) -> Option<String> {
     {
         return None;
     }
-    // A DOCTYPE can define entities / carry fake fields in its
-    // internal subset; snapper info.xml never needs one.
-    if xml.contains("<!DOCTYPE") || xml.contains("<!ENTITY") {
-        return None;
-    }
-    // Strip comments, CDATA and PIs; an unterminated one refuses.
-    let mut cleaned = String::with_capacity(xml.len());
-    let mut rest = xml;
-    loop {
-        let next = ["<!--", "<![CDATA[", "<?"]
-            .iter()
-            .filter_map(|m| rest.find(m).map(|i| (i, *m)))
-            .min_by_key(|(i, _)| *i);
-        let Some((i, marker)) = next else {
-            cleaned.push_str(rest);
-            break;
-        };
-        cleaned.push_str(&rest[..i]);
-        let close = match marker {
-            "<!--" => "-->",
-            "<![CDATA[" => "]]>",
-            _ => "?>",
-        };
-        let after = &rest[i + marker.len()..];
-        let end = after.find(close)?;
-        rest = &after[end + close.len()..];
-    }
-    let open = format!("<{tag}>");
-    let open_attr = format!("<{tag} ");
-    let close = format!("</{tag}>");
-    let mut found: Option<String> = None;
-    let mut hay = cleaned.as_str();
-    loop {
-        let plain = hay.find(&open);
-        let attr = hay.find(&open_attr);
-        let (idx, is_attr) = match (plain, attr) {
-            (Some(a), Some(b)) => {
-                if a <= b {
-                    (a, false)
-                } else {
-                    (b, true)
-                }
+    let bytes = xml.as_bytes();
+    let name_ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':');
+    let mut stack: Vec<&str> = Vec::new();
+    let mut occurrences = 0usize;
+    let mut result: Option<String> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = xml[i..].find('<') else { break };
+        let lt = i + rel;
+        // Comments/CDATA/PIs at tag position are skipped whole;
+        // the same spellings inside an attribute value never
+        // reach here (opening tags are scanned quote-aware).
+        let mut skipped = false;
+        for (open, close) in [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")] {
+            if xml[lt..].starts_with(open) {
+                let after = lt + open.len();
+                i = after + xml[after..].find(close)? + close.len();
+                skipped = true;
+                break;
             }
-            (Some(a), None) => (a, false),
-            (None, Some(b)) => (b, true),
-            (None, None) => break,
-        };
-        if found.is_some() {
+        }
+        if skipped {
+            continue;
+        }
+        if xml[lt..].starts_with("<!") {
+            // DOCTYPE/ENTITY can define entities or carry fake
+            // fields in an internal subset; never needed here.
+            return None;
+        }
+        if xml[lt..].starts_with("</") {
+            let name_start = lt + 2;
+            let mut j = name_start;
+            while j < bytes.len() && name_ok(bytes[j]) {
+                j += 1;
+            }
+            if j == name_start {
+                return None;
+            }
+            let name = &xml[name_start..j];
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            if bytes.get(j) != Some(&b'>') || stack.pop() != Some(name) {
+                return None; // malformed or unbalanced close
+            }
+            i = j + 1;
+            continue;
+        }
+        // Opening tag: name, then quote-aware scan to '>'.
+        let name_start = lt + 1;
+        if !bytes
+            .get(name_start)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            return None; // bare '<' in text is not XML
+        }
+        let mut j = name_start;
+        while j < bytes.len() && name_ok(bytes[j]) {
+            j += 1;
+        }
+        let name = &xml[name_start..j];
+        let mut quote: Option<u8> = None;
+        let mut gt = None;
+        for k in j..bytes.len() {
+            match (quote, bytes[k]) {
+                (Some(q), b) if b == q => quote = None,
+                (Some(_), _) => {}
+                (None, b'"' | b'\'') => quote = Some(bytes[k]),
+                (None, b'>') => {
+                    gt = Some(k);
+                    break;
+                }
+                (None, b'<') => return None,
+                (None, _) => {}
+            }
+        }
+        let gt = gt?;
+        let self_closing = xml[lt..gt].trim_end().ends_with('/');
+        if name != tag {
+            if !self_closing {
+                stack.push(name);
+            }
+            i = gt + 1;
+            continue;
+        }
+        occurrences += 1;
+        if occurrences > 1 {
             return None; // duplicate field: ambiguous
         }
-        let after_open = if is_attr {
-            // Quote-aware '>': an attribute value may contain
-            // '>' (or a fake close tag) without ending the tag.
-            let bytes = hay.as_bytes();
-            let mut gt = None;
-            let mut quote: Option<u8> = None;
-            for i in idx..bytes.len() {
-                match (quote, bytes[i]) {
-                    (Some(q), b) if b == q => quote = None,
-                    (Some(_), _) => {}
-                    (None, b'"' | b'\'') => quote = Some(bytes[i]),
-                    (None, b'>') => {
-                        gt = Some(i);
-                        break;
-                    }
-                    (None, _) => {}
-                }
+        if direct_only && !stack.is_empty() {
+            // Nested occurrence: not a direct child, and a
+            // second (direct) one would be ambiguous above.
+            if !self_closing {
+                stack.push(name);
             }
-            let gt = gt?;
-            if hay[idx..gt].trim_end().ends_with('/') {
-                return None; // self-closing: no text field
-            }
-            &hay[gt + 1..]
-        } else {
-            &hay[idx + open.len()..]
-        };
-        let end = after_open.find(&close)?;
-        let raw = &after_open[..end];
-        if raw.contains('<') {
-            return None; // nested markup is not a text field
+            i = gt + 1;
+            continue;
         }
-        let text = decode_xml_entities(raw)?.trim().to_string();
+        if self_closing {
+            i = gt + 1; // empty field: result stays None
+            continue;
+        }
+        // Capture text up to the matching close; any other '<'
+        // is nested markup, not a text field.
+        let content = gt + 1;
+        let close_lt = content + xml[content..].find('<')?;
+        if !xml[close_lt..].starts_with(&format!("</{tag}")) {
+            return None;
+        }
+        let mut j = close_lt + 2 + tag.len();
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'>') {
+            return None;
+        }
+        let text = decode_xml_entities(&xml[content..close_lt])?
+            .trim()
+            .to_string();
         if text.chars().any(|c| c.is_control()) {
             return None;
         }
-        found = if text.is_empty() { None } else { Some(text) };
-        hay = &after_open[end + close.len()..];
-        // A second occurrence (even empty) is ambiguity; the
-        // loop's found check only fires when first was non-empty,
-        // so check explicitly here.
-        if hay.contains(&open) || hay.contains(&open_attr) {
-            return None;
-        }
-        break;
+        result = if text.is_empty() { None } else { Some(text) };
+        i = j + 1;
     }
-    found
+    if !stack.is_empty() {
+        return None; // unclosed elements: malformed document
+    }
+    result
 }
 
 fn decode_xml_entities(raw: &str) -> Option<String> {
@@ -1366,13 +1416,13 @@ fn snapper_point(num: &str, info: &str, now: i64) -> Option<RestorePoint> {
         Some(body)
     })()
     .unwrap_or("");
-    let date_label = xml_field(inner, "date").unwrap_or_default();
-    let desc: String = xml_field(inner, "description")
+    let date_label = xml_direct_child_field(inner, "date").unwrap_or_default();
+    let desc: String = xml_direct_child_field(inner, "description")
         .unwrap_or_default()
         .chars()
         .take(256)
         .collect();
-    let typ = xml_field(inner, "type").unwrap_or_default();
+    let typ = xml_direct_child_field(inner, "type").unwrap_or_default();
     let kind = match typ.as_str() {
         "single" => SnapshotKind::Manual,
         "pre" | "post" => SnapshotKind::PreUpdate,
@@ -4359,6 +4409,26 @@ mod hostile_audit_tests {
             xml_field("<description>a &bogus; b</description>", "description"),
             None
         );
+        // A field spelled inside another element's attribute value
+        // is not an element, and fields nested inside a wrapper
+        // are not snapper's direct <snapshot> children: neither
+        // may verify a restore point.
+        assert_eq!(
+            xml_field("<x note=\"<type>single</type>\"></x>", "type"),
+            None
+        );
+        let now = 1_800_000_000;
+        for bad in [
+            "<snapshot><x note=\"<date>2026-12-14 09:30:00</date>\">\
+             </x><type>single</type></snapshot>",
+            "<snapshot><description><date>2026-12-14 09:30:00</date>\
+             <type>single</type></description></snapshot>",
+        ] {
+            assert!(
+                !super::snapper_point("3", bad, now).unwrap().verified,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -1713,7 +1713,7 @@ sed 's/^disk_size_gib=/disk_size_gib =/' "$DISTRO/fixtures/install/plan.conf" \
   > "$PLAN_TMP/space-eq.conf"
 sed 's/^disk_size_gib=16$/disk_size_gib=16 /' "$DISTRO/fixtures/install/plan.conf" \
   > "$PLAN_TMP/trailing-space.conf"
-python3 -c 'import sys; sys.stdout.buffer.write(open(sys.argv[1],"rb").read().replace(b"\n", b"\r\n"))' \
+awk '{ printf "%s\r\n", $0 }' \
   "$DISTRO/fixtures/install/plan.conf" > "$PLAN_TMP/crlf.conf"
 for bad_plan in leading-space space-eq trailing-space crlf; do
   if python3 "$DISTRO/check-install-plan.py" "$PLAN_TMP/$bad_plan.conf" >/dev/null 2>&1; then
