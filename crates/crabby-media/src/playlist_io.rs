@@ -741,6 +741,12 @@ pub fn export_m3u(
             continue;
         }
         let mut line = sanitize_line(&raw_path);
+        if relative_to.is_some() && !path.is_absolute() {
+            // Portable relative entries use forward slashes on
+            // every OS (Windows players accept them; Unix ones
+            // cannot read "..\\rock\\a.mp3" as a path at all).
+            line = line.replace('\\', "/");
+        }
         if line.starts_with('#') {
             line = format!("./{line}");
         }
@@ -792,7 +798,10 @@ pub fn export_pls(
             report.skipped_overlong += 1;
             continue;
         }
-        let line = sanitize_line(&raw_path);
+        let mut line = sanitize_line(&raw_path);
+        if relative_to.is_some() && !path.is_absolute() {
+            line = line.replace('\\', "/");
+        }
         if line.is_empty() || line.chars().count() > MAX_ENTRY_CHARS {
             report.skipped_overlong += 1;
             continue;
@@ -1290,22 +1299,30 @@ mod tests {
 
     #[test]
     fn export_round_trips_m3u_and_pls_relative() {
-        let (lib, ids) = library_with(&["/music/rock/a.mp3", "/music/pop/b.flac"]);
+        #[cfg(not(windows))]
+        let (a, b, base) = ("/music/rock/a.mp3", "/music/pop/b.flac", "/music/lists");
+        #[cfg(windows)]
+        let (a, b, base) = (
+            r"C:\music\rock\a.mp3",
+            r"C:\music\pop\b.flac",
+            r"C:\music\lists",
+        );
+        let (lib, ids) = library_with(&[a, b]);
         let mut playlist = Playlist::new("Mix");
         playlist.track_ids = vec![ids[0], 9999, ids[1]];
-        let m3u = export_m3u(&playlist, &lib, Some(Path::new("/music/lists")));
+        let m3u = export_m3u(&playlist, &lib, Some(Path::new(base)));
         assert_eq!((m3u.written, m3u.skipped_dangling), (2, 1));
         assert!(m3u.text.contains("../rock/a.mp3"));
         let parsed = parse_m3u(&m3u.text);
         assert_eq!(parsed.name.as_deref(), Some("Mix"));
-        let report = resolve_import(&parsed, Path::new("/music/lists"), &lib);
+        let report = resolve_import(&parsed, Path::new(base), &lib);
         assert_eq!(report.track_ids, vec![ids[0], ids[1]]);
 
         let pls = export_pls(&playlist, &lib, None);
         assert!(pls.text.contains("NumberOfEntries=2"));
         let parsed = parse_pls(&pls.text);
         assert_eq!(parsed.entries.len(), 2);
-        assert_eq!(parsed.entries[0].location, "/music/rock/a.mp3");
+        assert_eq!(parsed.entries[0].location, a);
     }
 
     #[test]
@@ -1351,10 +1368,18 @@ mod tests {
 
     #[test]
     fn xspf_round_trip_and_hostile() {
-        let (lib, ids) = library_with(&["/music/rock/a & b.mp3", "/music/pop/b.flac"]);
+        #[cfg(not(windows))]
+        let (a, b, base) = ("/music/rock/a & b.mp3", "/music/pop/b.flac", "/music/lists");
+        #[cfg(windows)]
+        let (a, b, base) = (
+            r"C:\music\rock\a & b.mp3",
+            r"C:\music\pop\b.flac",
+            r"C:\music\lists",
+        );
+        let (lib, ids) = library_with(&[a, b]);
         let mut playlist = Playlist::new("Mix <One>");
         playlist.track_ids = vec![ids[0], 9999, ids[1]];
-        let out = export_xspf(&playlist, &lib, Some(Path::new("/music/lists")));
+        let out = export_xspf(&playlist, &lib, Some(Path::new(base)));
         assert_eq!((out.written, out.skipped_dangling), (2, 1));
         assert!(out.text.contains("Mix &lt;One&gt;"));
         assert!(out.text.contains("../rock/a%20%26%20b.mp3"));
@@ -1367,7 +1392,7 @@ mod tests {
         assert_eq!(parsed.name.as_deref(), Some("Mix <One>"));
         assert_eq!(parsed.entries.len(), 2);
         assert_eq!(parsed.entries[0].duration_secs, Some(61.4));
-        let report = resolve_import(&parsed, Path::new("/music/lists"), &lib);
+        let report = resolve_import(&parsed, Path::new(base), &lib);
         assert_eq!(report.track_ids, vec![ids[0], ids[1]]);
 
         // Remote + location-less tracks: preserved / counted.

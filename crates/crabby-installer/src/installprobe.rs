@@ -82,6 +82,53 @@ fn os_release_is_crabby(text: &str) -> bool {
     seen == 1
 }
 
+/// True when the opened file has more than one hard link.
+/// Unix reads `nlink`; Windows asks the handle
+/// (`GetFileInformationByHandle`), since std metadata does
+/// not expose the count there.
+fn has_multiple_links(file: &fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().map(|m| m.nlink() > 1).unwrap_or(true)
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        #[derive(Default)]
+        struct ByHandleFileInformation {
+            file_attributes: u32,
+            creation_time: [u32; 2],
+            last_access_time: [u32; 2],
+            last_write_time: [u32; 2],
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandle(
+                file: *mut c_void,
+                information: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let mut info = ByHandleFileInformation::default();
+        let ok =
+            unsafe { GetFileInformationByHandle(file.as_raw_handle() as *mut c_void, &mut info) };
+        ok == 0 || info.number_of_links > 1
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        false
+    }
+}
+
 /// Read the canonical os-release through a no-follow handle
 /// whose identity matches the stat that was containment-
 /// checked, bounded, refusing hard links (a hard-linked host
@@ -110,9 +157,12 @@ fn read_os_release(path: &Path) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if opened.dev() != meta.dev() || opened.ino() != meta.ino() || opened.nlink() > 1 {
+        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
             return Err("target-root-not-crabby".into());
         }
+    }
+    if has_multiple_links(&file) {
+        return Err("target-root-not-crabby".into());
     }
     let mut bytes = Vec::new();
     file.take(MAX_OS_RELEASE_BYTES + 1)
@@ -228,7 +278,14 @@ pub fn write_install_probe_token(target_root: &Path, token: &str) -> Result<Path
     let canon = target_root
         .canonicalize()
         .map_err(|_| "target-root-missing".to_string())?;
-    if canon == Path::new("/") {
+    // Bare root in any spelling ("/", "C:\\", canonical
+    // "\\\\?\\C:\\"): no normal component below the root.
+    if canon.components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        )
+    }) {
         return Err("target-root-is-running-root".into());
     }
     // A bind mount of the running root at another path is the
@@ -274,12 +331,8 @@ pub fn write_install_probe_token(target_root: &Path, token: &str) -> Result<Path
     if !opened.is_file() {
         return Err("marker-not-a-regular-file".into());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if opened.nlink() > 1 {
-            return Err("marker-not-a-regular-file".into());
-        }
+    if has_multiple_links(&file) {
+        return Err("marker-not-a-regular-file".into());
     }
     file.set_len(0).map_err(|e| format!("write-marker:{e}"))?;
     file.write_all(format!("{token}\n").as_bytes())

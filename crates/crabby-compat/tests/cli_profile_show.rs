@@ -224,7 +224,7 @@ fn prefix_found_in_registry_is_ready() {
         format!(
             "# crabby-compat prefix registry v1\n\
              P\tgame-pfx\tGame\t{}\twine\twin64\t-\t0\t-\n",
-            prefix.display()
+            prefix.display().to_string().replace('\\', "\\\\")
         ),
     )
     .unwrap();

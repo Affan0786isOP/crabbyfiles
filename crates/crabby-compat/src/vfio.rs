@@ -825,16 +825,49 @@ pub fn load_prepared_state(path: &Path) -> Result<Vec<(PciAddress, Option<String
     load_prepared_state_with_identity(path).map(|(recorded, _identity)| recorded)
 }
 
-/// [`load_prepared_state`] plus the `(dev, ino)` identity of
-/// the inode actually read, so a caller that deletes the
+/// Identity of a prepared-state file incarnation:
+/// `(dev, ino, ctime, ctime_nsec, mtime, mtime_nsec, len,
+/// mode)`. `(dev, ino)` alone is not enough: filesystems
+/// such as ext4 promptly reuse a freed inode for the next
+/// file created in the same directory, so a foreign file
+/// swapped onto the state path can carry the very inode we
+/// read. The nanosecond timestamps/length/mode of the file
+/// actually read distinguish that incarnation; a later touch
+/// of our own state file likewise leaves it in place, which
+/// is the safe direction.
+pub type PreparedStateIdentity = (u64, u64, i64, i64, i64, i64, u64, u32);
+
+#[cfg(unix)]
+fn prepared_state_identity(meta: &std::fs::Metadata) -> PreparedStateIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.len(),
+        meta.mode(),
+    )
+}
+
+/// [`load_prepared_state`] plus the identity of the file
+/// incarnation actually read, so a caller that deletes the
 /// state file after a successful restore can prove the path
-/// still names that inode (see
+/// still names that incarnation (see
 /// [`remove_prepared_state_if_unchanged`]) instead of deleting
 /// whatever was swapped onto the path during the restore.
 /// `None` only where the platform exposes no identity.
 pub fn load_prepared_state_with_identity(
     path: &Path,
-) -> Result<(Vec<(PciAddress, Option<String>)>, Option<(u64, u64)>), String> {
+) -> Result<
+    (
+        Vec<(PciAddress, Option<String>)>,
+        Option<PreparedStateIdentity>,
+    ),
+    String,
+> {
     const MAX_STATE_BYTES: u64 = 64 * 1024;
     // Restore executes sysfs writes from this record, so it
     // must be read from where the spelled path says, not
@@ -874,14 +907,13 @@ pub fn load_prepared_state_with_identity(
         .map_err(|e| format!("cannot stat vfio state {}: {e}", path.display()))?;
     #[cfg(unix)]
     let identity = {
-        use std::os::unix::fs::MetadataExt;
-        if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+        if prepared_state_identity(&opened) != prepared_state_identity(&meta) {
             return Err(format!(
                 "vfio state {} changed while opening; refusing",
                 path.display()
             ));
         }
-        Some((opened.dev(), opened.ino()))
+        Some(prepared_state_identity(&opened))
     };
     #[cfg(not(unix))]
     let identity = {
@@ -914,14 +946,13 @@ pub fn load_prepared_state_with_identity(
 /// symlinked parent component likewise leaves it in place.
 pub fn remove_prepared_state_if_unchanged(
     path: &Path,
-    identity: Option<(u64, u64)>,
+    identity: Option<PreparedStateIdentity>,
 ) -> Result<bool, String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         crate::detection::refuse_symlinked_dir_components(parent, "vfio state directory")?;
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         let Some(identity) = identity else {
             return Ok(false);
         };
@@ -929,7 +960,7 @@ pub fn remove_prepared_state_if_unchanged(
             Ok(meta)
                 if !meta.file_type().is_symlink()
                     && meta.is_file()
-                    && (meta.dev(), meta.ino()) == identity =>
+                    && prepared_state_identity(&meta) == identity =>
             {
                 std::fs::remove_file(path)
                     .map(|()| true)
@@ -1486,6 +1517,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn already_vfio_and_driverless_devices() {
         let g = vec![IommuGroup {
@@ -1580,6 +1612,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn probe_sysfs_fixture() {
         let root = fixture_dir("vfio");
@@ -1609,6 +1642,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn probe_hostile_attr_files_do_not_hang_or_load() {
         // A fifo or oversized planted attr under the sysfs root
@@ -1650,6 +1684,7 @@ mod tests {
         dev
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn probe_fail_closed_on_incomplete_picture() {
         // Out-of-range vendor (would truncate as u16), class
@@ -1831,6 +1866,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn executor_prepare_restore_and_hostile_refusals() {
         use crate::detection::testutil::make_exe;

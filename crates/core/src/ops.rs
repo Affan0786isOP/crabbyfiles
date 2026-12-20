@@ -385,12 +385,16 @@ fn measure_dir(path: &Path, ancestors: &mut Vec<PathBuf>) -> Totals {
     }
     ancestors.push(canon);
     let (mut files, mut bytes) = (0u64, 0u64);
-    if let Ok(read) = fs::read_dir(path) {
-        for item in read.flatten() {
-            let child = measure_inner(&item.path(), ancestors);
-            files += child.files;
-            bytes = bytes.saturating_add(child.bytes);
-        }
+    // Collect before recursing: holding the ReadDir iterator
+    // (a large find-data buffer on Windows) in every frame
+    // multiplies stack use per level.
+    let children: Vec<PathBuf> = fs::read_dir(path)
+        .map(|read| read.flatten().map(|item| item.path()).collect())
+        .unwrap_or_default();
+    for child_path in &children {
+        let child = measure_inner(child_path, ancestors);
+        files += child.files;
+        bytes = bytes.saturating_add(child.bytes);
     }
     ancestors.pop();
     Totals { files, bytes }
@@ -399,7 +403,10 @@ fn measure_dir(path: &Path, ancestors: &mut Vec<PathBuf>) -> Totals {
 /// Deepest folder nesting a tree copy/delete/measure will walk.
 /// Bounds recursion (stack) on adversarial or pathological
 /// trees; deeper items are reported as failures, not crashed on.
-pub const MAX_TREE_DEPTH: usize = 256;
+/// 64, not deeper: the walk recurses per level and a Windows
+/// thread's default 1 MiB stack overflowed (STATUS_STACK_OVERFLOW)
+/// at 256 levels of debug frames before this bound could fire.
+pub const MAX_TREE_DEPTH: usize = 64;
 
 struct ProgressState<'a> {
     totals: Totals,
@@ -640,11 +647,18 @@ fn copy_dir(
     // immediately.
     let failures_before = state.total_failures;
     let mut result = Ok(());
-    match fs::read_dir(src) {
-        Ok(read) => {
-            for item in read {
-                let item = match item {
-                    Ok(item) => item,
+    // Collect entry names before recursing (see measure_dir:
+    // the live ReadDir iterator inflates every stack frame).
+    let entries: io::Result<Vec<io::Result<(PathBuf, std::ffi::OsString)>>> = fs::read_dir(src)
+        .map(|read| {
+            read.map(|item| item.map(|item| (item.path(), item.file_name())))
+                .collect()
+        });
+    match entries {
+        Ok(entries) => {
+            for entry in entries {
+                let (child_src, file_name) = match entry {
+                    Ok(pair) => pair,
                     Err(e) => {
                         state.record(src, &OpError::Io(e));
                         continue;
@@ -654,8 +668,7 @@ fn copy_dir(
                     result = Err(e);
                     break;
                 }
-                let child_src = item.path();
-                let child_dest = dest.join(item.file_name());
+                let child_dest = dest.join(&file_name);
                 let step = match resolve_conflict(&child_dest, policy) {
                     Ok(Some(resolved)) => {
                         copy_recursive(&child_src, &resolved, policy, state, ancestors)

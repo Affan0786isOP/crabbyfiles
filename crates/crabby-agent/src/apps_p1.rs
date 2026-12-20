@@ -8607,7 +8607,7 @@ impl SemanticApp for CalendarApp {
                     &[
                         ("calendar_id", "string", true),
                         ("address", "string", true),
-                        ("role", "string", false),
+                        ("share_role", "string", false),
                     ],
                 ),
                 destructive(
@@ -8615,7 +8615,7 @@ impl SemanticApp for CalendarApp {
                     &[
                         ("calendar_id", "string", true),
                         ("address", "string", true),
-                        ("role", "string", false),
+                        ("share_role", "string", false),
                         ("act_on_behalf", "boolean", false),
                     ],
                 ),
@@ -8638,7 +8638,7 @@ impl SemanticApp for CalendarApp {
                     &[
                         ("calendar_id", "string", false),
                         ("address", "string", true),
-                        ("role", "string", false),
+                        ("share_role", "string", false),
                     ],
                 ),
                 verb(
@@ -11162,7 +11162,7 @@ impl SemanticApp for CalendarApp {
                     .sharing_plan(
                         arg_str(args, "calendar_id")?,
                         arg_str(args, "address")?,
-                        opt_str(args, "role")?.unwrap_or_default(),
+                        opt_str(args, "share_role")?.unwrap_or_default(),
                         now,
                     )
                     .map_err(classify)?;
@@ -11179,7 +11179,7 @@ impl SemanticApp for CalendarApp {
                     .sharing_apply(
                         arg_str(args, "calendar_id")?,
                         arg_str(args, "address")?,
-                        opt_str(args, "role")?.unwrap_or_default(),
+                        opt_str(args, "share_role")?.unwrap_or_default(),
                         opt_bool(args, "act_on_behalf", false)?,
                         confirmed,
                         now,
@@ -11251,7 +11251,7 @@ impl SemanticApp for CalendarApp {
                     .invitee_create(
                         opt_str(args, "calendar_id")?.unwrap_or_default(),
                         arg_str(args, "address")?,
-                        opt_str(args, "role")?.unwrap_or("viewer"),
+                        opt_str(args, "share_role")?.unwrap_or("viewer"),
                         confirmed,
                         now,
                     )

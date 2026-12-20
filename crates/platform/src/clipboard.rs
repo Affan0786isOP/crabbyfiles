@@ -537,10 +537,17 @@ mod tests {
     #[test]
     fn owned_files_multi_target() {
         let mut c = OwnedClipboard::new();
+        #[cfg(not(windows))]
         let paths = vec![
             PathBuf::from("/tmp/a b.txt"),
             PathBuf::from("relative.txt"),
             PathBuf::from("/tmp/c.txt"),
+        ];
+        #[cfg(windows)]
+        let paths = vec![
+            PathBuf::from(r"C:\tmp\a b.txt"),
+            PathBuf::from("relative.txt"),
+            PathBuf::from(r"C:\tmp\c.txt"),
         ];
         assert!(c.set_files(&paths, true));
         assert_eq!(c.files().map(|(p, cut)| (p.len(), cut)), Some((2, true)));
@@ -551,11 +558,25 @@ mod tests {
         assert!(targets.contains(&CRABBY_CLIP_TARGET));
         // Cut rides the GNOME target; plain text is plain paths.
         let gnome = String::from_utf8(c.serve(GNOME_COPIED_FILES).unwrap()).unwrap();
-        assert!(gnome.starts_with("cut\nfile:///tmp/a%20b.txt"), "{gnome}");
-        assert_eq!(
-            c.serve("UTF8_STRING"),
-            Some(b"/tmp/a b.txt\n/tmp/c.txt".to_vec())
-        );
+        #[cfg(not(windows))]
+        {
+            assert!(gnome.starts_with("cut\nfile:///tmp/a%20b.txt"), "{gnome}");
+            assert_eq!(
+                c.serve("UTF8_STRING"),
+                Some(b"/tmp/a b.txt\n/tmp/c.txt".to_vec())
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                gnome.starts_with("cut\nfile:///C:/tmp/a%20b.txt"),
+                "{gnome}"
+            );
+            assert_eq!(
+                c.serve("UTF8_STRING"),
+                Some(b"C:\\tmp\\a b.txt\nC:\\tmp\\c.txt".to_vec())
+            );
+        }
         let marker = String::from_utf8(c.serve(CRABBY_CLIP_TARGET).unwrap()).unwrap();
         assert!(marker.starts_with("crabbyfiles-clipboard-v1:cut\n"));
         assert!(c.serve("image/png").is_none());

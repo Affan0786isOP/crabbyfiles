@@ -16505,6 +16505,14 @@ mod tests {
             }
             first_line
         });
+        // The upgrade itself, independent of whether this host
+        // can build a TLS client (no system CA bundle on
+        // Windows: the fetch then errors before CONNECT, as in
+        // https_via_proxy_connect_tunnel_then_tls).
+        assert_eq!(
+            hsts_upgraded_url(&format!("http://sub.{host}/page")),
+            format!("https://sub.{host}/page")
+        );
         let proxy = parse_proxy(&format!("http://127.0.0.1:{port}")).unwrap();
         let result = fetch_http_via(
             &format!("http://sub.{host}/page"),
@@ -16514,7 +16522,14 @@ mod tests {
         );
         assert!(result.is_err(), "proxy refused the tunnel");
         let first_line = server.join().unwrap();
-        assert_eq!(first_line, format!("CONNECT sub.{host}:443 HTTP/1.1"));
+        if first_line.is_empty() {
+            assert!(
+                matches!(result, Err(FetchError::Tls(_))),
+                "no CONNECT and not a pre-connect TLS failure: {result:?}"
+            );
+        } else {
+            assert_eq!(first_line, format!("CONNECT sub.{host}:443 HTTP/1.1"));
+        }
         // Unpin (max-age=0 from the host itself).
         let mut state = lock_net();
         state.hsts.observe_response(
