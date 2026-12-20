@@ -482,7 +482,20 @@ pub fn read_battery() -> (BatteryStatus, String) {
 
 /// Default-route interface from `/proc/net/route` text.
 pub fn parse_default_route(content: &str) -> Option<String> {
+    // Canonical kernel spellings only: hex flags without sign,
+    // decimal metric without sign/leading zeros.
+    let canonical_metric = |v: &str| -> Option<u32> {
+        if v.is_empty()
+            || v.len() > 10
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok()
+    };
     let mut best: Option<(u32, String)> = None;
+    let mut ambiguous = false;
     for line in content.lines().skip(1).take(4096) {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() < 8 {
@@ -492,20 +505,35 @@ pub fn parse_default_route(content: &str) -> Option<String> {
         // destination 00000000 is the default route, flag 0x1 =
         // up. The kernel picks the lowest metric, not the
         // first line.
+        if f[3].is_empty() || !f[3].bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
         let flags = u32::from_str_radix(f[3], 16).unwrap_or(0);
         // Destination 0 with a non-zero mask is not a default
-        // route, and an unparseable metric must not default to
-        // 0 and win lowest-metric selection.
+        // route, and a present-but-non-canonical metric is not
+        // metric 0 and must not win lowest-metric selection.
         if f[1] == "00000000" && f[7] == "00000000" && flags & 0x1 != 0 && is_valid_iface(f[0]) {
-            let Some(metric) = f[6].parse::<u32>().ok() else {
+            let Some(metric) = canonical_metric(f[6]) else {
                 continue;
             };
-            if best.as_ref().is_none_or(|(m, _)| metric < *m) {
-                best = Some((metric, f[0].to_string()));
+            match &best {
+                None => best = Some((metric, f[0].to_string())),
+                Some((m, _)) if metric < *m => {
+                    best = Some((metric, f[0].to_string()));
+                    ambiguous = false;
+                }
+                // Equal-metric defaults via different ifaces are
+                // ambiguous (ECMP/spliced): claim neither.
+                Some((m, iface)) if metric == *m && iface != f[0] => ambiguous = true,
+                _ => {}
             }
         }
     }
-    best.map(|(_, iface)| iface)
+    if ambiguous {
+        None
+    } else {
+        best.map(|(_, iface)| iface)
+    }
 }
 
 fn is_valid_iface(name: &str) -> bool {
@@ -520,6 +548,7 @@ fn is_valid_iface(name: &str) -> bool {
 /// The file carries no SSID, so none is ever produced here.
 pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
     let mut out: Vec<(String, f64)> = Vec::new();
+    let mut conflicted: Vec<String> = Vec::new();
     for line in content.lines().take(4096) {
         let Some((iface, rest)) = line.split_once(':') else {
             continue;
@@ -533,17 +562,32 @@ pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
         if fields.len() < 2 {
             continue;
         }
-        if let Ok(link) = fields[1].trim_end_matches('.').parse::<f64>() {
+        // /proc spelling: plain decimal with optional trailing
+        // dot (`49.`), never signed/scientific (`+70`, `7e1`).
+        let raw = fields[1].trim_end_matches('.');
+        let plain = !raw.is_empty()
+            && raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && raw.matches('.').count() <= 1;
+        if !plain {
+            continue;
+        }
+        if let Ok(link) = raw.parse::<f64>() {
             if link.is_finite() && (0.0..=1000.0).contains(&link) {
-                // Duplicate rows for one interface: keep the
-                // strongest reading, not whichever came first.
-                match out.iter_mut().find(|(n, _)| n == iface) {
-                    Some(slot) => slot.1 = slot.1.max(link),
+                match out.iter().find(|(n, _)| n == iface) {
+                    // Conflicting duplicate rows drop the iface:
+                    // the first row must not spoof full signal.
+                    Some((_, prev)) if *prev != link => {
+                        if !conflicted.iter().any(|n| n == iface) {
+                            conflicted.push(iface.to_string());
+                        }
+                    }
+                    Some(_) => {}
                     None => out.push((iface.to_string(), link)),
                 }
             }
         }
     }
+    out.retain(|(n, _)| !conflicted.iter().any(|c| c == n));
     out
 }
 
@@ -757,7 +801,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         return Vec::new();
     }
     let mut out: Vec<LockNotification> = Vec::new();
-    // Ids seen in any well-formed row, read or unread: a read
+    // Ids claimed by a read row or shown unread row: a read
     // row suppresses a later unread duplicate of the same id,
     // and for unread duplicates the newest row wins. Hash
     // set/index, not Vec scans: rows are pub-input content,
@@ -782,12 +826,13 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         {
             continue;
         }
-        // Canonical integers only ("+1", " 1", "01" are not
-        // the writer's format).
+        // Canonical spellings only: `+1`/`01` are not ids/times
+        // the history writer emits.
         let canonical = |v: &str| {
             !v.is_empty()
-                && v.bytes().all(|c| c.is_ascii_digit())
-                && (v.len() == 1 || !v.starts_with('0'))
+                && v.len() <= 19
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && !(v.len() > 1 && v.starts_with('0'))
         };
         if !canonical(f[0]) || !canonical(f[1]) {
             continue;
@@ -798,6 +843,13 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         // Created must be a plausible, not future-dated time.
         if created < 0 || created > now_unix.saturating_add(300) {
             continue;
+        }
+        // A read row claims its id before field validation: an
+        // unread twin must not resurrect it on the lock screen.
+        // Unread duplicates are resolved below (newest wins).
+        if f[3] == "1" {
+            seen_ids.insert(id);
+            continue; // already read: not waiting on the lock screen
         }
         // Every field must unescape cleanly — including
         // category/icon/actions. A malformed category escape
@@ -813,10 +865,6 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         ) else {
             continue;
         };
-        if f[3] == "1" {
-            seen_ids.insert(id);
-            continue; // already read: not waiting on the lock screen
-        }
         let app = sanitize_display_text(&app, 64);
         let title = sanitize_display_text(&title, 120);
         let body = sanitize_display_text(&body, 240);
@@ -2178,6 +2226,50 @@ bob:x:1001:1001:Bob:/home/bob:/bin/bash
                 assert!(n.at_unix >= 0);
             }
         }
+    }
+    #[test]
+    fn proof16_notifications_duplicate_and_malformed_fields() {
+        // First row for an id wins even when read: a second unread
+        // twin must not resurrect it on the lock screen.
+        let text = "crabby-shell-notifications 1\n1\t100\t1\t1\t0\tMail\tRead\tBody\t\tchat\t\n1\t200\t1\t0\t0\tMail\tUnread twin\tBody\t\tchat\t\n";
+        assert!(parse_notifications(text).is_empty());
+        // Non-canonical id/created and malformed escapes in any
+        // field (incl. category/icon/actions) skip the row.
+        for row in [
+            "+1\t100\t1\t0\t0\tMail\tT\tB\t\tchat\t",
+            "01\t100\t1\t0\t0\tMail\tT\tB\t\tchat\t",
+            "1\t+100\t1\t0\t0\tMail\tT\tB\t\tchat\t",
+            "1\t0100\t1\t0\t0\tMail\tT\tB\t\tchat\t",
+            "1\t100\t1\t0\t0\tMail\tT\tB\t\\q\tchat\t",
+            "1\t100\t1\t0\t0\tMail\tT\tB\t\t\\q\t",
+            "1\t100\t1\t0\t0\tMail\tT\tB\t\tchat\t\\q",
+        ] {
+            let text = format!("crabby-shell-notifications 1\n{row}\n");
+            assert!(parse_notifications(&text).is_empty(), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn proof16_route_and_wireless_conflicts_are_unknown() {
+        // Equal-metric default routes via different ifaces: ambiguous.
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 0101A8C0 0003 0 0 100 00000000\nwlan0 00000000 0101A8C0 0003 0 0 100 00000000\n";
+        assert_eq!(parse_default_route(route), None);
+        // Non-canonical metric/flags are not kernel spellings.
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 0101A8C0 +3 0 0 100 00000000\n";
+        assert_eq!(parse_default_route(route), None);
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 0101A8C0 0003 0 0 +100 00000000\n";
+        assert_eq!(parse_default_route(route), None);
+        // Conflicting duplicate wireless rows drop the iface rather
+        // than letting the first spoof full signal.
+        let wireless = "wlan0: 0000 70. -40. -256 0 0 0\nwlan0: 0000 1. -90. -256 0 0 0\n";
+        assert!(
+            parse_wireless(wireless).is_empty(),
+            "{:?}",
+            parse_wireless(wireless)
+        );
+        // Scientific-notation / signed link values are not /proc spellings.
+        assert!(parse_wireless("wlan0: 0000 7e1 -40. -256 0 0 0\n").is_empty());
+        assert!(parse_wireless("wlan0: 0000 +70. -40. -256 0 0 0\n").is_empty());
     }
 }
 

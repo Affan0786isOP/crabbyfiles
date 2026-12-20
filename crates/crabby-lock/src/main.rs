@@ -338,7 +338,27 @@ impl App {
             last_media_refresh: Instant::now(),
             battery,
             network,
-            policy: AutoLockPolicy::default(),
+            policy: {
+                // Enforce the shell lock policy file (Settings):
+                // idle/lock-on-sleep/preview/media come from the
+                // same file shell.lock_policy_* writes; missing
+                // or forged file = restrictive defaults. A
+                // present policy file is re-applied after
+                // apply_prefs() below so local prefs cannot
+                // weaken it.
+                let enforced = crabby_auth::lock_policy::load_enforced();
+                AutoLockPolicy {
+                    idle_minutes: if enforced.idle_timeout_secs == 0 {
+                        None
+                    } else {
+                        Some(((enforced.idle_timeout_secs + 59) / 60) as u32)
+                    },
+                    lock_on_suspend: enforced.lock_on_sleep,
+                    privacy: enforced.preview_mode.notification_privacy(),
+                    show_media_controls: enforced.media_controls_on_lock,
+                    ..AutoLockPolicy::default()
+                }
+            },
             a11y: AccessibilitySettings::default(),
             reject_demo: false,
             last_media_tick: now,
@@ -358,6 +378,24 @@ impl App {
                 .set_family_gate_load_error(Some(error), offset_min),
             None => app.controller.set_family_gate(family_gate, offset_min),
         }
+        // Lockout backoff from the enforced policy file. When a
+        // Settings policy file is actually present it also wins
+        // over the local prefs apply_prefs() just loaded for the
+        // enforced fields (idle/lock-on-sleep/preview/media);
+        // prefs still supply accessibility and the remaining
+        // policy fields. No policy file = prefs/defaults stand.
+        let enforced = crabby_auth::lock_policy::load_enforced();
+        if enforced.from_file {
+            app.policy.idle_minutes = if enforced.idle_timeout_secs == 0 {
+                None
+            } else {
+                Some(((enforced.idle_timeout_secs + 59) / 60) as u32)
+            };
+            app.policy.lock_on_suspend = enforced.lock_on_sleep;
+            app.policy.privacy = enforced.preview_mode.notification_privacy();
+            app.policy.show_media_controls = enforced.media_controls_on_lock;
+        }
+        app.controller.policy = enforced.lockout_policy();
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
             app.controller.announcement =
@@ -2748,7 +2786,6 @@ mod proof5_policy_tests {
     #[test]
     fn proof5_locked_live_policy_controls_refuse() {
         use super::{App, SeedState, DEMO_NOW_UNIX};
-        use crabby_lock::model::NotificationPrivacy;
         use crabby_lock::time::OffsetSource;
         let mut app = App::new(
             ui::ThemeKind::Light,
@@ -2771,7 +2808,10 @@ mod proof5_policy_tests {
         ] {
             app.activate(id);
         }
-        assert_eq!(app.policy.privacy, NotificationPrivacy::HideBody);
+        // Privacy starts at the enforced policy value (HideAll
+        // restrictive default when no Settings policy file is
+        // present); locked controls must not move it.
+        assert_eq!(app.policy.privacy, before.privacy);
         assert_eq!(app.policy.idle_minutes, before.idle_minutes);
         assert_eq!(app.policy.lock_on_suspend, before.lock_on_suspend);
         assert_eq!(app.policy.lock_on_lid_close, before.lock_on_lid_close);

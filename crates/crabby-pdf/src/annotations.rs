@@ -26,6 +26,10 @@ pub const MAX_RECTS_PER_ANNOTATION: usize = 1_000;
 pub const MAX_ANNOTATION_TEXT_CHARS: usize = 16_384;
 pub const MAX_ANNOTATION_QUOTE_CHARS: usize = 4_096;
 pub const MAX_ANNOTATION_AUTHOR_CHARS: usize = 512;
+/// Largest id/page that round-trips exactly through f64 JSON
+/// and the scanned-page cap respectively.
+pub const MAX_ANNOTATION_ID: u64 = (1 << 53) - 1;
+pub const MAX_ANNOTATION_PAGE: usize = 1_000_000;
 
 pub(crate) fn cap_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
@@ -76,8 +80,10 @@ impl PageRect {
         PageRect {
             x: sanitize_coord(self.x),
             y: sanitize_coord(self.y),
-            w: sanitize_coord(self.w).abs(),
-            h: sanitize_coord(self.h).abs(),
+            // Magnitude first: sanitize-then-abs clamped a
+            // -200000 width to 10000 while +200000 gave 100000.
+            w: sanitize_coord(self.w.abs()),
+            h: sanitize_coord(self.h.abs()),
         }
     }
     pub fn contains(&self, x: f32, y: f32) -> bool {
@@ -359,7 +365,20 @@ impl Annotation {
 
     fn from_json(v: &Json) -> Option<Annotation> {
         let id = v.get("id")?.as_u64()?;
+        if id > MAX_ANNOTATION_ID {
+            return None;
+        }
         let page = v.get("page")?.as_u64()? as usize;
+        if page > MAX_ANNOTATION_PAGE {
+            return None;
+        }
+        // An unknown colour is corrupt, not yellow.
+        if let Some(color) = v.get("color") {
+            match color.as_str() {
+                Some("yellow" | "green" | "blue" | "pink" | "orange") => {}
+                _ => return None,
+            }
+        }
         let created_unix = v.get("created_unix").and_then(|n| n.as_u64()).unwrap_or(0);
         let quote = v
             .get("quote")
@@ -459,6 +478,9 @@ impl AnnotationStore {
     /// the refusal as id 0 / `None`, never a wrapped duplicate.
     fn alloc_id(&mut self) -> Option<u64> {
         if self.items.len() >= MAX_ANNOTATIONS {
+            return None;
+        }
+        if self.next_id >= MAX_ANNOTATION_ID {
             return None;
         }
         self.next_id = self.next_id.checked_add(1)?;
@@ -599,7 +621,7 @@ impl AnnotationStore {
         for ann in self.sorted().into_iter().take(MAX_ANNOTATIONS) {
             if current_page != Some(ann.page) {
                 current_page = Some(ann.page);
-                out.push_str(&format!("\n## Page {}\n\n", ann.page + 1));
+                out.push_str(&format!("\n## Page {}\n\n", ann.page.saturating_add(1)));
             }
             let state = if ann.resolved { " [resolved]" } else { "" };
             let author = ann
@@ -689,7 +711,12 @@ impl AnnotationStore {
         let mut seen = std::collections::HashSet::new();
         let items: Vec<Annotation> = items
             .into_iter()
-            .filter(|a| a.id != 0 && seen.insert(a.id))
+            .filter(|a| {
+                a.id != 0
+                    && a.id <= MAX_ANNOTATION_ID
+                    && a.page <= MAX_ANNOTATION_PAGE
+                    && seen.insert(a.id)
+            })
             .take(MAX_ANNOTATIONS)
             .map(|mut a| {
                 a.kind = a.kind.sanitized();
@@ -721,6 +748,19 @@ impl AnnotationStore {
     }
 
     pub fn from_json(v: &Json) -> AnnotationStore {
+        // Same gate as the sidecar load path: another app's
+        // file or a newer version is not half-read here either
+        // (missing fields are legacy and accepted).
+        if let Some(app) = v.get("app") {
+            if app.as_str() != Some("crabby-pdf") {
+                return AnnotationStore::new();
+            }
+        }
+        if let Some(version) = v.get("version") {
+            if version.as_f64() != Some(1.0) {
+                return AnnotationStore::new();
+            }
+        }
         let mut store = AnnotationStore::new();
         // Duplicate ids in a planted sidecar would make
         // remove/edit act on several annotations at once; the
@@ -753,6 +793,51 @@ impl AnnotationStore {
                     "annotation store holds {} items (cap {MAX_ANNOTATIONS}); refusing to save a truncated sidecar",
                     self.items.len()
                 ),
+            ));
+        }
+        // `items` is public: a forged store can hold entries
+        // load would drop or cap (overlong text, duplicate or
+        // unrepresentable ids, forged page, rect flood).
+        // Refuse the save instead of writing a sidecar that
+        // silently loses them on reload.
+        let mut seen = std::collections::HashSet::new();
+        let unloadable = self.items.iter().any(|a| {
+            a.id == 0
+                || a.id > MAX_ANNOTATION_ID
+                || !seen.insert(a.id)
+                || a.page > MAX_ANNOTATION_PAGE
+                || a.quote
+                    .as_ref()
+                    .is_some_and(|q| q.chars().count() > MAX_ANNOTATION_QUOTE_CHARS)
+                || a.author
+                    .as_ref()
+                    .is_some_and(|x| x.chars().count() > MAX_ANNOTATION_AUTHOR_CHARS)
+                || match &a.kind {
+                    AnnotationKind::Highlight { rects, .. }
+                    | AnnotationKind::Underline { rects, .. }
+                    | AnnotationKind::Strikeout { rects, .. } => {
+                        rects.len() > MAX_RECTS_PER_ANNOTATION
+                            || rects
+                                .iter()
+                                .any(|r| ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()))
+                    }
+                    AnnotationKind::FreeText { rect, text, .. } => {
+                        text.chars().count() > MAX_ANNOTATION_TEXT_CHARS
+                            || ![rect.x, rect.y, rect.w, rect.h]
+                                .iter()
+                                .all(|v| v.is_finite())
+                    }
+                    AnnotationKind::Note { at, text } => {
+                        text.chars().count() > MAX_ANNOTATION_TEXT_CHARS
+                            || !at.0.is_finite()
+                            || !at.1.is_finite()
+                    }
+                }
+        });
+        if unloadable {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "annotation store holds entries load would drop or cap; refusing to save a truncated sidecar",
             ));
         }
         Ok(())
@@ -1676,5 +1761,67 @@ mod tests {
         let loaded = AnnotationStore::from_json(&v);
         assert_eq!(loaded.items.len(), 1);
         assert_eq!(loaded.items[0].label(), "first");
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_forged_store_export_and_save_never_lie_or_overflow() {
+        let mut store = AnnotationStore::new();
+        store.items.push(Annotation {
+            id: 1,
+            page: usize::MAX,
+            kind: AnnotationKind::Note {
+                at: (0.0, 0.0),
+                text: "hi".into(),
+            },
+            created_unix: 0,
+            quote: None,
+            author: None,
+            modified_unix: 0,
+            resolved: false,
+        });
+        let md = store.export_markdown("doc.pdf");
+        assert!(md.contains("Page"), "{md}");
+        // Overlong forged text must not save into a sidecar the
+        // next load would silently cap.
+        store.items[0].page = 0;
+        store.items[0].kind = AnnotationKind::Note {
+            at: (0.0, 0.0),
+            text: "x".repeat(MAX_ANNOTATION_TEXT_CHARS + 1),
+        };
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-proof15-ann-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(store.save(&dir.join("a.json"), "doc.pdf").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof15_sidecar_wrong_app_and_unknown_color_rejected() {
+        let wrong = Json::parse(
+            r#"{"app":"other","version":1,"annotations":[{"id":1,"page":0,"kind":"note","x":1,"y":2,"text":"hi"}]}"#,
+        )
+        .unwrap();
+        assert!(AnnotationStore::from_json(&wrong).items.is_empty());
+        let bad_color = Json::parse(
+            r#"{"app":"crabby-pdf","version":1,"annotations":[{"id":1,"page":0,"kind":"highlight","color":"chartreuse","rects":[{"x":0,"y":0,"w":10,"h":10}]}]}"#,
+        )
+        .unwrap();
+        assert!(
+            AnnotationStore::from_json(&bad_color).items.is_empty(),
+            "unknown color silently became yellow"
+        );
+        // Negative-size rect sanitizes by magnitude, symmetric.
+        let r = PageRect {
+            x: 0.0,
+            y: 0.0,
+            w: -200_000.0,
+            h: -50.0,
+        }
+        .sanitized();
+        assert_eq!((r.w, r.h), (100_000.0, 50.0));
     }
 }

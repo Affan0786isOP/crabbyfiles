@@ -344,6 +344,16 @@ def main() -> int:
     for (app_id, binary, display, group, _cat, _comment,
          nodisplay, *_rest) in rows:
         if group == "core":
+            # Core was skipped entirely: deleting its [Files]
+            # entry (installer without the main exe) passed.
+            if not re.search(
+                    r'Source: "[^"\n]*\{#AppExeName\}"[^\n]*'
+                    r"Components: core\b", iss):
+                err("crabbyfiles.iss: core [Files] entry for "
+                    "{#AppExeName} missing or not bound to core")
+            if '{group}\\{#AppName}"' not in iss:
+                err("crabbyfiles.iss: missing Start Menu icon "
+                    "for core {#AppName}")
             continue
         # Shell layer = one unchecked top-level component bundling
         # crabby-shell plus its surfaces; apps/tools get one
@@ -353,7 +363,7 @@ def main() -> int:
         # the .iss component name maps them to underscores.
         component = "shell" if group == "shell" else \
             f"{group}\\{app_id.replace('-', '_')}"
-        if group != "shell" and not re.search(
+        if not re.search(
                 rf'Name:\s*"{re.escape(component)}"', iss):
             err(f"crabbyfiles.iss: missing component {component}")
         if not re.search(rf"{re.escape(binary)}\.exe\"[^\n]*"
@@ -389,8 +399,33 @@ def main() -> int:
             err(f"crabbyfiles.iss: component name {name!r} is not "
                 "Inno-valid (alphanumerics/underscores/slashes only)")
     known = {f"{b}.exe" for b in binaries}
-    for exe in sorted(set(re.findall(r"crabby-[a-z-]+\.exe", iss)) - known):
+    # Every .exe named anywhere, not just crabby-*.exe: an
+    # added evil.exe / CRABBY-EVIL.EXE [Files] entry shipped
+    # unchecked. Non-catalog names the script legitimately
+    # mentions (compiler, uninstaller, probes) are pinned.
+    allowed_exes = known | {"iscc.exe", "setup.exe",
+                            "unins000.exe", "where.exe"}
+    for exe in sorted({e.lower() for e in re.findall(
+            r"[A-Za-z0-9_.-]+\.exe", iss, re.I)} - allowed_exes):
         err(f"crabbyfiles.iss: {exe} is not in suite-apps.tsv")
+    # Exactly one [Files] Source per catalog binary: a second
+    # crabby-pdf.exe bound to shell shipped even when apps\pdf
+    # was deselected (existence of the right binding was all
+    # that was checked).
+    files_match = re.search(r"^\[Files\][ \t]*$", iss, re.M)
+    files_section = iss[files_match.end():].split("\n[", 1)[0] \
+        if files_match else ""
+    for binary in binaries:
+        count = len(re.findall(
+            rf'Source: "[^"\n]*{re.escape(binary)}\.exe"',
+            files_section))
+        if binary == "crabbyfiles":
+            count += len(re.findall(
+                r'Source: "[^"\n]*\{#AppExeName\}"',
+                files_section))
+        if count != 1:
+            err(f"crabbyfiles.iss: {binary}.exe has {count} "
+                "[Files] Source entries (want exactly 1)")
     if not re.search(r'Name: "core";[^\n]*Types: full compact custom;'
                      r'[^\n]*Flags: fixed', iss):
         err("crabbyfiles.iss: core must be fixed in full/compact/custom")
@@ -466,24 +501,29 @@ def main() -> int:
                 f'ValueType: string; ValueName: "{scheme}"; '
                 f'ValueData: "{pid}"')
         for needle in want:
-            line = next((ln for ln in iss.splitlines()
-                         if needle in ln), None)
-            if line is None:
+            # Every matching line, not just the first: an
+            # ungated duplicate after the correct gated line
+            # broke the opt-in promise unchecked.
+            lines = [ln for ln in iss.splitlines()
+                     if needle in ln]
+            if not lines:
                 err(f"crabbyfiles.iss: {app_id} association missing: "
                     f"{needle}")
-            elif "Tasks: fileassoc" not in line or \
-                    f"Components: {component}" not in line:
+            elif any("Tasks: fileassoc" not in ln or
+                     f"Components: {component}" not in ln
+                     for ln in lines):
                 err(f"crabbyfiles.iss: {app_id} association not "
                     f"gated on fileassoc+{component}: {needle}")
     # No association may write a default handler: the extension
     # key itself (Software\Classes\.<ext> default value) and
     # UserChoice are never ours to set from an installer.
-    if "UserChoice" in iss:
+    # Registry keys are case-insensitive (.PDF, userchoice).
+    if re.search(r"userchoice", iss, re.I):
         err("crabbyfiles.iss: must not write UserChoice defaults")
     for ext in sorted({e for _u, es in MIME_HANDLERS.values()
                        for e in es}):
         if re.search(rf'Subkey: "Software\\Classes\\\.{ext}";',
-                     iss):
+                     iss, re.I):
             err(f"crabbyfiles.iss: .{ext} default handler must not "
                 "be seized (OpenWithProgids only)")
 

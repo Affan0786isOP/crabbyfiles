@@ -77,10 +77,18 @@ def problems(root):
     ]:
         if needle not in script:
             out.append(f"sync script missing {needle!r}")
-    for banned in ["eval ", "eval\t", "sh -c", "sh\t-c",
-                   "bash -c", "bash\t-c"]:
-        if banned in script:
-            out.append(f"sync script must not contain {banned!r}")
+    # Whitespace/quote variants are the same shell command:
+    # eval"$CMD" and sh  -c (two spaces) evaded the literal
+    # banned substrings. Match the command word + flag shape,
+    # ignoring comment lines that merely mention them.
+    code = "\n".join(line for line in script.splitlines()
+                     if not line.lstrip().startswith("#"))
+    for pattern, label in (
+            (r"(?<![\w-])eval(?![\w-])", "eval"),
+            (r"(?<![\w-])(?:sh|bash|dash|zsh)\s+-[a-z]*c(?![\w-])",
+             "shell -c")):
+        if re.search(pattern, code):
+            out.append(f"sync script must not contain {label!r}")
     units = {
         "crabby-guest-agent.service": [
             "--windows-feed %t/crabby-guest/windows.feed",
@@ -123,6 +131,35 @@ def problems(root):
                 re.search(r"^\s*WantedBy\s*=\s*multi-user\.target\s*$",
                           text, re.M):
             out.append(f"{name} must stay a graphical user unit")
+        # systemd merges repeated sections and list values: a
+        # second [Service] with ExecStartPre/Environment and
+        # WantedBy=multi-user.target graphical-session.target
+        # evaded the needle + anchored-regex checks.
+        sections = re.findall(r"^\[([^\]]+)\]\s*$", text, re.M)
+        if sorted(sections) != ["Install", "Service", "Unit"]:
+            out.append(f"{name} sections {sorted(sections)} != "
+                       "exactly Unit/Service/Install once each")
+        for key in ("ExecStartPre", "ExecStartPost", "ExecStop",
+                    "Environment", "EnvironmentFile"):
+            for value in re.findall(rf"^\s*{key}\s*=\s*(.+)$",
+                                    text, re.M):
+                # The one shipped ExecStartPre: inbox/outbox
+                # mkdir in the agent unit, pinned exactly.
+                if key == "ExecStartPre" \
+                        and name == "crabby-guest-agent.service" \
+                        and value.strip() == (
+                            "/usr/bin/mkdir -p "
+                            "%h/.local/share/crabby/guest-agent/"
+                            "files-inbox "
+                            "%h/.local/share/crabby/guest-agent/"
+                            "files-outbox"):
+                    continue
+                out.append(f"{name} declares unchecked {key}=")
+        for wanted in re.findall(r"^\s*WantedBy\s*=\s*(.+)$",
+                                 text, re.M):
+            if wanted.split() != ["graphical-session.target"]:
+                out.append(f"{name} WantedBy {wanted.strip()!r} "
+                           "!= graphical-session.target only")
     try:
         readme = read_bounded(base / "README.md")
     except (OSError, ValueError, UnicodeDecodeError) as e:
