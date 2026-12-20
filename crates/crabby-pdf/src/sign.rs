@@ -1044,6 +1044,52 @@ fn find_name_token(data: &[u8], from: usize, name: &str) -> Option<(usize, usize
 /// unverified instead of grinding through it.
 const MAX_SIGNATURE_SCAN_WORK: usize = 64 * 1024 * 1024;
 
+/// The `/ByteRange` array value at the start of `rest`:
+/// exactly four unsigned decimal integers in brackets.
+/// PDF comments are whitespace (a comment may itself
+/// contain `]`), so they are skipped as units; anything
+/// else — junk tokens, a non-array value, a fifth number —
+/// is malformed and yields `None` rather than a salvaged
+/// range the producer never declared.
+fn parse_byte_range_array(rest: &[u8]) -> Option<[usize; 4]> {
+    let rest = &rest[..rest.len().min(8192)];
+    let mut i = 0usize;
+    let skip_ws_comments = |i: &mut usize| loop {
+        while *i < rest.len() && rest[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+        if *i < rest.len() && rest[*i] == b'%' {
+            while *i < rest.len() && !matches!(rest[*i], b'\n' | b'\r') {
+                *i += 1;
+            }
+        } else {
+            break;
+        }
+    };
+    skip_ws_comments(&mut i);
+    if rest.get(i) != Some(&b'[') {
+        return None;
+    }
+    i += 1;
+    let mut numbers = [0usize; 4];
+    for slot in &mut numbers {
+        skip_ws_comments(&mut i);
+        let start = i;
+        while i < rest.len() && rest[i].is_ascii_digit() {
+            i += 1;
+        }
+        if start == i {
+            return None;
+        }
+        *slot = std::str::from_utf8(&rest[start..i]).ok()?.parse().ok()?;
+    }
+    skip_ws_comments(&mut i);
+    if rest.get(i) != Some(&b']') {
+        return None;
+    }
+    Some(numbers)
+}
+
 fn find_signatures(data: &[u8]) -> (Vec<([usize; 4], (usize, usize))>, bool) {
     let mut found = Vec::new();
     let mut search_from = 0;
@@ -1056,33 +1102,10 @@ fn find_signatures(data: &[u8]) -> (Vec<([usize; 4], (usize, usize))>, bool) {
         };
         tokens += 1;
         search_from = token_end;
-        let rest = &data[token_end..];
-        let rest_text = String::from_utf8_lossy(&rest[..rest.len().min(200)]);
         // The array must be the value, not some later array in
         // the dictionary salvaged past a non-array value.
-        let Some(open) = rest_text
-            .find('[')
-            .filter(|&at| rest_text[..at].trim().is_empty())
-        else {
+        let Some(numbers) = parse_byte_range_array(&data[token_end..]) else {
             continue;
-        };
-        let Some(close) = rest_text.find(']') else {
-            continue;
-        };
-        if close < open {
-            continue;
-        }
-        // Exactly four unsigned decimal tokens: salvaging a
-        // range by filtering junk tokens out of a malformed
-        // array would verify against ranges the producer
-        // never declared.
-        let tokens: Vec<&str> = rest_text[open + 1..close].split_whitespace().collect();
-        if tokens.len() != 4 || !tokens.iter().all(|t| t.bytes().all(|b| b.is_ascii_digit())) {
-            continue;
-        }
-        let numbers: Vec<usize> = match tokens.iter().map(|t| t.parse()).collect() {
-            Ok(n) => n,
-            Err(_) => continue,
         };
         // /Contents within the same object (before its endobj,
         // or before the ByteRange if a writer ordered it first).
@@ -1131,10 +1154,14 @@ fn find_signatures(data: &[u8]) -> (Vec<([usize; 4], (usize, usize))>, bool) {
             continue;
         };
         // A duplicate /ByteRange key naming the same Contents
-        // is one signature, not two reports.
+        // is one signature, not two reports; the last value
+        // wins, matching the trailer parser's duplicate-key
+        // convention.
         let span = (hex_start, hex_start + gt);
-        if !found.iter().any(|(_, existing)| *existing == span) {
-            found.push(([numbers[0], numbers[1], numbers[2], numbers[3]], span));
+        if let Some(existing) = found.iter_mut().find(|(_, existing)| *existing == span) {
+            existing.0 = numbers;
+        } else {
+            found.push((numbers, span));
         }
     }
     let truncated = budget_exhausted
@@ -2102,5 +2129,24 @@ mod tests {
             reports.last()
         );
         assert!(reports.iter().all(|r| !r.valid()));
+    }
+
+    #[test]
+    fn proof11_byte_range_comments_and_duplicate_last_wins() {
+        // A PDF comment is whitespace: a ByteRange array
+        // carrying one is still a signature, not an unsigned
+        // document.
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Sig /ByteRange [0 10 % producer\n 20 30] /Contents <00> >>\nendobj\n%%EOF\n";
+        let reports = verify_pdf_signatures(pdf).unwrap();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].byte_range, [0, 10, 20, 30]);
+        // Duplicate keys: the last /ByteRange in the dict is
+        // the value (the convention the trailer parser
+        // documents); keeping the first reports the ranges
+        // the producer superseded.
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Sig /ByteRange [0 1 2 3] /ByteRange [0 10 20 30] /Contents <00> >>\nendobj\n%%EOF\n";
+        let reports = verify_pdf_signatures(pdf).unwrap();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].byte_range, [0, 10, 20, 30]);
     }
 }

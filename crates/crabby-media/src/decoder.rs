@@ -1245,8 +1245,8 @@ fn alaw_to_f32(byte: u8) -> f32 {
 
 /// AIFF/AIFC decoder: COMM + SSND chunks, big-endian PCM
 /// 8/16/24/32 (8-bit AIFF is signed, unlike WAV), `sowt`
-/// little-endian PCM, `fl32`/`fl64` float, and AIFC mu-law /
-/// A-law. The whole file image is held in memory; seek is a
+/// little-endian PCM, `in24`/`in32` big-endian PCM,
+/// `fl32`/`fl64` float, and AIFC mu-law / A-law. The whole file image is held in memory; seek is a
 /// frame jump.
 pub struct AiffDecoder {
     data: Vec<u8>,
@@ -1287,7 +1287,13 @@ impl AiffDecoder {
         let aifc = &data[8..12] == b"AIFC";
         let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
         let mut comm: Option<(u16, u64, u16, u32, WavEncoding, bool)> = None;
-        let mut ssnd: Option<(usize, usize)> = None; // start, len
+        // (start, len)
+        let mut ssnd: Option<(usize, usize)> = None;
+        // A malformed COMM/SSND still counts as the chunk:
+        // ignoring it would let a second COMM/SSND take its
+        // place past the duplicate check.
+        let mut saw_comm = false;
+        let mut saw_ssnd = false;
         let mut pos = 12usize;
         let mut chunk_count = 0usize;
         while pos + 8 <= data.len() {
@@ -1300,9 +1306,13 @@ impl AiffDecoder {
             let body = pos + 8;
             let body_end = (body + size).min(data.len());
             match id {
-                b"COMM" if body_end - body >= 18 => {
-                    if comm.is_some() {
+                b"COMM" => {
+                    if saw_comm {
                         return Err(DecodeError::Invalid("AIFF has duplicate COMM".into()));
+                    }
+                    saw_comm = true;
+                    if body_end - body < 18 {
+                        return Err(DecodeError::Invalid("AIFF COMM chunk is truncated".into()));
                     }
                     let b = &data[body..body_end];
                     let channels = u16::from_be_bytes([b[0], b[1]]);
@@ -1318,6 +1328,13 @@ impl AiffDecoder {
                         match &b[18..22] {
                             b"NONE" | b"twos" => (WavEncoding::Int, false),
                             b"sowt" => (WavEncoding::Int, true),
+                            b"in24" if bits == 24 => (WavEncoding::Int, false),
+                            b"in32" if bits == 32 => (WavEncoding::Int, false),
+                            b"in24" | b"in32" => {
+                                return Err(DecodeError::Invalid(
+                                    "AIFC in24/in32 tag does not match sample size".into(),
+                                ))
+                            }
                             b"fl32" if bits == 32 => (WavEncoding::Float, false),
                             b"fl64" if bits == 64 => (WavEncoding::Float, false),
                             b"fl32" | b"fl64" => {
@@ -1339,12 +1356,22 @@ impl AiffDecoder {
                     };
                     comm = Some((channels, frames, bits, rate, encoding, little));
                 }
-                b"SSND" if body_end - body >= 8 => {
-                    if ssnd.is_some() {
+                b"SSND" => {
+                    if saw_ssnd {
                         return Err(DecodeError::Invalid("AIFF has duplicate SSND".into()));
                     }
+                    saw_ssnd = true;
+                    if body_end - body < 8 {
+                        return Err(DecodeError::Invalid("AIFF SSND chunk is truncated".into()));
+                    }
                     let offset = be32(&data[body..body + 4]) as usize;
-                    let start = (body + 8 + offset).min(body_end);
+                    if offset > body_end - body - 8 {
+                        return Err(DecodeError::Invalid(format!(
+                            "AIFF SSND offset {offset} is past its {}-byte chunk",
+                            body_end - body
+                        )));
+                    }
+                    let start = body + 8 + offset;
                     ssnd = Some((start, body_end - start));
                 }
                 _ => {}
@@ -1366,6 +1393,13 @@ impl AiffDecoder {
             _ => channels as usize * ((bits as usize + 7) / 8).max(1),
         };
         let available = (data_len / bytes_per_frame.max(1)) as u64;
+        if frames > 0 && available == 0 {
+            // COMM declares audio the SSND does not hold:
+            // opening as a silent empty file is false-ready.
+            return Err(DecodeError::Invalid(format!(
+                "AIFF COMM claims {frames} frames but SSND holds none"
+            )));
+        }
         Ok(Self {
             data,
             format: AudioFormat {
@@ -2353,5 +2387,88 @@ mod proof8_tests {
         }
         // cbSize must cover the extensible fields it claims.
         assert!(WavDecoder::new(Cursor::new(build(0, real_tail))).is_err());
+    }
+
+    #[test]
+    fn proof11_aiff_in24_malformed_duplicate_and_ssnd_offset() {
+        fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                out.push(0);
+            }
+            out
+        }
+        fn comm(bits: u16, extra: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u16.to_be_bytes());
+            body.extend_from_slice(&3u32.to_be_bytes()); // frames
+            body.extend_from_slice(&bits.to_be_bytes());
+            body.extend_from_slice(&[0x40, 0x0D, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+            body.extend_from_slice(extra);
+            body
+        }
+        fn ssnd(offset: u32, data: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&offset.to_be_bytes());
+            body.extend_from_slice(&0u32.to_be_bytes());
+            body.extend_from_slice(data);
+            body
+        }
+        fn form(kind: &[u8; 4], chunks: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"FORM");
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(kind);
+            for c in chunks {
+                out.extend_from_slice(c);
+            }
+            out
+        }
+        // AIFC in24 is plain big-endian 24-bit PCM.
+        let data24 = [0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0xC0, 0x00, 0x00];
+        let mut dec = AiffDecoder::new(form(
+            b"AIFC",
+            &[
+                chunk(b"COMM", &comm(24, b"in24\0")),
+                chunk(b"SSND", &ssnd(0, &data24)),
+            ],
+        ))
+        .expect("in24 decodes");
+        let mut out = Vec::new();
+        assert_eq!(dec.read_frames(&mut out, 8).unwrap(), 3);
+        assert_eq!(out, vec![0.0, 0.5, -0.5]);
+        // in24 with a mismatched sample size is corrupt, not PCM.
+        assert!(AiffDecoder::new(form(
+            b"AIFC",
+            &[
+                chunk(b"COMM", &comm(16, b"in24\0")),
+                chunk(b"SSND", &ssnd(0, &data24)),
+            ],
+        ))
+        .is_err());
+        // A malformed first COMM does not vanish so a second
+        // COMM can take its place (duplicate-chunk bypass).
+        assert!(AiffDecoder::new(form(
+            b"AIFF",
+            &[
+                chunk(b"COMM", &[0, 1, 0, 3]),
+                chunk(b"COMM", &comm(16, &[])),
+                chunk(b"SSND", &ssnd(0, &[0, 0, 0x40, 0, 0xC0, 0])),
+            ],
+        ))
+        .is_err());
+        // SSND offset past the chunk: COMM claims 3 frames,
+        // so opening as a silent 0-frame file is false-ready.
+        assert!(AiffDecoder::new(form(
+            b"AIFF",
+            &[
+                chunk(b"COMM", &comm(16, &[])),
+                chunk(b"SSND", &ssnd(9999, &[0, 0, 0x40, 0, 0xC0, 0])),
+            ],
+        ))
+        .is_err());
     }
 }
