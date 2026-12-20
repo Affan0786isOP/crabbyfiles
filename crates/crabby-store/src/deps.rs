@@ -783,13 +783,22 @@ pub fn resolve_install_full(
             if range.matches(version) {
                 continue;
             }
-            let msg = format!(
-                "{} requires {} {}, but v{} would be present",
-                edge.app_id,
-                edge.dependency,
-                range.canonical(),
-                version.raw
-            );
+            let msg = if range.is_empty() {
+                format!(
+                    "{} requires {} {}, which admits no version at all",
+                    edge.app_id,
+                    edge.dependency,
+                    range.canonical()
+                )
+            } else {
+                format!(
+                    "{} requires {} {}, but v{} would be present",
+                    edge.app_id,
+                    edge.dependency,
+                    range.canonical(),
+                    version.raw
+                )
+            };
             match edge.kind {
                 RelationKind::Required => {
                     let parent_kind = included[edge.app_id.as_str()];

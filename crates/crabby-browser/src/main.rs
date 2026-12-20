@@ -551,6 +551,7 @@ enum Action {
     Link {
         url: String,
         download: Option<String>,
+        referrer_policy: Option<ReferrerPolicy>,
         path: Vec<usize>,
     },
     PrintOpen,
@@ -627,13 +628,21 @@ struct App {
     /// Last page canvas size (CSS px), for `@media`/`matchMedia`
     /// before the first draw of a freshly loaded page.
     viewport: (f32, f32),
-    pending_initiator: Option<String>,
+    /// (initiator URL, effective referrer policy) for the
+    /// navigation being started; consumed by load_url.
+    pending_initiator: Option<(String, ReferrerPolicy)>,
+    /// Referer value the in-flight navigation sent, handed
+    /// to the loaded document as `document.referrer`.
+    pending_document_referrer: String,
     /// `download` attribute of the link being followed.
     pending_download_attr: Option<String>,
     /// Queued `alert()` dialogs from page scripts.
     script_dialogs: std::collections::VecDeque<String>,
     /// `location.href = ...` target waiting to be followed.
     pending_script_navigation: Option<String>,
+    /// Programmatic scroll waiting for the next page layout
+    /// (applied + clamped there, like `pending_anchor`).
+    pending_scroll_request: Option<ScrollRequest>,
     /// Script-navigation chain for loop protection.
     script_nav_chain: Vec<String>,
     following_script_nav: bool,
@@ -866,9 +875,11 @@ impl App {
             pending_anchor: None,
             viewport: (1180.0, 600.0),
             pending_initiator: None,
+            pending_document_referrer: String::new(),
             pending_download_attr: None,
             script_dialogs: std::collections::VecDeque::new(),
             pending_script_navigation: None,
+            pending_scroll_request: None,
             script_nav_chain: Vec::new(),
             following_script_nav: false,
             hover: Point::new(-100.0, -100.0),
@@ -905,7 +916,7 @@ impl App {
         } else if index >= self.a11y_control_start {
             let control_index = index - self.a11y_control_start;
             if let Some((rect, control)) = self.control_rects.get(control_index).cloned() {
-                self.apply_control(&control, 0.5, rect);
+                self.apply_control(&control, 0.5, 0.5, rect);
             }
         }
     }
@@ -1172,8 +1183,15 @@ impl App {
     /// Synchronous: the UI blocks during fetch (labeled limit).
     fn load_url(&mut self, url: &str, fallback_title: &str) -> Option<(String, String)> {
         let fetched = match self.pending_initiator.take() {
-            Some(initiator) => fetch_from(url, &initiator),
-            None => fetch(url),
+            Some((initiator, policy)) => {
+                self.pending_document_referrer =
+                    referrer_header(policy, &initiator, url).unwrap_or_default();
+                fetch_from_with_policy(url, &initiator, policy)
+            }
+            None => {
+                self.pending_document_referrer = String::new();
+                fetch(url)
+            }
         };
         self.load_fetched(fetched, url, fallback_title)
     }
@@ -1298,9 +1316,15 @@ impl App {
                     Document::from_plain_text(&fetched.body, &fetched.final_url)
                 };
                 let mut script_navigation = None;
+                let mut script_scroll = None;
                 let mut runtime = None;
                 self.apply_media_env(&mut doc);
                 if fetched.is_html {
+                    // Header CSP before any subresource/script:
+                    // meta policies were collected at parse,
+                    // header policies intersect with them.
+                    doc.referrer = std::mem::take(&mut self.pending_document_referrer);
+                    doc.apply_response_security_headers(&fetched.headers);
                     // External CSS first (document order), then
                     // webfonts, scripts, then images.
                     doc.load_external_stylesheets();
@@ -1308,6 +1332,7 @@ impl App {
                     let (report, page_runtime) = run_document_scripts_with_runtime(&mut doc);
                     doc.load_images();
                     script_navigation = report.navigation;
+                    script_scroll = report.scroll_request;
                     self.script_dialogs.extend(report.alert_messages);
                     runtime = Some(page_runtime);
                 } else if is_image {
@@ -1347,6 +1372,9 @@ impl App {
                 if let Some(target) = script_navigation {
                     self.pending_script_navigation =
                         resolve_url(&fetched.final_url, &target).or(Some(target));
+                }
+                if script_scroll.is_some() {
+                    self.pending_scroll_request = script_scroll;
                 }
                 let final_url = fetched.final_url.clone();
                 self.page = Some(LoadedPage::new(
@@ -1630,6 +1658,9 @@ impl App {
         doc.load_webfonts();
         let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
         self.script_dialogs.extend(report.alert_messages);
+        if report.scroll_request.is_some() {
+            self.pending_scroll_request = report.scroll_request;
+        }
         doc.load_images();
         let title = doc.title.clone();
         self.page = Some(LoadedPage::new(url.to_string(), doc, false, Some(runtime)));
@@ -1687,7 +1718,7 @@ impl App {
                     && typed.contains('#')
                     && strip_frag(&typed) == strip_frag(&current)
                 {
-                    self.navigate_link(&typed, None, &[]);
+                    self.navigate_link(&typed, None, None, &[]);
                     self.address_focused = false;
                     self.sync_address();
                     return;
@@ -1746,7 +1777,13 @@ impl App {
                 return;
             }
             self.script_nav_chain.push(target.clone());
-            self.pending_initiator = Some(self.session.active().current.url.clone());
+            let policy = self
+                .page
+                .as_ref()
+                .map(|page| page.doc.referrer_policy)
+                .unwrap_or_default();
+            self.pending_initiator =
+                Some((self.session.active().current.url.clone(), policy));
             self.following_script_nav = true;
             self.navigate_input(&target);
             self.following_script_nav = false;
@@ -1779,6 +1816,9 @@ impl App {
         if let Some(target) = &outcome.navigation {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
+        }
+        if outcome.scroll_request.is_some() {
+            self.pending_scroll_request = outcome.scroll_request.clone();
         }
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
@@ -1907,6 +1947,9 @@ impl App {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
         }
+        if outcome.scroll_request.is_some() {
+            self.pending_scroll_request = outcome.scroll_request.clone();
+        }
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
         }
@@ -1939,6 +1982,9 @@ impl App {
         if let Some(target) = &outcome.navigation {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
+        }
+        if outcome.scroll_request.is_some() {
+            self.pending_scroll_request = outcome.scroll_request.clone();
         }
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
@@ -2006,7 +2052,13 @@ impl App {
 
     /// Link click from a rendered page. Script/data links and
     /// other non-navigable schemes are refused, never run.
-    fn navigate_link(&mut self, url: &str, download: Option<String>, path: &[usize]) {
+    fn navigate_link(
+        &mut self,
+        url: &str,
+        download: Option<String>,
+        element_policy: Option<ReferrerPolicy>,
+        path: &[usize],
+    ) {
         // Page click handlers run first; preventDefault (or
         // `return false`) stops the navigation.
         if !path.is_empty() {
@@ -2041,7 +2093,14 @@ impl App {
             self.sync_address();
             return;
         }
-        self.pending_initiator = Some(self.session.active().current.url.clone());
+        let policy = element_policy.unwrap_or_else(|| {
+            self.page
+                .as_ref()
+                .map(|page| page.doc.referrer_policy)
+                .unwrap_or_default()
+        });
+        self.pending_initiator =
+            Some((self.session.active().current.url.clone(), policy));
         self.pending_download_attr = download;
         self.navigate_input(url);
         self.pending_initiator = None;
@@ -2506,9 +2565,16 @@ impl App {
         }
     }
 
-    /// Click on a form widget. `fraction` is the click x within
-    /// the control (range thumbs).
-    fn apply_control(&mut self, control: &ControlHit, fraction: f32, anchor: Rect) {
+    /// Click on a form widget. `fraction`/`fraction_y` are the
+    /// click position within the control (range thumbs, image
+    /// submit coordinates).
+    fn apply_control(
+        &mut self,
+        control: &ControlHit,
+        fraction: f32,
+        fraction_y: f32,
+        anchor: Rect,
+    ) {
         if control.disabled {
             self.status = "That control is disabled".into();
             return;
@@ -2557,11 +2623,27 @@ impl App {
                 self.form_state.focused = Some(control.key.clone());
                 self.address_focused = false;
             }
-            ControlKind::Button { submit, reset } => {
+            ControlKind::Button {
+                submit,
+                reset,
+                image,
+            } => {
                 if *reset {
                     self.reset_form(control);
                 } else if *submit {
-                    self.submit_form(control);
+                    // Image buttons report the click point in
+                    // CSS px from the border box (control size
+                    // is zoomed document px).
+                    let image_click = if *image {
+                        let zoom = self.session.active().zoom.max(0.01);
+                        Some((
+                            (fraction.clamp(0.0, 1.0) * control.w / zoom) as i32,
+                            (fraction_y.clamp(0.0, 1.0) * control.h / zoom) as i32,
+                        ))
+                    } else {
+                        None
+                    };
+                    self.submit_form(control, image_click);
                 } else {
                     self.status = "Button clicked".into();
                 }
@@ -2636,7 +2718,7 @@ impl App {
     /// as the backend specifies. The shell used to rebuild
     /// entries itself and silently dropped hidden fields, sent
     /// select labels, and downgraded multipart to urlencoded.
-    fn submit_form(&mut self, control: &ControlHit) {
+    fn submit_form(&mut self, control: &ControlHit, image_click: Option<(i32, i32)>) {
         // Page submit handlers can cancel the submission.
         if let Some(info) = &control.form {
             if let Some(path) = self.form_path(info.index) {
@@ -2678,6 +2760,7 @@ impl App {
                 ControlKind::Radio => Some(FormControlKind::Radio),
                 ControlKind::Select { .. } => Some(FormControlKind::Select),
                 ControlKind::TextArea { .. } => Some(FormControlKind::Textarea),
+                ControlKind::Button { image: true, .. } => Some(FormControlKind::Image),
                 ControlKind::Button { submit: true, .. } => Some(FormControlKind::Submit),
                 ControlKind::Text { .. } | ControlKind::Range { .. } | ControlKind::Color => {
                     Some(FormControlKind::Text)
@@ -2710,6 +2793,7 @@ impl App {
                 ControlKind::Button { .. } => {
                     if widget.key == control.key {
                         submitter = Some(idx);
+                        form.controls[idx].image_click = image_click;
                     }
                 }
                 ControlKind::File { .. } => {
@@ -2725,10 +2809,9 @@ impl App {
         // the form's default button, as in browsers.
         if submitter.is_none() && !matches!(control.kind, ControlKind::Button { submit: true, .. })
         {
-            submitter = form
-                .controls
-                .iter()
-                .position(|c| c.kind == FormControlKind::Submit && !c.disabled);
+            submitter = form.controls.iter().position(|c| {
+                matches!(c.kind, FormControlKind::Submit | FormControlKind::Image) && !c.disabled
+            });
         }
         let problems = form.validate_for_submitter(submitter);
         if !problems.is_empty() {
@@ -2736,25 +2819,54 @@ impl App {
             return;
         }
         let notes = form.notes.clone();
-        let submission = match form.build_submission(submitter, None) {
+        let mut submission = match form.build_submission(submitter, None) {
             Ok(s) => s,
             Err(e) => {
                 self.status = format!("Form not submitted: {e}");
                 return;
             }
         };
+        // CSP form-action / sandbox allow-forms gate, with
+        // upgrade-insecure-requests rewriting http actions.
+        let document_url = page.doc.source_url.clone();
+        let document_policy = page.doc.referrer_policy;
+        match page
+            .doc
+            .csp
+            .check_form_action(&document_url, &hsts_upgraded_url(&submission.url))
+        {
+            Ok(url) => submission.url = url,
+            Err(e) => {
+                self.status = format!("Form not submitted: {e}");
+                return;
+            }
+        }
         match submission.method {
             FormMethod::Get => {
+                self.pending_initiator =
+                    Some((document_url.clone(), document_policy));
                 self.navigate_input(&submission.url);
+                self.pending_initiator = None;
             }
             FormMethod::Post => {
-                let request = HttpRequest::post(
+                let mut request = HttpRequest::post(
                     submission
                         .content_type
                         .as_deref()
                         .unwrap_or("application/x-www-form-urlencoded"),
                     submission.body,
                 );
+                // Browsers send Origin on form POSTs.
+                request.origin = origin_of(&document_url);
+                request.credentials = CredentialsMode::Include;
+                request.referrer_url = Some(document_url.clone());
+                request.referrer_policy = Some(document_policy);
+                self.pending_document_referrer = referrer_header(
+                    document_policy,
+                    &document_url,
+                    &submission.url,
+                )
+                .unwrap_or_default();
                 let fetched = fetch_request(&submission.url, &request);
                 if let Some((final_url, title)) =
                     self.load_fetched(fetched, &submission.url, "Form submission")
@@ -3013,8 +3125,9 @@ impl App {
             Action::Link {
                 url,
                 download,
+                referrer_policy,
                 path,
-            } => self.navigate_link(&url, download, &path),
+            } => self.navigate_link(&url, download, referrer_policy, &path),
             Action::Home => self.navigate_input(InternalPage::Start.url()),
             Action::AddressFocus => {
                 self.address_focused = true;
@@ -6763,6 +6876,34 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             app.status = format!("Anchor #{fragment} not found on this page");
         }
     }
+    // Programmatic scroll (window.scrollTo / scrollIntoView /
+    // scrollTop=) applies against this layout, then the same
+    // clamp below bounds it -- a propagated `hidden` axis
+    // locks at 0, exactly as browsers refuse the scroll.
+    if let Some(request) = app.pending_scroll_request.take() {
+        match request {
+            ScrollRequest::To { x, y } => {
+                app.page_scroll_x = x as f32 * zoom;
+                app.page_scroll = y as f32 * zoom;
+            }
+            ScrollRequest::IntoView { path, block } => {
+                if let Some(y) = layout.element_y(&path) {
+                    app.page_scroll = match block.as_str() {
+                        "center" => y - canvas.height() / 2.0,
+                        // Element height is not in the offset
+                        // table; end aligns near the bottom.
+                        "end" => y - canvas.height() + 40.0 * zoom,
+                        "nearest"
+                            if y >= app.page_scroll && y < app.page_scroll + canvas.height() =>
+                        {
+                            app.page_scroll
+                        }
+                        _ => y,
+                    };
+                }
+            }
+        }
+    }
     // Root overflow propagation decides whether the page
     // itself may scroll on each axis: a propagated `hidden`
     // (or `clip`, interpreted as `hidden`) locks the axis at
@@ -6775,6 +6916,13 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     app.page_scroll_x = app.page_scroll_x.clamp(0.0, max_scroll_x);
     let scroll = app.page_scroll;
     let scroll_x = app.page_scroll_x;
+    // Keep the page realm's scrollX/scrollY in sync with the
+    // clamped shell position (wheel/keyboard/programmatic).
+    if let Some(page) = &mut app.page {
+        if let Some(runtime) = &mut page.runtime {
+            runtime.set_scroll((scroll_x / zoom) as f64, (scroll / zoom) as f64);
+        }
+    }
     let ox = canvas.x() - scroll_x;
     let oy = canvas.y() - scroll;
     app.page_scroll_boxes = layout
@@ -7034,6 +7182,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             Action::Link {
                 url: link.url.clone(),
                 download: link.download.clone(),
+                referrer_policy: link.referrer_policy,
                 path: link.path.clone(),
             },
         );
@@ -9613,7 +9762,12 @@ fn main() {
                     } else {
                         0.0
                     };
-                    app.apply_control(&control, fraction, rect);
+                    let fraction_y = if rect.height() > 0.0 {
+                        (pt.y - rect.y()) / rect.height()
+                    } else {
+                        0.0
+                    };
+                    app.apply_control(&control, fraction, fraction_y, rect);
                     dirty = true;
                     // fall through to redraw below
                 } else {
@@ -9813,7 +9967,7 @@ fn main() {
                                 app.navigate_input(&input);
                             } else if let Some(control) = app.focused_control() {
                                 if matches!(control.kind, ControlKind::Text { .. }) {
-                                    app.submit_form(&control);
+                                    app.submit_form(&control, None);
                                 } else if matches!(control.kind, ControlKind::TextArea { .. }) {
                                     let mut value = control.value.clone();
                                     value.push('\n');

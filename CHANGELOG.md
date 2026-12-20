@@ -7,6 +7,226 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Chief 09:11 EST integrator landing: five resumed lanes (2026-12-19)
+- **All five chief lanes landed on main** (merge commits, one
+  push): Task Manager refuses reused-pid inspection and
+  end-tree signals (identity = name + start_ticks, verified
+  GUI/agent paths, 150 tests); Browser enforces CSP (header +
+  meta), sandbox, mixed content, CORS preflight/actual, SRI
+  and form-action end to end (577 tests); Notes gains Evernote
+  ENEX import/export with hostile-input caps (entity expansion
+  rejected, bounded XML/base64, safe links, 170 tests);
+  Backup/Office/Store symlink-TOCTOU hardening (unique
+  create-new staging temps, real-directory component checks,
+  atomic journal/save writes, 751 tests; union kept main's
+  legacy-bundle validation); Shell/Settings/Search/notifications
+  hostile-input bounds, bounded glob DP, honest import preview
+  (1,409 tests). Also on main since last chief check-in: Glint
+  verb-schema enforcement + audit-export streaming verify,
+  notifications docs + TOTP GUI, vault create/browse GUI and
+  idle auto-lock/reveal/edit/delete. Catalog **761 typed
+  actions**, gallery **2,163**, release-facts green. CI stays
+  disabled_manually; owed proof in `docs/TESTING_BACKLOG.md`.
+
+### Integrator union: chief lane 5 onto main bad4bee4 (2026-12-19)
+- **Lane 5 (Shell+Settings+Search) merged with
+  `origin/main` `bad4bee4`** (merge, not rebase): journal
+  undo/redo (GUI/Search/CLI), hostile-input hardening and
+  search caps unioned onto main's depth wiring. Main's
+  fold-in truth kept everywhere: catalog **761 typed
+  actions**, gallery **2,163 screenshots**; the lane's
+  stale 691 recount entries were dropped, not merged.
+  Main already carried the round-2 host-executor dispatch
+  (17 registry surfaces + 3 applet surfaces), the bounded
+  checked settings loader and colon-row deep links, so
+  those lane duplicates yielded to main's versions; lane
+  payload kept: change-journal wiring, case-insensitive
+  deep-link schemes, hostile bare-id refusal, core-key
+  batch mapping + double-apply guard, search/journal
+  hardening. No new agent verbs. Offline targeted
+  crabby-shell tests only; full suite + real-host proof
+  owed in `docs/TESTING_BACKLOG.md` (CI stays
+  disabled_manually).
+
+### Shell/Settings/Search: hostile-input hardening (2026-12-19, chief lane 5)
+- **Planted settings journal cannot rewrite history**:
+  lines with duplicate/reordered/zero sequence numbers, a
+  malformed redacted flag, a no-op transition, or a present
+  value that fails validation are now dropped whole —
+  previously an invalid value silently became "unset", so
+  undo could clear a key the entry never cleared. Journal
+  and search-history loads accept regular files only
+  (bounded), so a planted FIFO/oversized file cannot block
+  or slurp startup. `peek_undo`/`peek_redo` replace the
+  clone-probe in journal status, skipping redacted entries
+  exactly as undo/redo do.
+- **Search corpus honesty**: duplicate result ids collapse
+  to their best-ranked copy (score-separated duplicates
+  previously survived `dedup_by`, leaving two Enter
+  targets with one id) in both search and the empty-query
+  home; recent subtitles are cleaned like titles (control
+  characters/escapes degrade to a plain label); frecency
+  age saturates instead of overflowing on planted extreme
+  timestamps; keyword/subtitle/title folding and history
+  parsing are capped. A history query starting with `#`
+  now round-trips instead of being read back as a comment.
+- **Settings search bounds**: caller-supplied row scans cap
+  at 16,384 rows with per-field folding capped at 512
+  chars (tail matches past the cap are an honest limit),
+  and ranking tie-breaks are fully deterministic
+  (score/label/category/id). Ranked settings hits
+  materialized as Search overlay rows cap at 512 with
+  labels cleaned like every other title (a control-char
+  label drops its row). No new agent verbs; catalog
+  unchanged (761 typed actions, 2,163 screenshots).
+
+### Shell/Settings/Search: journal undo/redo affordances (2026-12-19)
+- **Undo/redo reachable**: the Settings change journal now
+  has user surfaces, not just library functions —
+  Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y in Settings (hint line
+  updated), "Undo last settings change" / "Redo settings
+  change" Search actions offered only when the live journal
+  can actually step, and `crabby-shell settings
+  undo|redo|journal` on the CLI. Every path shares
+  `settings_registry::undo_last_ext_write` /
+  `redo_last_ext_write`, so host pages re-apply through
+  their executor and backend rows still say stored-only;
+  the GUI refreshes settings/theme/density/snapshot and
+  Alt-Tab prefs after a restore. `journal_status` labels
+  skip redacted entries exactly as undo/redo do, so no
+  sensitive value can surface in a label. The builtin
+  (agent) Search corpus offers no journal action — a
+  labels-only corpus must not promise a host write.
+
+### Shell/Settings/Search depth: journal undo, deep-link hardening (2026-12-19)
+- **Settings change journal wired**: confirmed extension
+  writes and override clears now journal their old-to-new
+  transition to `settings-journal.txt` (sensitive values
+  dropped, owner-only atomic save, bounded load), and
+  `undo_last_ext_write` / `redo_last_ext_write` restore the
+  previous override — host-module pages re-apply through
+  their executor, applet-backend pages resync backend state
+  (plus host executor where one exists), and other
+  backend-write rows restore stored-only and say so. A planted journal naming a core key is
+  refused; undo can only touch extension overrides. The
+  journal model previously had no writer.
+- **Batch double-apply fixed**: a config key with a precise
+  core plan (`power.sleep_min`, `bluetooth.discoverable`,
+  `sound.system_sounds`, ...) no longer also triggers the
+  whole-page host executor in profile/bundle batches
+  (round-2 mapping had introduced the overlap; the failing
+  `config_change_batch_dry_run_and_journal` test caught it).
+- **Deep links unified and hardened**: registry
+  `deep_link` uses the canonical slug table
+  `--open-settings` resolves; both parsers accept
+  `settings://`, `crabby-settings://` and `settings:` in
+  any scheme case, and reject over-long, whitespace/control,
+  query/fragment/userinfo, extra-segment and
+  non-identifier row-id links instead of guessing.
+- **Bounded settings load**: the lenient config loader now
+  shares the checked loader's 2 MiB cap instead of slurping
+  an arbitrarily large planted file.
+
+### Settings round-2 host-executor registry wiring (2026-12-19)
+- **All twenty host surfaces wired end to end**: main's
+  depth wiring already dispatched the nine round-2 non-applet
+  pages through `settings_applet_backends::
+  non_applet_host_outcome` (fail-closed reconstruction) and
+  explorer options / speech / advanced through the
+  applet-backend dispatch after state sync; this lane's
+  duplicate registry builders were dropped at union in
+  favour of that single dispatch (no double-apply). What
+  the lane adds on top: core-key batch mapping for the
+  round-2 surfaces (power plan/timeouts, bluetooth/printer,
+  game mode/capture, auto-login, taskbar clock,
+  volume/mute/system sounds, update channel) with the
+  batch double-apply guard (a key with a precise core plan
+  does not also trigger the whole-page executor), stable
+  `host.<module>` step ids, and journal undo/redo resync
+  for applet-backend pages. MockRunner/fixture evidence
+  only; real-host proof owed.
+
+### Integrator landing: chief chunks 1-5 + Remy Leap-13 (2026-12-19)
+- **One push-at-last landing** onto `b1c42fc2`: Remy Leap-13
+  Paint/Text Editor/Terminal/Calculator/Clock/Clipboard
+  (#685-#690) and chief offline chunks 1-5 (Explorer
+  trash batch/sort/prune/health + cleanup fingerprint;
+  Browser PSL/CHIPS/image-button/scrolling; Viewer
+  PCX/XMP/hue-gray-sepia; Mail CardDAV dialog+sync, Calendar
+  scheduling dialog, Notes custom reminder; Archive TAR.BZ2,
+  PDF merge/split GUI, Media XSPF GUI, Store portability
+  GUI, Backup editor, Office TOC/stats/slides GUI; swoop
+  fold-in + Settings display gate). Glint had no open PRs
+  (local offline union still in progress, nothing pushed).
+- **`files.cleanup_plan` unioned to one implementation**:
+  kind-aware in-walk policy exclusion + broken-link grant
+  check (chunk 5) with categories filter, protected-root
+  refusal, and plan fingerprint (chunk 1); flattened
+  response carries scanned_at/depth_limited/complete.
+  Excluded entries are counted only, never named; nothing
+  is trashed by the verb.
+- **New verbs wired honestly, none faked**:
+  `task_manager.process_report` (redacted by default;
+  unredacted paths/cmdline need the cmdline grant, audited),
+  `image_viewer.write_metadata_copy` (XMP embed into a new
+  crabby-export copy, host-confirmation, undo deletes the
+  tagged copy), and office `writer_toc` / `writer_stats` /
+  `writer_insert_toc` / `slides_find` / `slides_replace_all`
+  / `slides_timing` (sensitive reads; writes confirm-gated,
+  not bus-undoable).
+- **Catalog re-measured 761** (739 fold-in + 6 office +
+  process_report + write_metadata_copy + 14 facade-action
+  descriptors auto-counted from main/Remy Leap-12/13 since
+  the chunk base); pin updated everywhere (apps.rs, bus/
+  host/ttev tests, README, architecture, checklist, draft
+  notes). Gallery recounted exact: header == disk == 2,163
+  PNGs, every disk path indexed, no drift.
+- Proof owed is recorded in `docs/TESTING_BACKLOG.md`
+  (chunk 1/2/4 test suites unrun at landing, GUI
+  Light/Dark/Glass renders, real-hardware proof). CI stays
+  off; nothing signed, published, or outreached.
+
+### Settings display advertised-mode gate (2026-12-18, chief chunk 5)
+- **Unadvertised resolutions no longer reach xrandr**: the
+  direct GUI apply paths (`apply_display_mode` and the
+  `display.resolution` backend suffix) now check
+  `display_mode_advertised` first. When the monitor advertises
+  a mode list, a stored resolution outside it stays stored
+  with an honest in-row suffix ("not an advertised mode for
+  this monitor") instead of a doomed/unsafe xrandr call; no
+  monitor detected is named too. An empty mode list (probe
+  learned nothing) keeps the previous validated-attempt
+  behavior. No new agent verbs; catalog stays 739.
+### Swoop agent fold-in: catalog recount 739 (2026-12-18)
+- **Thirteen swoop verbs wired into the agent bus**, none
+  faked: `notes.set_recurring_reminder` (exact undo incl.
+  recurrence anchor), `mail.carddav_sync_preview` (sensitive,
+  stateless), `archive.edit` (rename/delete/add/replace into
+  a new archive, undo deletes it), `backup.rotation_plan`
+  (plan only; execution stays CLI with the seed file),
+  `media.import_playlist` / `media.export_playlist` (export
+  sensitive: paths disclosed), `pdf.split_plan`,
+  `store.import_preview` (plan only; host store-home opt-in
+  via `P1Options.store_home`, refused without one), and
+  `files.cleanup_plan` (Explorer cleanup recommendations as
+  a read-only, policy-filtered plan; nothing trashed,
+  credential/denied/hidden excluded inside the walk and
+  counted only, escaping links excluded entirely) are newly
+  advertised (+9). `task_manager.process_inspector`
+  (sensitive), `task_manager.set_efficiency_mode`,
+  `task_manager.set_affinity`, and
+  `image_viewer.strip_metadata_copy` were already counted
+  unavailable and are now wired available (host-confirmation
+  for the writers; undo restores previous nice/mask or
+  deletes the stripped copy). Measured catalog 739 (the old 691 pin was stale by 39:
+  730 descriptors were actually registered at fold-in base,
+  +9 newly advertised here). Catalog pin 739 everywhere
+  (README, architecture, checklist, draft notes);
+  `packaging/check-release-facts.py` green. Gallery
+  recounted exact: header == refs == disk == 2,163; stale
+  2,154 claims in README/architecture/checklist/draft notes
+  fixed and duplicated count lines from merges removed.
+
 ### Explorer network + archive-open worker jobs (2026-12-18)
 - **Network locations no longer block the window**: connect,
   browse, download (single + recursive), paste-upload, delete,
@@ -54,6 +274,22 @@ version (currently 0.2.0, pre-release; packaging prep on
   "not proven gone" (a reused pid reads live), and no
   guest attachment is proven. Fixture/socket CLI evidence
   only; live QEMU guest and shell/UI consumer still owed.
+### Installer recovery hardening follow-ups (2026-12-18)
+- **Journal parent pin + serial-first recovery match**
+  (Remy cross-review follow-ups on #655/#657): preparing
+  the canonical journal parent now refuses a pre-existing
+  state directory with group/other permission bits or a
+  foreign owner (effective uid where knowable) instead of
+  accepting it as-is — refusal, never silent chmod/chown;
+  ancestors above the state directory are not pinned.
+  Recovery identity re-probe now matches the sealed disk
+  serial first, so sdX renumbering across a reboot still
+  finds the target; duplicate serial matches (or duplicate
+  device paths when no serial was sealed) classify as
+  `target-ambiguous` manual intervention rather than
+  first-wins, and a path match never overrides a sealed
+  serial. Fixture evidence only; execution remains
+  gate-refused, QEMU/hardware recovery proof still owed.
 
 ### Installer recovery identity re-probe (2026-12-18)
 - **Recovery identity is re-probed, not trusted from the
@@ -117,7 +353,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   loss without live persistence — reported, not
   claimed; real-execution journaling and QEMU/hardware
   recovery proof stay owed.
-### Installer recovery identity re-probe (2026-12-18)
+
 - **Recovery identity is re-probed, not trusted from the
   journal**: `--recovery-notice PATH` and the installer GUI
   launch now probe live disks read-only and classify the
@@ -1189,7 +1425,7 @@ version (currently 0.2.0, pre-release; packaging prep on
 - Inline embedded-filespec resolution, cross-run
   glyph-weighted search rectangles, en/fr/de/es chrome
   i18n (`--locale`), manifest copy/limits finalized.
-### Tasks Leap-1 finalization (2026-12-17)
+
 - **Task Manager i18n depth**: actions, confirmations, column
   headers, search prompts, startup enable/disable and short
   status labels now translated En/Fr/De/Es (was tabs/labels
@@ -1199,7 +1435,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   confirmed, long copy hand-written in the crate README,
   honest Windows/macOS/i18n limits recorded.
 
-### Disk Management bundle (2026-12-17)
+
 - Read-only GPT/MBR/hybrid partition-table parser with CRC32
   verification (`--table`), `/etc/fstab` model (`--fstab`),
   persisted theme/locale/selected-disk prefs, En/Fr/De/Es label

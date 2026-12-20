@@ -34,9 +34,30 @@
 //! fresh as the last rewrite, and the file is owner-only
 //! (0600) but not tamper-proof against the owning account,
 //! which could forge any stamp. Version 1 snapshots carry
-//! no stamp, so their freshness is unknown (`legacy`).
-//! Consumers must still treat the counters as
-//! last-reported state.
+//! no stamp, so their freshness is unknown (`legacy`):
+//! accepting them is a migration window, not a permanent
+//! promise — readers close it with the CLI's
+//! `--require-stamp` sunset, after which an unstamped
+//! snapshot is refused rather than judged. The stamp age
+//! is advisory on its own; it only becomes a verdict
+//! (`stale-age`) when a reader judges it against a
+//! maximum age, and then only for a non-terminal run —
+//! an ended run is supposed to be old. A stamp dated
+//! further into the future than
+//! [`FUTURE_STAMP_TOLERANCE_SECS`] is `clock-skew`, not
+//! brand-new: writer and reader clocks disagree, so no
+//! age computed from that stamp means anything. Pid
+//! existence is read from `/proc`, which does not cross
+//! pid namespaces: a reader inside a container (or a
+//! different namespace than the writer) can see a live
+//! writer as gone, or an unrelated in-namespace process
+//! as the writer, so `Live` is weaker still for
+//! containerised readers. And when no socket identity is
+//! bound (`socket-dev`/`socket-ino` zero), socket binding
+//! was never verified at all — `Live` then says nothing
+//! about whether the socket path still names the file
+//! the writer bound. Consumers must still treat the
+//! counters as last-reported state.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +66,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Hard cap on a status snapshot. A valid one is a few
 /// hundred bytes; anything larger is corrupt or hostile.
 pub const MAX_SERVE_STATUS_BYTES: u64 = 4096;
+
+/// How far a snapshot stamp may lie ahead of the reader's
+/// clock before the verdict is `clock-skew` instead of
+/// age 0. Covers ordinary clock jitter and small NTP
+/// steps between writer and reader; beyond it the stamp
+/// cannot be trusted to compute an age at all.
+pub const FUTURE_STAMP_TOLERANCE_SECS: u64 = 120;
 
 const HEADER: &str = "crabby-guest-serve-status 2";
 const HEADER_V1: &str = "crabby-guest-serve-status 1";
@@ -144,6 +172,15 @@ pub enum ServeFreshness {
     /// A socket identity was stamped but the socket path
     /// is missing or names a different file now.
     SocketMismatch { age_secs: u64 },
+    /// The stamp lies more than
+    /// [`FUTURE_STAMP_TOLERANCE_SECS`] ahead of the
+    /// reader's clock: writer and reader clocks disagree,
+    /// so no age can be computed from this stamp.
+    ClockSkew { ahead_secs: u64 },
+    /// The writer appears live but a non-terminal run's
+    /// snapshot is older than the maximum age the reader
+    /// judged it against.
+    StaleAge { age_secs: u64 },
 }
 
 impl ServeFreshness {
@@ -153,17 +190,22 @@ impl ServeFreshness {
             ServeFreshness::Live { .. } => "live",
             ServeFreshness::WriterGone { .. } => "writer-gone",
             ServeFreshness::SocketMismatch { .. } => "socket-mismatch",
+            ServeFreshness::ClockSkew { .. } => "clock-skew",
+            ServeFreshness::StaleAge { .. } => "stale-age",
         }
     }
 
-    /// Seconds since the snapshot was stamped, when a stamp
-    /// exists; `None` for `Legacy`.
+    /// Seconds since the snapshot was stamped, when a
+    /// stamp exists and an age can be computed from it;
+    /// `None` for `Legacy` (no stamp) and `ClockSkew`
+    /// (stamp ahead of the reader's clock).
     pub fn age_secs(&self) -> Option<u64> {
         match self {
-            ServeFreshness::Legacy => None,
+            ServeFreshness::Legacy | ServeFreshness::ClockSkew { .. } => None,
             ServeFreshness::Live { age_secs }
             | ServeFreshness::WriterGone { age_secs }
-            | ServeFreshness::SocketMismatch { age_secs } => Some(*age_secs),
+            | ServeFreshness::SocketMismatch { age_secs }
+            | ServeFreshness::StaleAge { age_secs } => Some(*age_secs),
         }
     }
 }
@@ -292,6 +334,30 @@ impl GuestServeStatus {
         }
     }
 
+    /// Whether this snapshot carries a writer stamp
+    /// (`writer_pid != 0`; the epoch is paired with it).
+    /// Every v1 snapshot is unstamped.
+    pub fn is_stamped(&self) -> bool {
+        self.writer_pid != 0
+    }
+
+    /// Whether a socket identity is bound in this snapshot
+    /// (both device and inode recorded). When false,
+    /// socket binding was never verified: freshness says
+    /// nothing about the socket path.
+    pub fn identity_bound(&self) -> bool {
+        self.socket_dev != 0 && self.socket_ino != 0
+    }
+
+    /// Judge whether this snapshot's writer still appears
+    /// live at `now_epoch_secs`, with no maximum-age
+    /// judgement: the stamp age is reported but advisory.
+    /// See [`GuestServeStatus::freshness_at`] for the
+    /// exact rules.
+    pub fn freshness(&self, now_epoch_secs: u64, socket: Option<&Path>) -> ServeFreshness {
+        self.freshness_at(now_epoch_secs, socket, None)
+    }
+
     /// Judge whether this snapshot's writer still appears
     /// live at `now_epoch_secs`. An unstamped snapshot
     /// (`writer_pid == 0`, including every v1 snapshot) is
@@ -300,14 +366,28 @@ impl GuestServeStatus {
     /// naming a different file is `SocketMismatch` (checked
     /// first: a replaced socket is stale even if some
     /// process holds the pid); failing that, a writer pid
-    /// that no longer exists is `WriterGone`; anything else
-    /// is `Live`. Writer liveness on unix is `/proc/<pid>`
+    /// that no longer exists is `WriterGone`; failing that,
+    /// a stamp more than [`FUTURE_STAMP_TOLERANCE_SECS`]
+    /// ahead of `now_epoch_secs` is `ClockSkew` (a stamp
+    /// within tolerance reads as age 0); failing that, when
+    /// `max_age_secs` is given and the run is non-terminal
+    /// (`Listening`/`Serving`) and older than it, the
+    /// verdict is `StaleAge` — a terminal run is supposed
+    /// to be old and is never `StaleAge`. Anything else is
+    /// `Live`. Writer liveness on unix is `/proc/<pid>`
     /// existing — a reused pid therefore reads as `Live`,
-    /// so `Live` is "not proven gone", not proof of
-    /// identity. On non-unix the writer is treated as
-    /// alive.
-    pub fn freshness(&self, now_epoch_secs: u64, socket: Option<&Path>) -> ServeFreshness {
-        let socket_matches = if self.socket_dev != 0 && self.socket_ino != 0 {
+    /// and `/proc` does not cross pid namespaces, so a
+    /// containerised reader may judge a live writer gone
+    /// (or an unrelated in-namespace process live): `Live`
+    /// is "not proven gone", not proof of identity. On
+    /// non-unix the writer is treated as alive.
+    pub fn freshness_at(
+        &self,
+        now_epoch_secs: u64,
+        socket: Option<&Path>,
+        max_age_secs: Option<u64>,
+    ) -> ServeFreshness {
+        let socket_matches = if self.identity_bound() {
             socket.map(|path| self.socket_identity_matches(path))
         } else {
             None
@@ -316,6 +396,7 @@ impl GuestServeStatus {
             now_epoch_secs,
             socket_matches,
             writer_alive(self.writer_pid),
+            max_age_secs,
         )
     }
 
@@ -347,8 +428,9 @@ impl GuestServeStatus {
         now_epoch_secs: u64,
         socket_matches: Option<bool>,
         writer_alive: bool,
+        max_age_secs: Option<u64>,
     ) -> ServeFreshness {
-        if self.writer_pid == 0 {
+        if !self.is_stamped() {
             return ServeFreshness::Legacy;
         }
         let age_secs = now_epoch_secs.saturating_sub(self.updated_epoch_secs);
@@ -356,6 +438,14 @@ impl GuestServeStatus {
             ServeFreshness::SocketMismatch { age_secs }
         } else if !writer_alive {
             ServeFreshness::WriterGone { age_secs }
+        } else if self.updated_epoch_secs.saturating_sub(now_epoch_secs)
+            > FUTURE_STAMP_TOLERANCE_SECS
+        {
+            ServeFreshness::ClockSkew {
+                ahead_secs: self.updated_epoch_secs - now_epoch_secs,
+            }
+        } else if !self.state.is_terminal() && max_age_secs.is_some_and(|max| age_secs > max) {
+            ServeFreshness::StaleAge { age_secs }
         } else {
             ServeFreshness::Live { age_secs }
         }
@@ -848,15 +938,23 @@ mod tests {
         assert_eq!(live, ServeFreshness::Live { age_secs: 100 });
         assert_eq!(live.token(), "live");
         assert_eq!(live.age_secs(), Some(100));
-        // Clock behind the stamp saturates to age 0.
+        // A reader clock far behind the stamp is
+        // clock-skew, not brand-new; within tolerance it
+        // still reads as age 0.
         assert_eq!(
             live_status.freshness(1, None),
+            ServeFreshness::ClockSkew {
+                ahead_secs: 1_700_000_000 - 1
+            }
+        );
+        assert_eq!(
+            live_status.freshness(1_700_000_000 - 60, None),
             ServeFreshness::Live { age_secs: 0 }
         );
 
         // Writer gone, deterministically via the factored
         // check, and on unix via an impossible pid.
-        let gone = stamped().freshness_with(now, None, false);
+        let gone = stamped().freshness_with(now, None, false, None);
         assert_eq!(gone, ServeFreshness::WriterGone { age_secs: 100 });
         assert_eq!(gone.token(), "writer-gone");
         assert_eq!(gone.age_secs(), Some(100));
@@ -874,16 +972,16 @@ mod tests {
 
         // Socket mismatch beats writer-gone, and a matching
         // socket with a dead writer is still writer-gone.
-        let mismatch = stamped().freshness_with(now, Some(false), false);
+        let mismatch = stamped().freshness_with(now, Some(false), false, None);
         assert_eq!(mismatch, ServeFreshness::SocketMismatch { age_secs: 100 });
         assert_eq!(mismatch.token(), "socket-mismatch");
         assert_eq!(mismatch.age_secs(), Some(100));
         assert_eq!(
-            stamped().freshness_with(now, Some(true), false),
+            stamped().freshness_with(now, Some(true), false, None),
             ServeFreshness::WriterGone { age_secs: 100 }
         );
         assert_eq!(
-            stamped().freshness_with(now, Some(true), true),
+            stamped().freshness_with(now, Some(true), true, None),
             ServeFreshness::Live { age_secs: 100 }
         );
 
@@ -925,6 +1023,162 @@ mod tests {
             ServeFreshness::Live { age_secs: 5 }
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freshness_clock_skew_beyond_tolerance_only() {
+        let stamp = 1_700_000_000;
+        let status = stamped();
+        assert_eq!(FUTURE_STAMP_TOLERANCE_SECS, 120);
+        // Beyond tolerance: clock-skew, no age to report.
+        let skew = status.freshness_with(stamp - FUTURE_STAMP_TOLERANCE_SECS - 1, None, true, None);
+        assert_eq!(
+            skew,
+            ServeFreshness::ClockSkew {
+                ahead_secs: FUTURE_STAMP_TOLERANCE_SECS + 1
+            }
+        );
+        assert_eq!(skew.token(), "clock-skew");
+        assert_eq!(skew.age_secs(), None);
+        // At the tolerance boundary and inside it, a future
+        // stamp still reads Live at age 0.
+        for ahead in [FUTURE_STAMP_TOLERANCE_SECS, 60, 1] {
+            assert_eq!(
+                status.freshness_with(stamp - ahead, None, true, None),
+                ServeFreshness::Live { age_secs: 0 },
+                "ahead {ahead}"
+            );
+        }
+        // Skew loses to the harder verdicts: a replaced
+        // socket and a dead writer are proven stale
+        // whatever the clocks say.
+        let skewed_now = stamp - 10_000;
+        assert_eq!(
+            status.freshness_with(skewed_now, Some(false), true, None),
+            ServeFreshness::SocketMismatch { age_secs: 0 }
+        );
+        assert_eq!(
+            status.freshness_with(skewed_now, None, false, None),
+            ServeFreshness::WriterGone { age_secs: 0 }
+        );
+        // A max-age judgement does not turn skew into
+        // stale-age either.
+        assert_eq!(
+            status.freshness_with(skewed_now, None, true, Some(0)),
+            ServeFreshness::ClockSkew { ahead_secs: 10_000 }
+        );
+    }
+
+    #[test]
+    fn freshness_stale_age_needs_max_age_and_non_terminal() {
+        let stamp = 1_700_000_000;
+        let now = stamp + 100;
+        // Listening and Serving are judged; age == max is
+        // still Live, only age > max is stale.
+        for state in [ServeState::Listening, ServeState::Serving] {
+            let status = GuestServeStatus {
+                state,
+                stopped: ServeStopped::None,
+                sessions_started: 1,
+                ..stamped()
+            };
+            let stale = status.freshness_with(now, None, true, Some(60));
+            assert_eq!(stale, ServeFreshness::StaleAge { age_secs: 100 });
+            assert_eq!(stale.token(), "stale-age");
+            assert_eq!(stale.age_secs(), Some(100));
+            assert_eq!(
+                status.freshness_with(now, None, true, Some(99)),
+                ServeFreshness::StaleAge { age_secs: 100 }
+            );
+            assert_eq!(
+                status.freshness_with(now, None, true, Some(100)),
+                ServeFreshness::Live { age_secs: 100 }
+            );
+            // No max given: age is advisory only.
+            assert_eq!(
+                status.freshness_with(now, None, true, None),
+                ServeFreshness::Live { age_secs: 100 }
+            );
+            // Harder verdicts still win over stale-age.
+            assert_eq!(
+                status.freshness_with(now, Some(false), true, Some(60)),
+                ServeFreshness::SocketMismatch { age_secs: 100 }
+            );
+            assert_eq!(
+                status.freshness_with(now, None, false, Some(60)),
+                ServeFreshness::WriterGone { age_secs: 100 }
+            );
+        }
+        // Terminal runs are supposed to be old: never
+        // stale-age, however tight the max.
+        for state in [ServeState::Ended, ServeState::Failed] {
+            let status = GuestServeStatus { state, ..stamped() };
+            assert_eq!(
+                status.freshness_with(now, None, true, Some(0)),
+                ServeFreshness::Live { age_secs: 100 }
+            );
+        }
+        // Legacy stays legacy under a max-age judgement.
+        assert_eq!(
+            sample().freshness_at(now, None, Some(0)),
+            ServeFreshness::Legacy
+        );
+        // Public API end to end: this process as writer,
+        // freshness() delegates with no max-age judgement.
+        let live_status = GuestServeStatus {
+            state: ServeState::Listening,
+            stopped: ServeStopped::None,
+            writer_pid: std::process::id() as u64,
+            updated_epoch_secs: stamp,
+            socket_dev: 0,
+            socket_ino: 0,
+            ..GuestServeStatus::default()
+        };
+        assert_eq!(
+            live_status.freshness_at(now, None, Some(60)),
+            ServeFreshness::StaleAge { age_secs: 100 }
+        );
+        assert_eq!(
+            live_status.freshness(now, None),
+            ServeFreshness::Live { age_secs: 100 }
+        );
+    }
+
+    #[test]
+    fn is_stamped_and_identity_bound() {
+        let unstamped = GuestServeStatus::default();
+        assert!(!unstamped.is_stamped());
+        assert!(!unstamped.identity_bound());
+        assert!(!sample().is_stamped());
+        assert!(!sample().identity_bound());
+        assert!(stamped().is_stamped());
+        assert!(stamped().identity_bound());
+        // Each pair is judged on its own fields.
+        let pid_only = GuestServeStatus {
+            writer_pid: 1,
+            updated_epoch_secs: 1,
+            ..sample()
+        };
+        assert!(pid_only.is_stamped());
+        assert!(!pid_only.identity_bound());
+        let socket_only = GuestServeStatus {
+            socket_dev: 1,
+            socket_ino: 1,
+            ..sample()
+        };
+        assert!(!socket_only.is_stamped());
+        assert!(socket_only.identity_bound());
+        // Half a pair is not bound/stamped.
+        assert!(!GuestServeStatus {
+            socket_dev: 1,
+            ..sample()
+        }
+        .identity_bound());
+        assert!(!GuestServeStatus {
+            socket_ino: 1,
+            ..sample()
+        }
+        .identity_bound());
     }
 
     #[test]

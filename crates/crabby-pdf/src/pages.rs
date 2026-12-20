@@ -44,7 +44,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::annotations::AnnotationStore;
-use crate::bake::{dict_ref, parse_objects, parse_ref, trailer_carry_forward, trailer_value};
+use crate::bake::{
+    dict_ref, parse_objects, parse_ref, prev_xref, trailer_carry_forward, trailer_value,
+};
 use crate::scan::scan;
 
 /// Hard cap on plan entries (a hostile plan must not make the
@@ -317,7 +319,15 @@ impl PagePlan {
                 dropped += 1;
             }
         }
-        (AnnotationStore::from_items(items), dropped)
+        {
+            let produced = items.len();
+            let remapped = AnnotationStore::from_items(items);
+            // Copies the store cap/dedupe dropped are dropped
+            // annotations too; count them, not just removed
+            // pages, so the report never understates the loss.
+            dropped += produced - remapped.items.len();
+            (remapped, dropped)
+        }
     }
 }
 
@@ -366,7 +376,8 @@ fn dict_entries(dict: &str) -> Result<Vec<(String, usize, usize)>> {
         while i < bytes.len() && !is_delimiter(bytes[i]) {
             i += 1;
         }
-        let key = dict[key_start..i].to_string();
+        // Keys compare unescaped: /K#69ds is /Kids.
+        let key = crate::scan::unescape_name(&dict[key_start..i]);
         i = skip_ws_comments(bytes, i);
         let value_end = value_span(dict, i)?;
         out.push((key, start, value_end));
@@ -509,11 +520,15 @@ fn token_end(bytes: &[u8], mut i: usize) -> usize {
 /// Top-level value text for `key`, if present.
 pub(crate) fn dict_value(dict: &str, key: &str) -> Option<String> {
     let entries = dict_entries(dict).ok()?;
-    let (k, start, end) = entries.iter().find(|(k, _, _)| k == key)?;
-    let _ = k;
+    let (_, start, end) = entries.iter().find(|(k, _, _)| k == key)?;
     let entry = &dict[*start..*end];
-    let value = entry[1 + key.len()..].trim();
-    Some(value.to_string())
+    // Skip the actual name token: an escaped spelling is
+    // longer than the plain key.
+    let token_end = entry[1..]
+        .find(|c: char| c.is_whitespace() || matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')'))
+        .map(|at| at + 1)
+        .unwrap_or(entry.len());
+    Some(entry[token_end..].trim().to_string())
 }
 
 /// Rebuild `dict` with `key` set to `value` (replacing any
@@ -618,20 +633,16 @@ pub fn organize_pages(data: &[u8], plan: &PagePlan) -> Result<OrganizeOutcome> {
     // Signed documents: a signature dictionary anywhere in the
     // object map refuses the whole operation (see module docs).
     for dict in objects.values() {
-        if dict.contains("/ByteRange") && dict.contains("/Sig") {
+        // Name tokens, not substrings (escaped spellings count,
+        // string mentions do not).
+        if crate::scan::has_name_token(dict, "ByteRange")
+            && crate::scan::has_name_token(dict, "Sig")
+        {
             return err("signed PDF: reorganizing would invalidate the signature; refusing");
         }
     }
-    let text = String::from_utf8_lossy(data);
-    let prev_xref: u64 = text
-        .rfind("startxref")
-        .and_then(|at| {
-            text[at + "startxref".len()..]
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-        })
-        .ok_or_else(|| PageError("no startxref found".into()))?;
+    let prev_xref: u64 =
+        prev_xref(data).ok_or_else(|| PageError("no usable startxref found".into()))?;
     let root = trailer_value(data, "Root")
         .and_then(|v| parse_ref(&v))
         .ok_or_else(|| PageError("no /Root in trailer".into()))?;
@@ -658,7 +669,11 @@ pub fn organize_pages(data: &[u8], plan: &PagePlan) -> Result<OrganizeOutcome> {
     let mut written: Vec<(u32, usize)> = Vec::new();
     let mut write_obj = |out: &mut Vec<u8>, num: u32, body: &str| {
         written.push((num, out.len()));
-        out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        // Dict text from object_set is latin-1; write it back
+        // byte-for-byte instead of UTF-8-expanding high bytes.
+        out.extend_from_slice(&crate::scan::latin1_bytes(body));
+        out.extend_from_slice(b"\nendobj\n");
     };
 
     // New flat Pages root; its number is allocated first so

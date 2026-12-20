@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod a11y_input;
 pub mod agent;
 pub mod capture;
 pub mod config_watch;
@@ -13,6 +14,8 @@ pub mod desktop_icon_layout;
 pub mod family_gate;
 pub mod family_session;
 pub mod family_usage;
+pub mod foreground_app;
+pub mod foreground_producer;
 pub mod idle_actuators;
 pub mod idle_watcher;
 pub mod layer_taskbar;

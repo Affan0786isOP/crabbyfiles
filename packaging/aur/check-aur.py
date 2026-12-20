@@ -99,7 +99,7 @@ def parse_srcinfo(text):
     fields = {}
     for line in text.splitlines():
         m = re.match(r'\t?(\w+) = (.*)$', line)
-        if m and m.group(1) != "pkgbase":
+        if m:
             fields.setdefault(m.group(1), []).append(m.group(2))
     return fields
 
@@ -119,7 +119,10 @@ def main():
         pathlib.Path(__file__).resolve().parent.parent.parent))
     if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
         ap.error("--root given more than once")
-    root = pathlib.Path(ap.parse_args().root)
+    _root_arg = ap.parse_args().root
+    if _root_arg == "":
+        ap.error("--root must not be empty")
+    root = pathlib.Path(_root_arg)
     errors = []
 
     def err(msg):
@@ -135,12 +138,39 @@ def main():
         return 1
     pkg = parse_pkgbuild(pkgbuild)
     src = parse_srcinfo(srcinfo)
+    # Bash assignment is last-wins but parse_pkgbuild takes the
+    # first match: a second pkgver=/depends= appended to the
+    # PKGBUILD would build something this checker never saw.
+    for name in SCALARS + ARRAYS:
+        if len(re.findall(rf"^{name}=", pkgbuild, re.M)) > 1:
+            err(f"{name} assigned more than once in PKGBUILD "
+                "(bash last-wins; checker reads the first)")
+        # Append / indented / export / declare forms mutate the
+        # same bash variable without a second ^name= line:
+        # depends+=('vulkan...') built a package this checker
+        # never saw while .SRCINFO stayed in sync.
+        # Also: element assignment (sha256sums[0]=...), and
+        # mutation after a command separator (true; depends+=)
+        # or in a subshell -- none is a second ^name= line.
+        mutations = len(re.findall(
+            rf"(?:^|[;&|({{]\s*)"
+            rf"(?:export\s+|declare\s+(?:-\w+\s+)*|"
+            rf"typeset\s+(?:-\w+\s+)*|local\s+|readonly\s+)?"
+            rf"{name}(?:\[[^\]]*\])?\+?=",
+            pkgbuild, re.M))
+        if mutations != len(re.findall(rf"^{name}=", pkgbuild, re.M)):
+            err(f"{name} mutated by an append/indented/export/"
+                "element assignment in PKGBUILD (checker reads "
+                "only the plain top-level assignment)")
 
     for name in SCALARS + ARRAYS:
         if pkg.get(name) != src.get(name):
             err(f"{name} desync: PKGBUILD {pkg.get(name)} != "
                 f".SRCINFO {src.get(name)} (rerun makepkg --printsrcinfo)")
 
+    if src.get("pkgbase") != pkg.get("pkgname"):
+        err(f"pkgbase desync: .SRCINFO {src.get('pkgbase')} != "
+            f"PKGBUILD pkgname {pkg.get('pkgname')}")
     version_match = re.search(r'^version = "([^"]+)"', app_toml, re.M)
     if not version_match:
         print("check-aur: no version in crates/app/Cargo.toml")
@@ -177,8 +207,9 @@ def main():
         if needle not in pkgbuild:
             err(f"PKGBUILD lost `{needle}`")
 
-    installs = re.findall(r'install -Dm(\d+) (\S+) \\\n\s+"([^"]+)"',
-                          pkgbuild)
+    installs = re.findall(
+        r'install -Dm(\d+)[ \t]+(\S+)(?:[ \t]+\\\n[ \t]*|[ \t]+)'
+        r'"?([^"\s]+)"?', pkgbuild)
     if not installs:
         err("no install lines parsed from package()")
     for mode, _src, dest in installs:

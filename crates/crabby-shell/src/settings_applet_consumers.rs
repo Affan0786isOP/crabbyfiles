@@ -30,30 +30,58 @@
 //!   `agent_access_allowed`: effective state (computer scope
 //!   wins) read from backend state. Wiring the agent facade
 //!   to consult it is owed (agent crate), and is not claimed.
-//! * **Family** is consumed through `family_decision`:
-//!   bedtime, remaining screen time, and blocked-category
-//!   checks for login/lock, reading backend state. Empty
-//!   allowed-apps list means "no restriction recorded" — the
-//!   model deliberately left that decision to the backend;
-//!   this consumer documents choosing *unrestricted* rather
-//!   than locking a child out of everything by default.
+//! * **Family** is consumed through `family_decision` /
+//!   `family_launch_decision`: bedtime, remaining screen
+//!   time, blocked-category, and allowed-apps checks for
+//!   login/lock/launch, reading backend state. Empty
+//!   allowed-apps list is documented *unrestricted*; a
+//!   non-empty list is an exact-match allowlist. Corrupt
+//!   family/policy state fails closed (blocked/denied),
+//!   never "no profile"/"unconfigured".
 //! * **Troubleshooting** runs real host probes on sync
 //!   (settings dir writable, applet state parseable, network
 //!   interfaces present, audio devices present, clock sane)
 //!   and writes a bounded probe report beside the state file.
 //!   Probes observe only; no fix is executed.
 //!
-//! Modules with no honest offline consumer (Remote, Speech,
+//! Modules with no honest offline consumer (Remote,
 //! Phone/Modem, Storage Spaces, Optimize, Color) stay
 //! state-only; `sync_consumers` adds an explicit note for each
 //! so the apply status never implies more than happened.
+//! Speech/Explorer Options/Advanced(env) additionally run
+//! their round-2 host executors on confirmed write and
+//! clear/reset resync (see
+//! `settings_applet_backends::applet_host_outcome`). The
+//! nine non-applet pages with round-2 host executors
+//! (accounts, devices, display, gaming, notifications,
+//! personalization, power, sound, system_update) have no
+//! backend state file to sync here; their models are
+//! reconstructed from persisted overrides and dispatched by
+//! `settings_applet_backends::non_applet_host_outcome`,
+//! with corrupt overrides refusing the page before any host
+//! command runs.
 
 use std::path::{Path, PathBuf};
 
 use crate::settings_applet_backends::{
-    load_state_text, read_bounded_regular, remove_regular, write_atomic_0600, BackendRoots,
+    load_state, read_bounded_regular, remove_regular, write_atomic_0600, BackendRoots, StateLoad,
     SyncReport,
 };
+
+/// Canonical state only when present *and* fully understood
+/// (zero skipped lines). Missing, corrupt, and partially
+/// corrupt all read as `None` here; safety gates below match
+/// on `load_state` directly so corrupt fails closed instead
+/// of collapsing into "unconfigured".
+fn clean_state_text(roots: &BackendRoots, module: &str) -> Option<String> {
+    match load_state(roots, module) {
+        StateLoad::Present {
+            canonical,
+            skipped: 0,
+        } => Some(canonical),
+        _ => None,
+    }
+}
 use crate::{
     settings_charmap, settings_config_editor, settings_explorer_options, settings_family,
     settings_policy, settings_power_plans,
@@ -219,7 +247,7 @@ pub fn effective_timeouts_now(
             };
         }
     }
-    if let Some(text) = load_state_text(roots, "power_plans") {
+    if let Some(text) = clean_state_text(roots, "power_plans") {
         if let Ok((set, _)) = settings_power_plans::PowerPlanSet::from_text(&text) {
             let source = if on_ac {
                 settings_power_plans::PowerSource::Ac
@@ -271,7 +299,7 @@ pub struct ExplorerViewDefaults {
 }
 
 pub fn explorer_view_defaults(roots: &BackendRoots, folder: &str) -> ExplorerViewDefaults {
-    let settings = load_state_text(roots, "explorer_options")
+    let settings = clean_state_text(roots, "explorer_options")
         .and_then(|t| settings_explorer_options::ExplorerSettings::from_text(&t).ok())
         .map(|(s, _)| s)
         .unwrap_or_default();
@@ -309,8 +337,15 @@ fn sync_charmap(
     canonical: &str,
     report: &mut SyncReport,
 ) -> Result<(), String> {
-    let settings =
-        settings_charmap::CharmapSettings::from_text(canonical).map_err(|e| format!("{e:?}"))?;
+    // Counted parse: canonical text must be fully understood;
+    // a partially corrupt buffer never reaches the seam.
+    let (settings, skipped) = settings_charmap::CharmapSettings::from_text_counted(canonical)?;
+    if skipped > 0 {
+        return Err(format!(
+            "charmap state is partially corrupt ({skipped} dropped line(s)/token(s)); \
+             clipboard seam not written"
+        ));
+    }
     let path = clipboard_seam_file(roots);
     if settings.copy_buffer.is_empty() {
         if remove_regular(&path)? {
@@ -347,8 +382,17 @@ pub fn policy_gate(roots: &BackendRoots, id: &str) -> PolicyGate {
     if settings_policy::policy_def(id).is_none() {
         return PolicyGate::Unconfigured;
     }
-    let Some(text) = load_state_text(roots, "policy") else {
-        return PolicyGate::Unconfigured;
+    // Fail closed: a corrupt or partially-corrupt policy
+    // file is Denied, never Unconfigured (which agent access
+    // reads as allowed). Only a genuinely missing file is
+    // unconfigured.
+    let text = match load_state(roots, "policy") {
+        StateLoad::Missing => return PolicyGate::Unconfigured,
+        StateLoad::Present {
+            canonical,
+            skipped: 0,
+        } => canonical,
+        StateLoad::Present { .. } | StateLoad::Corrupt(_) => return PolicyGate::Denied,
     };
     let settings = settings_policy::PolicySettings::from_text(&text);
     match settings.set.effective(id).0 {
@@ -358,8 +402,10 @@ pub fn policy_gate(roots: &BackendRoots, id: &str) -> PolicyGate {
     }
 }
 
-/// `agent.access` gate: only an explicit Disabled denies;
-/// unconfigured keeps today's confirmation-gated behaviour.
+/// `agent.access` gate: an explicit Disabled denies, and so
+/// does corrupt policy state (fail closed); only a missing/
+/// unconfigured policy keeps today's confirmation-gated
+/// behaviour.
 pub fn agent_access_allowed(roots: &BackendRoots) -> bool {
     policy_gate(roots, "agent.access") != PolicyGate::Denied
 }
@@ -378,10 +424,115 @@ pub enum FamilyDecision {
     CategoryBlocked(String),
 }
 
+/// Full launch decision, including the cases the legacy
+/// [`FamilyDecision`] enum cannot express. New consumers
+/// should use this (via [`family_launch_decision`]) so a
+/// corrupt state file and an app-allowlist refusal are
+/// distinguishable from bedtime/screen-time blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FamilyLaunchDecision {
+    NoProfile,
+    Allowed {
+        remaining_mins: Option<u32>,
+    },
+    Bedtime,
+    ScreenTimeExhausted,
+    CategoryBlocked(String),
+    /// Non-empty allowed-apps list and `app` is not on it.
+    AppNotAllowed(String),
+    /// Family state exists but is corrupt/partially corrupt;
+    /// fail closed with the reason.
+    CorruptState(String),
+}
+
+fn family_decision_inner(
+    roots: &BackendRoots,
+    child: &str,
+    hour: u8,
+    used_mins: u32,
+    category: Option<&str>,
+    app: Option<&str>,
+) -> FamilyLaunchDecision {
+    // Fail closed: corrupt family state must never become
+    // NoProfile/unrestricted. Only a missing file means no
+    // family controls were ever configured.
+    let text = match load_state(roots, "family") {
+        StateLoad::Missing => return FamilyLaunchDecision::NoProfile,
+        StateLoad::Present {
+            canonical,
+            skipped: 0,
+        } => canonical,
+        StateLoad::Present { skipped, .. } => {
+            return FamilyLaunchDecision::CorruptState(format!(
+                "family state partially corrupt ({skipped} line(s) dropped by the parser)"
+            ));
+        }
+        StateLoad::Corrupt(reason) => return FamilyLaunchDecision::CorruptState(reason),
+    };
+    let Ok((settings, 0)) = settings_family::FamilySettings::from_text(&text) else {
+        return FamilyLaunchDecision::CorruptState("family state did not parse cleanly".into());
+    };
+    let Some(profile) = settings.child(child) else {
+        return FamilyLaunchDecision::NoProfile;
+    };
+    if profile.is_within_bedtime(hour) {
+        return FamilyLaunchDecision::Bedtime;
+    }
+    let remaining = profile.remaining_minutes(used_mins);
+    if remaining == Some(0) {
+        return FamilyLaunchDecision::ScreenTimeExhausted;
+    }
+    if let Some(cat) = category {
+        if profile.is_category_blocked(cat) {
+            return FamilyLaunchDecision::CategoryBlocked(cat.to_string());
+        }
+    }
+    // Allowed-apps enforcement: a non-empty list is an
+    // exact-match allowlist; empty is documented
+    // unrestricted (see ChildProfile::is_app_allowed).
+    if let Some(app) = app {
+        if !profile.is_app_allowed(app) {
+            return FamilyLaunchDecision::AppNotAllowed(app.to_string());
+        }
+    }
+    FamilyLaunchDecision::Allowed {
+        remaining_mins: remaining,
+    }
+}
+
+/// Launch decision for one child launching `app` at `hour`
+/// with backend-supplied `used_mins` today and an optional
+/// app category. Bedtime wins over screen time; both win
+/// over category and allowed-apps checks. Corrupt family
+/// state fails closed as [`FamilyLaunchDecision::CorruptState`].
+///
+/// Wiring note: the current login/session consumers
+/// (`family_usage::family_decision_now`, `family_gate`,
+/// `family_session`) pass only a category, no app identity,
+/// so allowed-apps enforcement reaches them only once they
+/// thread the launched app through to this API.
+pub fn family_launch_decision(
+    roots: &BackendRoots,
+    child: &str,
+    hour: u8,
+    used_mins: u32,
+    category: Option<&str>,
+    app: &str,
+) -> FamilyLaunchDecision {
+    family_decision_inner(roots, child, hour, used_mins, category, Some(app))
+}
+
 /// Login/lock decision for one child at `hour` (0..=23) with
 /// backend-supplied `used_mins` today and an optional app
 /// category being launched. Bedtime wins over screen time;
 /// both win over category checks.
+///
+/// Fail-closed compatibility mapping: this legacy enum has
+/// no corrupt-state variant (external consumers match it
+/// exhaustively), so corrupt family state maps to
+/// `Bedtime` — blocked, never `NoProfile`/unrestricted.
+/// Use [`family_launch_decision`] for the explicit reason
+/// and for allowed-apps enforcement.
 pub fn family_decision(
     roots: &BackendRoots,
     child: &str,
@@ -389,29 +540,19 @@ pub fn family_decision(
     used_mins: u32,
     category: Option<&str>,
 ) -> FamilyDecision {
-    let Some(text) = load_state_text(roots, "family") else {
-        return FamilyDecision::NoProfile;
-    };
-    let Ok((settings, _)) = settings_family::FamilySettings::from_text(&text) else {
-        return FamilyDecision::NoProfile;
-    };
-    let Some(profile) = settings.child(child) else {
-        return FamilyDecision::NoProfile;
-    };
-    if profile.is_within_bedtime(hour) {
-        return FamilyDecision::Bedtime;
-    }
-    let remaining = profile.remaining_minutes(used_mins);
-    if remaining == Some(0) {
-        return FamilyDecision::ScreenTimeExhausted;
-    }
-    if let Some(cat) = category {
-        if profile.is_category_blocked(cat) {
-            return FamilyDecision::CategoryBlocked(cat.to_string());
+    match family_decision_inner(roots, child, hour, used_mins, category, None) {
+        FamilyLaunchDecision::NoProfile => FamilyDecision::NoProfile,
+        FamilyLaunchDecision::Allowed { remaining_mins } => {
+            FamilyDecision::Allowed { remaining_mins }
         }
-    }
-    FamilyDecision::Allowed {
-        remaining_mins: remaining,
+        FamilyLaunchDecision::Bedtime | FamilyLaunchDecision::CorruptState(_) => {
+            FamilyDecision::Bedtime
+        }
+        FamilyLaunchDecision::ScreenTimeExhausted => FamilyDecision::ScreenTimeExhausted,
+        FamilyLaunchDecision::CategoryBlocked(cat) => FamilyDecision::CategoryBlocked(cat),
+        // Unreachable without an app argument; blocked if
+        // that ever changes.
+        FamilyLaunchDecision::AppNotAllowed(app) => FamilyDecision::CategoryBlocked(app),
     }
 }
 
@@ -479,10 +620,13 @@ pub fn run_probes(roots: &BackendRoots, probe: &ProbeRoots) -> Vec<ProbeResult> 
     let mut bad: Vec<&str> = Vec::new();
     let mut present = 0usize;
     for module in crate::settings_applet_backends::APPLET_BACKEND_MODULES {
-        let file = crate::settings_applet_backends::state_file(roots, module);
-        if file.exists() {
-            present += 1;
-            if load_state_text(roots, module).is_none() {
+        match load_state(roots, module) {
+            StateLoad::Missing => {}
+            StateLoad::Present { skipped: 0, .. } => present += 1,
+            // Corrupt or partially corrupt counts as present
+            // and unparseable, never as absent.
+            StateLoad::Present { .. } | StateLoad::Corrupt(_) => {
+                present += 1;
                 bad.push(module);
             }
         }
@@ -584,9 +728,11 @@ pub fn sync_consumers(
         "charmap" => sync_charmap(roots, canonical, report),
         "troubleshooting" => sync_troubleshoot(roots, report),
         "explorer_options" => {
-            report
-                .notes
-                .push("consumed by shell file views via explorer_view_defaults".into());
+            report.notes.push(
+                "consumed by shell file views via explorer_view_defaults; host file-manager \
+                 preferences applied by the round-2 executor on confirmed write/clear"
+                    .into(),
+            );
             Ok(())
         }
         "policy" => {
@@ -608,9 +754,12 @@ pub fn sync_consumers(
             Ok(())
         }
         "speech" => {
-            report
-                .notes
-                .push("no recognition engine; state only (voice inventory/calibration plan in settings_applet_probes)".into());
+            report.notes.push(
+                "no recognition engine (voice inventory/calibration plan in \
+                 settings_applet_probes); platform screen-reader switch applied by the \
+                 round-2 executor on confirmed write/clear"
+                    .into(),
+            );
             Ok(())
         }
         "phone_modem" => {
@@ -679,13 +828,29 @@ mod tests {
             settings_config_editor::ConfigValue::Str("secret-host".into()),
         );
         seed(&r, "config_editor", &s.to_text());
+        // A protected entry in the state file is a line the
+        // parser drops, so the state is partially corrupt:
+        // sync refuses to overwrite it and nothing is
+        // materialized (the protected value never leaks).
+        let err = sync_module(&r, "config_editor", &[]).expect_err("protected entry refuses");
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert!(!config_tree_file(&r).exists());
+        // After explicit reset, clean state syncs and
+        // materializes non-protected values only.
+        crate::settings_applet_backends::reset_module_state(&r, "config_editor").unwrap();
+        let mut clean = settings_config_editor::ConfigEditorSettings::default();
+        clean
+            .tree
+            .set(
+                "shell.accent",
+                settings_config_editor::ConfigValue::Str("teal".into()),
+            )
+            .unwrap();
+        seed(&r, "config_editor", &clean.to_text());
         let report = sync_module(&r, "config_editor", &[]).expect("sync");
         let text = std::fs::read_to_string(config_tree_file(&r)).unwrap();
         assert!(text.contains("shell.accent"), "{text}");
         assert!(!text.contains("secret-host"), "{text}");
-        // The model parser already drops protected entries
-        // from canonical state; either way they never reach
-        // the materialized file (asserted above).
         let _ = &report;
         assert_eq!(
             load_config_value(&r, "shell.accent"),
@@ -867,13 +1032,7 @@ mod tests {
     #[test]
     fn state_only_modules_say_so() {
         let r = roots("stateonly");
-        for module in [
-            "remote",
-            "speech",
-            "phone_modem",
-            "storage_spaces",
-            "optimize",
-        ] {
+        for module in ["remote", "phone_modem", "storage_spaces", "optimize"] {
             let report = sync_module(&r, module, &[]).expect("sync");
             assert!(
                 report.notes.iter().any(|n| n.contains("state only")),
@@ -882,6 +1041,18 @@ mod tests {
             );
             assert!(report.external.is_empty(), "{module}");
         }
+        // Speech is no longer state-only: its note names the
+        // round-2 host executor leg and the missing engine.
+        let report = sync_module(&r, "speech", &[]).expect("sync speech");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("no recognition engine") && n.contains("round-2 executor")),
+            "{:?}",
+            report.notes
+        );
+        assert!(report.external.is_empty());
     }
 
     #[cfg(unix)]
@@ -894,5 +1065,139 @@ mod tests {
         std::os::unix::fs::symlink(&victim, config_tree_file(&r)).unwrap();
         assert!(sync_module(&r, "config_editor", &[]).is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+    use crate::settings_applet_backends::sync_module;
+
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-appletcons-int-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+
+    fn seed(r: &BackendRoots, module: &str, text: &str) {
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(crate::settings_applet_backends::state_file(r, module), text).unwrap();
+    }
+
+    #[test]
+    fn corrupt_policy_fails_closed_missing_unconfigured() {
+        let r = roots("polcorrupt");
+        assert_eq!(policy_gate(&r, "agent.access"), PolicyGate::Unconfigured);
+        assert!(agent_access_allowed(&r));
+        seed(&r, "policy", "policy.computer.agent.access=banana\n");
+        assert_eq!(policy_gate(&r, "agent.access"), PolicyGate::Denied);
+        assert!(!agent_access_allowed(&r));
+        // Oversize policy file also denies.
+        seed(&r, "policy", &"x".repeat(200_000));
+        assert_eq!(policy_gate(&r, "agent.access"), PolicyGate::Denied);
+        assert!(!agent_access_allowed(&r));
+    }
+
+    #[test]
+    fn corrupt_family_fails_closed_missing_no_profile() {
+        let r = roots("famcorrupt");
+        assert_eq!(
+            family_decision(&r, "Kid", 12, 0, None),
+            FamilyDecision::NoProfile
+        );
+        seed(
+            &r,
+            "family",
+            "family.child=Kid:under-13:60:20-7:true:true::games\ngarbage\n",
+        );
+        // Partially corrupt: blocked, never NoProfile.
+        assert_eq!(
+            family_decision(&r, "Kid", 12, 0, None),
+            FamilyDecision::Bedtime
+        );
+        assert!(matches!(
+            family_launch_decision(&r, "Kid", 12, 0, None, "Paint"),
+            FamilyLaunchDecision::CorruptState(_)
+        ));
+        seed(&r, "family", &"x".repeat(300_000));
+        assert_eq!(
+            family_decision(&r, "Kid", 12, 0, None),
+            FamilyDecision::Bedtime
+        );
+    }
+
+    #[test]
+    fn allowed_apps_enforced_on_launch() {
+        let r = roots("apps");
+        let mut s = settings_family::FamilySettings::default();
+        let mut kid =
+            settings_family::ChildProfile::new("Kid", settings_family::AgeBand::Under13).unwrap();
+        kid.allowed_apps = vec!["Paint".into()];
+        s.add_child(kid).unwrap();
+        seed(&r, "family", &s.to_text());
+        assert!(matches!(
+            family_launch_decision(&r, "Kid", 12, 0, None, "Paint"),
+            FamilyLaunchDecision::Allowed { .. }
+        ));
+        assert_eq!(
+            family_launch_decision(&r, "Kid", 12, 0, None, "Browser"),
+            FamilyLaunchDecision::AppNotAllowed("Browser".into())
+        );
+        // Empty list = unrestricted.
+        let mut s2 = settings_family::FamilySettings::default();
+        s2.add_child(
+            settings_family::ChildProfile::new("Kid", settings_family::AgeBand::Teen).unwrap(),
+        )
+        .unwrap();
+        seed(&r, "family", &s2.to_text());
+        assert!(matches!(
+            family_launch_decision(&r, "Kid", 12, 0, None, "Browser"),
+            FamilyLaunchDecision::Allowed { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_seam_removal_refuses_symlinked_parent() {
+        let r = roots("clip");
+        let victim_dir = r.config_home.join("victim");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        std::fs::write(victim_dir.join("clipboard-copy.txt"), "keep").unwrap();
+        std::fs::create_dir_all(&r.config_home).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, crabby_dir(&r)).unwrap();
+        // Empty copy buffer -> seam removal attempt must
+        // refuse through the symlinked parent, victim intact.
+        assert!(sync_module(&r, "charmap", &[]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(victim_dir.join("clipboard-copy.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fontconfig_removal_refuses_symlinked_parent() {
+        let r = roots("fontlink");
+        let victim_dir = r.config_home.join("victim");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        std::fs::write(victim_dir.join("50-crabby-hidden.conf"), "keep").unwrap();
+        let conf_d = r.config_home.join("fontconfig/conf.d");
+        std::fs::create_dir_all(conf_d.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &conf_d).unwrap();
+        // No hidden fonts -> removal attempt refuses.
+        assert!(sync_module(&r, "fonts", &[]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(victim_dir.join("50-crabby-hidden.conf")).unwrap(),
+            "keep"
+        );
     }
 }

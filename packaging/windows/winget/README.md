@@ -102,8 +102,10 @@ generator:
   hash to write down; any draft carrying a real-looking one is
   fabricated. Regenerate from the published asset + its
   `SHA256SUMS.txt` line.
-- Default silent behavior stays the **Full** type (core + 14
-  suite apps + 15 tools = 29 extra exes; the 9-exe shell layer
+- Default silent behavior stays the **Full** type (core + 15
+  suite apps + 15 system tools = 30 extra exes; the headless
+  agent/installer/compat tools among them get no Start Menu
+  entry, and the 9-exe shell layer
   stays opt-in via `/COMPONENTS=...,shell` and is never in a
   silent default). Rationale: the suite is the v0.2 headline and
   Full is the installer's own default, so winget matches the

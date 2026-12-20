@@ -330,6 +330,102 @@ fn status_status_file_strict_args_before_registry() {
             "a.txt",
             "extra",
         ],
+        // Freshness flags are only valid after
+        // --status-file: alone, before it, repeated, or
+        // with a missing/non-canonical value is usage.
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--require-stamp",
+        ],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--max-age-secs",
+            "60",
+        ],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--require-stamp",
+            "--status-file",
+            "a.txt",
+        ],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--status-file",
+            "a.txt",
+            "--require-stamp",
+            "--require-stamp",
+        ],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--status-file",
+            "a.txt",
+            "--max-age-secs",
+        ],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--status-file",
+            "a.txt",
+            "--max-age-secs",
+            "060",
+        ],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--status-file",
+            "a.txt",
+            "--max-age-secs",
+            "-1",
+        ],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--status-file",
+            "a.txt",
+            "--max-age-secs",
+            "60",
+            "--max-age-secs",
+            "61",
+        ],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--status-file",
+            "a.txt",
+            "--bogus",
+        ],
         // plan still rejects every rest arg.
         vec![
             "vm",
@@ -345,23 +441,40 @@ fn status_status_file_strict_args_before_registry() {
         assert_eq!(code(&out), 2, "{args:?}: {}", stderr(&out));
         assert!(stderr(&out).contains("usage:"), "{args:?}");
         assert!(
-            stderr(&out).contains("status [--status-file PATH]"),
+            stderr(&out)
+                .contains("status [--status-file PATH [--require-stamp] [--max-age-secs N]]"),
             "{args:?}: {}",
             stderr(&out)
         );
     }
-    // The one accepted form passes validation and only then
-    // reads the registry (rc1, not usage).
-    let out = run(&[
-        "vm",
-        "guest",
-        missing_registry,
-        "win",
-        "status",
-        "--status-file",
-        "a.txt",
-    ]);
-    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    // The accepted forms pass validation and only then
+    // read the registry (rc1, not usage): bare
+    // --status-file, plus either freshness flag, plus
+    // both in either order.
+    for rest in [
+        vec!["--status-file", "a.txt"],
+        vec!["--status-file", "a.txt", "--require-stamp"],
+        vec!["--status-file", "a.txt", "--max-age-secs", "60"],
+        vec![
+            "--status-file",
+            "a.txt",
+            "--require-stamp",
+            "--max-age-secs",
+            "0",
+        ],
+        vec![
+            "--status-file",
+            "a.txt",
+            "--max-age-secs",
+            "60",
+            "--require-stamp",
+        ],
+    ] {
+        let mut args = vec!["vm", "guest", missing_registry, "win", "status"];
+        args.extend(rest);
+        let out = run(&args);
+        assert_eq!(code(&out), 1, "{args:?}: {}", stderr(&out));
+    }
 }
 
 #[cfg(unix)]
@@ -388,7 +501,10 @@ fn status_with_status_file_combines_socket_and_seam() {
     let out = run(&["vm", "guest", &fx.registry, "win", "plan"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let text = stdout(&out);
-    assert!(text.contains("status [--status-file PATH]"), "{text}");
+    assert!(
+        text.contains("status [--status-file PATH [--require-stamp] [--max-age-secs N]]"),
+        "{text}"
+    );
     assert!(text.contains("last-reported"), "{text}");
 
     // Without the flag, status is unchanged: absent, rc1.
@@ -633,6 +749,144 @@ fn status_with_status_file_combines_socket_and_seam() {
     assert_eq!(code(&out), 1);
     assert!(stdout(&out).contains("present:"), "{}", stdout(&out));
     assert!(stderr(&out).contains("refused:"), "{}", stderr(&out));
+
+    drop(listener);
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn status_freshness_flags_compose_with_socket_probe() {
+    use crabby_compat::guest_serve_status::GuestServeStatus;
+
+    let fx = fixture(true, &[]);
+    let status_path = fx.dir.join("status.txt");
+    let status_arg = status_path.to_str().unwrap().to_string();
+    let write_seam = |status: GuestServeStatus| {
+        std::fs::write(&status_path, status.render()).unwrap();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Serving seam, live writer (pid 1), socket identity
+    // unbound (0/0); only the stamp time varies.
+    let stamped_serving = |updated_epoch_secs: u64| GuestServeStatus {
+        state: crabby_compat::guest_serve_status::ServeState::Serving,
+        sessions_started: 1,
+        writer_pid: 1,
+        updated_epoch_secs,
+        ..GuestServeStatus::default()
+    };
+    fn status_args<'a>(registry: &'a str, status_arg: &'a str, flags: &[&'a str]) -> Vec<&'a str> {
+        let mut args = vec![
+            "vm",
+            "guest",
+            registry,
+            "win",
+            "status",
+            "--status-file",
+            status_arg,
+        ];
+        args.extend_from_slice(flags);
+        args
+    }
+
+    let listener = std::os::unix::net::UnixListener::bind(&fx.socket).unwrap();
+
+    // Present socket + legacy v1 serving seam: rc0 without
+    // the flag, rc1 under --require-stamp.
+    std::fs::write(
+        &status_path,
+        "crabby-guest-serve-status 1\n\
+         state=serving\n\
+         stopped=none\n\
+         sessions-started=1\n\
+         sessions-clean=0\n\
+         sessions-failed=0\n\
+         messages=3\n\
+         peak-windows=0\n\
+         files-received=0\n\
+         files-sent=0\n\
+         files-aborted=0\n\
+         files-retained-for-resume=0\n\
+         window-control-sent=0\n\
+         window-control-unsent=0\n",
+    )
+    .unwrap();
+    let out = run(&status_args(
+        &fx.registry,
+        &status_arg,
+        &["--require-stamp"],
+    ));
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("present:"), "{text}");
+    assert!(text.contains("freshness: legacy snapshot"), "{text}");
+    assert!(text.contains("migration window"), "{text}");
+    assert!(text.contains("--require-stamp refuses"), "{text}");
+
+    // Present socket + stamped serving seam, identity
+    // unbound: rc0, and the unverified identity is said
+    // out loud; age advisory without --max-age-secs.
+    write_seam(stamped_serving(now));
+    let out = run(&status_args(
+        &fx.registry,
+        &status_arg,
+        &["--require-stamp"],
+    ));
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("freshness: live"), "{text}");
+    assert!(
+        text.contains("socket identity is unbound in the snapshot and was not verified"),
+        "{text}"
+    );
+    assert!(text.contains("age is advisory"), "{text}");
+
+    // Identity bound to the socket actually present (this
+    // test process as writer): rc0, no unbound note.
+    let mut bound = stamped_serving(now);
+    bound.stamp(Some(&fx.socket));
+    write_seam(bound);
+    let out = run(&status_args(&fx.registry, &status_arg, &[]));
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("freshness: live"), "{text}");
+    assert!(!text.contains("unbound"), "{text}");
+
+    // --max-age-secs composes with the probe: old live
+    // seam rc1 stale-age despite the present socket,
+    // within the bound rc0.
+    write_seam(stamped_serving(now - 3600));
+    let out = run(&status_args(
+        &fx.registry,
+        &status_arg,
+        &["--max-age-secs", "60"],
+    ));
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("present:"), "{text}");
+    assert!(text.contains("freshness: stale-age"), "{text}");
+    assert!(text.contains("exceeds --max-age-secs 60"), "{text}");
+    write_seam(stamped_serving(now));
+    let out = run(&status_args(
+        &fx.registry,
+        &status_arg,
+        &["--max-age-secs", "3600", "--require-stamp"],
+    ));
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).contains("freshness: live"), "{}", stdout(&out));
+
+    // A stamp far ahead of the reader clock is clock-skew
+    // rc1 even with the socket present.
+    write_seam(stamped_serving(now + 100_000));
+    let out = run(&status_args(&fx.registry, &status_arg, &[]));
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("present:"), "{text}");
+    assert!(text.contains("freshness: clock-skew"), "{text}");
+    assert!(text.contains("ahead of reader clock by"), "{text}");
 
     drop(listener);
     let _ = std::fs::remove_dir_all(&fx.dir);

@@ -70,25 +70,123 @@ fn unescape_mount_field(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Parse `/proc/mounts` text. Malformed lines are skipped;
-/// duplicate (source, target) pairs collapse to the first.
+/// A filesystem-type token as the kernel spells it
+/// (`ext4`, `fuse.sshfs`, `ntfs3`). Anything else is not a
+/// type we may report as fact.
+fn valid_fstype(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+}
+
+/// Fail-closed caps for mount evidence. The live caller
+/// already reads at most 4 MiB; the pure parser enforces the
+/// same bound itself so no caller can feed it an unbounded
+/// table. Exceeding any cap appends
+/// [`MOUNT_EVIDENCE_OVERFLOW_SOURCE`] instead of silently
+/// truncating: dropped mount evidence could launder a
+/// mounted/root disk into an offerable target, while the
+/// sentinel's `/dev/<dir>/...` shape is an unresolved device
+/// source the classifier refuses every disk for.
+const MAX_MOUNT_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MOUNT_LINES: usize = 16_384;
+const MAX_MOUNTS: usize = 8_192;
+const MAX_MOUNT_FIELD_BYTES: usize = 4096;
+const MOUNT_EVIDENCE_OVERFLOW_SOURCE: &str = "/dev/crabby/mount-table-overflow";
+
+fn mount_evidence_overflow() -> Mount {
+    Mount {
+        source: MOUNT_EVIDENCE_OVERFLOW_SOURCE.into(),
+        target: String::new(),
+        fstype: "unknown".into(),
+    }
+}
+
+/// Decoded control characters other than the space/tab/
+/// newline the kernel legitimately escapes in paths (NUL
+/// above all) are never a real source/target.
+fn has_forbidden_control(s: &str) -> bool {
+    s.chars()
+        .any(|c| (c.is_control() && !matches!(c, ' ' | '\t' | '\n')) || c == '\u{7f}')
+}
+
+/// Parse `/proc/mounts` text. Duplicate lines collapse.
+/// A truncated line is *kept* with the missing fields
+/// unknown rather than skipped: dropping a malformed
+/// `/dev/sda1 /` line would launder the root disk into an
+/// offerable target, so incomplete mount evidence must
+/// still reach the classifier's refusals. A hostile fstype
+/// token is reported as `unknown`, never echoed as fact,
+/// but the mount itself is preserved for the same reason.
 pub fn parse_mounts(text: &str) -> Vec<Mount> {
+    if text.len() > MAX_MOUNT_TEXT_BYTES {
+        return vec![mount_evidence_overflow()];
+    }
     let mut mounts: Vec<Mount> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut overflow = false;
+    let mut lines = 0usize;
     for line in text.lines() {
         let mut fields = line.split_whitespace();
-        let (Some(source), Some(target), Some(fstype)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
+        let Some(source) = fields.next() else {
             continue;
         };
+        lines += 1;
+        if lines > MAX_MOUNT_LINES || mounts.len() >= MAX_MOUNTS {
+            overflow = true;
+            break;
+        }
+        let target = fields.next().unwrap_or("");
+        let fstype = fields.next().unwrap_or("unknown");
+        if source.len() > MAX_MOUNT_FIELD_BYTES
+            || target.len() > MAX_MOUNT_FIELD_BYTES
+            || fstype.len() > MAX_MOUNT_FIELD_BYTES
+        {
+            // Never truncate an overlong field into a clean
+            // identity; the evidence is unusable, fail closed.
+            overflow = true;
+            continue;
+        }
+        // Unescape every field: an escaped fstype spelling
+        // (`over\\154ay`) must decode to `overlay`, or the
+        // classifier's overlay-root refusal would miss it.
         let m = Mount {
             source: unescape_mount_field(source),
             target: unescape_mount_field(target),
-            fstype: fstype.to_string(),
+            fstype: {
+                let decoded = unescape_mount_field(fstype);
+                if valid_fstype(&decoded) {
+                    decoded
+                } else {
+                    "unknown".into()
+                }
+            },
         };
-        if !mounts.contains(&m) {
+        if has_forbidden_control(&m.source) || has_forbidden_control(&m.target) {
+            overflow = true;
+        }
+        // Malformed overlay evidence on a critical target
+        // (missing/garbled fstype) would otherwise be ignored
+        // by the classifier and launder the lower store's
+        // disk into an offerable target.
+        let critical_target = m.target == "/"
+            || m.target == "/boot"
+            || m.target == "/boot/efi"
+            || LIVE_MEDIUM_TARGETS.contains(&m.target.as_str());
+        if critical_target && m.source == "overlay" && m.fstype != "overlay" {
+            overflow = true;
+        }
+        if seen.insert((m.source.clone(), m.target.clone(), m.fstype.clone())) {
             mounts.push(m);
         }
+    }
+    if overflow
+        && !mounts
+            .iter()
+            .any(|m| m.source == MOUNT_EVIDENCE_OVERFLOW_SOURCE)
+    {
+        mounts.push(mount_evidence_overflow());
     }
     mounts
 }
@@ -100,13 +198,33 @@ pub struct PartitionRow {
     pub size_kib: u64,
 }
 
+/// A block-device basename as sysfs spells it (`sda`,
+/// `nvme0n1`, `dm-0`, `mmcblk0boot0`). Names with path
+/// separators, whitespace or control characters are not
+/// device identities: formatting one into `/dev/{name}`
+/// would be a path traversal, not a device node.
+fn valid_block_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(['.', '-'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// Parse `/proc/partitions` text. Header and malformed rows
 /// are skipped; a truncated final line never panics.
+/// Duplicate rows for one name collapse only when they
+/// agree: conflicting sizes for the same name are ambiguous
+/// evidence, so the name is omitted entirely rather than
+/// letting the first row win.
 pub fn parse_partitions(text: &str) -> Vec<PartitionRow> {
-    let mut rows = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut sizes: std::collections::HashMap<String, Option<u64>> =
+        std::collections::HashMap::new();
     for line in text.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() != 4 {
+        if fields.len() != 4 || !valid_block_name(fields[3]) {
             continue;
         }
         let (Ok(_major), Ok(_minor), Ok(blocks)) = (
@@ -116,12 +234,28 @@ pub fn parse_partitions(text: &str) -> Vec<PartitionRow> {
         ) else {
             continue;
         };
-        rows.push(PartitionRow {
-            name: fields[3].to_string(),
-            size_kib: blocks,
-        });
+        match sizes.get_mut(fields[3]) {
+            None => {
+                order.push(fields[3].to_string());
+                sizes.insert(fields[3].to_string(), Some(blocks));
+            }
+            Some(slot) => {
+                if *slot != Some(blocks) {
+                    *slot = None; // conflicting evidence
+                }
+            }
+        }
     }
-    rows
+    order
+        .into_iter()
+        .filter_map(|name| {
+            sizes
+                .get(&name)
+                .copied()
+                .flatten()
+                .map(|size_kib| PartitionRow { name, size_kib })
+        })
+        .collect()
 }
 
 /// Sysfs-style facts about one block device, gathered by
@@ -157,6 +291,13 @@ pub struct BlockFacts {
 /// accept: `naa.5000c500a1b2c3d4` (NVMe/SCSI wwid) and
 /// `t10.ATA     MODEL    SERIAL` (ATA wwid, space-padded).
 pub fn normalize_serial(raw: &str) -> Option<String> {
+    // The live reader caps at 256 bytes; a far larger raw
+    // value is not an identity, and scanning megabytes of
+    // padding to find 64 characters is hostile-input work
+    // with no legitimate caller.
+    if raw.len() > 4096 {
+        return None;
+    }
     let mut out = String::with_capacity(raw.len().min(64));
     let mut pending_space = false;
     for c in raw.chars() {
@@ -231,7 +372,17 @@ impl TargetRefusal {
             }
             TargetRefusal::HostsRunningRoot => "hosts the running root filesystem".into(),
             TargetRefusal::HasMountedPartitions(parts) => {
-                format!("partitions currently mounted: {}", parts.join(", "))
+                // Mount sources are hostile input: a decoded
+                // newline must not forge extra report lines.
+                let clean: Vec<String> = parts
+                    .iter()
+                    .map(|p| {
+                        p.chars()
+                            .map(|c| if c.is_control() { '?' } else { c })
+                            .collect()
+                    })
+                    .collect();
+                format!("partitions currently mounted: {}", clean.join(", "))
             }
             TargetRefusal::VirtualDevice => {
                 "virtual device (loop/ram/dm/md/zram), never an install target".into()
@@ -260,9 +411,39 @@ impl ProbedDisk {
 }
 
 fn is_virtual(name: &str) -> bool {
-    ["loop", "ram", "dm-", "md", "zram", "nbd", "sr"]
-        .iter()
-        .any(|p| name.starts_with(p))
+    [
+        "loop", "ram", "dm-", "md", "zram", "nbd", "sr", "brd", "cloop", "scd", "ubd",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
+}
+
+/// Display/sealed model string: whitespace and control
+/// characters collapse to single spaces (no report/log line
+/// injection), length capped. Empty becomes the honest
+/// unknown label.
+fn sanitize_model(model: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for c in model.chars().take(4096) {
+        if c.is_whitespace() || c.is_control() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(c);
+        if out.chars().count() >= 128 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "Unknown model (probed)".into()
+    } else {
+        out
+    }
 }
 
 /// Mount targets that identify the live boot medium
@@ -307,42 +488,168 @@ fn source_basename(source: &str) -> Option<&str> {
 
 /// Classify probed block facts against the mount table.
 /// Pure: same inputs, same verdicts, no I/O.
+///
+/// Fail-closed on ambiguous evidence, not just on proven
+/// danger: a mounted device whose owner cannot be resolved
+/// to exactly one probed physical disk (`/dev/mapper/...`
+/// LVM/crypt root, `/dev/disk/by-uuid/...`, `UUID=...`, a
+/// loop/dm/md mount whose backing store is unknown, a
+/// partition that is also a disk name) could be a partition
+/// of *any* candidate, so every disk is refused. Duplicate
+/// disk names, duplicate serials, partitions claimed by two
+/// disks, malformed names and conflicting partition sizes
+/// likewise make identity ambiguous and refuse the disks
+/// involved instead of letting one copy win.
 pub fn classify(facts: &[BlockFacts], mounts: &[Mount]) -> Vec<ProbedDisk> {
+    use std::collections::{HashMap, HashSet};
     let disk_names: Vec<&str> = facts.iter().map(|f| f.name.as_str()).collect();
+    let disk_name_set: HashSet<&str> = disk_names.iter().copied().collect();
 
-    // Which disks host the live medium / running root?
-    let mut boot_disks: Vec<String> = Vec::new();
-    let mut root_disks: Vec<String> = Vec::new();
-    let mut mounted_parts: Vec<(String, String)> = Vec::new(); // (disk, partition)
-    for m in mounts {
-        let Some(base) = source_basename(&m.source) else {
-            continue;
-        };
-        let owner = if disk_names.contains(&base) {
-            Some(base.to_string())
-        } else {
-            parent_disk(base, &disk_names).map(|d| d.to_string())
-        };
-        let Some(owner) = owner else { continue };
-        if LIVE_MEDIUM_TARGETS.contains(&m.target.as_str()) || m.fstype == "iso9660" {
-            if !boot_disks.contains(&owner) {
-                boot_disks.push(owner.clone());
+    // Per-fact identity conflicts (duplicate/conflicting or
+    // malformed evidence): refused as UnknownSize, whose
+    // description already covers ambiguous identity.
+    let mut conflict = vec![false; facts.len()];
+    {
+        let mut name_count: HashMap<&str, usize> = HashMap::new();
+        let mut serial_count: HashMap<String, usize> = HashMap::new();
+        for f in facts {
+            *name_count.entry(f.name.as_str()).or_default() += 1;
+            if let Some(serial) = f.serial.as_deref().and_then(normalize_serial) {
+                *serial_count.entry(serial).or_default() += 1;
             }
         }
-        if m.target == "/" && !root_disks.contains(&owner) {
-            root_disks.push(owner.clone());
+        // Partition name -> disks claiming it.
+        let mut part_claims: HashMap<&str, HashSet<usize>> = HashMap::new();
+        for (i, f) in facts.iter().enumerate() {
+            for p in &f.partitions {
+                part_claims.entry(p.as_str()).or_default().insert(i);
+            }
         }
-        mounted_parts.push((owner, base.to_string()));
+        for (i, f) in facts.iter().enumerate() {
+            if !valid_block_name(&f.name) || name_count[f.name.as_str()] > 1 {
+                conflict[i] = true;
+            }
+            if let Some(serial) = f.serial.as_deref().and_then(normalize_serial) {
+                if serial_count[&serial] > 1 {
+                    conflict[i] = true;
+                }
+            }
+            for p in &f.partitions {
+                // A partition must be a recognisable child of
+                // this disk, claimed by no other disk, and not
+                // itself the name of a probed disk.
+                if !valid_block_name(p)
+                    || parent_disk(p, &[f.name.as_str()]) != Some(f.name.as_str())
+                    || part_claims[p.as_str()].len() > 1
+                    || disk_name_set.contains(p.as_str())
+                {
+                    conflict[i] = true;
+                }
+            }
+            // Conflicting duplicate size rows, or a partition
+            // larger than its disk, are impossible evidence.
+            let mut sizes: HashMap<&str, u64> = HashMap::new();
+            for (n, sectors) in &f.partition_sizes {
+                if *sectors > f.size_sectors && f.size_sectors != 0 {
+                    conflict[i] = true;
+                }
+                match sizes.get(n.as_str()) {
+                    Some(prev) if prev != sectors => conflict[i] = true,
+                    _ => {
+                        sizes.insert(n.as_str(), *sectors);
+                    }
+                }
+            }
+        }
     }
+
+    // Which disks host the live medium / running root?
+    let mut boot_disks: HashSet<String> = HashSet::new();
+    let mut root_disks: HashSet<String> = HashSet::new();
+    let mut mounted_parts: HashMap<String, Vec<String>> = HashMap::new();
+    // Mounted sources whose physical owner is unproven:
+    // they refuse every disk (see the doc comment above).
+    let mut ambiguous: Vec<String> = Vec::new();
+    // Partition basename -> distinct fstypes mounted from it.
+    let mut fs_by_part: HashMap<&str, Vec<&str>> = HashMap::new();
+    for m in mounts {
+        if let Some(base) = source_basename(&m.source) {
+            let types = fs_by_part.entry(base).or_default();
+            if !types.contains(&m.fstype.as_str()) {
+                types.push(m.fstype.as_str());
+            }
+        }
+        let critical_target = m.target == "/"
+            || m.target == "/boot"
+            || m.target == "/boot/efi"
+            || LIVE_MEDIUM_TARGETS.contains(&m.target.as_str());
+        // An overlay root/live medium sits on an unknown
+        // lower store; it must not launder that store's disk
+        // into an offerable target.
+        if critical_target && m.fstype == "overlay" {
+            ambiguous.push(format!("overlay on {}", m.target));
+            continue;
+        }
+        let device_like = m.source.starts_with("/dev/")
+            || ["UUID=", "LABEL=", "PARTUUID=", "PARTLABEL="]
+                .iter()
+                .any(|p| m.source.starts_with(p));
+        if !device_like {
+            continue;
+        }
+        let owner = match source_basename(&m.source) {
+            Some(base) if disk_name_set.contains(base) => {
+                // Also a partition of another disk: the same
+                // node name is claimed by two identities.
+                if parent_disk(base, &disk_names).is_some() {
+                    None
+                } else {
+                    Some(base.to_string())
+                }
+            }
+            Some(base) => parent_disk(base, &disk_names).map(|d| d.to_string()),
+            None => None,
+        };
+        // A virtual owner's backing store (loop file, dm/md
+        // members) is not in the facts, so the physical disk
+        // at risk is unknown, exactly as for no owner.
+        let Some(owner) = owner.filter(|o| !is_virtual(o)) else {
+            ambiguous.push(m.source.clone());
+            continue;
+        };
+        if LIVE_MEDIUM_TARGETS.contains(&m.target.as_str()) || m.fstype == "iso9660" {
+            boot_disks.insert(owner.clone());
+        }
+        if m.target == "/" {
+            root_disks.insert(owner.clone());
+        }
+        if let Some(base) = source_basename(&m.source) {
+            mounted_parts
+                .entry(owner)
+                .or_default()
+                .push(format!("/dev/{base}"));
+        }
+    }
+    ambiguous.sort();
+    ambiguous.dedup();
 
     facts
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(i, f)| {
             let mut refusals = Vec::new();
             if is_virtual(&f.name) {
                 refusals.push(TargetRefusal::VirtualDevice);
             }
-            if f.size_sectors == 0 {
+            // Zero, or too large for the u32 GiB identity the
+            // manifest seals: wrapping modulo 2^32 GiB would
+            // seal a different disk size than probed.
+            // Conflicting/malformed identity evidence (above)
+            // refuses under the same ambiguous-identity verdict.
+            if f.size_sectors == 0
+                || f.size_sectors / 2 / 1024 / 1024 > u64::from(u32::MAX)
+                || conflict[i]
+            {
                 refusals.push(TargetRefusal::UnknownSize);
             }
             if boot_disks.contains(&f.name) {
@@ -351,25 +658,70 @@ pub fn classify(facts: &[BlockFacts], mounts: &[Mount]) -> Vec<ProbedDisk> {
             if root_disks.contains(&f.name) {
                 refusals.push(TargetRefusal::HostsRunningRoot);
             }
-            let mut mounted: Vec<String> = mounted_parts
-                .iter()
-                .filter(|(d, _)| d == &f.name)
-                .map(|(_, p)| format!("/dev/{p}"))
-                .collect();
+            let mut mounted: Vec<String> = mounted_parts.get(&f.name).cloned().unwrap_or_default();
+            mounted.extend(ambiguous.iter().cloned());
             mounted.sort();
             mounted.dedup();
+            // Bound the refusal text: a hostile mount table
+            // must not produce an unbounded report string.
+            // The refusal itself is never truncated away.
+            if mounted.len() > 64 {
+                let extra = mounted.len() - 64;
+                mounted.truncate(64);
+                mounted.push(format!("+{extra} more mounted/ambiguous sources"));
+            }
             if !mounted.is_empty() {
                 refusals.push(TargetRefusal::HasMountedPartitions(mounted));
             }
-            let size_gib = (f.size_sectors / 2 / 1024 / 1024) as u32;
+            let size_gib = u32::try_from(f.size_sectors / 2 / 1024 / 1024).unwrap_or(u32::MAX);
+            // Valid, de-duplicated partition children only:
+            // malformed names never become `/dev/...` paths
+            // the enrichment pass would open.
+            let mut seen_parts: HashSet<&str> = HashSet::new();
+            let partitions: Vec<ExistingPartition> = f
+                .partitions
+                .iter()
+                .filter(|p| {
+                    valid_block_name(p)
+                        && parent_disk(p, &[f.name.as_str()]) == Some(f.name.as_str())
+                        && seen_parts.insert(p.as_str())
+                })
+                .map(|p| {
+                    let sectors = f
+                        .partition_sizes
+                        .iter()
+                        .find(|(n, _)| n == p)
+                        .map(|(_, sectors)| *sectors);
+                    ExistingPartition {
+                        name: format!("/dev/{p}"),
+                        // MiB precision: sectors are 512-byte
+                        // units, so MiB = sectors / 2048. A
+                        // 512 MiB ESP must not floor to 0 and
+                        // block manual UEFI installs.
+                        size_mib: sectors.map(|s| s / 2048).unwrap_or(0),
+                        size_gib: sectors
+                            .map(|s| u32::try_from(s / 2 / 1024 / 1024).unwrap_or(u32::MAX))
+                            .unwrap_or(0),
+                        // Mounted partitions report their fs
+                        // from /proc/mounts, but only when the
+                        // evidence agrees: conflicting fstypes
+                        // for one partition stay honestly
+                        // unknown instead of first-wins.
+                        fs: match fs_by_part.get(p.as_str()) {
+                            Some(types) if types.len() == 1 && valid_fstype(types[0]) => {
+                                types[0].to_string()
+                            }
+                            _ => "unknown".into(),
+                        },
+                        label: String::new(),
+                        uuid: String::new(),
+                    }
+                })
+                .collect();
             ProbedDisk {
                 disk: Disk {
                     device: format!("/dev/{}", f.name),
-                    model: if f.model.trim().is_empty() {
-                        "Unknown model (probed)".into()
-                    } else {
-                        f.model.trim().to_string()
-                    },
+                    model: sanitize_model(&f.model),
                     // Re-normalise defensively: Disk.serial
                     // must always be the probe-normalised
                     // form the manifest seals, whoever
@@ -389,30 +741,7 @@ pub fn classify(facts: &[BlockFacts], mounts: &[Mount]) -> Vec<ProbedDisk> {
                                 .join("; "),
                         )
                     },
-                    partitions: f
-                        .partitions
-                        .iter()
-                        .map(|p| ExistingPartition {
-                            name: format!("/dev/{p}"),
-                            size_gib: f
-                                .partition_sizes
-                                .iter()
-                                .find(|(n, _)| n == p)
-                                .map(|(_, sectors)| (sectors / 2 / 1024 / 1024) as u32)
-                                .unwrap_or(0),
-                            // Mounted partitions report their
-                            // fs from /proc/mounts; unmounted
-                            // ones stay honestly unknown until
-                            // identity/magic probing enriches.
-                            fs: mounts
-                                .iter()
-                                .find(|m| source_basename(&m.source) == Some(p.as_str()))
-                                .map(|m| m.fstype.clone())
-                                .unwrap_or_else(|| "unknown".into()),
-                            label: String::new(),
-                            uuid: String::new(),
-                        })
-                        .collect(),
+                    partitions,
                 },
                 refusals,
             }
@@ -429,6 +758,62 @@ pub struct ProbeResult {
     pub note: String,
 }
 
+/// Parse `/proc/swaps` into (filename, type) rows. Header
+/// and malformed rows are skipped; never panics.
+pub fn parse_swaps(text: &str) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(name), Some(kind)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if name == "Filename" {
+            continue;
+        }
+        rows.push((unescape_mount_field(name), kind.to_string()));
+    }
+    rows
+}
+
+/// Active swap is in-use storage the mount table does not
+/// show: a disk hosting a live swap partition must be
+/// refused exactly like a mounted one. Synthesise mount
+/// rows so [`classify`] applies the same owner/ambiguity
+/// rules. A swap *file* is attributed to the longest mount
+/// target containing its path when that mount is
+/// device-backed; otherwise its owner is unproven and the
+/// synthetic source is deliberately unresolvable, which
+/// refuses every disk rather than guessing.
+pub fn swap_mounts(swaps: &[(String, String)], mounts: &[Mount]) -> Vec<Mount> {
+    swaps
+        .iter()
+        .map(|(name, kind)| {
+            let source = if kind == "file" {
+                mounts
+                    .iter()
+                    .filter(|m| {
+                        m.source.starts_with("/dev/")
+                            && (m.target == "/"
+                                || name == &m.target
+                                || name
+                                    .strip_prefix(&m.target)
+                                    .is_some_and(|rest| rest.starts_with('/')))
+                    })
+                    .max_by_key(|m| m.target.len())
+                    .map(|m| m.source.clone())
+                    .unwrap_or_else(|| "/dev/[unresolved-swapfile]".into())
+            } else {
+                name.clone()
+            };
+            Mount {
+                source,
+                target: "[swap]".into(),
+                fstype: "swap".into(),
+            }
+        })
+        .collect()
+}
+
 pub fn probe_live_system() -> ProbeResult {
     #[cfg(target_os = "linux")]
     {
@@ -436,7 +821,7 @@ pub fn probe_live_system() -> ProbeResult {
         // boot-medium / running-root / mounted-partition
         // refusals cannot be proven, so no disk is offerable
         // (callers keep labelled demo data, never a guess).
-        let mounts = match crate::read_kernel_text(
+        let mut mounts = match crate::read_kernel_text(
             std::path::Path::new("/proc/mounts"),
             4 * 1024 * 1024,
         ) {
@@ -450,6 +835,23 @@ pub fn probe_live_system() -> ProbeResult {
                 };
             }
         };
+        // Active swap is equally load-bearing evidence: a
+        // swap partition's disk must not look idle. Fail
+        // closed the same way when it cannot be read.
+        match crate::read_kernel_text(std::path::Path::new("/proc/swaps"), 1024 * 1024) {
+            Ok(t) => {
+                let extra = swap_mounts(&parse_swaps(&t), &mounts);
+                mounts.extend(extra);
+            }
+            Err(e) => {
+                return ProbeResult {
+                    disks: Vec::new(),
+                    note: format!(
+                        "swap table unreadable ({e}); disk probing unavailable, no target offerable"
+                    ),
+                };
+            }
+        }
         let mut facts = Vec::new();
         {
             for entry in crate::capped_dir_entries(std::path::Path::new("/sys/block"), 4096) {
@@ -510,9 +912,17 @@ pub fn probe_live_system() -> ProbeResult {
         let offerable = disks.iter().filter(|d| d.offerable()).count();
         ProbeResult {
             note: format!(
-                "probed {} block device(s) read-only from /sys/block + /proc/mounts; {} offerable as install target(s); execution still gated (helper/QEMU/hardware)",
+                "probed {} block device(s) read-only from /sys/block + /proc/mounts + /proc/swaps; {} offerable as install target(s); execution still gated (helper/QEMU/hardware){}",
                 disks.len(),
-                offerable
+                offerable,
+                // The capped listing cannot prove it was not
+                // truncated; unresolved mounts already fail
+                // closed in classify, and the note says so.
+                if disks.len() >= 4096 {
+                    "; /sys/block listing hit the entry cap and may be truncated"
+                } else {
+                    ""
+                }
             ),
             disks,
         }
@@ -532,12 +942,12 @@ pub fn render_report(result: &ProbeResult) -> String {
     for d in &result.disks {
         out.push_str(&format!(
             "{}  {}  {} GiB{}{}  partitions: {}\n",
-            d.disk.device,
-            d.disk.model,
+            sanitize_model(&d.disk.device),
+            sanitize_model(&d.disk.model),
             d.disk.size_gib,
             if d.disk.removable { "  removable" } else { "" },
             match &d.disk.serial {
-                Some(serial) => format!("  serial {serial}"),
+                Some(serial) => format!("  serial {}", sanitize_model(serial)),
                 None => String::new(),
             },
             if d.disk.partitions.is_empty() {
@@ -546,7 +956,7 @@ pub fn render_report(result: &ProbeResult) -> String {
                 d.disk
                     .partitions
                     .iter()
-                    .map(|p| p.name.as_str())
+                    .map(|p| sanitize_model(&p.name))
                     .collect::<Vec<_>>()
                     .join(", ")
             },
@@ -626,22 +1036,73 @@ pub fn decode_udev_name(name: &str) -> String {
 }
 
 /// Apply by-* identity links to probed partitions. Pure.
-/// First link of a kind wins; labels prefer by-label over
-/// by-partlabel; unknown devices are ignored.
+/// Labels prefer by-label over by-partlabel; unknown devices
+/// are ignored. Duplicate links that *disagree* are
+/// ambiguous evidence: the field is cleared rather than
+/// letting directory order pick a winner (previously a
+/// later by-label silently overwrote an earlier one, and a
+/// conflicting UUID kept whichever came first). Hostile
+/// link names (oversize, control characters, path
+/// separators in a label/UUID) are ignored as identities.
 pub fn apply_identity_links(disks: &mut [ProbedDisk], links: &[IdentityLink]) {
+    use std::collections::HashMap;
+    // (device, kind) -> Some(value), or None once conflicting.
+    let mut resolved: HashMap<(&str, &str), Option<String>> = HashMap::new();
     for link in links {
-        for disk in disks.iter_mut() {
-            for part in disk.disk.partitions.iter_mut() {
-                if part.name != format!("/dev/{}", link.device) {
-                    continue;
+        if !valid_block_name(&link.device)
+            || link.name.is_empty()
+            || link.name.len() > 256
+            || !matches!(link.kind.as_str(), "uuid" | "label" | "partlabel")
+        {
+            continue;
+        }
+        let value = if link.kind == "uuid" {
+            link.name.clone()
+        } else {
+            decode_udev_name(&link.name)
+        };
+        if value.is_empty()
+            || value.len() > 256
+            || value.chars().any(|c| c.is_control() || c == '/')
+            || (link.kind == "uuid" && value.chars().any(|c| c.is_whitespace()))
+        {
+            continue;
+        }
+        match resolved.get_mut(&(link.device.as_str(), link.kind.as_str())) {
+            None => {
+                resolved.insert((link.device.as_str(), link.kind.as_str()), Some(value));
+            }
+            Some(slot) => {
+                if slot.as_deref() != Some(value.as_str()) {
+                    *slot = None; // conflicting evidence
                 }
-                match link.kind.as_str() {
-                    "uuid" if part.uuid.is_empty() => part.uuid = link.name.clone(),
-                    "label" => part.label = decode_udev_name(&link.name),
-                    "partlabel" if part.label.is_empty() => {
-                        part.label = decode_udev_name(&link.name)
+            }
+        }
+    }
+    for disk in disks.iter_mut() {
+        for part in disk.disk.partitions.iter_mut() {
+            let Some(device) = part.name.strip_prefix("/dev/") else {
+                continue;
+            };
+            if !valid_block_name(device) {
+                continue;
+            }
+            match resolved.get(&(device, "uuid")) {
+                Some(Some(uuid)) if part.uuid.is_empty() => part.uuid = uuid.clone(),
+                Some(None) => part.uuid.clear(),
+                _ => {}
+            }
+            match resolved.get(&(device, "label")) {
+                Some(Some(label)) => part.label = label.clone(),
+                // Conflicting by-label evidence: clear, and do
+                // not let by-partlabel launder a label back in.
+                Some(None) => part.label.clear(),
+                None => {
+                    if part.label.is_empty() {
+                        if let Some(Some(label)) = resolved.get(&(device, "partlabel")) {
+                            part.label = label.clone();
+                        }
                     }
-                    _ => {}
                 }
             }
         }
@@ -654,44 +1115,96 @@ pub fn apply_identity_links(disks: &mut [ProbedDisk], links: &[IdentityLink]) {
 /// ext2/3/4 magic 0xEF53 at 1080, btrfs at 65600, XFS at 0,
 /// NTFS OEM at 3, FAT32 at 82, FAT12/16 at 54, LUKS at 0,
 /// swap signature at 4086, ISO9660 CD001 at 32769.
+///
+/// Each signature is corroborated by a second structural
+/// field (boot signature, superblock counts, version), and
+/// a buffer matching two different filesystems — the
+/// classic stale-magic-after-reformat case — is ambiguous
+/// and returns `None` instead of letting check order pick
+/// a winner a manual install might trust as an ESP/root.
 pub fn detect_fs_magic(buf: &[u8]) -> Option<&'static str> {
     let has = |off: usize, magic: &[u8]| {
         buf.len() >= off + magic.len() && &buf[off..off + magic.len()] == magic
     };
-    if has(0, b"LUKS\xba\xbe") {
-        return Some("crypto_LUKS");
+    let u16be = |off: usize| -> u16 {
+        buf.get(off..off + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+            .unwrap_or(0)
+    };
+    let u32le = |off: usize| -> u32 {
+        buf.get(off..off + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .unwrap_or(0)
+    };
+    let u32be = |off: usize| -> u32 {
+        buf.get(off..off + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+            .unwrap_or(0)
+    };
+    let u64le = |off: usize| -> u64 {
+        buf.get(off..off + 8)
+            .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+            .unwrap_or(0)
+    };
+    let u64be = |off: usize| -> u64 {
+        buf.get(off..off + 8)
+            .map(|b| u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+            .unwrap_or(0)
+    };
+    let boot_sig = has(510, &[0x55, 0xaa]);
+    let mut found: Vec<&'static str> = Vec::new();
+    // LUKS version (BE u16 at 6) is 1 or 2.
+    if has(0, b"LUKS\xba\xbe") && matches!(u16be(6), 1 | 2) {
+        found.push("crypto_LUKS");
     }
+    // XFS: block size (BE u32 at 4) is a power of two in
+    // 512..=65536 and the block count (BE u64 at 8) nonzero.
     if has(0, b"XFSB") {
-        return Some("xfs");
+        let blocksize = u32be(4);
+        if (512..=65536).contains(&blocksize) && blocksize.is_power_of_two() && u64be(8) > 0 {
+            found.push("xfs");
+        }
     }
-    if has(3, b"NTFS    ") {
-        return Some("ntfs");
+    if has(3, b"NTFS    ") && boot_sig {
+        found.push("ntfs");
     }
-    if has(65600, b"_BHRfS_M") {
-        return Some("btrfs");
+    // Btrfs: superblock bytenr (LE u64 at 65536+56) points
+    // at itself and total_bytes (at +112) is nonzero.
+    if has(65600, b"_BHRfS_M") && u64le(65536 + 56) == 65536 && u64le(65536 + 112) > 0 {
+        found.push("btrfs");
     }
     if has(1080, &[0x53, 0xef]) {
-        // ext4 vs ext2/3 needs feature flags; report ext4
-        // only with the extents incompat feature (0x40 at
-        // superblock+96), else honest ext2/3 family name.
-        if buf.len() >= 1080 + 100 && buf[1080 + 96] & 0x40 != 0 {
-            return Some("ext4");
+        // Superblock at 1024: inode count, block count and
+        // log block size must be sane, not just the magic.
+        let inodes = u32le(1024);
+        let blocks = u32le(1028);
+        let log_block_size = u32le(1048);
+        if inodes > 0 && blocks > 0 && log_block_size <= 6 {
+            // ext4 vs ext2/3 needs feature flags; report
+            // ext4 only with the extents incompat feature
+            // (0x40 at superblock+96), else honest ext2/3.
+            if buf.len() >= 1080 + 100 && buf[1080 + 96] & 0x40 != 0 {
+                found.push("ext4");
+            } else {
+                found.push("ext2/3");
+            }
         }
-        return Some("ext2/3");
     }
-    if has(82, b"FAT32   ") {
-        return Some("vfat");
-    }
-    if has(54, b"FAT12   ") || has(54, b"FAT16   ") {
-        return Some("vfat");
+    if boot_sig && (has(82, b"FAT32   ") || has(54, b"FAT12   ") || has(54, b"FAT16   ")) {
+        found.push("vfat");
     }
     if has(4086, b"SWAPSPACE2") || has(4086, b"SWAP-SPACE") {
-        return Some("swap");
+        found.push("swap");
     }
-    if has(32769, b"CD001") {
-        return Some("iso9660");
+    // ISO9660 primary volume descriptor: type 1, CD001,
+    // version 1.
+    if has(32769, b"CD001") && buf.get(32768) == Some(&1) && buf.get(32774) == Some(&1) {
+        found.push("iso9660");
     }
-    None
+    match found.as_slice() {
+        [only] => Some(only),
+        _ => None,
+    }
 }
 
 /// Live enrichment (Linux): by-label/by-uuid/by-partlabel
@@ -731,11 +1244,33 @@ fn enrich_partition_identities(disks: &mut [ProbedDisk]) {
                     continue;
                 }
                 let mut buf = vec![0u8; 70 * 1024];
-                if let Ok(mut f) = std::fs::File::open(&part.name) {
-                    if let Ok(n) = f.read(&mut buf) {
-                        if let Some(fs) = detect_fs_magic(&buf[..n]) {
-                            part.fs = fs.into();
+                // O_NONBLOCK: a fifo planted at the device
+                // path must not hang the probe (a real block
+                // device ignores the flag for this read).
+                let mut opts = std::fs::OpenOptions::new();
+                opts.read(true);
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(0o4000); // O_NONBLOCK (Linux)
+                }
+                if let Ok(mut f) = opts.open(&part.name) {
+                    // Fill the buffer: a single short read
+                    // (pipe/character device planted at the
+                    // node, signal) must not hide the btrfs
+                    // superblock at 64 KiB or truncate a
+                    // signature into a false "unknown" that a
+                    // later stale signature then fills.
+                    let mut filled = 0;
+                    while filled < buf.len() {
+                        match f.read(&mut buf[filled..]) {
+                            Ok(0) => break,
+                            Ok(n) => filled += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(_) => break,
                         }
+                    }
+                    if let Some(fs) = detect_fs_magic(&buf[..filled]) {
+                        part.fs = fs.into();
                     }
                 }
             }
@@ -849,8 +1384,97 @@ mod tests {
              proc /proc proc rw 0 0\n\
              /dev/sda1 / ext4 rw 0 0\n",
         );
-        assert_eq!(mounts.len(), 3);
+        // The truncated `garbage line` is kept as unknown
+        // evidence, not silently dropped (see parse_mounts).
+        assert_eq!(mounts.len(), 4);
         assert_eq!(mounts[1].target, "/media/My USB");
+    }
+
+    const OVERFLOW_SOURCE: &str = "/dev/crabby/mount-table-overflow";
+
+    #[test]
+    fn mounts_caps_fail_closed_with_sentinel() {
+        let f = vec![facts("sda", 256, false, &["sda1"])];
+        // Distinct-mount cap: truncation must not silently
+        // drop later evidence; a sentinel refuses every disk.
+        let mut text = String::new();
+        for i in 0..9000 {
+            text.push_str(&format!("tmpfs /mnt/m{i} tmpfs rw 0 0\n"));
+        }
+        let mounts = parse_mounts(&text);
+        assert!(mounts.len() <= 8193, "len {}", mounts.len());
+        assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Line cap even when lines are duplicates.
+        let mut text = "tmpfs /run tmpfs rw 0 0\n".repeat(20_000);
+        text.push_str("/dev/sda1 / ext4 rw 0 0\n");
+        let mounts = parse_mounts(&text);
+        assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Overlong source/target fields are bounded and
+        // fail closed, never truncated into a clean identity.
+        for text in [
+            format!("/dev/{} / ext4 rw 0 0\n", "a".repeat(5000)),
+            format!("tmpfs /{} tmpfs rw 0 0\n", "a".repeat(5000)),
+        ] {
+            let mounts = parse_mounts(&text);
+            assert!(mounts
+                .iter()
+                .all(|m| m.source.len() <= 4096 && m.target.len() <= 4096));
+            assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+            assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        }
+        // Oversize table text: sentinel only, no huge alloc.
+        let text = "tmpfs /run tmpfs rw 0 0\n".repeat(200_000);
+        assert!(text.len() > 4 * 1024 * 1024);
+        let mounts = parse_mounts(&text);
+        assert!(mounts.len() <= 8193, "len {}", mounts.len());
+        assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+    }
+
+    #[test]
+    fn mounts_escaped_or_malformed_overlay_fails_closed() {
+        let f = vec![facts("sda", 256, false, &["sda1"])];
+        // Escaped fstype spelling must decode to overlay so
+        // the classifier's overlay-root refusal applies.
+        let mounts = parse_mounts("overlay / over\\154ay rw 0 0\n");
+        assert_eq!(mounts[0].fstype, "overlay");
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Malformed/truncated overlay evidence on a critical
+        // target must not be laundered into an offerable disk.
+        for text in [
+            "overlay / garbage! rw 0 0\n",
+            "overlay /\n",
+            "overlay / overlay\\001 rw 0 0\n",
+        ] {
+            let mounts = parse_mounts(text);
+            assert!(
+                mounts.iter().any(|m| m.source == OVERFLOW_SOURCE),
+                "{text:?} -> {mounts:?}"
+            );
+            assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        }
+        // NUL/control escapes are never legitimate paths.
+        let mounts = parse_mounts("tmpfs /mnt/\\000x tmpfs rw 0 0\n");
+        assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+    }
+
+    #[test]
+    fn mounts_duplicate_and_truncated_evidence_stays_refused() {
+        let f = vec![facts("sda", 256, false, &["sda1"])];
+        // Duplicate mountpoint shadowing does not clear the
+        // device mount underneath.
+        let mounts = parse_mounts("/dev/sda1 / ext4 rw 0 0\ntmpfs / tmpfs rw 0 0\n");
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Truncated final line without newline is kept.
+        let mounts = parse_mounts("/dev/sda1 /");
+        assert_eq!(mounts.len(), 1);
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Escaped-spelling duplicates collapse after decoding.
+        let mounts = parse_mounts("/dev/sda\\061 / ext4 rw 0 0\n/dev/sda1 / ext4 rw 0 0\n");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].source, "/dev/sda1");
     }
 
     #[test]
@@ -860,6 +1484,13 @@ mod tests {
         );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].name, "sda");
+        // Conflicting duplicate sizes omit the name entirely;
+        // agreeing duplicates collapse; traversal names drop.
+        let rows = parse_partitions(
+            "8 0 100 sda\n8 0 200 sda\n8 16 50 sdb\n8 16 50 sdb\n8 32 50 ../evil\n",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "sdb");
     }
 
     #[test]
@@ -889,6 +1520,20 @@ mod tests {
         assert!(disks[0].refusals.contains(&TargetRefusal::VirtualDevice));
         assert!(disks[0].refusals.contains(&TargetRefusal::UnknownSize));
         assert!(!disks[1].offerable());
+    }
+
+    #[test]
+    fn oversized_disk_size_refuses_instead_of_wrapping() {
+        // 2^32 GiB + 512 GiB must not wrap to a 512 GiB
+        // offerable disk sealing the wrong identity.
+        let mut huge = facts("sda", 512, false, &["sda1"]);
+        huge.size_sectors = (u64::from(u32::MAX) + 1 + 512) * 1024 * 1024 * 2;
+        huge.partition_sizes = vec![("sda1".into(), huge.size_sectors)];
+        let disks = classify(&[huge], &[]);
+        assert!(!disks[0].offerable());
+        assert!(disks[0].refusals.contains(&TargetRefusal::UnknownSize));
+        assert_eq!(disks[0].disk.size_gib, u32::MAX);
+        assert_eq!(disks[0].disk.partitions[0].size_gib, u32::MAX);
     }
 
     #[test]
@@ -922,11 +1567,106 @@ mod tests {
     #[test]
     fn non_device_mount_sources_are_ignored() {
         let f = vec![facts("sda", 128, false, &["sda1"])];
-        let mounts = parse_mounts(
-            "overlay / overlay rw 0 0\ntmpfs /run tmpfs rw 0 0\nUUID=abc / ext4 rw 0 0\n",
-        );
+        let mounts = parse_mounts("tmpfs /run tmpfs rw 0 0\nproc /proc proc rw 0 0\n");
         let disks = classify(&f, &mounts);
         assert!(disks[0].offerable());
+    }
+
+    #[test]
+    fn unresolved_device_mounts_refuse_every_disk() {
+        // LVM/crypt root, by-uuid root, UUID= root, an overlay
+        // root and a loop-mounted live medium all hide the
+        // physical owner: no candidate may look offerable.
+        let f = vec![
+            facts("sda", 256, false, &["sda1", "sda2"]),
+            facts("nvme0n1", 512, false, &["nvme0n1p1"]),
+            facts("loop0", 4, false, &[]),
+        ];
+        for text in [
+            "/dev/mapper/vg-root / ext4 rw 0 0\n",
+            "/dev/disk/by-uuid/1234 / ext4 rw 0 0\n",
+            "UUID=abc / ext4 rw 0 0\n",
+            "overlay / overlay rw 0 0\n",
+            "/dev/loop0 /run/live/rootfs/filesystem.squashfs squashfs ro 0 0\n",
+            "/dev/dm-0 /home ext4 rw 0 0\n",
+            "/dev/sdz1 /mnt/data ext4 rw 0 0\n",
+        ] {
+            let disks = classify(&f, &parse_mounts(text));
+            assert!(
+                disks.iter().all(|d| !d.offerable()),
+                "{text:?} left a disk offerable: {disks:?}"
+            );
+        }
+        // The truncated root line still names its disk.
+        let disks = classify(&f, &parse_mounts("/dev/sda1 /\n"));
+        assert!(disks[0].refusals.contains(&TargetRefusal::HostsRunningRoot));
+    }
+
+    #[test]
+    fn duplicate_and_conflicting_identity_refused() {
+        // Duplicate disk name: the clean copy must not win.
+        let disks = classify(
+            &[
+                facts("sda", 256, false, &["sda1"]),
+                facts("sda", 256, false, &["sda1"]),
+            ],
+            &[],
+        );
+        assert!(disks.iter().all(|d| !d.offerable()));
+        // Duplicate serial across two disks.
+        let mut a = facts("sda", 256, false, &["sda1"]);
+        a.serial = Some("SAME123".into());
+        let mut b = facts("sdb", 256, false, &["sdb1"]);
+        b.serial = Some(" SAME123 ".into());
+        let disks = classify(&[a, b], &[]);
+        assert!(disks.iter().all(|d| !d.offerable()));
+        // Partition claimed by two disks / not a child /
+        // traversal name / partition larger than its disk.
+        let disks = classify(
+            &[
+                facts("sda", 256, false, &["sda1"]),
+                facts("sdb", 256, false, &["sda1"]),
+            ],
+            &[],
+        );
+        assert!(disks.iter().all(|d| !d.offerable()));
+        let mut evil = facts("sda", 256, false, &["../../dev/sdb"]);
+        evil.partition_sizes = vec![];
+        let disks = classify(&[evil], &[]);
+        assert!(!disks[0].offerable());
+        assert!(disks[0].disk.partitions.is_empty());
+        let mut big = facts("sda", 16, false, &["sda1"]);
+        big.partition_sizes = vec![("sda1".into(), big.size_sectors * 2)];
+        assert!(!classify(&[big], &[])[0].offerable());
+        // Conflicting fstypes for one partition: fs unknown.
+        let mounts =
+            parse_mounts("/dev/sda1 /mnt/a ext4 rw 0 0\n/dev/sda1 /mnt/b crypto_LUKS rw 0 0\n");
+        let disks = classify(&[facts("sda", 256, false, &["sda1"])], &mounts);
+        assert_eq!(disks[0].disk.partitions[0].fs, "unknown");
+    }
+
+    #[test]
+    fn active_swap_refuses_its_disk() {
+        let swaps = parse_swaps(
+            "Filename\tType\tSize\tUsed\tPriority\n/dev/sda2 partition 1024 0 -2\n/swapfile file 1024 0 -3\n",
+        );
+        assert_eq!(swaps.len(), 2);
+        let mounts = parse_mounts("/dev/sda1 / ext4 rw 0 0\n");
+        let extra = swap_mounts(&swaps, &mounts);
+        assert_eq!(extra[0].source, "/dev/sda2");
+        // Swapfile under / is attributed to the root source.
+        assert_eq!(extra[1].source, "/dev/sda1");
+        let f = vec![
+            facts("sda", 256, false, &["sda1", "sda2"]),
+            facts("sdb", 256, false, &["sdb1"]),
+        ];
+        let disks = classify(&f, &extra);
+        assert!(!disks[0].offerable(), "swap disk refused");
+        assert!(disks[1].offerable());
+        // Unattributable swapfile refuses everything.
+        let extra = swap_mounts(&[("/swapfile".into(), "file".into())], &[]);
+        let disks = classify(&f, &extra);
+        assert!(disks.iter().all(|d| !d.offerable()));
     }
 
     #[test]
@@ -1027,6 +1767,21 @@ mod tests {
     }
 
     #[test]
+    fn esp_512mib_keeps_mib_precision() {
+        let mut f = facts("nvme0n1", 512, false, &["nvme0n1p1", "nvme0n1p2"]);
+        // 512 MiB ESP = 512 * 2048 sectors; 100 GiB root.
+        f.partition_sizes = vec![
+            ("nvme0n1p1".into(), 512 * 2048),
+            ("nvme0n1p2".into(), 100 * 1024 * 2048),
+        ];
+        let disks = classify(&[f], &[]);
+        let esp = &disks[0].disk.partitions[0];
+        assert_eq!(esp.size_mib, 512);
+        assert_eq!(esp.size_gib, 0, "GiB floor is display-only");
+        assert_eq!(esp.effective_size_mib(), 512);
+    }
+
+    #[test]
     fn identity_links_fill_label_uuid_and_decode_escapes() {
         let mut disks = classify(&[facts("sda", 256, false, &["sda1"])], &[]);
         apply_identity_links(
@@ -1061,36 +1816,65 @@ mod tests {
         );
         let part = &disks[0].disk.partitions[0];
         assert_eq!(part.label, "CRABBY ROOT");
-        assert_eq!(part.uuid, "1234-ABCD");
+        // Two different UUIDs for one partition are
+        // conflicting evidence: cleared, not first-wins.
+        assert_eq!(part.uuid, "");
         assert_eq!(decode_udev_name("bad\\xZZ\\"), "bad\\xZZ\\");
     }
 
     #[test]
     fn fs_magic_fixtures_and_truncation() {
         let mut ext4 = vec![0u8; 2048];
+        ext4[1024..1028].copy_from_slice(&1000u32.to_le_bytes());
+        ext4[1028..1032].copy_from_slice(&100000u32.to_le_bytes());
         ext4[1080] = 0x53;
         ext4[1081] = 0xef;
         ext4[1080 + 96] = 0x40;
         assert_eq!(detect_fs_magic(&ext4), Some("ext4"));
         let mut ext2 = vec![0u8; 2048];
+        ext2[1024..1028].copy_from_slice(&1000u32.to_le_bytes());
+        ext2[1028..1032].copy_from_slice(&100000u32.to_le_bytes());
         ext2[1080] = 0x53;
         ext2[1081] = 0xef;
         assert_eq!(detect_fs_magic(&ext2), Some("ext2/3"));
         let mut fat = vec![0u8; 512];
         fat[82..90].copy_from_slice(b"FAT32   ");
+        fat[510] = 0x55;
+        fat[511] = 0xaa;
         assert_eq!(detect_fs_magic(&fat), Some("vfat"));
         let mut ntfs = vec![0u8; 512];
         ntfs[3..11].copy_from_slice(b"NTFS    ");
+        ntfs[510] = 0x55;
+        ntfs[511] = 0xaa;
         assert_eq!(detect_fs_magic(&ntfs), Some("ntfs"));
         let mut luks = vec![0u8; 512];
         luks[0..6].copy_from_slice(b"LUKS\xba\xbe");
+        luks[6..8].copy_from_slice(&2u16.to_be_bytes());
         assert_eq!(detect_fs_magic(&luks), Some("crypto_LUKS"));
         let mut swap = vec![0u8; 8192];
         swap[4086..4096].copy_from_slice(b"SWAPSPACE2");
         assert_eq!(detect_fs_magic(&swap), Some("swap"));
         let mut iso = vec![0u8; 40000];
+        iso[32768] = 1;
         iso[32769..32774].copy_from_slice(b"CD001");
+        iso[32774] = 1;
         assert_eq!(detect_fs_magic(&iso), Some("iso9660"));
+        // Uncorroborated / stale signatures are not facts:
+        // FAT string without boot signature, ext magic with
+        // zeroed superblock counts, and a buffer matching
+        // two filesystems (stale magic after reformat).
+        let mut bare_fat = vec![0u8; 512];
+        bare_fat[82..90].copy_from_slice(b"FAT32   ");
+        assert_eq!(detect_fs_magic(&bare_fat), None);
+        let mut bare_ext = vec![0u8; 2048];
+        bare_ext[1080] = 0x53;
+        bare_ext[1081] = 0xef;
+        assert_eq!(detect_fs_magic(&bare_ext), None);
+        let mut both = ext4.clone();
+        both[82..90].copy_from_slice(b"FAT32   ");
+        both[510] = 0x55;
+        both[511] = 0xaa;
+        assert_eq!(detect_fs_magic(&both), None);
         assert_eq!(detect_fs_magic(&[]), None);
         assert_eq!(detect_fs_magic(&[0u8; 100]), None);
         assert_eq!(detect_fs_magic(&ext4[..1081]), None);
@@ -1261,13 +2045,29 @@ mod tests {
 /// (rounded down: a 3.9 GiB machine must not pass a 4 GiB
 /// gate by rounding). `None` when absent/unparseable.
 pub fn parse_memtotal_gib(meminfo: &str) -> Option<u32> {
+    let mut found: Option<u64> = None;
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some((kib / 1024 / 1024) as u32);
+            // The kernel spells this `MemTotal: N kB`. A
+            // missing/different unit (`16 GB`, a bare huge
+            // number) must not be read as KiB and pass the
+            // RAM gate on a unit error, and duplicate lines
+            // that disagree are ambiguous, not first-wins.
+            let mut fields = rest.split_whitespace();
+            let kib: u64 = fields.next()?.parse().ok()?;
+            if fields.next() != Some("kB") || fields.next().is_some() {
+                return None;
+            }
+            match found {
+                None => found = Some(kib),
+                Some(prev) if prev != kib => return None,
+                _ => {}
+            }
         }
     }
-    None
+    // Saturate, never wrap: a wrapped small value could
+    // pass (or fail) the RAM gate on fiction.
+    found.map(|kib| u32::try_from(kib / 1024 / 1024).unwrap_or(u32::MAX))
 }
 
 /// Facts for real requirement checks, gathered read-only.
@@ -1303,7 +2103,12 @@ pub fn requirements_from_facts(
     if facts.uefi.is_none() {
         notes.push("firmware type unknown; assuming BIOS layout".into());
     }
-    let network = facts.interfaces.iter().any(|(_, state)| state == "up");
+    // One interface reported both up and not-up is
+    // conflicting evidence for that interface, not a win
+    // for "up"; distinct interfaces still count separately.
+    let network = facts.interfaces.iter().any(|(name, state)| {
+        state == "up" && !facts.interfaces.iter().any(|(n, s)| n == name && s != "up")
+    });
     let mains: Vec<Option<bool>> = facts
         .power_supplies
         .iter()
@@ -1420,6 +2225,20 @@ mod requirement_tests {
         );
         assert_eq!(parse_memtotal_gib("nothing here"), None);
         assert_eq!(parse_memtotal_gib("MemTotal: junk kB"), None);
+        // Huge values saturate instead of wrapping modulo
+        // 2^32 GiB into a plausible-looking RAM size.
+        assert_eq!(
+            parse_memtotal_gib("MemTotal: 18446744073709551615 kB\n"),
+            Some(u32::MAX)
+        );
+        // Wrong/missing unit and conflicting duplicates must
+        // not pass the RAM gate on laundered evidence.
+        assert_eq!(parse_memtotal_gib("MemTotal: 16 GB\n"), None);
+        assert_eq!(parse_memtotal_gib("MemTotal: 16777216\n"), None);
+        assert_eq!(
+            parse_memtotal_gib("MemTotal: 67108864 kB\nMemTotal: 1048576 kB\n"),
+            None
+        );
     }
 
     #[test]
@@ -1427,6 +2246,22 @@ mod requirement_tests {
         let (req, notes) = requirements_from_facts(&RequirementFacts::default());
         assert!(!req.hard_gates_ok());
         assert_eq!(notes.len(), 4); // RAM, disk, firmware, power
+    }
+
+    #[test]
+    fn conflicting_interface_state_is_not_up() {
+        let facts = RequirementFacts {
+            ram_gib: Some(16),
+            uefi: Some(true),
+            interfaces: vec![
+                ("wlan0".into(), "up".into()),
+                ("wlan0".into(), "down".into()),
+            ],
+            power_supplies: vec![],
+            largest_offerable_disk_gib: Some(512),
+        };
+        let (req, _) = requirements_from_facts(&facts);
+        assert!(!req.network);
     }
 
     #[test]

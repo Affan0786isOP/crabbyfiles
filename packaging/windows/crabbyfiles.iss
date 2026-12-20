@@ -29,7 +29,7 @@
 ;       opt-in Crabby Shell layer (crabby-shell plus its launcher/
 ;       notifications/quicksettings/search/widgets/wm/lock/login
 ;       surfaces, which get no Start Menu shortcuts).
-;   /TASKS="desktopicon,folderassoc"  optional tasks (off by default)
+;   /TASKS="desktopicon,folderassoc,fileassoc"  optional tasks (off)
 ;   /CURRENTUSER | /ALLUSERS, /DIR="C:\path"  scope / location
 ; Uninstall: unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 
@@ -39,6 +39,18 @@
 #define AppExeName "crabbyfiles.exe"
 #define ShellDllName "crabby_shell.dll"
 #define RepoRoot "..\.."
+
+; Stub-marker guard: build-installer.ps1 -StubBinaries copies
+; where.exe over every catalog exe and leaves this marker. A
+; direct ISCC compile over those stubs would produce a
+; publishable-looking setup.exe full of stubs, so refuse at
+; preprocessor time. Only build-installer.ps1's explicit
+; -StubBinaries mode passes /DAllowStubBinaries.
+#ifexist RepoRoot + "\target\release\.crabby-stub-binaries"
+#ifndef AllowStubBinaries
+#error Stub binaries marker present (target\release\.crabby-stub-binaries): rebuild the real suite and delete the marker, or compile via build-installer.ps1 -StubBinaries for a stub smoke build.
+#endif
+#endif
 
 [Setup]
 ; AppId is the upgrade/uninstall identity: do not change it for
@@ -66,6 +78,10 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+; Windows 10 1809 (build 17763) floor: the oldest Windows the
+; suite is expected to run on; older builds get Inno's
+; version refusal instead of a broken install.
+MinVersion=10.0.17763
 ; Per-user install by default; no admin rights needed.
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog commandline
@@ -79,6 +95,12 @@ SetupIconFile={#RepoRoot}\assets\icons\crabbyfiles.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+; Unsigned-build honesty in the wizard itself (no extra
+; InfoBeforeFile to keep in sync): SmartScreen will already
+; have warned; say plainly why and what to verify.
+WelcomeLabel2=This will install [name/ver] on your computer.%n%nThis build is unsigned: Windows SmartScreen may warn that the publisher is unknown. That is expected until code signing exists, but only continue if you downloaded this installer from the official CrabbyFiles GitHub release and its SHA-256 matches that release's SHA256SUMS.txt.%n%nIt is recommended that you close all other applications before continuing.
 
 [Types]
 Name: "full"; Description: "CrabbyFiles + suite apps and tools"
@@ -128,6 +150,7 @@ Name: "shell"; Description: "Crabby Shell layer: taskbar/control center plus lau
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "folderassoc"; Description: "Open folders with CrabbyFiles (directory context menu)"; GroupDescription: "Shell integration:"; Flags: unchecked
+Name: "fileassoc"; Description: "List Crabby apps in ""Open with"" and Default apps (never changes existing defaults)"; GroupDescription: "Shell integration:"; Flags: unchecked
 
 [Files]
 Source: "{#RepoRoot}\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion; Components: core
@@ -222,6 +245,161 @@ Root: HKCU; Subkey: "Software\Classes\Directory\shell\CrabbyFiles"; \
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\CrabbyFiles\command"; \
   ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; \
   Flags: uninsdeletekey; Tasks: folderassoc
+; File associations (opt-in fileassoc task, unchecked by
+; default): OpenWithProgids + Capabilities registration only.
+; This lists Crabby apps in Explorer "Open with" and in
+; Settings > Default apps; it never changes an existing
+; default handler. Derived from suite-apps.tsv MimeType
+; rows and pinned by packaging/check-suite-catalog.py;
+; per-user HKCU like the folder association above.
+; Crabby Archive: .zip, .tar, .gz, .tgz, .xz, .bz2, .zst, .7z, .rar
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Archive"; ValueType: string; ValueName: ""; ValueData: "Crabby Archive document"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Archive\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\crabby-archive.exe,0"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Archive\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\crabby-archive.exe"" ""%1"""; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\Classes\.zip\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Archive"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Archive\Capabilities\FileAssociations"; ValueType: string; ValueName: ".zip"; ValueData: "CrabbyFiles.Archive"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\Classes\.tar\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Archive"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Archive\Capabilities\FileAssociations"; ValueType: string; ValueName: ".tar"; ValueData: "CrabbyFiles.Archive"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\Classes\.gz\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Archive"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Archive\Capabilities\FileAssociations"; ValueType: string; ValueName: ".gz"; ValueData: "CrabbyFiles.Archive"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\Classes\.tgz\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Archive"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Archive\Capabilities\FileAssociations"; ValueType: string; ValueName: ".tgz"; ValueData: "CrabbyFiles.Archive"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\Classes\.xz\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Archive"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Archive\Capabilities\FileAssociations"; ValueType: string; ValueName: ".xz"; ValueData: "CrabbyFiles.Archive"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\Classes\.bz2\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Archive"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Archive\Capabilities\FileAssociations"; ValueType: string; ValueName: ".bz2"; ValueData: "CrabbyFiles.Archive"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\Classes\.zst\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Archive"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Archive\Capabilities\FileAssociations"; ValueType: string; ValueName: ".zst"; ValueData: "CrabbyFiles.Archive"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\Classes\.7z\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Archive"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Archive\Capabilities\FileAssociations"; ValueType: string; ValueName: ".7z"; ValueData: "CrabbyFiles.Archive"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\Classes\.rar\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Archive"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Archive\Capabilities\FileAssociations"; ValueType: string; ValueName: ".rar"; ValueData: "CrabbyFiles.Archive"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Archive\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Crabby Archive"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Crabby Archive"; ValueData: "Software\CrabbyFiles\Crabby Archive\Capabilities"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\archive
+; Crabby Browser: .html, .htm; schemes http, https
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Browser"; ValueType: string; ValueName: ""; ValueData: "Crabby Browser document"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\browser
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Browser\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\crabby-browser.exe,0"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\browser
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Browser\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\crabby-browser.exe"" ""%1"""; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\browser
+Root: HKCU; Subkey: "Software\Classes\.html\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Browser"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\browser
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Browser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".html"; ValueData: "CrabbyFiles.Browser"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\browser
+Root: HKCU; Subkey: "Software\Classes\.htm\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Browser"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\browser
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Browser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".htm"; ValueData: "CrabbyFiles.Browser"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\browser
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Browser\Capabilities\URLAssociations"; ValueType: string; ValueName: "http"; ValueData: "CrabbyFiles.Browser"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\browser
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Browser\Capabilities\URLAssociations"; ValueType: string; ValueName: "https"; ValueData: "CrabbyFiles.Browser"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\browser
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Browser\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Crabby Browser"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\browser
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Crabby Browser"; ValueData: "Software\CrabbyFiles\Crabby Browser\Capabilities"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\browser
+; Crabby Calendar: .ics
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Calendar"; ValueType: string; ValueName: ""; ValueData: "Crabby Calendar document"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\calendar
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Calendar\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\crabby-calendar.exe,0"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\calendar
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Calendar\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\crabby-calendar.exe"" ""%1"""; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\calendar
+Root: HKCU; Subkey: "Software\Classes\.ics\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Calendar"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\calendar
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Calendar\Capabilities\FileAssociations"; ValueType: string; ValueName: ".ics"; ValueData: "CrabbyFiles.Calendar"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\calendar
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Calendar\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Crabby Calendar"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\calendar
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Crabby Calendar"; ValueData: "Software\CrabbyFiles\Crabby Calendar\Capabilities"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\calendar
+; Crabby Image Viewer: .png, .jpg, .jpeg, .gif, .webp, .bmp, .svg
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.ImageViewer"; ValueType: string; ValueName: ""; ValueData: "Crabby Image Viewer document"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.ImageViewer\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\crabby-image-viewer.exe,0"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.ImageViewer\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\crabby-image-viewer.exe"" ""%1"""; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\Classes\.png\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.ImageViewer"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Image Viewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".png"; ValueData: "CrabbyFiles.ImageViewer"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\Classes\.jpg\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.ImageViewer"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Image Viewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".jpg"; ValueData: "CrabbyFiles.ImageViewer"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\Classes\.jpeg\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.ImageViewer"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Image Viewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".jpeg"; ValueData: "CrabbyFiles.ImageViewer"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\Classes\.gif\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.ImageViewer"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Image Viewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".gif"; ValueData: "CrabbyFiles.ImageViewer"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\Classes\.webp\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.ImageViewer"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Image Viewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".webp"; ValueData: "CrabbyFiles.ImageViewer"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\Classes\.bmp\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.ImageViewer"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Image Viewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".bmp"; ValueData: "CrabbyFiles.ImageViewer"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\Classes\.svg\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.ImageViewer"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Image Viewer\Capabilities\FileAssociations"; ValueType: string; ValueName: ".svg"; ValueData: "CrabbyFiles.ImageViewer"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Image Viewer\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Crabby Image Viewer"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Crabby Image Viewer"; ValueData: "Software\CrabbyFiles\Crabby Image Viewer\Capabilities"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\image_viewer
+; Crabby Mail: no file types; schemes mailto
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Mail\Capabilities\URLAssociations"; ValueType: string; ValueName: "mailto"; ValueData: "CrabbyFiles.Mail"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\mail
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Mail"; ValueType: string; ValueName: ""; ValueData: "Crabby Mail"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\mail
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Mail\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\crabby-mail.exe"" ""%1"""; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\mail
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Mail\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Crabby Mail"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\mail
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Crabby Mail"; ValueData: "Software\CrabbyFiles\Crabby Mail\Capabilities"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\mail
+; Crabby Media: .mp3, .flac, .ogg, .oga, .wav, .mp4, .m4v, .webm, .mkv
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Media"; ValueType: string; ValueName: ""; ValueData: "Crabby Media document"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Media\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\crabby-media.exe,0"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Media\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\crabby-media.exe"" ""%1"""; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\Classes\.mp3\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Media"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Media\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mp3"; ValueData: "CrabbyFiles.Media"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\Classes\.flac\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Media"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Media\Capabilities\FileAssociations"; ValueType: string; ValueName: ".flac"; ValueData: "CrabbyFiles.Media"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\Classes\.ogg\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Media"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Media\Capabilities\FileAssociations"; ValueType: string; ValueName: ".ogg"; ValueData: "CrabbyFiles.Media"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\Classes\.oga\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Media"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Media\Capabilities\FileAssociations"; ValueType: string; ValueName: ".oga"; ValueData: "CrabbyFiles.Media"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\Classes\.wav\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Media"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Media\Capabilities\FileAssociations"; ValueType: string; ValueName: ".wav"; ValueData: "CrabbyFiles.Media"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\Classes\.mp4\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Media"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Media\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mp4"; ValueData: "CrabbyFiles.Media"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\Classes\.m4v\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Media"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Media\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m4v"; ValueData: "CrabbyFiles.Media"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\Classes\.webm\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Media"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Media\Capabilities\FileAssociations"; ValueType: string; ValueName: ".webm"; ValueData: "CrabbyFiles.Media"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\Classes\.mkv\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Media"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Media\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mkv"; ValueData: "CrabbyFiles.Media"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Media\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Crabby Media"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Crabby Media"; ValueData: "Software\CrabbyFiles\Crabby Media\Capabilities"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\media
+; Crabby Paint: .png, .jpg, .jpeg, .gif, .webp, .bmp
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Paint"; ValueType: string; ValueName: ""; ValueData: "Crabby Paint document"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Paint\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\crabby-paint.exe,0"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Paint\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\crabby-paint.exe"" ""%1"""; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\Classes\.png\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Paint"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Paint\Capabilities\FileAssociations"; ValueType: string; ValueName: ".png"; ValueData: "CrabbyFiles.Paint"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\Classes\.jpg\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Paint"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Paint\Capabilities\FileAssociations"; ValueType: string; ValueName: ".jpg"; ValueData: "CrabbyFiles.Paint"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\Classes\.jpeg\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Paint"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Paint\Capabilities\FileAssociations"; ValueType: string; ValueName: ".jpeg"; ValueData: "CrabbyFiles.Paint"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\Classes\.gif\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Paint"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Paint\Capabilities\FileAssociations"; ValueType: string; ValueName: ".gif"; ValueData: "CrabbyFiles.Paint"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\Classes\.webp\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Paint"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Paint\Capabilities\FileAssociations"; ValueType: string; ValueName: ".webp"; ValueData: "CrabbyFiles.Paint"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\Classes\.bmp\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Paint"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Paint\Capabilities\FileAssociations"; ValueType: string; ValueName: ".bmp"; ValueData: "CrabbyFiles.Paint"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Paint\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Crabby Paint"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Crabby Paint"; ValueData: "Software\CrabbyFiles\Crabby Paint\Capabilities"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\paint
+; Crabby PDF: .pdf
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Pdf"; ValueType: string; ValueName: ""; ValueData: "Crabby PDF document"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\pdf
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Pdf\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\crabby-pdf.exe,0"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\pdf
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.Pdf\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\crabby-pdf.exe"" ""%1"""; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\pdf
+Root: HKCU; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.Pdf"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\pdf
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby PDF\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pdf"; ValueData: "CrabbyFiles.Pdf"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\pdf
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby PDF\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Crabby PDF"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\pdf
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Crabby PDF"; ValueData: "Software\CrabbyFiles\Crabby PDF\Capabilities"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\pdf
+; Crabby Text Editor: .txt, .text, .log, .md, .markdown, .rs, .py, .c, .h, .sh, .json
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.TextEditor"; ValueType: string; ValueName: ""; ValueData: "Crabby Text Editor document"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.TextEditor\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\crabby-text-editor.exe,0"; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\CrabbyFiles.TextEditor\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\crabby-text-editor.exe"" ""%1"""; Flags: uninsdeletekey; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\.txt\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.TextEditor"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Text Editor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".txt"; ValueData: "CrabbyFiles.TextEditor"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\.text\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.TextEditor"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Text Editor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".text"; ValueData: "CrabbyFiles.TextEditor"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\.log\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.TextEditor"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Text Editor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".log"; ValueData: "CrabbyFiles.TextEditor"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\.md\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.TextEditor"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Text Editor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".md"; ValueData: "CrabbyFiles.TextEditor"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\.markdown\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.TextEditor"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Text Editor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".markdown"; ValueData: "CrabbyFiles.TextEditor"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\.rs\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.TextEditor"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Text Editor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".rs"; ValueData: "CrabbyFiles.TextEditor"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\.py\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.TextEditor"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Text Editor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".py"; ValueData: "CrabbyFiles.TextEditor"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\.c\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.TextEditor"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Text Editor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".c"; ValueData: "CrabbyFiles.TextEditor"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\.h\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.TextEditor"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Text Editor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".h"; ValueData: "CrabbyFiles.TextEditor"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\.sh\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.TextEditor"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Text Editor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".sh"; ValueData: "CrabbyFiles.TextEditor"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\Classes\.json\OpenWithProgids"; ValueType: string; ValueName: "CrabbyFiles.TextEditor"; ValueData: ""; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Text Editor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".json"; ValueData: "CrabbyFiles.TextEditor"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\CrabbyFiles\Crabby Text Editor\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Crabby Text Editor"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Crabby Text Editor"; ValueData: "Software\CrabbyFiles\Crabby Text Editor\Capabilities"; Flags: uninsdeletevalue; Tasks: fileassoc; Components: apps\text_editor
 
 [UninstallRun]
 ; Remove shell registration the app may have written opt-in

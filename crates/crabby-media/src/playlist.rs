@@ -65,8 +65,11 @@ impl Playlist {
         let mut unknown = 0;
         for id in &self.track_ids {
             match library.get(*id).and_then(|t| t.duration_secs) {
-                Some(d) => total += d,
-                None => unknown += 1,
+                // A non-finite/negative duration (restored
+                // session, forged tag) is unknown, not a
+                // poisoned total presented as exact.
+                Some(d) if d.is_finite() && d >= 0.0 => total += d,
+                _ => unknown += 1,
             }
         }
         (total, unknown)
@@ -95,7 +98,9 @@ impl RecentlyPlayed {
         let count = match self.entries.iter().position(|(t, _, _)| *t == id) {
             Some(pos) => {
                 let (_, _, c) = self.entries.remove(pos);
-                c + 1
+                // Restored counts are producer text: saturate
+                // instead of panicking at u32::MAX.
+                c.saturating_add(1)
             }
             None => 1,
         };

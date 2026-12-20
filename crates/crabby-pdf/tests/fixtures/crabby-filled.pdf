@@ -132,11 +132,11 @@ startxref
 4773
 %%EOF
 21 0 obj
-<< /Type /XObject /Subtype /Form /BBox [0 0 264 24] /Resources << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> /Length 135 >>
+<< /Type /XObject /Subtype /Form /BBox [0 0 264 24] /Resources << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> /Length 143 >>
 stream
 q 1 1 1 rg 0 0 264 24 re f 0.45 0.45 0.45 RG 0.75 w 0.5 0.5 263 23 re S
-BT /Helv 12 Tf 0 0 0 rg 3 8.64 Td 15 TL
-(Ada Lovelace) Tj
+BT /Helv 12 Tf 0 0 0 rg 15 TL
+1 0 0 1 3 8.64 Tm (Ada Lovelace) Tj
 ET
 Q
 endstream
@@ -176,17 +176,17 @@ endobj
 endobj
 xref
 15 9
-0000006807 00000 n 
-0000005734 00000 n 
-0000006618 00000 n 
-0000006698 00000 n 
-0000005624 00000 n 
-0000006477 00000 n 
+0000006815 00000 n 
+0000005742 00000 n 
+0000006626 00000 n 
+0000006706 00000 n 
+0000005632 00000 n 
+0000006485 00000 n 
 0000005272 00000 n 
-0000005850 00000 n 
-0000006190 00000 n 
+0000005858 00000 n 
+0000006198 00000 n 
 trailer
 << /Size 24 /Root 1 0 R /Prev 4773 /Info 10 0 R >>
 startxref
-6883
+6891
 %%EOF

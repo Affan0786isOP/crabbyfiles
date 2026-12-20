@@ -1013,6 +1013,11 @@ pub struct RecoveryFacts {
     pub disk_serial: Option<String>,
     /// Whether the target disk is present at all.
     pub target_present: bool,
+    /// Whether more than one probed disk matched the target
+    /// identity (duplicate serial, or duplicate device path
+    /// when no serial was sealed). Ambiguity is manual
+    /// intervention, never a guessed first match.
+    pub target_ambiguous: bool,
 }
 
 /// What recovery may do with a journal. Anything that is
@@ -1063,6 +1068,13 @@ pub enum RecoveryVerdict {
 /// Otherwise resume at the first job not `Done` — unless the
 /// target is absent, which blocks any resume.
 pub fn classify(journal: &InstallJournal, facts: &RecoveryFacts) -> RecoveryVerdict {
+    if facts.target_ambiguous {
+        return RecoveryVerdict::ManualIntervention {
+            reason: "target-ambiguous: more than one probed disk matches the journal's \
+                     target identity; refusing to guess which is the target"
+                .into(),
+        };
+    }
     if let Some(digest) = &facts.manifest_digest {
         if digest != &journal.manifest_digest {
             return RecoveryVerdict::IdentityMismatch {
@@ -1244,6 +1256,7 @@ mod tests {
             manifest_digest: Some(journal.manifest_digest.clone()),
             disk_serial: Some(journal.disk_serial.clone()),
             target_present: true,
+            target_ambiguous: false,
         }
     }
 
@@ -1713,6 +1726,7 @@ mod tests {
             manifest_digest: Some(journal.manifest_digest.clone()),
             disk_serial: None,
             target_present: false,
+            target_ambiguous: false,
         };
         match classify(&journal, &absent) {
             RecoveryVerdict::ManualIntervention { reason } => {
@@ -1760,6 +1774,7 @@ mod tests {
         let facts = RecoveryFacts {
             disk_serial: None,
             target_present: false,
+            target_ambiguous: false,
             ..matching_facts(&journal)
         };
         match classify(&journal, &facts) {
@@ -1776,6 +1791,7 @@ mod tests {
             manifest_digest: None,
             disk_serial: None,
             target_present: true,
+            target_ambiguous: false,
         };
         assert_eq!(classify(&journal, &facts), RecoveryVerdict::NotStarted);
     }

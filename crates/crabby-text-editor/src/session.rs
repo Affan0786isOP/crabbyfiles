@@ -14,6 +14,7 @@
 //! find\t<open 0|1>\t<case 0|1>\t<whole-word 0|1>\t<match start byte or ->\t<escaped query>\t<escaped replace>
 //! tab\t<path or empty for untitled>\t<cursor byte>\t<scroll line>
 //! folds\t<tab index>\t<line:fingerprint-hex,...>  (collapsed folds)
+//! cursors\t<tab index>\t<primary index>\t<anchor:head,...>  (selection set)
 //! recovery\t<tab index>\t<escaped unsaved buffer text>
 //! filefolds\t<path>\t<line:fingerprint-hex,...>  (closed files)
 //! recent\t<path>
@@ -23,8 +24,11 @@
 //! quit does not lose work; it is not autosave — the file on disk
 //! is only written when the user saves. Collapsed folds are
 //! restored per tab and remembered per file path (capped) so
-//! reopening a file brings its folds back; undo history and
-//! multi-cursor sets are not restored. The global find-bar
+//! reopening a file brings its folds back. Multi-cursor
+//! selection sets restore too (capped; offsets clamp to the
+//! restored text, so a file changed between sessions cannot
+//! leave a cursor outside the document); undo history is
+//! not restored. The global find-bar
 //! state (open, query, replacement, case/whole-word options
 //! and the current match start when it is still valid) is
 //! restored: that puts the search query and replacement text
@@ -86,6 +90,12 @@ pub const MAX_PATH_BYTES: usize = 8192;
 /// records (the per-file cap alone allowed ~64x4096 plus
 /// 128x4096 entries).
 pub const MAX_TOTAL_FOLDS: usize = 32_768;
+/// Selections restored per tab. A set over the cap is skipped
+/// whole (the primary caret still restores from the tab
+/// record) rather than truncated into a different set.
+pub const MAX_CURSORS_PER_TAB: usize = 1024;
+/// Total restored selections across all tabs.
+pub const MAX_TOTAL_CURSORS: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeChoice {
@@ -123,6 +133,11 @@ pub struct TabState {
     /// Collapsed folds as `(start_line, start_line_fingerprint)`
     /// (see `folding.rs`); re-anchored by fingerprint on restore.
     pub folds: Vec<(usize, u64)>,
+    /// Selection set as `(anchor, head)` byte offsets, empty
+    /// when only the primary caret (in `cursor`) matters.
+    pub selections: Vec<(usize, usize)>,
+    /// Index of the primary selection within `selections`.
+    pub primary_selection: usize,
 }
 
 /// Global find-bar state (app-wide, not per tab, matching the
@@ -304,6 +319,25 @@ impl SessionState {
 "
                     ));
                 }
+            }
+        }
+        let mut cursor_budget = MAX_TOTAL_CURSORS;
+        for (i, tab) in tabs.iter().enumerate() {
+            if tab.selections.len() > 1
+                && tab.selections.len() <= MAX_CURSORS_PER_TAB
+                && tab.selections.len() <= cursor_budget
+            {
+                cursor_budget -= tab.selections.len();
+                let encoded: Vec<String> = tab
+                    .selections
+                    .iter()
+                    .map(|(anchor, head)| format!("{anchor}:{head}"))
+                    .collect();
+                out.push_str(&format!(
+                    "cursors\t{i}\t{}\t{}\n",
+                    tab.primary_selection.min(tab.selections.len() - 1),
+                    encoded.join(",")
+                ));
             }
         }
         let mut recovery_budget = MAX_TOTAL_RECOVERY_BYTES;
@@ -501,6 +535,8 @@ impl SessionState {
         let mut recovery_total = 0usize;
         let mut tab_folds: Vec<(usize, Vec<(usize, u64)>)> = Vec::new();
         let mut fold_total = 0usize;
+        let mut tab_cursors: Vec<(usize, usize, Vec<(usize, usize)>)> = Vec::new();
+        let mut cursor_total = 0usize;
         for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
@@ -569,6 +605,8 @@ impl SessionState {
                             scroll_line: scroll.parse().unwrap_or(0),
                             recovery: None,
                             folds: Vec::new(),
+                            selections: Vec::new(),
+                            primary_selection: 0,
                         });
                     }
                 }
@@ -607,6 +645,40 @@ impl SessionState {
                             fold_total = fold_total - old_len + folds.len();
                             tab_folds.retain(|(i, _)| *i != idx);
                             tab_folds.push((idx, folds));
+                        }
+                    }
+                }
+                ["cursors", idx, primary, entries] => {
+                    if let (Ok(idx), Ok(primary)) = (idx.parse::<usize>(), primary.parse::<usize>())
+                    {
+                        if idx < MAX_TABS {
+                            let selections: Vec<(usize, usize)> = entries
+                                .split(',')
+                                .filter_map(|pair| {
+                                    let (anchor, head) = pair.split_once(':')?;
+                                    Some((anchor.parse().ok()?, head.parse().ok()?))
+                                })
+                                .take(MAX_CURSORS_PER_TAB + 1)
+                                .collect();
+                            // Over-cap or malformed sets skip
+                            // whole; duplicate index: last wins
+                            // with the total budget adjusted.
+                            if selections.len() > 1 && selections.len() <= MAX_CURSORS_PER_TAB {
+                                let old_len = tab_cursors
+                                    .iter()
+                                    .find(|(i, _, _)| *i == idx)
+                                    .map(|(_, _, s)| s.len())
+                                    .unwrap_or(0);
+                                if cursor_total - old_len + selections.len() <= MAX_TOTAL_CURSORS {
+                                    cursor_total = cursor_total - old_len + selections.len();
+                                    tab_cursors.retain(|(i, _, _)| *i != idx);
+                                    tab_cursors.push((
+                                        idx,
+                                        primary.min(selections.len() - 1),
+                                        selections,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -685,6 +757,12 @@ impl SessionState {
         for (idx, folds) in tab_folds {
             if let Some(tab) = state.tabs.get_mut(idx) {
                 tab.folds = folds;
+            }
+        }
+        for (idx, primary, selections) in tab_cursors {
+            if let Some(tab) = state.tabs.get_mut(idx) {
+                tab.primary_selection = primary;
+                tab.selections = selections;
             }
         }
         if state.active >= state.tabs.len() {
@@ -921,6 +999,8 @@ mod tests {
                     scroll_line: 3,
                     recovery: None,
                     folds: vec![(3, 0xabc), (17, 0)],
+                    selections: Vec::new(),
+                    primary_selection: 0,
                 },
                 TabState {
                     path: None,
@@ -928,6 +1008,8 @@ mod tests {
                     scroll_line: 0,
                     recovery: Some("draft\twith\\escapes\nand lines\r\n".into()),
                     folds: Vec::new(),
+                    selections: Vec::new(),
+                    primary_selection: 0,
                 },
             ],
             active: 1,
@@ -1105,6 +1187,8 @@ mod tests {
                 scroll_line: 0,
                 recovery: Some("\u{1}".repeat(MAX_RECOVERY_BYTES)),
                 folds: Vec::new(),
+                selections: Vec::new(),
+                primary_selection: 0,
             });
         }
         let text = state.serialize();
@@ -1130,6 +1214,8 @@ mod tests {
                 scroll_line: 0,
                 recovery: Some("x".repeat(MAX_RECOVERY_BYTES)),
                 folds: Vec::new(),
+                selections: Vec::new(),
+                primary_selection: 0,
             });
         }
         state.active = 999;
@@ -1233,6 +1319,8 @@ mod tests {
                 scroll_line: 0,
                 recovery: None,
                 folds: Vec::new(),
+                selections: Vec::new(),
+                primary_selection: 0,
             });
             let parsed = SessionState::parse(&state.serialize()).unwrap();
             assert_eq!(parsed.recent, vec![weird.clone()]);
@@ -1249,6 +1337,8 @@ mod tests {
             scroll_line: 0,
             recovery: Some("keep me".into()),
             folds: vec![(9, 0xaa), (3, 0xbb), (9, 0xcc)],
+            selections: Vec::new(),
+            primary_selection: 0,
         });
         let text = state.serialize();
         let parsed = SessionState::parse(&text).unwrap();
@@ -1293,5 +1383,43 @@ mod tests {
         assert!(SessionState::load_from(&path).is_err());
         assert!(state.save_to(Path::new("")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cursor_sets_round_trip_and_caps_skip_whole() {
+        let mut state = SessionState::default();
+        state.tabs.push(TabState {
+            path: Some(PathBuf::from("/a.rs")),
+            cursor: 9,
+            scroll_line: 0,
+            recovery: None,
+            folds: Vec::new(),
+            selections: vec![(0, 3), (5, 9), (12, 12)],
+            primary_selection: 1,
+        });
+        state.tabs.push(TabState {
+            path: None,
+            cursor: 0,
+            scroll_line: 0,
+            recovery: None,
+            folds: Vec::new(),
+            // Over the per-tab cap: skipped whole, not truncated.
+            selections: vec![(0, 0); MAX_CURSORS_PER_TAB + 1],
+            primary_selection: 0,
+        });
+        let parsed = SessionState::parse(&state.serialize()).unwrap();
+        assert_eq!(parsed.tabs[0].selections, vec![(0, 3), (5, 9), (12, 12)]);
+        assert_eq!(parsed.tabs[0].primary_selection, 1);
+        assert!(parsed.tabs[1].selections.is_empty());
+        // Hostile cursors records: garbage pairs drop, a set
+        // left with one selection is not a multi set.
+        let text =
+            "crabby-text-editor-session 1\ntab\t/a.rs\t0\t0\ncursors\t0\t9\t1:2,garbage,3:x\n";
+        let parsed = SessionState::parse(text).unwrap();
+        assert!(parsed.tabs[0].selections.is_empty());
+        // Primary index clamps into the set.
+        let text = "crabby-text-editor-session 1\ntab\t/a.rs\t0\t0\ncursors\t0\t99\t0:1,2:3\n";
+        let parsed = SessionState::parse(text).unwrap();
+        assert_eq!(parsed.tabs[0].primary_selection, 1);
     }
 }

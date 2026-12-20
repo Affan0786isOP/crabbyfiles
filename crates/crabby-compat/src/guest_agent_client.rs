@@ -39,6 +39,7 @@ use crate::guest_agent::{
     caps, decode_frame, encode_message, AgentMessage, MAX_CONCURRENT_TRANSFERS, MAX_FILE_BYTES,
     MAX_FRAME_BYTES, MAX_WINDOWS, PROTOCOL_VERSION,
 };
+use crate::guest_transport::sanitize_wire_reason;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -185,6 +186,11 @@ impl ClientSession {
     /// guest offered (a host granting unoffered caps is refused,
     /// not silently enabled), and carry the clipboard ceiling.
     pub fn accept_ack(&mut self, msg: &AgentMessage) -> Result<(), String> {
+        // Structural validation first, exactly as the wire
+        // decoder applies it: a constructed Error with control
+        // characters in its message must not ride into the
+        // refusal string (and from there into logs/terminals).
+        encode_message(msg)?;
         if self.closed {
             return Err("message after session closed".into());
         }
@@ -241,6 +247,14 @@ impl ClientSession {
     /// or drag-drop, window focus/close requests, `Error`) are
     /// refused outbound.
     pub fn check_outbound(&mut self, msg: &AgentMessage) -> Result<(), String> {
+        // Structural validation before any state mutation,
+        // mirroring the host session: a codec-refused message
+        // (empty/oversize chunk, path-like name, window id 0)
+        // must leave the lifecycle exactly as it was. The
+        // outbound chunk path previously advanced `moved`
+        // before encoding, so a refused oversize chunk still
+        // consumed its offset and desynced the transfer.
+        encode_message(msg)?;
         if self.closed {
             return Err("message after session closed".into());
         }
@@ -449,7 +463,9 @@ impl ClientSession {
             AgentMessage::FileComplete { transfer_id } => {
                 self.require_cap(caps::FILE_TRANSFER, "file-complete")?;
                 match self.outbound_transfers.get_mut(transfer_id) {
-                    Some(state) if state.accepted && state.moved == state.size => {
+                    Some(state)
+                        if state.accepted && !state.completed && state.moved == state.size =>
+                    {
                         state.completed = true;
                         Ok(())
                     }
@@ -503,6 +519,12 @@ impl ClientSession {
     /// replies, shutdown, and error are legitimate;
     /// guest-originated kinds arriving inbound are refused.
     pub fn accept_inbound(&mut self, msg: &AgentMessage) -> Result<(), String> {
+        // Structural validation before any state mutation,
+        // mirroring the host session: drag-drop/file-offer
+        // names, chunk size/offset bounds, and abort/shutdown/
+        // error text are held to the wire contract even for
+        // direct API consumers, not only decoded frames.
+        encode_message(msg)?;
         if self.closed {
             return Err("message after session closed".into());
         }
@@ -666,7 +688,9 @@ impl ClientSession {
             AgentMessage::FileComplete { transfer_id } => {
                 self.require_cap(caps::FILE_TRANSFER, "file-complete")?;
                 match self.inbound_transfers.get_mut(transfer_id) {
-                    Some(state) if state.accepted && state.moved == state.size => {
+                    Some(state)
+                        if state.accepted && !state.completed && state.moved == state.size =>
+                    {
                         state.completed = true;
                         Ok(())
                     }
@@ -956,8 +980,19 @@ pub fn run_client_with_files(
     use crate::file_transfer::{FileReceiver, FileSender};
     use std::collections::BTreeMap;
 
-    let metadata =
-        std::fs::metadata(socket).map_err(|e| format!("cannot stat {}: {e}", socket.display()))?;
+    // symlink_metadata, never metadata: a symlinked socket
+    // path would connect the session (and any file transfer)
+    // to whatever endpoint the link names, not the host
+    // serve socket the operator spelled — same refusal as
+    // the QMP and SPICE socket paths.
+    let metadata = std::fs::symlink_metadata(socket)
+        .map_err(|e| format!("cannot stat {}: {e}", socket.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "{} is a symlink; refusing to connect through it",
+            socket.display()
+        ));
+    }
     if !metadata.file_type().is_socket() {
         return Err(format!(
             "{} exists but is not a socket; refusing to connect",
@@ -1108,7 +1143,7 @@ pub fn run_client_with_files(
                             if let Err(reason) = tx.seek_to(*offset) {
                                 let abort = AgentMessage::FileAbort {
                                     transfer_id: *transfer_id,
-                                    reason: reason.chars().take(200).collect(),
+                                    reason: sanitize_wire_reason(&reason),
                                 };
                                 let _ = session.check_outbound(&abort);
                                 let _ = write_frame(&mut stream, &abort);
@@ -1184,7 +1219,7 @@ pub fn run_client_with_files(
                                     }
                                     Err(reason) => AgentMessage::FileAbort {
                                         transfer_id: *transfer_id,
-                                        reason: reason.chars().take(200).collect(),
+                                        reason: sanitize_wire_reason(&reason),
                                     },
                                 }
                             }
@@ -1211,7 +1246,7 @@ pub fn run_client_with_files(
                                 }
                                 let abort = AgentMessage::FileAbort {
                                     transfer_id: *transfer_id,
-                                    reason: reason.chars().take(200).collect(),
+                                    reason: sanitize_wire_reason(&reason),
                                 };
                                 session.check_outbound(&abort)?;
                                 write_frame(&mut stream, &abort)?;
@@ -1240,7 +1275,7 @@ pub fn run_client_with_files(
                                     files_retained_for_resume.retain(|(kept, _, _)| kept != &name);
                                     AgentMessage::FileAbort {
                                         transfer_id: *transfer_id,
-                                        reason: reason.chars().take(200).collect(),
+                                        reason: sanitize_wire_reason(&reason),
                                     }
                                 }
                             };
@@ -1357,6 +1392,32 @@ mod tests {
             caps: caps_granted,
             clipboard_max_bytes: ceiling,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_client_refuses_symlinked_socket() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-guest-client-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.sock");
+        let listener = UnixListener::bind(&real).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = run_client(
+            &link,
+            "test",
+            caps::HEARTBEAT,
+            &[],
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(listener.accept().is_err(), "nothing connected");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2340,5 +2401,75 @@ mod tests {
         assert!(err.contains("past its 4-byte size"), "{err}");
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof_kc_tests {
+    use super::*;
+
+    fn session() -> ClientSession {
+        let mut s = ClientSession::new(caps::FILE_TRANSFER);
+        s.accept_ack(&AgentMessage::HelloAck {
+            version: PROTOCOL_VERSION,
+            caps: caps::FILE_TRANSFER | caps::FILE_RESUME,
+            clipboard_max_bytes: 1024,
+        })
+        .unwrap();
+        s
+    }
+
+    #[test]
+    fn duplicate_file_complete_refused_both_directions() {
+        // Outbound: complete once, never twice.
+        let mut s = session();
+        let offer = AgentMessage::FileOffer {
+            transfer_id: 1,
+            guest_to_host: true,
+            name: "a.bin".into(),
+            size: 0,
+            sha256: crate::file_transfer::sha256(b""),
+        };
+        s.check_outbound(&offer).unwrap();
+        s.accept_inbound(&AgentMessage::FileAccept { transfer_id: 1 })
+            .unwrap();
+        s.check_outbound(&AgentMessage::FileComplete { transfer_id: 1 })
+            .unwrap();
+        assert!(
+            s.check_outbound(&AgentMessage::FileComplete { transfer_id: 1 })
+                .is_err(),
+            "second outbound complete"
+        );
+        // Inbound: same for a host -> guest transfer.
+        let mut s = session();
+        s.accept_inbound(&AgentMessage::FileOffer {
+            transfer_id: 2,
+            guest_to_host: false,
+            name: "b.bin".into(),
+            size: 0,
+            sha256: crate::file_transfer::sha256(b""),
+        })
+        .unwrap();
+        s.check_outbound(&AgentMessage::FileAccept { transfer_id: 2 })
+            .unwrap();
+        s.accept_inbound(&AgentMessage::FileComplete { transfer_id: 2 })
+            .unwrap();
+        assert!(
+            s.accept_inbound(&AgentMessage::FileComplete { transfer_id: 2 })
+                .is_err(),
+            "second inbound complete"
+        );
+    }
+
+    #[test]
+    fn ack_clipboard_ceiling_past_frame_refused() {
+        let mut s = ClientSession::new(caps::CLIPBOARD);
+        assert!(s
+            .accept_ack(&AgentMessage::HelloAck {
+                version: PROTOCOL_VERSION,
+                caps: caps::CLIPBOARD,
+                clipboard_max_bytes: (MAX_FRAME_BYTES + 1) as u32,
+            })
+            .is_err());
     }
 }

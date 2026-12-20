@@ -104,20 +104,108 @@ fn under(path: &Path, dir: &str) -> bool {
     path == Path::new(dir) || path.starts_with(dir)
 }
 
-/// Mountpoints and mount sources from /proc/mounts text
-/// (octal escapes in paths are not decoded; a path needing
-/// them is refused by the other checks or simply not matched —
-/// the sandbox errs on the side of the checks it can prove).
+/// Decode one `/proc/mounts` path field. The kernel octal-
+/// escapes space, tab, newline and backslash (`\040`, `\011`,
+/// `\012`, `\134`) so fields stay whitespace-free; a mountpoint
+/// or source containing a space therefore never string-matches
+/// the real path until decoded — and an undecoded comparison
+/// would silently miss exactly the mounted paths with spaces.
+fn decode_mount_field(field: &str) -> PathBuf {
+    let bytes = field.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            // u32 math + range check: \777 is 511, which
+            // overflowed u8 (panic/wrap) before.
+            let v = u32::from(bytes[i + 1] - b'0') * 64
+                + u32::from(bytes[i + 2] - b'0') * 8
+                + u32::from(bytes[i + 3] - b'0');
+            if v < 256 {
+                out.push(v as u8);
+                i += 4;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(out))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+/// Mountpoints and mount sources from /proc/mounts text, with
+/// kernel octal escapes decoded so space-containing paths
+/// match the real filesystem path.
+/// Cap matching `execute_sandbox`'s kernel-text read; the
+/// fixture entry point enforces it too so a hostile mount
+/// table cannot force unbounded allocation here.
+const MAX_MOUNTS_BYTES: usize = 4 * 1024 * 1024;
+
 fn mounted_paths(mounts_text: &str) -> Vec<PathBuf> {
     let mut v = Vec::new();
     for line in mounts_text.lines() {
-        let mut fields = line.split_whitespace();
+        let mut fields = line.split_ascii_whitespace();
         if let (Some(source), Some(point)) = (fields.next(), fields.next()) {
-            v.push(PathBuf::from(source));
-            v.push(PathBuf::from(point));
+            v.push(decode_mount_field(source));
+            v.push(decode_mount_field(point));
         }
     }
     v
+}
+
+/// A mount table that does not parse cannot prove the image
+/// is unmounted: every non-empty line must be a real
+/// /proc/mounts record (six fields, numeric dump/pass).
+/// Silently skipping a malformed line could skip exactly the
+/// mount the refusal depends on.
+fn mounts_well_formed(mounts_text: &str) -> bool {
+    mounts_text.lines().all(|line| {
+        if line.trim().is_empty() {
+            return true;
+        }
+        let f: Vec<&str> = line.split_ascii_whitespace().collect();
+        f.len() == 6
+            && f[4].bytes().all(|b| b.is_ascii_digit())
+            && f[5].bytes().all(|b| b.is_ascii_digit())
+            && !f[4].is_empty()
+            && !f[5].is_empty()
+    })
+}
+
+/// First existing parent component of `path` that is a symlink,
+/// if any. The image file itself is checked separately; a
+/// symlinked parent means the checked lexical path is not the
+/// written path (the link can point at a system tree, another
+/// user's home, or swap targets between check and open), so it
+/// refuses even when the canonical target looks harmless.
+fn symlinked_parent(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let mut cur = PathBuf::new();
+    for c in parent.components() {
+        cur.push(c.as_os_str());
+        if let Ok(md) = std::fs::symlink_metadata(&cur) {
+            if md.file_type().is_symlink() {
+                return Some(cur);
+            }
+        }
+    }
+    None
 }
 
 fn header_block(lines: &[String]) -> Vec<u8> {
@@ -163,6 +251,17 @@ pub fn execute_sandbox_with_mounts(
     mounts_text: &str,
 ) -> Result<SandboxReport, Vec<Refusal>> {
     let mut refusals: Vec<Refusal> = Vec::new();
+    if mounts_text.len() > MAX_MOUNTS_BYTES {
+        refusals.push(refusal(
+            "mount-table-oversized",
+            "mount table exceeds the size cap; cannot prove image path is unmounted".into(),
+        ));
+    } else if !mounts_well_formed(mounts_text) {
+        refusals.push(refusal(
+            "mount-table-malformed",
+            "mount table does not parse; cannot prove image path is unmounted".into(),
+        ));
+    }
 
     // --- plan side: sealed manifest + structured geometry ---
     let manifest = match build_manifest(state) {
@@ -174,7 +273,20 @@ pub fn execute_sandbox_with_mounts(
             None
         }
     };
-    let bundle = build_config_bundle(state).ok();
+    let bundle = match build_config_bundle(state) {
+        Ok(b) => Some(b),
+        Err(report) => {
+            // build_manifest already surfaces bundle errors;
+            // only add them here if it somehow sealed anyway,
+            // so the missing bundle refuses instead of panicking.
+            if manifest.is_some() {
+                for issue in report.errors() {
+                    refusals.push(refusal("plan-invalid", issue.message.clone()));
+                }
+            }
+            None
+        }
+    };
     if state.mode != PartitionMode::EraseDisk {
         refusals.push(refusal(
             "mode-not-sandboxable",
@@ -185,9 +297,31 @@ pub fn execute_sandbox_with_mounts(
     }
     let mut required_bytes: u64 = 0;
     if let Some(bundle) = &bundle {
+        if bundle.partitions.is_empty() {
+            refusals.push(refusal(
+                "layout-unmodelled",
+                "plan has no partitions; nothing to lay out".into(),
+            ));
+        }
+        let mut starts: Vec<u64> = Vec::new();
         for p in &bundle.partitions {
+            if p.size_mib == 0 {
+                refusals.push(refusal(
+                    "layout-unmodelled",
+                    format!("partition {} has zero size", p.device_node),
+                ));
+            }
+            if let Some(start) = p.start_mib {
+                if starts.contains(&start) {
+                    refusals.push(refusal(
+                        "layout-unmodelled",
+                        format!("duplicate partition start offset {start} MiB"),
+                    ));
+                }
+                starts.push(start);
+            }
             match p.end_mib() {
-                Some(end) => required_bytes = required_bytes.max(end * MIB),
+                Some(end) => required_bytes = required_bytes.max(end.saturating_mul(MIB)),
                 None => refusals.push(refusal(
                     "layout-unmodelled",
                     format!(
@@ -232,6 +366,17 @@ pub fn execute_sandbox_with_mounts(
     // back to the lexical form when the path does not exist so
     // the directory refusals still fire for e.g. /dev/nope.
     let canonical = std::fs::canonicalize(&lexical).unwrap_or_else(|_| lexical.clone());
+    if let Some(link) = symlinked_parent(&lexical) {
+        refusals.push(refusal(
+            "symlink-parent",
+            format!(
+                "image path {} passes through symlinked directory {}; \
+                 symlinked parents are refused so the checked path is the written path",
+                image.display(),
+                link.display()
+            ),
+        ));
+    }
     for dir in VIRTUAL_DIRS {
         if under(&lexical, dir) || under(&canonical, dir) {
             refusals.push(refusal(
@@ -261,6 +406,11 @@ pub fn execute_sandbox_with_mounts(
             ));
         }
     }
+    // Identity of the validated file, re-checked through the
+    // open handle so a swap between validation and open (to a
+    // symlink, device, or another regular file) refuses.
+    #[cfg(unix)]
+    let mut validated_id: Option<(u64, u64)> = None;
     match std::fs::symlink_metadata(&lexical) {
         Err(_) => refusals.push(refusal(
             "image-missing",
@@ -271,6 +421,11 @@ pub fn execute_sandbox_with_mounts(
             ),
         )),
         Ok(link_meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                validated_id = Some((link_meta.dev(), link_meta.ino()));
+            }
             if link_meta.file_type().is_symlink() {
                 refusals.push(refusal(
                     "symlink-target",
@@ -295,6 +450,23 @@ pub fn execute_sandbox_with_mounts(
                                     "image {} is a {} device; the sandbox writes regular files only",
                                     image.display(),
                                     if ft.is_block_device() { "block" } else { "character" }
+                                ),
+                            ));
+                        }
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        // A hard link aliases another path (e.g.
+                        // a system file) under an innocent name;
+                        // writing through it corrupts that file.
+                        if meta.is_file() && meta.nlink() > 1 {
+                            refusals.push(refusal(
+                                "hardlink-target",
+                                format!(
+                                    "image {} has {} hard links; multiply-linked images are refused",
+                                    image.display(),
+                                    meta.nlink()
                                 ),
                             ));
                         }
@@ -341,11 +513,30 @@ pub fn execute_sandbox_with_mounts(
     if !refusals.is_empty() {
         return Err(refusals);
     }
-    let manifest = manifest.expect("manifest present when no refusals");
-    let bundle = bundle.expect("bundle present when no refusals");
+    let (Some(manifest), Some(bundle)) = (manifest, bundle) else {
+        return Err(vec![refusal(
+            "plan-invalid",
+            "plan did not seal a manifest and layout".into(),
+        )]);
+    };
 
     // --- write inert layout metadata, image file only ---
-    let mut file = OpenOptions::new().write(true).open(&lexical).map_err(|e| {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW: a symlink swapped in after validation is
+        // refused by the open itself, never followed to a
+        // device or another file. O_NONBLOCK: a fifo swapped in
+        // refuses instead of blocking the write-open.
+        #[cfg(target_os = "macos")]
+        const FLAGS: i32 = 0x0004 | 0x0100; // O_NONBLOCK | O_NOFOLLOW
+        #[cfg(not(target_os = "macos"))]
+        const FLAGS: i32 = 0o4000 | 0o400000; // O_NONBLOCK | O_NOFOLLOW
+        opts.custom_flags(FLAGS);
+    }
+    let mut file = opts.open(&lexical).map_err(|e| {
         vec![refusal(
             "image-unwritable",
             format!("cannot open image: {e}"),
@@ -363,6 +554,50 @@ pub fn execute_sandbox_with_mounts(
         return Err(vec![refusal(
             "image-changed",
             "image changed between validation and open; refusing".into(),
+        )]);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(vec![refusal(
+                "hardlink-target",
+                "opened image is multiply linked; refusing".into(),
+            )]);
+        }
+        if validated_id != Some((meta.dev(), meta.ino())) {
+            return Err(vec![refusal(
+                "image-changed",
+                "image identity changed between validation and open; refusing".into(),
+            )]);
+        }
+        use std::os::unix::fs::FileTypeExt;
+        let ft = meta.file_type();
+        if ft.is_block_device() || ft.is_char_device() {
+            return Err(vec![refusal(
+                "device-target",
+                "opened image is a device; the sandbox writes regular files only".into(),
+            )]);
+        }
+    }
+
+    // Every header block must fit inside the existing image:
+    // writing past EOF would extend a file the sandbox promises
+    // never to create, truncate or extend.
+    let header_fits = |offset: u64| {
+        offset
+            .checked_add(HEADER_BYTES as u64)
+            .is_some_and(|end| end <= meta.len())
+    };
+    if !header_fits(0)
+        || bundle.partitions.iter().any(|p| {
+            p.start_mib
+                .is_none_or(|s| !header_fits(s.saturating_mul(MIB)))
+        })
+    {
+        return Err(vec![refusal(
+            "image-too-small",
+            "image is too small for the layout header blocks; refusing to extend it".into(),
         )]);
     }
 
@@ -397,7 +632,15 @@ pub fn execute_sandbox_with_mounts(
 
     let mut blocks = 1usize;
     for p in &bundle.partitions {
-        let start_mib = p.start_mib.expect("checked above");
+        let Some(start_mib) = p.start_mib else {
+            return Err(vec![refusal(
+                "layout-unmodelled",
+                format!(
+                    "partition {} reuses an existing partition with no probed offset",
+                    p.device_node
+                ),
+            )]);
+        };
         let lines = vec![
             SANDBOX_MAGIC.to_string(),
             "inert partition header: no filesystem was created here".into(),
@@ -412,12 +655,12 @@ pub fn execute_sandbox_with_mounts(
             format!("size_mib={}", p.size_mib),
             format!("uuid=placeholder:{}", p.uuid_placeholder),
         ];
-        write_block(start_mib * MIB, &lines)?;
+        write_block(start_mib.saturating_mul(MIB), &lines)?;
         blocks += 1;
         actions.push(format!(
             "wrote partition {} header at offset {} ({} MiB, {}, mount {})",
             p.number,
-            start_mib * MIB,
+            start_mib.saturating_mul(MIB),
             p.size_mib,
             p.fs,
             p.mount
@@ -592,6 +835,62 @@ mod tests {
     }
 
     #[test]
+    fn mounted_space_containing_path_matches_after_octal_decode() {
+        // /proc/mounts escapes the space as \040; the raw field
+        // never equals the real path, so decoding is what makes
+        // this refusal fire at all.
+        let state = ready();
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-sandbox-test-{}-space dir",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("image.img");
+        let f = std::fs::File::create(&img).unwrap();
+        f.set_len(512 * GIB).unwrap();
+        drop(f);
+        let escaped = img.display().to_string().replace(' ', "\\040");
+        assert!(escaped.contains("\\040"));
+        // As mount source and as mountpoint, both refuse.
+        for mounts in [
+            format!("{escaped} /mnt/fixture ext4 rw 0 0\n"),
+            format!("/dev/loop0 {escaped} ext4 rw 0 0\n"),
+        ] {
+            let err =
+                execute_sandbox_with_mounts(&state, &digest(&state), &img, &mounts).unwrap_err();
+            assert!(codes(&err).contains(&"mounted-path"), "{mounts}: {err:?}");
+        }
+        // Decoder unit checks: tab/newline/backslash escapes.
+        assert_eq!(
+            decode_mount_field("/a\\040b\\011c\\012d\\134e"),
+            PathBuf::from("/a b\tc\nd\\e")
+        );
+        assert_eq!(decode_mount_field("/plain"), PathBuf::from("/plain"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_parent_directory_refuses() {
+        let state = ready();
+        let img = temp_image("linkparent", 512 * GIB);
+        let dir = img.parent().unwrap().to_path_buf();
+        let link = dir.join("linkdir");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let via_link = link.join("image.img");
+        let err = execute_sandbox_with_mounts(&state, &digest(&state), &via_link, "").unwrap_err();
+        assert!(codes(&err).contains(&"symlink-parent"), "{err:?}");
+        // Refusal wrote nothing through the link.
+        let mut buf = [0u8; 16];
+        std::fs::File::open(&img)
+            .unwrap()
+            .read_exact(&mut buf)
+            .unwrap();
+        assert_eq!(buf, [0u8; 16]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn non_erase_mode_and_boot_medium_refuse() {
         let mut state = ready();
         state.mode = PartitionMode::Alongside;
@@ -607,6 +906,72 @@ mod tests {
         let img = temp_image("bootmedium", 512 * GIB);
         let err = execute_sandbox_with_mounts(&state, &"0".repeat(64), &img, "").unwrap_err();
         assert!(!err.is_empty(), "{err:?}");
+        std::fs::remove_dir_all(img.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn mount_field_octal_overflow_stays_literal() {
+        // \777 = 511 > u8: stays literal, never panics/wraps;
+        // a real escape still decodes.
+        assert_eq!(
+            decode_mount_field("/mnt/\\777x"),
+            PathBuf::from("/mnt/\\777x")
+        );
+        assert_eq!(
+            decode_mount_field("/mnt/My\\040USB"),
+            PathBuf::from("/mnt/My USB")
+        );
+    }
+
+    #[test]
+    fn malformed_or_oversized_mount_table_refuses_and_writes_nothing() {
+        let state = ready();
+        let img = temp_image("badmounts", 512 * GIB);
+        for mounts in [
+            "garbage\n",
+            "/dev/sda1 /mnt ext4 rw 0\n",
+            "/dev/sda1 /mnt ext4 rw x 0\n",
+            // A well-formed line does not launder a bad one.
+            "/dev/sda1 / ext4 rw 0 0\ntruncated line\n",
+        ] {
+            let err =
+                execute_sandbox_with_mounts(&state, &digest(&state), &img, mounts).unwrap_err();
+            assert!(
+                codes(&err).contains(&"mount-table-malformed"),
+                "{mounts:?}: {err:?}"
+            );
+        }
+        let big = "x".repeat(MAX_MOUNTS_BYTES + 1);
+        let err = execute_sandbox_with_mounts(&state, &digest(&state), &img, &big).unwrap_err();
+        assert!(codes(&err).contains(&"mount-table-oversized"), "{err:?}");
+        let mut buf = [0u8; 16];
+        std::fs::File::open(&img)
+            .unwrap()
+            .read_exact(&mut buf)
+            .unwrap();
+        assert_eq!(buf, [0u8; 16], "refusal must not write");
+        std::fs::remove_dir_all(img.parent().unwrap()).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinked_image_refuses() {
+        // A hard link aliases another file under an innocent
+        // name; the sandbox must not write through it.
+        let state = ready();
+        let img = temp_image("hardlink", 512 * GIB);
+        let alias = img.parent().unwrap().join("alias.img");
+        std::fs::hard_link(&img, &alias).unwrap();
+        for target in [&img, &alias] {
+            let err = execute_sandbox_with_mounts(&state, &digest(&state), target, "").unwrap_err();
+            assert!(codes(&err).contains(&"hardlink-target"), "{err:?}");
+        }
+        let mut buf = [0u8; 16];
+        std::fs::File::open(&img)
+            .unwrap()
+            .read_exact(&mut buf)
+            .unwrap();
+        assert_eq!(buf, [0u8; 16]);
         std::fs::remove_dir_all(img.parent().unwrap()).ok();
     }
 }

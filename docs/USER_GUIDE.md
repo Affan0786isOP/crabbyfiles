@@ -3,8 +3,9 @@
 CrabbyFiles is a file explorer that looks and behaves the same on Windows,
 Linux, and Mac, so switching systems doesn't mean relearning your file manager.
 It is a single self-contained program: pure Rust on our own UI
-engine, with audited pure-Rust cryptography — no C, no frameworks,
-nothing else to install.
+engine, with audited pure-Rust cryptography — no C, no frameworks.
+On Linux it needs libX11, a running X11 session (or XWayland), and a
+system font (DejaVu/Noto).
 
 > Status: pre-release 0.2.0 in development; latest published
 > release is 0.1.3. Builds are unsigned. The Linux build is the
@@ -113,9 +114,13 @@ nothing else to install.
   shown but never created. Archives are loaded into memory (512 MiB
   limit) and compress/extract run synchronously, so very large
   archives will pause the window. RAR5 and RAR4 archives browse and
-  extract stored (uncompressed) entries; compressed RAR entries
-  list but cannot be extracted yet, and encrypted archives are not
-  supported.
+  extract stored and compressed entries (solid, PPMd-block and
+  VM-filter RAR entries report an honest unsupported error).
+  Encrypted archives are supported: traditional ZipCrypto and
+  WinZip AES ZIP, 7z AES-256 (including encrypted headers), and
+  RAR5 AES-256 / RAR4 AES-128 entries prompt for the password in a
+  masked dialog; the password is used for that operation only and
+  is never persisted.
 - **Find duplicates** — size-then-hash duplicate finder (right-click menu).
 - **Disk usage** — treemap view of what's eating space.
 - **Tags, labels, ratings** — right-click → *Tags & Rating…* assigns a
@@ -183,8 +188,9 @@ nothing else to install.
   remove. A few defaults (Documents, Large files, Images) are seeded
   on first run. Collections persist in `library.toml` alongside tags.
 - **Network locations** — sidebar *NETWORK → Connect…* (or command
-  palette) browses SMB shares (`smb://server/share`), WebDAV, FTP, and
-  HTTP(S) directory listings in a virtual listing: Enter/double-click
+  palette) browses SMB shares (`smb://server/share`), WebDAV, FTP,
+  SFTP (`sftp://user@server/...`), and HTTP(S) directory listings
+  in a virtual listing: Enter/double-click
   opens (files download to a temp folder first), Backspace goes up,
   Delete removes, Ctrl+Shift+N creates a folder, Ctrl+V uploads pasted
   local files, Esc disconnects. HTTP listings are read-only. Saved
@@ -400,24 +406,36 @@ folder beside the executable instead — handy for a USB stick.
 ## Install
 
 Downloads are published on
-[GitHub Releases](https://github.com/crabbyfiles/crabbyfiles/releases)
-(Windows, Linux and macOS zips, plus `SHA256SUMS.txt`). Verify the
+[GitHub Releases](https://github.com/crabbyfiles/crabbyfiles/releases).
+The planned v0.2.0 assets (not yet published; latest published
+release is 0.1.3) are architecture-specific:
+`crabbyfiles-0.2.0-windows-x64.zip` (Windows x64),
+`crabbyfiles-linux-x86_64.zip` (Linux x86_64),
+`crabbyfiles-macos-arm64.zip` (macOS arm64 / Apple Silicon only),
+`crabbyfiles-0.2.0-setup.exe` (Windows x64 installer, only if the
+full-installer run succeeds), plus `SHA256SUMS.txt`. Verify the
 download before running it: its SHA-256 must match its line in
-`SHA256SUMS.txt` on the same release (`sha256sum -c SHA256SUMS.txt`
-on Linux, `shasum -a 256 -c SHA256SUMS.txt` on macOS,
+`SHA256SUMS.txt` on the same release (`sha256sum <asset>` on Linux,
+`shasum -a 256 <asset>` on macOS,
 `Get-FileHash .\<asset> -Algorithm SHA256` in PowerShell). Builds
 are unsigned, so SmartScreen/Gatekeeper will warn; checksums prove
 the file is the one published, they are not code signing. A
 mismatch means re-download from the releases page, never run it.
 Or build/install from a checkout:
 
-- **Linux:** `cargo build --release && packaging/linux/install.sh`
+- **Linux (x86_64 release zip; building needs a stable Rust
+  toolchain plus the libX11 development files, and running needs an
+  X11/XWayland session and a system font):**
+  `cargo build --release && packaging/linux/install.sh`
   (installs to `~/.local`; `--uninstall` removes it;
   `--context-menus` also adds Nautilus/Dolphin/Nemo entries).
-- **Windows:** Inno Setup installer (`packaging/windows/crabbyfiles.iss`),
-  per-user and unsigned (SmartScreen will warn); silent install:
-  `crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
+- **Windows (x64):** Inno Setup installer
+  (`packaging/windows/crabbyfiles.iss`; the v0.2.0 release asset
+  `crabbyfiles-0.2.0-setup.exe` ships only if the full-installer run
+  succeeds), per-user and unsigned (SmartScreen will warn); silent
+  install:
+  `crabbyfiles-0.2.0-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
   Details: `packaging/windows/installer-notes.md`.
-- **macOS:** unsigned `.app` via `packaging/macos/make-app.sh`
+- **macOS (arm64):** unsigned `.app` via `packaging/macos/make-app.sh`
   (Gatekeeper will warn; real-Mac verification pending) — see
   `packaging/macos/INSTALL-MACOS.md`.

@@ -8,7 +8,10 @@ cannot (ISCC has no TSV reader), so this checker verifies that
 crabbyfiles.iss carries, for every catalog row, a component (or
 the shared unchecked "shell" component for the shell layer), a
 [Files] entry bound to it, a Start Menu [Icons] entry unless
-the row is nodisplay, and a deselect-on-upgrade sweep entry.
+the row is nodisplay, a deselect-on-upgrade sweep entry, and (for rows claiming
+MimeTypes) the opt-in fileassoc OpenWithProgids/Capabilities
+associations derived from the catalog; make-app.sh must carry
+the same MIME->UTI translation for macOS bundles.
 
 It also checks the reverse direction, which is how the shell
 surfaces (launcher/notifications/quicksettings/search/widgets/
@@ -73,6 +76,53 @@ def read_head_bounded(path, count):
 
 GROUPS = {"core", "apps", "tools", "shell"}
 
+# Catalog MimeType -> (macOS UTI, file extensions). The catalog
+# row is the claim; Linux reads it directly (.desktop MimeType),
+# macOS translates it in make-app.sh (mime_uti_exts, same table),
+# and Windows cannot read the TSV, so the .iss OpenWithProgids /
+# Capabilities entries are verified against this derivation. A
+# catalog MIME type with no entry here fails: associations must
+# never silently exist on one platform and vanish on another.
+MIME_HANDLERS = {
+    'application/zip': ('public.zip-archive', ['zip']),
+    'application/x-tar': ('public.tar-archive', ['tar']),
+    'application/gzip': ('org.gnu.gnu-zip-archive', ['gz', 'tgz']),
+    'application/x-xz': ('org.tukaani.xz-archive', ['xz']),
+    'application/x-bzip2': ('org.bzip.bzip2-archive', ['bz2']),
+    'application/zstd': ('com.github.facebook.zstd', ['zst']),
+    'application/x-7z-compressed': ('org.7-zip.7-zip-archive', ['7z']),
+    'application/vnd.rar': ('com.rarlab.rar-archive', ['rar']),
+    'text/html': ('public.html', ['html', 'htm']),
+    'text/calendar': ('com.apple.ical.ics', ['ics']),
+    'image/png': ('public.png', ['png']),
+    'image/jpeg': ('public.jpeg', ['jpg', 'jpeg']),
+    'image/gif': ('com.compuserve.gif', ['gif']),
+    'image/webp': ('org.webmproject.webp', ['webp']),
+    'image/bmp': ('com.microsoft.bmp', ['bmp']),
+    'image/svg+xml': ('public.svg-image', ['svg']),
+    'audio/mpeg': ('public.mp3', ['mp3']),
+    'audio/flac': ('org.xiph.flac', ['flac']),
+    'audio/ogg': ('org.xiph.ogg-audio', ['ogg', 'oga']),
+    'audio/wav': ('com.microsoft.waveform-audio', ['wav']),
+    'video/mp4': ('public.mpeg-4', ['mp4', 'm4v']),
+    'video/webm': ('org.webmproject.webm', ['webm']),
+    'video/x-matroska': ('org.matroska.mkv', ['mkv']),
+    'application/pdf': ('com.adobe.pdf', ['pdf']),
+    'text/plain': ('public.plain-text', ['txt', 'text', 'log']),
+    'text/markdown': ('net.daringfireball.markdown', ['md', 'markdown']),
+    'text/x-rust': ('org.rust-lang.rust', ['rs']),
+    'text/x-python': ('public.python-script', ['py']),
+    'text/x-csrc': ('public.c-source', ['c', 'h']),
+    'text/x-shellscript': ('public.shell-script', ['sh']),
+    'application/json': ('public.json', ['json']),
+}
+
+def _progid(app_id):
+    return "CrabbyFiles." + "".join(
+        w.capitalize() for w in app_id.split("-"))
+
+
+
 # Workspace binary targets deliberately NOT in the catalog.
 # Adding a binary crate without a catalog row fails this check
 # until it is catalogued or excluded here with a reason. (The
@@ -103,6 +153,20 @@ EXCLUDED_BINARIES = {
 EXTRA_SUITE_DESKTOPS = {"crabby-settings"}
 
 
+def _glob_capped(base, pattern, cap=10000):
+    """Sorted glob with an entry cap: sorted(glob(...)) loaded
+    every match before checking any, so a planted tree with
+    millions of entries hung/OOMed the checker."""
+    out = []
+    for path in base.glob(pattern):
+        out.append(path)
+        if len(out) > cap:
+            raise OSError(
+                f"{base}/{pattern} matches more than {cap} "
+                "entries; refusing an unbounded scan")
+    return sorted(out)
+
+
 def workspace_binaries(root):
     """Map binary target name -> crate dir, from Cargo.toml files.
 
@@ -114,7 +178,7 @@ def workspace_binaries(root):
     the crabby-agent package).
     """
     binaries = {}
-    for manifest in sorted(root.glob("crates/*/Cargo.toml")):
+    for manifest in _glob_capped(root, "crates/*/Cargo.toml"):
         crate = manifest.parent
         text = read_text_bounded(manifest)
         pkg = re.search(r'\[package\][^\[]*?^name\s*=\s*"([^"]+)"',
@@ -123,9 +187,17 @@ def workspace_binaries(root):
                            text, re.M | re.S)
         if (crate / "src" / "main.rs").is_file() and pkg:
             names.append(pkg.group(1))
-        names += [p.stem for p in sorted(crate.glob("src/bin/*.rs"))]
+        names += [p.stem for p in _glob_capped(crate, "src/bin/*.rs")]
         for name in names:
-            binaries.setdefault(name, (crate, pkg.group(1) if pkg else None))
+            # Two crates producing the same binary name: the
+            # catalog/installer can only ship one, so the second
+            # must surface instead of setdefault hiding it.
+            if name in binaries and binaries[name][0] != crate:
+                binaries[name] = (binaries[name][0],
+                                  binaries[name][1], crate)
+            else:
+                binaries.setdefault(
+                    name, (crate, pkg.group(1) if pkg else None))
     return binaries
 
 class _Once(argparse.Action):
@@ -140,9 +212,12 @@ class _Once(argparse.Action):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--root", action=_Once, type=pathlib.Path, default=None)
+    parser.add_argument("--root", action=_Once, type=str, default=None)
     args = parser.parse_args()
-    root = args.root or pathlib.Path(__file__).resolve().parent.parent
+    if args.root == "":
+        parser.error("--root must not be empty")
+    root = pathlib.Path(args.root) if args.root is not None else \
+        pathlib.Path(__file__).resolve().parent.parent
     problems = []
     err = problems.append
 
@@ -153,25 +228,38 @@ def main() -> int:
     except (OSError, UnicodeDecodeError) as exc:
         print(f"suite catalog check FAILED:\n  - cannot read {tsv}: {exc}")
         return 1
+    # The header is the first data line and names every column
+    # in order (install.sh parses positionally): a renamed,
+    # duplicated or second header is not this catalog.
+    header = ["id", "binary", "display", "group", "categories",
+              "comment", "nodisplay", "generic", "mimetype",
+              "keywords", "execargs", "package", "terminal"]
+    seen_header = False
     for lineno, line in enumerate(tsv_text.splitlines(), 1):
         if not line or line.startswith("#"):
             continue
         fields = line.split("\t")
-        if fields[0] == "id":
-            if len(fields) != 13:
-                err(f"suite-apps.tsv:{lineno}: header has "
-                    f"{len(fields)} fields, expected 13")
+        if not seen_header:
+            seen_header = True
+            if fields != header:
+                err(f"suite-apps.tsv:{lineno}: header {fields} "
+                    f"!= expected {header}")
+            continue
+        if fields == header or fields[0] == "id":
+            err(f"suite-apps.tsv:{lineno}: second header row")
             continue
         if len(fields) != 13:
             err(f"suite-apps.tsv:{lineno}: expected 13 fields, "
                 f"got {len(fields)}")
             continue
         rows.append(fields)
+    if not seen_header:
+        err("suite-apps.tsv: missing header row")
     ids = [r[0] for r in rows]
     binaries = [r[1] for r in rows]
     groups = [r[3] for r in rows]
     for label, values in (("id", ids), ("binary", binaries),
-                          ("display", [r[2] for r in rows])):
+                          ("display", [r[2].lower() for r in rows])):
         if len(values) != len(set(values)):
             err(f"suite-apps.tsv: duplicate {label}")
     if groups.count("core") != 1:
@@ -180,14 +268,32 @@ def main() -> int:
     for (app_id, _bin, display, group, categories, comment,
          nodisplay, generic, _mime, _kw, execargs, package,
          terminal) in rows:
-        if not re.fullmatch(r"[a-z0-9-]+", app_id):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", app_id):
             err(f"{app_id}: id must be a lowercase slug")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", _bin):
+            err(f"{app_id}: binary {_bin!r} must be a lowercase "
+                "slug (it becomes an installer/desktop file name)")
         if group not in GROUPS:
             err(f"{app_id}: unknown group {group!r}")
-        if not categories.endswith(";"):
-            err(f"{app_id}: Categories must end with ';'")
+        # Fields land verbatim in generated .desktop entries:
+        # closed token shapes, no control chars, no duplicate
+        # list entries, display is a plain shortcut name.
+        if not re.fullmatch(r"([A-Za-z]+;)+", categories) or \
+                len(categories.split(";")) != \
+                len(set(categories.split(";"))):
+            err(f"{app_id}: Categories must be unique "
+                "';'-terminated tokens")
         if not display or not comment or not generic:
             err(f"{app_id}: display/comment/generic must be non-empty")
+        if any(ord(c) < 32 or ord(c) == 127
+               for c in display + comment + generic):
+            err(f"{app_id}: display/comment/generic has "
+                "control characters")
+        if display != display.strip() or display.startswith(".") \
+                or display.endswith(".") or any(
+                    c in display for c in '/\\:*?"<>|'):
+            err(f"{app_id}: display {display!r} is not a plain "
+                "shortcut name")
         if nodisplay not in ("true", "false"):
             err(f"{app_id}: nodisplay must be true/false")
         if nodisplay == "true" and group not in ("shell", "tools"):
@@ -202,9 +308,24 @@ def main() -> int:
             err(f"{app_id}: package must be a cargo package name")
         if execargs not in ("", "%F", "%U"):
             err(f"{app_id}: execargs must be '', %F or %U")
+        if not re.fullmatch(r"([a-z0-9][a-z0-9 -]*;)*", _kw) or \
+                len(_kw.split(";")) != len(set(_kw.split(";"))):
+            err(f"{app_id}: keywords must be unique "
+                "';'-terminated tokens")
+        if _mime and (not _mime.endswith(";") or ";;" in _mime
+                      or len(_mime.split(";")) !=
+                      len(set(_mime.split(";")))):
+            err(f"{app_id}: mimetype claims must be unique "
+                "';'-terminated entries")
 
     # Catalog <-> workspace binary crates, both directions.
     ws_binaries = workspace_binaries(root)
+    for binary, entry in sorted(ws_binaries.items()):
+        if len(entry) > 2:
+            err(f"{binary}: binary target produced by both "
+                f"{entry[0].relative_to(root)} and "
+                f"{entry[2].relative_to(root)}; catalog can "
+                "only ship one")
     for row in rows:
         binary, package = row[1], row[11]
         if binary not in ws_binaries:
@@ -251,7 +372,18 @@ def main() -> int:
                 rf'Name: "{re.escape(component)}";[^\n]*Types: full\b',
                 iss):
             err(f"crabbyfiles.iss: {component} must be Types: full")
-    components_section = iss.split("[Components]", 1)[1].split("[", 1)[0]
+    # Anchored to a section-header line: a comment mentioning
+    # [Components] must not stand in for the section (and the
+    # unanchored split crashed with IndexError when the
+    # section was renamed away entirely).
+    components_match = re.search(r"^\[Components\][ \t]*$",
+                                 iss, re.M)
+    if components_match is None:
+        err("crabbyfiles.iss: missing [Components] section")
+        components_section = ""
+    else:
+        components_section = iss[components_match.end():].split(
+            "[", 1)[0]
     for name in re.findall(r'Name:\s*"([^"]+)"', components_section):
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\\[A-Za-z_][A-Za-z0-9_]*)*", name):
             err(f"crabbyfiles.iss: component name {name!r} is not "
@@ -278,6 +410,82 @@ def main() -> int:
             err(f"crabbyfiles.iss header: build list misses -p {package}")
     if "crabby-shell-dll" not in built:
         err("crabbyfiles.iss header: build list misses -p crabby-shell-dll")
+
+
+    # File/URL associations: catalog MimeType claims must land
+    # on Windows (.iss, verified here) and macOS (make-app.sh
+    # translation table covers every claimed MIME type). The
+    # fileassoc task is opt-in/unchecked and OpenWithProgids +
+    # Capabilities never seize an existing default.
+    if not re.search(r'Name: "fileassoc";[^\n]*Flags: unchecked', iss):
+        err("crabbyfiles.iss: fileassoc task must exist, unchecked")
+    make_app = read_text_bounded(root / "packaging/macos/make-app.sh")
+    for (app_id, binary, display, group, _cat, _comment,
+         _nodisplay, _generic, mime, *_rest) in rows:
+        exts, schemes = [], []
+        for claim in filter(None, mime.split(";")):
+            if claim.startswith("x-scheme-handler/"):
+                scheme = claim.split("/", 1)[1]
+                if not re.fullmatch(r"[a-z][a-z0-9+.-]*", scheme):
+                    err(f"{app_id}: bad URL scheme {scheme!r}")
+                schemes.append(scheme)
+            elif claim == "inode/directory":
+                if group != "core":
+                    err(f"{app_id}: inode/directory is core-only")
+            elif claim in MIME_HANDLERS:
+                exts += MIME_HANDLERS[claim][1]
+                uti = MIME_HANDLERS[claim][0]
+                if f"{claim}) printf" not in make_app or uti not in make_app:
+                    err(f"make-app.sh: no UTI mapping for {claim} "
+                        f"({uti}) claimed by {app_id}")
+            else:
+                err(f"{app_id}: catalog MIME type {claim} has no "
+                    "handler mapping in check-suite-catalog.py "
+                    "(add UTI/extensions + .iss associations)")
+        if group == "core" or (not exts and not schemes):
+            continue
+        component = f"{group}\\{app_id.replace('-', '_')}"
+        pid = _progid(app_id)
+        want = [
+            f'Software\\Classes\\{pid}\\shell\\open\\command',
+            f'{binary}.exe"" ""%1"',
+            f'Software\\RegisteredApplications"; ValueType: string; '
+            f'ValueName: "{display}"',
+        ]
+        for ext in exts:
+            want.append(
+                f'Software\\Classes\\.{ext}\\OpenWithProgids"; '
+                f'ValueType: string; ValueName: "{pid}"')
+            want.append(
+                f'{display}\\Capabilities\\FileAssociations"; '
+                f'ValueType: string; ValueName: ".{ext}"; '
+                f'ValueData: "{pid}"')
+        for scheme in schemes:
+            want.append(
+                f'{display}\\Capabilities\\URLAssociations"; '
+                f'ValueType: string; ValueName: "{scheme}"; '
+                f'ValueData: "{pid}"')
+        for needle in want:
+            line = next((ln for ln in iss.splitlines()
+                         if needle in ln), None)
+            if line is None:
+                err(f"crabbyfiles.iss: {app_id} association missing: "
+                    f"{needle}")
+            elif "Tasks: fileassoc" not in line or \
+                    f"Components: {component}" not in line:
+                err(f"crabbyfiles.iss: {app_id} association not "
+                    f"gated on fileassoc+{component}: {needle}")
+    # No association may write a default handler: the extension
+    # key itself (Software\Classes\.<ext> default value) and
+    # UserChoice are never ours to set from an installer.
+    if "UserChoice" in iss:
+        err("crabbyfiles.iss: must not write UserChoice defaults")
+    for ext in sorted({e for _u, es in MIME_HANDLERS.values()
+                       for e in es}):
+        if re.search(rf'Subkey: "Software\\Classes\\\.{ext}";',
+                     iss):
+            err(f"crabbyfiles.iss: .{ext} default handler must not "
+                "be seized (OpenWithProgids only)")
 
     # Version strings packaging repeats.
     app_manifest = read_text_bounded((root / "crates/app/Cargo.toml"))
@@ -307,7 +515,7 @@ def main() -> int:
         # Every crate manifest too: crabby-office sat at 0.1.3
         # while the rest of the suite was 0.2.0 (v0.2 visual /
         # release QA) because only packaging strings were checked.
-        for manifest in sorted((root / "crates").glob("*/Cargo.toml")):
+        for manifest in _glob_capped(root / "crates", "*/Cargo.toml"):
             found = re.search(r'^version\s*=\s*"([^"]+)"',
                               read_text_bounded(manifest), re.M)
             if not found:
@@ -333,7 +541,7 @@ def main() -> int:
 
     # Checked-in Linux suite .desktop files == visible apps/tools.
     suite_dir = root / "packaging/linux/suite"
-    on_disk = {p.stem for p in suite_dir.glob("*.desktop")}
+    on_disk = {p.stem for p in _glob_capped(suite_dir, "*.desktop")}
     expected = {r[1] for r in rows
                 if r[3] in ("apps", "tools") and r[6] == "false"}
     expected |= EXTRA_SUITE_DESKTOPS
@@ -354,12 +562,19 @@ def main() -> int:
         row = by_binary[name]
         entry = {}
         section = None
-        for line in (suite_dir / f"{name}.desktop").read_text(
-                ).splitlines():
+        # Bounded read: a line-split unbounded read evaded
+        # the bounded-helper pin in test-packaging.py, so a fifo or
+        # oversized .desktop hung/loaded whole here.
+        for line in read_text_bounded(
+                suite_dir / f"{name}.desktop").splitlines():
             if line.startswith("["):
                 section = line
             elif section == "[Desktop Entry]" and "=" in line:
                 key, value = line.split("=", 1)
+                if key in entry:
+                    err(f"packaging/linux/suite/{name}.desktop "
+                        f"duplicate key {key} (first value "
+                        "checked, parsers may take the last)")
                 entry.setdefault(key, value)
         want = {"Categories": row[4],
                 "Exec": (row[1] + " " + row[10]).strip(),

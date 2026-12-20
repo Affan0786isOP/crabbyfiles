@@ -53,7 +53,8 @@ use std::path::{Path, PathBuf};
 use crate::dedup::{chunk_path, store_chunks, ChunkRef, GcChunk};
 use crate::lock::JobLock;
 use crate::{
-    hex, invalid, read_manifest_text, verify_snapshot, BackupJob, Result, SnapshotManifest,
+    create_unique_temp, ensure_real_dir, hex, invalid, read_manifest_text, rename_replace,
+    verify_snapshot, BackupJob, Result, SnapshotManifest,
 };
 
 /// Most jobs one shared-store plan will consider.
@@ -785,10 +786,12 @@ fn read_verified_chunk(store: &Path, hash: &str, len: u32) -> Option<Vec<u8>> {
 fn write_chunk_atomic(store: &Path, hash: &str, bytes: &[u8]) -> Result<()> {
     let path = chunk_path(store, hash)?;
     let fanout = path.parent().expect("chunk path has a fanout parent");
-    fs::create_dir_all(fanout)?;
-    let temp = fanout.join(format!(".tmp-shared-{hash}-{}", std::process::id()));
+    if let Some(store_parent) = fanout.parent() {
+        ensure_real_dir(store_parent)?;
+    }
+    ensure_real_dir(fanout)?;
+    let (temp, mut f) = create_unique_temp(fanout, &format!("tmp-shared-{hash}"))?;
     {
-        let mut f = fs::File::create(&temp)?;
         if bytes.iter().all(|&b| b == 0) {
             f.set_len(bytes.len() as u64)?;
         } else {
@@ -820,13 +823,15 @@ fn write_marker(
         shared_store.display(),
         job_ids.join(",")
     );
-    let temp = job_dir.join(format!(".tmp-shared-store-{}", std::process::id()));
+    let (temp, mut f) = create_unique_temp(job_dir, "tmp-shared-store")?;
     {
-        let mut f = fs::File::create(&temp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
     }
-    fs::rename(&temp, job_dir.join(SHARED_STORE_MARKER))?;
+    if let Err(e) = rename_replace(&temp, &job_dir.join(SHARED_STORE_MARKER)) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
     Ok(())
 }
 

@@ -44,7 +44,6 @@ Exit 1 with one line per drift.
 import os
 import pathlib
 import re
-import shutil
 import stat
 import sys
 import tempfile
@@ -53,6 +52,11 @@ CURRENT_BLOCK = re.compile(
     r"<!-- current-state:start -->(.*?)<!-- current-state:end -->", re.S)
 
 STALE = [
+    "two-boot",
+    "guest-probe-owed",
+    "per-app icons do not exist",
+    "pr #289",
+    "pr #290",
     "not in prototype",
     "not added yet",
     "no installer",
@@ -150,14 +154,24 @@ def current_surfaces(root, problems=None):
         surfaces.append((rel + " [current-state block]",
                          "\n".join(blocks) if blocks else None))
     for rel in ("packaging/distro/README.md",
-                "packaging/distro/PERSISTENCE.md"):
+                "packaging/distro/PERSISTENCE.md",
+                "packaging/distro/fixtures/README.md"):
         surfaces.append((rel, read(root, rel, problems)))
-    build = read(root, "packaging/distro/build-iso.sh", problems)
-    header = None
-    if build is not None:
-        header = "\n".join(l for l in build.splitlines()
-                           if l.startswith("#"))
-    surfaces.append(("packaging/distro/build-iso.sh [header]", header))
+    # Script headers are current-state prose too: harness usage,
+    # ack values and marker contracts live there and drifted
+    # before (stale ack value, stale PR numbers, two-boot).
+    for rel in ("packaging/distro/build-iso.sh",
+                "packaging/distro/qemu-install-test.sh",
+                "packaging/distro/qemu-persistence-test.sh",
+                "packaging/distro/qemu-powerloss-test.sh",
+                "packaging/distro/live-build/config/includes.chroot"
+                "/usr/local/bin/crabby-persistence-setup"):
+        text = read(root, rel, problems)
+        header = None
+        if text is not None:
+            header = "\n".join(l for l in text.splitlines()
+                               if l.startswith("#"))
+        surfaces.append((rel + " [header]", header))
     return surfaces
 
 
@@ -177,7 +191,7 @@ def check(root):
     installer_tests = 0
     src = root / "crates/crabby-installer/src"
     if src.is_dir():
-        for rs in sorted(src.glob("*.rs")):
+        for rs in sorted(src.rglob("*.rs")):
             text = read(root, rs.relative_to(root).as_posix(), problems)
             installer_tests += (text or "").count("#[test]")
 
@@ -186,7 +200,7 @@ def check(root):
         if text is None:
             fail(f"{name}: missing file or current-state block")
             continue
-        for claim in re.findall(r"(\d+) binaries", text):
+        for claim in re.findall(r"(?<![0-9])([0-9]{1,9}) binaries(?![0-9])", text):
             if int(claim) != binaries:
                 fail(f"{name}: claims {claim} binaries, "
                      f"catalog has {binaries}")
@@ -205,13 +219,20 @@ def check(root):
     # Installer test count claim (whole doc: its Tests section
     # is current-state prose even outside the block).
     installer_doc = read(root, "docs/DISTRO_INSTALLER.md", problems) or ""
-    claims = re.findall(r"cargo test -p crabby-installer` — (\d+) tests",
-                        installer_doc)
+    claims = re.findall(
+        r"cargo test -p crabby-installer` — (?<![0-9])([0-9]{1,9}) (?:tests|`#\[test\]` in `src/`)",
+        installer_doc)
     if not claims:
         fail("docs/DISTRO_INSTALLER.md: no installer test-count claim")
-    elif int(claims[0]) != installer_tests:
-        fail(f"docs/DISTRO_INSTALLER.md: claims {claims[0]} installer "
-             f"tests, source has {installer_tests} #[test]")
+    # Every claim, not just the first: a stacked second claim
+    # (union-merge artifact) stale-passes if only claims[0]
+    # is compared. Digit caps keep a several-thousand-digit
+    # claim from tripping int()'s conversion limit as a
+    # traceback instead of a listed drift.
+    for claim in claims:
+        if int(claim) != installer_tests:
+            fail(f"docs/DISTRO_INSTALLER.md: claims {claim} installer "
+                 f"tests, source has {installer_tests} #[test]")
 
     for rel, needles in REQUIRED:
         text = read(root, rel, problems)
@@ -277,18 +298,20 @@ def check(root):
 
     packages = read(root, "packaging/distro/live-build/config/"
                           "package-lists/crabby.list.chroot", problems) or ""
-    pkg_lines = {l.strip() for l in packages.splitlines()
-                 if l.strip() and not l.startswith("#")}
+    pkg_lines = {l.split("#", 1)[0].strip() for l in packages.splitlines()
+                 if l.split("#", 1)[0].strip()}
     if "live-boot" not in pkg_lines:
         fail("package list lost live-boot (persistence mechanism)")
     for banned in ("xterm", "firefox", "firefox-esr"):
-        if banned in pkg_lines:
+        if any(p == banned or p.startswith(banned + "/")
+               or p.startswith(banned + ":") or p.startswith(banned + "=")
+               for p in pkg_lines):
             fail(f"package list ships {banned} (docs say it does not)")
 
     build = read(root, "packaging/distro/build-iso.sh", problems) or ""
-    bootappend = re.search(r'--bootappend-live "([^"]*)"', build)
-    if bootappend and ("persistence" in bootappend.group(1)
-                       or "crabby.smoke" in bootappend.group(1)):
+    bootappends = re.findall(r"--bootappend-live\s+\"([^\"]*)\"", build) + \
+        re.findall(r"--bootappend-live\s+'([^']*)'", build)
+    if any("persistence" in b or "crabby.smoke" in b for b in bootappends):
         fail("default bootappend carries persistence/smoke "
              "(docs promise opt-in only)")
 
@@ -303,6 +326,11 @@ SELF_TEST_FILES = [
     "packaging/distro/PERSISTENCE.md",
     "packaging/distro/build-iso.sh",
     "packaging/distro/qemu-persistence-test.sh",
+    "packaging/distro/qemu-install-test.sh",
+    "packaging/distro/qemu-powerloss-test.sh",
+    "packaging/distro/fixtures/README.md",
+    "packaging/distro/live-build/config/includes.chroot"
+    "/usr/local/bin/crabby-persistence-setup",
     "packaging/distro/check-persistence.py",
     "packaging/distro/fixtures/persistence/persistence.conf",
     "packaging/distro/fixtures/boot-menu/grub.cfg",
@@ -319,14 +347,34 @@ SELF_TEST_FILES = [
 def self_test(root):
     with tempfile.TemporaryDirectory() as tmp:
         tree = pathlib.Path(tmp)
+        # Bounded reads, never copyfile: a fifo/huge surface in
+        # the checked tree hung or filled the temp tree before
+        # check() ever got to refuse it.
         for rel in SELF_TEST_FILES:
             dest = tree / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(root / rel, dest)
+            problems = []
+            text = read(root, rel, problems)
+            assert text is not None, \
+                f"self-test surface unreadable: {problems or rel}"
+            dest.write_text(text)
         src = tree / "crates/crabby-installer/src"
         src.mkdir(parents=True)
-        for rs in (root / "crates/crabby-installer/src").glob("*.rs"):
-            shutil.copyfile(rs, src / rs.name)
+        rs_files = []
+        for rs in (root / "crates/crabby-installer/src").rglob("*.rs"):
+            rs_files.append(rs)
+            assert len(rs_files) <= 10000, \
+                "self-test installer src has too many .rs files"
+        for rs in rs_files:
+            rel = rs.relative_to(root).as_posix()
+            dest = src / rs.relative_to(
+                root / "crates/crabby-installer/src")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            problems = []
+            text = read(root, rel, problems)
+            assert text is not None, \
+                f"self-test source unreadable: {problems or rel}"
+            dest.write_text(text)
 
         clean = check(tree)
         assert not clean, f"self-test clean tree drifted: {clean}"
@@ -379,7 +427,7 @@ def main():
     while i < len(args):
         arg = args[i]
         if arg == "--root":
-            if seen_root or i + 1 >= len(args) \
+            if seen_root or i + 1 >= len(args) or not args[i + 1] \
                     or args[i + 1].startswith("--"):
                 print("usage: check-doc-drift.py [--root DIR] "
                       "[--self-test]", file=sys.stderr)
@@ -401,7 +449,14 @@ def main():
                   "[--self-test]", file=sys.stderr)
             return 2
     if self_test_flag:
-        return self_test(root)
+        # Clean failure, never a traceback: a drifted tree (e.g.
+        # the installer test count, owned elsewhere) is a listed
+        # FAIL with rc1, not an assert crash.
+        try:
+            return self_test(root)
+        except (AssertionError, OSError) as exc:
+            print(f"FAIL: doc-drift self-test: {exc}")
+            return 1
     problems = check(root)
     for problem in problems:
         print(f"FAIL: doc drift: {problem}")

@@ -272,6 +272,7 @@ enum Dialog {
     Attachments,
     Properties,
     Organize,
+    MergeSplit,
 }
 
 /// Sidebar Document-tools actions (backend features that have
@@ -282,6 +283,7 @@ enum ToolAction {
     Files,
     Properties,
     Organize,
+    MergeSplit,
     ExportText,
     ExportNotes,
     Rotate,
@@ -366,6 +368,10 @@ struct App {
     print: PrintSettings,
     print_range_text: String,
     note_draft: String,
+    /// Merge/Split dialog fields: split ranges text and the
+    /// other PDF path to append after this document.
+    merge_ranges: String,
+    merge_other_path: String,
     hover: Point,
     status: String,
     /// Modal password prompt, when a protected PDF is waiting
@@ -471,6 +477,8 @@ impl App {
             print: PrintSettings::default(),
             print_range_text: String::new(),
             note_draft: String::new(),
+            merge_ranges: "1".into(),
+            merge_other_path: String::new(),
             hover: Point::new(-100.0, -100.0),
             status: String::new(),
             prompt: None,
@@ -979,6 +987,117 @@ impl App {
             ),
             Err(e) => format!("Notes export failed: {e}"),
         };
+    }
+
+    /// Bytes of the open document from disk. The generated
+    /// sample has no file, so merge/split honestly refuse it
+    /// instead of inventing a source.
+    fn current_pdf_bytes(&self) -> Result<Vec<u8>, String> {
+        let Some(path) = &self.doc.path else {
+            return Err(
+                "Open a PDF file first: the sample document has no file to merge or split.".into(),
+            );
+        };
+        if self.doc.encryption.is_some() {
+            return Err(
+                "This PDF is encrypted; merge/split of the encrypted original is refused.".into(),
+            );
+        }
+        // Same bounded regular-file read as open: the path may
+        // have been swapped for a FIFO/device/oversize file
+        // since the document was opened.
+        read_file_capped(path, MAX_PDF_BYTES)
+            .map_err(|e| format!("reading {}: {e}", path.display()))
+    }
+
+    fn write_new_pdf(&self, suffix: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        // No-clobber by construction (hard-link into place,
+        // suffix retry): an exists()-then-create check races,
+        // treats a dangling symlink as absent and then fails
+        // instead of trying the next name, and a plain
+        // create+write leaves a truncated file behind on
+        // error that later runs refuse to overwrite.
+        for n in 0..1000 {
+            let out = if n == 0 {
+                self.export_path(suffix)
+            } else {
+                self.export_path(&format!("{}-{n}.pdf", suffix.trim_end_matches(".pdf")))
+            };
+            match atomic_write_new(&out, bytes) {
+                Ok(()) => return Ok(out),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", out.display())),
+            }
+        }
+        Err("no free output name (1000 suffixes taken)".into())
+    }
+
+    /// Merge/Split dialog: split by the ranges field, or every
+    /// page when `every` is set. Outputs are new files next to
+    /// the source; the source is never modified.
+    fn split_current(&mut self, every: bool) {
+        let result = (|| -> Result<String, String> {
+            let data = self.current_pdf_bytes()?;
+            let outcome = if every {
+                crabby_pdf::split_every_page(&data)
+            } else {
+                crabby_pdf::split_pdf(&data, self.merge_ranges.trim())
+            }
+            .map_err(|e| e.to_string())?;
+            let mut written = Vec::new();
+            for (i, bytes) in outcome.outputs.iter().enumerate() {
+                written.push(self.write_new_pdf(&format!("-split-{}.pdf", i + 1), bytes)?);
+            }
+            Ok(format!(
+                "Split into {} file(s): {}",
+                written.len(),
+                written
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })();
+        match result {
+            Ok(msg) => {
+                self.status = msg;
+                self.dialog = Dialog::None;
+            }
+            Err(e) => self.status = format!("Split failed: {e}"),
+        }
+    }
+
+    /// Merge/Split dialog: append the PDF named in the path
+    /// field after this document, into a new `-merged.pdf`.
+    fn merge_current(&mut self) {
+        let other = self.merge_other_path.trim().to_string();
+        let result = (|| -> Result<String, String> {
+            if other.is_empty() {
+                return Err("type the path of the PDF to append".into());
+            }
+            let mine = self.current_pdf_bytes()?;
+            let theirs = read_file_capped(std::path::Path::new(&other), MAX_PDF_BYTES)
+                .map_err(|e| format!("reading {other}: {e}"))?;
+            let outcome = crabby_pdf::merge_pdfs(&[&mine, &theirs]).map_err(|e| e.to_string())?;
+            let out = self.write_new_pdf("-merged.pdf", &outcome.bytes)?;
+            let mut msg = format!(
+                "Merged {} documents, {} pages -> {}",
+                outcome.documents,
+                outcome.pages,
+                out.display()
+            );
+            for warning in &outcome.warnings {
+                msg.push_str(&format!("; note: {warning}"));
+            }
+            Ok(msg)
+        })();
+        match result {
+            Ok(msg) => {
+                self.status = msg;
+                self.dialog = Dialog::None;
+            }
+            Err(e) => self.status = format!("Merge failed: {e}"),
+        }
     }
 
     /// Save one embedded file next to the PDF (or the
@@ -2412,7 +2531,7 @@ fn sidebar_tools(h: f32, app: &App) -> Vec<(Rect, ToolAction, String, bool, bool
     // (rect, action, label, enabled, active)
     let card_y = h - status_h() - 204.0;
     let bw = (SIDEBAR_W - 32.0) / 2.0;
-    let items: [(ToolAction, String, bool, bool); 9] = [
+    let items: [(ToolAction, String, bool, bool); 10] = [
         (
             ToolAction::Forms,
             if app.doc.has_form() {
@@ -2448,6 +2567,12 @@ fn sidebar_tools(h: f32, app: &App) -> Vec<(Rect, ToolAction, String, bool, bool
             crabby_pdf::tr_chrome(app.locale, "organize").into(),
             app.doc.page_count() > 0,
             app.dialog == Dialog::Organize,
+        ),
+        (
+            ToolAction::MergeSplit,
+            "Merge/Split".into(),
+            app.doc.page_count() > 0,
+            app.dialog == Dialog::MergeSplit,
         ),
         (
             ToolAction::ExportText,
@@ -2610,6 +2735,7 @@ fn tool_action_id(action: ToolAction) -> &'static str {
         ToolAction::Files => "tool:files",
         ToolAction::Properties => "tool:properties",
         ToolAction::Organize => "tool:organize",
+        ToolAction::MergeSplit => "tool:merge-split",
         ToolAction::ExportText => "tool:export-text",
         ToolAction::ExportNotes => "tool:export-notes",
         ToolAction::Rotate => "tool:rotate",
@@ -2895,6 +3021,28 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
             let _ = rect;
             return;
         }
+        Dialog::MergeSplit => {
+            let (ranges, other) = merge_split_fields(w, h);
+            app.hits.push_semantic(
+                ranges,
+                "merge:ranges",
+                HitMeta::button(format!("Split ranges: {}", app.merge_ranges))
+                    .group("Merge or split")
+                    .role(ui::Role::TextField),
+            );
+            app.hits.push_semantic(
+                other,
+                "merge:other",
+                HitMeta::button(format!("PDF to append: {}", app.merge_other_path))
+                    .group("Merge or split")
+                    .role(ui::Role::TextField),
+            );
+            for (id, label, brow) in merge_split_buttons(w, h) {
+                app.hits
+                    .push_semantic(brow, id, HitMeta::button(label).group("Merge or split"));
+            }
+            return;
+        }
         Dialog::Properties => {
             let rect = properties_dialog_rect(w, h);
             app.hits.push_semantic(
@@ -3053,6 +3201,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
             ToolAction::Files => format!("Embedded files, {}", label),
             ToolAction::Rotate => format!("Rotate view, currently {} degrees", app.view.rotation),
             ToolAction::Organize => "Organize pages".into(),
+            ToolAction::MergeSplit => "Merge or split PDF".into(),
             _ => label,
         };
         app.hits.push_semantic(
@@ -3170,6 +3319,7 @@ fn modal_first_id(app: &App) -> Option<String> {
         }
         Dialog::Properties => Some("properties:close".into()),
         Dialog::Organize => Some(format!("organize:row:{}", app.organize_selected)),
+        Dialog::MergeSplit => Some("merge:ranges".into()),
         Dialog::None => None,
     }
 }
@@ -3180,6 +3330,7 @@ fn handle_tool_action(app: &mut App, action: ToolAction) {
         ToolAction::Files => app.dialog = Dialog::Attachments,
         ToolAction::Properties => app.dialog = Dialog::Properties,
         ToolAction::Organize => app.open_organize(),
+        ToolAction::MergeSplit => app.dialog = Dialog::MergeSplit,
         ToolAction::ExportText => app.export_text(),
         ToolAction::ExportNotes => app.export_notes(),
         ToolAction::Rotate => {
@@ -3233,9 +3384,12 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
             app.status.clear();
             app.open_document(Document::sample());
         }
-        "recent:close" | "forms:close" | "files:close" | "properties:close" | "organize:close" => {
-            app.dialog = Dialog::None
-        }
+        "merge:ranges" | "merge:other" => {}
+        "merge:split" => app.split_current(false),
+        "merge:split-every" => app.split_current(true),
+        "merge:append" => app.merge_current(),
+        "recent:close" | "forms:close" | "files:close" | "properties:close" | "organize:close"
+        | "merge:close" => app.dialog = Dialog::None,
         "search:case" => {
             app.search_options.case_sensitive = !app.search_options.case_sensitive;
             app.run_search();
@@ -3279,6 +3433,7 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
                 ToolAction::Files,
                 ToolAction::Properties,
                 ToolAction::Organize,
+                ToolAction::MergeSplit,
                 ToolAction::ExportText,
                 ToolAction::ExportNotes,
                 ToolAction::Rotate,
@@ -3443,6 +3598,8 @@ fn poll_a11y_commands(app: &mut App, w: f32, h: f32) -> bool {
                     app.run_search();
                 }
                 "note-field" => app.note_draft = text,
+                "merge:ranges" => app.merge_ranges = text.chars().take(256).collect(),
+                "merge:other" => app.merge_other_path = text.chars().take(1024).collect(),
                 "password-field" => {
                     if let Some(prompt) = &mut app.prompt {
                         while !prompt.is_empty() {
@@ -3700,6 +3857,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Dialog::Attachments => draw_attachments_dialog(app, text, &mut p, w, h),
         Dialog::Properties => draw_properties_dialog(app, text, &mut p, w, h),
         Dialog::Organize => draw_organize_dialog(app, text, &mut p, w, h),
+        Dialog::MergeSplit => draw_merge_split_dialog(app, text, &mut p, w, h),
         Dialog::None => {}
     }
     if app.prompt.is_some() {
@@ -5582,6 +5740,108 @@ fn draw_properties_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f3
     );
 }
 
+// ---------- merge/split dialog ----------
+
+fn merge_split_dialog_rect(w: f32, h: f32) -> Rect {
+    Rect::new(
+        (w - 560.0) / 2.0,
+        ((h - 380.0) / 2.0).max(12.0),
+        560.0,
+        380.0_f32.min(h - 24.0),
+    )
+}
+
+/// (ranges field, other-path field) rects.
+fn merge_split_fields(w: f32, h: f32) -> (Rect, Rect) {
+    let rect = merge_split_dialog_rect(w, h);
+    (
+        Rect::new(rect.x() + 22.0, rect.y() + 92.0, rect.width() - 44.0, 36.0),
+        Rect::new(rect.x() + 22.0, rect.y() + 196.0, rect.width() - 44.0, 36.0),
+    )
+}
+
+fn merge_split_buttons(w: f32, h: f32) -> Vec<(&'static str, &'static str, Rect)> {
+    let rect = merge_split_dialog_rect(w, h);
+    let y = rect.bottom() - 52.0;
+    vec![
+        (
+            "merge:split",
+            "Split ranges",
+            Rect::new(rect.x() + 22.0, y, 116.0, 36.0),
+        ),
+        (
+            "merge:split-every",
+            "Split every page",
+            Rect::new(rect.x() + 146.0, y, 140.0, 36.0),
+        ),
+        (
+            "merge:append",
+            "Merge append",
+            Rect::new(rect.x() + 294.0, y, 116.0, 36.0),
+        ),
+        (
+            "merge:close",
+            "Close",
+            Rect::new(rect.right() - 118.0, y, 96.0, 36.0),
+        ),
+    ]
+}
+
+/// Merge/Split dialog (merge.rs in the window, not only the
+/// CLI): split this document by page ranges or every page,
+/// or append another PDF after it. Outputs are new files
+/// next to the source and never overwrite; failures land in
+/// the status line with the dialog left open.
+fn draw_merge_split_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme.clone();
+    let frame = merge_split_dialog_rect(w, h);
+    let rect = dialog_frame(
+        app,
+        text,
+        p,
+        w,
+        h,
+        frame.width(),
+        frame.height(),
+        "Merge / Split",
+    );
+    let x = rect.x() + 22.0;
+    text.draw(
+        p,
+        "Split this document by page ranges (for example 1-3, 5):",
+        x,
+        rect.y() + 82.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        "Or append another PDF after this one (full path):",
+        x,
+        rect.y() + 186.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        "Outputs are new files next to this PDF; nothing is overwritten.",
+        x,
+        rect.y() + 262.0,
+        12.5,
+        t.text_muted,
+    );
+    let (ranges, other) = merge_split_fields(w, h);
+    for (field, value) in [(ranges, &app.merge_ranges), (other, &app.merge_other_path)] {
+        p.rounded_rect(field, 6.0, t.surface);
+        p.border(field, 6.0, 1.0, t.border);
+        let shown = text.fit(&format!("{value}|"), 13.0, field.width() - 16.0);
+        text.draw(p, &shown, field.x() + 8.0, field.y() + 23.0, 13.0, t.text);
+    }
+    for (_id, label, brow) in merge_split_buttons(w, h) {
+        button(p, text, &t, brow, label, true, false, app.hover);
+    }
+}
+
 // ---------- page organizer dialog (Leap-3) ----------
 
 fn organize_dialog_rect(w: f32, h: f32) -> Rect {
@@ -6007,6 +6267,15 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             organize_dialog_click(app, pt, w, h);
             return;
         }
+        Dialog::MergeSplit => {
+            for (id, _label, brow) in merge_split_buttons(w, h) {
+                if brow.contains(pt) {
+                    activate_id(app, id, w, h);
+                    break;
+                }
+            }
+            return;
+        }
         Dialog::None => {}
     }
 
@@ -6055,6 +6324,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 ToolAction::Files => app.dialog = Dialog::Attachments,
                 ToolAction::Properties => app.dialog = Dialog::Properties,
                 ToolAction::Organize => app.open_organize(),
+                ToolAction::MergeSplit => app.dialog = Dialog::MergeSplit,
                 ToolAction::ExportText => app.export_text(),
                 ToolAction::ExportNotes => app.export_notes(),
                 ToolAction::Rotate => {
@@ -6527,38 +6797,136 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
 }
 
 // ---------- main ----------
+const USAGE: &str = "Crabby PDF - reader and editor-lite on the Crabby engine\n\
+     Usage: crabby-pdf [file.pdf] [--theme light|dark|glass] [--locale en|fr|de|es]\n\
+     crabby-pdf --merge <out.pdf> <in1.pdf> <in2.pdf> [...]\n\
+     crabby-pdf --split <in.pdf> <1-3,5> <out-prefix>\n\
+     crabby-pdf --split-every <in.pdf> <out-prefix>";
+
+/// Strict GUI argument parsing. Unknown flags, missing or
+/// invalid option values, and a second positional file are
+/// errors (exit 2 with usage), never silently ignored in
+/// favour of defaults or the last file named: a mistyped
+/// invocation must not open a different document than the
+/// one asked for. `--` ends option parsing so a file whose
+/// name starts with `-` can be opened. Arguments are
+/// `OsString`s: `env::args()` panics on a non-UTF-8 path.
 fn parse_args() -> (Option<PathBuf>, Theme) {
-    let mut file = None;
     let mut theme = match std::env::var("CRABBY_PDF_THEME").as_deref() {
         Ok("dark") => suite::theme_for(ThemeKind::Dark),
         Ok("glass") => suite::theme_for(ThemeKind::Glass),
         _ => suite::theme_for(ThemeKind::Light),
     };
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--help" | "-h" => {
-                println!(
-                    "Crabby PDF - reader and editor-lite on the Crabby engine\n\
-                     Usage: crabby-pdf [file.pdf] [--theme light|dark|glass] [--locale en|fr|de|es]\n                     crabby-pdf --merge <out.pdf> <in1.pdf> <in2.pdf> [...]\n                     crabby-pdf --split <in.pdf> <1-3,5> <out-prefix>\n                     crabby-pdf --split-every <in.pdf> <out-prefix>"
-                );
-                std::process::exit(0);
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    match parse_gui_args(&args) {
+        Ok(parsed) => {
+            if let Some(kind) = parsed.theme {
+                theme = suite::theme_for(kind);
             }
-            "--locale" => {
-                if let Some(v) = args.next() {
-                    std::env::set_var("CRABBY_PDF_LOCALE", v);
-                }
+            if let Some(locale) = parsed.locale {
+                std::env::set_var("CRABBY_PDF_LOCALE", locale);
             }
-            "--theme" => match args.next().as_deref() {
-                Some("dark") => theme = suite::theme_for(ThemeKind::Dark),
-                Some("glass") => theme = suite::theme_for(ThemeKind::Glass),
-                _ => theme = suite::theme_for(ThemeKind::Light),
-            },
-            other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
-            _ => {}
+            (parsed.file, theme)
+        }
+        Err(GuiArgsError::Help) => {
+            println!("{USAGE}");
+            std::process::exit(0);
+        }
+        Err(GuiArgsError::Bad(msg)) => {
+            eprintln!("crabby-pdf: {msg}\n{USAGE}");
+            std::process::exit(2);
         }
     }
-    (file, theme)
+}
+
+#[derive(Debug, PartialEq)]
+struct GuiArgs {
+    file: Option<PathBuf>,
+    theme: Option<ThemeKind>,
+    locale: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+enum GuiArgsError {
+    Help,
+    Bad(String),
+}
+
+fn parse_gui_args(args: &[std::ffi::OsString]) -> Result<GuiArgs, GuiArgsError> {
+    let mut out = GuiArgs {
+        file: None,
+        theme: None,
+        locale: None,
+    };
+    let mut positional_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if positional_only {
+            set_file(&mut out, arg)?;
+            continue;
+        }
+        match arg.to_str() {
+            Some("--") => positional_only = true,
+            Some("--help" | "-h") => return Err(GuiArgsError::Help),
+            Some("--theme") => {
+                if out.theme.is_some() {
+                    return Err(GuiArgsError::Bad("--theme given twice".into()));
+                }
+                let value = args
+                    .get(i)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| GuiArgsError::Bad("--theme needs a value".into()))?;
+                i += 1;
+                out.theme = Some(match value {
+                    "light" => ThemeKind::Light,
+                    "dark" => ThemeKind::Dark,
+                    "glass" => ThemeKind::Glass,
+                    other => {
+                        return Err(GuiArgsError::Bad(format!(
+                            "unknown --theme {other:?} (light|dark|glass)"
+                        )))
+                    }
+                });
+            }
+            Some("--locale") => {
+                if out.locale.is_some() {
+                    return Err(GuiArgsError::Bad("--locale given twice".into()));
+                }
+                let value = args
+                    .get(i)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| GuiArgsError::Bad("--locale needs a value".into()))?;
+                i += 1;
+                if !matches!(value, "en" | "fr" | "de" | "es") {
+                    return Err(GuiArgsError::Bad(format!(
+                        "unknown --locale {value:?} (en|fr|de|es)"
+                    )));
+                }
+                out.locale = Some(value.to_string());
+            }
+            Some(other) if other.starts_with('-') && other.len() > 1 => {
+                return Err(GuiArgsError::Bad(format!("unknown option {other:?}")));
+            }
+            _ => set_file(&mut out, arg)?,
+        }
+    }
+    Ok(out)
+}
+
+fn set_file(out: &mut GuiArgs, arg: &std::ffi::OsString) -> Result<(), GuiArgsError> {
+    if out.file.is_some() {
+        return Err(GuiArgsError::Bad(format!(
+            "more than one file given ({:?} after {:?})",
+            arg,
+            out.file
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new(""))
+        )));
+    }
+    out.file = Some(PathBuf::from(arg));
+    Ok(())
 }
 
 /// Headless merge/split (merge.rs):
@@ -6572,15 +6940,24 @@ fn merge_split_cli(args: &[String]) -> Option<i32> {
     if !matches!(mode, "--merge" | "--split" | "--split-every") {
         return None;
     }
+    // Atomic no-clobber write (0600, hard-link into place):
+    // a plain create+write leaves a truncated output behind
+    // on error, which then blocks every retry.
     let write_new = |path: &std::path::Path, bytes: &[u8]| -> Result<(), String> {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| format!("{}: {e} (refusing to overwrite)", path.display()))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("{}: {e}", path.display()))
+        atomic_write_new(path, bytes).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("{}: already exists (refusing to overwrite)", path.display())
+            } else {
+                format!("{}: {e}", path.display())
+            }
+        })
+    };
+    // Bounded regular-file read: a FIFO/device input must
+    // refuse, not block or stream forever, and an oversize
+    // input must refuse before it is read whole.
+    let read_input = |input: &str| -> Result<Vec<u8>, String> {
+        read_file_capped(std::path::Path::new(input), MAX_PDF_BYTES)
+            .map_err(|e| format!("reading {input}: {e}"))
     };
     let result: Result<String, String> = (|| match mode {
         "--merge" => {
@@ -6589,9 +6966,17 @@ fn merge_split_cli(args: &[String]) -> Option<i32> {
             if inputs.len() < 2 {
                 return Err("--merge needs at least two input PDFs".into());
             }
+            // Cap before reading: merge_pdfs enforces the same
+            // limit, but only after every input was read whole.
+            if inputs.len() > crabby_pdf::MAX_MERGE_DOCUMENTS {
+                return Err(format!(
+                    "--merge takes at most {} input PDFs",
+                    crabby_pdf::MAX_MERGE_DOCUMENTS
+                ));
+            }
             let mut docs: Vec<Vec<u8>> = Vec::new();
             for input in inputs {
-                docs.push(std::fs::read(input).map_err(|e| format!("reading {input}: {e}"))?);
+                docs.push(read_input(input)?);
             }
             let refs: Vec<&[u8]> = docs.iter().map(|d| d.as_slice()).collect();
             let outcome = crabby_pdf::merge_pdfs(&refs).map_err(|e| e.to_string())?;
@@ -6609,8 +6994,11 @@ fn merge_split_cli(args: &[String]) -> Option<i32> {
             let input = args
                 .get(1)
                 .ok_or("usage: --split <in.pdf> <ranges> <prefix>")?;
-            let data = std::fs::read(input).map_err(|e| format!("reading {input}: {e}"))?;
+            let data = read_input(input)?;
             let (outcome, prefix) = if mode == "--split-every" {
+                if args.len() != 3 {
+                    return Err("usage: --split-every <in.pdf> <prefix>".into());
+                }
                 let prefix = args
                     .get(2)
                     .ok_or("usage: --split-every <in.pdf> <prefix>")?;
@@ -6619,6 +7007,9 @@ fn merge_split_cli(args: &[String]) -> Option<i32> {
                     prefix,
                 )
             } else {
+                if args.len() != 4 {
+                    return Err("usage: --split <in.pdf> <ranges> <prefix>".into());
+                }
                 let ranges = args
                     .get(2)
                     .ok_or("usage: --split <in.pdf> <ranges> <prefix>")?;
@@ -6630,6 +7021,16 @@ fn merge_split_cli(args: &[String]) -> Option<i32> {
                     prefix,
                 )
             };
+            // Preflight every destination before writing any:
+            // discovering an existing output halfway leaves a
+            // partial split that looks like a complete one.
+            // (atomic_write_new still guards the race.)
+            for i in 0..outcome.outputs.len() {
+                let path = format!("{prefix}-{}.pdf", i + 1);
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    return Err(format!("{path}: already exists (refusing to overwrite)"));
+                }
+            }
             for (i, bytes) in outcome.outputs.iter().enumerate() {
                 let path = format!("{prefix}-{}.pdf", i + 1);
                 write_new(std::path::Path::new(&path), bytes)?;
@@ -7089,6 +7490,16 @@ fn main() {
                         Dialog::Note(_) if field_focused("note-field") => {
                             app.note_draft.push_str(&s)
                         }
+                        Dialog::MergeSplit if field_focused("merge:ranges") => {
+                            for ch in s.chars() {
+                                if ch.is_ascii_digit() || matches!(ch, '-' | ',' | ' ') {
+                                    app.merge_ranges.push(ch);
+                                }
+                            }
+                        }
+                        Dialog::MergeSplit if field_focused("merge:other") => {
+                            app.merge_other_path.push_str(&s)
+                        }
                         Dialog::Print if field_focused("print:pages") => {
                             if matches!(app.print.range, PageRange::Custom(_)) {
                                 for ch in s.chars() {
@@ -7287,6 +7698,26 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
                 Key::Backspace => {
                     if app.a11y.focused_id().is_none() || focused_is(app, "note-field") {
                         app.note_draft.pop();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        Dialog::MergeSplit => {
+            match key {
+                Key::Escape => app.dialog = Dialog::None,
+                Key::Tab => {
+                    a11y_nav(app, key, shift, w, h);
+                }
+                Key::Enter | Key::Space => {
+                    activate_focused(app, w, h);
+                }
+                Key::Backspace => {
+                    if focused_is(app, "merge:other") {
+                        app.merge_other_path.pop();
+                    } else if app.a11y.focused_id().is_none() || focused_is(app, "merge:ranges") {
+                        app.merge_ranges.pop();
                     }
                 }
                 _ => {}
@@ -9075,6 +9506,125 @@ mod gui_wiring_tests {
         assert_eq!(app.view.zoom, ZoomMode::Custom(1.5));
         assert_eq!(app.view.rotation, 90);
         assert!(matches!(app.tab, SidebarTab::Notes));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_split_dialog_writes_new_files_never_overwrites() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-mergesplit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("doc.pdf");
+        std::fs::write(&pdf, crabby_pdf::sample::sample_pdf()).unwrap();
+        let other = dir.join("other.pdf");
+        std::fs::write(&other, crabby_pdf::sample::sample_pdf()).unwrap();
+        let mut app = app();
+        app.open_path(pdf.clone());
+        let pages = app.doc.page_count();
+        assert!(pages >= 2, "sample pages {pages}");
+        // Tool button opens the dialog; fields/buttons register.
+        handle_tool_action(&mut app, ToolAction::MergeSplit);
+        assert_eq!(app.dialog, Dialog::MergeSplit);
+        warm(&mut app);
+        assert_eq!(meta(&app, "merge:ranges").role, ui::Role::TextField);
+        assert!(meta(&app, "merge:split").label.contains("Split"));
+        // Split page 1 out through the activate path.
+        app.merge_ranges = "1".into();
+        activate_id(&mut app, "merge:split", 1280.0, 800.0);
+        assert_eq!(app.dialog, Dialog::None, "{}", app.status);
+        let split = dir.join("doc-split-1.pdf");
+        assert!(split.exists(), "{}", app.status);
+        let split_doc = Document::open_path(&split).unwrap();
+        assert_eq!(split_doc.page_count(), 1);
+        // Re-running never overwrites: a suffixed sibling appears.
+        app.dialog = Dialog::MergeSplit;
+        activate_id(&mut app, "merge:split", 1280.0, 800.0);
+        assert!(dir.join("doc-split-1-1.pdf").exists(), "{}", app.status);
+        // Merge appends the other document.
+        app.dialog = Dialog::MergeSplit;
+        app.merge_other_path = other.display().to_string();
+        activate_id(&mut app, "merge:append", 1280.0, 800.0);
+        assert_eq!(app.dialog, Dialog::None, "{}", app.status);
+        let merged = Document::open_path(&dir.join("doc-merged.pdf")).unwrap();
+        assert_eq!(merged.page_count(), pages * 2);
+        // Bad ranges fail honestly and keep the dialog open.
+        app.dialog = Dialog::MergeSplit;
+        app.merge_ranges = "999".into();
+        activate_id(&mut app, "merge:split", 1280.0, 800.0);
+        assert_eq!(app.dialog, Dialog::MergeSplit);
+        assert!(app.status.contains("Split failed"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gui_args_are_strict() {
+        let os = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let ok = parse_gui_args(&os(&["a.pdf", "--theme", "dark", "--locale", "fr"])).unwrap();
+        assert_eq!(ok.file.as_deref(), Some(std::path::Path::new("a.pdf")));
+        assert_eq!(ok.theme, Some(ThemeKind::Dark));
+        assert_eq!(ok.locale.as_deref(), Some("fr"));
+        // `--` lets a dash-named file open.
+        let ok = parse_gui_args(&os(&["--", "-odd.pdf"])).unwrap();
+        assert_eq!(ok.file.as_deref(), Some(std::path::Path::new("-odd.pdf")));
+        for bad in [
+            vec!["--bogus"],
+            vec!["a.pdf", "b.pdf"],
+            vec!["--theme"],
+            vec!["--theme", "neon"],
+            vec!["--theme", "dark", "--theme", "light"],
+            vec!["--locale", "xx"],
+            vec!["--locale"],
+        ] {
+            assert!(
+                matches!(parse_gui_args(&os(&bad)), Err(GuiArgsError::Bad(_))),
+                "accepted {bad:?}"
+            );
+        }
+        assert_eq!(parse_gui_args(&os(&["--help"])), Err(GuiArgsError::Help));
+    }
+
+    #[test]
+    fn merge_split_cli_strict_arity_and_no_partial_split() {
+        let dir = std::env::temp_dir().join(format!("crabby-pdf-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.pdf");
+        std::fs::write(&input, crabby_pdf::sample::sample_pdf()).unwrap();
+        let input = input.to_string_lossy().into_owned();
+        let prefix = dir.join("out").to_string_lossy().into_owned();
+        // Extra argument: refused, nothing written.
+        let args = vec![
+            "--split-every".into(),
+            input.clone(),
+            prefix.clone(),
+            "extra".into(),
+        ];
+        assert_eq!(merge_split_cli(&args), Some(1));
+        assert!(!dir.join("out-1.pdf").exists());
+        // Existing second output: preflight refuses before the
+        // first output is written (no partial split).
+        std::fs::write(dir.join("out-2.pdf"), b"planted").unwrap();
+        let args = vec!["--split-every".into(), input.clone(), prefix.clone()];
+        assert_eq!(merge_split_cli(&args), Some(1));
+        assert!(!dir.join("out-1.pdf").exists(), "partial split written");
+        assert_eq!(std::fs::read(dir.join("out-2.pdf")).unwrap(), b"planted");
+        // FIFO input refuses instead of blocking (unix).
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo.pdf");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let args = vec![
+                "--split-every".into(),
+                fifo.to_string_lossy().into_owned(),
+                dir.join("fifo-out").to_string_lossy().into_owned(),
+            ];
+            assert_eq!(merge_split_cli(&args), Some(1));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

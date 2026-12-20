@@ -3628,28 +3628,25 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                     original_occupied: occupied,
                 }
             };
-            app.trash_dlg = Some(crate::trash_ui::TrashDlg {
-                entries: vec![
-                    entry(
-                        "report.pdf",
-                        "/home/user/Documents/report.pdf",
-                        2_400_000,
-                        "2026-12-18T09:15:00",
-                        true,
-                    ),
-                    entry(
-                        "notes.txt.2",
-                        "/home/user/notes.txt",
-                        3_120,
-                        "2026-12-17T21:40:00",
-                        false,
-                    ),
-                ],
-                selected: 0,
-                scroll: 0,
-                confirm: None,
-                note: String::new(),
-            });
+            app.trash_dlg = Some(crate::trash_ui::TrashDlg::new(vec![
+                entry(
+                    "report.pdf",
+                    "/home/user/Documents/report.pdf",
+                    2_400_000,
+                    "2026-12-18T09:15:00",
+                    true,
+                ),
+                entry(
+                    "notes.txt.2",
+                    "/home/user/notes.txt",
+                    3_120,
+                    "2026-12-17T21:40:00",
+                    false,
+                ),
+            ]));
+            if let Some(dlg) = &mut app.trash_dlg {
+                dlg.checked.insert("report.pdf".to_string());
+            }
         }
         _ => return false,
     }

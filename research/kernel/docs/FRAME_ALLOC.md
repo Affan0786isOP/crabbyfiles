@@ -27,10 +27,20 @@ it has three structural limits:
 Classic binary buddy allocator over one naturally aligned
 power-of-two span of 4 KiB frames, orders 0..=18 (4 KiB..1 GiB):
 
-- **Metadata in caller storage.** 2 bits per tree node
-  (Free/Split/Allocated/Reserved) in a caller-provided `&mut [u64]`
-  (~4 bits per managed frame; 32 KiB for a 256 MiB span). No
-  allocation, no free lists written into the frames themselves, no
+- **Metadata in caller storage.** 2 state bits
+  (Free/Split/Allocated/Reserved) plus a 5-bit
+  largest-free-block-order summary per tree node, in a
+  caller-provided `&mut [u64]` (~14 bits per managed frame;
+  112 KiB for a 256 MiB span, 448 KiB at the 1 GiB maximum).
+  The summary guides `allocate`'s first-fit search straight
+  down one root-to-leaf path — O(MAX_ORDER) node visits on
+  any fragmentation pattern, where a left-first tree walk
+  visited O(tree nodes) when the only fitting block sat at
+  the far right of a fragmented tree (seeded test counts
+  visits; the seeded model also checks the returned block
+  against a brute-force first-fit expectation every step).
+  No allocation, no free lists written into the frames
+  themselves, no
   `unsafe` — the crate stays `#![forbid(unsafe_code)]` and every
   operation is host-testable arithmetic. Early boot is expected to
   pass a static BSS array.
@@ -61,13 +71,20 @@ power-of-two span of 4 KiB frames, orders 0..=18 (4 KiB..1 GiB):
   expose the difference between "plenty free" and "nothing large
   enough", which is the failure mode buddy allocators actually hit.
   A failed allocation does not split free blocks on its way down,
-  so probing for a large block is side-effect free.
+  so probing for a large block is side-effect free. Accounting,
+  `largest_free_order`, and allocation feasibility read per-order
+  free-block counts maintained on every state transition —
+  O(MAX_ORDER) per call, not a whole-tree walk — so polling them
+  or retrying a failing allocation cannot be made quadratic in
+  the tree size. `from_regions` likewise refuses region lists
+  past `MAX_MEMORY_REGIONS` (4096) instead of scanning
+  orders x regions unboundedly; merge the map first.
 
 ## Proven vs. not
 
 | Claim | State |
 |---|---|
-| Alloc/free/coalesce, alignment, fragmentation, reserve holes, checked frees, span selection, reclaim policy gating | **Host-tested**: 11 unit tests in `frame_alloc.rs`; `cargo test -p crabby-kernel-core` = 94 passed |
+| Alloc/free/coalesce, alignment, fragmentation, reserve holes, checked frees, span selection, reclaim policy gating | **Host-tested**: 14 unit tests in `frame_alloc.rs`; `cargo test -p crabby-kernel-core` = 181 passed (re-verified 2026-12-19; counts drift as core models land, so trust `cargo test` over these numbers) |
 | Compiles `no_std` as part of `crabby-kernel-core` | Yes, by construction (same crate, `forbid(unsafe_code)`, zero deps) |
 | Wired into the boot path | **No.** `crabby-boot-uefi` still uses the bump allocator. Nothing in this slice changes boot behaviour. |
 | QEMU/OVMF boot-tested | **No** — there is nothing new to boot yet. No bare-metal claim is made for this slice. |

@@ -51,8 +51,8 @@ use std::sync::{Arc, Mutex};
 pub type SharedClipboardHistory = Arc<Mutex<crabby_clipboard::History>>;
 
 use crate::bus::{
-    arg_str, arg_u64, classify, opt_bool, opt_str, opt_u64, schema, ActionDescriptor, BusError,
-    CallOutcome, SemanticApp, UndoToken,
+    arg_bool, arg_str, arg_u64, classify, opt_arr, opt_bool, opt_bool_opt, opt_f64, opt_i64,
+    opt_str, opt_u64, schema, ActionDescriptor, BusError, CallOutcome, SemanticApp, UndoToken,
 };
 use crate::json::Json;
 
@@ -169,6 +169,16 @@ fn no_undo(app: &str) -> BusError {
 fn arg_usize(args: &Json, key: &str) -> Result<usize, BusError> {
     Ok(arg_u64(args, key)? as usize)
 }
+
+/// Required pid argument. `as u32` would wrap 2^32+1 to
+/// pid 1, so an out-of-range pid is refused, never
+/// truncated onto a different process (kill/suspend/
+/// resume/priority all take this path, plan included).
+fn arg_pid(args: &Json) -> Result<u32, BusError> {
+    u32::try_from(arg_u64(args, "pid")?).map_err(|_| BusError::InvalidInput {
+        reason: "pid out of range".into(),
+    })
+}
 fn arg_i64(args: &Json, key: &str) -> Result<i64, BusError> {
     args.get(key)
         .and_then(Json::as_i64)
@@ -176,15 +186,15 @@ fn arg_i64(args: &Json, key: &str) -> Result<i64, BusError> {
             reason: format!("missing integer argument {key:?}"),
         })
 }
-fn opt_usize(args: &Json, key: &str) -> Option<usize> {
-    opt_u64(args, key).map(|n| n as usize)
+fn opt_usize(args: &Json, key: &str) -> Result<Option<usize>, BusError> {
+    Ok(opt_u64(args, key)?.map(|n| n as usize))
 }
 
 /// Optional finite number argument; a present non-number or
 /// non-finite value is an input error, never silently ignored.
 fn opt_f32(args: &Json, key: &str) -> Result<Option<f32>, BusError> {
     match args.get(key) {
-        None => Ok(None),
+        None | Some(Json::Null) => Ok(None),
         Some(v) => match v.as_f64() {
             Some(n) if n.is_finite() => Ok(Some(n as f32)),
             _ => Err(BusError::InvalidInput {
@@ -274,7 +284,7 @@ impl TerminalApp {
     }
 
     fn cwd(&self, args: &Json) -> Result<PathBuf, BusError> {
-        match opt_str(args, "cwd") {
+        match opt_str(args, "cwd")? {
             Some(cwd) => confine_existing(Path::new(cwd), &self.write_roots, "terminal cwd"),
             None => match self.write_roots.first() {
                 Some(root) => confine_existing(root, &self.write_roots, "terminal cwd"),
@@ -447,7 +457,7 @@ impl SemanticApp for TerminalApp {
                     .api
                     .read_output(
                         arg_usize(args, "index")?,
-                        opt_usize(args, "max_lines").unwrap_or(usize::MAX),
+                        opt_usize(args, "max_lines")?.unwrap_or(usize::MAX),
                         now,
                     )
                     .map_err(classify)?;
@@ -457,13 +467,13 @@ impl SemanticApp for TerminalApp {
                 )])))
             }
             "read_scrollback" => {
-                let offset = opt_usize(args, "offset").unwrap_or(0);
+                let offset = opt_usize(args, "offset")?.unwrap_or(0);
                 let (lines, total) = self
                     .api
                     .read_scrollback(
                         arg_usize(args, "index")?,
                         offset,
-                        opt_usize(args, "max_lines").unwrap_or(usize::MAX),
+                        opt_usize(args, "max_lines")?.unwrap_or(usize::MAX),
                         now,
                     )
                     .map_err(classify)?;
@@ -501,10 +511,8 @@ impl SemanticApp for TerminalApp {
             }
             "scroll_tab" => {
                 let index = arg_usize(args, "index")?;
-                let lines = args.get("lines").and_then(Json::as_i64).ok_or_else(|| {
-                    BusError::InvalidInput {
-                        reason: "missing integer argument \"lines\"".into(),
-                    }
+                let lines = opt_i64(args, "lines")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing integer argument \"lines\"".into(),
                 })? as isize;
                 self.api
                     .scroll_tab(index, lines, confirmed, now)
@@ -531,7 +539,7 @@ impl SemanticApp for TerminalApp {
                 ))
             }
             "open_tab" => {
-                let kind = match opt_str(args, "profile") {
+                let kind = match opt_str(args, "profile")? {
                     Some(p) => {
                         crabby_terminal::profiles::ProfileKind::parse(p).ok_or_else(|| {
                             BusError::InvalidInput {
@@ -583,7 +591,7 @@ impl SemanticApp for TerminalApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("activate_tab") => {
                 let index = arg_usize(&token.payload, "index")?;
                 self.api.activate_tab(index, true, now).map_err(classify)?;
@@ -591,11 +599,7 @@ impl SemanticApp for TerminalApp {
             }
             Some("scroll_tab") => {
                 let index = arg_usize(&token.payload, "index")?;
-                let lines = token
-                    .payload
-                    .get("lines")
-                    .and_then(Json::as_i64)
-                    .unwrap_or(0) as isize;
+                let lines = opt_i64(&token.payload, "lines")?.unwrap_or(0) as isize;
                 self.api
                     .scroll_tab(index, lines, true, now)
                     .map_err(classify)?;
@@ -688,6 +692,10 @@ impl SemanticApp for TaskManagerApp {
                 ("limit", "integer", false),
             ]))),
             "history_series" => Some(read(schema(&[("limit", "integer", false)]))),
+            "process_report" => Some(read(schema(&[
+                ("pid", "integer", true),
+                ("include_paths", "boolean", false),
+            ]))),
             "read_cmdline" => Some(sensitive_read(schema(&[("pid", "integer", true)]))),
             "refresh" => Some(control(schema(&[("dt_secs", "number", false)]))),
             "kill_process" => Some(destructive(schema(&[
@@ -713,6 +721,20 @@ impl SemanticApp for TaskManagerApp {
                 ("expected_name", "string", true),
                 ("nice", "integer", true),
             ]))),
+            // Swoop inspector: path-bearing fields stay behind
+            // the facade cmdline grant; the rest is process
+            // metadata, sensitive like read_cmdline.
+            "process_inspector" => Some(sensitive_read(schema(&[("pid", "integer", true)]))),
+            "set_efficiency_mode" => Some(destructive(schema(&[
+                ("pid", "integer", true),
+                ("expected_name", "string", true),
+                ("enable", "boolean", true),
+            ]))),
+            "set_affinity" => Some(destructive(schema(&[
+                ("pid", "integer", true),
+                ("expected_name", "string", true),
+                ("cpus", "array", true),
+            ]))),
             _ => None,
         })
     }
@@ -720,39 +742,69 @@ impl SemanticApp for TaskManagerApp {
         Ok(match action {
             "kill_process" => format!(
                 "Send {} to pid {} ({:?}); exact pid+name rechecked before signalling",
-                match opt_str(args, "signal").unwrap_or("term") {
+                match opt_str(args, "signal")?.unwrap_or("term") {
+                    "term" => "SIGTERM",
                     "kill" => "SIGKILL",
-                    _ => "SIGTERM",
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("signal must be term|kill, got {other:?}"),
+                        })
+                    }
                 },
-                arg_u64(args, "pid")?,
+                arg_pid(args)?,
                 arg_str(args, "expected_name")?
             ),
             "suspend_process" => format!(
                 "Suspend pid {} ({:?}) (SIGSTOP on Unix, NtSuspendProcess on Windows); exact pid+name rechecked, undo resumes it",
-                arg_u64(args, "pid")?,
+                arg_pid(args)?,
                 arg_str(args, "expected_name")?
             ),
             "resume_process" => format!(
                 "Resume pid {} ({:?}); exact pid+name rechecked before signalling",
-                arg_u64(args, "pid")?,
+                arg_pid(args)?,
                 arg_str(args, "expected_name")?
             ),
             "step_priority" => format!(
                 "Step pid {} ({:?}) priority {}; exact pid+name rechecked",
-                arg_u64(args, "pid")?,
+                arg_pid(args)?,
                 arg_str(args, "expected_name")?,
-                if opt_bool(args, "raise", true) { "up" } else { "down" }
+                if arg_bool(args, "raise")? { "up" } else { "down" }
             ),
             "set_priority" => format!(
                 "Set pid {} ({:?}) nice to {} (Windows: mapped to a priority class); exact pid+name rechecked, undo restores the previous nice where readable",
-                arg_u64(args, "pid")?,
+                arg_pid(args)?,
                 arg_str(args, "expected_name")?,
                 arg_i64(args, "nice")?
             ),
-            "read_cmdline" => format!("Read command line of pid {}", arg_u64(args, "pid")?),
+            "read_cmdline" => format!("Read command line of pid {}", arg_pid(args)?),
+            "process_report" => format!(
+                "Build {} diagnostic report for pid {} (read-only)",
+                if opt_bool(args, "include_paths", false)? {
+                    "unredacted (paths/cmdline; needs cmdline capability, audited)"
+                } else {
+                    "redacted"
+                },
+                arg_pid(args)?
+            ),
+            "process_inspector" => format!(
+                "Inspect pid {} in depth (paths/fd targets only with the cmdline capability)",
+                arg_pid(args)?
+            ),
+            "set_efficiency_mode" => format!(
+                "Turn efficiency mode {} for pid {} ({:?}); exact pid+name rechecked, undo restores the previous nice where readable",
+                if arg_bool(args, "enable")? { "on" } else { "off" },
+                arg_pid(args)?,
+                arg_str(args, "expected_name")?
+            ),
+            "set_affinity" => format!(
+                "Set pid {} ({:?}) CPU affinity to {:?}; exact pid+name rechecked, undo restores the previous mask where readable",
+                arg_pid(args)?,
+                arg_str(args, "expected_name")?,
+                args.get("cpus")
+            ),
             "health" => "Evaluate threshold health findings (read-only)".into(),
             "process_tree" => {
-                format!("Read subtree rollup for pid {}", arg_u64(args, "pid")?)
+                format!("Read subtree rollup for pid {}", arg_pid(args)?)
             }
             "resource_summary" => "Read network/disk rates and pressure (read-only)".into(),
             "usage_history" => {
@@ -804,7 +856,7 @@ impl SemanticApp for TaskManagerApp {
                 ])))
             }
             "list_processes" => {
-                let sort = match opt_str(args, "sort").unwrap_or("cpu") {
+                let sort = match opt_str(args, "sort")?.unwrap_or("cpu") {
                     "cpu" => SortKey::Cpu,
                     "memory" => SortKey::Memory,
                     "name" => SortKey::Name,
@@ -822,10 +874,10 @@ impl SemanticApp for TaskManagerApp {
                 let rows = self
                     .api
                     .list_processes(
-                        opt_str(args, "query"),
+                        opt_str(args, "query")?,
                         sort,
-                        opt_bool(args, "descending", true),
-                        opt_usize(args, "limit").unwrap_or(usize::MAX),
+                        opt_bool(args, "descending", true)?,
+                        opt_usize(args, "limit")?.unwrap_or(usize::MAX),
                         now,
                     )
                     .map_err(classify)?;
@@ -835,10 +887,7 @@ impl SemanticApp for TaskManagerApp {
                 )])))
             }
             "process_detail" => {
-                let p = self
-                    .api
-                    .process_detail(arg_u64(args, "pid")? as u32)
-                    .map_err(classify)?;
+                let p = self.api.process_detail(arg_pid(args)?).map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![(
                     "process",
                     process_json(&p),
@@ -948,12 +997,10 @@ impl SemanticApp for TaskManagerApp {
                 ])))
             }
             "process_tree" => {
-                let tree = self
-                    .api
-                    .process_tree(arg_u64(args, "pid")? as u32)
-                    .map_err(classify)?;
+                let tree = self.api.process_tree(arg_pid(args)?).map_err(classify)?;
                 let sub = &tree.subtree;
-                let opt_u64 = |v: Option<u64>| v.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null);
+                let opt_u64_json =
+                    |v: Option<u64>| v.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null);
                 Ok(CallOutcome::read(Json::obj(vec![
                     ("pid", Json::Num(sub.pid as f64)),
                     ("name", Json::s(&sub.name)),
@@ -962,8 +1009,8 @@ impl SemanticApp for TaskManagerApp {
                     ("rss_kb", Json::Num(sub.rss_kb as f64)),
                     ("threads", Json::Num(sub.threads as f64)),
                     ("swap_kb", Json::Num(sub.swap_kb as f64)),
-                    ("io_read_bytes", opt_u64(sub.io_read_bytes)),
-                    ("io_write_bytes", opt_u64(sub.io_write_bytes)),
+                    ("io_read_bytes", opt_u64_json(sub.io_read_bytes)),
+                    ("io_write_bytes", opt_u64_json(sub.io_write_bytes)),
                     (
                         "descendant_pids",
                         Json::Arr(
@@ -990,9 +1037,23 @@ impl SemanticApp for TaskManagerApp {
                     ),
                 ])))
             }
+            "process_report" => {
+                let report = self
+                    .api
+                    .process_report(arg_pid(args)?, opt_bool(args, "include_paths", false)?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("pid", Json::Num(report.pid as f64)),
+                    ("name", Json::s(&report.name)),
+                    ("redacted", Json::Bool(report.redacted)),
+                    ("truncated", Json::Bool(report.truncated)),
+                    ("findings", Json::Num(report.findings as f64)),
+                    ("report", Json::s(&report.text)),
+                ])))
+            }
             "resource_summary" => {
                 let r = self.api.resource_summary().map_err(classify)?;
-                let opt_f64 = |v: Option<f64>| v.map(Json::Num).unwrap_or(Json::Null);
+                let opt_f64_json = |v: Option<f64>| v.map(Json::Num).unwrap_or(Json::Null);
                 let opt_f32 = |v: Option<f32>| v.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null);
                 let opt_s =
                     |v: &Option<String>| v.as_ref().map(|s| Json::s(s)).unwrap_or(Json::Null);
@@ -1002,10 +1063,10 @@ impl SemanticApp for TaskManagerApp {
                     ("disk_source", Json::s(r.disk_source)),
                     ("net_reason", opt_s(&r.net_reason)),
                     ("disk_reason", opt_s(&r.disk_reason)),
-                    ("rx_bps", opt_f64(r.rx_bps)),
-                    ("tx_bps", opt_f64(r.tx_bps)),
-                    ("read_bps", opt_f64(r.read_bps)),
-                    ("write_bps", opt_f64(r.write_bps)),
+                    ("rx_bps", opt_f64_json(r.rx_bps)),
+                    ("tx_bps", opt_f64_json(r.tx_bps)),
+                    ("read_bps", opt_f64_json(r.read_bps)),
+                    ("write_bps", opt_f64_json(r.write_bps)),
                     ("interface_count", Json::Num(r.interface_count as f64)),
                     ("disk_count", Json::Num(r.disk_count as f64)),
                     ("cpu_pressure_pct", opt_f32(r.cpu_pressure_pct)),
@@ -1017,8 +1078,8 @@ impl SemanticApp for TaskManagerApp {
                 let h = self
                     .api
                     .usage_history(
-                        opt_str(args, "query"),
-                        opt_usize(args, "limit").unwrap_or(usize::MAX),
+                        opt_str(args, "query")?,
+                        opt_usize(args, "limit")?.unwrap_or(usize::MAX),
                     )
                     .map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![
@@ -1063,7 +1124,7 @@ impl SemanticApp for TaskManagerApp {
             "history_series" => {
                 let h = self
                     .api
-                    .history_series(opt_usize(args, "limit").unwrap_or(usize::MAX))
+                    .history_series(opt_usize(args, "limit")?.unwrap_or(usize::MAX))
                     .map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![
                     ("available", Json::Bool(h.available)),
@@ -1095,7 +1156,7 @@ impl SemanticApp for TaskManagerApp {
             "read_cmdline" => {
                 let cmdline = self
                     .api
-                    .read_cmdline(arg_u64(args, "pid")? as u32, now)
+                    .read_cmdline(arg_pid(args)?, now)
                     .map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![(
                     "cmdline",
@@ -1103,7 +1164,7 @@ impl SemanticApp for TaskManagerApp {
                 )])))
             }
             "refresh" => {
-                let dt = args.get("dt_secs").and_then(Json::as_f64).unwrap_or(1.0) as f32;
+                let dt = opt_f64(args, "dt_secs")?.unwrap_or(1.0) as f32;
                 let count = self.api.refresh(dt, confirmed, now).map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("process_count", Json::Num(count as f64))]),
@@ -1112,7 +1173,7 @@ impl SemanticApp for TaskManagerApp {
                 ))
             }
             "kill_process" => {
-                let signal = match opt_str(args, "signal").unwrap_or("term") {
+                let signal = match opt_str(args, "signal")?.unwrap_or("term") {
                     "term" => KillSignal::Term,
                     "kill" => KillSignal::Kill,
                     other => {
@@ -1121,7 +1182,7 @@ impl SemanticApp for TaskManagerApp {
                         })
                     }
                 };
-                let pid = arg_u64(args, "pid")? as u32;
+                let pid = arg_pid(args)?;
                 let msg = self
                     .api
                     .kill_process(pid, arg_str(args, "expected_name")?, signal, confirmed, now)
@@ -1136,7 +1197,7 @@ impl SemanticApp for TaskManagerApp {
                 ))
             }
             "suspend_process" => {
-                let pid = arg_u64(args, "pid")? as u32;
+                let pid = arg_pid(args)?;
                 let name = arg_str(args, "expected_name")?.to_string();
                 let msg = self
                     .api
@@ -1158,7 +1219,7 @@ impl SemanticApp for TaskManagerApp {
                 )
             }
             "set_priority" => {
-                let pid = arg_u64(args, "pid")? as u32;
+                let pid = arg_pid(args)?;
                 let name = arg_str(args, "expected_name")?.to_string();
                 let nice = arg_i64(args, "nice")?;
                 let nice = i32::try_from(nice).map_err(|_| BusError::InvalidInput {
@@ -1199,7 +1260,7 @@ impl SemanticApp for TaskManagerApp {
                 }
             }
             "resume_process" => {
-                let pid = arg_u64(args, "pid")? as u32;
+                let pid = arg_pid(args)?;
                 let name = arg_str(args, "expected_name")?.to_string();
                 let msg = self
                     .api
@@ -1215,9 +1276,9 @@ impl SemanticApp for TaskManagerApp {
                 ))
             }
             "step_priority" => {
-                let pid = arg_u64(args, "pid")? as u32;
+                let pid = arg_pid(args)?;
                 let name = arg_str(args, "expected_name")?.to_string();
-                let raise = opt_bool(args, "raise", true);
+                let raise = arg_bool(args, "raise")?;
                 let step = self
                     .api
                     .step_priority(pid, &name, raise, confirmed, now)
@@ -1244,13 +1305,236 @@ impl SemanticApp for TaskManagerApp {
                     None,
                 ))
             }
+            "process_inspector" => {
+                let s = self
+                    .api
+                    .process_inspector(arg_pid(args)?, now)
+                    .map_err(classify)?;
+                let opt_str_json =
+                    |v: &Option<String>| v.as_ref().map(Json::s).unwrap_or(Json::Null);
+                let opt_num_json =
+                    |v: &Option<u64>| v.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null);
+                let strs = |v: &[&'static str]| Json::Arr(v.iter().map(|x| Json::s(*x)).collect());
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("pid", Json::Num(s.pid as f64)),
+                    ("available", Json::Bool(s.available)),
+                    ("summary", Json::s(&s.summary)),
+                    ("notes", Json::Arr(s.notes.iter().map(Json::s).collect())),
+                    // Path-bearing fields are empty unless the
+                    // host enabled cmdline reads (facade-enforced).
+                    ("exe", opt_str_json(&s.exe)),
+                    ("cwd", opt_str_json(&s.cwd)),
+                    ("wait_channel", opt_str_json(&s.wait_channel)),
+                    ("cgroup", opt_str_json(&s.cgroup)),
+                    (
+                        "affinity",
+                        s.affinity
+                            .as_ref()
+                            .map(|cpus| {
+                                Json::Arr(cpus.iter().map(|c| Json::Num(*c as f64)).collect())
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "voluntary_ctx_switches",
+                        opt_num_json(&s.voluntary_ctx_switches),
+                    ),
+                    (
+                        "nonvoluntary_ctx_switches",
+                        opt_num_json(&s.nonvoluntary_ctx_switches),
+                    ),
+                    ("peak_rss_kb", opt_num_json(&s.peak_rss_kb)),
+                    ("pss_kb", opt_num_json(&s.pss_kb)),
+                    ("uss_kb", opt_num_json(&s.uss_kb)),
+                    ("shared_kb", opt_num_json(&s.shared_kb)),
+                    ("swap_kb", opt_num_json(&s.swap_kb)),
+                    ("blocked_signals", strs(&s.blocked_signals)),
+                    ("ignored_signals", strs(&s.ignored_signals)),
+                    ("caught_signals", strs(&s.caught_signals)),
+                    ("pending_signals", strs(&s.pending_signals)),
+                    (
+                        "threads",
+                        Json::Arr(
+                            s.threads
+                                .iter()
+                                .map(|(tid, name, state, cpu)| {
+                                    Json::obj(vec![
+                                        ("tid", Json::Num(*tid as f64)),
+                                        ("name", Json::s(name)),
+                                        ("state", Json::s(state.to_string())),
+                                        ("cpu_time_secs", Json::Num(*cpu)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("thread_total", Json::Num(s.thread_total as f64)),
+                    ("threads_truncated", Json::Bool(s.threads_truncated)),
+                    (
+                        "fd_kinds",
+                        Json::Arr(
+                            s.fd_kinds
+                                .iter()
+                                .map(|(kind, count)| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(*kind)),
+                                        ("count", Json::Num(*count as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "fds",
+                        Json::Arr(
+                            s.fds
+                                .iter()
+                                .map(|(fd, kind, target)| {
+                                    Json::obj(vec![
+                                        ("fd", Json::Num(*fd as f64)),
+                                        ("kind", Json::s(*kind)),
+                                        ("target", Json::s(target)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("fd_total", Json::Num(s.fd_total as f64)),
+                    ("fds_truncated", Json::Bool(s.fds_truncated)),
+                    (
+                        "limits",
+                        Json::Arr(
+                            s.limits
+                                .iter()
+                                .map(|(name, soft, hard, units)| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(name)),
+                                        ("soft", Json::s(soft)),
+                                        ("hard", Json::s(hard)),
+                                        ("units", Json::s(units)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])))
+            }
+            "set_efficiency_mode" => {
+                let pid = arg_pid(args)?;
+                let name = arg_str(args, "expected_name")?.to_string();
+                let enable = arg_bool(args, "enable")?;
+                let change = self
+                    .api
+                    .set_efficiency_mode(pid, &name, enable, confirmed, now)
+                    .map_err(classify)?;
+                let result = Json::obj(vec![
+                    ("pid", Json::Num(pid as f64)),
+                    ("enabled", Json::Bool(change.enabled)),
+                    (
+                        "previous_nice",
+                        change
+                            .previous_nice
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("message", Json::s(&change.message)),
+                ]);
+                match change.previous_nice {
+                    Some(previous) => undoable(
+                        result,
+                        format!("Restore pid {pid} ({name:?}) nice to {previous}"),
+                        Json::obj(vec![
+                            ("op", Json::s("set_priority")),
+                            ("pid", Json::Num(pid as f64)),
+                            ("expected_name", Json::s(name)),
+                            ("nice", Json::Num(previous as f64)),
+                        ]),
+                    ),
+                    None => undoable(
+                        result,
+                        format!(
+                            "Turn efficiency mode {} for pid {pid} ({name:?})",
+                            if enable { "off" } else { "on" }
+                        ),
+                        Json::obj(vec![
+                            ("op", Json::s("set_efficiency_mode")),
+                            ("pid", Json::Num(pid as f64)),
+                            ("expected_name", Json::s(name)),
+                            ("enable", Json::Bool(!enable)),
+                        ]),
+                    ),
+                }
+            }
+            "set_affinity" => {
+                let pid = arg_pid(args)?;
+                let name = arg_str(args, "expected_name")?.to_string();
+                let cpus: Vec<u32> = match args.get("cpus") {
+                    Some(Json::Arr(items)) => items
+                        .iter()
+                        .map(|i| {
+                            i.as_u64()
+                                .map(|n| n as u32)
+                                .ok_or_else(|| BusError::InvalidInput {
+                                    reason: "cpus must be an array of integers".into(),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason: "missing array argument \"cpus\"".into(),
+                        })
+                    }
+                };
+                let change = self
+                    .api
+                    .set_affinity(pid, &name, &cpus, confirmed, now)
+                    .map_err(classify)?;
+                let result = Json::obj(vec![
+                    ("pid", Json::Num(pid as f64)),
+                    (
+                        "cpus",
+                        Json::Arr(change.cpus.iter().map(|c| Json::Num(*c as f64)).collect()),
+                    ),
+                    (
+                        "previous_cpus",
+                        change
+                            .previous_cpus
+                            .as_ref()
+                            .map(|cpus| {
+                                Json::Arr(cpus.iter().map(|c| Json::Num(*c as f64)).collect())
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("message", Json::s(&change.message)),
+                ]);
+                match change.previous_cpus {
+                    Some(previous) => undoable(
+                        result,
+                        format!("Restore pid {pid} ({name:?}) affinity to CPUs {previous:?}"),
+                        Json::obj(vec![
+                            ("op", Json::s("set_affinity")),
+                            ("pid", Json::Num(pid as f64)),
+                            ("expected_name", Json::s(name)),
+                            (
+                                "cpus",
+                                Json::Arr(previous.iter().map(|c| Json::Num(*c as f64)).collect()),
+                            ),
+                        ]),
+                    ),
+                    None => Ok(CallOutcome::mutated(
+                        result,
+                        None,
+                        Some("previous affinity unreadable; no undo token".into()),
+                    )),
+                }
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("task_manager.{other}"),
             }),
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("resume_process") => {
                 let pid = arg_u64(&token.payload, "pid")? as u32;
                 let name = arg_str(&token.payload, "expected_name")?;
@@ -1274,6 +1558,49 @@ impl SemanticApp for TaskManagerApp {
                 Ok(Json::obj(vec![
                     ("pid", Json::Num(pid as f64)),
                     ("nice", Json::Num(change.nice as f64)),
+                    ("message", Json::s(&change.message)),
+                ]))
+            }
+            Some("set_efficiency_mode") => {
+                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let name = arg_str(&token.payload, "expected_name")?;
+                let enable = opt_bool_opt(&token.payload, "enable")?.unwrap_or(false);
+                let change = self
+                    .api
+                    .set_efficiency_mode(pid, name, enable, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("pid", Json::Num(pid as f64)),
+                    ("enabled", Json::Bool(change.enabled)),
+                    ("message", Json::s(&change.message)),
+                ]))
+            }
+            Some("set_affinity") => {
+                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let name = arg_str(&token.payload, "expected_name")?;
+                let cpus: Vec<u32> = match opt_arr(&token.payload, "cpus")? {
+                    Some(items) => items
+                        .iter()
+                        .map(|i| {
+                            i.as_u64()
+                                .map(|n| n as u32)
+                                .ok_or_else(|| BusError::InvalidInput {
+                                    reason: "cpus must be an array of integers".into(),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    None => Vec::new(),
+                };
+                let change = self
+                    .api
+                    .set_affinity(pid, name, &cpus, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("pid", Json::Num(pid as f64)),
+                    (
+                        "cpus",
+                        Json::Arr(change.cpus.iter().map(|c| Json::Num(*c as f64)).collect()),
+                    ),
                     ("message", Json::s(&change.message)),
                 ]))
             }
@@ -1480,7 +1807,7 @@ impl SemanticApp for TextEditorApp {
             "sort_lines" => format!(
                 "Sort all lines in editor tab {} {} (in memory, undoable)",
                 arg_usize(args, "tab")?,
-                if opt_bool(args, "descending", false) {
+                if opt_bool(args, "descending", false)? {
                     "descending"
                 } else {
                     "ascending"
@@ -1498,7 +1825,7 @@ impl SemanticApp for TextEditorApp {
             "close_tab" => format!(
                 "Close editor tab {} (discard_dirty={})",
                 arg_usize(args, "tab")?,
-                opt_bool(args, "discard_dirty", false)
+                opt_bool(args, "discard_dirty", false)?
             ),
             "health" => "Read editor health (counts/flags only)".into(),
             other => format!("text_editor.{other}"),
@@ -1596,10 +1923,10 @@ impl SemanticApp for TextEditorApp {
                 let matches = self
                     .api
                     .search(
-                        opt_usize(args, "tab"),
+                        opt_usize(args, "tab")?,
                         arg_str(args, "query")?,
-                        opt_bool(args, "case_sensitive", false),
-                        opt_bool(args, "whole_word", false),
+                        opt_bool(args, "case_sensitive", false)?,
+                        opt_bool(args, "whole_word", false)?,
                         now,
                     )
                     .map_err(classify)?;
@@ -1661,7 +1988,7 @@ impl SemanticApp for TextEditorApp {
                 self.api
                     .insert_text(
                         tab,
-                        opt_usize(args, "offset"),
+                        opt_usize(args, "offset")?,
                         arg_str(args, "text")?,
                         confirmed,
                         now,
@@ -1689,8 +2016,8 @@ impl SemanticApp for TextEditorApp {
                         tab,
                         arg_str(args, "query")?,
                         arg_str(args, "replacement")?,
-                        opt_bool(args, "case_sensitive", false),
-                        opt_bool(args, "whole_word", false),
+                        opt_bool(args, "case_sensitive", false)?,
+                        opt_bool(args, "whole_word", false)?,
                         confirmed,
                         now,
                     )
@@ -1775,7 +2102,7 @@ impl SemanticApp for TextEditorApp {
                 let tab = arg_usize(args, "tab")?;
                 let before = self.tab_state(tab);
                 self.api
-                    .close_tab(tab, opt_bool(args, "discard_dirty", false), confirmed, now)
+                    .close_tab(tab, opt_bool(args, "discard_dirty", false)?, confirmed, now)
                     .map_err(classify)?;
                 match before {
                     Some((_, false, Some(path))) => undoable(
@@ -1946,7 +2273,7 @@ impl SemanticApp for TextEditorApp {
                         tab,
                         arg_str(args, "pattern")?,
                         arg_str(args, "replacement")?,
-                        opt_bool(args, "case_sensitive", false),
+                        opt_bool(args, "case_sensitive", false)?,
                         confirmed,
                         now,
                     )
@@ -1982,7 +2309,7 @@ impl SemanticApp for TextEditorApp {
                 let tab = arg_usize(args, "tab")?;
                 let changed = self
                     .api
-                    .sort_lines(tab, opt_bool(args, "descending", false), confirmed, now)
+                    .sort_lines(tab, opt_bool(args, "descending", false)?, confirmed, now)
                     .map_err(classify)?;
                 if !changed {
                     return Ok(CallOutcome::mutated(
@@ -2150,8 +2477,8 @@ impl SemanticApp for TextEditorApp {
                     .sort_lines_mode(
                         tab,
                         arg_str(args, "mode")?,
-                        opt_bool(args, "descending", false),
-                        opt_bool(args, "unique", false),
+                        opt_bool(args, "descending", false)?,
+                        opt_bool(args, "unique", false)?,
                         confirmed,
                         now,
                     )
@@ -2292,7 +2619,7 @@ impl SemanticApp for TextEditorApp {
                     .patch_check_tab(
                         arg_usize(args, "tab")?,
                         patch_text,
-                        opt_u64(args, "file_index").unwrap_or(0) as usize,
+                        opt_u64(args, "file_index")?.unwrap_or(0) as usize,
                         now,
                     )
                     .map_err(classify)?;
@@ -2351,7 +2678,7 @@ impl SemanticApp for TextEditorApp {
                         arg_usize(args, "tab")?,
                         arg_usize(args, "start_line")?,
                         arg_usize(args, "count")?,
-                        opt_str(args, "mode").unwrap_or("all"),
+                        opt_str(args, "mode")?.unwrap_or("all"),
                         now,
                     )
                     .map_err(classify)?;
@@ -2481,7 +2808,7 @@ impl SemanticApp for TextEditorApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("close_tab") => {
                 let tab = arg_usize(&token.payload, "tab")?;
                 // Only close while clean: edits since the token
@@ -2505,7 +2832,7 @@ impl SemanticApp for TextEditorApp {
             }
             Some("editor_undo") | Some("editor_redo") => {
                 let tab = arg_usize(&token.payload, "tab")?;
-                if let Some(expected) = token.payload.get("expected_chars").and_then(Json::as_f64) {
+                if let Some(expected) = opt_f64(&token.payload, "expected_chars")? {
                     let current = self.tab_state(tab).map(|(chars, _, _)| chars);
                     if current != Some(expected as usize) {
                         return Err(BusError::Failed {
@@ -2515,8 +2842,7 @@ impl SemanticApp for TextEditorApp {
                         });
                     }
                 }
-                let done = if token.payload.get("op").and_then(Json::as_str) == Some("editor_undo")
-                {
+                let done = if opt_str(&token.payload, "op")? == Some("editor_undo") {
                     self.api.undo(tab, true, now)
                 } else {
                     self.api.redo(tab, true, now)
@@ -2525,11 +2851,7 @@ impl SemanticApp for TextEditorApp {
                 Ok(Json::obj(vec![("done", Json::Bool(done))]))
             }
             Some("open_path") => {
-                let raw = token
-                    .payload
-                    .get("path")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
+                let raw = opt_str(&token.payload, "path")?.unwrap_or("");
                 let path = confine_existing(Path::new(raw), &self.read_roots, "editor reopen")?;
                 let index = self.api.open_path(&path, true, now).map_err(classify)?;
                 Ok(Json::obj(vec![("index", Json::Num(index as f64))]))
@@ -2711,6 +3033,27 @@ impl SemanticApp for ImageViewerApp {
                 ("vignette", "number", false),
                 ("reset", "boolean", false),
             ]))),
+            // Swoop metadata strip: writes a new copy into
+            // crabby-export/ (never overwrites, original
+            // untouched); host-confirmation like edit_image.
+            "strip_metadata_copy" => Some(destructive(schema(&[
+                ("index", "integer", false),
+                ("strip_icc", "boolean", false),
+            ]))),
+            // Chunk-2 XMP embed: writes a new tagged copy into
+            // crabby-export/ (never overwrites, original
+            // untouched, existing XMP replaced in the copy);
+            // host-confirmation like strip_metadata_copy.
+            "write_metadata_copy" => Some(destructive(schema(&[
+                ("index", "integer", false),
+                ("title", "string", false),
+                ("description", "string", false),
+                ("creator", "string", false),
+                ("rights", "string", false),
+                ("keywords", "array", false),
+                ("rating", "integer", false),
+                ("label", "string", false),
+            ]))),
             // Without a host-wired shared clipboard history the
             // verb is honestly unavailable in this host.
             "copy_to_clipboard" if has_clipboard => {
@@ -2733,38 +3076,69 @@ impl SemanticApp for ImageViewerApp {
             ),
             "read_color_profile" => format!(
                 "Read embedded colour profile of image {}",
-                opt_usize(args, "index")
+                opt_usize(args, "index")?
                     .map(|i| i.to_string())
                     .unwrap_or_else(|| "current".into())
             ),
             "read_metadata" => format!(
                 "Read XMP metadata of image {} (sensitive, audited; no GPS)",
-                opt_usize(args, "index")
+                opt_usize(args, "index")?
                     .map(|i| i.to_string())
                     .unwrap_or_else(|| "current".into())
             ),
             "analyze_image" => format!(
                 "Analyse image {} (aggregate palette/sharpness/hashes, never pixels; sensitive, audited)",
-                opt_usize(args, "index")
+                opt_usize(args, "index")?
                     .map(|i| i.to_string())
                     .unwrap_or_else(|| "current".into())
             ),
             "rename_image" => format!(
                 "Rename image {} to {:?} (same directory, never overwrites)",
-                opt_usize(args, "index")
+                opt_usize(args, "index")?
                     .map(|i| i.to_string())
                     .unwrap_or_else(|| "current".into()),
                 arg_str(args, "new_name")?
             ),
             "edit_image" => format!(
                 "Apply non-destructive edit to image {} (writes only its .crabbyedit sidecar; original untouched, undo restores the previous sidecar)",
-                opt_usize(args, "index")
+                opt_usize(args, "index")?
                     .map(|i| i.to_string())
                     .unwrap_or_else(|| "current".into())
             ),
+            "strip_metadata_copy" => format!(
+                "Write a metadata-stripped copy of image {} into crabby-export/ (EXIF/XMP/IPTC/comments removed{}, original untouched, never overwrites)",
+                opt_usize(args, "index")?
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "current".into()),
+                if opt_bool(args, "strip_icc", false)? {
+                    ", ICC profile too"
+                } else {
+                    ""
+                }
+            ),
+            "write_metadata_copy" => format!(
+                "Write an XMP-tagged copy of image {} into crabby-export/ (fields: {}; original untouched, never overwrites)",
+                opt_usize(args, "index")?
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "current".into()),
+                [
+                    "title",
+                    "description",
+                    "creator",
+                    "rights",
+                    "keywords",
+                    "rating",
+                    "label",
+                ]
+                .iter()
+                .filter(|k| args.get(k).is_some())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ")
+            ),
             "copy_to_clipboard" => format!(
                 "Copy path of image {} to the clipboard history",
-                opt_usize(args, "index")
+                opt_usize(args, "index")?
                     .map(|i| i.to_string())
                     .unwrap_or_else(|| "current".into())
             ),
@@ -2782,7 +3156,7 @@ impl SemanticApp for ImageViewerApp {
             "list_images" => {
                 let images = self
                     .api
-                    .list_images(opt_usize(args, "limit").unwrap_or(usize::MAX))
+                    .list_images(opt_usize(args, "limit")?.unwrap_or(usize::MAX))
                     .map_err(classify)?;
                 let images: Vec<Json> = images
                     .iter()
@@ -2813,7 +3187,7 @@ impl SemanticApp for ImageViewerApp {
             "read_exif" => {
                 let report = self
                     .api
-                    .read_exif(opt_usize(args, "index"), now)
+                    .read_exif(opt_usize(args, "index")?, now)
                     .map_err(classify)?;
                 let fields: Vec<Json> = report
                     .fields
@@ -2860,7 +3234,7 @@ impl SemanticApp for ImageViewerApp {
                     .api
                     .search_images(
                         arg_str(args, "query")?,
-                        opt_usize(args, "limit").unwrap_or(usize::MAX),
+                        opt_usize(args, "limit")?.unwrap_or(usize::MAX),
                     )
                     .map_err(classify)?;
                 // Names/extensions/sizes only: full paths stay
@@ -2889,7 +3263,7 @@ impl SemanticApp for ImageViewerApp {
                 )])))
             }
             "read_color_profile" => {
-                let index = opt_usize(args, "index");
+                let index = opt_usize(args, "index")?;
                 let info = self.api.read_color_profile(index, now).map_err(classify)?;
                 let name = self
                     .api
@@ -2932,7 +3306,7 @@ impl SemanticApp for ImageViewerApp {
             "read_metadata" => {
                 let report = self
                     .api
-                    .read_metadata(opt_usize(args, "index"), now)
+                    .read_metadata(opt_usize(args, "index")?, now)
                     .map_err(classify)?;
                 let m = &report.metadata;
                 let opt = |v: &Option<String>| v.as_ref().map(Json::s).unwrap_or(Json::Null);
@@ -2966,7 +3340,7 @@ impl SemanticApp for ImageViewerApp {
             "analyze_image" => {
                 let report = self
                     .api
-                    .analyze_image(opt_usize(args, "index"), now)
+                    .analyze_image(opt_usize(args, "index")?, now)
                     .map_err(classify)?;
                 let a = &report.analysis;
                 let palette: Vec<Json> = a
@@ -3049,10 +3423,8 @@ impl SemanticApp for ImageViewerApp {
                 ))
             }
             "set_scale" => {
-                let scale = args.get("scale").and_then(Json::as_f64).ok_or_else(|| {
-                    BusError::InvalidInput {
-                        reason: "missing number argument \"scale\"".into(),
-                    }
+                let scale = opt_f64(args, "scale")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing number argument \"scale\"".into(),
                 })? as f32;
                 let previous = self.previous_view();
                 let applied = self
@@ -3066,10 +3438,8 @@ impl SemanticApp for ImageViewerApp {
                 ))
             }
             "set_fit_mode" => {
-                let fit = args.get("fit").and_then(Json::as_bool).ok_or_else(|| {
-                    BusError::InvalidInput {
-                        reason: "missing boolean argument \"fit\"".into(),
-                    }
+                let fit = opt_bool_opt(args, "fit")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing boolean argument \"fit\"".into(),
                 })?;
                 let previous = self.previous_view();
                 self.api
@@ -3082,10 +3452,8 @@ impl SemanticApp for ImageViewerApp {
                 ))
             }
             "set_slideshow" => {
-                let on = args.get("on").and_then(Json::as_bool).ok_or_else(|| {
-                    BusError::InvalidInput {
-                        reason: "missing boolean argument \"on\"".into(),
-                    }
+                let on = opt_bool_opt(args, "on")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing boolean argument \"on\"".into(),
                 })?;
                 let previous = self.previous_view();
                 self.api
@@ -3132,7 +3500,7 @@ impl SemanticApp for ImageViewerApp {
                 }
             }
             "rename_image" => {
-                let index = match opt_usize(args, "index") {
+                let index = match opt_usize(args, "index")? {
                     Some(index) => index,
                     None => self.api.view_state().map_err(classify)?.index,
                 };
@@ -3171,7 +3539,7 @@ impl SemanticApp for ImageViewerApp {
                 )
             }
             "edit_image" => {
-                let index = match opt_usize(args, "index") {
+                let index = match opt_usize(args, "index")? {
                     Some(index) => index,
                     None => self.api.view_state().map_err(classify)?.index,
                 };
@@ -3189,7 +3557,7 @@ impl SemanticApp for ImageViewerApp {
                 // Patch semantics: provided fields replace the
                 // current sidecar stack's, absent fields keep it;
                 // `reset: true` starts from identity.
-                let mut stack = if opt_bool(args, "reset", false) {
+                let mut stack = if opt_bool(args, "reset", false)? {
                     crabby_image_viewer::EditStack::default()
                 } else {
                     self.api.current_edit(index).map_err(classify)?
@@ -3206,14 +3574,14 @@ impl SemanticApp for ImageViewerApp {
                 if let Some(v) = opt_f32(args, "crop_h")? {
                     stack.crop.h = v;
                 }
-                if let Some(v) = opt_u64(args, "quarter_turns") {
+                if let Some(v) = opt_u64(args, "quarter_turns")? {
                     stack.quarter_turns = (v % 4) as u8;
                 }
-                if args.get("flip_h").is_some() {
-                    stack.flip_h = opt_bool(args, "flip_h", false);
+                if let Some(v) = opt_bool_opt(args, "flip_h")? {
+                    stack.flip_h = v;
                 }
-                if args.get("flip_v").is_some() {
-                    stack.flip_v = opt_bool(args, "flip_v", false);
+                if let Some(v) = opt_bool_opt(args, "flip_v")? {
+                    stack.flip_v = v;
                 }
                 if let Some(v) = opt_f32(args, "straighten_deg")? {
                     stack.straighten_deg = v;
@@ -3294,7 +3662,7 @@ impl SemanticApp for ImageViewerApp {
                         reason: "no shared clipboard history wired by the host".into(),
                     });
                 };
-                let index = match opt_usize(args, "index") {
+                let index = match opt_usize(args, "index")? {
                     Some(index) => index,
                     None => self.api.view_state().map_err(classify)?.index,
                 };
@@ -3340,23 +3708,161 @@ impl SemanticApp for ImageViewerApp {
                     }
                 }
             }
+            "strip_metadata_copy" => {
+                let index = match opt_usize(args, "index")? {
+                    Some(index) => index,
+                    None => self.api.view_state().map_err(classify)?.index,
+                };
+                let current = self
+                    .api
+                    .list_images(usize::MAX)
+                    .map_err(classify)?
+                    .into_iter()
+                    .find(|i| i.index == index)
+                    .map(|i| i.path)
+                    .ok_or_else(|| BusError::NotFound {
+                        reason: format!("no image with index {index}"),
+                    })?;
+                // The copy lands beside the gallery, so the
+                // source must sit in a write root like edit.
+                confine_existing(Path::new(&current), &self.write_roots, "viewer strip")?;
+                let outcome = self
+                    .api
+                    .strip_metadata_copy(
+                        Some(index),
+                        opt_bool(args, "strip_icc", false)?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                undoable(
+                    Json::obj(vec![
+                        ("index", Json::Num(index as f64)),
+                        ("path", Json::s(outcome.path.to_string_lossy())),
+                        ("format", Json::s(outcome.report.format)),
+                        (
+                            "removed",
+                            Json::Arr(outcome.report.removed.iter().map(Json::s).collect()),
+                        ),
+                        (
+                            "bytes_before",
+                            Json::Num(outcome.report.bytes_before as f64),
+                        ),
+                        ("bytes_after", Json::Num(outcome.report.bytes_after as f64)),
+                    ]),
+                    format!(
+                        "Delete stripped copy {}",
+                        basename(&outcome.path.to_string_lossy())
+                    ),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_stripped_copy")),
+                        ("path", Json::s(outcome.path.to_string_lossy())),
+                    ]),
+                )
+            }
+            "write_metadata_copy" => {
+                let index = match opt_usize(args, "index")? {
+                    Some(index) => index,
+                    None => self.api.view_state().map_err(classify)?.index,
+                };
+                let current = self
+                    .api
+                    .list_images(usize::MAX)
+                    .map_err(classify)?
+                    .into_iter()
+                    .find(|i| i.index == index)
+                    .map(|i| i.path)
+                    .ok_or_else(|| BusError::NotFound {
+                        reason: format!("no image with index {index}"),
+                    })?;
+                confine_existing(Path::new(&current), &self.write_roots, "viewer tag")?;
+                let keywords = match args.get("keywords") {
+                    None => Vec::new(),
+                    Some(Json::Arr(rows)) => rows
+                        .iter()
+                        .map(|row| {
+                            row.as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| BusError::InvalidInput {
+                                    reason: "keywords rows must be strings".into(),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    Some(_) => {
+                        return Err(BusError::InvalidInput {
+                            reason: "keywords must be an array of strings".into(),
+                        })
+                    }
+                };
+                let rating = match args.get("rating") {
+                    None => None,
+                    Some(v) => Some(
+                        i8::try_from(v.as_i64().ok_or_else(|| BusError::InvalidInput {
+                            reason: "rating must be an integer".into(),
+                        })?)
+                        .map_err(|_| BusError::InvalidInput {
+                            reason: "rating out of range (-1 or 0..=5)".into(),
+                        })?,
+                    ),
+                };
+                let metadata = crabby_image_viewer::XmpMetadata {
+                    title: opt_str(args, "title")?.map(str::to_string),
+                    description: opt_str(args, "description")?.map(str::to_string),
+                    creator: opt_str(args, "creator")?.map(str::to_string),
+                    rights: opt_str(args, "rights")?.map(str::to_string),
+                    keywords,
+                    rating,
+                    label: opt_str(args, "label")?.map(str::to_string),
+                    create_date: None,
+                };
+                if metadata.is_empty() {
+                    return Err(BusError::InvalidInput {
+                        reason: "write_metadata_copy needs at least one metadata field".into(),
+                    });
+                }
+                let outcome = self
+                    .api
+                    .write_metadata_copy(Some(index), &metadata, confirmed, now)
+                    .map_err(classify)?;
+                undoable(
+                    Json::obj(vec![
+                        ("index", Json::Num(index as f64)),
+                        ("path", Json::s(outcome.path.to_string_lossy())),
+                        ("format", Json::s(outcome.report.format)),
+                        (
+                            "replaced_existing",
+                            Json::Bool(outcome.report.replaced_existing),
+                        ),
+                        (
+                            "bytes_before",
+                            Json::Num(outcome.report.bytes_before as f64),
+                        ),
+                        ("bytes_after", Json::Num(outcome.report.bytes_after as f64)),
+                    ]),
+                    format!(
+                        "Delete tagged copy {}",
+                        basename(&outcome.path.to_string_lossy())
+                    ),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_tagged_copy")),
+                        ("path", Json::s(outcome.path.to_string_lossy())),
+                    ]),
+                )
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("image_viewer.{other}"),
             }),
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        match token.payload.get("op").and_then(Json::as_str) {
+        match opt_str(&token.payload, "op")? {
             Some("restore_view") => {
                 // Restore in an order that lands exactly: select,
                 // rotate until matching, scale, fit, slideshow.
                 let index = arg_usize(&token.payload, "index")?;
                 let _ = self.api.select_image(index, true, now);
-                let want_rotation = token
-                    .payload
-                    .get("rotation_degrees")
-                    .and_then(Json::as_f64)
-                    .unwrap_or(0.0) as u16;
+                let want_rotation =
+                    opt_f64(&token.payload, "rotation_degrees")?.unwrap_or(0.0) as u16;
                 for _ in 0..4 {
                     let current = self.api.view_state().map_err(classify)?.rotation_degrees;
                     if current == want_rotation {
@@ -3364,23 +3870,19 @@ impl SemanticApp for ImageViewerApp {
                     }
                     self.api.rotate_view(true, now).map_err(classify)?;
                 }
-                if let Some(scale) = token.payload.get("scale").and_then(Json::as_f64) {
+                if let Some(scale) = opt_f64(&token.payload, "scale")? {
                     let _ = self.api.set_scale(scale as f32, true, now);
                 }
-                if let Some(fit) = token.payload.get("fit_mode").and_then(Json::as_bool) {
+                if let Some(fit) = opt_bool_opt(&token.payload, "fit_mode")? {
                     let _ = self.api.set_fit_mode(fit, true, now);
                 }
-                if let Some(on) = token.payload.get("slideshow").and_then(Json::as_bool) {
+                if let Some(on) = opt_bool_opt(&token.payload, "slideshow")? {
                     let _ = self.api.set_slideshow(on, true, now);
                 }
                 Ok(view_json(&self.api.view_state().map_err(classify)?))
             }
             Some("open_gallery") => {
-                let raw = token
-                    .payload
-                    .get("path")
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
+                let raw = opt_str(&token.payload, "path")?.unwrap_or("");
                 let path = confine_existing(Path::new(raw), &self.read_roots, "viewer reopen")?;
                 let (total, index) = self.api.open_gallery(&path, true, now).map_err(classify)?;
                 self.gallery = Some(path);
@@ -3441,8 +3943,8 @@ impl SemanticApp for ImageViewerApp {
                 self.api
                     .restore_edit(
                         index,
-                        token.payload.get("expected_sidecar").and_then(Json::as_str),
-                        token.payload.get("previous_sidecar").and_then(Json::as_str),
+                        opt_str(&token.payload, "expected_sidecar")?,
+                        opt_str(&token.payload, "previous_sidecar")?,
                         true,
                         now,
                     )
@@ -3477,6 +3979,44 @@ impl SemanticApp for ImageViewerApp {
                     None => Ok(Json::obj(vec![("deleted", Json::Num(id as f64))])),
                 }
             }
+            Some(op @ ("delete_stripped_copy" | "delete_tagged_copy")) => {
+                let raw = arg_str(&token.payload, "path")?;
+                let path =
+                    confine_existing(Path::new(raw), &self.write_roots, "viewer strip undo")?;
+                // Only the facade's own export shape is
+                // deletable: crabby-export/<stem>-clean.<ext>
+                // (strip) or <stem>-tagged.<ext> (XMP embed),
+                // matching the undo op. A tampered token must
+                // not become a delete verb.
+                let suffix = if op == "delete_tagged_copy" {
+                    "-tagged"
+                } else {
+                    "-clean"
+                };
+                let in_export_dir = path
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .is_some_and(|n| n == "crabby-export");
+                let clean_name = path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .is_some_and(|stem| stem.ends_with(suffix));
+                if !in_export_dir || !clean_name || !path.is_file() {
+                    return Err(BusError::Failed {
+                        reason: format!(
+                            "refusing to delete {}: not a facade export copy in crabby-export/",
+                            path.display()
+                        ),
+                    });
+                }
+                std::fs::remove_file(&path).map_err(|e| BusError::Failed {
+                    reason: format!("delete {}: {e}", path.display()),
+                })?;
+                Ok(Json::obj(vec![(
+                    "deleted",
+                    Json::s(path.to_string_lossy()),
+                )]))
+            }
             _ => Err(no_undo("image_viewer")),
         }
     }
@@ -3507,4 +4047,52 @@ pub fn register_ttev(registry: &mut crate::bus::Registry, caps: &SuiteCapabiliti
     registry.register(Box::new(TaskManagerApp::new(caps)));
     registry.register(Box::new(TextEditorApp::new(caps)));
     registry.register(Box::new(ImageViewerApp::new(caps)));
+}
+
+#[cfg(test)]
+mod wrong_type_arg_tests {
+    use super::*;
+
+    #[test]
+    fn task_and_editor_wrong_typed_options_fail_closed() {
+        let caps = SuiteCapabilities::default();
+        let mut tasks = TaskManagerApp::new(&caps);
+        // signal:9 used to plan SIGTERM; raise:"yes" used to
+        // raise priority by default.
+        for (action, args) in [
+            (
+                "kill_process",
+                Json::obj(vec![
+                    ("pid", Json::Num(1.0)),
+                    ("expected_name", Json::s("x")),
+                    ("signal", Json::Num(9.0)),
+                ]),
+            ),
+            (
+                "step_priority",
+                Json::obj(vec![
+                    ("pid", Json::Num(1.0)),
+                    ("expected_name", Json::s("x")),
+                    ("raise", Json::s("yes")),
+                ]),
+            ),
+        ] {
+            let err = tasks.plan(action, &args).unwrap_err();
+            assert_eq!(err.code(), "invalid_input", "{action}");
+        }
+        let mut editor = TextEditorApp::new(&caps);
+        let err = editor
+            .call(
+                "close_tab",
+                &Json::obj(vec![
+                    ("tab", Json::Num(0.0)),
+                    ("discard_dirty", Json::s("yes")),
+                ]),
+                true,
+                1,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), "invalid_input");
+    }
 }

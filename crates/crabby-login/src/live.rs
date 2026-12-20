@@ -1,0 +1,898 @@
+//! Live greeter integration: greetd conversation driving,
+//! Desktop Entry `Exec` argv parsing, logind power actions,
+//! accessibility tool launching and keyboard-layout application.
+//!
+//! Boundaries:
+//! - greetd mode is explicit (`--greetd`, requires `GREETD_SOCK`);
+//!   PAM inside greetd verifies, this code only relays prompts
+//!   and answers from the secure entry buffer.
+//! - Session `Exec` is parsed to an argv array with Desktop
+//!   Entry field-code handling; it is never run through a shell.
+//! - Power actions go to logind only in greetd mode, after the
+//!   existing confirmation, with `interactive=false`; refusals
+//!   are reported, never hidden.
+//! - Accessibility toggles launch only an allowlist of fixed
+//!   argv commands; keyboard changes apply via `setxkbmap` and
+//!   are read back. Demo mode stays model-only (the binary
+//!   enforces that; nothing here is called from demo).
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use crabby_auth::greetd::{
+    AuthAnswer, AuthMessageKind, ConversationEvent, ConversationState, GreetdClient, SecretAnswer,
+};
+use platform::dbus::Value;
+use platform::dbus_client::{parse_bus_addresses, Connection};
+
+use crate::model::{PowerAction, SecureEntry, SessionKind};
+use crate::shell::sanitize_display_text;
+
+const DBUS_TIMEOUT: Duration = Duration::from_millis(5000);
+
+fn clean_error(e: &dyn std::fmt::Display) -> String {
+    sanitize_display_text(&e.to_string(), 200)
+}
+
+// ---------- Desktop Entry Exec -> argv ----------
+
+/// Parse a Desktop Entry `Exec` value into argv.
+///
+/// Tokenising follows the Desktop Entry spec: whitespace splits,
+/// double quotes group, backslash escapes the next character
+/// (inside quotes only `"`, `` ` ``, `$`, `\` are escapable; other
+/// backslashes stay literal). Field codes `%f %F %u %U %i %c %k`
+/// (and any other `%x`) are stripped — Crabby has no file/URL/
+/// icon to substitute, and inventing one would be worse; `%%`
+/// becomes a literal `%`. An argument that becomes empty after
+/// stripping is dropped.
+///
+/// Refused (fail closed): empty result, control characters,
+/// unterminated quote, trailing backslash, more than 64 args,
+/// an overlong arg, or a program name that is not a plain
+/// program/path (leading `-`, `=` assignment, `.`/`..`
+/// components). The result is argv for greetd `start_session`;
+/// no shell is ever involved, so metacharacters in arguments
+/// are inert data.
+pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
+    if exec.len() > 4096
+        || exec
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+    {
+        return Err("session Exec is empty, oversize or contains controls".into());
+    }
+    let mut args: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_cur = false;
+    let mut chars = exec.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_cur = true;
+            }
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    return Err("session Exec ends with a dangling escape".into());
+                };
+                if in_quotes && !matches!(next, '"' | '`' | '$' | '\\') {
+                    cur.push('\\');
+                }
+                cur.push(next);
+                has_cur = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_cur {
+                    args.push(std::mem::take(&mut cur));
+                    has_cur = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_cur = true;
+            }
+        }
+        if cur.len() > 1024 {
+            return Err("session Exec argument too long".into());
+        }
+    }
+    if in_quotes {
+        return Err("session Exec has an unterminated quote".into());
+    }
+    if has_cur {
+        args.push(cur);
+    }
+    // Field-code stripping.
+    let mut out: Vec<String> = Vec::new();
+    for arg in args {
+        let mut cleaned = String::with_capacity(arg.len());
+        let mut chars = arg.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                match chars.next() {
+                    Some('%') => cleaned.push('%'),
+                    Some(code) if code.is_ascii_alphabetic() => {
+                        // %f %F %u %U %i %c %k and unknown codes:
+                        // stripped, never substituted with a guess.
+                    }
+                    _ => return Err("session Exec has a malformed % field code".into()),
+                }
+            } else {
+                cleaned.push(c);
+            }
+        }
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+    }
+    if out.is_empty() {
+        return Err("session Exec is empty after field-code stripping".into());
+    }
+    if out.len() > 64 {
+        return Err("session Exec has too many arguments".into());
+    }
+    let program = &out[0];
+    let program_ok = !program.starts_with('-')
+        && program.rsplit('/').next() != Some("env")
+        && !program.contains('=')
+        && program.split('/').enumerate().all(|(i, part)| {
+            // Leading empty component = absolute path.
+            (i == 0 && part.is_empty()) || (!part.is_empty() && part != "." && part != "..")
+        })
+        && program
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'));
+    if !program_ok {
+        return Err(format!(
+            "session Exec program is not a plain program/path: {}",
+            sanitize_display_text(program, 80)
+        ));
+    }
+    Ok(out)
+}
+
+/// Resolve a relative session program to an absolute path in the
+/// standard system bin directories. greetd requires an absolute
+/// command; searching only fixed system dirs (never `$PATH` from
+/// the greeter environment, never the cwd) keeps a planted
+/// same-named binary out of the session start.
+pub fn resolve_program(argv: &[String]) -> Result<Vec<String>, String> {
+    resolve_program_in(
+        argv,
+        &[
+            Path::new("/usr/local/bin"),
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ],
+    )
+}
+
+pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>, String> {
+    let Some(program) = argv.first() else {
+        return Err("session command is empty".into());
+    };
+    if argv.len() > 64
+        || argv.iter().any(|a| {
+            a.len() > 4096
+                || a.chars()
+                    .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+        })
+    {
+        return Err("session command argument is not clean".into());
+    }
+    if program.starts_with('/') {
+        // Absolute is not ready: it must be a clean path to a
+        // real, non-writable executable, not /etc/passwd or a
+        // `..` detour. (`env` is refused in parse_exec_argv:
+        // it would inject loader/identity variables around
+        // greetd's env validation.)
+        if program
+            .split('/')
+            .skip(1)
+            .any(|part| part.is_empty() || part == "." || part == "..")
+            || !is_executable_file(Path::new(program))
+        {
+            return Err("session program is not an executable file".into());
+        }
+        return Ok(argv.to_vec());
+    }
+    if program.contains('/') {
+        return Err(format!(
+            "session program {program} is a relative path; refusing to resolve it"
+        ));
+    }
+    for dir in dirs {
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            let mut out = argv.to_vec();
+            out[0] = candidate.to_string_lossy().into_owned();
+            return Ok(out);
+        }
+    }
+    Err(format!(
+        "session program {program} not found in /usr/local/bin, /usr/bin or /bin"
+    ))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| {
+                m.is_file()
+                    && m.permissions().mode() & 0o111 != 0
+                    && m.permissions().mode() & 0o002 == 0
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Environment handed to greetd `start_session`: the selected
+/// locale as `LANG` and the session type. Nothing is inherited
+/// wholesale from the greeter environment.
+pub fn build_session_env(locale_code: &str, kind: SessionKind) -> Vec<String> {
+    let mut env = Vec::new();
+    if !locale_code.is_empty()
+        && locale_code.len() <= 64
+        && locale_code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+    {
+        env.push(format!("LANG={locale_code}"));
+    }
+    match kind {
+        SessionKind::Wayland => env.push("XDG_SESSION_TYPE=wayland".into()),
+        SessionKind::X11 => env.push("XDG_SESSION_TYPE=x11".into()),
+        SessionKind::Sample => {}
+    }
+    env
+}
+
+// ---------- greetd conversation driver ----------
+
+/// What the greeter UI should do next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GreetdStep {
+    /// Show the PAM prompt/message and collect an answer
+    /// (info/error prompts are acknowledged with no answer).
+    Prompt {
+        kind: AuthMessageKind,
+        message: String,
+    },
+    /// PAM succeeded; start the selected session.
+    Authenticated,
+    /// Session started; the greeter should exit.
+    Started,
+    /// PAM rejected the attempt; the user may retry.
+    AuthFailed {
+        description: String,
+    },
+    /// General/protocol failure; fail closed, reconnect to retry.
+    Failed {
+        description: String,
+    },
+    Cancelled,
+}
+
+fn step_from(event: ConversationEvent) -> GreetdStep {
+    match event {
+        ConversationEvent::Prompt { kind, message } => GreetdStep::Prompt {
+            kind,
+            message: sanitize_display_text(&message, 240),
+        },
+        ConversationEvent::Authenticated => GreetdStep::Authenticated,
+        ConversationEvent::Started => GreetdStep::Started,
+        ConversationEvent::AuthFailed { description } => GreetdStep::AuthFailed {
+            description: sanitize_display_text(&description, 240),
+        },
+        ConversationEvent::Failed { description } => GreetdStep::Failed {
+            description: sanitize_display_text(&description, 240),
+        },
+        ConversationEvent::Cancelled => GreetdStep::Cancelled,
+    }
+}
+
+/// One greetd conversation. Generic over the stream so tests can
+/// drive it against a fixture greetd over a socketpair.
+pub struct GreetdSession<S: Read + Write> {
+    client: GreetdClient<S>,
+}
+
+impl<S: Read + Write> GreetdSession<S> {
+    pub fn new(stream: S) -> Self {
+        Self {
+            client: GreetdClient::new(stream),
+        }
+    }
+    pub fn state(&self) -> ConversationState {
+        self.client.state()
+    }
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.client.state(),
+            ConversationState::Authenticating { .. } | ConversationState::Authenticated
+        )
+    }
+    pub fn begin(&mut self, username: &str) -> Result<GreetdStep, String> {
+        self.client
+            .create_session(username)
+            .map(step_from)
+            .map_err(|e| clean_error(&e))
+    }
+    /// Answer a secret prompt from the secure buffer. The buffer
+    /// is wiped whether or not the post succeeds.
+    pub fn answer_secret(&mut self, entry: &mut SecureEntry) -> Result<GreetdStep, String> {
+        let mut secret = SecretAnswer::new();
+        for c in entry.as_str().chars() {
+            if !secret.push(c) {
+                entry.clear();
+                return Err("answer exceeds the greetd secret cap".into());
+            }
+        }
+        entry.clear();
+        self.client
+            .post_answer(AuthAnswer::Secret(secret))
+            .map(step_from)
+            .map_err(|e| clean_error(&e))
+    }
+    /// Answer a visible prompt from the secure buffer (wiped).
+    pub fn answer_visible(&mut self, entry: &mut SecureEntry) -> Result<GreetdStep, String> {
+        let answer = entry.take_string();
+        self.client
+            .post_answer(AuthAnswer::Visible(answer))
+            .map(step_from)
+            .map_err(|e| clean_error(&e))
+    }
+    /// Acknowledge an info/error prompt.
+    pub fn answer_none(&mut self) -> Result<GreetdStep, String> {
+        self.client
+            .post_answer(AuthAnswer::None)
+            .map(step_from)
+            .map_err(|e| clean_error(&e))
+    }
+    pub fn start(&mut self, cmd: &[String], env: &[String]) -> Result<GreetdStep, String> {
+        self.client
+            .start_session(cmd, env)
+            .map(step_from)
+            .map_err(|e| clean_error(&e))
+    }
+    pub fn cancel(&mut self) -> Result<GreetdStep, String> {
+        self.client
+            .cancel_session()
+            .map(step_from)
+            .map_err(|e| clean_error(&e))
+    }
+}
+
+impl GreetdSession<std::os::unix::net::UnixStream> {
+    /// Connect to `$GREETD_SOCK` (validated by the transport:
+    /// absolute path, real non-world-writable socket, sane owner).
+    pub fn connect_env() -> Result<Self, String> {
+        GreetdClient::connect_env()
+            .map(|client| Self { client })
+            .map_err(|e| clean_error(&e))
+    }
+}
+
+// ---------- logind power (greetd mode only) ----------
+
+pub fn system_bus() -> Result<Connection, String> {
+    // Fixed address: honoring DBUS_SYSTEM_BUS_ADDRESS would let
+    // the greeter environment point logind power calls at a
+    // fake bus.
+    let address = "unix:path=/run/dbus/system_bus_socket".to_string();
+    let addresses = parse_bus_addresses(&address).map_err(|e| clean_error(&e))?;
+    Connection::connect_any(&addresses).map_err(|e| clean_error(&e))
+}
+
+/// Ask logind to power off / reboot / suspend with
+/// `interactive=false` (no polkit prompt from the greeter; a
+/// refusal is reported honestly).
+pub fn logind_power(action: PowerAction) -> Result<String, String> {
+    let mut conn = system_bus()?;
+    conn.call_timeout(
+        Some("org.freedesktop.login1"),
+        "/org/freedesktop/login1",
+        Some("org.freedesktop.login1.Manager"),
+        action.logind_method(),
+        &[Value::Bool(false)],
+        DBUS_TIMEOUT,
+    )
+    .map_err(|e| {
+        format!(
+            "logind refused {}: {}",
+            action.label().to_lowercase(),
+            clean_error(&e)
+        )
+    })?;
+    Ok(format!(
+        "logind accepted {} ({}).",
+        action.label().to_lowercase(),
+        action.logind_method()
+    ))
+}
+
+// ---------- accessibility tool launching (allowlist) ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum A11yTool {
+    ScreenReader,
+    OnScreenKeyboard,
+    Magnifier,
+}
+
+/// The fixed argv for a tool toggle. This allowlist is the whole
+/// launch surface: no user input reaches a command line.
+pub fn a11y_command(tool: A11yTool, on: bool) -> (&'static str, &'static [&'static str]) {
+    match (tool, on) {
+        (A11yTool::ScreenReader, _) => ("/usr/bin/orca", &["--replace"]),
+        (A11yTool::OnScreenKeyboard, _) => ("/usr/bin/onboard", &[]),
+        (A11yTool::Magnifier, true) => (
+            "/usr/bin/gsettings",
+            &[
+                "set",
+                "org.gnome.desktop.a11y.applications",
+                "screen-magnifier-enabled",
+                "true",
+            ],
+        ),
+        (A11yTool::Magnifier, false) => (
+            "/usr/bin/gsettings",
+            &[
+                "set",
+                "org.gnome.desktop.a11y.applications",
+                "screen-magnifier-enabled",
+                "false",
+            ],
+        ),
+    }
+}
+
+/// Tracks accessibility children we launched so toggling off
+/// stops exactly those, never a process we did not start.
+#[derive(Default)]
+pub struct A11yLauncher {
+    reader: Option<Child>,
+    osk: Option<Child>,
+}
+
+impl A11yLauncher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn spawn_checked(program: &str, args: &[&str]) -> Result<Child, String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("could not launch {program}: {}", clean_error(&e)))?;
+        // Give it a moment to fail (missing display, already
+        // running singleton) so the status can be honest.
+        std::thread::sleep(Duration::from_millis(80));
+        match child.try_wait() {
+            Ok(Some(status)) if !status.success() => {
+                Err(format!("{program} exited immediately ({status})"))
+            }
+            _ => Ok(child),
+        }
+    }
+
+    fn stop(slot: &mut Option<Child>, label: &str) -> String {
+        match slot.take() {
+            Some(mut child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                format!("{label} stopped.")
+            }
+            None => format!("{label} was not running under Crabby; nothing stopped."),
+        }
+    }
+
+    /// Apply one toggle. Returns an honest status line.
+    pub fn set(&mut self, tool: A11yTool, on: bool) -> Result<String, String> {
+        match tool {
+            A11yTool::ScreenReader => {
+                if on {
+                    let (program, args) = a11y_command(tool, true);
+                    self.reader = Some(Self::spawn_checked(program, args)?);
+                    Ok("Screen reader launched (orca).".into())
+                } else {
+                    Ok(Self::stop(&mut self.reader, "Screen reader (orca)"))
+                }
+            }
+            A11yTool::OnScreenKeyboard => {
+                if on {
+                    // onboard first, squeekboard fallback: both
+                    // fixed argv from the allowlist.
+                    match Self::spawn_checked("/usr/bin/onboard", &[]) {
+                        Ok(child) => {
+                            self.osk = Some(child);
+                            Ok("On-screen keyboard launched (onboard).".into())
+                        }
+                        Err(onboard_err) => match Self::spawn_checked("/usr/bin/squeekboard", &[]) {
+                            Ok(child) => {
+                                self.osk = Some(child);
+                                Ok("On-screen keyboard launched (squeekboard).".into())
+                            }
+                            Err(_) => Err(format!(
+                                "No on-screen keyboard launched: {onboard_err}; squeekboard also unavailable."
+                            )),
+                        },
+                    }
+                } else {
+                    Ok(Self::stop(&mut self.osk, "On-screen keyboard"))
+                }
+            }
+            A11yTool::Magnifier => {
+                let (program, args) = a11y_command(tool, on);
+                let output = Command::new(program)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("could not run gsettings: {}", clean_error(&e)))?;
+                if output.status.success() {
+                    Ok(format!(
+                        "Magnifier {} via gsettings (org.gnome.desktop.a11y.applications).",
+                        if on { "enabled" } else { "disabled" }
+                    ))
+                } else {
+                    Err(format!(
+                        "gsettings refused the magnifier change ({})",
+                        output.status
+                    ))
+                }
+            }
+        }
+    }
+}
+
+impl Drop for A11yLauncher {
+    fn drop(&mut self) {
+        for slot in [&mut self.reader, &mut self.osk] {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+// ---------- keyboard layout via setxkbmap ----------
+
+/// `setxkbmap` argv for a picker keyboard code.
+pub fn xkb_args(code: &str) -> Option<Vec<String>> {
+    let args: &[&str] = match code {
+        "us" => &["-layout", "us"],
+        "us-intl" => &["-layout", "us", "-variant", "intl"],
+        "gb" => &["-layout", "gb"],
+        "de" => &["-layout", "de"],
+        "fr" => &["-layout", "fr"],
+        "es" => &["-layout", "es"],
+        _ => return None,
+    };
+    Some(args.iter().map(|s| s.to_string()).collect())
+}
+
+/// Layout from `setxkbmap -query` output (`layout:     us`).
+pub fn parse_xkb_query(output: &str) -> Option<String> {
+    for line in output.lines().take(64) {
+        if let Some(rest) = line.trim().strip_prefix("layout:") {
+            let layout = rest.trim().split(',').next().unwrap_or("").trim();
+            if !layout.is_empty()
+                && layout.len() <= 32
+                && layout
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return Some(layout.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Apply a keyboard layout now (explicit user change, live mode
+/// only) and read it back. Honest failure when `setxkbmap` is
+/// missing or refuses (e.g. a pure Wayland session).
+pub fn apply_keyboard(code: &str) -> Result<String, String> {
+    let args = xkb_args(code).ok_or_else(|| format!("no setxkbmap mapping for keyboard {code}"))?;
+    let output = Command::new("/usr/bin/setxkbmap")
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run setxkbmap: {}", clean_error(&e)))?;
+    if !output.status.success() {
+        return Err(format!(
+            "setxkbmap refused layout {code} ({})",
+            output.status
+        ));
+    }
+    let query = Command::new("/usr/bin/setxkbmap")
+        .arg("-query")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "setxkbmap applied but read-back failed: {}",
+                clean_error(&e)
+            )
+        })?;
+    let stdout = String::from_utf8_lossy(&query.stdout);
+    match parse_xkb_query(&stdout) {
+        Some(layout) => Ok(format!(
+            "Keyboard layout applied via setxkbmap; read back layout: {layout}."
+        )),
+        None => Err("setxkbmap ran but its -query output had no layout".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::CredentialKind;
+
+    #[test]
+    fn exec_argv_quotes_and_field_codes() {
+        assert_eq!(parse_exec_argv("gnome-session").unwrap(), ["gnome-session"]);
+        assert_eq!(
+            parse_exec_argv("/usr/bin/startplasma-wayland --flag=value %f").unwrap(),
+            ["/usr/bin/startplasma-wayland", "--flag=value"]
+        );
+        assert_eq!(
+            parse_exec_argv("crabby-shell --name \"My Session\" %i %c %k %%").unwrap(),
+            ["crabby-shell", "--name", "My Session", "%"]
+        );
+        assert_eq!(
+            parse_exec_argv("app --file=%u --opt=\"a b\"").unwrap(),
+            ["app", "--file=", "--opt=a b"]
+        );
+        assert_eq!(
+            parse_exec_argv("app \"quote \\\" inside\"").unwrap(),
+            ["app", "quote \" inside"]
+        );
+        for bad in [
+            "",
+            "   ",
+            "%f",
+            "\"unterminated",
+            "app \\",
+            "-evil",
+            "FOO=bar app",
+            "../evil",
+            "app %",
+            "app\u{7}bell",
+        ] {
+            assert!(parse_exec_argv(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_program_uses_fixed_system_dirs() {
+        let dir = std::env::temp_dir().join(format!("crabby-login-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("crabby-shell");
+        std::fs::write(&prog, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let argv = vec!["crabby-shell".to_string(), "--flag".to_string()];
+        let resolved = resolve_program_in(&argv, &[&dir]).unwrap();
+        assert_eq!(resolved[0], prog.to_string_lossy());
+        assert_eq!(resolved[1], "--flag");
+        // Absolute stays; relative paths and missing programs refuse.
+        assert!(resolve_program_in(&["/bin/true".into()], &[&dir]).is_ok());
+        assert!(resolve_program_in(&["bin/true".into()], &[&dir]).is_err());
+        assert!(resolve_program_in(&["no-such-prog-xyz".into()], &[&dir]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_env_is_minimal_and_validated() {
+        assert_eq!(
+            build_session_env("de_DE.UTF-8", SessionKind::Wayland),
+            ["LANG=de_DE.UTF-8", "XDG_SESSION_TYPE=wayland"]
+        );
+        assert_eq!(
+            build_session_env("bad;rm -rf", SessionKind::X11),
+            ["XDG_SESSION_TYPE=x11"]
+        );
+        assert!(build_session_env("", SessionKind::Sample).is_empty());
+    }
+
+    #[test]
+    fn a11y_allowlist_and_xkb_mapping() {
+        assert_eq!(
+            a11y_command(A11yTool::ScreenReader, true).0,
+            "/usr/bin/orca"
+        );
+        assert_eq!(
+            a11y_command(A11yTool::OnScreenKeyboard, true).0,
+            "/usr/bin/onboard"
+        );
+        let (program, args) = a11y_command(A11yTool::Magnifier, true);
+        assert_eq!(program, "/usr/bin/gsettings");
+        assert!(args.contains(&"org.gnome.desktop.a11y.applications"));
+        assert_eq!(
+            xkb_args("us-intl").unwrap(),
+            ["-layout", "us", "-variant", "intl"]
+        );
+        assert!(xkb_args("xx;evil").is_none());
+        assert_eq!(
+            parse_xkb_query("rules: evdev\nlayout:     de\nvariant: nodeadkeys\n").as_deref(),
+            Some("de")
+        );
+        assert_eq!(parse_xkb_query("nothing here"), None);
+    }
+
+    /// Fixture greetd: reads request frames, replies from a
+    /// script, records request bodies for assertions.
+    #[cfg(unix)]
+    fn fixture_greetd(
+        mut stream: std::os::unix::net::UnixStream,
+        replies: Vec<&'static str>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for reply in replies {
+                let mut prefix = [0u8; 4];
+                if stream.read_exact(&mut prefix).is_err() {
+                    break;
+                }
+                let len = u32::from_ne_bytes(prefix) as usize;
+                let mut payload = vec![0u8; len];
+                if stream.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                requests.push(String::from_utf8_lossy(&payload).into_owned());
+                let frame = reply.as_bytes();
+                let _ = stream.write_all(&(frame.len() as u32).to_ne_bytes());
+                let _ = stream.write_all(frame);
+                let _ = stream.flush();
+            }
+            requests
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn greetd_conversation_secret_then_start() {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let handle = fixture_greetd(
+            server,
+            vec![
+                r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password: "}"#,
+                r#"{"type":"success"}"#,
+                r#"{"type":"success"}"#,
+            ],
+        );
+        let mut session = GreetdSession::new(client);
+        let step = session.begin("roshan").unwrap();
+        assert_eq!(
+            step,
+            GreetdStep::Prompt {
+                kind: AuthMessageKind::Secret,
+                message: "Password:".into(),
+            }
+        );
+        let mut entry = SecureEntry::new();
+        for c in "hunter2".chars() {
+            assert!(entry.push(CredentialKind::Password, c));
+        }
+        assert_eq!(
+            session.answer_secret(&mut entry).unwrap(),
+            GreetdStep::Authenticated
+        );
+        assert!(entry.is_empty(), "secure buffer wiped on answer");
+        let cmd = parse_exec_argv("/usr/bin/crabby-shell %f").unwrap();
+        assert_eq!(
+            session.start(&cmd, &["LANG=en_US.UTF-8".into()]).unwrap(),
+            GreetdStep::Started
+        );
+        let requests = handle.join().unwrap();
+        assert!(requests[0].contains("create_session"), "{requests:?}");
+        assert!(requests[0].contains("roshan"));
+        assert!(requests[1].contains("post_auth_message_response"));
+        assert!(requests[2].contains("start_session"));
+        assert!(requests[2].contains("crabby-shell"));
+        assert!(
+            !requests[2].contains("%f"),
+            "field code stripped: {requests:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn greetd_auth_failure_info_prompt_and_cancel() {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let handle = fixture_greetd(
+            server,
+            vec![
+                r#"{"type":"auth_message","auth_message_type":"info","auth_message":"Welcome"}"#,
+                r#"{"type":"auth_message","auth_message_type":"visible","auth_message":"Username: "}"#,
+                r#"{"type":"error","error_type":"auth_error","description":"Authentication failure"}"#,
+                // Second attempt, then cancel.
+                r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password: "}"#,
+                r#"{"type":"success"}"#,
+            ],
+        );
+        let mut session = GreetdSession::new(client);
+        assert_eq!(
+            session.begin("roshan").unwrap(),
+            GreetdStep::Prompt {
+                kind: AuthMessageKind::Info,
+                message: "Welcome".into(),
+            }
+        );
+        assert_eq!(
+            session.answer_none().unwrap(),
+            GreetdStep::Prompt {
+                kind: AuthMessageKind::Visible,
+                message: "Username:".into(),
+            }
+        );
+        let mut entry = SecureEntry::new();
+        for c in "roshan".chars() {
+            entry.push(CredentialKind::Password, c);
+        }
+        assert!(matches!(
+            session.answer_visible(&mut entry).unwrap(),
+            GreetdStep::AuthFailed { .. }
+        ));
+        assert!(entry.is_empty());
+        // Retry is allowed after auth failure; cancel mid-prompt.
+        assert!(matches!(
+            session.begin("roshan").unwrap(),
+            GreetdStep::Prompt {
+                kind: AuthMessageKind::Secret,
+                ..
+            }
+        ));
+        assert_eq!(session.cancel().unwrap(), GreetdStep::Cancelled);
+        assert!(!session.is_active());
+        let requests = handle.join().unwrap();
+        assert!(requests.last().unwrap().contains("cancel_session"));
+    }
+
+    #[test]
+    fn proof5_resolve_and_exec_refuse_false_ready_programs() {
+        // Absolute but nonexistent / not executable: not startable.
+        assert!(resolve_program(&["/definitely/not/here-crabby".into()]).is_err());
+        assert!(resolve_program(&["/etc/passwd".into()]).is_err());
+        assert!(resolve_program(&["/usr/bin/../bin/sh".into()]).is_err());
+        // env wrapper would smuggle loader vars past greetd env checks.
+        assert!(parse_exec_argv("env LD_PRELOAD=/tmp/evil.so /bin/sh").is_err());
+        assert!(parse_exec_argv("/usr/bin/env FOO=bar crabby-shell").is_err());
+        assert!(parse_exec_argv("crabby-shell --name \u{202e}evil").is_err());
+        assert!(parse_exec_argv("crabby-shell").is_ok());
+    }
+
+    #[test]
+    fn proof5_a11y_commands_are_absolute_not_path_searched() {
+        for tool in [
+            A11yTool::ScreenReader,
+            A11yTool::OnScreenKeyboard,
+            A11yTool::Magnifier,
+        ] {
+            let (program, _) = a11y_command(tool, true);
+            assert!(
+                program.starts_with('/'),
+                "{program} must not be PATH-searched"
+            );
+        }
+    }
+}

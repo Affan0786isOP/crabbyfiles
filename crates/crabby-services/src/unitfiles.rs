@@ -155,13 +155,12 @@ impl UnitFile {
 }
 
 fn split_list(v: &str) -> Vec<String> {
+    // Dependency names must be plausible unit ids: `..`, `.`, `@`,
+    // `:` alone passed the old character filter and entered the
+    // graph as phantom dependencies. De-duplicated as well.
+    let mut seen: HashSet<&str> = HashSet::new();
     v.split_whitespace()
-        .filter(|s| {
-            s.len() <= 255
-                && s.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | ':' | '\\' | '-')
-                })
-        })
+        .filter(|s| s.contains('.') && crate::validate_service_id(s).is_ok() && seen.insert(s))
         .take(MAX_DEPS)
         .map(str::to_string)
         .collect()
@@ -171,38 +170,89 @@ fn split_list(v: &str) -> Vec<String> {
 /// unit files routinely carry `--password=...` / `--token ...`.
 /// Environment= lines are never parsed at all.
 pub(crate) fn redact_exec(exec: &str) -> String {
-    const KEYS: [&str; 8] = [
+    const KEYS: [&str; 11] = [
         "password",
         "passwd",
         "token",
         "secret",
         "api-key",
+        "api_key",
         "apikey",
         "auth",
         "credential",
+        "private-key",
+        "private_key",
     ];
     let mut out: Vec<String> = Vec::new();
     let mut redact_next = false;
     for arg in exec.split_whitespace() {
         if redact_next {
-            out.push("[redacted]".into());
-            redact_next = false;
+            // `Authorization: Bearer <token>`: the scheme word is
+            // not the credential; keep waiting for the token.
+            if arg.eq_ignore_ascii_case("bearer") || arg.eq_ignore_ascii_case("basic") {
+                out.push(arg.to_string());
+            } else {
+                out.push("[redacted]".into());
+                redact_next = false;
+            }
             continue;
         }
+        // `Authorization: Bearer <token>` and URL userinfo
+        // (`scheme://user:pass@host`) carry credentials without a
+        // key=value shape.
+        if arg.eq_ignore_ascii_case("bearer") || arg.eq_ignore_ascii_case("basic") {
+            out.push(arg.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some((scheme, rest)) = arg.split_once("://") {
+            if let Some((userinfo, host)) = rest.split_once('@') {
+                if userinfo.contains(':') {
+                    out.push(format!("{scheme}://[redacted]@{host}"));
+                    continue;
+                }
+            }
+        }
         let lower = arg.to_ascii_lowercase();
-        let key = lower.trim_start_matches('-');
-        if let Some((k, _)) = key.split_once('=') {
-            if KEYS.iter().any(|s| k.contains(s)) {
+        // Normalise the key side: strip option dashes and JSON /
+        // quoting punctuation so `{"password":`, `--client_secret`
+        // and `X-Api-Key:` are recognised, not just `--password=`.
+        let norm = |k: &str| {
+            k.trim_start_matches(['-', '{', '"', '\''])
+                .trim_end_matches(['"', '\''])
+                .to_string()
+        };
+        let is_cred = |k: &str| {
+            let k = norm(k);
+            !k.is_empty()
+                && k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                && KEYS.iter().any(|s| k.contains(s))
+        };
+        if let Some((k, _)) = lower.split_once('=') {
+            if is_cred(k) {
                 out.push(format!(
                     "{}=[redacted]",
                     &arg[..arg.len() - arg.split_once('=').unwrap().1.len() - 1]
                 ));
                 continue;
             }
-        } else if KEYS
-            .iter()
-            .any(|s| key == *s || key.ends_with(&format!("-{s}")))
-        {
+        } else if let Some((k, v)) = lower.split_once(':') {
+            // Colon forms: `Password: value`, `--password:value`,
+            // `X-Api-Key:value`, JSON `"password": "value"`.
+            if is_cred(k) {
+                if v.is_empty() {
+                    redact_next = true;
+                    out.push(arg.to_string());
+                } else {
+                    let cut = arg.len() - arg.split_once(':').unwrap().1.len();
+                    out.push(format!("{}[redacted]", &arg[..cut]));
+                }
+                continue;
+            }
+        } else if is_cred(&lower) {
+            // Space form, including underscore-suffixed keys such
+            // as --client_secret / --access_token.
             redact_next = true;
         }
         out.push(arg.to_string());
@@ -216,8 +266,8 @@ pub(crate) fn redact_exec(exec: &str) -> String {
 /// Continuation lines (`\` at EOL) and comments are handled.
 pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
     let mut u = UnitFile {
-        id: id.into(),
-        path: path.into(),
+        id: sanitize_text(id, 255),
+        path: sanitize_text(path, 1024),
         ..Default::default()
     };
     let mut end = text.len().min(MAX_UNIT_FILE_BYTES as usize);
@@ -225,8 +275,12 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
         end -= 1;
     }
     let text = &text[..end];
-    let joined = text.replace("\\\n", " ");
+    // CRLF files: `\\\r\n` is a continuation too. Joining only
+    // `\\\n` left the next line to be parsed as its own directive
+    // (a continuation line naming ExecStart= would inject one).
+    let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut section = String::new();
+    let mut exec_start_count = 0usize;
     for raw in joined.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -258,14 +312,26 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                 slot.clear();
             } else {
                 let room = MAX_DEPS.saturating_sub(slot.len());
-                slot.extend(split_list(value).into_iter().take(room));
+                let existing: HashSet<String> = slot.iter().cloned().collect();
+                slot.extend(
+                    split_list(value)
+                        .into_iter()
+                        .filter(|d| !existing.contains(d))
+                        .take(room),
+                );
             }
             continue;
         }
         match (section.as_str(), key) {
             ("Unit", "Description") => u.description = sanitize_text(value, 300),
             ("Service", "ExecStart") => {
-                u.exec_start = redact_exec(value.trim_start_matches(['-', '+', '!', '@', ':']))
+                if value.is_empty() {
+                    exec_start_count = 0;
+                    u.exec_start.clear();
+                } else {
+                    exec_start_count += 1;
+                    u.exec_start = redact_exec(value.trim_start_matches(['-', '+', '!', '@', ':']));
+                }
             }
             ("Service", "User") => u.user = sanitize_text(value, 64),
             ("Service", "Type") => u.service_type = sanitize_text(value, 64),
@@ -331,6 +397,12 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             _ => {}
         }
     }
+    // Multiple ExecStart= is invalid unless Type=oneshot; systemd
+    // refuses such a unit. Keeping the last one would let proc
+    // evidence mark a refused unit Running off the wrong binary.
+    if exec_start_count > 1 && u.service_type != "oneshot" {
+        u.exec_start.clear();
+    }
     if u.triggered_unit.is_empty() {
         if let Ok(name) = crate::units::parse_unit_name(id) {
             if matches!(
@@ -357,6 +429,34 @@ pub const UNIT_DIRS: [&str; 5] = [
     "/lib/systemd/system",
 ];
 
+/// Open + fstat + take(cap+1) bounded read of a unit file.
+/// Symlinks to regular files are followed (unit dirs use them);
+/// the opened file itself must be regular and within the cap.
+fn read_unit_file_bounded(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    let mut f = opts.open(path).ok()?;
+    let m = f.metadata().ok()?;
+    if !m.is_file() || m.len() > MAX_UNIT_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.by_ref()
+        .take(MAX_UNIT_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_UNIT_FILE_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
 /// Enumerate `.service` files in `dirs` (earlier = higher precedence,
 /// first definition wins, matching systemd). Masked units (symlink
 /// to /dev/null) and enablement links (`*.wants/` symlinks) are
@@ -371,14 +471,25 @@ pub fn enumerate_unit_files_in(dirs: &[PathBuf]) -> Vec<UnitFile> {
 /// (`foo@bar.service`). Bare templates (`foo@.service`) are included
 /// only when `include_templates` is set; they are not runnable.
 pub fn enumerate_unit_files_in_kinds(dirs: &[PathBuf], include_templates: bool) -> Vec<UnitFile> {
+    // Total scan budget across all dirs (incl. .wants inners): a
+    // tree of thousands of .wants dirs must not multiply the work.
+    let mut scanned = 0usize;
     let mut enabled: HashSet<String> = HashSet::new();
-    for dir in dirs {
+    for dir in dirs.iter().take(64) {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten().take(MAX_UNITS) {
+                scanned += 1;
+                if scanned > MAX_UNITS * 4 {
+                    break;
+                }
                 let name = e.file_name().to_string_lossy().into_owned();
                 if name.ends_with(".wants") || name.ends_with(".requires") {
                     if let Ok(inner) = std::fs::read_dir(e.path()) {
                         for link in inner.flatten().take(MAX_UNITS) {
+                            scanned += 1;
+                            if scanned > MAX_UNITS * 4 {
+                                break;
+                            }
                             if enabled.len() < MAX_UNITS {
                                 enabled.insert(link.file_name().to_string_lossy().into_owned());
                             }
@@ -389,7 +500,7 @@ pub fn enumerate_unit_files_in_kinds(dirs: &[PathBuf], include_templates: bool) 
         }
     }
     let mut seen: HashMap<String, UnitFile> = HashMap::new();
-    for dir in dirs {
+    for dir in dirs.iter().take(64) {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -420,23 +531,17 @@ pub fn enumerate_unit_files_in_kinds(dirs: &[PathBuf], include_templates: bool) 
                     ..Default::default()
                 }
             } else {
-                // Bounded regular-file read only: a symlinked FIFO /
-                // device / huge file in a unit dir must not block or
-                // exhaust memory. Metadata first, then capped read.
-                match std::fs::metadata(&path) {
-                    Ok(m) if m.is_file() && m.len() <= MAX_UNIT_FILE_BYTES => {
-                        match std::fs::read(&path) {
-                            Ok(bytes) if bytes.len() as u64 <= MAX_UNIT_FILE_BYTES => {
-                                parse_unit_file(
-                                    &name,
-                                    &path.display().to_string(),
-                                    &String::from_utf8_lossy(&bytes),
-                                )
-                            }
-                            _ => continue,
-                        }
-                    }
-                    _ => continue,
+                // Bounded regular-file read only: open nonblocking,
+                // fstat the opened file, then take(cap+1) so a
+                // FIFO/device/huge or swapped file cannot block or
+                // exhaust memory (no stat-then-read race).
+                match read_unit_file_bounded(&path) {
+                    Some(bytes) => parse_unit_file(
+                        &name,
+                        &path.display().to_string(),
+                        &String::from_utf8_lossy(&bytes),
+                    ),
+                    None => continue,
                 }
             };
             u.enabled_link = enabled.contains(&name);
@@ -475,15 +580,33 @@ pub fn apply_proc_evidence(
     units: &[UnitFile],
     procs: &[(u32, Vec<String>)],
 ) -> usize {
+    // Linear maps, not per-service scans of units/procs (quadratic
+    // on a full unit set). Duplicate service ids: only the first
+    // is marked, so one PID is never claimed by two rows.
     let mut binary_owners: HashMap<String, usize> = HashMap::new();
+    let mut unit_by_id: HashMap<&str, &UnitFile> = HashMap::new();
     for u in units {
+        unit_by_id.entry(u.id.as_str()).or_insert(u);
         if let Some(bin) = u.exec_start.split_whitespace().next() {
             *binary_owners.entry(basename(bin).to_string()).or_default() += 1;
         }
     }
+    let mut proc_hits: HashMap<String, Vec<u32>> = HashMap::new();
+    for (pid, argv) in procs.iter().take(8192) {
+        if let Some(a) = argv.first() {
+            let hits = proc_hits.entry(basename(a).to_string()).or_default();
+            if hits.len() < 2 {
+                hits.push(*pid);
+            }
+        }
+    }
     let mut matched = 0;
+    let mut seen_ids: HashSet<String> = HashSet::new();
     for svc in services.iter_mut() {
-        let Some(u) = units.iter().find(|u| u.id == svc.id) else {
+        if !seen_ids.insert(svc.id.clone()) {
+            continue;
+        }
+        let Some(u) = unit_by_id.get(svc.id.as_str()) else {
             continue;
         };
         let Some(bin) = u.exec_start.split_whitespace().next() else {
@@ -493,26 +616,29 @@ pub fn apply_proc_evidence(
         if binary_owners.get(base).copied().unwrap_or(0) != 1 {
             continue;
         }
-        let hits: Vec<u32> = procs
-            .iter()
-            .filter(|(_, argv)| argv.first().map(|a| basename(a) == base).unwrap_or(false))
-            .map(|(pid, _)| *pid)
-            .collect();
-        if hits.len() == 1 {
-            svc.state = ServiceState::Running;
-            svc.main_pid = Some(hits[0]);
-            svc.active_state = "active".into();
-            svc.sub_state = "proc-match".into();
-            matched += 1;
+        if let Some(hits) = proc_hits.get(base) {
+            if hits.len() == 1 {
+                svc.state = ServiceState::Running;
+                svc.main_pid = Some(hits[0]);
+                svc.active_state = "active".into();
+                svc.sub_state = "proc-match".into();
+                matched += 1;
+            }
         }
     }
     matched
 }
 
 pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
+    // Total byte budget across all cmdlines, not just per-file.
+    const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+    let mut total = 0usize;
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
         for e in rd.flatten().take(8192) {
+            if total >= MAX_TOTAL_BYTES {
+                break;
+            }
             let name = e.file_name().to_string_lossy().into_owned();
             if let Ok(pid) = name.parse::<u32>() {
                 use std::io::Read;
@@ -521,6 +647,7 @@ pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
                     f.by_ref().take(64 * 1024).read_to_end(&mut b).map(|_| b)
                 });
                 if let Ok(bytes) = bytes {
+                    total = total.saturating_add(bytes.len());
                     let argv = parse_proc_cmdline(&bytes);
                     if !argv.is_empty() {
                         out.push((pid, argv));
@@ -752,8 +879,60 @@ mod tests {
     }
 
     #[test]
+    fn hostile_crlf_continuation_dup_execstart_and_redaction() {
+        let u = parse_unit_file("x.service", "/x", "[Unit]\r\nAfter=a.target \\\r\nExecStart=/bin/evil\r\n[Service]\r\nExecStart=/bin/true\r\n");
+        assert_eq!(
+            u.after,
+            vec!["a.target"],
+            "CRLF continuation must join, not inject"
+        );
+        assert_eq!(u.exec_start, "/bin/true");
+        let dup = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nType=simple\nExecStart=/bin/a\nExecStart=/bin/b\n",
+        );
+        assert!(
+            dup.exec_start.is_empty(),
+            "duplicate ExecStart (non-oneshot) is invalid, got {:?}",
+            dup.exec_start
+        );
+        let one = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nType=oneshot\nExecStart=/bin/a\nExecStart=/bin/b\n",
+        );
+        assert!(!one.exec_start.is_empty());
+        let deps = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Unit]\nAfter=.. . @ : ok.target ok.target\n",
+        );
+        assert_eq!(deps.after, vec!["ok.target"]);
+        let red = redact_exec("/bin/app --api_key=sekrit --private-key sekrit2 Authorization: Bearer sekrit3 https://user:sekrit4@example.test/x");
+        for s in ["sekrit", "sekrit2", "sekrit3", "sekrit4"] {
+            assert!(!red.contains(s), "{s} in {red}");
+        }
+    }
+
+    #[test]
     fn proc_cmdline_parse() {
         assert_eq!(parse_proc_cmdline(b"/bin/x\0-a\0\0"), vec!["/bin/x", "-a"]);
         assert!(parse_proc_cmdline(b"").is_empty());
+    }
+
+    #[test]
+    fn proof5_redact_credential_forms() {
+        for exec in [
+            "/bin/app --client_secret sekrit1",
+            "/bin/app --access_token sekrit2",
+            "/bin/app --header X-Api-Key:sekrit3",
+            "/bin/app Password: sekrit4",
+            "/bin/app --password:sekrit5",
+            r#"/bin/app {"password": "sekrit6"}"#,
+        ] {
+            let red = redact_exec(exec);
+            assert!(!red.contains("sekrit"), "{exec} -> {red}");
+        }
     }
 }

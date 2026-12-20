@@ -2,7 +2,7 @@
 //! matrix/TRC conversion to sRGB for display.
 //!
 //! Profiles are read from PNG `iCCP`, JPEG APP2 `ICC_PROFILE`
-//! (multi-segment reassembly), WebP `ICCP`, and TIFF tag 34675.
+//! (multi-segment reassembly), WebP `ICCP`, and TIFF/BigTIFF tag 34675.
 //! Display conversion covers the common monitor-profile shape:
 //! RGB input, r/g/bXYZ primaries (D50 PCS) and r/g/bTRC tone
 //! curves (curveType or parametricType). Conversion is
@@ -10,8 +10,10 @@
 //! (D65) -> linear sRGB -> sRGB gamma. LUT-based A2B0 profiles
 //! (lut8/lut16 `mft1`/`mft2`, RGB in, XYZ or Lab PCS) convert via
 //! matrix -> input tables -> trilinear CLUT -> output tables.
-//! mAB/mBA, non-RGB and malformed profiles are reported by name
-//! and left unconverted — never silently misrendered as
+//! mAB A2B0 profiles (ICC v4: A curves -> CLUT -> M curves ->
+//! matrix -> B curves) convert too. mBA (PCS->device, the
+//! wrong direction for display), non-RGB and malformed
+//! profiles are reported by name and left unconverted — never silently misrendered as
 //! if they had been converted. sRGB profiles are recognised and
 //! passed through untouched.
 
@@ -69,7 +71,7 @@ pub fn extract_icc(data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
         jpeg_icc(data).map(|p| (p, "JPEG APP2"))
     } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         webp_iccp(data).map(|p| (p, "WebP ICCP"))
-    } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
+    } else if crate::metadata::is_tiff_container(data) {
         tiff_icc(data).map(|p| (p, "TIFF 34675"))
     } else {
         None
@@ -107,7 +109,13 @@ fn jpeg_icc(data: &[u8]) -> Option<Vec<u8>> {
         if data.get(pos) != Some(&0xFF) {
             break;
         }
-        let marker = *data.get(pos + 1)?;
+        // Skip 0xFF fill bytes before the marker code.
+        let mut marker_at = pos + 1;
+        while data.get(marker_at) == Some(&0xFF) {
+            marker_at += 1;
+        }
+        let marker = *data.get(marker_at)?;
+        pos = marker_at - 1;
         if marker == 0xDA || marker == 0xD9 {
             break;
         }
@@ -121,6 +129,12 @@ fn jpeg_icc(data: &[u8]) -> Option<Vec<u8>> {
         }
         let segment = data.get(pos + 4..pos + 2 + len)?;
         if marker == 0xE2 && segment.starts_with(b"ICC_PROFILE\0") && segment.len() >= 14 {
+            // Every chunk must agree on the total count; a
+            // later chunk overwriting it could make a partial
+            // or spliced profile look complete.
+            if total != 0 && segment[13] != total {
+                return None;
+            }
             total = segment[13];
             chunks.push((segment[12], &segment[14..]));
         }
@@ -162,40 +176,9 @@ fn webp_iccp(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn tiff_icc(data: &[u8]) -> Option<Vec<u8>> {
-    let le = data.starts_with(b"II");
-    let u16v = |b: &[u8]| -> Option<u16> {
-        let a: [u8; 2] = b.get(..2)?.try_into().ok()?;
-        Some(if le {
-            u16::from_le_bytes(a)
-        } else {
-            u16::from_be_bytes(a)
-        })
-    };
-    let u32v = |b: &[u8]| -> Option<u32> {
-        let a: [u8; 4] = b.get(..4)?.try_into().ok()?;
-        Some(if le {
-            u32::from_le_bytes(a)
-        } else {
-            u32::from_be_bytes(a)
-        })
-    };
-    let ifd = u32v(&data[4..8])? as usize;
-    let count = u16v(data.get(ifd..)?)? as usize;
-    for i in 0..count {
-        let e = data.get(ifd + 2 + i * 12..ifd + 14 + i * 12)?;
-        if u16v(e)? == 34675 {
-            let n = u32v(&e[4..8])? as usize;
-            if n > MAX_PROFILE {
-                return None;
-            }
-            if n <= 4 {
-                return Some(e[8..8 + n].to_vec());
-            }
-            let off = u32v(&e[8..12])? as usize;
-            return data.get(off..off + n).map(|s| s.to_vec());
-        }
-    }
-    None
+    // Classic and BigTIFF share the bounded tag reader with
+    // XMP/IPTC extraction (metadata::tiff_tag_bytes).
+    crate::metadata::tiff_tag_bytes(data, 34675, MAX_PROFILE)
 }
 
 // ------------------------------------------------------------- profile
@@ -205,7 +188,7 @@ struct Profile {
     space: [u8; 4],
     primaries: Option<[[f64; 3]; 3]>, // rXYZ, gXYZ, bXYZ columns
     trc: Option<[Trc; 3]>,
-    lut: Option<Lut>,
+    lut: Option<LutKind>,
 }
 
 /// Parsed A2B0 lut8/lut16. Table/CLUT values normalized 0..1;
@@ -385,6 +368,224 @@ fn parse_lut(t: &[u8], pcs_lab: bool) -> Option<Lut> {
     })
 }
 
+/// A2B0 in either ICC generation: lut8/lut16 (`mft1`/`mft2`)
+/// or lutAtoB (`mAB `, ICC v4).
+enum LutKind {
+    Mft(Lut),
+    Mab(Mab),
+}
+
+impl LutKind {
+    fn eval_xyz50(&self, rgb: [f64; 3]) -> [f64; 3] {
+        match self {
+            LutKind::Mft(lut) => lut.to_xyz50(lut.eval(rgb)),
+            LutKind::Mab(mab) => mab.eval_xyz50(rgb),
+        }
+    }
+}
+
+/// Parsed mAB: optional A curves, CLUT, M curves, matrix and
+/// B curves, evaluated in spec order. Curve/CLUT values are
+/// normalized 0..1; PCS decoding happens at the end.
+struct Mab {
+    a_curves: Option<[Trc; 3]>,
+    clut: Option<(usize, Vec<[f64; 3]>)>, // grid, nodes
+    m_curves: Option<[Trc; 3]>,
+    matrix: Option<([[f64; 3]; 3], [f64; 3])>,
+    b_curves: Option<[Trc; 3]>,
+    pcs_lab: bool,
+}
+
+impl Mab {
+    fn eval_xyz50(&self, rgb: [f64; 3]) -> [f64; 3] {
+        let apply = |curves: &Option<[Trc; 3]>, v: [f64; 3]| -> [f64; 3] {
+            match curves {
+                Some(c) => [
+                    c[0].linearize(v[0].clamp(0.0, 1.0)),
+                    c[1].linearize(v[1].clamp(0.0, 1.0)),
+                    c[2].linearize(v[2].clamp(0.0, 1.0)),
+                ],
+                None => v,
+            }
+        };
+        let mut v = apply(&self.a_curves, rgb);
+        if let Some((grid, nodes)) = &self.clut {
+            let g = *grid;
+            let pos = v.map(|x| x.clamp(0.0, 1.0) * (g - 1) as f64);
+            let lo = pos.map(|x| (x.floor() as usize).min(g - 2));
+            let fr = [
+                pos[0] - lo[0] as f64,
+                pos[1] - lo[1] as f64,
+                pos[2] - lo[2] as f64,
+            ];
+            let mut out = [0.0; 3];
+            for dx in 0..2 {
+                for dy in 0..2 {
+                    for dz in 0..2 {
+                        let w = [dx, dy, dz]
+                            .iter()
+                            .zip(fr.iter())
+                            .map(|(d, f)| if *d == 1 { *f } else { 1.0 - f })
+                            .product::<f64>();
+                        let idx = ((lo[0] + dx) * g + (lo[1] + dy)) * g + (lo[2] + dz);
+                        for ch in 0..3 {
+                            out[ch] += w * nodes[idx][ch];
+                        }
+                    }
+                }
+            }
+            v = out;
+        }
+        v = apply(&self.m_curves, v);
+        if let Some((m, offset)) = &self.matrix {
+            v = [
+                m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2] + offset[0],
+                m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2] + offset[1],
+                m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2] + offset[2],
+            ];
+        }
+        let v = apply(&self.b_curves, v);
+        // PCS decoding (ICC v4): XYZ is 0..1+32767/32768 across
+        // the normalized range; Lab is L 0..100, a/b -128..127.
+        if self.pcs_lab {
+            let (l, a, b) = (
+                v[0].clamp(0.0, 1.0) * 100.0,
+                v[1].clamp(0.0, 1.0) * 255.0 - 128.0,
+                v[2].clamp(0.0, 1.0) * 255.0 - 128.0,
+            );
+            let fy = (l + 16.0) / 116.0;
+            let f = [fy + a / 500.0, fy, fy - b / 200.0];
+            let inv = |t: f64| {
+                if t > 6.0 / 29.0 {
+                    t * t * t
+                } else {
+                    3.0 * (6.0 / 29.0) * (6.0 / 29.0) * (t - 16.0 / 116.0)
+                }
+            };
+            [0.9642 * inv(f[0]), inv(f[1]), 0.8249 * inv(f[2])]
+        } else {
+            let scale = 1.0 + 32767.0 / 32768.0;
+            [
+                v[0].clamp(0.0, 1.0) * scale,
+                v[1].clamp(0.0, 1.0) * scale,
+                v[2].clamp(0.0, 1.0) * scale,
+            ]
+        }
+    }
+}
+
+/// Byte length of one curv/para element (for walking the
+/// sequential per-channel curves in mAB), 4-byte aligned.
+fn curve_len(t: &[u8]) -> Option<usize> {
+    let raw = match t.get(..4)? {
+        b"curv" => {
+            let n = u32::from_be_bytes(t.get(8..12)?.try_into().ok()?) as usize;
+            if n > 65536 {
+                return None;
+            }
+            12 + n * 2
+        }
+        b"para" => {
+            let kind = u16::from_be_bytes(t.get(8..10)?.try_into().ok()?);
+            let nparams = [1usize, 3, 4, 5, 7].get(kind as usize).copied()?;
+            12 + nparams * 4
+        }
+        _ => return None,
+    };
+    Some((raw + 3) & !3)
+}
+
+fn parse_curves(t: &[u8], offset: usize) -> Option<Option<[Trc; 3]>> {
+    if offset == 0 {
+        return Some(None);
+    }
+    let mut curves = Vec::with_capacity(3);
+    let mut at = offset;
+    for _ in 0..3 {
+        let slice = t.get(at..)?;
+        curves.push(parse_trc(slice)?);
+        at += curve_len(slice)?;
+    }
+    Some(Some([curves.remove(0), curves.remove(0), curves.remove(0)]))
+}
+
+fn parse_mab(t: &[u8], pcs_lab: bool) -> Option<Mab> {
+    if t.get(..4)? != b"mAB " || t.len() < 32 || t[8] != 3 || t[9] != 3 {
+        return None;
+    }
+    let offset = |i: usize| -> Option<usize> {
+        Some(u32::from_be_bytes(t.get(12 + i * 4..16 + i * 4)?.try_into().ok()?) as usize)
+    };
+    // Offsets: B curves, matrix, M curves, CLUT, A curves.
+    let b_curves = parse_curves(t, offset(0)?)?;
+    let matrix = match offset(1)? {
+        0 => None,
+        at => {
+            let mut m = [[0.0; 3]; 3];
+            let mut off = [0.0; 3];
+            for r in 0..3 {
+                for c in 0..3 {
+                    m[r][c] = s15(t.get(at + (r * 3 + c) * 4..)?)?;
+                }
+                off[r] = s15(t.get(at + 36 + r * 4..)?)?;
+            }
+            Some((m, off))
+        }
+    };
+    let m_curves = parse_curves(t, offset(2)?)?;
+    let clut = match offset(3)? {
+        0 => None,
+        at => {
+            let head = t.get(at..at + 20)?;
+            let grid = head[0] as usize;
+            // Uniform grid for RGB input; other dimensions and
+            // precisions are named not-converted, not guessed.
+            if !(2..=64).contains(&grid) || head[1] != grid as u8 || head[2] != grid as u8 {
+                return None;
+            }
+            let precision = head[16];
+            if precision != 1 && precision != 2 {
+                return None;
+            }
+            let nodes = grid.checked_pow(3)?;
+            let values = nodes.checked_mul(3)?;
+            let need = values.checked_mul(precision as usize)?;
+            let body = t.get(at + 20..at + 20 + need)?;
+            let mut flat = Vec::with_capacity(values);
+            for i in 0..values {
+                flat.push(if precision == 1 {
+                    body[i] as f64 / 255.0
+                } else {
+                    u16::from_be_bytes(body[i * 2..i * 2 + 2].try_into().ok()?) as f64 / 65535.0
+                });
+            }
+            Some((
+                grid,
+                flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+            ))
+        }
+    };
+    let a_curves = parse_curves(t, offset(4)?)?;
+    // An mAB with no stage at all would silently claim a
+    // conversion it did not perform.
+    if a_curves.is_none()
+        && clut.is_none()
+        && m_curves.is_none()
+        && matrix.is_none()
+        && b_curves.is_none()
+    {
+        return None;
+    }
+    Some(Mab {
+        a_curves,
+        clut,
+        m_curves,
+        matrix,
+        b_curves,
+        pcs_lab,
+    })
+}
+
 #[derive(Clone)]
 enum Trc {
     Gamma(f64),
@@ -459,12 +660,16 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         return None;
     }
     let declared = u32::from_be_bytes(p[0..4].try_into().ok()?) as usize;
-    if declared > p.len() + 4 || declared < 132 {
+    // The header's own size field must fit the bytes present:
+    // a profile claiming more than was extracted is truncated,
+    // not "close enough" to convert with.
+    if declared > p.len() || declared < 132 {
         return None;
     }
+    let p = &p[..declared];
     let space: [u8; 4] = p[16..20].try_into().ok()?;
     let count = u32::from_be_bytes(p[128..132].try_into().ok()?) as usize;
-    if count > 256 {
+    if count > 256 || 132 + count * 12 > p.len() {
         return None;
     }
     let tag = |sig: &[u8; 4]| -> Option<&[u8]> {
@@ -500,7 +705,11 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         _ => None,
     };
     let pcs_lab = &p[20..24] == b"Lab ";
-    let lut = tag(b"A2B0").and_then(|t| parse_lut(t, pcs_lab));
+    let lut = tag(b"A2B0").and_then(|t| {
+        parse_lut(t, pcs_lab)
+            .map(LutKind::Mft)
+            .or_else(|| parse_mab(t, pcs_lab).map(LutKind::Mab))
+    });
     Some(Profile {
         name,
         space,
@@ -515,28 +724,34 @@ fn parse_desc(t: &[u8]) -> Option<String> {
         b"desc" => {
             // textDescriptionType: ASCII count at 8, then string.
             let n = u32::from_be_bytes(t.get(8..12)?.try_into().ok()?) as usize;
-            let s = t.get(12..12 + n.saturating_sub(1))?;
-            let s = String::from_utf8_lossy(s)
+            // Cap before allocating: a desc tag can declare
+            // megabytes of "name" the UI would carry whole.
+            let s = t.get(12..12 + n.saturating_sub(1).min(2048))?;
+            let s: String = String::from_utf8_lossy(s)
                 .trim()
                 .trim_matches('\0')
                 .trim()
-                .to_string();
+                .chars()
+                .take(512)
+                .collect();
             (!s.is_empty()).then_some(s)
         }
         b"mluc" => {
             // First record: language/country, length, offset.
             let len = u32::from_be_bytes(t.get(24..28)?.try_into().ok()?) as usize;
             let off = u32::from_be_bytes(t.get(28..32)?.try_into().ok()?) as usize;
-            let raw = t.get(off..off + len)?;
+            let raw = t.get(off..off + len.min(4096))?;
             let units: Vec<u16> = raw
                 .chunks_exact(2)
                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
                 .collect();
-            let s = String::from_utf16_lossy(&units)
+            let s: String = String::from_utf16_lossy(&units)
                 .trim()
                 .trim_matches('\0')
                 .trim()
-                .to_string();
+                .chars()
+                .take(512)
+                .collect();
             (!s.is_empty()).then_some(s)
         }
         _ => None,
@@ -587,15 +802,17 @@ const SRGB_PRIMARIES: [[f64; 3]; 3] = [
 ];
 
 fn is_srgb(profile: &Profile) -> bool {
-    if profile.name.to_ascii_lowercase().contains("srgb") {
-        return true;
-    }
+    // Primaries are authoritative when present: a wide-gamut
+    // profile merely *named* "...sRGB..." (or "Not sRGB")
+    // must still convert, not pass through as if it were
+    // sRGB. The name is only a fallback for profiles with no
+    // matrix tags at all.
     match &profile.primaries {
         Some(p) => p
             .iter()
             .zip(SRGB_PRIMARIES.iter())
             .all(|(a, b)| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.01)),
-        None => false,
+        None => profile.name.to_ascii_lowercase().contains("srgb"),
     }
 }
 
@@ -703,7 +920,7 @@ fn xyz50_to_pixel(xyz50: [f64; 3]) -> u32 {
     (enc(lin[0]) << 16) | (enc(lin[1]) << 8) | enc(lin[2])
 }
 
-fn convert_lut(img: &mut Image, lut: &Lut) {
+fn convert_lut(img: &mut Image, lut: &LutKind) {
     // Cache per distinct colour: photos repeat colours, CLUT
     // trilinear per pixel is the expensive path.
     // Bounded cache: a hostile photo can carry millions of
@@ -712,21 +929,20 @@ fn convert_lut(img: &mut Image, lut: &Lut) {
     for p in &mut img.pixels {
         let rgb = *p & 0x00FF_FFFF;
         if cache.len() >= 1 << 16 && !cache.contains_key(&rgb) {
-            let v = lut.eval([
+            let xyz = lut.eval_xyz50([
                 ((rgb >> 16) & 0xFF) as f64 / 255.0,
                 ((rgb >> 8) & 0xFF) as f64 / 255.0,
                 (rgb & 0xFF) as f64 / 255.0,
             ]);
-            *p = (*p & 0xFF00_0000) | xyz50_to_pixel(lut.to_xyz50(v));
+            *p = (*p & 0xFF00_0000) | xyz50_to_pixel(xyz);
             continue;
         }
         let out = *cache.entry(rgb).or_insert_with(|| {
-            let v = lut.eval([
+            xyz50_to_pixel(lut.eval_xyz50([
                 ((rgb >> 16) & 0xFF) as f64 / 255.0,
                 ((rgb >> 8) & 0xFF) as f64 / 255.0,
                 (rgb & 0xFF) as f64 / 255.0,
-            ]);
-            xyz50_to_pixel(lut.to_xyz50(v))
+            ]))
         });
         *p = (*p & 0xFF00_0000) | out;
     }
@@ -791,7 +1007,7 @@ mod tests {
 
     /// Build a minimal matrix/TRC ICC profile with the given
     /// description and primaries, gamma 2.2 TRCs.
-    fn make_profile(name: &str, prim: [[f64; 3]; 3]) -> Vec<u8> {
+    pub(super) fn make_profile(name: &str, prim: [[f64; 3]; 3]) -> Vec<u8> {
         let mut tags: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
         let mut desc = b"desc".to_vec();
         desc.extend([0; 4]);
@@ -976,6 +1192,153 @@ mod tests {
     }
 
     #[test]
+    fn mab_a2b0_xyz_and_lab_convert() {
+        // mAB with identity A/M/B curves, identity matrix and
+        // a 2^3 CLUT whose nodes are the sRGB primaries' D50
+        // XYZ (encoded /2), so red/white/black round-trip.
+        let identity_curves = |out: &mut Vec<u8>| {
+            for _ in 0..3 {
+                out.extend(b"curv");
+                out.extend([0; 4]);
+                out.extend(0u32.to_be_bytes()); // identity
+            }
+        };
+        let build = |pcs_lab: bool| -> Vec<u8> {
+            let mut mab = vec![0u8; 32];
+            mab[0..4].copy_from_slice(b"mAB ");
+            mab[8] = 3;
+            mab[9] = 3;
+            let mut offsets = [0u32; 5];
+            // B curves, matrix, M curves, CLUT, A curves.
+            offsets[0] = mab.len() as u32;
+            identity_curves(&mut mab);
+            offsets[1] = mab.len() as u32;
+            for r in 0..3 {
+                for c in 0..3 {
+                    let v: i32 = if r == c { 65536 } else { 0 };
+                    mab.extend(v.to_be_bytes());
+                }
+            }
+            mab.extend([0; 12]); // offsets
+            offsets[2] = mab.len() as u32;
+            identity_curves(&mut mab);
+            offsets[3] = mab.len() as u32;
+            let mut grid = [0u8; 16];
+            grid[0] = 2;
+            grid[1] = 2;
+            grid[2] = 2;
+            mab.extend(grid);
+            mab.push(1); // precision u8
+            mab.extend([0; 3]);
+            for r in 0..2 {
+                for g in 0..2 {
+                    for b in 0..2 {
+                        if pcs_lab {
+                            // Only black/white corners matter
+                            // for this test; others mid-gray.
+                            let l = if r + g + b == 3 {
+                                255
+                            } else if r + g + b == 0 {
+                                0
+                            } else {
+                                128
+                            };
+                            mab.extend([l, 128, 128]);
+                        } else {
+                            let xyz = [
+                                r as f64 * SRGB_PRIMARIES[0][0]
+                                    + g as f64 * SRGB_PRIMARIES[1][0]
+                                    + b as f64 * SRGB_PRIMARIES[2][0],
+                                r as f64 * SRGB_PRIMARIES[0][1]
+                                    + g as f64 * SRGB_PRIMARIES[1][1]
+                                    + b as f64 * SRGB_PRIMARIES[2][1],
+                                r as f64 * SRGB_PRIMARIES[0][2]
+                                    + g as f64 * SRGB_PRIMARIES[1][2]
+                                    + b as f64 * SRGB_PRIMARIES[2][2],
+                            ];
+                            for v in xyz {
+                                mab.push((v / 2.0 * 255.0).round() as u8);
+                            }
+                        }
+                    }
+                }
+            }
+            offsets[4] = mab.len() as u32;
+            identity_curves(&mut mab);
+            for (i, off) in offsets.iter().enumerate() {
+                mab[12 + i * 4..16 + i * 4].copy_from_slice(&off.to_be_bytes());
+            }
+            // Profile: desc + A2B0(mAB).
+            let mut desc = b"desc".to_vec();
+            desc.extend([0; 4]);
+            desc.extend(10u32.to_be_bytes());
+            desc.extend(b"mAB Test\0");
+            let tags: [(&[u8; 4], Vec<u8>); 2] = [(b"desc", desc), (b"A2B0", mab)];
+            let mut prof = vec![0u8; 128 + 4 + tags.len() * 12];
+            prof[12..16].copy_from_slice(b"mntr");
+            prof[16..20].copy_from_slice(b"RGB ");
+            prof[20..24].copy_from_slice(if pcs_lab { b"Lab " } else { b"XYZ " });
+            prof[36..40].copy_from_slice(b"acsp");
+            prof[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+            let mut off = prof.len();
+            for (i, (sig, body)) in tags.iter().enumerate() {
+                let e = 132 + i * 12;
+                prof[e..e + 4].copy_from_slice(*sig);
+                prof[e + 4..e + 8].copy_from_slice(&(off as u32).to_be_bytes());
+                prof[e + 8..e + 12].copy_from_slice(&(body.len() as u32).to_be_bytes());
+                prof.extend_from_slice(body);
+                off += body.len();
+                while prof.len() % 4 != 0 {
+                    prof.push(0);
+                    off += 1;
+                }
+            }
+            let size = prof.len() as u32;
+            prof[0..4].copy_from_slice(&size.to_be_bytes());
+            prof
+        };
+        for pcs_lab in [false, true] {
+            let data = jpeg_with_icc(&build(pcs_lab));
+            let info = color_info(&data).unwrap();
+            assert_eq!(
+                info.conversion,
+                Conversion::ConvertedToSrgb,
+                "lab={pcs_lab}"
+            );
+            let img = Image::new(3, 1, vec![0xFFFF_FFFF, 0xFF00_0000, 0xFFFF_0000]);
+            let (out, _) = apply_color_profile(&data, img);
+            let ch = |p: u32, sh: u32| ((p >> sh) & 0xFF) as i32;
+            assert!(
+                (ch(out.pixels[0], 16) - 255).abs() <= 4,
+                "white {:08x} lab={pcs_lab}",
+                out.pixels[0]
+            );
+            assert!(ch(out.pixels[1], 16) <= 4, "black {:08x}", out.pixels[1]);
+            if !pcs_lab {
+                assert!(
+                    (ch(out.pixels[2], 16) - 255).abs() <= 6,
+                    "red {:08x}",
+                    out.pixels[2]
+                );
+                assert!(
+                    ch(out.pixels[2], 8) <= 16 && ch(out.pixels[2], 0) <= 16,
+                    "red {:08x}",
+                    out.pixels[2]
+                ); // u8 CLUT quantization
+            }
+        }
+        // Hostile mAB headers refuse, never panic.
+        assert!(parse_mab(b"mAB ", false).is_none());
+        let mut bad = build(false);
+        bad.truncate(bad.len() / 2);
+        let size = bad.len() as u32;
+        bad[0..4].copy_from_slice(&size.to_be_bytes());
+        if let Some(info) = color_info(&jpeg_with_icc(&bad)) {
+            assert_eq!(info.conversion, Conversion::NotConverted);
+        }
+    }
+
+    #[test]
     fn extraction_containers_and_hostile() {
         let profile = make_profile("Test RGB", SRGB_PRIMARIES);
         // WebP ICCP.
@@ -1003,5 +1366,39 @@ mod tests {
         assert_eq!(info.conversion, Conversion::ConvertedToSrgb);
         let (out, _) = apply_color_profile(&qoi, Image::new(1, 1, vec![0xFF80_8080]));
         assert!(((out.pixels[0] >> 16) & 0xFF) > 0x80);
+    }
+}
+
+#[cfg(test)]
+mod chunk4_tests {
+    use super::*;
+
+    #[test]
+    fn srgb_name_does_not_override_wide_gamut_primaries() {
+        // Display-P3 primaries with a name containing "sRGB":
+        // primaries are authoritative, so this must convert,
+        // not pass through as if it were sRGB.
+        let p3 = [
+            [0.5151, 0.2412, -0.0011],
+            [0.2919, 0.6922, 0.0419],
+            [0.1572, 0.0666, 0.7841],
+        ];
+        let profile = tests::make_profile("Not sRGB (Display P3)", p3);
+        let parsed = parse_profile(&profile).unwrap();
+        assert!(!is_srgb(&parsed));
+    }
+
+    #[test]
+    fn truncated_profile_declared_size_refused() {
+        let srgb = [
+            [0.4360657, 0.2224885, 0.0139160],
+            [0.3851471, 0.7168732, 0.0970764],
+            [0.1430664, 0.0606079, 0.7140961],
+        ];
+        let mut profile = tests::make_profile("sRGB", srgb);
+        // Claim 4 more bytes than are present.
+        let declared = u32::from_be_bytes(profile[0..4].try_into().unwrap()) + 4;
+        profile[0..4].copy_from_slice(&declared.to_be_bytes());
+        assert!(parse_profile(&profile).is_none());
     }
 }

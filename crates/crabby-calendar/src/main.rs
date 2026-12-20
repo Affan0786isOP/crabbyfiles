@@ -761,8 +761,18 @@ struct CalendarForm {
     confirm_delete: bool,
 }
 
+/// Scheduling-assistant dialog state: the tested
+/// `SchedulingAssistantModel` plus the event form to return
+/// to (Apply writes the chosen slot back into it).
+struct SchedulingForm {
+    model: SchedulingAssistantModel,
+    return_form: Box<NewEventForm>,
+    window_days: i64,
+}
+
 enum Dialog {
     New(Box<NewEventForm>),
+    Scheduling(Box<SchedulingForm>),
     Calendar(Box<CalendarForm>),
     Detail {
         event_id: String,
@@ -2464,6 +2474,93 @@ impl App {
         }
     }
 
+    /// Open the scheduling assistant from the event form:
+    /// organizer busy time comes from the local store plus
+    /// tentative holds; named attendees carry no imported
+    /// free/busy here, so they read as free inside working
+    /// hours — the dialog says so, never invents their time.
+    fn open_scheduling(&mut self) {
+        let Some(Dialog::New(form)) = std::mem::replace(&mut self.dialog, None) else {
+            return;
+        };
+        let window_days = 7;
+        let model = self.build_scheduling_model(
+            form.date,
+            form.duration_minutes,
+            &form.attendees,
+            window_days,
+            false,
+        );
+        self.dialog = Some(Dialog::Scheduling(Box::new(SchedulingForm {
+            model,
+            return_form: form,
+            window_days,
+        })));
+        self.editing = false;
+        self.pending_focus = Some("scheduling:apply".into());
+    }
+
+    fn build_scheduling_model(
+        &self,
+        date: Date,
+        duration_minutes: i64,
+        attendees_text: &str,
+        window_days: i64,
+        include_conflicting: bool,
+    ) -> SchedulingAssistantModel {
+        let start = DateTime::midnight(date);
+        let end = DateTime::midnight(date.add_days(window_days));
+        let mut organizer = availability_from_store_assuming_utc(
+            &self.store,
+            "you (local calendars)",
+            TimeZone::utc(),
+            WorkingHours::default(),
+            true,
+            start,
+            end,
+        );
+        for hold in self.meta.holds.active_between(start, end) {
+            if let Some(period) = BusyPeriod::new(hold.start, hold.end, FbType::BusyTentative) {
+                organizer.busy.push(period);
+            }
+        }
+        let mut attendees = vec![organizer];
+        for name in attendees_text
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .take(MAX_ATTENDEES - 1)
+        {
+            attendees.push(AttendeeAvailability::new(name, TimeZone::utc()));
+        }
+        let duration = duration_minutes.clamp(15, 24 * 60) as u32;
+        let mut request = SchedulingRequest::new(start, end, duration);
+        request.include_conflicting = include_conflicting;
+        request.max_results = 24;
+        let mut model = SchedulingAssistantModel::new(attendees, request);
+        model.refresh();
+        model
+    }
+
+    fn refresh_scheduling(&mut self) {
+        // Rebuild from the return form so window/conflicting
+        // changes and any hold edits are honoured.
+        let Some(Dialog::Scheduling(sf)) = &self.dialog else {
+            return;
+        };
+        let include = sf.model.request.include_conflicting;
+        let days = sf.window_days;
+        let (date, dur, att) = (
+            sf.return_form.date,
+            sf.return_form.duration_minutes,
+            sf.return_form.attendees.clone(),
+        );
+        let model = self.build_scheduling_model(date, dur, &att, days, include);
+        if let Some(Dialog::Scheduling(sf)) = &mut self.dialog {
+            sf.model = model;
+        }
+    }
+
     fn close_dialog(&mut self) {
         self.graph_delete_armed = None;
         self.dialog = None;
@@ -2586,6 +2683,16 @@ impl App {
                 return;
             }
         }
+        if let Some(n) = id.strip_prefix("scheduling:slot:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if let Some(Dialog::Scheduling(sf)) = &mut self.dialog {
+                    if i < sf.model.candidates.len() {
+                        sf.model.selected = Some(i);
+                    }
+                }
+            }
+            return;
+        }
         match id {
             "search" => self.editing = true,
             "today" if self.dialog.is_none() => self.focus = self.today,
@@ -2662,6 +2769,65 @@ impl App {
                     };
                 }
             }
+            "form:find-time" => {
+                if matches!(self.dialog, Some(Dialog::New(_))) {
+                    self.open_scheduling();
+                }
+            }
+            "scheduling:back" => {
+                if let Some(Dialog::Scheduling(sf)) = std::mem::replace(&mut self.dialog, None) {
+                    self.dialog = Some(Dialog::New(sf.return_form));
+                    self.editing = true;
+                    self.pending_focus = Some("form:find-time".into());
+                }
+            }
+            "scheduling:apply" => {
+                let chosen = match &self.dialog {
+                    Some(Dialog::Scheduling(sf)) => {
+                        sf.model.selected_candidate().map(|c| (c.start, c.end))
+                    }
+                    _ => None,
+                };
+                if let Some((start, end)) = chosen {
+                    if let Some(Dialog::Scheduling(mut sf)) =
+                        std::mem::replace(&mut self.dialog, None)
+                    {
+                        sf.return_form.date = start.date;
+                        sf.return_form.start_hour = start.time.hour;
+                        sf.return_form.start_minute = start.time.minute;
+                        sf.return_form.duration_minutes = (start.seconds_until(end) / 60).max(15);
+                        sf.return_form.all_day = false;
+                        self.status = format!(
+                            "Start set to {} {} UTC from the scheduling assistant.",
+                            start.date.pretty(),
+                            start.time.hhmm()
+                        );
+                        self.dialog = Some(Dialog::New(sf.return_form));
+                        self.editing = true;
+                        self.pending_focus = Some("form:save".into());
+                    }
+                } else {
+                    self.status = "No slot selected: pick a candidate first.".into();
+                }
+            }
+            "scheduling:window" => {
+                if let Some(Dialog::Scheduling(sf)) = &mut self.dialog {
+                    sf.window_days = match sf.window_days {
+                        1 => 3,
+                        3 => 7,
+                        7 => 14,
+                        _ => 1,
+                    };
+                }
+                self.refresh_scheduling();
+            }
+            "scheduling:conflicting" => {
+                if let Some(Dialog::Scheduling(sf)) = &mut self.dialog {
+                    sf.model.request.include_conflicting = !sf.model.request.include_conflicting;
+                }
+                self.refresh_scheduling();
+            }
+            "scheduling:refresh" => self.refresh_scheduling(),
             "form:page-event" => {
                 if let Some(Dialog::New(form)) = &mut self.dialog {
                     form.page = 0;
@@ -3190,6 +3356,7 @@ fn dialog_rect(w: f32, h: f32, app: &App) -> Rect {
     let (dw, dh) = match app.dialog {
         Some(Dialog::New(_)) => (560.0, 740.0),
         Some(Dialog::CalDav(_)) => (560.0, 584.0),
+        Some(Dialog::Scheduling(_)) => (640.0, 660.0),
         Some(Dialog::Calendar(_)) => (480.0, 440.0),
         _ => (520.0, 500.0),
     };
@@ -5358,6 +5525,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             Some(Dialog::New(_)) => app.locale.new_event_dialog,
             Some(Dialog::Detail { .. }) => app.locale.event_details_dialog,
             Some(Dialog::CalDav(_)) => app.locale.caldav_sync_dialog,
+            Some(Dialog::Scheduling(_)) => "Scheduling assistant dialog",
             Some(Dialog::Calendar(_)) => app.locale.calendar_dialog,
             None => app.locale.dialog_word,
         })
@@ -5880,6 +6048,19 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     t.text_muted
                 },
             );
+            if form.page == 0 {
+                let find = Rect::new(r.x() + 24.0, cancel.y(), 150.0, 38.0);
+                app.hits.push_semantic(
+                    find,
+                    "form:find-time",
+                    HitMeta::button(
+                        "Find a time: scheduling assistant over local calendars and holds",
+                    )
+                    .group(app.locale.event_actions)
+                    .disabled(blocked),
+                );
+                button(app, text, p, find, "Find a time", false);
+            }
             button(app, text, p, cancel, app.locale.cancel, false);
             button(
                 app,
@@ -6229,6 +6410,166 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             button(app, text, p, cancel, app.locale.cancel, false);
             button(app, text, p, primary, app.locale.save, true);
+        }
+        Some(Dialog::Scheduling(sf)) => {
+            // Scheduling assistant (Chunk 3): paints the tested
+            // SchedulingAssistantModel. Organizer busy time is
+            // local calendars + tentative holds; attendees have
+            // no imported free/busy in this dialog and the
+            // subtitle says so instead of inventing their time.
+            text.draw(p, "Find a time", r.x() + 28.0, r.y() + 44.0, 20.0, t.text);
+            text.draw(
+                p,
+                &text.fit(
+                    "Ranked slots from your local calendars and tentative holds (UTC, working hours 09:00-17:00 Mon-Fri). Attendees have no imported free/busy here, so they only constrain working hours.",
+                    12.5,
+                    r.width() - 56.0,
+                ),
+                r.x() + 28.0,
+                r.y() + 68.0,
+                12.5,
+                t.text_muted,
+            );
+            let controls_y = r.y() + 84.0;
+            let controls: [(&str, String, f32); 3] = [
+                (
+                    "scheduling:window",
+                    format!("Window: {} day(s)", sf.window_days),
+                    150.0,
+                ),
+                (
+                    "scheduling:conflicting",
+                    if sf.model.request.include_conflicting {
+                        "Conflicting: shown".into()
+                    } else {
+                        "Conflicting: hidden".into()
+                    },
+                    170.0,
+                ),
+                ("scheduling:refresh", "Refresh".into(), 104.0),
+            ];
+            let mut cx = r.x() + 28.0;
+            for (id, label, wdt) in &controls {
+                let rect = Rect::new(cx, controls_y, *wdt, 36.0);
+                app.hits.push_semantic(
+                    rect,
+                    *id,
+                    HitMeta::button(label.clone())
+                        .group("Scheduling assistant controls")
+                        .disabled(blocked),
+                );
+                button(app, text, p, rect, label, false);
+                cx += wdt + 10.0;
+            }
+            let rows = sf.model.rows(app.locale);
+            let list_top = controls_y + 52.0;
+            let row_h = 52.0;
+            let visible = (((r.bottom() - 76.0) - list_top) / row_h).floor().max(1.0) as usize;
+            let selected = sf.model.selected.unwrap_or(0);
+            let start_idx = selected.saturating_sub(visible.saturating_sub(1));
+            for (offset, row) in rows.iter().skip(start_idx).take(visible).enumerate() {
+                let i = start_idx + offset;
+                let rect = Rect::new(
+                    r.x() + 28.0,
+                    list_top + offset as f32 * row_h,
+                    r.width() - 56.0,
+                    row_h - 8.0,
+                );
+                let is_selected = sf.model.selected == Some(i);
+                p.rounded_rect(
+                    rect,
+                    10.0,
+                    if is_selected {
+                        t.control
+                    } else {
+                        t.dialog_card()
+                    },
+                );
+                p.border(
+                    rect,
+                    10.0,
+                    if is_selected { 1.6 } else { 1.0 },
+                    if is_selected { BRAND } else { t.border },
+                );
+                text.draw(
+                    p,
+                    &text.fit(&row.label, 14.0, rect.width() - 150.0),
+                    rect.x() + 14.0,
+                    rect.y() + 20.0,
+                    14.0,
+                    t.text,
+                );
+                if !row.score_label.is_empty() {
+                    text.draw_right(
+                        p,
+                        &row.score_label,
+                        rect.right() - 14.0,
+                        rect.y() + 20.0,
+                        12.5,
+                        if row.everyone_free {
+                            BRAND
+                        } else {
+                            t.text_muted
+                        },
+                    );
+                }
+                if !row.detail.is_empty() {
+                    text.draw(
+                        p,
+                        &text.fit(&row.detail, 12.0, rect.width() - 28.0),
+                        rect.x() + 14.0,
+                        rect.y() + 38.0,
+                        12.0,
+                        t.text_muted,
+                    );
+                }
+                if !sf.model.candidates.is_empty() {
+                    app.hits.push_semantic(
+                        rect,
+                        format!("scheduling:slot:{i}"),
+                        HitMeta::button(row.a11y_label.clone())
+                            .role(ui::Role::RadioButton)
+                            .group("Candidate slots")
+                            .checked(is_selected)
+                            .selected(is_selected)
+                            .disabled(blocked),
+                    );
+                }
+            }
+            if rows.len() > visible {
+                text.draw(
+                    p,
+                    &format!(
+                        "Showing {}-{} of {} slots; select a slot, then Apply.",
+                        start_idx + 1,
+                        (start_idx + visible).min(rows.len()),
+                        rows.len()
+                    ),
+                    r.x() + 28.0,
+                    r.bottom() - 76.0,
+                    12.0,
+                    t.text_muted,
+                );
+            }
+            let back = Rect::new(r.x() + 28.0, r.bottom() - 58.0, 130.0, 38.0);
+            let apply = Rect::new(r.right() - 28.0 - 150.0, r.bottom() - 58.0, 150.0, 38.0);
+            app.hits.push_semantic(
+                back,
+                "scheduling:back",
+                HitMeta::button("Back to event form")
+                    .group("Scheduling assistant actions")
+                    .disabled(blocked),
+            );
+            app.hits.push_semantic(
+                apply,
+                "scheduling:apply",
+                HitMeta::button("Use selected slot as the event start")
+                    .group("Scheduling assistant actions")
+                    .shortcut("Enter")
+                    .disabled(blocked || sf.model.selected_candidate().is_none()),
+            );
+            button(app, text, p, back, "Back", false);
+            button(app, text, p, apply, "Use this time", true);
         }
         Some(Dialog::CalDav(form)) => {
             text.draw(
@@ -7859,6 +8200,8 @@ fn main() {
                         _ => form.password.push_str(&filtered),
                     }
                 }
+                // Scheduling dialog has no text fields.
+                Some(Dialog::Scheduling(_)) => {}
                 None => app.query.push_str(&s),
             },
             Some(WindowEvent::Key {
@@ -7928,6 +8271,7 @@ fn main() {
                             form.password.pop();
                         }
                     },
+                    Some(Dialog::Scheduling(_)) => {}
                     None => {
                         app.query.pop();
                     }
@@ -8923,6 +9267,53 @@ mod a11y_tests {
             .entries()
             .any(|(_, id, _)| id == "year-day:2026-12-17"));
     }
+    #[test]
+    fn scheduling_dialog_opens_applies_and_back_preserves_form() {
+        let mut app = drawn_app(ViewKind::Month);
+        app.open_new_event();
+        if let Some(Dialog::New(form)) = &mut app.dialog {
+            form.title = "Planning".into();
+            form.attendees = "ada@example.com, grace@example.com".into();
+            form.duration_minutes = 60;
+        }
+        app.activate("form:find-time");
+        let Some(Dialog::Scheduling(sf)) = &app.dialog else {
+            panic!("scheduling dialog should open");
+        };
+        assert_eq!(sf.model.attendees.len(), 3, "organizer + 2 attendees");
+        assert!(!sf.model.candidates.is_empty(), "weekday slots exist");
+        assert!(sf.model.selected_candidate().is_some());
+        // Window cycler rebuilds the model.
+        app.activate("scheduling:window");
+        let Some(Dialog::Scheduling(sf)) = &app.dialog else {
+            panic!()
+        };
+        assert_eq!(sf.window_days, 14);
+        // Back returns the untouched form.
+        app.activate("scheduling:back");
+        let Some(Dialog::New(form)) = &app.dialog else {
+            panic!()
+        };
+        assert_eq!(form.title, "Planning");
+        // Reopen, pick the second slot, apply writes it back.
+        app.activate("form:find-time");
+        app.activate("scheduling:slot:1");
+        let chosen = match &app.dialog {
+            Some(Dialog::Scheduling(sf)) => sf.model.selected_candidate().map(|c| c.start),
+            _ => None,
+        }
+        .expect("second slot selected");
+        app.activate("scheduling:apply");
+        let Some(Dialog::New(form)) = &app.dialog else {
+            panic!()
+        };
+        assert_eq!(form.date, chosen.date);
+        assert_eq!(form.start_hour, chosen.time.hour);
+        assert_eq!(form.start_minute, chosen.time.minute);
+        assert_eq!(form.duration_minutes, 60);
+        assert!(!form.all_day);
+    }
+
     fn graph_demo_app() -> App {
         let mut app = drawn_app(ViewKind::Month);
         let local_id = app.store.calendars[0].id.clone();

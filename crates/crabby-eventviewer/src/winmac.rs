@@ -25,6 +25,9 @@ use crate::{Event, Level};
 
 /// Days since 1970-01-01 for a civil date (Hinnant's algorithm).
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y.clamp(0, 9999);
+    let m = m.clamp(1, 12);
+    let d = d.clamp(1, 31);
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;
@@ -39,7 +42,11 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 /// applied when present; naive values treated as UTC for sorting).
 pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     let s = s.trim();
-    if s.len() < 19 {
+    if s.len() < 19 || s.len() > 64 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || !(b[10] == b'T' || b[10] == b' ') || b[13] != b':' || b[16] != b':' {
         return None;
     }
     let y: i64 = s.get(0..4)?.parse().ok()?;
@@ -48,22 +55,46 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     let h: i64 = s.get(11..13)?.parse().ok()?;
     let mi: i64 = s.get(14..16)?.parse().ok()?;
     let sec: i64 = s.get(17..19)?.parse().ok()?;
-    let mut epoch = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec;
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&mo) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+    };
+    if d == 0 || d > dim {
+        return None;
+    }
+    let mut epoch = days_from_civil(y, mo, d)
+        .checked_mul(86_400)?
+        .checked_add(h * 3600 + mi * 60 + sec)?;
     // UTC offset: trailing Z, or ±HH:MM / ±HHMM after the time part.
     let tail = &s[19..];
     if let Some(pos) = tail.rfind(['+', '-']) {
         let off = &tail[pos..];
         let digits: String = off.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.len() >= 3 {
-            let oh: i64 = digits[..digits.len() - 2].parse().ok()?;
-            let om: i64 = digits[digits.len() - 2..].parse().ok()?;
-            let delta = oh * 3600 + om * 60;
-            if off.starts_with('+') {
-                epoch -= delta;
-            } else {
-                epoch += delta;
-            }
+        if !(3..=4).contains(&digits.len()) || off.len() > 6 {
+            return None;
         }
+        let oh: i64 = digits[..digits.len() - 2].parse().ok()?;
+        let om: i64 = digits[digits.len() - 2..].parse().ok()?;
+        if oh > 14 || om > 59 {
+            return None;
+        }
+        let delta = oh * 3600 + om * 60;
+        epoch = if off.starts_with('+') {
+            epoch.checked_sub(delta)?
+        } else {
+            epoch.checked_add(delta)?
+        };
     }
     Some(epoch)
 }
@@ -298,10 +329,16 @@ pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
 pub(crate) fn load_mac_unified(limit: usize) -> Result<Vec<Event>, String> {
     // `log show` has no count limit; bound by time window and keep
     // the newest `limit`. 10 minutes of unified log is already a lot.
-    let out = std::process::Command::new("log")
-        .args(["show", "--style", "ndjson", "--last", "10m", "--info"])
-        .output()
-        .map_err(|e| format!("could not run log: {e}"))?;
+    let out = crate::run_bounded_cmd(
+        "log",
+        &["show", "--style", "ndjson", "--last", "10m", "--info"],
+        std::time::Duration::from_secs(30),
+        16 * 1024 * 1024,
+    )
+    .map_err(|e| format!("could not run log: {e}"))?;
+    if out.timed_out {
+        return Err("log show timed out after 30s".into());
+    }
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if err.is_empty() {
@@ -565,5 +602,28 @@ not json
         assert!(events[1].sort_key > events[0].sort_key);
         assert_eq!(mac_log_level("Fault"), Level::Critical);
         assert_eq!(mac_log_level("Debug"), Level::Debug);
+    }
+}
+
+#[cfg(test)]
+mod chunk3_iso_tests {
+    use super::parse_iso8601_epoch;
+    #[test]
+    fn iso8601_range_and_overflow_validation() {
+        assert!(parse_iso8601_epoch("2026-12-15T21:33:33Z").is_some());
+        assert!(parse_iso8601_epoch("2024-02-29T00:00:00Z").is_some());
+        for bad in [
+            "2026-13-01T00:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "2023-02-29T00:00:00Z",
+            "2026-12-15T24:00:00Z",
+            "2026-12-15T00:60:00Z",
+            "1969-12-31T23:59:59Z",
+            "9999-12-31T23:59:59+99:99",
+            "2026/12/15T21:33:33Z",
+            "2026-12-15T21:33:33+123456789",
+        ] {
+            assert!(parse_iso8601_epoch(bad).is_none(), "{bad}");
+        }
     }
 }

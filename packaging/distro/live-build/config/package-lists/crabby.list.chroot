@@ -7,6 +7,16 @@ xserver-xorg-input-all
 x11-xserver-utils
 openbox
 lightdm
+# Greeter pinned explicitly: lightdm alone only Recommends a
+# greeter, and live-build may not install Recommends -- without
+# this the display manager could come up with no login screen.
+lightdm-gtk-greeter
+# Polkit authentication agent: polkitd+pkexec (below) can only
+# prompt if an agent runs in the session; without one auth_admin
+# requests fail silently. lxpolkit is the small X11/GTK agent
+# (mate-polkit would pull in MATE libraries for no gain here);
+# the Openbox autostarts launch it.
+lxpolkit
 network-manager
 dbus-x11
 libx11-6
@@ -99,3 +109,33 @@ locales
 keyboard-configuration
 console-setup
 tzdata
+# Suite-invoked session tools (Settings/quick-settings/shell call
+# these by name; absent, the feature dead-ends): gsettings/gio
+# (libglib2.0-bin) with the schemas + dconf service behind them,
+# setxkbmap (x11-xkb-utils) for keyboard layout apply,
+# xdg-user-dirs for home folder creation, power-profiles-daemon
+# for power mode, CUPS client+server for printing, notify-send
+# (libnotify-bin) for shell notifications.
+libglib2.0-bin
+gsettings-desktop-schemas
+dconf-service
+x11-xkb-utils
+xdg-user-dirs
+power-profiles-daemon
+cups-client
+cups
+libnotify-bin
+# Filesystem tools for the disk manager / removable media:
+# exFAT, XFS and NTFS volumes must mount/format/check. (The
+# installer's root-filesystem choices stay ext4/btrfs; xfsprogs
+# is for managing existing XFS volumes, not a root choice.)
+exfatprogs
+xfsprogs
+ntfs-3g
+# Time sync: systemd-timesyncd is split out of systemd in trixie;
+# without it the clock never NTP-syncs.
+systemd-timesyncd
+# Emoji + CJK coverage: DejaVu/Noto core have neither colour
+# emoji nor CJK glyphs, so chat/web content would tofu.
+fonts-noto-color-emoji
+fonts-noto-cjk

@@ -44,6 +44,15 @@ use std::f64::consts::PI;
 const ZERO_CROSSINGS: f64 = 32.0;
 /// Kaiser window beta (~-90 dB stopband design target).
 const KAISER_BETA: f64 = 10.0;
+/// Rate/channel clamps: a forged header rate (1 Hz or
+/// 4 GHz) or CLI `--resample` value must not turn one input
+/// frame into unbounded output work. Real audio rates live
+/// well inside this range; out-of-range requests clamp to
+/// the nearest bound (callers that need exactness validate
+/// before constructing, as the CLI does).
+pub const MIN_RATE: u32 = 4_000;
+pub const MAX_RATE: u32 = 768_000;
+const MAX_CHANNELS: usize = 64;
 
 pub struct Resampler {
     in_rate: u32,
@@ -68,13 +77,13 @@ pub struct Resampler {
 
 impl Resampler {
     pub fn new(in_rate: u32, out_rate: u32, channels: usize) -> Self {
-        let in_rate = in_rate.max(1);
-        let out_rate = out_rate.max(1);
+        let in_rate = in_rate.clamp(MIN_RATE, MAX_RATE);
+        let out_rate = out_rate.clamp(MIN_RATE, MAX_RATE);
         let scale = (out_rate as f64 / in_rate as f64).min(1.0);
         Self {
             in_rate,
             out_rate,
-            channels: channels.max(1),
+            channels: channels.clamp(1, MAX_CHANNELS),
             scale,
             half_width: ZERO_CROSSINGS / scale,
             history: Vec::new(),
@@ -132,14 +141,18 @@ impl Resampler {
             return 0;
         }
         let frames = input.len() / self.channels;
+        // A forged/corrupt decoder frame must not poison the
+        // output (or the FIR history) with NaN/inf: non-finite
+        // input samples are silence.
+        let clean = |s: &f32| if s.is_finite() { *s } else { 0.0 };
         if self.is_identity() {
-            out.extend_from_slice(&input[..frames * self.channels]);
+            out.extend(input[..frames * self.channels].iter().map(clean));
             self.total_in += frames as u64;
             self.next_out += frames as u64;
             return frames;
         }
         self.history
-            .extend_from_slice(&input[..frames * self.channels]);
+            .extend(input[..frames * self.channels].iter().map(clean));
         self.total_in += frames as u64;
         self.emit(out, false)
     }
@@ -198,7 +211,15 @@ impl Resampler {
                 let sample = self.history[rel as usize * self.channels + ch] as f64;
                 acc += sample * self.weights[k];
             }
-            out.push(acc as f32);
+            out.push(if acc.is_finite() {
+                acc as f32
+            } else if acc > 0.0 {
+                f32::MAX
+            } else if acc < 0.0 {
+                f32::MIN
+            } else {
+                0.0
+            });
         }
     }
 
@@ -440,5 +461,29 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(peak, 1088);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+
+    #[test]
+    fn proof5_nonfinite_input_never_reaches_output() {
+        for (in_rate, out_rate) in [(48000, 48000), (44100, 48000), (48000, 16000)] {
+            let mut r = Resampler::new(in_rate, out_rate, 2);
+            let mut input = vec![0.25f32; 8192];
+            input[100] = f32::NAN;
+            input[101] = f32::INFINITY;
+            input[4000] = f32::NEG_INFINITY;
+            let mut out = Vec::new();
+            r.process(&input, &mut out);
+            r.finish(&mut out);
+            assert!(!out.is_empty());
+            assert!(
+                out.iter().all(|s| s.is_finite()),
+                "non-finite sample in {in_rate}->{out_rate} output"
+            );
+        }
     }
 }

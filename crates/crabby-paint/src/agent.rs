@@ -19,8 +19,15 @@ use crate::brush_engine::BrushPreset;
 use crate::canvas::{encode_bmp, Canvas, Histogram, History};
 use crate::cmyk::{self, InkCoverage};
 use crate::color_mgmt::{self, GamutReport};
+use crate::contour::{self, ContourReport};
 use crate::frequency::{self, SpectrumReport};
+use crate::hough::{self, LineReport, SymmetryReport};
 use crate::imaging::{self, FillMetric, ImageStats, WandReport};
+use crate::leap14::{self, DctReport, WaveletKind, WaveletReport};
+use crate::leap15::{self, GaborReport, GuidedReport, SampleReport, StegoAudit};
+use crate::leap16::{self, CannyReport, DistanceReport, GlcmReport};
+use crate::leap17::{self, HogReport, KeypointReport, SaliencyReport};
+use crate::leap18::{self, ForensicReport, PerceptualReport};
 use crate::png::encode_png_rgba;
 use crate::pro_tools::{
     self, DitherMethod, DitherPreview, MeasureUnit, Measurement, PathStats, SeamScore,
@@ -28,11 +35,14 @@ use crate::pro_tools::{
 use crate::procedural::{self, FieldStats, PatternKind, PatternSpec};
 use crate::quantize::{self, KMeansResult};
 use crate::register::{self, Corner};
+use crate::restore;
 use crate::segment::{self, ComponentMap, Connectivity};
 use crate::studio::{self, ArrowHeads, SymmetryMode, TrimMode};
 use crate::superpixels;
 use crate::surface_maps::{self, HeightSource, SurfaceReport};
 use crate::text_layout::{self, BlockSpec};
+use crate::tone_curve::{self, WhiteBalanceMethod};
+use crate::triangulate;
 use crate::warp_mesh::MeshWarp;
 
 /// Audit trail bound: refusal spam must not grow memory
@@ -648,6 +658,348 @@ impl AgentApi {
         Ok((layout.lines.len(), layout.width, layout.height))
     }
 
+    /// Grey-world white-balance gains for the canvas
+    /// (read-only; Leap-12): green-normalised `[r, g, b]`
+    /// gains that would neutralise the average colour.
+    pub fn white_balance_gains(&self) -> Result<[f32; 3], String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        tone_curve::estimate_white_balance(&self.canvas, WhiteBalanceMethod::GreyWorld)
+            .ok_or_else(|| "canvas has no opaque pixels to measure".into())
+    }
+
+    /// Luma iso-contour summary at `iso` in `0.0..=1.0`
+    /// (read-only; Leap-12): closed/open counts, total
+    /// length, largest enclosed area, nesting depth.
+    pub fn contour_report(&self, iso: f32) -> Result<ContourReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for contour report".into());
+        }
+        let contours = contour::canvas_contours(&self.canvas, iso)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))?;
+        Ok(contour::contour_report(&contours))
+    }
+
+    /// Delaunay triangulation summary over the canvas's
+    /// Harris corners (read-only; Leap-12): `(corners,
+    /// triangles, minimum angle in degrees)`.
+    pub fn triangulation_report(&self, max_corners: usize) -> Result<(usize, usize, f32), String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        let corners = register::harris_corners(&self.canvas, 0.01, max_corners.min(512));
+        let points: Vec<(f32, f32)> = corners.iter().map(|c| (c.x as f32, c.y as f32)).collect();
+        let tri = triangulate::delaunay(&points)
+            .ok_or_else(|| String::from("corner set is not triangulable"))?;
+        Ok((
+            tri.points.len(),
+            tri.triangles.len(),
+            tri.min_angle_degrees().unwrap_or(0.0),
+        ))
+    }
+
+    /// Noise and sharpness summary (read-only; Leap-13):
+    /// `(Immerkaer noise sigma, mean gradient sharpness)`,
+    /// both in `0..=1`-ish luma units.
+    pub fn noise_report(&self) -> Result<(f32, f32), String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        let sigma = restore::estimate_noise_sigma(&self.canvas)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))?;
+        let sharp = restore::sharpness(&self.canvas)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))?;
+        Ok((sigma, sharp))
+    }
+
+    /// Hough line summary (read-only; Leap-13): detected
+    /// line count, strongest votes, dominant direction and
+    /// vanishing point at the given edge threshold / vote
+    /// floor.
+    pub fn hough_line_report(
+        &self,
+        edge_threshold: f32,
+        min_votes: u32,
+    ) -> Result<LineReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for hough line report".into());
+        }
+        hough::line_report(&self.canvas, edge_threshold, min_votes)
+            .ok_or_else(|| String::from("invalid edge threshold or canvas"))
+    }
+
+    /// Best mirror-symmetry axis (read-only; Leap-13):
+    /// orientation, axis position and normalised mirrored
+    /// difference (0 = perfect symmetry).
+    pub fn symmetry_report(&self) -> Result<SymmetryReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for symmetry report".into());
+        }
+        hough::symmetry_axis(&self.canvas)
+            .ok_or_else(|| String::from("canvas too small for symmetry report"))
+    }
+
+    /// Wavelet analysis summary (read-only; Leap-14):
+    /// approximation energy fraction, MAD noise sigma,
+    /// universal threshold, significant/total detail counts
+    /// for the luma DWT at `levels`.
+    pub fn wavelet_report(&self, levels: usize) -> Result<WaveletReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for wavelet report".into());
+        }
+        leap14::wavelet_report(&self.canvas, WaveletKind::Daubechies4, levels)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Block-DCT codec summary at JPEG `quality`
+    /// (read-only; Leap-14): non-zero coefficient count,
+    /// estimated bytes/bits-per-pixel, reconstruction PSNR.
+    pub fn dct_report(&self, quality: u32) -> Result<DctReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for dct report".into());
+        }
+        leap14::dct_report(&self.canvas, quality)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// GrabCut segmentation summary (read-only; Leap-14):
+    /// foreground seeded by the centred half-size rectangle;
+    /// returns `(foreground pixels, total pixels, energy)`.
+    pub fn grabcut_report(&self) -> Result<(usize, usize, f64), String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 256 || self.canvas.height > 256 {
+            return Err("canvas too large for grabcut report".into());
+        }
+        let (w, h) = (self.canvas.width, self.canvas.height);
+        let rect = (
+            (w / 4) as i32,
+            (h / 4) as i32,
+            (w / 2).max(1),
+            (h / 2).max(1),
+        );
+        let result = leap14::grabcut_rect(&self.canvas, rect, 3, 5)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))?;
+        Ok((
+            result.foreground_count,
+            result.foreground.len(),
+            result.energy,
+        ))
+    }
+
+    /// Guided-filter detail summary (read-only; Leap-15):
+    /// mean absolute detail, detail energy fraction, and
+    /// strong-detail fraction of the guided base layer.
+    pub fn guided_report(&self, radius: u32, eps: f32) -> Result<GuidedReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for guided report".into());
+        }
+        leap15::guided_report(&self.canvas, radius, eps)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Gabor texture summary (read-only; Leap-15): dominant
+    /// wavelength/orientation and orientation coherence over
+    /// a 4/8/16-pixel, 4-orientation bank.
+    pub fn texture_report(&self) -> Result<GaborReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 512 || self.canvas.height > 512 {
+            return Err("canvas too large for texture report".into());
+        }
+        leap15::gabor_bank_report(&self.canvas, &[4.0, 8.0, 16.0], 4)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Weighted-stipple summary (read-only; Leap-15):
+    /// Lloyd-relaxed stipple points under the canvas darkness
+    /// density, summarised by neighbour spacing/coverage.
+    pub fn stipple_report(&self, count: usize) -> Result<SampleReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 256 || self.canvas.height > 256 {
+            return Err("canvas too large for stipple report".into());
+        }
+        let count = count.clamp(1, 512);
+        let points = leap15::stipple_points(&self.canvas, count, 16, 1.0, 42)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))?;
+        leap15::sample_report(
+            &points,
+            self.canvas.width as f32,
+            self.canvas.height as f32,
+            8.0,
+        )
+        .ok_or_else(|| String::from("stipple produced no points"))
+    }
+
+    /// LSB steganography audit (read-only; Leap-15):
+    /// chi-square pairs-of-values suspicion, payload
+    /// capacity, and whether a framed payload is present.
+    pub fn stego_audit(&self) -> Result<StegoAudit, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for stego audit".into());
+        }
+        leap15::stego_audit(&self.canvas)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Canny edge summary (read-only; Leap-16): thinned,
+    /// hysteresis-linked edge count/fraction and longest chain.
+    pub fn canny_report(&self, sigma: f32) -> Result<CannyReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for canny report".into());
+        }
+        leap16::canny_report(&self.canvas, sigma, 0.05, 0.15)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Distance-transform summary (read-only; Leap-16):
+    /// foreground fraction at mid-luma, deepest interior point
+    /// and medial-axis size from the exact EDT.
+    pub fn distance_report(&self) -> Result<DistanceReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for distance report".into());
+        }
+        leap16::distance_report(&self.canvas, 0.5)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// GLCM texture summary (read-only; Leap-16): Haralick
+    /// features averaged over four directions at distance 1.
+    pub fn glcm_report(&self) -> Result<GlcmReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for glcm report".into());
+        }
+        leap16::glcm_report(&self.canvas, 16, 1)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Scale-space keypoint summary (read-only; Leap-17):
+    /// DoG keypoint count, mean scale, strongest response and
+    /// per-octave distribution.
+    pub fn keypoint_report(&self) -> Result<KeypointReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for keypoint report".into());
+        }
+        leap17::keypoint_report(&self.canvas)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// HOG shape descriptor summary (read-only; Leap-17):
+    /// descriptor size, dominant gradient orientation and
+    /// orientation entropy.
+    pub fn hog_report(&self) -> Result<HogReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for hog report".into());
+        }
+        leap17::hog_report(&self.canvas)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Visual saliency summary (read-only; Leap-17): combined
+    /// spectral-residual/centre-surround peak, coverage,
+    /// weighted centroid and suggested crop window.
+    pub fn saliency_report(&self) -> Result<SaliencyReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for saliency report".into());
+        }
+        leap17::saliency_report(&self.canvas)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Perceptual colour summary (read-only; Leap-18): mean
+    /// OKLab, chroma/lightness spread, achromatic fraction and
+    /// hue histogram.
+    pub fn perceptual_report(&self) -> Result<PerceptualReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for perceptual report".into());
+        }
+        leap18::perceptual_report(&self.canvas)
+            .ok_or_else(|| String::from("no opaque pixels to report on"))
+    }
+
+    /// Image-forensics audit summary (read-only; Leap-18):
+    /// noise inconsistency, JPEG blockiness, error level,
+    /// copy-move pairs, double-quantisation score and a
+    /// heuristic suspicion triage value.
+    pub fn forensic_report(&self) -> Result<ForensicReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for forensic report".into());
+        }
+        leap18::forensic_report(&self.canvas)
+            .ok_or_else(|| String::from("canvas too small for forensic report"))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -838,6 +1190,153 @@ impl AgentApi {
             ActionInfo {
                 name: "text_layout_report",
                 description: "Wrapped text block line count and size plan (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "white_balance_gains",
+                description: "Grey-world white-balance gains (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "contour_report",
+                description: "Luma iso-contour counts, length and nesting (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "triangulation_report",
+                description: "Delaunay triangulation of Harris corners (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "noise_report",
+                description: "Noise sigma and sharpness estimate (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "hough_line_report",
+                description: "Hough line count, dominant direction, vanishing point (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "symmetry_report",
+                description: "Best mirror-symmetry axis and score (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "wavelet_report",
+                description: "Wavelet energy/noise/detail counts (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "dct_report",
+                description: "Block-DCT coefficient/rate/PSNR summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "grabcut_report",
+                description: "GrabCut foreground count and energy (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "guided_report",
+                description: "Guided-filter detail summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "texture_report",
+                description: "Gabor texture dominant scale/orientation (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "stipple_report",
+                description: "Weighted stipple spacing/coverage (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "stego_audit",
+                description: "LSB steganography chi-square audit (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "canny_report",
+                description: "Canny edge count/fraction/longest chain (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "distance_report",
+                description: "Exact distance-transform foreground/depth summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "glcm_report",
+                description: "GLCM Haralick texture features (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "keypoint_report",
+                description: "Scale-space keypoint count/scale summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "hog_report",
+                description: "HOG gradient-orientation shape summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "saliency_report",
+                description: "Visual saliency peak/centroid/crop summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "perceptual_report",
+                description: "OKLab perceptual colour summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "forensic_report",
+                description: "Image-forensics audit summary (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -2419,5 +2918,236 @@ mod tests {
         assert!(denied.kmeans_palette(2, 1).is_err());
         assert!(denied.superpixel_report(4).is_err());
         assert!(denied.text_layout_report("hi", 60.0, 10.0).is_err());
+    }
+    #[test]
+    fn leap12_read_verbs_gated_and_listed() {
+        // Warm-cast canvas with a bright disc: white balance
+        // wants blue gain up, contours find the disc loop,
+        // corners triangulate.
+        let mut canvas = Canvas::new(48, 48, 0xffc0_8040);
+        for y in 0..48i32 {
+            for x in 0..48i32 {
+                if (x - 24).pow(2) + (y - 24).pow(2) < 144 {
+                    canvas.pixels[(y * 48 + x) as usize] = 0xffff_ffff;
+                }
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let gains = api.white_balance_gains().unwrap();
+        assert_eq!(gains[1], 1.0);
+        assert!(gains[2] > 1.0, "blue gain {gains:?}");
+        let report = api.contour_report(0.75).unwrap();
+        assert_eq!(report.closed, 1, "{report:?}");
+        assert!(report.largest_area > 300.0);
+        let (corners, triangles, min_angle) = api.triangulation_report(64).unwrap();
+        assert!(corners >= 3 && triangles >= 1 && min_angle > 0.0);
+        for name in [
+            "white_balance_gains",
+            "contour_report",
+            "triangulation_report",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let denied = AgentApi::new(
+            Canvas::new(8, 8, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.white_balance_gains().is_err());
+        assert!(denied.contour_report(0.5).is_err());
+        assert!(denied.triangulation_report(8).is_err());
+    }
+
+    #[test]
+    fn leap13_read_verbs_gated_and_listed() {
+        // Symmetric canvas with strong straight edges: a
+        // white frame on black, mirrored about the centre.
+        let mut canvas = Canvas::new(64, 64, 0xff00_0000);
+        for i in 8..56 {
+            for t in 0..2 {
+                canvas.pixels[(8 + t) * 64 + i] = 0xffff_ffff;
+                canvas.pixels[(54 + t) * 64 + i] = 0xffff_ffff;
+                canvas.pixels[i * 64 + 8 + t] = 0xffff_ffff;
+                canvas.pixels[i * 64 + 54 + t] = 0xffff_ffff;
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let (sigma, sharp) = api.noise_report().unwrap();
+        assert!(sigma >= 0.0 && sharp > 0.0, "sigma {sigma} sharp {sharp}");
+        let lines = api.hough_line_report(0.5, 30).unwrap();
+        assert!(lines.lines >= 2, "{lines:?}");
+        assert!(lines.strongest_votes >= 30);
+        let symmetry = api.symmetry_report().unwrap();
+        assert!(symmetry.score < 0.02, "{symmetry:?}");
+        assert!((symmetry.axis - 32.0).abs() <= 1.0, "{symmetry:?}");
+        for name in ["noise_report", "hough_line_report", "symmetry_report"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let denied = AgentApi::new(
+            Canvas::new(16, 16, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.noise_report().is_err());
+        assert!(denied.hough_line_report(0.5, 10).is_err());
+        assert!(denied.symmetry_report().is_err());
+    }
+
+    #[test]
+    fn leap15_read_verbs_gated_and_listed() {
+        // Striped canvas: Gabor sees texture, guided filter
+        // sees detail, stipples land, stego audit runs.
+        let mut canvas = Canvas::new(64, 64, 0xff00_0000);
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let v = if (x / 4) % 2 == 0 { 255 } else { 0 };
+                canvas.pixels[y * 64 + x] = 0xff00_0000 | (v << 16) | (v << 8) | v;
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let guided = api.guided_report(4, 0.01).unwrap();
+        assert!(guided.mean_abs_detail > 0.0, "{guided:?}");
+        let texture = api.texture_report().unwrap();
+        assert!(texture.total_energy > 0.0, "{texture:?}");
+        assert_eq!(texture.dominant_wavelength, 8.0);
+        let stipple = api.stipple_report(64).unwrap();
+        assert_eq!(stipple.count, 64);
+        assert!(stipple.mean_neighbour > 0.0);
+        let audit = api.stego_audit().unwrap();
+        assert!(audit.capacity_bytes > 0);
+        assert!(!audit.framed_payload);
+        for name in [
+            "guided_report",
+            "texture_report",
+            "stipple_report",
+            "stego_audit",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let denied = AgentApi::new(
+            Canvas::new(16, 16, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.guided_report(4, 0.01).is_err());
+        assert!(denied.texture_report().is_err());
+        assert!(denied.stipple_report(8).is_err());
+        assert!(denied.stego_audit().is_err());
+    }
+
+    #[test]
+    fn leap16_read_verbs_gated_and_listed() {
+        // Bright disc on black: Canny finds the rim, the EDT
+        // finds a deep interior, GLCM sees contrast.
+        let mut canvas = Canvas::new(64, 64, 0xff00_0000);
+        for y in 0..64usize {
+            for x in 0..64usize {
+                if (x as f32 - 32.0).hypot(y as f32 - 32.0) <= 18.0 {
+                    canvas.pixels[y * 64 + x] = 0xffff_ffff;
+                }
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let canny = api.canny_report(1.0).unwrap();
+        assert!(canny.edge_count > 40, "{canny:?}");
+        assert!(canny.longest_chain > 40);
+        let distance = api.distance_report().unwrap();
+        assert!(distance.max_inside_distance > 12.0, "{distance:?}");
+        assert!(distance.deepest.is_some());
+        let glcm = api.glcm_report().unwrap();
+        assert!(glcm.mean.contrast > 0.0, "{glcm:?}");
+        for name in ["canny_report", "distance_report", "glcm_report"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let denied = AgentApi::new(
+            Canvas::new(16, 16, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.canny_report(1.0).is_err());
+        assert!(denied.distance_report().is_err());
+        assert!(denied.glcm_report().is_err());
+    }
+
+    #[test]
+    fn leap17_read_verbs_gated_and_listed() {
+        // Textured canvas: discs on a dark ground give DoG
+        // keypoints, gradient orientations and a saliency peak.
+        let mut canvas = Canvas::new(96, 96, 0xff20_2020);
+        for (cx, cy, r) in [
+            (24.0f32, 24.0f32, 9.0f32),
+            (64.0, 30.0, 7.0),
+            (44.0, 68.0, 11.0),
+            (76.0, 76.0, 6.0),
+        ] {
+            for y in 0..96usize {
+                for x in 0..96usize {
+                    if (x as f32 - cx).hypot(y as f32 - cy) <= r {
+                        canvas.pixels[y * 96 + x] = 0xffff_ffff;
+                    }
+                }
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let keypoints = api.keypoint_report().unwrap();
+        assert!(keypoints.count > 0, "{keypoints:?}");
+        let hog = api.hog_report().unwrap();
+        assert!(hog.descriptor_dim > 0, "{hog:?}");
+        assert!(hog.mean_magnitude > 0.0, "{hog:?}");
+        let saliency = api.saliency_report().unwrap();
+        assert!(saliency.max > 0.9, "{saliency:?}");
+        let perceptual = api.perceptual_report().unwrap();
+        assert!(perceptual.counted > 0, "{perceptual:?}");
+        let forensic = api.forensic_report().unwrap();
+        assert!((0.0..=1.0).contains(&forensic.suspicion), "{forensic:?}");
+        for name in [
+            "keypoint_report",
+            "hog_report",
+            "saliency_report",
+            "perceptual_report",
+            "forensic_report",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let denied = AgentApi::new(
+            Canvas::new(16, 16, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.keypoint_report().is_err());
+        assert!(denied.hog_report().is_err());
+        assert!(denied.saliency_report().is_err());
+        assert!(denied.perceptual_report().is_err());
+        assert!(denied.forensic_report().is_err());
     }
 }

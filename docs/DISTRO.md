@@ -16,10 +16,13 @@ markers, workflow, package list).
 
 - Debian trixie live-build profile shipping the full suite:
   `packaging/suite-apps.tsv` is the single catalog, 40 binaries,
-  staged by `stage-suite.sh` with generated desktop entries;
-  LightDM autologins the live user into the Crabby xsessions
-  entry, Openbox is the WM underneath, Crabby Shell is the
-  desktop. No xterm/Firefox in the image; Crabby Terminal and
+  staged by `stage-suite.sh` with generated desktop entries and
+  a suite manifest (`/usr/share/crabby/suite-manifest`) that
+  `crabby-boot-smoke` verifies in-guest; LightDM
+  (`lightdm-gtk-greeter` pinned) autologins the live user into
+  the Crabby xsessions entry, Openbox is the WM underneath,
+  Crabby Shell is the desktop, and `lxpolkit` runs as the
+  session polkit authentication agent. No xterm/Firefox in the image; Crabby Terminal and
   Browser are the defaults.
 - Installer: `crabby-installer`, a Calamares-style prototype,
   **dry-run only** — it never writes a disk

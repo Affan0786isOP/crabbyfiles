@@ -25,6 +25,12 @@ pub const MAX_PINS: usize = 64;
 pub const MAX_RECENT_PER_APP: usize = 12;
 pub const MAX_TASKS_PER_APP: usize = 8;
 pub const MAX_BADGE: u32 = 999_999;
+/// Distinct apps tracked for badges / jump lists. Without a cap a
+/// crafted jump-list file (or a misbehaving app reporting badges
+/// under rotating ids) grew these maps without bound.
+pub const MAX_BADGE_APPS: usize = 256;
+pub const MAX_JUMP_LIST_APPS: usize = 256;
+const MAX_PERSIST_LINE_CHARS: usize = 2_048;
 
 fn clean_id(id: &str) -> Option<String> {
     let id = id.trim();
@@ -83,10 +89,15 @@ impl PinStore {
         self.pins.is_empty()
     }
     pub fn is_pinned(&self, app_id: &str) -> bool {
-        self.pins.iter().any(|p| p.app_id == app_id)
+        // Lookups canonicalize exactly like `pin` does. Comparing
+        // the raw argument meant `toggle(" app ")` could never
+        // unpin (pin stored "app", is_pinned saw " app "), and
+        // unpin/position/move_by silently missed.
+        clean_id(app_id).is_some_and(|id| self.pins.iter().any(|p| p.app_id == id))
     }
     pub fn position(&self, app_id: &str) -> Option<usize> {
-        self.pins.iter().position(|p| p.app_id == app_id)
+        let id = clean_id(app_id)?;
+        self.pins.iter().position(|p| p.app_id == id)
     }
 
     /// Pin at the end (or at `at` when given, clamped). Re-pinning
@@ -108,8 +119,11 @@ impl PinStore {
     }
 
     pub fn unpin(&mut self, app_id: &str) -> bool {
+        let Some(id) = clean_id(app_id) else {
+            return false;
+        };
         let before = self.pins.len();
-        self.pins.retain(|p| p.app_id != app_id);
+        self.pins.retain(|p| p.app_id != id);
         self.pins.len() != before
     }
 
@@ -196,7 +210,11 @@ impl PinStore {
 
     pub fn deserialize(text: &str) -> PinStore {
         let mut store = PinStore::new();
-        for line in text.lines().take(MAX_PINS * 2 + 16) {
+        for line in text
+            .lines()
+            .take(MAX_PINS * 2 + 16)
+            .filter(|l| l.chars().count() <= MAX_PERSIST_LINE_CHARS)
+        {
             let mut parts = line.split('\t');
             if parts.next() != Some("pin") {
                 continue;
@@ -239,7 +257,9 @@ impl BadgeStore {
         Self::default()
     }
     pub fn count(&self, app_id: &str) -> u32 {
-        self.counts.get(app_id).copied().unwrap_or(0)
+        clean_id(app_id)
+            .and_then(|id| self.counts.get(&id).copied())
+            .unwrap_or(0)
     }
     pub fn label(&self, app_id: &str) -> String {
         badge_label(self.count(app_id))
@@ -248,9 +268,12 @@ impl BadgeStore {
         let Some(id) = clean_id(app_id) else { return };
         if count == 0 {
             self.counts.remove(&id);
-        } else {
+        } else if self.counts.contains_key(&id) || self.counts.len() < MAX_BADGE_APPS {
             self.counts.insert(id, count.min(MAX_BADGE));
         }
+        // At capacity a new app's badge is dropped rather than
+        // evicting an existing one: badges are hints, and stable
+        // hints beat churn under id-rotation abuse.
     }
     pub fn add(&mut self, app_id: &str, delta: u32) -> u32 {
         let next = self.count(app_id).saturating_add(delta).min(MAX_BADGE);
@@ -258,7 +281,7 @@ impl BadgeStore {
         next
     }
     pub fn clear(&mut self, app_id: &str) -> bool {
-        self.counts.remove(app_id).is_some()
+        clean_id(app_id).is_some_and(|id| self.counts.remove(&id).is_some())
     }
     pub fn clear_all(&mut self) {
         self.counts.clear();
@@ -344,11 +367,20 @@ impl JumpLists {
         Self::default()
     }
     pub fn get(&self, app_id: &str) -> Option<&JumpList> {
-        self.by_app.get(app_id)
+        clean_id(app_id).and_then(|id| self.by_app.get(&id))
     }
     pub fn entry(&mut self, app_id: &str) -> Option<&mut JumpList> {
         let id = clean_id(app_id)?;
+        if !self.by_app.contains_key(&id) && self.by_app.len() >= MAX_JUMP_LIST_APPS {
+            return None;
+        }
         Some(self.by_app.entry(id).or_default())
+    }
+    pub fn len(&self) -> usize {
+        self.by_app.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.by_app.is_empty()
     }
     pub fn record_recent(&mut self, app_id: &str, item: &str) {
         if let Some(list) = self.entry(app_id) {
@@ -356,7 +388,7 @@ impl JumpLists {
         }
     }
     pub fn clear_app(&mut self, app_id: &str) -> bool {
-        self.by_app.remove(app_id).is_some()
+        clean_id(app_id).is_some_and(|id| self.by_app.remove(&id).is_some())
     }
     pub fn prune(&mut self, installed: &[&str]) -> usize {
         let before = self.by_app.len();
@@ -384,7 +416,20 @@ impl JumpLists {
         let mut lists = JumpLists::new();
         // Recent lines are stored most-recent-first; replay in
         // reverse so record_recent restores that order.
-        let lines: Vec<&str> = text.lines().take(8192).collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .take(8192)
+            .filter(|l| l.chars().count() <= MAX_PERSIST_LINE_CHARS)
+            .collect();
+        // First-seen apps win the cap: recents replay in
+        // reverse below, so without this the cap would keep
+        // the tail of the file and drop its head.
+        for line in &lines {
+            let p: Vec<&str> = line.split('\t').collect();
+            if (p.len() == 4 && p[0] == "task") || (p.len() == 3 && p[0] == "recent") {
+                let _ = lists.entry(&unesc(p[1]));
+            }
+        }
         for line in &lines {
             let p: Vec<&str> = line.split('\t').collect();
             if p.len() == 4 && p[0] == "task" {
@@ -736,5 +781,36 @@ mod tests {
         );
         assert!(PinStore::super_number_target(&items, 0).is_none());
         assert!(PinStore::super_number_target(&items, 10).is_none());
+    }
+
+    #[test]
+    fn canonical_ids_and_store_caps() {
+        let mut pins = PinStore::new();
+        assert_eq!(pins.toggle(" app ", "App"), Ok(true));
+        assert!(pins.is_pinned("app"));
+        assert!(pins.is_pinned(" app "));
+        assert_eq!(pins.position(" app"), Some(0));
+        // Toggle with the untrimmed spelling unpins instead of
+        // re-pinning forever.
+        assert_eq!(pins.toggle("app ", "App"), Ok(false));
+        assert!(pins.is_empty());
+
+        let mut badges = BadgeStore::new();
+        for i in 0..(MAX_BADGE_APPS + 50) {
+            badges.set(&format!("app{i}"), 3);
+        }
+        assert_eq!(badges.apps_with_badges().len(), MAX_BADGE_APPS);
+        badges.set(" app0 ", 7);
+        assert_eq!(badges.count("app0"), 7);
+        assert!(badges.clear(" app0"));
+        assert_eq!(badges.count("app0"), 0);
+
+        let mut text = String::new();
+        for i in 0..(MAX_JUMP_LIST_APPS + 50) {
+            text.push_str(&format!("recent\tapp{i}\tfile{i}.txt\n"));
+        }
+        let lists = JumpLists::deserialize(&text);
+        assert_eq!(lists.len(), MAX_JUMP_LIST_APPS);
+        assert!(lists.get(" app0 ").is_some());
     }
 }

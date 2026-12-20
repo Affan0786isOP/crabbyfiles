@@ -7,14 +7,24 @@
 //!             [--view tiling|overview|alttab|snap|dialog]
 //!   crabby-wm --render out.png   (headless screenshot)
 //!   crabby-wm --list-windows     (real X11/EWMH readout)
+//!   crabby-wm --wayland-list-windows
+//!             (real Wayland toplevel readout, zwlr)
+//!   crabby-wm --publish-foreground-app FILE [--watch-secs N]
+//!             (foreground-app seam producer, EWMH/Wayland-fed)
 //! Env equivalents: CRABBY_WM_THEME / _VIEW / _RENDER.
 //!
-//! Honest scope: the windows on the canvas are model windows.
-//! The sidebar shows the real host probe (session, DRM outputs,
-//! compositor process on Linux) and `--list-windows` lists real
-//! windows read-only from an X11/EWMH window manager; no
-//! control channel is wired, so nothing here moves real
-//! windows. Closing a
+//! Honest scope: on a Wayland session whose compositor offers
+//! `zwlr_foreign_toplevel_manager_v1`, the canvas windows are
+//! the real toplevels enumerated from the compositor (and
+//! workspaces from `ext-workspace-v1` when offered), labelled
+//! as such; otherwise they are model windows. The sidebar
+//! shows the real host probe (session, DRM outputs, compositor
+//! process on Linux), `--list-windows` lists real windows
+//! read-only from an X11/EWMH window manager, and gated CLI
+//! control (`--control` / `--wayland-control`, dry-run by
+//! default) can ask the host WM/compositor to
+//! focus/restate/close real windows; the GUI itself does not
+//! drive control. Closing a
 //! window always asks first, in the UI and in the agent API;
 //! there is no kill action anywhere.
 
@@ -75,24 +85,68 @@ struct App {
     alt_tab: Option<AltTabSession>,
     confirm_close: Option<u64>,
     snap_layout: Option<SnapLayout>,
+    /// Honest window-source label: real Wayland toplevels
+    /// when the compositor offered them, else model.
+    source_label: String,
 }
 
 impl App {
     fn new(kind: ThemeKind, view: View, dialog: bool) -> Self {
-        let wm = demo_wm();
+        let mut wm = demo_wm();
         let probe = probe_host();
+        // On a Wayland session, source the window list from
+        // the compositor's foreign-toplevel enumeration when
+        // offered (short deadline: this is GUI startup, and
+        // a slow compositor must not hang it). Failure keeps
+        // the model desktop, labelled as such.
+        let mut source_label = "model windows only".to_string();
+        let mut status =
+            "Model desktop: master-stack on workspace 1. Click a window, try Alt-Tab.".to_string();
+        if probe.kind == crabby_wm::SessionKind::Wayland {
+            match crabby_wm::WaylandWm::connect_env(Duration::from_secs(1)) {
+                Ok(conn) if conn.has_toplevel_manager() => {
+                    if let Ok(workspaces) = conn.workspaces() {
+                        crabby_wm::wayland_sync_workspaces_into(&mut wm, &workspaces);
+                    }
+                    match conn.toplevels() {
+                        Ok(snap) => {
+                            let count = snap.toplevels.len();
+                            crabby_wm::wayland_sync_into(&mut wm, &snap);
+                            source_label = "real Wayland toplevels (zwlr), model canvas".into();
+                            status = format!(
+                                "{count} real toplevel(s) from the compositor                                  (zwlr-foreign-toplevel); canvas layout is a model."
+                            );
+                        }
+                        Err(e) => {
+                            status = format!("Model desktop (Wayland readout failed: {e})");
+                        }
+                    }
+                }
+                Ok(conn) => {
+                    if let Ok(workspaces) = conn.workspaces() {
+                        crabby_wm::wayland_sync_workspaces_into(&mut wm, &workspaces);
+                    }
+                    status = "Model windows: compositor offers ext-workspace but no                               foreign-toplevel global."
+                        .into();
+                }
+                Err(_) => {
+                    status = "Model desktop: compositor offers no foreign-toplevel                               or ext-workspace global (e.g. GNOME/Mutter)."
+                        .into();
+                }
+            }
+        }
         let mut app = Self {
             kind,
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
-            status: "Model desktop: master-stack on workspace 1. Click a window, try Alt-Tab."
-                .into(),
+            status,
             wm,
             probe,
             view,
             alt_tab: None,
             confirm_close: None,
             snap_layout: None,
+            source_label,
         };
         if view == View::AltTab {
             app.begin_alt_tab();
@@ -897,7 +951,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
     app.hits.push(r, "act:policy");
     y += 48.0;
 
-    // Real host probe, labelled model-only.
+    // Real host probe, with the honest control path.
     let card_h = (h - chrome::status_h() - 14.0 - y).max(60.0);
     let card = Rect::new(x, y, w, card_h);
     p.rounded_rect(card, 10.0, Color::WHITE.with_alpha(14));
@@ -1041,7 +1095,7 @@ fn draw_snap_assist(
     );
     text.draw_right(
         p,
-        "model windows only",
+        &app.source_label,
         panel.right() - 16.0,
         panel.y() + 24.0,
         11.0,
@@ -1484,10 +1538,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     draw_confirm(app, text, &mut p, w, h, &pal);
     let right = format!(
-        "{} windows · {} workspaces · {} displays · model only",
+        "{} windows · {} workspaces · {} displays · {}",
         app.wm.windows.len(),
         app.wm.workspaces.len(),
-        app.wm.monitors.len()
+        app.wm.monitors.len(),
+        app.source_label
     );
     chrome::draw_statusbar(
         text,
@@ -1510,12 +1565,29 @@ struct Args {
     render: Option<String>,
     list_windows: bool,
     control: Option<String>,
+    wayland_list_windows: bool,
+    wayland_control: Option<String>,
+    wayland_list_workspaces: bool,
+    wayland_activate_workspace: Option<String>,
+    confirm: bool,
     yes: bool,
     display: Option<String>,
+    publish_foreground_app: Option<String>,
+    watch_secs: Option<u64>,
     help: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+/// Strict parser: unknown flags, duplicates, values attached
+/// to boolean flags, empty/missing values (a following
+/// `--flag` is never swallowed as a value; use `--flag=value`
+/// for a value that starts with `--`), and conflicting modes
+/// are all usage errors. `--help` still wins over mode
+/// conflicts, but not over syntax errors.
+fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
         theme: None,
         view: None,
@@ -1523,26 +1595,53 @@ fn parse_args() -> Result<Args, String> {
         render: None,
         list_windows: false,
         control: None,
+        wayland_list_windows: false,
+        wayland_control: None,
+        wayland_list_workspaces: false,
+        wayland_activate_workspace: None,
+        confirm: false,
         yes: false,
         display: None,
+        publish_foreground_app: None,
+        watch_secs: None,
         help: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = args.into_iter().collect::<Vec<_>>().into_iter();
     while let Some(arg) = it.next() {
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
-        let value =
-            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-                inline
-                    .clone()
-                    .or_else(|| it.next())
-                    .ok_or_else(|| format!("{name} needs a value"))
+        // A value flag's value: inline `--flag=value`, else the
+        // next argument unless it looks like another flag.
+        let value = |it: &mut std::vec::IntoIter<String>, name: &str| -> Result<String, String> {
+            let v = match inline.clone() {
+                Some(v) => v,
+                None => match it.next() {
+                    Some(next) if !next.starts_with("--") => next,
+                    _ => return Err(format!("{name} needs a value")),
+                },
             };
+            if v.is_empty() {
+                return Err(format!("{name} needs a non-empty value"));
+            }
+            Ok(v)
+        };
+        let no_value = |name: &str| -> Result<(), String> {
+            if inline.is_some() {
+                return Err(format!("{name} takes no value"));
+            }
+            Ok(())
+        };
         match key.as_str() {
-            "--help" | "-h" => a.help = true,
+            "--help" | "-h" => {
+                no_value("--help")?;
+                a.help = true;
+            }
             "--theme" => {
+                if a.theme.is_some() {
+                    return Err("duplicate --theme".into());
+                }
                 let v = value(&mut it, "--theme")?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
@@ -1550,6 +1649,9 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--view" => {
+                if a.view.is_some() {
+                    return Err("duplicate --view".into());
+                }
                 let v = value(&mut it, "--view")?;
                 if v.eq_ignore_ascii_case("dialog") {
                     a.dialog = true;
@@ -1560,15 +1662,174 @@ fn parse_args() -> Result<Args, String> {
                     })?);
                 }
             }
-            "--render" => a.render = Some(value(&mut it, "--render")?),
-            "--list-windows" => a.list_windows = true,
-            "--control" => a.control = Some(value(&mut it, "--control")?),
-            "--yes" => a.yes = true,
-            "--display" => a.display = Some(value(&mut it, "--display")?),
+            "--render" => {
+                if a.render.is_some() {
+                    return Err("duplicate --render".into());
+                }
+                a.render = Some(value(&mut it, "--render")?);
+            }
+            "--list-windows" => {
+                no_value("--list-windows")?;
+                if a.list_windows {
+                    return Err("duplicate --list-windows".into());
+                }
+                a.list_windows = true;
+            }
+            "--control" => {
+                if a.control.is_some() {
+                    return Err("duplicate --control".into());
+                }
+                a.control = Some(value(&mut it, "--control")?);
+            }
+            "--wayland-list-windows" => {
+                no_value("--wayland-list-windows")?;
+                if a.wayland_list_windows {
+                    return Err("duplicate --wayland-list-windows".into());
+                }
+                a.wayland_list_windows = true;
+            }
+            "--wayland-control" => {
+                if a.wayland_control.is_some() {
+                    return Err("duplicate --wayland-control".into());
+                }
+                a.wayland_control = Some(value(&mut it, "--wayland-control")?);
+            }
+            "--wayland-list-workspaces" => {
+                no_value("--wayland-list-workspaces")?;
+                if a.wayland_list_workspaces {
+                    return Err("duplicate --wayland-list-workspaces".into());
+                }
+                a.wayland_list_workspaces = true;
+            }
+            "--wayland-activate-workspace" => {
+                if a.wayland_activate_workspace.is_some() {
+                    return Err("duplicate --wayland-activate-workspace".into());
+                }
+                a.wayland_activate_workspace =
+                    Some(value(&mut it, "--wayland-activate-workspace")?);
+            }
+            "--confirm" => {
+                no_value("--confirm")?;
+                if a.confirm {
+                    return Err("duplicate --confirm".into());
+                }
+                a.confirm = true;
+            }
+            "--yes" => {
+                no_value("--yes")?;
+                if a.yes {
+                    return Err("duplicate --yes".into());
+                }
+                a.yes = true;
+            }
+            "--display" => {
+                if a.display.is_some() {
+                    return Err("duplicate --display".into());
+                }
+                let v = value(&mut it, "--display")?;
+                if v.chars().any(char::is_control) {
+                    return Err(format!("invalid --display {v:?} (control characters)"));
+                }
+                a.display = Some(v);
+            }
+            "--publish-foreground-app" => {
+                if a.publish_foreground_app.is_some() {
+                    return Err("duplicate --publish-foreground-app".into());
+                }
+                a.publish_foreground_app = Some(value(&mut it, "--publish-foreground-app")?);
+            }
+            "--watch-secs" => {
+                if a.watch_secs.is_some() {
+                    return Err("duplicate --watch-secs".into());
+                }
+                let v = value(&mut it, "--watch-secs")?;
+                a.watch_secs = Some(parse_watch_secs(&v)?);
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
+    if !a.help {
+        let modes = [
+            a.list_windows,
+            a.control.is_some(),
+            a.wayland_list_windows,
+            a.wayland_control.is_some(),
+            a.wayland_list_workspaces,
+            a.wayland_activate_workspace.is_some(),
+            a.render.is_some(),
+            a.publish_foreground_app.is_some(),
+        ]
+        .iter()
+        .filter(|m| **m)
+        .count();
+        if modes > 1 {
+            return Err(
+                "--list-windows, --control, --wayland-list-windows, --wayland-control, \
+                 --wayland-list-workspaces, --wayland-activate-workspace, --render and \
+                 --publish-foreground-app are mutually exclusive"
+                    .into(),
+            );
+        }
+        if a.watch_secs.is_some() && a.publish_foreground_app.is_none() {
+            return Err("--watch-secs requires --publish-foreground-app".into());
+        }
+        if a.yes
+            && a.control.is_none()
+            && a.wayland_control.is_none()
+            && a.wayland_activate_workspace.is_none()
+        {
+            return Err(
+                "--yes requires --control, --wayland-control or --wayland-activate-workspace"
+                    .into(),
+            );
+        }
+        if a.confirm && a.wayland_control.is_none() {
+            return Err("--confirm requires --wayland-control".into());
+        }
+        if a.display.is_some()
+            && !a.list_windows
+            && a.control.is_none()
+            && a.publish_foreground_app.is_none()
+        {
+            return Err(
+                "--display requires --list-windows, --control or --publish-foreground-app".into(),
+            );
+        }
+        if (a.theme.is_some() || a.view.is_some())
+            && (a.list_windows
+                || a.control.is_some()
+                || a.wayland_list_windows
+                || a.wayland_control.is_some()
+                || a.wayland_list_workspaces
+                || a.wayland_activate_workspace.is_some()
+                || a.publish_foreground_app.is_some())
+        {
+            return Err("--theme/--view apply to the GUI and --render, not to the \
+                 list/control/publish modes"
+                .into());
+        }
+    }
     Ok(a)
+}
+
+/// `--watch-secs N`: canonical decimal, 5..=120. The bounds
+/// are the seam contract: poll no faster than 5s, and never
+/// let the stamp age past the 120s producer refresh cadence
+/// between checks.
+fn parse_watch_secs(v: &str) -> Result<u64, String> {
+    let canonical = !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_digit())
+        && (v.len() == 1 || !v.starts_with('0'));
+    let n: u64 = if canonical {
+        v.parse()
+            .map_err(|_| format!("invalid --watch-secs {v:?} (5..=120)"))?
+    } else {
+        return Err(format!("invalid --watch-secs {v:?} (5..=120)"));
+    };
+    if !(5..=120).contains(&n) {
+        return Err(format!("invalid --watch-secs {v:?} (5..=120)"));
+    }
+    Ok(n)
 }
 
 const HELP: &str = "\
@@ -1579,6 +1840,12 @@ Usage: crabby-wm [--theme light|dark|glass]
                  [--render out.png]
                  [--list-windows [--display :0]]
                  [--control SPEC [--yes] [--display :0]]
+                 [--wayland-list-windows]
+                 [--wayland-control SPEC [--yes] [--confirm]]
+                 [--wayland-list-workspaces]
+                 [--wayland-activate-workspace SEL [--yes]]
+                 [--publish-foreground-app FILE
+                    [--watch-secs N] [--display :0]]
 
   --theme <name>   Light, Dark or Glass (default: light;
                    env CRABBY_WM_THEME works too)
@@ -1588,7 +1855,38 @@ Usage: crabby-wm [--theme light|dark|glass]
                    (env CRABBY_WM_RENDER too)
   --list-windows   List real windows read-only from the
                    X11/EWMH window manager and exit
-  --display <name> X display for --list-windows/--control
+  --display <name> X display for --list-windows/--control/
+                   --publish-foreground-app (with the last,
+                   pins the X11 readout even in a Wayland
+                   session)
+  --publish-foreground-app <file>
+                   Publish the foreground app identity to
+                   the shell's foreground-app seam file and
+                   exit. X11: the EWMH active window's
+                   WM_CLASS class. Wayland session (no
+                   --display): the activated toplevel's
+                   app_id via zwlr_foreign_toplevel_manager_v1
+                   (wlroots compositors), falling back to
+                   ext_foreign_toplevel_list_v1 where only
+                   that is offered (sole mapped toplevel
+                   only; it has no activation state).
+                   Never a window title. Explicit
+                   'none' when no identity is established
+                   (no EWMH WM / neither global offered,
+                   no, several or minimized active/sole
+                   toplevels, invalid class/app_id). The parent directory must exist;
+                   symlinks are refused. On a readout error,
+                   'none' is still published (fail closed)
+                   and the exit code is 1.
+  --watch-secs <n> With --publish-foreground-app only:
+                   keep publishing until killed, on identity
+                   change or when the stamp is 60s old. X11
+                   re-checks every n seconds (5..=120);
+                   Wayland holds the compositor connection
+                   and wakes on activation changes, using n
+                   as the reconnect cadence after an error.
+                   A readout error publishes 'none' and
+                   keeps watching; a publish error exits 1.
   --control <spec> EWMH control request, DRY RUN unless --yes:
                    activate:ID | minimize:ID | close:ID |
                    moveresize:ID:x,y,w,h |
@@ -1600,16 +1898,315 @@ Usage: crabby-wm [--theme light|dark|glass]
                    workspace,close (deny by default; 'all'
                    never includes close). Close is a polite
                    request, never a kill.
-  --yes            Actually send --control (and confirm close)
+  --yes            Actually send --control (and confirm
+                   close), --wayland-control or
+                   --wayland-activate-workspace
+  --wayland-list-windows
+                   List real toplevels read-only from the
+                   compositor via zwlr_foreign_toplevel_
+                   manager_v1 (wlroots compositors; GNOME/
+                   Mutter offers no such global and this
+                   exits 1 saying so) and exit
+  --wayland-control <spec>
+                   Wayland toplevel control request, DRY
+                   RUN unless --yes: activate:SEL |
+                   close:SEL | maximize:SEL |
+                   unmaximize:SEL | minimize:SEL |
+                   unminimize:SEL | fullscreen:SEL
+                   [:output:N] | unfullscreen:SEL
+                   (SEL = index from --wayland-list-
+                   windows, or app:<app_id> matching
+                   exactly one toplevel). Sending also
+                   needs the capability opted in via
+                   CRABBY_WM_WAYLAND_CONTROL=focus,state,
+                   workspace,close (deny by default;
+                   'all' never includes close). Close is
+                   a polite request, never a kill, and
+                   additionally needs --confirm.
+  --confirm        Per-call confirmation for a
+                   --wayland-control close (required
+                   even for the dry run)
+  --wayland-list-workspaces
+                   List workspaces/groups read-only via
+                   ext-workspace-v1 and exit (exits 1
+                   where the compositor does not offer it)
+  --wayland-activate-workspace <sel>
+                   Activate a workspace by index (from
+                   --wayland-list-workspaces) or exact
+                   name/id, DRY RUN unless --yes; needs
+                   CRABBY_WM_WAYLAND_CONTROL=workspace
   --help           This text
 
-The canvas windows are a model desktop. The host probe in
-the sidebar reads the real session/DRM/compositor state on
-Linux, --list-windows reads the real EWMH window list, and
---control (gated, dry-run by default) can ask the host WM to
-focus/move/restate/close real windows. The GUI itself does
-not drive control yet. Closing always asks first.
+On a Wayland session offering zwlr-foreign-toplevel, the
+canvas windows are the real toplevels enumerated from the
+compositor (labelled in the status bar; workspaces from
+ext-workspace-v1 when offered); otherwise the canvas is a
+model desktop. The host probe in the sidebar reads the real
+session/DRM/compositor state on Linux, --list-windows reads
+the real EWMH window list, --control and --wayland-control
+(gated, dry-run by default) can ask the host WM/compositor
+to focus/restate/close real windows, and
+--publish-foreground-app feeds the shell's foreground-app
+seam from the same EWMH readout, or from the compositor's
+foreign-toplevel readout in a Wayland session. The GUI
+itself does not drive control. Closing always asks first.
 ";
+
+/// `--wayland-list-windows`: real toplevels from the
+/// compositor, read-only. Exit 1 where the global is not
+/// offered (GNOME/Mutter) — never an invented list.
+fn run_wayland_list_windows() -> i32 {
+    let conn = match crabby_wm::WaylandWm::connect_env(crabby_wm::WAYLAND_TIMEOUT) {
+        Ok(conn) => conn,
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            return 1;
+        }
+    };
+    match conn.toplevels() {
+        Ok(snap) => {
+            println!("{}", snap.summary());
+            for (i, out) in snap.outputs.iter().enumerate() {
+                println!(
+                    "output {i}: id={} {}",
+                    out.id,
+                    out.name.as_deref().unwrap_or("(unnamed)")
+                );
+            }
+            for (i, top) in snap.toplevels.iter().enumerate() {
+                let mut flags = Vec::new();
+                if top.activated {
+                    flags.push("activated");
+                }
+                if top.maximized {
+                    flags.push("maximized");
+                }
+                if top.minimized {
+                    flags.push("minimized");
+                }
+                if top.fullscreen {
+                    flags.push("fullscreen");
+                }
+                let outputs = top
+                    .outputs
+                    .iter()
+                    .map(|id| {
+                        snap.outputs
+                            .iter()
+                            .position(|o| o.id == *id)
+                            .map(|i| i.to_string())
+                            .unwrap_or_else(|| "?".into())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!(
+                    "{i} handle={} [{}] {} outputs=[{}]{}",
+                    top.handle,
+                    if top.app_id.is_empty() {
+                        "(no app_id)"
+                    } else {
+                        &top.app_id
+                    },
+                    top.title,
+                    outputs,
+                    if flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", flags.join(","))
+                    },
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            1
+        }
+    }
+}
+
+/// `--wayland-control`: dry-run by default. Sending
+/// requires `--yes` *and* the capability opted in via
+/// `CRABBY_WM_WAYLAND_CONTROL`; close additionally requires
+/// `--confirm` (even to dry-run it).
+fn run_wayland_control(spec: &str, yes: bool, confirm: bool) -> i32 {
+    let req = match crabby_wm::wayland_parse_cli_spec(spec) {
+        Ok(req) => req,
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            return 2;
+        }
+    };
+    let gate = match crabby_wm::WaylandGate::from_env() {
+        Ok(gate) => gate,
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            return 2;
+        }
+    };
+    // Gate/confirmation refusals happen before connecting.
+    if let Err(e) = crabby_wm::wayland_check_control_gate(&req, &gate, confirm) {
+        eprintln!("crabby-wm: {e}");
+        return 1;
+    }
+    let mut conn = match crabby_wm::WaylandWm::connect_env(crabby_wm::WAYLAND_TIMEOUT) {
+        Ok(conn) => conn,
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            return 1;
+        }
+    };
+    if !yes {
+        let snap = match conn.toplevels() {
+            Ok(snap) => snap,
+            Err(e) => {
+                eprintln!("crabby-wm: {e}");
+                return 1;
+            }
+        };
+        match crabby_wm::wayland_plan_control(&req, &gate, confirm, &snap) {
+            Ok(planned) => {
+                println!(
+                    "DRY RUN (nothing sent): {} [handle {} opcode {}]",
+                    planned.description, planned.handle, planned.opcode
+                );
+                println!("re-run with --yes to send (capability must stay opted in)");
+                0
+            }
+            Err(e) => {
+                eprintln!("crabby-wm: {e}");
+                1
+            }
+        }
+    } else {
+        match conn.control(&req, &gate, confirm) {
+            Ok(description) => {
+                println!(
+                    "sent: {description} (the compositor may still ignore it; \
+                     verify with --wayland-list-windows)"
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("crabby-wm: {e}");
+                1
+            }
+        }
+    }
+}
+
+/// `--wayland-list-workspaces`: ext-workspace-v1 readout.
+fn run_wayland_list_workspaces() -> i32 {
+    let conn = match crabby_wm::WaylandWm::connect_env(crabby_wm::WAYLAND_TIMEOUT) {
+        Ok(conn) => conn,
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            return 1;
+        }
+    };
+    match conn.workspaces() {
+        Ok(snap) => {
+            println!("{}", snap.summary());
+            for (i, group) in snap.groups.iter().enumerate() {
+                println!(
+                    "group {i}: handle={} outputs={:?} workspaces={:?}",
+                    group.handle, group.outputs, group.workspaces
+                );
+            }
+            for (i, ws) in snap.workspaces.iter().enumerate() {
+                let mut flags = Vec::new();
+                if ws.active {
+                    flags.push("active");
+                }
+                if ws.urgent {
+                    flags.push("urgent");
+                }
+                if ws.hidden {
+                    flags.push("hidden");
+                }
+                println!(
+                    "{i} handle={} id={} name={:?} coordinates={:?}{}",
+                    ws.handle,
+                    ws.id.as_deref().unwrap_or("-"),
+                    ws.name,
+                    ws.coordinates,
+                    if flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", flags.join(","))
+                    },
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            1
+        }
+    }
+}
+
+/// `--wayland-activate-workspace`: dry-run unless `--yes`,
+/// gated by `CRABBY_WM_WAYLAND_CONTROL=workspace`.
+fn run_wayland_activate_workspace(selector: &str, yes: bool) -> i32 {
+    let selector = match crabby_wm::WorkspaceSelector::parse(selector) {
+        Ok(selector) => selector,
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            return 2;
+        }
+    };
+    let gate = match crabby_wm::WaylandGate::from_env() {
+        Ok(gate) => gate,
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            return 2;
+        }
+    };
+    if let Err(e) = gate.require("workspace") {
+        eprintln!("crabby-wm: {e}");
+        return 1;
+    }
+    let mut conn = match crabby_wm::WaylandWm::connect_env(crabby_wm::WAYLAND_TIMEOUT) {
+        Ok(conn) => conn,
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            return 1;
+        }
+    };
+    let req = crabby_wm::WaylandWorkspaceRequest::Activate(selector);
+    if !yes {
+        let snap = match conn.workspaces() {
+            Ok(snap) => snap,
+            Err(e) => {
+                eprintln!("crabby-wm: {e}");
+                return 1;
+            }
+        };
+        match crabby_wm::wayland_plan_workspace(&req, &gate, false, &snap) {
+            Ok(planned) => {
+                println!("DRY RUN (nothing sent): {}", planned.description);
+                println!("re-run with --yes to send (capability must stay opted in)");
+                0
+            }
+            Err(e) => {
+                eprintln!("crabby-wm: {e}");
+                1
+            }
+        }
+    } else {
+        match conn.workspace_control(&req, &gate, false) {
+            Ok(description) => {
+                println!("sent: {description} (verify with --wayland-list-workspaces)");
+                0
+            }
+            Err(e) => {
+                eprintln!("crabby-wm: {e}");
+                1
+            }
+        }
+    }
+}
 
 /// `--control`: dry-run by default. Sending requires `--yes`
 /// (which is also the per-call close confirmation) *and* the
@@ -1657,6 +2254,199 @@ fn run_control(spec: &str, yes: bool, display: Option<&str>) -> i32 {
                 eprintln!("crabby-wm: {e}");
                 1
             }
+        }
+    }
+}
+
+/// One X11 foreground reading: the identity to publish,
+/// plus the snapshot error when the readout itself failed
+/// or no EWMH WM answered. An error reading always carries
+/// `None` — publish explicit `none`, fail closed, never the
+/// last known identity.
+fn read_foreground_identity(display: Option<&str>) -> (Option<String>, Option<String>) {
+    match crabby_wm::ewmh_list_windows(display) {
+        Ok(snap) if snap.supported => (crabby_wm::foreground_identity_from_snapshot(&snap), None),
+        Ok(snap) => (
+            None,
+            Some(format!(
+                "no EWMH window manager answered on {}",
+                snap.display
+            )),
+        ),
+        Err(e) => (None, Some(e)),
+    }
+}
+
+/// Publish one reading when the seam needs it (identity
+/// change or stamp refresh), naming any readout error that
+/// came with it. `Err` means the publish itself failed and
+/// the producer should exit — a supervisor should restart
+/// a producer that cannot write its seam.
+fn publish_foreground_reading(
+    path: &std::path::Path,
+    pid: u32,
+    published: &mut Option<crabby_wm::PublishedForeground>,
+    identity: Option<String>,
+    readout_error: Option<&str>,
+) -> Result<(), ()> {
+    let now = crabby_wm::now_unix().max(0) as u64;
+    if !crabby_wm::should_publish_foreground(published.as_ref(), identity.as_deref(), now) {
+        return Ok(());
+    }
+    match crabby_wm::publish_foreground_app(path, identity.as_deref(), pid, now) {
+        Ok(_) => {
+            let name = identity.as_deref().unwrap_or("none (explicit)");
+            match readout_error {
+                None => println!("published foreground app {name} to {path:?}"),
+                Some(e) => {
+                    eprintln!("crabby-wm: {e}; published foreground app {name} to {path:?}")
+                }
+            }
+            *published = Some(crabby_wm::PublishedForeground {
+                app: identity,
+                epoch_secs: now,
+            });
+            Ok(())
+        }
+        Err(e) => {
+            match readout_error {
+                None => eprintln!("crabby-wm: could not publish foreground app: {e}"),
+                Some(read_e) => {
+                    eprintln!("crabby-wm: {read_e}; and could not publish foreground app none: {e}")
+                }
+            }
+            Err(())
+        }
+    }
+}
+
+/// `--publish-foreground-app` on X11: one-shot, or a watch
+/// loop re-reading the EWMH snapshot every `watch_secs`.
+/// Exit 0 on publish (explicit `none` included), 1 on
+/// snapshot/publish error. On a snapshot error `none` is
+/// still published first (fail closed for the family gate)
+/// and the error is named; in watch mode a snapshot error
+/// keeps watching (the X session may come back).
+fn run_publish_foreground_app_x11(
+    path: &std::path::Path,
+    display: Option<&str>,
+    watch_secs: Option<u64>,
+) -> i32 {
+    let pid = std::process::id();
+    let mut published: Option<crabby_wm::PublishedForeground> = None;
+    loop {
+        let (identity, snapshot_error) = read_foreground_identity(display);
+        if publish_foreground_reading(
+            path,
+            pid,
+            &mut published,
+            identity,
+            snapshot_error.as_deref(),
+        )
+        .is_err()
+        {
+            return 1;
+        }
+        match watch_secs {
+            None => return if snapshot_error.is_some() { 1 } else { 0 },
+            Some(secs) => std::thread::sleep(Duration::from_secs(secs)),
+        }
+    }
+}
+
+/// `--publish-foreground-app` on Wayland: one-shot, or a
+/// watch loop holding the compositor connection and waking
+/// on activation changes. Same exit and fail-closed rules
+/// as the X11 producer: an unsupported/unreachable/broken
+/// compositor publishes explicit `none` (exit 1 one-shot);
+/// in watch mode it keeps retrying on the `watch_secs`
+/// cadence (the compositor may come back), and a publish
+/// error exits. While connected, the poll slice is the
+/// watch cadence capped at the seam's stamp-refresh age,
+/// so an unchanged identity is still republished in time
+/// and a change is published as it commits, not at the
+/// next tick.
+fn run_publish_foreground_app_wayland(path: &std::path::Path, watch_secs: Option<u64>) -> i32 {
+    let pid = std::process::id();
+    let mut published: Option<crabby_wm::PublishedForeground> = None;
+    loop {
+        let mut conn = match crabby_wm::WaylandForeground::connect_env(
+            crabby_wm::WAYLAND_FOREGROUND_HANDSHAKE_TIMEOUT,
+        ) {
+            Ok(conn) => conn,
+            Err(e) => {
+                if publish_foreground_reading(path, pid, &mut published, None, Some(&e)).is_err() {
+                    return 1;
+                }
+                match watch_secs {
+                    None => return 1,
+                    Some(secs) => {
+                        std::thread::sleep(Duration::from_secs(secs));
+                        continue;
+                    }
+                }
+            }
+        };
+        if publish_foreground_reading(path, pid, &mut published, conn.identity(), None).is_err() {
+            return 1;
+        }
+        let Some(secs) = watch_secs else {
+            return 0;
+        };
+        loop {
+            let now = crabby_wm::now_unix().max(0) as u64;
+            let stamp_age = published
+                .as_ref()
+                .map(|p| now.saturating_sub(p.epoch_secs))
+                .unwrap_or(crabby_wm::FOREGROUND_REFRESH_SECS);
+            let slice = secs
+                .min(
+                    crabby_wm::FOREGROUND_REFRESH_SECS
+                        .saturating_sub(stamp_age)
+                        .max(1),
+                )
+                .max(1);
+            match conn.poll(Duration::from_secs(slice)) {
+                Ok(_) => {
+                    if publish_foreground_reading(path, pid, &mut published, conn.identity(), None)
+                        .is_err()
+                    {
+                        return 1;
+                    }
+                }
+                Err(e) => {
+                    if publish_foreground_reading(path, pid, &mut published, None, Some(&e))
+                        .is_err()
+                    {
+                        return 1;
+                    }
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(secs));
+    }
+}
+
+/// `--publish-foreground-app`: pick the readout for the
+/// session (see `select_foreground_source`: `--display`
+/// pins X11, a Wayland session uses the compositor's
+/// foreign-toplevel readout, anything else is X11/EWMH)
+/// and run it.
+fn run_publish_foreground_app(path: &str, display: Option<&str>, watch_secs: Option<u64>) -> i32 {
+    let path = std::path::Path::new(path);
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    match crabby_wm::select_foreground_source(
+        display,
+        wayland_display.as_deref(),
+        session_type.as_deref(),
+    ) {
+        crabby_wm::ForegroundSource::Wayland => {
+            run_publish_foreground_app_wayland(path, watch_secs)
+        }
+        crabby_wm::ForegroundSource::X11 => {
+            run_publish_foreground_app_x11(path, display, watch_secs)
         }
     }
 }
@@ -1736,6 +2526,22 @@ fn main() {
     }
     if let Some(spec) = &args.control {
         let code = run_control(spec, args.yes, args.display.as_deref());
+        std::process::exit(code);
+    }
+    if args.wayland_list_windows {
+        std::process::exit(run_wayland_list_windows());
+    }
+    if let Some(spec) = &args.wayland_control {
+        std::process::exit(run_wayland_control(spec, args.yes, args.confirm));
+    }
+    if args.wayland_list_workspaces {
+        std::process::exit(run_wayland_list_workspaces());
+    }
+    if let Some(selector) = &args.wayland_activate_workspace {
+        std::process::exit(run_wayland_activate_workspace(selector, args.yes));
+    }
+    if let Some(path) = &args.publish_foreground_app {
+        let code = run_publish_foreground_app(path, args.display.as_deref(), args.watch_secs);
         std::process::exit(code);
     }
     let kind = args
@@ -1828,6 +2634,194 @@ fn main() {
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
             dirty = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args, String> {
+        parse_args_from(argv.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn publish_and_watch_parse() {
+        let a = parse(&["--publish-foreground-app", "/tmp/fg.txt"]).unwrap();
+        assert_eq!(a.publish_foreground_app.as_deref(), Some("/tmp/fg.txt"));
+        assert_eq!(a.watch_secs, None);
+        let a = parse(&[
+            "--publish-foreground-app=/tmp/fg.txt",
+            "--watch-secs",
+            "30",
+            "--display",
+            ":0",
+        ])
+        .unwrap();
+        assert_eq!(a.watch_secs, Some(30));
+        assert_eq!(a.display.as_deref(), Some(":0"));
+        // Bounds are inclusive.
+        assert_eq!(
+            parse(&["--publish-foreground-app", "f", "--watch-secs=5"])
+                .unwrap()
+                .watch_secs,
+            Some(5)
+        );
+        assert_eq!(
+            parse(&["--publish-foreground-app", "f", "--watch-secs=120"])
+                .unwrap()
+                .watch_secs,
+            Some(120)
+        );
+        // A value starting with `--` works in inline form.
+        let a = parse(&["--publish-foreground-app=--odd-name"]).unwrap();
+        assert_eq!(a.publish_foreground_app.as_deref(), Some("--odd-name"));
+    }
+
+    #[test]
+    fn watch_secs_is_strict() {
+        for bad in [
+            "0",
+            "4",
+            "121",
+            "030",
+            "+30",
+            "-30",
+            "30.0",
+            " 30",
+            "30 ",
+            "abc",
+            "999999999999999999999",
+        ] {
+            let argv = ["--publish-foreground-app", "f", "--watch-secs", bad];
+            // A leading-dash value is not swallowed as a value.
+            assert!(parse(&argv).is_err(), "{bad:?}");
+            let inline = format!("--watch-secs={bad}");
+            assert!(
+                parse(&["--publish-foreground-app", "f", &inline]).is_err(),
+                "{bad:?} inline"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_conflicts_and_duplicates_are_usage_errors() {
+        for argv in [
+            vec!["--watch-secs", "30"],
+            vec!["--publish-foreground-app"],
+            vec!["--publish-foreground-app", "--watch-secs", "30"],
+            vec!["--publish-foreground-app="],
+            vec![
+                "--publish-foreground-app",
+                "a",
+                "--publish-foreground-app",
+                "b",
+            ],
+            vec![
+                "--publish-foreground-app",
+                "a",
+                "--watch-secs",
+                "30",
+                "--watch-secs",
+                "31",
+            ],
+            vec!["--publish-foreground-app", "a", "--list-windows"],
+            vec!["--publish-foreground-app", "a", "--control", "activate:1"],
+            vec!["--publish-foreground-app", "a", "--render", "out.png"],
+            vec!["--publish-foreground-app", "a", "--yes"],
+            vec!["--publish-foreground-app", "a", "--theme", "dark"],
+            vec!["--publish-foreground-app", "a", "--view", "tiling"],
+            vec![
+                "--publish-foreground-app",
+                "a",
+                "--display",
+                ":0",
+                "--display",
+                ":1",
+            ],
+            vec!["--publish-foreground-app", "a", "--bogus"],
+            vec!["--publish-foreground-app", "a", "positional"],
+        ] {
+            assert!(parse(&argv).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn wayland_modes_parse() {
+        assert!(
+            parse(&["--wayland-list-windows"])
+                .unwrap()
+                .wayland_list_windows
+        );
+        assert!(
+            parse(&["--wayland-list-workspaces"])
+                .unwrap()
+                .wayland_list_workspaces
+        );
+        let a = parse(&["--wayland-control", "close:0", "--confirm", "--yes"]).unwrap();
+        assert_eq!(a.wayland_control.as_deref(), Some("close:0"));
+        assert!(a.confirm && a.yes);
+        let a = parse(&["--wayland-activate-workspace=Code", "--yes"]).unwrap();
+        assert_eq!(a.wayland_activate_workspace.as_deref(), Some("Code"));
+        // Help wins over mode conflicts, not syntax errors.
+        assert!(parse(&["--help", "--wayland-list-windows", "--list-windows"]).is_ok());
+    }
+
+    #[test]
+    fn wayland_modes_stay_strict() {
+        for argv in [
+            vec!["--wayland-list-windows=x"],
+            vec!["--wayland-list-workspaces=x"],
+            vec!["--confirm=true", "--wayland-control", "close:0"],
+            vec!["--wayland-list-windows", "--wayland-list-windows"],
+            vec![
+                "--wayland-control",
+                "activate:0",
+                "--wayland-control",
+                "activate:1",
+            ],
+            vec!["--wayland-list-windows", "--list-windows"],
+            vec!["--wayland-list-windows", "--wayland-list-workspaces"],
+            vec!["--wayland-control", "activate:0", "--control", "activate:1"],
+            vec!["--wayland-activate-workspace", "1", "--render", "out.png"],
+            vec!["--confirm"],
+            vec!["--confirm", "--control", "close:1"],
+            vec!["--wayland-list-windows", "--yes"],
+            vec!["--wayland-list-windows", "--display", ":0"],
+            vec!["--wayland-list-workspaces", "--theme", "dark"],
+            vec!["--wayland-control"],
+            vec!["--wayland-activate-workspace"],
+        ] {
+            assert!(parse(&argv).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn existing_modes_stay_strict() {
+        // Previously-working invocations still parse.
+        assert!(parse(&[]).is_ok());
+        assert!(parse(&["--theme", "glass", "--view", "alttab"]).is_ok());
+        assert!(parse(&["--view", "overview", "--render", "out.png"]).is_ok());
+        assert!(parse(&["--list-windows", "--display", ":0"]).is_ok());
+        assert!(parse(&["--control", "close:0x200", "--yes"]).is_ok());
+        assert!(parse(&["--help"]).unwrap().help);
+        // Help wins over mode conflicts, not syntax errors.
+        assert!(parse(&["--help", "--list-windows", "--control", "activate:1"]).is_ok());
+        for argv in [
+            vec!["--list-windows=x"],
+            vec!["--yes=true", "--control", "activate:1"],
+            vec!["--help=x"],
+            vec!["--list-windows", "--list-windows"],
+            vec!["--theme", "dark", "--theme", "light"],
+            vec!["--list-windows", "--control", "activate:1"],
+            vec!["--yes"],
+            vec!["--display", ":0"],
+            vec!["--render"],
+            vec!["--render", "--theme", "dark"],
+            vec!["--bogus"],
+        ] {
+            assert!(parse(&argv).is_err(), "{argv:?}");
         }
     }
 }

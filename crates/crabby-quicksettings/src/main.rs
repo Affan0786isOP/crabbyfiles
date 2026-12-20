@@ -18,8 +18,9 @@
 //! plan + confirm into the real backend executor (allowlisted
 //! unprivileged argv, fallbacks, read-back verification, model
 //! folds only on success, never sudo; demo mode dry-runs);
-//! the tray registry is the SNI model with demo items until the
-//! crabby-shell D-Bus watcher/host transport lands. Live mode
+//! the tray is live SNI over the session bus (watcher owner
+//! when the name is free, else host of the existing watcher;
+//! demo items only in --demo). Live mode
 //! re-probes hardware every 30s and reconciles drift
 //! (AdoptActual: reality wins, schedules apply locally,
 //! volume/mute honestly unprobed).
@@ -32,8 +33,11 @@ use std::time::{Duration, Instant};
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_quicksettings::backend::{execute_and_apply, SystemRunner};
 use crabby_quicksettings::model::{Change, MutationPlan};
-use crabby_quicksettings::persist::{load_state, save_state};
+use crabby_quicksettings::persist::{
+    default_store_path, load_state_with_tray_pins, save_state_with_tray_pins,
+};
 use crabby_quicksettings::reconcile::{reconcile, ReconcilePolicy};
+use crabby_quicksettings::tray_dbus::SniTransport;
 use crabby_quicksettings::{
     add_months, civil_from_unix, demo_registry, discover_offset_min, encode_png_argb, month_grid,
     now_unix, probe_linux, Battery, PowerProfile, QuickState, Readout, Slider, Toggle,
@@ -57,6 +61,10 @@ struct App {
     state: QuickState,
     readouts: Vec<Readout>,
     tray: TrayRegistry,
+    /// Live SNI transport (None in demo, or when the session
+    /// bus is unreachable — `tray_source` says which).
+    tray_live: Option<SniTransport>,
+    tray_source: String,
     selected_tray: Option<String>, // service+path key
     overflow_open: bool,
     pending: Option<MutationPlan>,
@@ -108,7 +116,26 @@ impl App {
                 "Live /proc + /sys readouts. System changes plan + confirm, then run through the real unprivileged backend with read-back verification.".to_string(),
             )
         };
-        let tray = demo_registry();
+        let (tray, tray_live, tray_source) = if demo {
+            (
+                demo_registry(),
+                None,
+                "Demo tray items (labelled; bus untouched)".to_string(),
+            )
+        } else {
+            match SniTransport::connect() {
+                Ok(t) => {
+                    let source = format!("Live SNI tray: {}", t.role.label());
+                    let registry = t.registry.clone();
+                    (registry, Some(t), source)
+                }
+                Err(e) => (
+                    TrayRegistry::new(),
+                    None,
+                    format!("Tray unavailable: session bus unreachable ({e})"),
+                ),
+            }
+        };
         let selected_tray = tray.ordered().first().map(|i| i.key());
         Self {
             kind,
@@ -120,6 +147,8 @@ impl App {
             state,
             readouts,
             tray,
+            tray_live,
+            tray_source,
             selected_tray,
             overflow_open: false,
             pending: None,
@@ -205,6 +234,46 @@ impl App {
 
     /// Route a change: Crabby-local preferences apply now,
     /// system changes become a confirmable plan (modal).
+    /// Copy the live registry into the display registry,
+    /// preserving user pins by service+path.
+    fn sync_tray(&mut self) {
+        if let Some(live) = &self.tray_live {
+            let pins: Vec<(String, String)> = self
+                .tray
+                .ordered()
+                .iter()
+                .filter(|i| i.pinned)
+                .map(|i| (i.service.clone(), i.path.clone()))
+                .collect();
+            self.tray = live.registry.clone();
+            for (service, path) in pins {
+                self.tray.set_pinned(&service, &path, true);
+            }
+            if self
+                .selected_tray
+                .as_ref()
+                .is_some_and(|k| !self.tray.ordered().iter().any(|i| &i.key() == k))
+            {
+                self.selected_tray = self.tray.ordered().first().map(|i| i.key());
+            }
+        }
+    }
+
+    /// Drain SNI bus traffic; true when the tray changed.
+    fn tray_tick(&mut self) -> bool {
+        match &mut self.tray_live {
+            Some(live) => {
+                let changed = live.poll(Duration::ZERO);
+                if changed {
+                    self.status = live.last_event.clone();
+                    self.sync_tray();
+                }
+                changed
+            }
+            None => false,
+        }
+    }
+
     fn request(&mut self, change: Change) {
         let local = matches!(
             change,
@@ -412,6 +481,21 @@ impl App {
             }
             return;
         }
+        if let Some(entry_id) = id.strip_prefix("tray-menu-item:") {
+            if let (Some(item), Ok(entry_id)) =
+                (self.selected_item().cloned(), entry_id.parse::<i32>())
+            {
+                self.status = match &mut self.tray_live {
+                    Some(live) => match live.menu_click(&item, entry_id) {
+                        Ok(()) => format!("Menu item clicked on {}.", item.title),
+                        Err(e) => e,
+                    },
+                    None => format!("Menu item on {} (demo; nothing sent).", item.title),
+                };
+                self.log(format!("Tray menu click: {} #{entry_id}", item.title));
+            }
+            return;
+        }
         if let Some(key) = id.strip_prefix("tray:") {
             self.selected_tray = Some(key.to_string());
             if let Some(item) = self.tray.ordered().into_iter().find(|i| i.key() == key) {
@@ -453,24 +537,53 @@ impl App {
             "overflow" => self.overflow_open = !self.overflow_open,
             "tray-activate" => {
                 if let Some(item) = self.selected_item().cloned() {
-                    self.status = format!(
-                        "Activate({}) would be sent to {} {} (SNI transport lands with crabby-shell).",
-                        item.title, item.service, item.path
-                    );
+                    self.status = match &mut self.tray_live {
+                        Some(live) => match live.activate(&item, 0, 0) {
+                            Ok(()) => {
+                                format!("Activate sent to {} ({}).", item.title, item.service)
+                            }
+                            Err(e) => e,
+                        },
+                        None => format!("Activate not sent: {} (demo/no bus).", item.title),
+                    };
                     self.log(format!("Tray Activate: {}", item.title));
+                }
+            }
+            "tray-secondary" => {
+                if let Some(item) = self.selected_item().cloned() {
+                    self.status = match &mut self.tray_live {
+                        Some(live) => match live.secondary_activate(&item, 0, 0) {
+                            Ok(()) => format!("SecondaryActivate sent to {}.", item.title),
+                            Err(e) => e,
+                        },
+                        None => "SecondaryActivate not sent: demo/no bus.".into(),
+                    };
                 }
             }
             "tray-menu" => {
                 if let Some(item) = self.selected_item().cloned() {
-                    self.status = format!(
-                        "ContextMenu for {}: {} item(s) via com.canonical.dbusmenu.",
-                        item.title,
-                        item.menu_items.len()
-                    );
+                    self.status = match &mut self.tray_live {
+                        Some(live) => match live.context_menu(&item, 0, 0) {
+                            Ok(()) => format!(
+                                "ContextMenu sent to {}; {} dbusmenu item(s) listed below.",
+                                item.title,
+                                item.menu_entries.len()
+                            ),
+                            Err(e) => e,
+                        },
+                        None => format!(
+                            "Context menu for {} (demo): {} item(s).",
+                            item.title,
+                            item.menu_items.len()
+                        ),
+                    };
                 }
             }
             "tray-attention" => {
-                if let Some(item) = self.selected_item().cloned() {
+                if self.tray_live.is_some() {
+                    self.status =
+                        "Status comes from the app's NewStatus signal in live mode.".into();
+                } else if let Some(item) = self.selected_item().cloned() {
                     let next = if item.status == TrayStatus::NeedsAttention {
                         TrayStatus::Active
                     } else {
@@ -490,7 +603,10 @@ impl App {
                 }
             }
             "tray-unregister" => {
-                if let Some(item) = self.selected_item().cloned() {
+                if self.tray_live.is_some() {
+                    self.status =
+                        "Live items unregister when their app exits; Crabby cannot unregister another app.".into();
+                } else if let Some(item) = self.selected_item().cloned() {
                     self.tray.unregister(&item.service, &item.path);
                     self.selected_tray = self.tray.ordered().first().map(|i| i.key());
                     self.status =
@@ -499,6 +615,11 @@ impl App {
                 }
             }
             "tray-reregister" => {
+                if self.tray_live.is_some() {
+                    self.tray_tick();
+                    self.status = self.tray_source.clone();
+                    return;
+                }
                 let demo = demo_registry();
                 let mut added = 0;
                 for item in demo.ordered() {
@@ -1349,11 +1470,7 @@ fn draw_tray(
     );
     text.draw(
         p,
-        if app.demo {
-            "Demo tray items (SNI registry model)"
-        } else {
-            "SNI registry model - demo items until watcher transport lands"
-        },
+        &app.tray_source,
         x + 60.0,
         y + 44.0,
         11.5,
@@ -1507,7 +1624,11 @@ fn draw_tray(
     if app.tray.is_empty() {
         text.draw(
             p,
-            "No tray items registered. Re-register the demo set from the detail panel.",
+            if app.demo {
+            "No tray items registered. Re-register the demo set from the detail panel."
+        } else {
+            "No tray items registered yet. Apps appear here when they register with the watcher."
+        },
             x + 18.0,
             cy + 80.0,
             13.0,
@@ -1572,10 +1693,47 @@ fn draw_tray(
             pal.ink,
         );
         ly += 30.0;
-        for m in &item.menu_items {
-            p.circle(Point::new(right_x + 24.0, ly - 4.0), 3.0, CRAB);
-            text.draw(p, m, right_x + 36.0, ly, 13.0, pal.ink);
-            ly += 22.0;
+        if item.menu_entries.is_empty() {
+            for m in &item.menu_items {
+                p.circle(Point::new(right_x + 24.0, ly - 4.0), 3.0, CRAB);
+                text.draw(p, m, right_x + 36.0, ly, 13.0, pal.ink);
+                ly += 22.0;
+            }
+        } else {
+            for entry in &item.menu_entries {
+                if !entry.visible {
+                    continue;
+                }
+                if entry.separator {
+                    p.fill_rect(
+                        Rect::new(right_x + 18.0, ly - 6.0, right_w - 36.0, 1.0),
+                        pal.border,
+                    );
+                    ly += 12.0;
+                    continue;
+                }
+                let indent = entry.depth as f32 * 16.0;
+                let row = Rect::new(right_x + 14.0, ly - 16.0, right_w - 28.0, 22.0);
+                if entry.clickable() && row.contains(app.hover) {
+                    p.rounded_rect(row, 6.0, pal.card);
+                }
+                text.draw(
+                    p,
+                    &entry.label,
+                    right_x + 36.0 + indent,
+                    ly,
+                    13.0,
+                    if entry.clickable() {
+                        pal.ink
+                    } else {
+                        pal.faint
+                    },
+                );
+                if entry.clickable() {
+                    app.hits.push(row, format!("tray-menu-item:{}", entry.id));
+                }
+                ly += 22.0;
+            }
         }
     } else {
         text.draw(
@@ -1626,7 +1784,7 @@ fn draw_tray(
         "Watcher: org.kde.StatusNotifierWatcher on the session bus; apps RegisterStatusNotifierItem, host reads RegisteredStatusNotifierItems.",
         "Item: org.kde.StatusNotifierItem - Id, Title, Category, Status, IconName/IconPixmap, ToolTip, Menu; Activate / ContextMenu / Scroll.",
         "Attention items are never hidden in overflow; the bar grows to fit them.",
-        "Transport (D-Bus watcher/host in crabby-shell) is the integration step; this window is the registry model + preview.",
+        "Transport is live in this window: watcher owner when the name is free, else host of the existing watcher; Activate/ContextMenu/Scroll and dbusmenu clicks are sent for real.",
     ];
     let mut ly = ny + 56.0;
     for note in notes {
@@ -1644,7 +1802,11 @@ fn draw_tray(
         text,
         p,
         rr,
-        "Re-register demo items",
+        if app.demo {
+            "Re-register demo items"
+        } else {
+            "Refresh tray"
+        },
         Btn::Normal,
         pal,
         rr.contains(app.hover),
@@ -2117,7 +2279,7 @@ struct Args {
     store: Option<String>,
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut a = Args {
         theme: None,
         render: None,
@@ -2126,36 +2288,150 @@ fn parse_args() -> Result<Args, String> {
         view: None,
         store: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut count = 0usize;
+    let mut it = args.into_iter().peekable();
+    // Strict (login/lock pattern): boolean flags take no inline
+    // value; value flags refuse repeats, empty values, and
+    // flag-shaped values.
+    fn flag(inline: &Option<String>, name: &str) -> Result<(), String> {
+        match inline {
+            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            None => Ok(()),
+        }
+    }
+    fn dup(seen: bool, name: &str) -> Result<(), String> {
+        if seen {
+            Err(format!("{name} given more than once"))
+        } else {
+            Ok(())
+        }
+    }
     while let Some(arg) = it.next() {
+        count += 1;
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
-        let value =
-            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-                inline
-                    .clone()
-                    .or_else(|| it.next())
-                    .ok_or_else(|| format!("{name} needs a value"))
+        let value = |it: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
+                     name: &str|
+         -> Result<String, String> {
+            let v = match &inline {
+                Some(v) => v.clone(),
+                None => match it.peek() {
+                    Some(n) if !n.starts_with('-') || n.as_str() == "-" => it.next().unwrap(),
+                    _ => return Err(format!("{name} needs a value")),
+                },
             };
+            if v.is_empty() {
+                return Err(format!("{name} needs a non-empty value"));
+            }
+            Ok(v)
+        };
         match key.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--demo" => a.demo = true,
+            "--help" | "-h" => {
+                flag(&inline, "--help")?;
+                dup(a.help, "--help")?;
+                a.help = true;
+            }
+            "--demo" => {
+                flag(&inline, "--demo")?;
+                dup(a.demo, "--demo")?;
+                a.demo = true;
+            }
             "--theme" => {
+                dup(a.theme.is_some(), "--theme")?;
                 let v = value(&mut it, "--theme")?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
                         .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
                 );
             }
-            "--render" => a.render = Some(value(&mut it, "--render")?),
-            "--view" => a.view = Some(value(&mut it, "--view")?),
-            "--store" => a.store = Some(value(&mut it, "--store")?),
+            "--render" => {
+                dup(a.render.is_some(), "--render")?;
+                a.render = Some(value(&mut it, "--render")?);
+            }
+            "--view" => {
+                dup(a.view.is_some(), "--view")?;
+                a.view = Some(value(&mut it, "--view")?);
+            }
+            "--store" => {
+                dup(a.store.is_some(), "--store")?;
+                a.store = Some(value(&mut it, "--store")?);
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
+    if a.help && count > 1 {
+        return Err("--help cannot be combined with other arguments".into());
+    }
     Ok(a)
+}
+
+/// Refuse a render destination written through a symlink
+/// (login/lock pattern; macOS canonical links exempt).
+fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
+/// Collect argv as UTF-8 strings; non-UTF8 is a usage error,
+/// never the `std::env::args()` panic.
+fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
 }
 
 const HELP: &str = "\
@@ -2170,9 +2446,11 @@ Usage: crabby-quicksettings [--theme light|dark|glass] [--demo]
   --demo           Seeded demo toggles, battery, tray and clock (labelled)
   --view <name>    Start on a tab/state: quick, tray, calendar,
                    confirm (plan dialog), overflow (tray flyout)
-  --store <path>   Persist toggles/sliders/profile to this file
-                   (loaded at start, saved after each change;
-                   env CRABBY_QS_STORE too; ignored in demo)
+  --store <path>   Persist toggles/sliders/profile/tray pins
+                   to this file (loaded at start, saved after
+                   each change; env CRABBY_QS_STORE too;
+                   default: Crabby config directory; ignored
+                   in demo)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_QS_RENDER too;
                    CRABBY_QS_RENDER_STATE picks the same
@@ -2186,14 +2464,21 @@ hardware exposes them and labelled unavailable where it does not
 mutations are plan + confirm into the real backend executor:
 allowlisted unprivileged argv with fallbacks and read-back
 verification, the model updates only on success, sudo is
-never used (demo mode dry-runs). The tray is the
+never used (demo mode dry-runs). The tray is live SNI
 StatusNotifierItem registry model; the D-Bus watcher/host
 transport is crabby-shell integration.
 ";
 
 fn main() {
     platform::enable_dpi_awareness();
-    let args = match parse_args() {
+    let argv = match utf8_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-quicksettings: {e}");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(argv) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-quicksettings: {e}");
@@ -2224,15 +2509,36 @@ fn main() {
     let store_path: Option<PathBuf> = args
         .store
         .clone()
-        .or_else(|| std::env::var("CRABBY_QS_STORE").ok())
-        .map(PathBuf::from);
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("CRABBY_QS_STORE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .map(PathBuf::from)
+        .or_else(default_store_path);
     if !demo {
         if let Some(path) = &store_path {
-            match load_state(path) {
-                Ok((saved, repairs)) => {
+            match load_state_with_tray_pins(path) {
+                Ok((saved, repairs, tray_pins)) => {
                     let battery = app.state.battery.take();
                     app.state = saved;
                     app.state.battery = battery;
+                    // Persisted tray pins are exact: items not in
+                    // the file are unpinned (so unpinning all
+                    // survives a restart).
+                    let items: Vec<(String, String)> = app
+                        .tray
+                        .ordered()
+                        .iter()
+                        .map(|i| (i.service.clone(), i.path.clone()))
+                        .collect();
+                    for (service, item_path) in items {
+                        let pinned = tray_pins
+                            .iter()
+                            .any(|(s, p)| s == &service && p == &item_path);
+                        app.tray.set_pinned(&service, &item_path, pinned);
+                    }
                     if repairs.is_empty() {
                         app.status =
                             format!("Restored saved quick settings from {}.", path.display());
@@ -2279,12 +2585,10 @@ fn main() {
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        if let Some(parent) = PathBuf::from(&path).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        if let Err(e) = write_render_png(&path, &png) {
+            eprintln!("crabby-quicksettings: {e}");
+            std::process::exit(2);
         }
-        std::fs::write(&path, png).expect("write screenshot png");
         println!("rendered {path} ({w}x{h})");
         return;
     }
@@ -2306,7 +2610,14 @@ fn main() {
     let persist = |app: &App| {
         if !demo {
             if let Some(path) = &store_path {
-                if let Err(e) = save_state(&app.state, path) {
+                let pins: Vec<(String, String)> = app
+                    .tray
+                    .ordered()
+                    .iter()
+                    .filter(|i| i.pinned)
+                    .map(|i| (i.service.clone(), i.path.clone()))
+                    .collect();
+                if let Err(e) = save_state_with_tray_pins(&app.state, &pins, path) {
                     eprintln!("crabby-quicksettings: could not save settings: {e}");
                 }
             }
@@ -2371,6 +2682,9 @@ fn main() {
         }
         // Calendar clock ticks once a second in live mode.
         if app.tab == 2 && !app.demo {
+            dirty = true;
+        }
+        if app.tray_tick() {
             dirty = true;
         }
         // Hardware drift reconcile every 30s in live mode.
@@ -2448,5 +2762,45 @@ mod tests {
         assert_eq!(app.tab, 0);
         assert!(app.pending.is_none());
         assert!(!app.overflow_open);
+    }
+
+    #[test]
+    fn strict_args_and_utf8_and_render_guard() {
+        let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert!(p(&["--demo", "--store", "x.txt"]).is_ok());
+        for bad in [
+            vec!["--demo", "--demo"],
+            vec!["--demo=x"],
+            vec!["--store", "a", "--store", "b"],
+            vec!["--render", "--demo"],
+            vec!["--render="],
+            vec!["--help", "--demo"],
+            vec!["--bogus"],
+        ] {
+            assert!(p(&bad).is_err(), "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert!(utf8_args([std::ffi::OsString::from_vec(vec![0xff])].into_iter()).is_err());
+            let base =
+                std::env::temp_dir().join(format!("crabby-qs-render-guard-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("real")).unwrap();
+            std::fs::write(base.join("real/victim.png"), b"keep").unwrap();
+            std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
+                .unwrap();
+            std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"x").is_err());
+            assert!(
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"x").is_err()
+            );
+            assert_eq!(
+                std::fs::read(base.join("real/victim.png")).unwrap(),
+                b"keep"
+            );
+            assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), b"x").is_ok());
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

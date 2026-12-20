@@ -11,6 +11,9 @@
 //!   crabby-security [--theme light|dark|glass]
 //!   crabby-security --render out.png [--page overview|scan|privacy|agent|vault]
 //!   crabby-security --once | --json | --hash FILE | --scan FILE
+//!   crabby-security --totp-enroll ID | --totp-verify ID
+//!     (master password, then code for verify, on stdin only;
+//!     see `totp_verify` for the fail-closed contract)
 //! Env equivalents: CRABBY_SEC_THEME, CRABBY_SEC_RENDER.
 
 use std::cell::RefCell;
@@ -26,7 +29,7 @@ use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::{LiveRegion, Theme, ThemeKind};
+use ui::{LiveRegion, Role, Theme, ThemeKind};
 
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
 const GREEN: Color = Color::rgb(0x16, 0xa3, 0x4a);
@@ -193,8 +196,23 @@ impl Page {
 }
 
 enum Dialog {
-    Info { title: String, body: String },
+    Info {
+        title: String,
+        body: String,
+    },
     ConfirmGrant(AgentScope),
+    /// In-window TOTP enroll/verify entry (see `totp_gui`):
+    /// masked fields, wiped on submit/cancel/drop, verified
+    /// through the same core as the headless path.
+    Totp(totp_gui::TotpEntryForm),
+    /// In-window vault create/unlock (see `vault_gui`): masked
+    /// master-password fields; once unlocked the same dialog
+    /// shows entry summaries (secrets masked unless explicitly
+    /// revealed for 15 seconds), reveal/edit/delete actions,
+    /// add-entry fields and a Lock button, and auto-locks
+    /// after 5 minutes idle. Dropping the form (close, or
+    /// Escape with nothing layered open) wipes its secrets.
+    Vault(vault_gui::VaultForm),
 }
 
 struct App {
@@ -225,6 +243,40 @@ struct App {
     /// Last password from the generator card (in memory only,
     /// never persisted).
     generated_password: Option<String>,
+}
+
+/// Read only the sealed vault header from the state dir, if a
+/// vault file exists there. Asks for no password and decrypts
+/// nothing; used at startup and to refresh the vault page
+/// after a create/unlock re-seals the file.
+///
+/// Existence is judged by `symlink_metadata`, never
+/// `Path::exists` (which follows links): a dangling symlink,
+/// directory, FIFO, or other non-regular file at the vault
+/// path is present-but-unreadable — reported through
+/// `load_sealed`'s refusal wording, consistent with the vault
+/// core — not absent. Only a genuinely missing path is `None`
+/// ("no vault yet"); an inspection error is likewise reported
+/// rather than treated as absence, so the page never offers a
+/// fresh create over something it could not inspect.
+fn read_vault_header(
+    state_dir: Option<&std::path::Path>,
+) -> Option<Result<vault::VaultHeader, String>> {
+    state_dir.and_then(|dir| {
+        let path = dir.join("vault.crabvault");
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => Some(
+                vault::load_sealed(&path)
+                    .and_then(|bytes| vault::parse_header(&bytes))
+                    .map_err(|e| e.to_string()),
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(Err(format!(
+                "cannot stat {}: {e}; refusing to treat it as absent",
+                path.display()
+            ))),
+        }
+    })
 }
 
 impl App {
@@ -258,17 +310,7 @@ impl App {
             &report.hostname,
             "session audit started; agent scopes deny-by-default unless granted",
         );
-        let vault_header = state_dir.as_ref().and_then(|dir| {
-            let path = dir.join("vault.crabvault");
-            if !path.exists() {
-                return None;
-            }
-            Some(
-                vault::load_sealed(&path)
-                    .and_then(|bytes| vault::parse_header(&bytes))
-                    .map_err(|e| e.to_string()),
-            )
-        });
+        let vault_header = read_vault_header(state_dir.as_deref());
         Self {
             theme,
             locale: Locale::from_env(),
@@ -444,6 +486,208 @@ impl App {
             }
         }
     }
+    /// Submit the open TOTP form through the landed core and
+    /// report the outcome. Success closes the dialog; failure
+    /// keeps it open with the message (secret fields are
+    /// already wiped by the form on every outcome). The audit
+    /// entry carries only the entry id and a fixed label.
+    fn submit_totp_form(&mut self) {
+        let Some(Dialog::Totp(form)) = &mut self.dialog else {
+            return;
+        };
+        let mode = form.mode();
+        let message = form.submit(self.state_dir.as_deref(), now_unix());
+        let entry_label = message
+            .entry_id()
+            .map(|id| format!("entry {id}"))
+            .unwrap_or_else(|| "entry unknown".into());
+        self.audit.append_local(
+            match mode {
+                totp_gui::TotpFormMode::Enroll => "security.totp.enroll",
+                totp_gui::TotpFormMode::Verify => "security.totp.verify",
+            },
+            &entry_label,
+            message.audit_label(),
+        );
+        self.persist();
+        self.status = totp_message_text(&message);
+        if message.is_success() {
+            self.dialog = None;
+        }
+    }
+    /// Submit the open vault create/unlock form. Unlike TOTP,
+    /// success keeps the dialog open: it becomes the unlocked
+    /// panel (entry summaries, add-entry fields, Lock). The
+    /// audit entry carries only a fixed action and the form's
+    /// fixed label — never a password, secret, or entry title.
+    /// The page header is refreshed after a create (and after
+    /// an unlock, which may have re-sealed with upgraded KDF
+    /// parameters) so the vault card reflects the file on disk.
+    fn submit_vault_form(&mut self) {
+        let Some(Dialog::Vault(form)) = &mut self.dialog else {
+            return;
+        };
+        let mode = form.mode();
+        let message = form.submit(self.state_dir.as_deref(), now_unix());
+        self.audit.append_local(
+            match mode {
+                vault_gui::VaultFormMode::Create => "security.vault.create",
+                vault_gui::VaultFormMode::Unlock => "security.vault.unlock",
+            },
+            "vault",
+            message.audit_label(),
+        );
+        self.persist();
+        self.status = vault_message_text(&message);
+        if message.is_success() {
+            self.vault_header = read_vault_header(self.state_dir.as_deref());
+        }
+    }
+    /// Add one entry from the unlocked panel, or save the
+    /// in-progress edit when one is loaded into the fields.
+    /// Success keeps the panel open with refreshed summaries;
+    /// the audit entry names only the entry id and a fixed
+    /// label — never a title or secret.
+    fn add_vault_entry(&mut self) {
+        let Some(Dialog::Vault(form)) = &mut self.dialog else {
+            return;
+        };
+        let editing = form.editing_id().is_some();
+        let message = if editing {
+            form.save_edit(self.state_dir.as_deref(), now_unix())
+        } else {
+            form.add_entry(self.state_dir.as_deref(), now_unix())
+        };
+        let target = match &message {
+            vault_gui::VaultFormMessage::Added(id) | vault_gui::VaultFormMessage::Edited(id) => {
+                format!("entry {id}")
+            }
+            _ => "vault".into(),
+        };
+        self.audit.append_local(
+            if editing {
+                "security.vault.edit"
+            } else {
+                "security.vault.add"
+            },
+            &target,
+            message.audit_label(),
+        );
+        self.persist();
+        self.status = vault_message_text(&message);
+        if message.is_success() {
+            self.vault_header = read_vault_header(self.state_dir.as_deref());
+        }
+    }
+    /// Reveal or re-mask the selected entry's secret. The
+    /// audit entry carries only the entry id and the fixed
+    /// revealed/hidden label; the secret itself is rendered
+    /// for 15 seconds and never logged or announced.
+    fn toggle_vault_reveal(&mut self) {
+        let Some(Dialog::Vault(form)) = &mut self.dialog else {
+            return;
+        };
+        let now = now_unix();
+        let Some(id) = form.selected_id() else {
+            return;
+        };
+        let message = if form.is_revealed(id, now) {
+            form.hide_secret()
+        } else {
+            Some(form.reveal_entry(id, now))
+        };
+        if let Some(message) = message {
+            self.audit.append_local(
+                "security.vault.reveal",
+                &format!("entry {id}"),
+                message.audit_label(),
+            );
+            self.persist();
+            self.status = vault_message_text(&message);
+        }
+    }
+    fn begin_edit_vault_entry(&mut self) {
+        if let Some(Dialog::Vault(form)) = &mut self.dialog {
+            if let Some(id) = form.selected_id() {
+                form.begin_edit(id, now_unix());
+            }
+        }
+    }
+    fn request_delete_vault_entry(&mut self) {
+        if let Some(Dialog::Vault(form)) = &mut self.dialog {
+            if let Some(id) = form.selected_id() {
+                form.request_delete(id, now_unix());
+            }
+        }
+    }
+    /// Confirm the armed deletion. The audit entry names
+    /// only the entry id and a fixed label.
+    fn confirm_delete_vault_entry(&mut self) {
+        let Some(Dialog::Vault(form)) = &mut self.dialog else {
+            return;
+        };
+        let pending = form.pending_delete_id();
+        let message = form.confirm_delete(self.state_dir.as_deref(), now_unix());
+        let target = pending
+            .map(|id| format!("entry {id}"))
+            .unwrap_or_else(|| "vault".into());
+        self.audit
+            .append_local("security.vault.delete", &target, message.audit_label());
+        self.persist();
+        self.status = vault_message_text(&message);
+        if message.is_success()
+            || !matches!(&self.dialog, Some(Dialog::Vault(f)) if f.is_unlocked())
+        {
+            self.vault_header = read_vault_header(self.state_dir.as_deref());
+        }
+    }
+    /// Drive vault time-based state on every event-loop wake:
+    /// reveal re-mask at 15 seconds and idle auto-lock at
+    /// 5 minutes, even if the dialog was left untouched.
+    /// Returns whether anything changed (so the frame
+    /// redraws). Auto-lock keeps the dialog open as a fresh
+    /// unlock form; both events audit fixed labels only.
+    fn vault_tick(&mut self) -> bool {
+        let Some(Dialog::Vault(form)) = &mut self.dialog else {
+            return false;
+        };
+        let Some(message) = form.tick(now_unix()) else {
+            return false;
+        };
+        match &message {
+            vault_gui::VaultFormMessage::AutoLocked => {
+                self.audit
+                    .append_local("security.vault.auto_lock", "vault", message.audit_label());
+                self.vault_header = read_vault_header(self.state_dir.as_deref());
+            }
+            vault_gui::VaultFormMessage::SecretHidden(id) => {
+                self.audit.append_local(
+                    "security.vault.reveal",
+                    &format!("entry {id}"),
+                    message.audit_label(),
+                );
+            }
+            _ => {}
+        }
+        self.persist();
+        self.status = vault_message_text(&message);
+        true
+    }
+    /// Lock the open vault and close its dialog. Dropping the
+    /// form wipes its secret fields; the header refresh makes
+    /// the vault card show the sealed file as locked again.
+    fn lock_vault(&mut self) {
+        let Some(Dialog::Vault(form)) = &mut self.dialog else {
+            return;
+        };
+        let message = form.lock();
+        self.audit
+            .append_local("security.vault.lock", "vault", message.audit_label());
+        self.persist();
+        self.status = vault_message_text(&message);
+        self.dialog = None;
+        self.vault_header = read_vault_header(self.state_dir.as_deref());
+    }
     fn confirm_dialog(&mut self) {
         if let Some(Dialog::ConfirmGrant(scope)) = self.dialog.take() {
             match self.policy.set_granted(scope, true) {
@@ -465,6 +709,83 @@ impl App {
         } else {
             self.dialog = None;
         }
+    }
+}
+
+/// Display text for a TOTP form outcome. Detail text stays
+/// English like the probe evidence (see `i18n`); it never
+/// contains the password, code, or secret.
+fn totp_message_text(message: &totp_gui::TotpFormMessage) -> String {
+    use totp_gui::TotpFormMessage as M;
+    match message {
+        M::Enrolled(id) => format!("TOTP verification enrolled for vault entry {id}."),
+        M::Accepted(id) => format!("TOTP code accepted for vault entry {id}."),
+        M::Rejected(id) => format!("TOTP code rejected for vault entry {id}."),
+        M::Replay(id) => {
+            format!("TOTP code already used for vault entry {id}; replay refused.")
+        }
+        M::LockedOut {
+            entry_id,
+            retry_after_secs,
+        } => format!(
+            "Too many failed TOTP attempts for vault entry {entry_id}; try again in {retry_after_secs}s."
+        ),
+        M::InvalidEntryId => "Enter the numeric vault entry ID.".into(),
+        M::PasswordRequired => "Enter the master password.".into(),
+        M::InvalidCode => "Enter the 6 to 8 digit code from your authenticator.".into(),
+        M::NoStateDir => {
+            "No private state directory is available, so the vault cannot be opened here.".into()
+        }
+        M::Failed(e) => format!("TOTP refused: {e}"),
+    }
+}
+
+/// Display text for a vault form outcome. Detail text stays
+/// English like the probe evidence (see `i18n`); it never
+/// contains a password, an entry secret, or an entry title.
+fn vault_message_text(message: &vault_gui::VaultFormMessage) -> String {
+    use vault_gui::VaultFormMessage as M;
+    match message {
+        M::Created => {
+            "Vault created and unlocked. Secrets stay masked unless you reveal one; it auto-locks after 5 minutes idle."
+                .into()
+        }
+        M::Unlocked(count) => format!(
+            "Vault unlocked. {} stored; secrets stay masked unless you reveal one, and it auto-locks after 5 minutes idle.",
+            if *count == 1 {
+                "1 entry".to_string()
+            } else {
+                format!("{count} entries")
+            }
+        ),
+        M::Added(id) => format!("Entry {id} added and sealed. Its secret is masked."),
+        M::Revealed(id) => {
+            format!("Secret for entry {id} shown for 15 seconds, then re-masked.")
+        }
+        M::SecretHidden(id) => format!("Secret for entry {id} hidden again."),
+        M::Edited(id) => format!("Entry {id} edited and sealed."),
+        M::Deleted(id) => format!("Entry {id} deleted and the vault re-sealed."),
+        M::Locked => "Vault locked.".into(),
+        M::AutoLocked => {
+            "Vault auto-locked after 5 minutes idle. Enter the master password to unlock."
+                .into()
+        }
+        M::PasswordRequired => "Enter the master password.".into(),
+        M::PasswordTooShort => "That master password is too short; use a longer passphrase.".into(),
+        M::PasswordMismatch => "The two master passwords do not match.".into(),
+        M::TitleRequired => "Enter a title for the entry.".into(),
+        M::SecretRequired => "Enter the secret for the entry.".into(),
+        M::NoStateDir => {
+            "No private state directory is available, so the vault cannot be opened here.".into()
+        }
+        M::AlreadyExists => {
+            "A vault already exists here; unlock it instead of creating over it.".into()
+        }
+        M::LockedElsewhere => {
+            "This vault is open in another CrabbyFiles window; nothing was read or changed here. Lock or close it there, then retry."
+                .into()
+        }
+        M::Failed(e) => format!("Vault refused: {e}"),
     }
 }
 
@@ -836,6 +1157,165 @@ fn toggle_switch(
 fn register_a11y(app: &mut App, w: f32, h: f32) {
     app.hits.clear();
     if app.dialog.is_some() {
+        if let Some(Dialog::Totp(form)) = &app.dialog {
+            let d = totp_dialog_rect(form.mode(), w, h);
+            for (field, rect) in totp_field_rects(form.mode(), d) {
+                let (id, label) = match field {
+                    totp_gui::TotpFormField::EntryId => {
+                        ("totp:entry-id", tr(app.locale, "totp.entry_id"))
+                    }
+                    totp_gui::TotpFormField::Password => {
+                        ("totp:password", tr(app.locale, "totp.master_password"))
+                    }
+                    totp_gui::TotpFormField::Code => ("totp:code", tr(app.locale, "totp.code")),
+                };
+                // Label only: field values (above all the
+                // secrets) never enter the accessibility tree.
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(label)
+                        .role(Role::TextField)
+                        .selected(form.focus() == field),
+                );
+            }
+            let (cancel, confirm) = buttons_for(d);
+            app.hits.push_semantic(
+                cancel,
+                "dialog:cancel",
+                HitMeta::button(tr(app.locale, "totp.cancel")),
+            );
+            app.hits.push_semantic(
+                confirm,
+                "dialog:confirm",
+                HitMeta::button(tr(
+                    app.locale,
+                    match form.mode() {
+                        totp_gui::TotpFormMode::Enroll => "totp.enroll",
+                        totp_gui::TotpFormMode::Verify => "totp.verify",
+                    },
+                )),
+            );
+            app.a11y.sync_hits(&app.hits);
+            return;
+        }
+        if let Some(Dialog::Vault(form)) = &app.dialog {
+            let d = vault_dialog_rect(form, w, h);
+            for (field, rect) in vault_field_rects(form, d) {
+                let id = match field {
+                    vault_gui::VaultFormField::Password => "vault:password",
+                    vault_gui::VaultFormField::Confirm => "vault:confirm",
+                    vault_gui::VaultFormField::Title => "vault:title",
+                    vault_gui::VaultFormField::Username => "vault:username",
+                    vault_gui::VaultFormField::Secret => "vault:secret",
+                };
+                // Label only: field values (above all the
+                // password and secret) never enter the
+                // accessibility tree.
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(vault_field_label(app.locale, field))
+                        .role(Role::TextField)
+                        .selected(form.focus() == field),
+                );
+            }
+            let (cancel, confirm) = buttons_for(d);
+            if form.is_unlocked() {
+                // Entry rows and actions: labels name entry
+                // ids only — never titles, usernames, and
+                // above all never a revealed secret.
+                for (id, rect) in vault_entry_row_rects(form, d) {
+                    app.hits.push_semantic(
+                        rect,
+                        format!("vault:entry:{id}"),
+                        HitMeta::button(format!("Select entry {id}"))
+                            .selected(form.selected_id() == Some(id)),
+                    );
+                }
+                let now = now_unix();
+                let selected = form.selected_id();
+                let (reveal, edit, delete) = vault_action_rects(d);
+                let revealed = selected.is_some_and(|id| form.is_revealed(id, now));
+                app.hits.push_semantic(
+                    reveal,
+                    "vault:reveal",
+                    HitMeta::button(tr(
+                        app.locale,
+                        if revealed {
+                            "vault.hide"
+                        } else {
+                            "vault.reveal"
+                        },
+                    ))
+                    .disabled(selected.is_none()),
+                );
+                app.hits.push_semantic(
+                    edit,
+                    "vault:edit",
+                    HitMeta::button(tr(app.locale, "vault.edit")).disabled(selected.is_none()),
+                );
+                app.hits.push_semantic(
+                    delete,
+                    "vault:delete",
+                    HitMeta::button(tr(app.locale, "vault.delete")).disabled(selected.is_none()),
+                );
+                if form.pending_delete_id().is_some() {
+                    let (keep, confirm_delete) = vault_delete_confirm_rects(d);
+                    app.hits.push_semantic(
+                        keep,
+                        "vault:delete-keep",
+                        HitMeta::button(tr(app.locale, "vault.keep_entry")),
+                    );
+                    app.hits.push_semantic(
+                        confirm_delete,
+                        "vault:delete-confirm",
+                        HitMeta::button(tr(app.locale, "vault.delete_entry")),
+                    );
+                }
+                app.hits.push_semantic(
+                    vault_close_rect(d),
+                    "vault:close",
+                    HitMeta::button(tr(app.locale, "vault.close")),
+                );
+                app.hits.push_semantic(
+                    cancel,
+                    "vault:lock",
+                    HitMeta::button(tr(app.locale, "vault.lock")),
+                );
+                app.hits.push_semantic(
+                    confirm,
+                    "vault:add",
+                    HitMeta::button(tr(
+                        app.locale,
+                        if form.editing_id().is_some() {
+                            "vault.save_entry"
+                        } else {
+                            "vault.add_entry"
+                        },
+                    )),
+                );
+            } else {
+                app.hits.push_semantic(
+                    cancel,
+                    "dialog:cancel",
+                    HitMeta::button(tr(app.locale, "totp.cancel")),
+                );
+                app.hits.push_semantic(
+                    confirm,
+                    "dialog:confirm",
+                    HitMeta::button(tr(
+                        app.locale,
+                        match form.mode() {
+                            vault_gui::VaultFormMode::Create => "vault.create",
+                            vault_gui::VaultFormMode::Unlock => "vault.unlock",
+                        },
+                    )),
+                );
+            }
+            app.a11y.sync_hits(&app.hits);
+            return;
+        }
         let (cancel, confirm) = dialog_buttons(w, h);
         app.hits
             .push_semantic(cancel, "dialog:cancel", HitMeta::button("Cancel"));
@@ -920,6 +1400,16 @@ fn register_a11y(app: &mut App, w: f32, h: f32) {
                 vl.unlock_btn,
                 "vault:unlock",
                 HitMeta::button("Unlock vault"),
+            );
+            app.hits.push_semantic(
+                vl.totp_enroll_btn,
+                "vault:totp-enroll",
+                HitMeta::button(tr(app.locale, "totp.enroll")),
+            );
+            app.hits.push_semantic(
+                vl.totp_verify_btn,
+                "vault:totp-verify",
+                HitMeta::button(tr(app.locale, "totp.verify")),
             );
             app.hits.push_semantic(
                 vl.passkey_btn,
@@ -1778,10 +2268,176 @@ fn dialog_rect(w: f32, h: f32) -> Rect {
     Rect::new(w / 2.0 - 280.0, h / 2.0 - 150.0, 560.0, 300.0)
 }
 fn dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
-    let d = dialog_rect(w, h);
+    buttons_for(dialog_rect(w, h))
+}
+fn buttons_for(d: Rect) -> (Rect, Rect) {
     (
         Rect::new(d.right() - 292.0, d.bottom() - 64.0, 132.0, 42.0),
         Rect::new(d.right() - 148.0, d.bottom() - 64.0, 132.0, 42.0),
+    )
+}
+
+/// TOTP entry dialog geometry: taller than the info dialog to
+/// fit labeled fields (entry id, master password, and for
+/// verify the code), a message line, and the buttons.
+fn totp_dialog_rect(mode: totp_gui::TotpFormMode, w: f32, h: f32) -> Rect {
+    let height = match mode {
+        totp_gui::TotpFormMode::Enroll => 396.0,
+        totp_gui::TotpFormMode::Verify => 474.0,
+    };
+    Rect::new(w / 2.0 - 280.0, h / 2.0 - height / 2.0, 560.0, height)
+}
+
+fn totp_field_rects(mode: totp_gui::TotpFormMode, d: Rect) -> Vec<(totp_gui::TotpFormField, Rect)> {
+    use totp_gui::TotpFormField as F;
+    let fields: &[F] = match mode {
+        totp_gui::TotpFormMode::Enroll => &[F::EntryId, F::Password],
+        totp_gui::TotpFormMode::Verify => &[F::EntryId, F::Password, F::Code],
+    };
+    fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            (
+                *field,
+                Rect::new(
+                    d.x() + 28.0,
+                    d.y() + 144.0 + i as f32 * 78.0,
+                    d.width() - 56.0,
+                    42.0,
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Vault dialog geometry, mirroring the TOTP dialog: locked
+/// create/unlock forms are as tall as their fields need; the
+/// unlocked panel is taller and wider to fit the entry
+/// summaries above the add-entry fields.
+fn vault_dialog_rect(form: &vault_gui::VaultForm, w: f32, h: f32) -> Rect {
+    if form.is_unlocked() {
+        let height = 664.0_f32.min(h - 32.0);
+        return Rect::new(w / 2.0 - 300.0, h / 2.0 - height / 2.0, 600.0, height);
+    }
+    let height = match form.mode() {
+        vault_gui::VaultFormMode::Create => 396.0,
+        vault_gui::VaultFormMode::Unlock => 318.0,
+    };
+    Rect::new(w / 2.0 - 280.0, h / 2.0 - height / 2.0, 560.0, height)
+}
+
+fn vault_field_rects(
+    form: &vault_gui::VaultForm,
+    d: Rect,
+) -> Vec<(vault_gui::VaultFormField, Rect)> {
+    use vault_gui::VaultFormField as F;
+    if form.is_unlocked() {
+        // Below the entry rows and action buttons (see
+        // draw_vault_dialog).
+        return [F::Title, F::Username, F::Secret]
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                (
+                    *field,
+                    Rect::new(
+                        d.x() + 28.0,
+                        d.y() + 348.0 + i as f32 * 66.0,
+                        d.width() - 56.0,
+                        42.0,
+                    ),
+                )
+            })
+            .collect();
+    }
+    let fields: &[F] = match form.mode() {
+        vault_gui::VaultFormMode::Create => &[F::Password, F::Confirm],
+        vault_gui::VaultFormMode::Unlock => &[F::Password],
+    };
+    fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            (
+                *field,
+                Rect::new(
+                    d.x() + 28.0,
+                    d.y() + 144.0 + i as f32 * 78.0,
+                    d.width() - 56.0,
+                    42.0,
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Third button slot on the unlocked panel (Close), opposite
+/// the Lock / Add entry pair from `buttons_for`.
+fn vault_close_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 28.0, d.bottom() - 64.0, 132.0, 42.0)
+}
+
+/// Visible entry rows on the unlocked panel: at most five,
+/// windowed so the selected entry stays visible. Shared by
+/// drawing, clicking and accessibility registration so the
+/// three can never disagree about which row is which entry.
+fn vault_entry_row_rects(form: &vault_gui::VaultForm, d: Rect) -> Vec<(u64, Rect)> {
+    let range = form.visible_entry_range(5);
+    form.entries()[range]
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            (
+                entry.id,
+                Rect::new(
+                    d.x() + 20.0,
+                    d.y() + 140.0 + i as f32 * 26.0,
+                    d.width() - 40.0,
+                    24.0,
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Reveal/Hide, Edit and Delete buttons for the selected
+/// entry, under the entry rows.
+fn vault_action_rects(d: Rect) -> (Rect, Rect, Rect) {
+    let w = (d.width() - 56.0 - 16.0) / 3.0;
+    let y = d.y() + 294.0;
+    (
+        Rect::new(d.x() + 28.0, y, w, 34.0),
+        Rect::new(d.x() + 36.0 + w, y, w, 34.0),
+        Rect::new(d.x() + 44.0 + 2.0 * w, y, w, 34.0),
+    )
+}
+
+/// Delete-confirmation bar above the button row, and its
+/// Keep / Delete entry buttons. Shown instead of the
+/// message line while a deletion is armed.
+fn vault_delete_bar_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 28.0, d.bottom() - 116.0, d.width() - 56.0, 40.0)
+}
+
+fn vault_delete_confirm_rects(d: Rect) -> (Rect, Rect) {
+    let bar = vault_delete_bar_rect(d);
+    (
+        Rect::new(bar.right() - 236.0, bar.y() + 5.0, 110.0, 30.0),
+        Rect::new(bar.right() - 118.0, bar.y() + 5.0, 110.0, 30.0),
+    )
+}
+
+fn vault_field_label(locale: Locale, field: vault_gui::VaultFormField) -> &'static str {
+    tr(
+        locale,
+        match field {
+            vault_gui::VaultFormField::Password => "totp.master_password",
+            vault_gui::VaultFormField::Confirm => "vault.confirm_password",
+            vault_gui::VaultFormField::Title => "vault.entry_title",
+            vault_gui::VaultFormField::Username => "vault.username",
+            vault_gui::VaultFormField::Secret => "vault.secret",
+        },
     )
 }
 
@@ -1792,6 +2448,8 @@ struct VaultLayout {
     create_btn: Rect,
     unlock_btn: Rect,
     totp_card: Rect,
+    totp_enroll_btn: Rect,
+    totp_verify_btn: Rect,
     passkey_card: Rect,
     passkey_btn: Rect,
     generator_card: Rect,
@@ -1830,6 +2488,18 @@ fn vault_layout(l: &Layout) -> VaultLayout {
             220.0,
             44.0,
         ),
+        totp_enroll_btn: Rect::new(
+            totp_card.x() + 24.0,
+            totp_card.bottom() - 64.0,
+            (half - 48.0 - 12.0) / 2.0,
+            44.0,
+        ),
+        totp_verify_btn: Rect::new(
+            totp_card.x() + 24.0 + (half - 48.0 - 12.0) / 2.0 + 12.0,
+            totp_card.bottom() - 64.0,
+            (half - 48.0 - 12.0) / 2.0,
+            44.0,
+        ),
         vault_card,
         totp_card,
         passkey_card,
@@ -1860,10 +2530,15 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         18.0,
         t.text,
     );
-    let (pill_label, pill_color) = match &app.vault_header {
-        Some(Ok(_)) => ("Locked", AMBER),
-        Some(Err(_)) => ("Unreadable file", RED),
-        None => ("No vault yet", GREY),
+    let vault_open = matches!(&app.dialog, Some(Dialog::Vault(form)) if form.is_unlocked());
+    let (pill_label, pill_color) = if vault_open {
+        ("Unlocked", GREEN)
+    } else {
+        match &app.vault_header {
+            Some(Ok(_)) => ("Locked", AMBER),
+            Some(Err(_)) => ("Unreadable file", RED),
+            None => ("No vault yet", GREY),
+        }
     };
     pill(
         text,
@@ -1875,7 +2550,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     let body = match &app.vault_header {
         Some(Ok(header)) => format!(
-            "A sealed vault file exists in the Security Center state folder ({}). It stays locked: this page read only the header, asked for no password and decrypted nothing. Key derivation: {}.{}",
+            "A sealed vault file exists in the Security Center state folder ({}). Unlock it here to add, reveal, edit or delete entries; secrets stay masked unless you reveal one for 15 seconds, and there is no export. Key derivation: {}.{}",
             human_bytes(header.file_len as u64),
             header.kdf_label(),
             if header.needs_rehash() {
@@ -1887,7 +2562,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         Some(Err(e)) => format!(
             "A vault file exists but its header could not be read ({e}). It was left untouched; investigate before creating a new vault over it."
         ),
-        None => "No vault file exists yet. When created, entries (logins, secure notes, TOTP secrets, passkey references) are encrypted at rest and unlocked with one master password. There is no plaintext export and no recovery backdoor: lose the master password and the vault stays sealed.".to_string(),
+        None => "No vault file exists yet. Create one here: entries (logins, secure notes, TOTP secrets, passkey references) are encrypted at rest and unlocked with one master password. There is no plaintext export and no recovery backdoor: lose the master password and the vault stays sealed.".to_string(),
     };
     for (i, line) in text
         .wrap(&body, 13.0, card.width() - 96.0, 3)
@@ -1906,7 +2581,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &text.fit(
-            "ChaCha20-Poly1305 AEAD  ·  Argon2id, 19 MiB / t=2 / p=1  ·  128-bit salt  ·  fresh nonce per save  ·  auto-lock 5 min",
+            "ChaCha20-Poly1305 AEAD  ·  Argon2id, 19 MiB / t=2 / p=1  ·  128-bit salt  ·  fresh nonce per save  ·  auto-locks after 5 minutes idle",
             12.5,
             card.width() - 48.0,
         ),
@@ -1915,12 +2590,32 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         12.5,
         t.text_faint,
     );
-    button(app, text, p, vl.create_btn, "Create vault", true, true);
-    button(app, text, p, vl.unlock_btn, "Unlock vault", false, true);
+    // Emphasise the action that matches the file on disk; both
+    // stay enabled so the form itself can refuse honestly
+    // (already-exists / no-vault) instead of a dead button.
+    let has_vault = matches!(app.vault_header, Some(Ok(_)));
+    button(
+        app,
+        text,
+        p,
+        vl.create_btn,
+        tr(app.locale, "vault.create"),
+        !has_vault,
+        true,
+    );
+    button(
+        app,
+        text,
+        p,
+        vl.unlock_btn,
+        tr(app.locale, "vault.unlock"),
+        has_vault,
+        true,
+    );
     text.draw(
         p,
         &text.fit(
-            "Password entry in this window is not wired yet.",
+            "Masked by default once unlocked; reveal is 15 seconds, no export.",
             12.5,
             card.right() - 24.0 - (vl.unlock_btn.right() + 20.0),
         ),
@@ -1961,9 +2656,9 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     )
     .unwrap_or_else(|_| "--------".into());
     let grouped = format!("{} {}", &code[..4], &code[4..]);
-    text.draw(p, &grouped, card.x() + 24.0, card.y() + 92.0, 38.0, t.text);
+    text.draw(p, &grouped, card.x() + 24.0, card.y() + 84.0, 38.0, t.text);
     let remaining = totp::seconds_remaining(now, 30);
-    let bar = Rect::new(card.x() + 24.0, card.y() + 108.0, card.width() - 48.0, 8.0);
+    let bar = Rect::new(card.x() + 24.0, card.y() + 98.0, card.width() - 48.0, 8.0);
     p.rounded_rect(bar, 4.0, t.control);
     let frac = remaining as f32 / 30.0;
     p.rounded_rect(
@@ -1975,22 +2670,40 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         &format!("New code in {remaining}s · SHA-256, 8 digits, 30s period"),
         card.x() + 24.0,
-        card.y() + 140.0,
+        card.y() + 126.0,
         12.5,
         t.text_muted,
     );
     for (i, line) in text
         .wrap(
-            "Live code from the published RFC 6238 test secret (demo only, not your account). Real accounts enroll by otpauth link or base32 secret, stored inside the encrypted vault. SHA-1, SHA-256 and SHA-512 supported.",
+            "Demo code from the published RFC 6238 test secret. Enroll a real entry once, then verify here or headlessly.",
             12.5,
             card.width() - 48.0,
-            4,
+            2,
         )
         .iter()
         .enumerate()
     {
-        text.draw(p, line, card.x() + 24.0, card.y() + 164.0 + i as f32 * 18.0, 12.5, t.text_faint);
+        text.draw(p, line, card.x() + 24.0, card.y() + 146.0 + i as f32 * 17.0, 12.5, t.text_faint);
     }
+    button(
+        app,
+        text,
+        p,
+        vl.totp_enroll_btn,
+        tr(app.locale, "totp.enroll"),
+        false,
+        true,
+    );
+    button(
+        app,
+        text,
+        p,
+        vl.totp_verify_btn,
+        tr(app.locale, "totp.verify"),
+        true,
+        true,
+    );
 
     // ---- passkeys card (honest stub) ----
     let card = vl.passkey_card;
@@ -2020,7 +2733,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     for (i, line) in text
         .wrap(
-            "WebAuthn ceremony options, credential registry and cloned-authenticator detection are modeled in crabby-auth. There is no authenticator backend in this build (no CTAP2, Windows Hello, Touch ID or Android) and assertion signature verification is not implemented, so passkey sign-in cannot succeed or be faked here.",
+            "WebAuthn ceremony options, credential registry and cloned-authenticator detection are modeled in crabby-auth. Assertion signature verification (ES256/EdDSA/RS256, COSE key parsing) is implemented in crabby-auth, but there is no authenticator backend in this build (no CTAP2, Windows Hello, Touch ID or Android), so passkey sign-in cannot succeed or be faked here.",
             12.5,
             card.width() - 48.0,
             5,
@@ -2115,7 +2828,478 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
 }
 
+/// TOTP entry dialog: labeled masked fields over the same
+/// opaque dialog surface. Secret fields render only their
+/// mask; the entry id is shown as typed.
+fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let Some(Dialog::Totp(form)) = &app.dialog else {
+        return;
+    };
+    let t = &app.theme;
+    let accent = if t.is_glass() { BRAND } else { t.accent };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    let d = totp_dialog_rect(form.mode(), w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(140),
+    );
+    p.rounded_rect(d, 16.0, t.dialog_surface());
+    p.border(d, 16.0, 1.0, t.border);
+    icon_shield(p, d.x() + 44.0, d.y() + 44.0, 17.0, BRAND);
+    icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
+    let title = tr(
+        app.locale,
+        match form.mode() {
+            totp_gui::TotpFormMode::Enroll => "totp.enroll",
+            totp_gui::TotpFormMode::Verify => "totp.verify",
+        },
+    );
+    text.draw(p, title, d.x() + 76.0, d.y() + 51.0, 19.0, t.text);
+    let intro = match form.mode() {
+        totp_gui::TotpFormMode::Enroll => {
+            "Create replay and throttle protection for a vault entry that already stores a TOTP secret. The vault is unlocked only to read that entry; nothing is re-sealed."
+        }
+        totp_gui::TotpFormMode::Verify => {
+            "Check a code against a vault entry. Accepted codes cannot be replayed, guessing is throttled, and the password and code fields are cleared after every attempt."
+        }
+    };
+    for (i, line) in text
+        .wrap(intro, 13.0, d.width() - 56.0, 2)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            d.x() + 28.0,
+            d.y() + 88.0 + i as f32 * 19.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    for (field, rect) in totp_field_rects(form.mode(), d) {
+        let (label, value, placeholder) = match field {
+            totp_gui::TotpFormField::EntryId => (
+                tr(app.locale, "totp.entry_id"),
+                form.entry_id_text().to_string(),
+                "1",
+            ),
+            totp_gui::TotpFormField::Password => (
+                tr(app.locale, "totp.master_password"),
+                form.masked_password(),
+                "",
+            ),
+            totp_gui::TotpFormField::Code => (tr(app.locale, "totp.code"), form.masked_code(), ""),
+        };
+        text.draw(p, label, rect.x(), rect.y() - 8.0, 12.5, t.text_muted);
+        p.rounded_rect(rect, 10.0, t.control);
+        let focused = form.focus() == field;
+        p.border(
+            rect,
+            10.0,
+            if focused { 2.0 } else { 1.0 },
+            if focused { accent } else { t.border },
+        );
+        let (shown, color) = if value.is_empty() {
+            (placeholder.to_string(), t.text_faint)
+        } else {
+            (value, t.text)
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 15.0, rect.width() - 32.0),
+            rect.x() + 16.0,
+            rect.center().y + 5.5,
+            15.0,
+            color,
+        );
+    }
+    if let Some(message) = form.message() {
+        let color = if message.is_success() { GREEN } else { RED };
+        for (i, line) in text
+            .wrap(&totp_message_text(message), 12.5, d.width() - 56.0, 2)
+            .iter()
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                d.x() + 28.0,
+                d.bottom() - 92.0 + i as f32 * 18.0,
+                12.5,
+                color,
+            );
+        }
+    }
+    let (cancel, confirm) = buttons_for(d);
+    button(
+        app,
+        text,
+        p,
+        cancel,
+        tr(app.locale, "totp.cancel"),
+        false,
+        true,
+    );
+    button(app, text, p, confirm, title, true, true);
+}
+
+/// Vault dialog: masked master-password fields for create /
+/// unlock; once unlocked, selectable entry rows (id, kind,
+/// title, username, masked secret) with Reveal/Edit/Delete
+/// for the selected entry above the add/edit fields, plus
+/// Lock and Close. A revealed secret shows for 15 seconds
+/// in its row and is never exported, logged, or announced.
+fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let Some(Dialog::Vault(form)) = &app.dialog else {
+        return;
+    };
+    let t = &app.theme;
+    let accent = if t.is_glass() { BRAND } else { t.accent };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    let d = vault_dialog_rect(form, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(140),
+    );
+    p.rounded_rect(d, 16.0, t.dialog_surface());
+    p.border(d, 16.0, 1.0, t.border);
+    icon_shield(p, d.x() + 44.0, d.y() + 44.0, 17.0, BRAND);
+    icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
+    let unlocked = form.is_unlocked();
+    let title = if unlocked {
+        tr(app.locale, "vault.unlocked")
+    } else {
+        match form.mode() {
+            vault_gui::VaultFormMode::Create => tr(app.locale, "vault.create"),
+            vault_gui::VaultFormMode::Unlock => tr(app.locale, "vault.unlock"),
+        }
+    };
+    text.draw(p, title, d.x() + 76.0, d.y() + 51.0, 19.0, t.text);
+    let intro = if unlocked {
+        "Select an entry to reveal its secret for 15 seconds, edit it, or delete it. Secrets are masked by default and never exported. Auto-locks after 5 minutes idle."
+    } else {
+        match form.mode() {
+            vault_gui::VaultFormMode::Create => {
+                "Choose a master password and confirm it. There is no recovery backdoor: lose it and the vault stays sealed. The password fields are cleared after every attempt."
+            }
+            vault_gui::VaultFormMode::Unlock => {
+                "Enter the master password to unlock. Secrets stay masked unless you reveal one for 15 seconds. The password field is cleared after every attempt."
+            }
+        }
+    };
+    for (i, line) in text
+        .wrap(intro, 13.0, d.width() - 56.0, 2)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            d.x() + 28.0,
+            d.y() + 88.0 + i as f32 * 19.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    if unlocked {
+        text.draw(
+            p,
+            "ENTRIES",
+            d.x() + 28.0,
+            d.y() + 132.0,
+            11.5,
+            t.text_faint,
+        );
+        let entries = form.entries();
+        let now = now_unix();
+        if entries.is_empty() {
+            text.draw(
+                p,
+                "No entries yet. Add the first one below.",
+                d.x() + 28.0,
+                d.y() + 160.0,
+                13.0,
+                t.text_muted,
+            );
+        } else {
+            // Five selectable rows, windowed around the
+            // selection; the hint line counts the rest so
+            // nothing is silently dropped.
+            let range = form.visible_entry_range(5);
+            for (entry, (_, rect)) in entries[range.clone()]
+                .iter()
+                .zip(vault_entry_row_rects(form, d))
+            {
+                let selected = form.selected_id() == Some(entry.id);
+                if selected {
+                    p.rounded_rect(rect, 8.0, t.control);
+                    p.border(rect, 8.0, 1.0, accent);
+                }
+                let row = if entry.username.is_empty() {
+                    format!("#{} \u{b7} {} \u{b7} {}", entry.id, entry.kind, entry.title)
+                } else {
+                    format!(
+                        "#{} \u{b7} {} \u{b7} {} \u{b7} {}",
+                        entry.id, entry.kind, entry.title, entry.username
+                    )
+                };
+                text.draw(
+                    p,
+                    &text.fit(&row, 13.0, rect.width() - 190.0),
+                    rect.x() + 8.0,
+                    rect.center().y + 4.5,
+                    13.0,
+                    t.text,
+                );
+                // Masked by default; the revealed secret is
+                // drawn only inside its 15-second window and
+                // fitted to the row (a longer secret is
+                // ellipsized here, never exported to read it).
+                let (secret_shown, secret_color) = match form
+                    .revealed_secret(now)
+                    .filter(|_| form.is_revealed(entry.id, now))
+                {
+                    Some(secret) => (text.fit(secret, 13.0, 170.0), t.text),
+                    None => ("********".to_string(), t.text_faint),
+                };
+                text.draw(
+                    p,
+                    &secret_shown,
+                    rect.right() - 8.0 - text.width(&secret_shown, 13.0),
+                    rect.center().y + 4.5,
+                    13.0,
+                    secret_color,
+                );
+            }
+        }
+        let hint = if let Some(id) = form.editing_id() {
+            format!(
+                "Editing entry #{id} \u{b7} blank secret keeps the current secret \u{b7} Esc cancels"
+            )
+        } else if entries.len() > 5 {
+            let range = form.visible_entry_range(5);
+            format!(
+                "Showing {}-{} of {} \u{b7} Up/Down select \u{b7} Alt+R reveal \u{b7} Alt+E edit \u{b7} Alt+D delete",
+                range.start + 1,
+                range.end,
+                entries.len()
+            )
+        } else {
+            "Up/Down select \u{b7} Alt+R reveal/hide \u{b7} Alt+E edit \u{b7} Alt+D delete"
+                .to_string()
+        };
+        text.draw(
+            p,
+            &text.fit(&hint, 12.0, d.width() - 56.0),
+            d.x() + 28.0,
+            d.y() + 286.0,
+            12.0,
+            t.text_faint,
+        );
+        let (reveal, edit, delete) = vault_action_rects(d);
+        let selected = form.selected_id();
+        let revealed = selected.is_some_and(|id| form.is_revealed(id, now));
+        button(
+            app,
+            text,
+            p,
+            reveal,
+            tr(
+                app.locale,
+                if revealed {
+                    "vault.hide"
+                } else {
+                    "vault.reveal"
+                },
+            ),
+            false,
+            selected.is_some(),
+        );
+        button(
+            app,
+            text,
+            p,
+            edit,
+            tr(app.locale, "vault.edit"),
+            false,
+            selected.is_some(),
+        );
+        button(
+            app,
+            text,
+            p,
+            delete,
+            tr(app.locale, "vault.delete"),
+            false,
+            selected.is_some(),
+        );
+    }
+    for (field, rect) in vault_field_rects(form, d) {
+        let (value, placeholder) = match field {
+            vault_gui::VaultFormField::Password => (form.masked_password(), ""),
+            vault_gui::VaultFormField::Confirm => (form.masked_confirm(), ""),
+            vault_gui::VaultFormField::Title => (form.title().to_string(), "Entry title"),
+            vault_gui::VaultFormField::Username => {
+                (form.username().to_string(), "Username (optional)")
+            }
+            vault_gui::VaultFormField::Secret => (
+                form.masked_secret(),
+                if form.editing_id().is_some() {
+                    "Leave blank to keep the current secret"
+                } else {
+                    ""
+                },
+            ),
+        };
+        text.draw(
+            p,
+            vault_field_label(app.locale, field),
+            rect.x(),
+            rect.y() - 8.0,
+            12.5,
+            t.text_muted,
+        );
+        p.rounded_rect(rect, 10.0, t.control);
+        let focused = form.focus() == field;
+        p.border(
+            rect,
+            10.0,
+            if focused { 2.0 } else { 1.0 },
+            if focused { accent } else { t.border },
+        );
+        let (shown, color) = if value.is_empty() {
+            (placeholder.to_string(), t.text_faint)
+        } else {
+            (value, t.text)
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 15.0, rect.width() - 32.0),
+            rect.x() + 16.0,
+            rect.center().y + 5.5,
+            15.0,
+            color,
+        );
+    }
+    if let Some(id) = form.pending_delete_id() {
+        // Explicit confirmation, naming only the entry id.
+        let bar = vault_delete_bar_rect(d);
+        p.rounded_rect(bar, 10.0, t.control);
+        p.border(bar, 10.0, 1.0, RED);
+        text.draw(
+            p,
+            &text.fit(
+                &format!("Delete entry #{id}? This cannot be undone."),
+                13.0,
+                bar.width() - 260.0,
+            ),
+            bar.x() + 14.0,
+            bar.center().y + 4.5,
+            13.0,
+            t.text,
+        );
+        let (keep, confirm_delete) = vault_delete_confirm_rects(d);
+        button(
+            app,
+            text,
+            p,
+            keep,
+            tr(app.locale, "vault.keep_entry"),
+            false,
+            true,
+        );
+        button(
+            app,
+            text,
+            p,
+            confirm_delete,
+            tr(app.locale, "vault.delete_entry"),
+            true,
+            true,
+        );
+    } else if let Some(message) = form.message() {
+        let color = if message.is_success() { GREEN } else { RED };
+        for (i, line) in text
+            .wrap(&vault_message_text(message), 12.5, d.width() - 56.0, 2)
+            .iter()
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                d.x() + 28.0,
+                d.bottom() - 92.0 + i as f32 * 18.0,
+                12.5,
+                color,
+            );
+        }
+    }
+    let (cancel, confirm) = buttons_for(d);
+    if unlocked {
+        button(
+            app,
+            text,
+            p,
+            vault_close_rect(d),
+            tr(app.locale, "vault.close"),
+            false,
+            true,
+        );
+        button(
+            app,
+            text,
+            p,
+            cancel,
+            tr(app.locale, "vault.lock"),
+            false,
+            true,
+        );
+        button(
+            app,
+            text,
+            p,
+            confirm,
+            tr(
+                app.locale,
+                if form.editing_id().is_some() {
+                    "vault.save_entry"
+                } else {
+                    "vault.add_entry"
+                },
+            ),
+            true,
+            true,
+        );
+    } else {
+        button(
+            app,
+            text,
+            p,
+            cancel,
+            tr(app.locale, "totp.cancel"),
+            false,
+            true,
+        );
+        button(app, text, p, confirm, title, true, true);
+    }
+}
+
 fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    if matches!(app.dialog, Some(Dialog::Totp(_))) {
+        draw_totp_dialog(app, text, p, w, h);
+        return;
+    }
+    if matches!(app.dialog, Some(Dialog::Vault(_))) {
+        draw_vault_dialog(app, text, p, w, h);
+        return;
+    }
     let t = &app.theme;
     // Scrim + fully opaque dialog (never glass-translucent: text
     // over a busy page must stay readable).
@@ -2140,6 +3324,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             ),
             "Grant scope",
         ),
+        Some(Dialog::Totp(_)) => return, // drawn by draw_totp_dialog
+        Some(Dialog::Vault(_)) => return, // drawn by draw_vault_dialog
         None => return,
     };
     icon_shield(p, d.x() + 44.0, d.y() + 44.0, 17.0, BRAND);
@@ -2177,6 +3363,97 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     if app.dialog.is_some() {
+        if let Some(Dialog::Totp(form)) = &app.dialog {
+            let d = totp_dialog_rect(form.mode(), w, h);
+            let (cancel, confirm) = buttons_for(d);
+            if confirm.contains(pt) {
+                app.submit_totp_form();
+            } else if cancel.contains(pt) || !d.contains(pt) {
+                // Dropping the form wipes its secret fields.
+                app.dialog = None;
+            } else {
+                for (field, rect) in totp_field_rects(form.mode(), d) {
+                    if rect.contains(pt) {
+                        if let Some(Dialog::Totp(form)) = &mut app.dialog {
+                            form.set_focus(field);
+                        }
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(Dialog::Vault(form)) = &app.dialog {
+            let d = vault_dialog_rect(form, w, h);
+            let unlocked = form.is_unlocked();
+            let pending_delete = form.pending_delete_id().is_some();
+            let (cancel, confirm) = buttons_for(d);
+            let (reveal, edit, delete) = vault_action_rects(d);
+            let (keep, confirm_delete) = vault_delete_confirm_rects(d);
+            let rows = vault_entry_row_rects(form, d);
+            let fields = vault_field_rects(form, d);
+            // Any click in the dialog is activity for the
+            // 5-minute idle auto-lock.
+            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                form.note_activity(now_unix());
+            }
+            if pending_delete {
+                // The confirmation is modal inside the dialog:
+                // only Keep / Delete entry (or closing the
+                // whole panel) act; other clicks do nothing.
+                if confirm_delete.contains(pt) {
+                    app.confirm_delete_vault_entry();
+                } else if keep.contains(pt) {
+                    if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                        form.cancel_delete();
+                    }
+                    app.status = "Deletion cancelled; the entry was kept.".into();
+                } else if !d.contains(pt) {
+                    app.dialog = None;
+                }
+            } else if confirm.contains(pt) {
+                if unlocked {
+                    app.add_vault_entry();
+                } else {
+                    app.submit_vault_form();
+                }
+            } else if cancel.contains(pt) {
+                if unlocked {
+                    app.lock_vault();
+                } else {
+                    // Dropping the form wipes its secret fields.
+                    app.dialog = None;
+                }
+            } else if (unlocked && vault_close_rect(d).contains(pt)) || !d.contains(pt) {
+                // Close/outside: dropping the form wipes its
+                // secret fields and ends the unlocked panel.
+                app.dialog = None;
+            } else if unlocked && reveal.contains(pt) {
+                app.toggle_vault_reveal();
+            } else if unlocked && edit.contains(pt) {
+                app.begin_edit_vault_entry();
+            } else if unlocked && delete.contains(pt) {
+                app.request_delete_vault_entry();
+            } else if unlocked && rows.iter().any(|(_, rect)| rect.contains(pt)) {
+                let id = rows
+                    .iter()
+                    .find(|(_, rect)| rect.contains(pt))
+                    .map(|(id, _)| *id);
+                if let (Some(id), Some(Dialog::Vault(form))) = (id, &mut app.dialog) {
+                    form.select_entry(id, now_unix());
+                }
+            } else {
+                for (field, rect) in fields {
+                    if rect.contains(pt) {
+                        if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                            form.focus_field(field);
+                        }
+                        break;
+                    }
+                }
+            }
+            return;
+        }
         let (cancel, confirm) = dialog_buttons(w, h);
         if confirm.contains(pt) {
             app.confirm_dialog();
@@ -2309,15 +3586,26 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                         });
                     }
                 }
-            } else if vl.create_btn.contains(pt) || vl.unlock_btn.contains(pt) {
-                app.dialog = Some(Dialog::Info {
-                    title: "Vault password entry not wired yet".into(),
-                    body: "The encrypted vault format and model are implemented and tested (ChaCha20-Poly1305, Argon2id at 19 MiB/t=2/p=1 with legacy PBKDF2 vaults migrating on unlock, fresh salt and nonce, auto-lock, health checks). What is missing is the master-password entry UI in this window, so creating or unlocking a vault from here is not offered yet rather than simulated.".into(),
-                });
+            } else if vl.create_btn.contains(pt) {
+                app.dialog = Some(Dialog::Vault(vault_gui::VaultForm::new(
+                    vault_gui::VaultFormMode::Create,
+                )));
+            } else if vl.unlock_btn.contains(pt) {
+                app.dialog = Some(Dialog::Vault(vault_gui::VaultForm::new(
+                    vault_gui::VaultFormMode::Unlock,
+                )));
+            } else if vl.totp_enroll_btn.contains(pt) {
+                app.dialog = Some(Dialog::Totp(totp_gui::TotpEntryForm::new(
+                    totp_gui::TotpFormMode::Enroll,
+                )));
+            } else if vl.totp_verify_btn.contains(pt) {
+                app.dialog = Some(Dialog::Totp(totp_gui::TotpEntryForm::new(
+                    totp_gui::TotpFormMode::Verify,
+                )));
             } else if vl.passkey_btn.contains(pt) {
                 app.dialog = Some(Dialog::Info {
                     title: "Passkeys not available yet".into(),
-                    body: "The WebAuthn ceremony model, credential registry and clone detection are implemented in crabby-auth, but there is no authenticator backend in this build (no CTAP2, Windows Hello, Touch ID or Android integration) and assertion signature verification is not implemented. Adding a passkey is therefore not offered yet; nothing here can fake a successful sign-in.".into(),
+                    body: "The WebAuthn ceremony model, credential registry, clone detection and assertion signature verification (ES256/EdDSA/RS256) are implemented in crabby-auth, but there is no authenticator backend in this build (no CTAP2, Windows Hello, Touch ID or Android integration) to create or use a credential. Adding a passkey is therefore not offered yet; nothing here can fake a successful sign-in.".into(),
                 });
             }
         }
@@ -2375,16 +3663,10 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
-    // Never panic on a render path; never follow a symlink.
-    if std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        eprintln!("refusing to write render through a symlink");
-        std::process::exit(1);
-    }
-    if let Err(e) = std::fs::write(path, png) {
-        eprintln!("write screenshot png: {e}");
+    // Never panic on a render path; never follow a symlink
+    // (destination or any parent component).
+    if let Err(e) = write_render_png(path, &png) {
+        eprintln!("{e}");
         std::process::exit(1);
     }
     println!("rendered {path} ({w}x{h})");
@@ -2398,8 +3680,147 @@ fn wipe_secret(s: &mut String) {
     s.clear();
 }
 
+// ---------- headless TOTP enroll/verify (see totp_verify) ----------
+
+/// Read one bounded line from stdin for a secret (master
+/// password or code). Secrets come from stdin only — never
+/// argv or the environment, which other local processes can
+/// read — and are never printed back. Only the line ending is
+/// stripped; interior/leading spaces in a password survive.
+/// Honest limit: terminal echo is not disabled (no terminal
+/// backend in this crate yet), so use a trusted terminal or
+/// pipe from a password manager.
+fn read_secret_line(reader: &mut impl std::io::BufRead, what: &str) -> Result<String, String> {
+    use std::io::{BufRead, Read};
+    let mut line = String::new();
+    // Bounded: an unbounded stdin must not grow memory without
+    // limit on a secret-entry path.
+    let read = reader
+        .by_ref()
+        .take(4097)
+        .read_line(&mut line)
+        .map_err(|e| format!("cannot read {what} from stdin: {e}"))?;
+    if read == 0 {
+        return Err(format!("{what} missing on stdin"));
+    }
+    if line.len() > 4096 {
+        wipe_string(&mut line);
+        return Err(format!("{what} on stdin is oversized"));
+    }
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    Ok(line)
+}
+
+fn wipe_string(s: &mut String) {
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
+fn run_totp_enroll(entry_id: u64) -> i32 {
+    let Some(dir) = state_dir() else {
+        eprintln!("crabby-security: no state directory found; cannot enroll TOTP");
+        return 1;
+    };
+    let stdin = std::io::stdin();
+    let mut reader = std::io::BufReader::new(stdin.lock());
+    let mut password = match read_secret_line(&mut reader, "master password") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("crabby-security: {e}");
+            return 2;
+        }
+    };
+    let result = totp_verify::enroll_from_vault(&dir, password.as_bytes(), entry_id, now_unix());
+    wipe_string(&mut password);
+    match result {
+        Ok(()) => {
+            println!("TOTP verification enrolled for vault entry {entry_id}.");
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-security: {e}");
+            1
+        }
+    }
+}
+
+fn run_totp_verify(entry_id: u64) -> i32 {
+    let Some(dir) = state_dir() else {
+        eprintln!("crabby-security: no state directory found; cannot verify TOTP");
+        return 1;
+    };
+    let stdin = std::io::stdin();
+    let mut reader = std::io::BufReader::new(stdin.lock());
+    let mut password = match read_secret_line(&mut reader, "master password") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("crabby-security: {e}");
+            return 2;
+        }
+    };
+    let mut code = match read_secret_line(&mut reader, "TOTP code") {
+        Ok(c) => c,
+        Err(e) => {
+            wipe_string(&mut password);
+            eprintln!("crabby-security: {e}");
+            return 2;
+        }
+    };
+    let result = totp_verify::verify_from_vault(
+        &dir,
+        password.as_bytes(),
+        entry_id,
+        code.trim(),
+        now_unix(),
+    );
+    wipe_string(&mut password);
+    wipe_string(&mut code);
+    match result {
+        Ok(totp_verify::TotpVerifyOutcome::Accepted) => {
+            println!("TOTP code accepted for vault entry {entry_id}.");
+            0
+        }
+        Ok(totp_verify::TotpVerifyOutcome::Rejected) => {
+            eprintln!("crabby-security: TOTP code rejected for vault entry {entry_id}.");
+            3
+        }
+        Ok(totp_verify::TotpVerifyOutcome::Replay) => {
+            eprintln!(
+                "crabby-security: TOTP code already used for vault entry {entry_id}; replay refused."
+            );
+            3
+        }
+        Ok(totp_verify::TotpVerifyOutcome::LockedOut { retry_after_secs }) => {
+            eprintln!(
+                "crabby-security: too many failed TOTP attempts for vault entry {entry_id}; try again in {retry_after_secs}s."
+            );
+            4
+        }
+        Err(e) => {
+            eprintln!("crabby-security: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let argv = match utf8_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-security: {e}");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-security: {e}");
@@ -2409,6 +3830,12 @@ fn main() {
     if args.help {
         print!("{HELP}");
         return;
+    }
+    if let Some(entry_id) = args.totp_enroll {
+        std::process::exit(run_totp_enroll(entry_id));
+    }
+    if let Some(entry_id) = args.totp_verify {
+        std::process::exit(run_totp_verify(entry_id));
     }
     if let Some(file) = &args.hash {
         match hash_file(std::path::Path::new(file)) {
@@ -2528,48 +3955,196 @@ fn main() {
                 modifiers,
                 ..
             }) => {
-                // Accessibility keyboard first: Tab/arrows move
-                // focus, Enter/Space activate the focused control
-                // through the pointer click path.
-                let a11y_key = match key {
-                    Key::Tab if modifiers.shift => Some(A11yKey::ShiftTab),
-                    Key::Tab => Some(A11yKey::Tab),
-                    Key::Left => Some(A11yKey::Left),
-                    Key::Right => Some(A11yKey::Right),
-                    Key::Up => Some(A11yKey::Up),
-                    Key::Down => Some(A11yKey::Down),
-                    Key::Home => Some(A11yKey::Home),
-                    Key::End => Some(A11yKey::End),
-                    Key::Enter => Some(A11yKey::Enter),
-                    Key::Space => Some(A11yKey::Space),
-                    Key::Char(c) if modifiers.alt => Some(A11yKey::AccessKey(c)),
-                    _ => None,
-                };
-                let mut handled = false;
-                if let Some(k) = a11y_key {
-                    match app.a11y.handle_key(k) {
-                        A11yKeyOutcome::Activate(id) => {
-                            activate_a11y(&mut app, &id, w as f32, h as f32);
-                            handled = true;
-                        }
-                        A11yKeyOutcome::Focused(_) | A11yKeyOutcome::Trapped => handled = true,
-                        A11yKeyOutcome::Unhandled => {}
-                    }
-                }
-                if !handled {
+                // TOTP entry dialog owns the keyboard while open:
+                // typed characters go to the focused field (never
+                // to page shortcuts like 1-5 or r), Tab cycles
+                // fields, Enter submits, Escape cancels and wipes.
+                if matches!(app.dialog, Some(Dialog::Totp(_))) {
                     match key {
                         Key::Escape => app.dialog = None,
-                        Key::Char('1') => app.page = Page::Overview,
-                        Key::Char('2') => app.page = Page::Scan,
-                        Key::Char('3') => app.page = Page::Privacy,
-                        Key::Char('4') => app.page = Page::Agent,
-                        Key::Char('5') => app.page = Page::Vault,
-                        Key::Char('r') | Key::F(5) => app.refresh(),
-                        _ => dirty = false,
+                        Key::Enter => app.submit_totp_form(),
+                        Key::Tab => {
+                            if let Some(Dialog::Totp(form)) = &mut app.dialog {
+                                if modifiers.shift {
+                                    form.focus_prev();
+                                } else {
+                                    form.focus_next();
+                                }
+                            }
+                        }
+                        Key::Backspace => {
+                            if let Some(Dialog::Totp(form)) = &mut app.dialog {
+                                form.backspace();
+                            }
+                        }
+                        Key::Space => {
+                            if let Some(Dialog::Totp(form)) = &mut app.dialog {
+                                form.push_char(' ');
+                            }
+                        }
+                        Key::Char(c) if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
+                            if let Some(Dialog::Totp(form)) = &mut app.dialog {
+                                form.push_char(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if matches!(app.dialog, Some(Dialog::Vault(_))) {
+                    // Vault dialog owns the keyboard while open,
+                    // same contract as TOTP: typing goes to the
+                    // focused field, Tab/Shift+Tab cycle fields,
+                    // Enter submits (adds, or saves the edit,
+                    // or confirms an armed deletion). Up/Down
+                    // select an entry; Alt+R reveals/re-masks,
+                    // Alt+E edits, Alt+D arms deletion. Escape
+                    // peels one layer — revealed secret, pending
+                    // deletion, in-progress edit — and only then
+                    // closes and wipes, so it never leaves a
+                    // secret on screen. Any key is activity for
+                    // the 5-minute idle auto-lock.
+                    if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                        form.note_activity(now_unix());
+                    }
+                    match key {
+                        Key::Escape => {
+                            let revealed_id = match &app.dialog {
+                                Some(Dialog::Vault(form)) => form.selected_id(),
+                                _ => None,
+                            };
+                            let outcome = match &mut app.dialog {
+                                Some(Dialog::Vault(form)) => form.escape(now_unix()),
+                                _ => vault_gui::VaultEscape::CloseDialog,
+                            };
+                            match outcome {
+                                vault_gui::VaultEscape::CloseDialog => app.dialog = None,
+                                vault_gui::VaultEscape::HidSecret => {
+                                    if let Some(id) = revealed_id {
+                                        app.audit.append_local(
+                                            "security.vault.reveal",
+                                            &format!("entry {id}"),
+                                            "hidden",
+                                        );
+                                        app.persist();
+                                    }
+                                    app.status = "Secret hidden again.".into();
+                                }
+                                vault_gui::VaultEscape::CancelledDelete => {
+                                    app.status = "Deletion cancelled; the entry was kept.".into();
+                                }
+                                vault_gui::VaultEscape::CancelledEdit => {
+                                    app.status = "Edit cancelled.".into();
+                                }
+                            }
+                        }
+                        Key::Enter => {
+                            let (unlocked, pending_delete) = match &app.dialog {
+                                Some(Dialog::Vault(form)) => {
+                                    (form.is_unlocked(), form.pending_delete_id().is_some())
+                                }
+                                _ => (false, false),
+                            };
+                            if pending_delete {
+                                app.confirm_delete_vault_entry();
+                            } else if unlocked {
+                                app.add_vault_entry();
+                            } else {
+                                app.submit_vault_form();
+                            }
+                        }
+                        Key::Tab => {
+                            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                                if modifiers.shift {
+                                    form.focus_prev();
+                                } else {
+                                    form.focus_next();
+                                }
+                            }
+                        }
+                        Key::Up => {
+                            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                                form.select_prev(now_unix());
+                            }
+                        }
+                        Key::Down => {
+                            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                                form.select_next(now_unix());
+                            }
+                        }
+                        Key::Char(c) if modifiers.alt && !modifiers.ctrl && !modifiers.meta => {
+                            match c.to_ascii_lowercase() {
+                                'r' => app.toggle_vault_reveal(),
+                                'e' => app.begin_edit_vault_entry(),
+                                'd' => app.request_delete_vault_entry(),
+                                _ => {}
+                            }
+                        }
+                        Key::Backspace => {
+                            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                                form.backspace();
+                            }
+                        }
+                        Key::Space => {
+                            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                                form.type_char(' ');
+                            }
+                        }
+                        Key::Char(c) if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
+                            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                                form.type_char(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    // Accessibility keyboard first: Tab/arrows move
+                    // focus, Enter/Space activate the focused control
+                    // through the pointer click path.
+                    let a11y_key = match key {
+                        Key::Tab if modifiers.shift => Some(A11yKey::ShiftTab),
+                        Key::Tab => Some(A11yKey::Tab),
+                        Key::Left => Some(A11yKey::Left),
+                        Key::Right => Some(A11yKey::Right),
+                        Key::Up => Some(A11yKey::Up),
+                        Key::Down => Some(A11yKey::Down),
+                        Key::Home => Some(A11yKey::Home),
+                        Key::End => Some(A11yKey::End),
+                        Key::Enter => Some(A11yKey::Enter),
+                        Key::Space => Some(A11yKey::Space),
+                        Key::Char(c) if modifiers.alt => Some(A11yKey::AccessKey(c)),
+                        _ => None,
+                    };
+                    let mut handled = false;
+                    if let Some(k) = a11y_key {
+                        match app.a11y.handle_key(k) {
+                            A11yKeyOutcome::Activate(id) => {
+                                activate_a11y(&mut app, &id, w as f32, h as f32);
+                                handled = true;
+                            }
+                            A11yKeyOutcome::Focused(_) | A11yKeyOutcome::Trapped => handled = true,
+                            A11yKeyOutcome::Unhandled => {}
+                        }
+                    }
+                    if !handled {
+                        match key {
+                            Key::Escape => app.dialog = None,
+                            Key::Char('1') => app.page = Page::Overview,
+                            Key::Char('2') => app.page = Page::Scan,
+                            Key::Char('3') => app.page = Page::Privacy,
+                            Key::Char('4') => app.page = Page::Agent,
+                            Key::Char('5') => app.page = Page::Vault,
+                            Key::Char('r') | Key::F(5) => app.refresh(),
+                            _ => dirty = false,
+                        }
                     }
                 }
             }
             _ => dirty = false,
+        }
+        // Vault reveal re-mask / idle auto-lock, driven on
+        // every wake (the 250ms event timeout included) so
+        // both fire even if the dialog is left untouched.
+        if app.vault_tick() {
+            dirty = true;
         }
         if dirty {
             let scale = window.scale_factor();

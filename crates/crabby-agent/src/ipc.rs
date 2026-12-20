@@ -268,14 +268,28 @@ pub fn read_token(dir: &std::path::Path) -> std::io::Result<String> {
     std::fs::File::open(&path)?
         .take(4097)
         .read_to_string(&mut text)?;
-    Ok(text.trim().to_string())
+    // Re-check after the read (the file may have grown past
+    // the metadata check; a truncated prefix is not a token),
+    // and refuse empty/whitespace-bearing content instead of
+    // handing the caller a false-ready empty credential.
+    let token = text.trim();
+    if text.len() > 4096
+        || token.is_empty()
+        || token.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "token file does not contain a single token; refusing",
+        ));
+    }
+    Ok(token.to_string())
 }
 
 #[cfg(unix)]
 mod unix {
     use super::*;
     use crate::json::MAX_JSON_BYTES;
-    use std::io::{BufReader, Write};
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
@@ -294,13 +308,34 @@ mod unix {
         /// (both 0600). Fails if a socket already exists there —
         /// the host decides whether a stale one may be removed.
         pub fn bind(dir: &Path) -> std::io::Result<IpcServer> {
+            // Only a directory we create gets forced to 0700.
+            // Chmodding a pre-existing host-chosen directory
+            // (or the target of a symlinked one) would silently
+            // change permissions the host set for other uses;
+            // the socket and token files are 0600 either way.
+            let existed = dir.exists();
             std::fs::create_dir_all(dir)?;
-            #[cfg(unix)]
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            if !existed {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
             let socket_path = dir.join("crabby-agent.sock");
             let token_path = dir.join("crabby-agent.token");
             let listener = UnixListener::bind(&socket_path)?;
-            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+            // From here, any failure must remove the socket
+            // file: a stale socket blocks every retry bind.
+            let bound = Self::finish_bind(listener, &socket_path, &token_path);
+            if bound.is_err() {
+                let _ = std::fs::remove_file(&socket_path);
+            }
+            bound
+        }
+
+        fn finish_bind(
+            listener: UnixListener,
+            socket_path: &Path,
+            token_path: &Path,
+        ) -> std::io::Result<IpcServer> {
+            std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
             let token = generate_token()?;
             // Atomic 0600 creation, never following a planted
             // symlink: refuse a symlink/non-file token path,
@@ -308,14 +343,14 @@ mod unix {
             // the final mode (no write-then-chmod window where
             // the token sits at default permissions). Mirrors
             // the Windows pipe server's token handling.
-            if let Ok(meta) = std::fs::symlink_metadata(&token_path) {
+            if let Ok(meta) = std::fs::symlink_metadata(token_path) {
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "token path exists and is not a regular file; refusing",
                     ));
                 }
-                std::fs::remove_file(&token_path)?;
+                std::fs::remove_file(token_path)?;
             }
             {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -323,13 +358,17 @@ mod unix {
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .open(&token_path)?;
-                file.write_all(token.as_bytes())?;
+                    .open(token_path)?;
+                if let Err(e) = file.write_all(token.as_bytes()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(token_path);
+                    return Err(e);
+                }
             }
             Ok(IpcServer {
                 listener,
-                socket_path,
-                token_path,
+                socket_path: socket_path.to_path_buf(),
+                token_path: token_path.to_path_buf(),
                 token,
             })
         }
@@ -356,9 +395,29 @@ mod unix {
         ) -> std::io::Result<()> {
             let mut handled = 0usize;
             for stream in self.listener.incoming() {
+                // A broken/hostile connection (invalid UTF-8,
+                // timeout, vanished before the reply) must not
+                // kill the server for every later client: one
+                // unauthenticated connect could otherwise DoS
+                // the endpoint permanently. Only accept errors
+                // are fatal. `max_requests` counts handled
+                // (successfully answered) requests.
                 let stream = stream?;
-                self.handle_conn(host, session, stream, now)?;
-                handled += 1;
+                match self.handle_conn(host, session, stream, now) {
+                    Ok(()) => handled += 1,
+                    Err(e) => {
+                        let actor = host
+                            .session_actor(session)
+                            .unwrap_or("ipc-client")
+                            .to_string();
+                        host.registry_mut().record_external_denial(
+                            &actor,
+                            "<transport>",
+                            format!("IPC connection failed and was dropped: {e}"),
+                            now(),
+                        );
+                    }
+                }
                 if max_requests.is_some_and(|max| handled >= max) {
                     return Ok(());
                 }
@@ -373,12 +432,11 @@ mod unix {
             stream: UnixStream,
             now: &dyn Fn() -> i64,
         ) -> std::io::Result<()> {
-            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-            let mut reader = BufReader::new(stream.try_clone()?);
-            let mut line = String::new();
-            // Bounded read: one frame, capped.
-            let mut limited = std::io::Read::take(&mut reader, (MAX_JSON_BYTES + 2) as u64);
-            std::io::BufRead::read_line(&mut limited, &mut line)?;
+            // Total 10 s deadline, not per-read: a trickling
+            // client (one byte per timeout window) must not
+            // wedge the sequential server indefinitely.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let line = read_frame_deadline(&stream, deadline)?;
             let response = match Json::parse(line.trim()) {
                 Ok(request) => handle_request(host, session, &self.token, &request, now()),
                 Err(e) => {
@@ -411,8 +469,32 @@ mod unix {
                     ])
                 }
             };
-            let mut writer = stream;
-            writeln!(writer, "{}", response.to_string_compact())?;
+            // A result larger than the frame cap would arrive
+            // truncated and unparseable at the client -- which
+            // might retry a mutation that already executed.
+            // Replace it with an explicit, honest error.
+            let mut text = response.to_string_compact();
+            if text.len() > MAX_JSON_BYTES {
+                text = Json::obj(vec![
+                    ("ok", Json::Bool(false)),
+                    (
+                        "error",
+                        Json::obj(vec![
+                            ("code", Json::s("response_too_large")),
+                            (
+                                "message",
+                                Json::s(
+                                    "result exceeded the IPC frame cap; the request may                                      have executed -- do not retry blindly",
+                                ),
+                            ),
+                        ]),
+                    ),
+                ])
+                .to_string_compact();
+            }
+            stream.set_write_timeout(Some(remaining(deadline)))?;
+            let mut writer = &stream;
+            writeln!(writer, "{text}")?;
             writer.flush()
         }
     }
@@ -426,19 +508,93 @@ mod unix {
 
     /// Send one request to a bound server and read its reply.
     pub fn client_call(socket_path: &Path, request: &Json) -> std::io::Result<Json> {
+        // Refuse a planted symlink / non-socket at the endpoint
+        // path: the request carries the bearer token, which
+        // must not be delivered to an impostor socket.
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+            let meta = std::fs::symlink_metadata(socket_path)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "IPC endpoint is not a socket; refusing to send the token",
+                ));
+            }
+        }
+        let text = request.to_string_compact();
+        if text.len() > MAX_JSON_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "IPC request exceeds the frame cap; refusing to send a truncated frame",
+            ));
+        }
         let stream = UnixStream::connect(socket_path)?;
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-        let mut writer = stream.try_clone()?;
-        writeln!(writer, "{}", request.to_string_compact())?;
-        writer.flush()?;
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        // Bounded like the server frame: a hostile/broken
-        // server must not stream unbounded data into the client.
-        let mut limited = std::io::Read::take(&mut reader, (MAX_JSON_BYTES + 2) as u64);
-        std::io::BufRead::read_line(&mut limited, &mut line)?;
+        // One total deadline for write + read, so a server that
+        // never reads or trickles its reply cannot park the
+        // client (per-operation timeouts reset on each byte).
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        stream.set_write_timeout(Some(remaining(deadline)))?;
+        {
+            let mut writer = &stream;
+            writeln!(writer, "{text}")?;
+            writer.flush()?;
+        }
+        let line = read_frame_deadline(&stream, deadline)?;
+        if line.len() > MAX_JSON_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "IPC reply exceeds the frame cap",
+            ));
+        }
         Json::parse(line.trim())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    fn remaining(deadline: std::time::Instant) -> Duration {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .max(Duration::from_millis(1))
+    }
+
+    /// Read one bounded newline frame under a total deadline.
+    /// Invalid UTF-8 yields an unparseable sentinel line (the
+    /// caller answers/refuses it as a malformed frame) rather
+    /// than an I/O error or a lossy rewrite.
+    fn read_frame_deadline(
+        stream: &UnixStream,
+        deadline: std::time::Instant,
+    ) -> std::io::Result<String> {
+        use std::io::Read as _;
+        let mut reader = stream;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "IPC frame read timed out",
+                ));
+            }
+            stream.set_read_timeout(Some(remaining(deadline)))?;
+            let want = chunk
+                .len()
+                .min(MAX_JSON_BYTES + 2 - buf.len().min(MAX_JSON_BYTES + 2));
+            if want == 0 {
+                break;
+            }
+            let n = reader.read(&mut chunk[..want])?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.contains(&b'\n') || buf.len() > MAX_JSON_BYTES {
+                break;
+            }
+        }
+        Ok(match String::from_utf8(buf) {
+            Ok(text) => text,
+            Err(_) => "\u{0}".to_string(),
+        })
     }
 }
 
@@ -635,6 +791,130 @@ mod tests {
         std::fs::remove_file(dir.join("crabby-agent.token")).unwrap();
         std::fs::write(dir.join("crabby-agent.token"), "x".repeat(5000)).unwrap();
         assert!(read_token(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_token_refuses_empty_and_multiline() {
+        let dir = std::env::temp_dir().join(format!("crabby-ipc-token2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for bad in ["", "  \n", "abc\ndef\n", "abc def"] {
+            std::fs::write(dir.join("crabby-agent.token"), bad).unwrap();
+            assert!(
+                read_token(&dir).is_err(),
+                "{bad:?} must not read as a token"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_survives_invalid_utf8_connection() {
+        use std::io::{Read as _, Write as _};
+        let dir = std::env::temp_dir().join(format!("crabby-ipc-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut host, session) = host_and_session();
+        let server = IpcServer::bind(&dir).unwrap();
+        let socket = server.socket_path().to_path_buf();
+        let token = server.token().to_string();
+        let handle =
+            std::thread::spawn(move || server.serve(&mut host, &session, Some(2), &|| 100));
+        // Hostile/broken first connection: invalid UTF-8.
+        {
+            let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(&[0xff, 0xfe, b'\n']).unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+        }
+        // The server must still answer a well-formed request.
+        let request = request_json(&token, "clock.add_alarm", Json::obj(vec![]), true, None);
+        let reply = client_call(&socket, &request).unwrap();
+        assert_eq!(
+            reply.get("ok").and_then(Json::as_bool),
+            Some(true),
+            "{reply:?}"
+        );
+        // Whether the malformed connection counted as handled
+        // or as a dropped transport error is timing-dependent
+        // (reply write vs. client close); one more request
+        // lets a still-waiting server reach its cap, and is a
+        // harmless connect error if it already returned.
+        let _ = client_call(&socket, &request);
+        handle.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_failure_leaves_no_stale_socket_and_keeps_existing_dir_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("crabby-ipc-bind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Token path blocked by a directory: bind must fail
+        // cleanly, not leave a socket that blocks every retry,
+        // and must not chmod a pre-existing host directory.
+        std::fs::create_dir_all(dir.join("crabby-agent.token")).unwrap();
+        assert!(IpcServer::bind(&dir).is_err());
+        assert!(
+            !dir.join("crabby-agent.sock").exists(),
+            "stale socket left behind"
+        );
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "bind chmodded a pre-existing directory"
+        );
+        std::fs::remove_dir_all(dir.join("crabby-agent.token")).unwrap();
+        let server = IpcServer::bind(&dir).unwrap();
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_call_refuses_symlinked_socket() {
+        // A planted symlink at the socket path must not receive
+        // the bearer token meant for the real server.
+        let dir = std::env::temp_dir().join(format!("crabby-ipc-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut host, session) = host_and_session();
+        let server = IpcServer::bind(&dir).unwrap();
+        let socket = server.socket_path().to_path_buf();
+        let token = server.token().to_string();
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        let request = request_json(&token, "clock.add_alarm", Json::obj(vec![]), true, None);
+        assert!(
+            client_call(&link, &request).is_err(),
+            "symlinked socket accepted"
+        );
+        // Oversized request is refused before sending, not
+        // truncated by the server after a partial write.
+        let huge = request_json(
+            &token,
+            "clock.add_alarm",
+            Json::obj(vec![(
+                "blob",
+                Json::s("x".repeat(crate::json::MAX_JSON_BYTES)),
+            )]),
+            true,
+            None,
+        );
+        assert!(
+            client_call(&socket, &huge).is_err(),
+            "oversized request sent"
+        );
+        drop(server);
+        let _ = (&mut host, &session);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

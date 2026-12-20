@@ -16,9 +16,13 @@
 //! looking or the whole operation is refused. Scan
 //! results contain no matched values.
 //!
-//! Honest limits: shapes are heuristic; ETH addresses
-//! are case-classified only (EIP-55 needs Keccak-256,
-//! not implemented) and stay `ShapeOnly`.
+//! Honest limits: shapes are heuristic. Mixed-case ETH
+//! addresses are verified against the EIP-55 checksum
+//! (Keccak-256 implemented below, original Keccak padding,
+//! not SHA3); all-lower/all-upper addresses carry no
+//! checksum and stay `ShapeOnly`, and a mixed-case address
+//! whose checksum fails is reported as such, never
+//! upgraded.
 
 use crate::bundle::{crc32, fnv1a64};
 use crate::model::{looks_sensitive, Entry, MAX_ENTRY_BYTES};
@@ -570,9 +574,150 @@ pub fn iban_valid(compact: &str) -> bool {
     remainder == 1
 }
 
+/// Keccak-256 (original Keccak pad10*1 with domain byte
+/// 0x01, *not* FIPS SHA3-256's 0x06), dependency-free.
+/// Rate 1088 bits, capacity 512, Keccak-f[1600] with 24
+/// rounds. Input length is the caller's responsibility to
+/// bound; this hashes whatever slice it is given in
+/// rate-sized blocks without extra allocation.
+pub fn keccak256(data: &[u8]) -> [u8; 32] {
+    const RATE: usize = 136;
+    const RC: [u64; 24] = [
+        0x0000_0000_0000_0001,
+        0x0000_0000_0000_8082,
+        0x8000_0000_0000_808a,
+        0x8000_0000_8000_8000,
+        0x0000_0000_0000_808b,
+        0x0000_0000_8000_0001,
+        0x8000_0000_8000_8081,
+        0x8000_0000_0000_8009,
+        0x0000_0000_0000_008a,
+        0x0000_0000_0000_0088,
+        0x0000_0000_8000_8009,
+        0x0000_0000_8000_000a,
+        0x0000_0000_8000_808b,
+        0x8000_0000_0000_008b,
+        0x8000_0000_0000_8089,
+        0x8000_0000_0000_8003,
+        0x8000_0000_0000_8002,
+        0x8000_0000_0000_0080,
+        0x0000_0000_0000_800a,
+        0x8000_0000_8000_000a,
+        0x8000_0000_8000_8081,
+        0x8000_0000_0000_8080,
+        0x0000_0000_8000_0001,
+        0x8000_0000_8000_8008,
+    ];
+    // Rho rotation offsets indexed [x][y].
+    const RHO: [[u32; 5]; 5] = [
+        [0, 36, 3, 41, 18],
+        [1, 44, 10, 45, 2],
+        [62, 6, 43, 15, 61],
+        [28, 55, 25, 21, 56],
+        [27, 20, 39, 8, 14],
+    ];
+    fn permute(state: &mut [u64; 25]) {
+        for &rc in &RC {
+            // Theta.
+            let mut c = [0u64; 5];
+            for x in 0..5 {
+                c[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+            }
+            for x in 0..5 {
+                let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+                for y in 0..5 {
+                    state[x + 5 * y] ^= d;
+                }
+            }
+            // Rho + Pi.
+            let mut b = [0u64; 25];
+            for x in 0..5 {
+                for y in 0..5 {
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = state[x + 5 * y].rotate_left(RHO[x][y]);
+                }
+            }
+            // Chi.
+            for y in 0..5 {
+                for x in 0..5 {
+                    state[x + 5 * y] =
+                        b[x + 5 * y] ^ ((!b[(x + 1) % 5 + 5 * y]) & b[(x + 2) % 5 + 5 * y]);
+                }
+            }
+            // Iota.
+            state[0] ^= rc;
+        }
+    }
+    let mut state = [0u64; 25];
+    let mut chunks = data.chunks_exact(RATE);
+    for chunk in &mut chunks {
+        for (i, lane) in chunk.chunks_exact(8).enumerate() {
+            state[i] ^= u64::from_le_bytes(lane.try_into().expect("8-byte lane"));
+        }
+        permute(&mut state);
+    }
+    // Final block: remainder, domain byte 0x01, last-bit pad.
+    let rest = chunks.remainder();
+    let mut block = [0u8; RATE];
+    block[..rest.len()].copy_from_slice(rest);
+    block[rest.len()] = 0x01;
+    block[RATE - 1] |= 0x80;
+    for (i, lane) in block.chunks_exact(8).enumerate() {
+        state[i] ^= u64::from_le_bytes(lane.try_into().expect("8-byte lane"));
+    }
+    permute(&mut state);
+    let mut out = [0u8; 32];
+    for (i, lane) in state[..4].iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&lane.to_le_bytes());
+    }
+    out
+}
+
+/// Render an Ethereum address in EIP-55 checksummed form.
+/// Accepts `0x` + 40 hex digits in any case; anything else
+/// is `None`. The address is a public identifier, so
+/// rendering it is not a disclosure; callers must still not
+/// use this to *reveal* a masked sensitive entry.
+pub fn eth_checksummed(address: &str) -> Option<String> {
+    let hex = address.strip_prefix("0x")?;
+    if hex.len() != 40 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let lower = hex.to_ascii_lowercase();
+    let hash = keccak256(lower.as_bytes());
+    let mut out = String::with_capacity(42);
+    out.push_str("0x");
+    for (i, c) in lower.chars().enumerate() {
+        let nibble = if i % 2 == 0 {
+            hash[i / 2] >> 4
+        } else {
+            hash[i / 2] & 0x0f
+        };
+        if c.is_ascii_alphabetic() && nibble >= 8 {
+            out.push(c.to_ascii_uppercase());
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// True only when `address` is mixed-case *and* exactly
+/// matches its EIP-55 checksummed rendering. All-lower and
+/// all-upper addresses carry no checksum, so they return
+/// `false` here (unverifiable, not invalid); use
+/// [`eth_address_case`] to tell the shapes apart.
+pub fn eth_checksum_valid(address: &str) -> bool {
+    match eth_address_case(address) {
+        Some("mixed-case-claimed-checksum") => {
+            eth_checksummed(address).is_some_and(|rendered| rendered == address)
+        }
+        _ => false,
+    }
+}
+
 /// Ethereum address case classification. Mixed case
-/// *claims* an EIP-55 checksum; verifying it needs
-/// Keccak-256 (not implemented), so it stays ShapeOnly.
+/// *claims* an EIP-55 checksum; [`eth_checksum_valid`]
+/// verifies the claim.
 pub fn eth_address_case(address: &str) -> Option<&'static str> {
     let hex = address.strip_prefix("0x")?;
     if hex.len() != 40 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -593,11 +738,17 @@ pub fn eth_address_case(address: &str) -> Option<&'static str> {
 // ---------------------------------------------------------------------
 
 fn is_boundary(text: &str, at: usize) -> bool {
-    text[..at]
-        .chars()
-        .next_back()
-        .map(|c| !c.is_alphanumeric())
-        .unwrap_or(true)
+    // Callers may probe arbitrary byte offsets; an offset
+    // inside a multibyte char is not a boundary, and
+    // slicing there would panic.
+    match text.get(..at) {
+        Some(head) => head
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true),
+        None => false,
+    }
 }
 
 fn scan_digit_groups(text: &str, spans: &mut Vec<VaultSpan>) {
@@ -802,9 +953,29 @@ fn classify_token(token: &str, start: usize, end: usize, spans: &mut Vec<VaultSp
         push(spans, VaultKind::BtcAddress, Validation::Validated, form);
         return;
     }
-    // Ethereum address.
+    // Ethereum address. A mixed-case address whose EIP-55
+    // checksum verifies is Validated; a mixed-case address
+    // whose checksum fails is still reported (it is
+    // address-shaped and may be a typo'd real address) but
+    // labelled, never upgraded.
     if let Some(case) = eth_address_case(token) {
-        push(spans, VaultKind::EthAddress, Validation::ShapeOnly, case);
+        if eth_checksum_valid(token) {
+            push(
+                spans,
+                VaultKind::EthAddress,
+                Validation::Validated,
+                "eip55-checksum",
+            );
+        } else if case == "mixed-case-claimed-checksum" {
+            push(
+                spans,
+                VaultKind::EthAddress,
+                Validation::ShapeOnly,
+                "eip55-checksum-invalid",
+            );
+        } else {
+            push(spans, VaultKind::EthAddress, Validation::ShapeOnly, case);
+        }
     }
 }
 
@@ -818,7 +989,11 @@ fn scan_spaced_nino(text: &str, spans: &mut Vec<VaultSpan>) {
         if !is_boundary(text, start) {
             continue;
         }
-        let window = &text[start..start + 13];
+        // Fixed-width window: skip offsets where either end
+        // splits a multibyte char instead of panicking.
+        let Some(window) = text.get(start..start + 13) else {
+            continue;
+        };
         let wb = window.as_bytes();
         if wb[2] != b' ' || wb[5] != b' ' || wb[8] != b' ' || wb[11] != b' ' {
             continue;
@@ -1170,6 +1345,13 @@ mod tests {
         assert!(!nino_valid("AO123456C"));
         assert!(!nino_valid("AB123456E"));
         assert!(nino_valid("AB123456A"));
+        // Multibyte text must not panic the fixed-width
+        // spaced-NINO window scan, and a real spaced NINO
+        // after multibyte text is still found.
+        let plan = scan_text("café ☕ résumé naïve façade").unwrap();
+        assert_eq!(plan.count(VaultKind::UkNino), 0);
+        let plan = scan_text("café CE 98 76 54 D").unwrap();
+        assert_eq!(plan.count(VaultKind::UkNino), 1);
     }
 
     #[test]
@@ -1230,15 +1412,66 @@ mod tests {
     }
 
     #[test]
-    fn eth_address_case_classified_shape_only() {
-        let plan = scan_text("wallet 0xde0B295669a9FD93d5F28D9Ec85E40f4cb697BAe ok").unwrap();
-        assert_eq!(kinds(&plan), vec![VaultKind::EthAddress]);
+    fn keccak256_known_vectors() {
+        // Keccak-256("") and Keccak-256("abc") — distinct
+        // from SHA3-256, which would differ in padding.
+        let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex(keccak256(b"")),
+            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        );
+        assert_eq!(
+            hex(keccak256(b"abc")),
+            "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
+        );
+        // Multi-block input (longer than the 136-byte rate)
+        // must not panic and must differ from its prefix.
+        let long = vec![b'a'; 500];
+        assert_ne!(keccak256(&long), keccak256(&long[..136]));
+        assert_eq!(keccak256(&long), keccak256(&long.clone()));
+    }
+
+    #[test]
+    fn eth_eip55_checksum_validated() {
+        // EIP-55 specification examples.
+        for checksummed in [
+            "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+            "0xdbF03B407c01E7cD3CBea99509d93f8DDDC8C6FB",
+            "0xD1220A0cf47c7B9Be7A2E6BA89F429762e7b9aDb",
+            "0xde0B295669a9FD93d5F28D9Ec85E40f4cb697BAe",
+        ] {
+            assert!(eth_checksum_valid(checksummed), "{checksummed}");
+            assert_eq!(
+                eth_checksummed(&checksummed.to_ascii_lowercase()).as_deref(),
+                Some(checksummed)
+            );
+            let plan = scan_text(&format!("wallet {checksummed} ok")).unwrap();
+            assert_eq!(kinds(&plan), vec![VaultKind::EthAddress]);
+            assert_eq!(plan.spans[0].validation, Validation::Validated);
+            assert_eq!(plan.spans[0].detail, "eip55-checksum");
+        }
+        // One flipped case breaks the checksum: still a span,
+        // labelled invalid, never Validated.
+        let broken = "0xde0b295669a9FD93d5F28D9Ec85E40f4cb697BAe";
+        assert!(!eth_checksum_valid(broken));
+        let plan = scan_text(&format!("wallet {broken} ok")).unwrap();
         assert_eq!(plan.spans[0].validation, Validation::ShapeOnly);
+        assert_eq!(plan.spans[0].detail, "eip55-checksum-invalid");
+        // No checksum claimed: unverifiable, stays ShapeOnly.
+        assert!(!eth_checksum_valid(
+            "0xde0b295669a9fd93d5f28d9ec85e40f4cb697bae"
+        ));
         assert_eq!(
             eth_address_case("0xde0b295669a9fd93d5f28d9ec85e40f4cb697bae"),
             Some("lowercase")
         );
         assert_eq!(eth_address_case("0x1234"), None);
+        assert_eq!(eth_checksummed("0x1234"), None);
+        assert_eq!(
+            eth_checksummed("de0b295669a9fd93d5f28d9ec85e40f4cb697bae"),
+            None
+        );
     }
 
     #[test]

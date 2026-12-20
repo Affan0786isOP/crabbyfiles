@@ -1,0 +1,64 @@
+[Unit]
+Description=CrabbyFiles foreground-app producer (EWMH WM_CLASS to the shell foreground-app seam)
+Documentation=https://github.com/crabbyfiles/crabbyfiles/blob/main/docs/WINDOW_MANAGEMENT.md
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# Opt-in only: packaging/installing CrabbyFiles does not
+# install or enable this unit, mirroring
+# crabby-session-services.service. Enabling it is an
+# explicit operator choice because publishing a foreground
+# identity changes the family gate from "app unchecked"
+# (fail-closed unknown) to a real per-app verdict, and the
+# identity is the active window's WM_CLASS, which any X
+# client can assert for itself. To enable:
+#   mkdir -p ~/.config/systemd/user
+#   cp packaging/linux/systemd/crabby-foreground-app.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now crabby-foreground-app.service
+# The seam path below is the session-services default
+# (applets/foreground-app.txt under ~/.config/crabby), so
+# the loop reads it with no extra flag. If
+# CRABBY_SETTINGS_FILE moves the settings tree, add a
+# drop-in replacing ExecStart with that tree's
+# applets/foreground-app.txt, or the producer will publish
+# where nobody reads. Check the planned argv and whether a
+# unit file matches it (dry-run, writes/enables nothing):
+#   crabby-shell foreground-producer --plan --unit-file ~/.config/systemd/user/crabby-foreground-app.service
+# And whether a producer is actually publishing (metadata
+# only; live means a fresh stamp whose writer pid exists,
+# never mere file presence):
+#   crabby-shell foreground-producer --status
+# DISPLAY is inherited from the user manager environment
+# (graphical sessions import it); a drop-in may pin it by
+# appending --display :0 to ExecStart. X11/EWMH only: on
+# Wayland there is no generic active-window readout, so
+# the producer can only publish the explicit 'none'.
+# --watch-secs 15 re-checks the active window on that
+# cadence and republishes on identity change or at a 60s
+# stamp age, inside the seam's refresh-at-least-every-120s
+# / readers-fail-closed-past-600s contract. The producer
+# refuses a symlinked parent/target and a missing parent;
+# ExecStartPre creates the applets directory (a symlinked
+# component still makes the producer refuse and exit, and
+# Restart below retries -- fix the link, do not expect a
+# publish through it).
+ExecStartPre=/usr/bin/mkdir -p %h/.config/crabby/applets
+ExecStart=/usr/local/bin/crabby-wm --publish-foreground-app %h/.config/crabby/applets/foreground-app.txt --watch-secs 15
+Restart=on-failure
+RestartSec=5
+# The producer only reads the X session and writes its
+# seam file; keep the sandbox tight. PrivateTmp is
+# deliberately not set (unlike crabby-session-services):
+# the X11 filesystem socket lives in /tmp/.X11-unix and a
+# private /tmp would hide it on sessions without an
+# abstract socket.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.config/crabby
+
+[Install]
+WantedBy=graphical-session.target

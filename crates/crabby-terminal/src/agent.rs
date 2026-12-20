@@ -1207,6 +1207,378 @@ impl AgentApi {
         ))
     }
 
+    /// Leap-12 planner gate: read permission, audited refusal.
+    fn planner_gate(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                action,
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        Ok(())
+    }
+
+    /// Leap-12 planner (read-gated, audited): run bytes through
+    /// the incremental VT reassembler in small chunks (proving
+    /// split-sequence handling). Counts only; no text/payload.
+    pub fn check_vt_stream(&mut self, payload: &[u8], now: i64) -> Result<String, String> {
+        self.planner_gate("check_vt_stream", now)?;
+        let mut stream = crate::vt_stream::VtStream::new();
+        for chunk in payload.chunks(7) {
+            stream.feed(chunk);
+        }
+        stream.finish();
+        let text = crate::vt_stream::summary(&stream.stats());
+        self.log(now, "check_vt_stream", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-12 planner (read-gated, audited): scan text for
+    /// secrets. Counts only — neither the secrets nor the
+    /// redacted text reach the summary or audit.
+    pub fn scan_redaction(&mut self, text: &str, now: i64) -> Result<String, String> {
+        self.planner_gate("scan_redaction", now)?;
+        let report = crate::redact::redact(text);
+        let text = crate::redact::summary(&report);
+        self.log(now, "scan_redaction", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-12 planner (read-gated, audited): parse shell
+    /// history file content (`format` may be "auto"). Counts
+    /// only; command text never reaches summary or audit.
+    pub fn check_history_file(
+        &mut self,
+        content: &str,
+        format: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("check_history_file", now)?;
+        let format = if format == "auto" {
+            None
+        } else {
+            Some(
+                crate::history_file::HistoryFormat::parse(format).ok_or_else(|| {
+                    format!(
+                        "unknown history format: {}",
+                        format.chars().take(32).collect::<String>()
+                    )
+                })?,
+            )
+        };
+        let report = crate::history_file::parse(content.as_bytes(), format);
+        let text = crate::history_file::summary(&report);
+        self.log(now, "check_history_file", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-12 planner (read-gated, audited): feed tmux
+    /// control-mode lines to the state tracker. Counts only;
+    /// pane output and names never reach summary or audit.
+    pub fn check_tmux_control(&mut self, lines: &str, now: i64) -> Result<String, String> {
+        self.planner_gate("check_tmux_control", now)?;
+        let mut state = crate::tmux_control::ControlState::new();
+        let mut malformed = 0usize;
+        for line in lines.lines().take(10_000) {
+            if state.feed_line(line).is_err() {
+                malformed += 1;
+            }
+        }
+        let text = format!(
+            "{}; {} malformed line(s)",
+            crate::tmux_control::summary(&state),
+            malformed
+        );
+        self.log(now, "check_tmux_control", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-12 planner (read-gated, audited): estimate the
+    /// render-damage frame plan for scattered dirty cells.
+    pub fn estimate_damage(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        dirty_cells: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("estimate_damage", now)?;
+        let (plan, cells, rects) = crate::damage::estimate_plan(cols, rows, dirty_cells);
+        let text = format!(
+            "damage estimate: {plan} plan, {cells} repaint cell(s), {rects} rect(s)              for {}x{} grid with {} dirty cell(s)",
+            cols.min(crate::damage::MAX_GRID_CELLS),
+            rows.min(crate::damage::MAX_GRID_CELLS),
+            dirty_cells,
+        );
+        self.log(now, "estimate_damage", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-13 planner (read-gated, audited): analyse text for
+    /// bidi-override / confusable hazards. Counts and verdict
+    /// only; the text never reaches the summary or audit.
+    pub fn check_bidi_text(&mut self, text: &str, now: i64) -> Result<String, String> {
+        self.planner_gate("check_bidi_text", now)?;
+        let report = crate::bidi_guard::analyze(text);
+        let text = crate::bidi_guard::summary(&report);
+        self.log(now, "check_bidi_text", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-13 planner (read-gated, audited): plan the shortest
+    /// SGR transition between two parameter strings at a colour
+    /// depth. Strategy and byte counts only.
+    pub fn plan_sgr_transition(
+        &mut self,
+        from_params: &str,
+        to_params: &str,
+        depth: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("plan_sgr_transition", now)?;
+        let depth = crate::color_quantize::ColorDepth::parse(depth).ok_or_else(|| {
+            format!(
+                "unknown colour depth: {}",
+                depth.chars().take(32).collect::<String>()
+            )
+        })?;
+        let mut from = crate::sgr_state::Attrs::default();
+        from.apply_params(from_params)
+            .map_err(|e| format!("bad from_params: {e}"))?;
+        let mut to = crate::sgr_state::Attrs::default();
+        to.apply_params(to_params)
+            .map_err(|e| format!("bad to_params: {e}"))?;
+        let transition = crate::sgr_state::transition(from, to, depth);
+        let text = format!(
+            "sgr transition: {:?}, {} param byte(s), saved {} vs reset-rebuild at {}",
+            transition.kind,
+            transition.params.len(),
+            transition.saved_vs_reset,
+            depth.name()
+        );
+        self.log(now, "plan_sgr_transition", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-13 planner (read-gated, audited): estimate the
+    /// compressed scrollback archive size for a line count.
+    /// No scrollback is read or compressed.
+    pub fn estimate_scrollback_archive(
+        &mut self,
+        lines: usize,
+        avg_bytes: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("estimate_scrollback_archive", now)?;
+        let stats = crate::scrollback_codec::estimate(lines, avg_bytes);
+        let text = crate::scrollback_codec::summary(&stats);
+        self.log(
+            now,
+            "estimate_scrollback_archive",
+            text.clone(),
+            true,
+            "read-only",
+        );
+        Ok(text)
+    }
+
+    /// Leap-14 planner (read-gated, audited): run bytes through
+    /// the VT geometry state machine (margins/origin/DECSCL).
+    /// Geometry and counts only; no payload text.
+    pub fn check_vt_geometry(
+        &mut self,
+        payload: &[u8],
+        cols: usize,
+        rows: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("check_vt_geometry", now)?;
+        let mut geom = crate::vt_geometry::VtGeometry::new(cols, rows);
+        geom.feed(payload);
+        let text = crate::vt_geometry::summary(&geom);
+        self.log(now, "check_vt_geometry", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-14 planner (read-gated, audited): segment text into
+    /// font-fallback runs against the default chain. Counts
+    /// only; the text never reaches summary or audit.
+    pub fn check_font_runs(&mut self, text: &str, now: i64) -> Result<String, String> {
+        self.planner_gate("check_font_runs", now)?;
+        let chain = crate::font_fallback::default_chain();
+        let report =
+            crate::font_fallback::segment_runs(text, &chain, crate::width::Ambiguous::Narrow);
+        let text = crate::font_fallback::summary(&report);
+        self.log(now, "check_font_runs", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-14 planner (read-gated, audited): parse an asciicast
+    /// v2 text and plan playback (seek index, frames, safety
+    /// audit). Counts only; event data and input never surface.
+    pub fn plan_cast_playback(
+        &mut self,
+        cast_text: &str,
+        speed_x100: u32,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("plan_cast_playback", now)?;
+        let parsed = crate::recording::parse_asciicast(cast_text)
+            .map_err(|e| format!("bad cast: {}", e.chars().take(80).collect::<String>()))?;
+        let policy = crate::cast_playback::PlaybackPolicy {
+            speed_x100,
+            ..Default::default()
+        };
+        let plan = crate::cast_playback::PlaybackPlan::build(&parsed.events, policy);
+        let text = format!(
+            "{}; {} frame(s) at {} fps, {} skipped event(s)",
+            crate::cast_playback::summary(&plan),
+            plan.frames().len(),
+            plan.policy().fps,
+            parsed.skipped_events
+        );
+        self.log(now, "plan_cast_playback", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-15 planner (read-gated, audited): drive keyboard
+    /// copy mode over supplied lines with a key string.
+    /// Counts only; line/yank/search text never surfaces.
+    /// Yanks are redacted inside the planner.
+    pub fn check_copy_mode(
+        &mut self,
+        lines: &[String],
+        keys: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("check_copy_mode", now)?;
+        let mut mode = crate::leap15::copy_mode::CopyMode::new(lines.iter(), 24);
+        mode.set_redact_yanks(true);
+        let outcome = mode.feed_keys(keys);
+        let text = format!(
+            "{}; outcome {:?}",
+            crate::leap15::copy_mode::summary(&mode),
+            outcome
+        );
+        self.log(now, "check_copy_mode", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-15 planner (read-gated, audited): label a number
+    /// of quick-select targets with prefix-free hints.
+    /// Counts only.
+    pub fn plan_hint_labels(
+        &mut self,
+        targets: usize,
+        alphabet: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("plan_hint_labels", now)?;
+        let capped = targets.min(crate::leap15::hints::MAX_TARGETS + 1);
+        let targets: Vec<crate::leap15::hints::HintTarget> = (0..capped)
+            .map(|i| crate::leap15::hints::HintTarget {
+                row: i,
+                col: 0,
+                len: 1,
+                kind: crate::leap15::hints::HintKind::Custom,
+            })
+            .collect();
+        let plan = crate::leap15::hints::plan_hints(&targets, alphabet);
+        let text = crate::leap15::hints::summary(&plan);
+        self.log(now, "plan_hint_labels", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-15 planner (read-gated, audited): run the seeded
+    /// VT parser fuzz-hardening audit. Counts only.
+    pub fn audit_vt_fuzz(&mut self, seed: u64, cases: usize, now: i64) -> Result<String, String> {
+        self.planner_gate("audit_vt_fuzz", now)?;
+        let report = crate::leap15::fuzz_audit::audit(seed, cases.min(10_000));
+        let text = crate::leap15::fuzz_audit::summary(&report);
+        self.log(now, "audit_vt_fuzz", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-15 planner (read-gated, audited): run bytes
+    /// through DECSCUSR/DECRQSS/status-line state. Counts
+    /// only; status text never surfaces.
+    pub fn check_cursor_status(&mut self, payload: &[u8], now: i64) -> Result<String, String> {
+        self.planner_gate("check_cursor_status", now)?;
+        let mut state = crate::leap15::cursor_status::CursorStatus::new();
+        let outcomes = state.feed(payload);
+        let text = format!(
+            "{}; {} outcome(s)",
+            crate::leap15::cursor_status::summary(&state),
+            outcomes.len()
+        );
+        self.log(now, "check_cursor_status", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-16 planner (read-gated, audited): track Win32
+    /// Input Mode (DECSET 9001) toggles and key-event
+    /// records in supplied bytes. Counts only; typed units
+    /// never surface.
+    pub fn check_win32_input(&mut self, payload: &[u8], now: i64) -> Result<String, String> {
+        self.planner_gate("check_win32_input", now)?;
+        let mut mode = crate::leap16::win32_input::Win32Mode::new();
+        let events = mode.feed(payload);
+        let text = format!(
+            "{}; {} event(s) decoded",
+            crate::leap16::win32_input::summary(&mode),
+            events.len()
+        );
+        self.log(now, "check_win32_input", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-16 planner (read-gated, audited): parse an
+    /// OSC 66 text-sizing payload and plan its cell span.
+    /// Counts/shape only; the sized text never surfaces.
+    pub fn plan_text_sizing(&mut self, payload: &str, now: i64) -> Result<String, String> {
+        self.planner_gate("plan_text_sizing", now)?;
+        let mut tally = crate::leap16::text_sizing::SizingTally::new();
+        let sized = tally
+            .feed(payload)
+            .ok_or_else(|| "refused: invalid OSC 66 payload".to_string())?;
+        let base = sized.text.chars().count().min(4096) as u32;
+        let span = crate::leap16::text_sizing::plan_span(&sized.sizing, base)
+            .ok_or_else(|| "refused: span out of range".to_string())?;
+        let text = format!(
+            "{}; span {}x{} capped={}",
+            crate::leap16::text_sizing::summary(&tally),
+            span.cols,
+            span.rows,
+            span.capped
+        );
+        self.log(now, "plan_text_sizing", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-16 planner (read-gated, audited): run bytes
+    /// through in-band-resize / colour-scheme mode tracking
+    /// and decode any resize report they carry. Counts only.
+    pub fn check_resize_notify(&mut self, payload: &[u8], now: i64) -> Result<String, String> {
+        self.planner_gate("check_resize_notify", now)?;
+        let mut modes = crate::leap16::resize_notify::NotifyModes::new();
+        let _ = modes.feed(payload);
+        let coalescer = crate::leap16::resize_notify::ResizeCoalescer::new(
+            crate::leap16::resize_notify::DEFAULT_MIN_INTERVAL_MS,
+        );
+        let report = crate::leap16::resize_notify::decode_resize(payload);
+        let text = format!(
+            "{}; resize-report={}",
+            crate::leap16::resize_notify::summary(&modes, &coalescer),
+            report.is_some()
+        );
+        self.log(now, "check_resize_notify", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1264,7 +1636,25 @@ impl AgentApi {
             info("plan_link_open", "Plan opening a hyperlink/OSC 8 target: verdict and risk codes only (planner, nothing opens)", p.can_read, false, read_reason.clone()),
             info("quantize_color", "Quantize an RGB colour to mono/ansi16/xterm256/truecolor (planner)", p.can_read, false, read_reason.clone()),
             info("check_ime_preedit", "Validate an IME preedit snapshot, counts only (planner, no input sent)", p.can_read, false, read_reason.clone()),
-            info("estimate_scrollback_index", "Estimate scrollback trigram-index cost for a line count (planner, no scrollback read)", p.can_read, false, read_reason),
+            info("estimate_scrollback_index", "Estimate scrollback trigram-index cost for a line count (planner, no scrollback read)", p.can_read, false, read_reason.clone()),
+            info("check_vt_stream", "Reassemble/classify a VT byte stream in chunks, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("scan_redaction", "Scan text for secrets, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_history_file", "Parse shell history file content, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_tmux_control", "Track tmux control-mode lines, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("estimate_damage", "Estimate render-damage frame plan for dirty cells (planner)", p.can_read, false, read_reason.clone()),
+            info("check_bidi_text", "Analyse text for bidi-override/confusable hazards, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("plan_sgr_transition", "Plan shortest SGR transition between two states, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("estimate_scrollback_archive", "Estimate compressed scrollback archive size for a line count (planner, no scrollback read)", p.can_read, false, read_reason.clone()),
+            info("check_vt_geometry", "Run bytes through VT margin/origin/DECSCL geometry state, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_font_runs", "Segment text into font-fallback runs, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("plan_cast_playback", "Parse asciicast v2 and plan playback/seek/frames, counts only (planner, nothing replayed)", p.can_read, false, read_reason.clone()),
+            info("check_copy_mode", "Drive keyboard copy mode over supplied lines, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("plan_hint_labels", "Label quick-select targets with prefix-free hints, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("audit_vt_fuzz", "Run seeded VT parser fuzz-hardening audit, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_cursor_status", "Run DECSCUSR/DECRQSS/status-line state over bytes, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_win32_input", "Track Win32 Input Mode (9001) records over bytes, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("plan_text_sizing", "Parse OSC 66 text-sizing payload and plan span, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_resize_notify", "Track in-band resize / colour-scheme modes over bytes, counts only (planner)", p.can_read, false, read_reason),
             // requires_confirmation is only meaningful on an
             // allowed verb; a denied verb reports false.
             info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
@@ -2264,6 +2654,236 @@ mod tests {
             "quantize_color",
             "check_ime_preedit",
             "estimate_scrollback_index",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap12_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_500;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let stream = api
+            .check_vt_stream(b"hi\x1b]52;c;c2VjcmV0\x07", now)
+            .unwrap();
+        assert!(stream.contains("1 sensitive"), "{stream}");
+        assert!(!stream.contains("c2VjcmV0"), "{stream}");
+        let scan = api.scan_redaction("API_KEY=supersecretvalue", now).unwrap();
+        assert!(scan.contains("1 secret(s)"), "{scan}");
+        assert!(!scan.contains("supersecretvalue"), "{scan}");
+        let hist = api
+            .check_history_file(
+                "#1700000000\nls\nexport TOKEN=supersecretvalue\n",
+                "auto",
+                now,
+            )
+            .unwrap();
+        assert!(hist.contains("2 entr(ies)"), "{hist}");
+        assert!(!hist.contains("supersecretvalue"), "{hist}");
+        assert!(api.check_history_file("ls", "bogus", now).is_err());
+        let tmux = api
+            .check_tmux_control(
+                "%session-changed $0 main\n%window-add @1\n%output %1 hello\n",
+                now,
+            )
+            .unwrap();
+        assert!(tmux.contains("1 window(s)"), "{tmux}");
+        assert!(!tmux.contains("hello"), "{tmux}");
+        let damage = api.estimate_damage(80, 24, 10, now).unwrap();
+        assert!(damage.contains("damage estimate:"), "{damage}");
+        for entry in api.audit() {
+            assert!(
+                !entry.detail.contains("supersecretvalue"),
+                "{}",
+                entry.detail
+            );
+            assert!(!entry.detail.contains("c2VjcmV0"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.check_vt_stream(b"x", now).is_err());
+        assert!(denied.scan_redaction("x", now).is_err());
+        assert!(denied.check_history_file("ls", "auto", now).is_err());
+        assert!(denied.check_tmux_control("%exit", now).is_err());
+        assert!(denied.estimate_damage(80, 24, 1, now).is_err());
+        let actions = api.actions();
+        for name in [
+            "check_vt_stream",
+            "scan_redaction",
+            "check_history_file",
+            "check_tmux_control",
+            "estimate_damage",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap13_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_600;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let bidi = api.check_bidi_text("report\u{202E}fdp.exe", now).unwrap();
+        assert!(bidi.contains("1 override(s)"), "{bidi}");
+        assert!(!bidi.contains("report"), "{bidi}");
+        let sgr = api
+            .plan_sgr_transition("1;2;31", "2;31", "truecolor", now)
+            .unwrap();
+        assert!(sgr.contains("Incremental"), "{sgr}");
+        assert!(api
+            .plan_sgr_transition("38;5", "1", "truecolor", now)
+            .is_err());
+        assert!(api.plan_sgr_transition("1", "2", "bogus", now).is_err());
+        let archive = api.estimate_scrollback_archive(100_000, 80, now).unwrap();
+        assert!(archive.contains("100000 line(s)"), "{archive}");
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.check_bidi_text("x", now).is_err());
+        assert!(denied.plan_sgr_transition("1", "2", "ansi16", now).is_err());
+        assert!(denied.estimate_scrollback_archive(10, 10, now).is_err());
+        let actions = api.actions();
+        for name in [
+            "check_bidi_text",
+            "plan_sgr_transition",
+            "estimate_scrollback_archive",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap14_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_700;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let geom = api
+            .check_vt_geometry(b"\x1b[5;20r\x1b[?6hsecret-text", 80, 24, now)
+            .unwrap();
+        assert!(geom.contains("origin=true"), "{geom}");
+        assert!(!geom.contains("secret"), "{geom}");
+        let runs = api
+            .check_font_runs("hello \u{4f60}\u{597d} secret", now)
+            .unwrap();
+        assert!(runs.contains("font runs:"), "{runs}");
+        assert!(!runs.contains("secret"), "{runs}");
+        let cast = "{\"version\":2,\"width\":80,\"height\":24}\n[0.0,\"o\",\"hi secret\"]\n[1.0,\"i\",\"hunter2\"]\n";
+        let playback = api.plan_cast_playback(cast, 200, now).unwrap();
+        assert!(playback.contains("cast playback:"), "{playback}");
+        assert!(
+            !playback.contains("secret") && !playback.contains("hunter2"),
+            "{playback}"
+        );
+        assert!(api.plan_cast_playback("not a cast", 100, now).is_err());
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("secret"), "{}", entry.detail);
+            assert!(!entry.detail.contains("hunter2"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.check_vt_geometry(b"x", 80, 24, now).is_err());
+        assert!(denied.check_font_runs("x", now).is_err());
+        assert!(denied.plan_cast_playback(cast, 100, now).is_err());
+        let actions = api.actions();
+        for name in ["check_vt_geometry", "check_font_runs", "plan_cast_playback"] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap15_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_800;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let lines = vec![
+            "export API_KEY=sk-live-0123456789abcdef0123456789".to_string(),
+            "ordinary secret line".to_string(),
+        ];
+        let copy = api.check_copy_mode(&lines, "ggVy", now).unwrap();
+        assert!(copy.contains("copy-mode:"), "{copy}");
+        assert!(
+            !copy.contains("secret") && !copy.contains("sk-live"),
+            "{copy}"
+        );
+        let hints = api.plan_hint_labels(30, "", now).unwrap();
+        assert!(hints.contains("30 labelled"), "{hints}");
+        let fuzz = api.audit_vt_fuzz(42, 200, now).unwrap();
+        assert!(fuzz.contains("0 violation(s)"), "{fuzz}");
+        let cursor = api
+            .check_cursor_status(b"\x1b[5 q\x1b[2$}\x1b[1$~secret-status", now)
+            .unwrap();
+        assert!(cursor.contains("bar blinking"), "{cursor}");
+        assert!(!cursor.contains("secret"), "{cursor}");
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("secret"), "{}", entry.detail);
+            assert!(!entry.detail.contains("sk-live"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.check_copy_mode(&lines, "gg", now).is_err());
+        assert!(denied.plan_hint_labels(3, "", now).is_err());
+        assert!(denied.audit_vt_fuzz(1, 10, now).is_err());
+        assert!(denied.check_cursor_status(b"x", now).is_err());
+        let actions = api.actions();
+        for name in [
+            "check_copy_mode",
+            "plan_hint_labels",
+            "audit_vt_fuzz",
+            "check_cursor_status",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap16_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_900;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let win32 = api
+            .check_win32_input(b"\x1b[?9001h\x1b[65;30;115;1;0;1_", now)
+            .unwrap();
+        assert!(win32.contains("win32-input:"), "{win32}");
+        assert!(win32.contains("enabled=true"), "{win32}");
+        let sizing = api.plan_text_sizing("66;s=2;secret-title", now).unwrap();
+        assert!(sizing.contains("text-sizing:"), "{sizing}");
+        assert!(!sizing.contains("secret"), "{sizing}");
+        assert!(api.plan_text_sizing("66;s=99;nope", now).is_err());
+        let resize = api.check_resize_notify(b"\x1b[?2048;2031h", now).unwrap();
+        assert!(resize.contains("inband=true"), "{resize}");
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("secret"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.check_win32_input(b"x", now).is_err());
+        assert!(denied.plan_text_sizing("66;;x", now).is_err());
+        assert!(denied.check_resize_notify(b"x", now).is_err());
+        let actions = api.actions();
+        for name in [
+            "check_win32_input",
+            "plan_text_sizing",
+            "check_resize_notify",
         ] {
             assert!(
                 actions.iter().any(|a| a.name == name && a.allowed),

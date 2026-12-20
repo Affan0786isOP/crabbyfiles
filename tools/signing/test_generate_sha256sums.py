@@ -10,6 +10,8 @@ cross-checks the generated file with verify-release.sh, the
 verifier users/CI already run, when sh is available.
 """
 import hashlib
+import socket
+import stat
 import os
 import pathlib
 import subprocess
@@ -219,6 +221,111 @@ class GenerateSha256SumsTests(unittest.TestCase):
             proc = self.run_gen("--dir", str(self.dir), "--check")
             self.assertEqual(proc.returncode, 1, proc.stderr)
             self.assertIn("not a regular file", proc.stderr)
+
+
+    def test_dir_refuses_nonregular_zero_and_control_entries(self):
+        # A fifo/subdir in --dir used to be silently skipped, so
+        # the sums verified a different set than the dir held.
+        sub = self.dir / "stage"
+        sub.mkdir()
+        proc = self.run_gen("--dir", str(self.dir))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("stage", proc.stderr)
+        self.assertIn("directory", proc.stderr)
+        sub.rmdir()
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.dir / ".hidden.fifo")
+            proc = self.run_gen("--dir", str(self.dir))
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn(".hidden.fifo", proc.stderr)
+            (self.dir / ".hidden.fifo").unlink()
+        sock = socket.socket(socket.AF_UNIX)
+        try:
+            sock.bind(str(self.dir / "agent.sock"))
+            proc = self.run_gen("--dir", str(self.dir))
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("agent.sock", proc.stderr)
+        finally:
+            sock.close()
+            (self.dir / "agent.sock").unlink(missing_ok=True)
+        empty = self.dir / "empty.zip"
+        empty.write_bytes(b"")
+        proc = self.run_gen("--dir", str(self.dir))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("zero bytes", proc.stderr)
+        empty.unlink()
+        ctrl = self.dir / "bad\x01name.zip"
+        ctrl.write_bytes(b"PK")
+        proc = self.run_gen("--dir", str(self.dir))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("control", proc.stderr)
+        self.assertFalse(self.sums.exists())
+
+    def test_casefolded_duplicate_names_refused(self):
+        other = pathlib.Path(self.tmp.name) / "other"
+        other.mkdir()
+        dupe = other / self.zip.name.upper()
+        dupe.write_bytes(b"PK dupe")
+        out = pathlib.Path(self.tmp.name) / "out.txt"
+        proc = self.run_gen("--out", str(out), str(self.zip),
+                            str(dupe))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("more than case", proc.stderr)
+        # Same inside one --dir.
+        twin = self.dir / self.zip.name.upper()
+        twin.write_bytes(b"PK twin")
+        proc = self.run_gen("--dir", str(self.dir))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+
+    def test_check_refuses_symlinked_sums_and_mode_0644(self):
+        self.assertEqual(self.run_gen("--dir", str(self.dir))
+                         .returncode, 0)
+        self.assertEqual(stat.S_IMODE(self.sums.stat().st_mode), 0o644)
+        real = pathlib.Path(self.tmp.name) / "real-sums.txt"
+        self.sums.rename(real)
+        self.sums.symlink_to(real)
+        proc = self.run_gen("--dir", str(self.dir), "--check")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("symlink", proc.stderr)
+
+    def test_mkdir_failure_is_clean_rc2(self):
+        blocker = pathlib.Path(self.tmp.name) / "blocker"
+        blocker.write_text("file, not a dir")
+        proc = self.run_gen(
+            "--out", str(blocker / "sub" / "SHA256SUMS.txt"),
+            str(self.zip))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+
+    def test_empty_dir_out_and_symlink_loop_refused(self):
+        # --dir "" hashed the cwd and wrote sums there; --out ""
+        # silently used the default. Both refuse rc2 now.
+        for args in (("--dir", ""), ("--out", "", str(self.zip))):
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), *args],
+                cwd=self.dir, text=True, capture_output=True,
+                timeout=30)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("must not be empty", proc.stderr)
+        self.assertFalse(self.sums.exists())
+        # Symlink loop: Path.resolve() RuntimeError tracebacked.
+        loop = pathlib.Path(self.tmp.name) / "loop.zip"
+        loop.symlink_to(loop)
+        proc = self.run_gen("--out",
+                            str(pathlib.Path(self.tmp.name) / "s.txt"),
+                            str(loop))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+
+    def test_glob_shaped_asset_name_refused(self):
+        glob = self.dir / "*.zip"
+        glob.write_bytes(b"PK glob")
+        proc = self.run_gen("--dir", str(self.dir))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("charset", proc.stderr)
+        self.assertFalse(self.sums.exists())
 
 
 if __name__ == "__main__":

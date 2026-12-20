@@ -1,11 +1,13 @@
 //! Library: recursive folder scan, in-memory catalog, search/filter,
 //! and album/artist grouping. Scanning is synchronous in P1 (callers
-//! can run it on a worker thread); it never follows symlinks found
-//! inside a scanned tree (files or directories — counted in
-//! [`ScanReport::skipped_symlinks`], so a planted link cannot pull
-//! files from outside the roots the user chose; an explicitly
-//! named root itself may be a symlink), caps depth, entries
-//! scanned, and files collected, and reports per-entry errors as
+//! can run it on a worker thread); by default it never follows
+//! symlinks found inside a scanned tree (files or directories —
+//! counted in [`ScanReport::skipped_symlinks`], so a planted link
+//! cannot pull files from outside the roots the user chose; an
+//! explicitly named root itself may be a symlink). With
+//! `follow_symlinks` on (user setting) links are followed with a
+//! canonical-directory cycle guard. Depth, entries scanned, and
+//! files collected are capped; per-entry errors are reported as
 //! counts instead of failing the whole scan.
 
 use std::collections::{BTreeMap, HashSet};
@@ -22,6 +24,9 @@ pub struct ScanOptions {
     pub probe_tags: bool,
     pub attach_subtitles: bool,
     pub include_hidden: bool,
+    /// Follow symlinks inside the tree (default off; cycle-
+    /// guarded by canonical directory identity).
+    pub follow_symlinks: bool,
     /// Hard cap on files collected in one scan, so pointing the
     /// scanner (or an agent) at a huge tree cannot run unbounded.
     pub max_files: usize,
@@ -34,6 +39,7 @@ impl Default for ScanOptions {
             probe_tags: true,
             attach_subtitles: true,
             include_hidden: false,
+            follow_symlinks: false,
             max_files: 100_000,
         }
     }
@@ -132,6 +138,7 @@ impl Library {
             .collect();
         let mut found: Vec<PathBuf> = Vec::new();
         let mut entries_scanned = 0usize;
+        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
         for root in roots {
             collect_media(
                 root,
@@ -140,6 +147,7 @@ impl Library {
                 &mut found,
                 &mut report,
                 &mut entries_scanned,
+                &mut visited_dirs,
             );
         }
         // Deterministic catalog order regardless of filesystem order.
@@ -203,7 +211,17 @@ impl Library {
     }
 
     pub fn search<'a>(&'a self, query: &Query) -> Vec<&'a Track> {
-        let mut out: Vec<&Track> = self.tracks.iter().filter(|t| query.matches(t)).collect();
+        // Lowercase the query tokens once, not once per track.
+        let tokens: Vec<String> = query
+            .text
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        let mut out: Vec<&Track> = self
+            .tracks
+            .iter()
+            .filter(|t| query.matches_tokens(t, &tokens))
+            .collect();
         query.sort.apply(&mut out);
         out
     }
@@ -216,7 +234,17 @@ fn collect_media(
     found: &mut Vec<PathBuf>,
     report: &mut ScanReport,
     entries_scanned: &mut usize,
+    visited_dirs: &mut HashSet<PathBuf>,
 ) {
+    // Cycle guard when following symlinks: each canonical
+    // directory is walked once per scan.
+    if options.follow_symlinks {
+        if let Ok(canon) = std::fs::canonicalize(dir) {
+            if !visited_dirs.insert(canon) {
+                return;
+            }
+        }
+    }
     if depth > options.max_depth {
         return;
     }
@@ -270,11 +298,19 @@ fn collect_media(
                 continue;
             }
         };
-        if file_type.is_symlink() {
+        if file_type.is_symlink() && !options.follow_symlinks {
             report.skipped_symlinks += 1;
-        } else if file_type.is_dir() {
-            collect_media(&path, depth + 1, options, found, report, entries_scanned);
-        } else if file_type.is_file() {
+        } else if path.is_dir() {
+            collect_media(
+                &path,
+                depth + 1,
+                options,
+                found,
+                report,
+                entries_scanned,
+                visited_dirs,
+            );
+        } else if path.is_file() {
             if classify_path(&path).is_some() {
                 found.push(path);
             } else {
@@ -325,34 +361,39 @@ pub enum SortOrder {
 
 impl SortOrder {
     fn apply(self, tracks: &mut [&Track]) {
+        // Cached keys: lowercasing inside the comparator
+        // allocated several strings per comparison, so sorting
+        // a large catalog was O(n log n) allocations.
         let ci = |s: &str| s.to_ascii_lowercase();
         match self {
-            SortOrder::Title => tracks.sort_by(|a, b| {
-                ci(&a.title)
-                    .cmp(&ci(&b.title))
-                    .then(ci(&a.artist).cmp(&ci(&b.artist)))
+            SortOrder::Title => tracks.sort_by_cached_key(|t| (ci(&t.title), ci(&t.artist))),
+            SortOrder::Artist => tracks.sort_by_cached_key(|t| {
+                (
+                    ci(t.display_artist()),
+                    ci(&t.album),
+                    t.track_no,
+                    ci(&t.title),
+                )
             }),
-            SortOrder::Artist => tracks.sort_by(|a, b| {
-                ci(a.display_artist())
-                    .cmp(&ci(b.display_artist()))
-                    .then(ci(&a.album).cmp(&ci(&b.album)))
-                    .then(a.track_no.cmp(&b.track_no))
-                    .then(ci(&a.title).cmp(&ci(&b.title)))
+            SortOrder::Album => {
+                tracks.sort_by_cached_key(|t| (ci(t.display_album()), t.track_no, ci(&t.title)))
+            }
+            SortOrder::Duration => tracks.sort_by_cached_key(|t| {
+                // Unknown durations sort last; order-preserving
+                // bit transform for the f64 key (NaN treated as
+                // unknown rather than sorting first).
+                let d = t
+                    .duration_secs
+                    .filter(|d| d.is_finite())
+                    .unwrap_or(f64::INFINITY);
+                let bits = d.to_bits();
+                if bits >> 63 != 0 {
+                    !bits
+                } else {
+                    bits | (1 << 63)
+                }
             }),
-            SortOrder::Album => tracks.sort_by(|a, b| {
-                ci(a.display_album())
-                    .cmp(&ci(b.display_album()))
-                    .then(a.track_no.cmp(&b.track_no))
-                    .then(ci(&a.title).cmp(&ci(&b.title)))
-            }),
-            SortOrder::Duration => tracks.sort_by(|a, b| {
-                // Unknown durations sort last.
-                let key = |t: &Track| t.duration_secs.unwrap_or(f64::INFINITY);
-                key(a)
-                    .partial_cmp(&key(b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }),
-            SortOrder::RecentlyAdded => tracks.sort_by(|a, b| b.id.cmp(&a.id)),
+            SortOrder::RecentlyAdded => tracks.sort_by_cached_key(|t| std::cmp::Reverse(t.id)),
         }
     }
 }
@@ -377,6 +418,15 @@ impl Query {
     }
 
     pub fn matches(&self, track: &Track) -> bool {
+        let tokens: Vec<String> = self
+            .text
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        self.matches_tokens(track, &tokens)
+    }
+
+    fn matches_tokens(&self, track: &Track, tokens: &[String]) -> bool {
         if let Some(kind) = self.kind {
             if track.kind != kind {
                 return false;
@@ -392,6 +442,9 @@ impl Query {
                 return false;
             }
         }
+        if tokens.is_empty() {
+            return true;
+        }
         let haystack = format!(
             "{} {} {} {} {}",
             track.title,
@@ -401,9 +454,7 @@ impl Query {
             track.path.display()
         )
         .to_ascii_lowercase();
-        self.text
-            .split_whitespace()
-            .all(|token| haystack.contains(&token.to_ascii_lowercase()))
+        tokens.iter().all(|token| haystack.contains(token.as_str()))
     }
 }
 
@@ -511,6 +562,38 @@ mod tests {
         assert_eq!(song.album, "Kind of Blue");
         assert_eq!(song.duration_secs, Some(187.0));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_follow_symlinks_opt_in_with_cycle_guard() {
+        let dir = temp_dir("followlinks");
+        let outside = temp_dir("followoutside");
+        fs::write(outside.join("secret.mp3"), b"x").unwrap();
+        fs::write(dir.join("real.mp3"), b"x").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.mp3"), dir.join("link.mp3")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("linkdir")).unwrap();
+        // Cycle: link back to the scan root itself.
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+        let mut lib = Library::new();
+        let report = lib.scan(
+            &[dir.clone()],
+            &ScanOptions {
+                follow_symlinks: true,
+                ..ScanOptions::default()
+            },
+        );
+        assert_eq!(report.skipped_symlinks, 0);
+        // real.mp3 + link.mp3 + linkdir/secret.mp3; the
+        // loop does not re-walk the root.
+        assert_eq!(
+            lib.len(),
+            3,
+            "{:?}",
+            lib.tracks().iter().map(|t| &t.path).collect::<Vec<_>>()
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[cfg(unix)]

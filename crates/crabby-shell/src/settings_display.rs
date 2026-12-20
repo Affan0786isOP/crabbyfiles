@@ -1421,8 +1421,10 @@ pub struct BackendCapabilities {
 
 /// What each platform backend can really do today. Mode setting
 /// runs through the executor below (xrandr/wlr-randr,
-/// ChangeDisplaySettingsEx, displayplacer bridge); Night Light/HDR
-/// have no stock command anywhere and stay honestly refused.
+/// ChangeDisplaySettingsEx, displayplacer bridge); Linux night
+/// light runs through GNOME's gsettings color schema; HDR and
+/// Windows/macOS night light have no stock command and stay
+/// honestly refused.
 pub fn backend_capabilities(platform: Platform) -> BackendCapabilities {
     match platform {
         Platform::Linux => BackendCapabilities {
@@ -1432,9 +1434,7 @@ pub fn backend_capabilities(platform: Platform) -> BackendCapabilities {
             apply_scale_orientation: Support::NotImplemented(
                 "pending compositor output-management protocol support",
             ),
-            night_light: Support::NotImplemented(
-                "pending compositor gamma/CTM support; preference is stored",
-            ),
+            night_light: Support::Supported,
             hdr: Support::NotImplemented(
                 "pending compositor HDR signalling support; preference is stored",
             ),
@@ -2011,6 +2011,7 @@ pub const DISPLAY_BACKEND_PROGRAMS: &[&str] = &[
     "reg",
     "displayplacer",
     "brightness",
+    "gsettings",
 ];
 
 type Runner<'a> = &'a dyn crate::settings_backends::CommandRunner;
@@ -2579,24 +2580,106 @@ pub fn apply_display_brightness_with(
     }
 }
 
-/// Night light / HDR: no documented stock command on Windows or
-/// macOS, compositor-owned on Linux. Refuse with the reason.
+/// GNOME night-light gsettings legs (schema
+/// org.gnome.settings-daemon.plugins.color): temperature is
+/// clamped to the schema range 1700..=4700 K, schedule maps to
+/// schedule-automatic / schedule-from / schedule-to (hours).
+/// Returns (key, value) pairs in apply order, enabled last.
+pub fn night_light_gsettings(night_light: &NightLight) -> Vec<(&'static str, String)> {
+    let temp = night_light.temperature_k.clamp(1700, 4700);
+    let mut legs = vec![("night-light-temperature", format!("uint32 {temp}"))];
+    match night_light.schedule {
+        NightLightSchedule::Manual => {
+            legs.push(("night-light-schedule-automatic", "false".into()));
+        }
+        NightLightSchedule::SunsetToSunrise => {
+            legs.push(("night-light-schedule-automatic", "true".into()));
+        }
+        NightLightSchedule::Custom { start, end } => {
+            legs.push(("night-light-schedule-automatic", "false".into()));
+            legs.push((
+                "night-light-schedule-from",
+                format!("{:.4}", f64::from(start.min(1439)) / 60.0),
+            ));
+            legs.push((
+                "night-light-schedule-to",
+                format!("{:.4}", f64::from(end.min(1439)) / 60.0),
+            ));
+        }
+    }
+    legs.push((
+        "night-light-enabled",
+        if night_light.enabled { "true" } else { "false" }.into(),
+    ));
+    legs
+}
+
+/// Night light: real on Linux via GNOME gsettings (the same
+/// host-leg pattern as fractional scaling); no documented stock
+/// command on Windows/macOS, refused with the reason there.
 pub fn apply_night_light_with(
-    _runner: Runner<'_>,
+    runner: Runner<'_>,
     platform: Platform,
-    _night_light: &NightLight,
+    night_light: &NightLight,
 ) -> ExecOutcome {
-    let reason = match platform {
+    match platform {
         Platform::Linux => {
-            "night light belongs to the compositor gamma/CTM path; preference stored"
+            let mut attempted = Vec::new();
+            let mut failures = Vec::new();
+            for (key, value) in night_light_gsettings(night_light) {
+                match run_argv(
+                    runner,
+                    &mut attempted,
+                    &[
+                        "gsettings",
+                        "set",
+                        "org.gnome.settings-daemon.plugins.color",
+                        key,
+                        &value,
+                    ],
+                ) {
+                    Ok(out) if out.success => {}
+                    Ok(out) => failures.push(format!("{key}: {}", last_line(&out.stderr))),
+                    Err(e) => failures.push(format!("{key}: {e}")),
+                }
+            }
+            if failures.is_empty() {
+                ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!(
+                        "Night light {} via GNOME gsettings ({} K)",
+                        if night_light.enabled { "on" } else { "off" },
+                        night_light.temperature_k.clamp(1700, 4700)
+                    ),
+                    attempted,
+                )
+            } else {
+                ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!(
+                        "Night light partially applied; failed legs: {}",
+                        failures.join("; ")
+                    ),
+                    attempted,
+                )
+            }
         }
-        Platform::Windows => {
-            "Windows Night Light has no documented stock command; preference stored"
-        }
-        Platform::MacOs => "macOS Night Shift has no stock command; preference stored",
-        Platform::Other => "no display backend for this platform",
-    };
-    ExecOutcome::new(ExecStatus::Refused, reason.into(), Vec::new())
+        Platform::Windows => ExecOutcome::new(
+            ExecStatus::Refused,
+            "Windows Night Light has no documented stock command; preference stored".into(),
+            Vec::new(),
+        ),
+        Platform::MacOs => ExecOutcome::new(
+            ExecStatus::Refused,
+            "macOS Night Shift has no stock command; preference stored".into(),
+            Vec::new(),
+        ),
+        Platform::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no display backend for this platform".into(),
+            Vec::new(),
+        ),
+    }
 }
 
 /// Apply the primary monitor's mode (+ scale/brightness legs).
@@ -2648,8 +2731,9 @@ pub fn apply_display_with(
 // ---------------------------------------------------------------------
 // Host executor round 2: Display settings remainder -> host
 // ---------------------------------------------------------------------
-// Mode/scale/brightness already have executors and night light is
-// honestly refused there; none are double-applied here. This
+// Mode/scale/brightness already have executors; night light's
+// Linux gsettings legs run here (its standalone executor is the
+// same legs). This
 // covers orientation, arrangement, fractional scaling, display
 // sleep/lock, and names the HDR/VRR/color legs that have no stock
 // writer. Linux: xrandr rotate/same-as/right-of with validated
@@ -2777,6 +2861,15 @@ pub fn apply_display_extras_host_with(
                 "lock-enabled",
                 s.lock_on_sleep,
             );
+            for (key, value) in night_light_gsettings(&s.night_light) {
+                a.gsettings(
+                    runner,
+                    &format!("night light {key}"),
+                    "org.gnome.settings-daemon.plugins.color",
+                    key,
+                    &value,
+                );
+            }
         }
         OsKind::Windows => {
             let minutes = u32::from(s.sleep_after_minutes).to_string();
@@ -2840,8 +2933,10 @@ pub fn apply_display_extras_host_with(
         );
         a.leg_refused("color space, ICC profile, gamma and temperature",
             "ICC assignment belongs to colord/ColorSync profile stores; not writing profile blobs from Settings");
-        a.leg_refused("night light",
-            "already honestly refused by apply_night_light_with (compositor gamma path); not double-applied");
+        if os != OsKind::Linux {
+            a.leg_refused("night light",
+                "no documented stock command on this OS; preference stored");
+        }
     }
     a.finish("Display extras")
 }
@@ -3204,8 +3299,10 @@ mod tests {
         let linux = backend_capabilities(Platform::Linux);
         assert!(matches!(linux.enumerate_monitors, Support::ReadOnly(_)));
         assert!(matches!(linux.apply_mode, Support::Supported));
-        // Night light/HDR stay refused everywhere (no stock command).
-        assert!(matches!(linux.night_light, Support::NotImplemented(_)));
+        // Linux night light is real (GNOME gsettings); HDR and
+        // Windows night light stay refused (no stock command).
+        assert!(matches!(linux.night_light, Support::Supported));
+        assert!(matches!(linux.hdr, Support::NotImplemented(_)));
         assert!(matches!(win.night_light, Support::NotImplemented(_)));
     }
 
@@ -3463,12 +3560,44 @@ mod exec_tests {
         );
         let runner = MockRunner::new().on(&["brightness", "0.70"], CommandOutput::ok(""));
         assert!(apply_display_brightness_with(&runner, Platform::MacOs, 70).applied());
-        for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
+        for platform in [Platform::Windows, Platform::MacOs] {
             assert_eq!(
                 apply_night_light_with(&MockRunner::new(), platform, &NightLight::default()).status,
                 ExecStatus::Refused
             );
         }
+        // Linux night light is real: GNOME gsettings legs, with
+        // temperature clamped to the schema range.
+        let nl = NightLight {
+            enabled: true,
+            temperature_k: 6500,
+            schedule: NightLightSchedule::Custom {
+                start: 20 * 60 + 30,
+                end: 6 * 60,
+            },
+        };
+        let legs = night_light_gsettings(&nl);
+        assert_eq!(legs[0].1, "uint32 4700");
+        assert!(legs.iter().any(|(k, v)| *k == "night-light-schedule-from" && v == "20.5000"));
+        assert_eq!(legs.last().unwrap().0, "night-light-enabled");
+        let mut runner = MockRunner::new();
+        for (key, value) in &legs {
+            runner = runner.on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.settings-daemon.plugins.color",
+                    key,
+                    value,
+                ],
+                CommandOutput::ok(""),
+            );
+        }
+        let out = apply_night_light_with(&runner, Platform::Linux, &nl);
+        assert!(out.applied(), "{}", out.message);
+        // No gsettings: failed legs named, never claimed applied.
+        let out = apply_night_light_with(&MockRunner::new(), Platform::Linux, &nl);
+        assert_eq!(out.status, ExecStatus::Failed);
         assert_eq!(
             apply_display_scale_with(&MockRunner::new(), Platform::Linux, Scale::new(125)).status,
             ExecStatus::Refused

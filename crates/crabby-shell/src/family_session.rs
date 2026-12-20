@@ -34,6 +34,20 @@
 //!   with the next successful tick, so a blocked transition
 //!   during an outage is not silently swallowed.
 //!
+//! App identity: a watcher may carry the exact app being
+//! launched/foregrounded ([`FamilySessionWatcher::new_with_app`]
+//! / [`FamilySessionWatcher::set_app`]; the session-services
+//! tick refreshes it each tick from the foreground-app feed
+//! seam, [`crate::foreground_app`]). Ticks then consult
+//! the allowed-apps list via `family_launch_decision_now` and
+//! surface the full [`FamilyLaunchDecision`] in
+//! [`SessionTick::launch_decision`]; the legacy `decision`
+//! field is its lossy mapping (app refusal reads as
+//! `CategoryBlocked(app)`, corrupt state as `Bedtime`), so
+//! existing event consumers keep working. With no app
+//! identity configured, `launch_decision` is `None` — the
+//! allowlist was not consulted and no pass is fabricated.
+//!
 //! Honest limits: this is a model, not a session observer.
 //! Nothing here watches a live login session, proves the child
 //! is the one at the keyboard, notices idle/lock/switch-user,
@@ -45,9 +59,11 @@
 
 use std::io;
 
-use crate::family_usage::{family_decision_now, record_usage};
+use crate::family_usage::{
+    family_decision_now, family_launch_decision_now, legacy_decision, record_usage,
+};
 use crate::settings_applet_backends::BackendRoots;
-use crate::settings_applet_consumers::FamilyDecision;
+use crate::settings_applet_consumers::{FamilyDecision, FamilyLaunchDecision};
 
 /// Remaining-minutes thresholds that raise a one-shot
 /// [`SessionEvent::Warning`], highest first. A warning re-arms
@@ -81,7 +97,13 @@ pub enum SessionEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionTick {
     /// Decision after any minutes recorded by this tick.
+    /// Legacy enum: when an app identity is configured this
+    /// is the lossy mapping of `launch_decision`.
     pub decision: FamilyDecision,
+    /// Full launch decision for the configured app identity,
+    /// or `None` when no app identity is configured (the
+    /// allowed-apps list was not consulted this tick).
+    pub launch_decision: Option<FamilyLaunchDecision>,
     /// Whole minutes this tick wrote to the usage state.
     pub recorded_mins: u32,
     /// Events raised by this tick (plus any queued during an
@@ -123,6 +145,11 @@ fn is_blocked(decision: &FamilyDecision) -> bool {
 pub struct FamilySessionWatcher {
     child: String,
     category: Option<String>,
+    /// Exact app identity being launched/foregrounded, when
+    /// the caller knows it; `None` = identity unknown, so no
+    /// allowed-apps check is claimed.
+    app: Option<String>,
+    last_launch_decision: Option<FamilyLaunchDecision>,
     last_tick_secs: Option<i64>,
     accrued_unrecorded_secs: u64,
     last_decision: Option<FamilyDecision>,
@@ -136,9 +163,18 @@ impl FamilySessionWatcher {
     /// No time is counted until the first tick seeds the
     /// baseline.
     pub fn new(child: &str, category: Option<&str>) -> Self {
+        Self::new_with_app(child, category, None)
+    }
+
+    /// A watcher for `child` launching exactly `app` (checked
+    /// against the profile's allowed-apps list each tick), or
+    /// `None` when the app identity is genuinely unknown.
+    pub fn new_with_app(child: &str, category: Option<&str>, app: Option<&str>) -> Self {
         Self {
             child: child.to_string(),
             category: category.map(str::to_string),
+            app: app.map(str::to_string),
+            last_launch_decision: None,
             last_tick_secs: None,
             accrued_unrecorded_secs: 0,
             last_decision: None,
@@ -153,6 +189,63 @@ impl FamilySessionWatcher {
 
     pub fn category(&self) -> Option<&str> {
         self.category.as_deref()
+    }
+
+    /// The configured app identity, if any.
+    pub fn app(&self) -> Option<&str> {
+        self.app.as_deref()
+    }
+
+    /// Switch the app identity being checked (foreground app
+    /// changed). Decision history is kept, so a switch from
+    /// an allowed to a refused app raises the blocked
+    /// transition on the next tick; `None` clears the
+    /// identity and stops claiming an allowed-apps check.
+    pub fn set_app(&mut self, app: Option<&str>) {
+        self.app = app.map(str::to_string);
+        if self.app.is_none() {
+            self.last_launch_decision = None;
+        }
+    }
+
+    /// Most recently computed launch decision, when an app
+    /// identity is configured and a tick ran.
+    pub fn last_launch_decision(&self) -> Option<&FamilyLaunchDecision> {
+        self.last_launch_decision.as_ref()
+    }
+
+    /// Compute the current decision(s) for `date`/`hour`:
+    /// with an app identity, the launch decision (allowlist
+    /// consulted) plus its legacy mapping; without one, the
+    /// legacy session decision and no launch decision.
+    fn decide(
+        &mut self,
+        roots: &BackendRoots,
+        date: &str,
+        hour: u8,
+    ) -> (FamilyDecision, Option<FamilyLaunchDecision>) {
+        match &self.app {
+            Some(app) => {
+                let launch = family_launch_decision_now(
+                    roots,
+                    &self.child,
+                    hour,
+                    date,
+                    self.category(),
+                    app,
+                );
+                let legacy = legacy_decision(&launch);
+                self.last_launch_decision = Some(launch.clone());
+                (legacy, Some(launch))
+            }
+            None => {
+                self.last_launch_decision = None;
+                (
+                    family_decision_now(roots, &self.child, hour, date, self.category()),
+                    None,
+                )
+            }
+        }
     }
 
     /// Seconds accrued but not yet recorded as whole minutes
@@ -273,17 +366,18 @@ impl FamilySessionWatcher {
         let recorded = match self.record_accrued(roots, date) {
             Ok(recorded) => recorded,
             Err(e) => {
-                let decision = family_decision_now(roots, &self.child, hour, date, self.category());
+                let (decision, _launch) = self.decide(roots, date, hour);
                 let events = self.observe(&decision);
                 self.pending_events.extend(events);
                 return Err(e);
             }
         };
-        let decision = family_decision_now(roots, &self.child, hour, date, self.category());
+        let (decision, launch_decision) = self.decide(roots, date, hour);
         let mut events = std::mem::take(&mut self.pending_events);
         events.extend(self.observe(&decision));
         Ok(SessionTick {
             decision,
+            launch_decision,
             recorded_mins: recorded,
             events,
         })
@@ -317,10 +411,28 @@ impl FamilySessionWatcher {
         child: &str,
         category: Option<&str>,
     ) -> io::Result<u32> {
+        // No app identity supplied for the new child: clear
+        // it rather than carry the old child's checked app
+        // across accounts.
+        self.switch_with_app(roots, now_secs, date, child, category, None)
+    }
+
+    /// [`Self::switch`] with the new child's app identity.
+    pub fn switch_with_app(
+        &mut self,
+        roots: &BackendRoots,
+        now_secs: i64,
+        date: &str,
+        child: &str,
+        category: Option<&str>,
+        app: Option<&str>,
+    ) -> io::Result<u32> {
         self.accrue_to(now_secs);
         let flushed = self.record_accrued(roots, date)?;
         self.child = child.to_string();
         self.category = category.map(str::to_string);
+        self.app = app.map(str::to_string);
+        self.last_launch_decision = None;
         self.last_tick_secs = Some(now_secs);
         self.accrued_unrecorded_secs = 0;
         self.last_decision = None;
@@ -744,5 +856,83 @@ mod tests {
             std::fs::read_to_string(&victim).unwrap(),
             "Kid\t2026-12-18\t999\n"
         );
+    }
+    #[test]
+    fn app_identity_threads_through_ticks_and_switches() {
+        let r = roots("app-identity");
+        let mut s = crate::settings_family::FamilySettings::default();
+        let mut kid = crate::settings_family::ChildProfile::new(
+            "Kid",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        kid.allowed_apps = vec!["Paint".into()];
+        s.add_child(kid).unwrap();
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&r, "family"),
+            s.to_text(),
+        )
+        .unwrap();
+
+        // No identity: no launch decision is fabricated.
+        let mut w = FamilySessionWatcher::new("Kid", None);
+        let t = w.tick(&r, 1_000, DATE, 12).unwrap();
+        assert_eq!(t.launch_decision, None);
+        assert!(matches!(t.decision, FamilyDecision::Allowed { .. }));
+
+        // Allowed app passes end to end.
+        w.set_app(Some("Paint"));
+        let t = w.tick(&r, 1_060, DATE, 12).unwrap();
+        assert_eq!(
+            t.launch_decision,
+            Some(FamilyLaunchDecision::Allowed {
+                remaining_mins: None
+            })
+        );
+        assert_eq!(w.app(), Some("Paint"));
+
+        // Switching foreground identity to a refused app
+        // raises the blocked transition (legacy mapping) and
+        // carries the exact refusal in the launch decision.
+        w.set_app(Some("Browser"));
+        let t = w.tick(&r, 1_120, DATE, 12).unwrap();
+        assert_eq!(
+            t.launch_decision,
+            Some(FamilyLaunchDecision::AppNotAllowed("Browser".into()))
+        );
+        assert_eq!(
+            t.decision,
+            FamilyDecision::CategoryBlocked("Browser".into())
+        );
+        assert!(t
+            .events
+            .contains(&SessionEvent::Blocked(FamilyDecision::CategoryBlocked(
+                "Browser".into()
+            ))));
+        assert_eq!(
+            w.last_launch_decision(),
+            Some(&FamilyLaunchDecision::AppNotAllowed("Browser".into()))
+        );
+
+        // Corrupt family state fails closed as CorruptState,
+        // mapped to a blocked legacy decision.
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&r, "family"),
+            "family.child=garbage\n",
+        )
+        .unwrap();
+        let t = w.tick(&r, 1_180, DATE, 12).unwrap();
+        assert!(matches!(
+            t.launch_decision,
+            Some(FamilyLaunchDecision::CorruptState(_))
+        ));
+        assert_eq!(t.decision, FamilyDecision::Bedtime);
+
+        // Clearing identity stops claiming an allowlist check.
+        w.set_app(None);
+        assert_eq!(w.last_launch_decision(), None);
+        let t = w.tick(&r, 1_240, DATE, 12).unwrap();
+        assert_eq!(t.launch_decision, None);
     }
 }

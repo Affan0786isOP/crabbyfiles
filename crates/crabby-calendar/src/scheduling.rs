@@ -1689,9 +1689,11 @@ pub struct SchedulingRow {
 }
 
 /// UI model for the scheduling assistant: request + attendees
-/// in, scored candidate rows + selection out. The GUI dialog
-/// that paints this is not wired yet; the model is complete
-/// and tested so the dialog is a rendering exercise.
+/// in, scored candidate rows + selection out. Painted by the
+/// Calendar GUI dialog (Find a time in the event form, Chunk
+/// 3): organizer busy time from local calendars + holds,
+/// attendees constrain working hours only until free/busy
+/// import is wired into the dialog.
 #[derive(Clone, Debug)]
 pub struct SchedulingAssistantModel {
     pub attendees: Vec<AttendeeAvailability>,

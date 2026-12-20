@@ -208,14 +208,17 @@ pub use drill::{
     MAX_DRILL_POINTS, MAX_DRILL_POLICY_TEXT_BYTES,
 };
 pub mod excludes;
-pub use excludes::{ExcludePattern, ExcludeSet};
+pub use excludes::{
+    ExcludeCheck, ExcludeCheckReport, ExcludeDiagnostic, ExcludeDiagnosticKind, ExcludePattern,
+    ExcludeSet, ExcludeTraceStep, MAX_EXCLUDE_CHECK_PATHS, MAX_EXCLUDE_PATTERNS,
+};
 pub mod daemon;
 pub mod editor;
 pub use editor::{
-    create_job_in_file, cycle_schedule, execute_delete_job, parse_excludes_field,
-    parse_retention_text, parse_schedule_text, parse_sources_field, plan_delete_job,
-    retention_text, schedule_text, set_job_enabled_in_file, unique_job_id, update_job_in_file,
-    DeleteJobPlan, JobDraft,
+    create_job_in_file, cycle_schedule, execute_delete_job, orchestration_text,
+    parse_excludes_field, parse_orchestration_text, parse_retention_text, parse_schedule_text,
+    parse_sources_field, plan_delete_job, retention_text, schedule_text, set_job_enabled_in_file,
+    unique_job_id, update_job_in_file, DeleteJobPlan, JobDraft,
 };
 pub mod i18n;
 pub use compare::{
@@ -725,6 +728,27 @@ impl BackupJob {
                 ));
             }
         }
+        // The auto-sign seed must never be inside a source (it
+        // would be ingested and exported as plaintext chunk
+        // content) or inside the destination (snapshot readers
+        // would hold the signing key). Lexical check, matching
+        // the source/destination rule above; a symlinked parent
+        // aliasing a source is not resolved here.
+        if let Some(seed) = &self.signing_key_file {
+            let seed_abs = absolute_lexical(seed);
+            if seed_abs.starts_with(&dest) {
+                return invalid(
+                    "signing key file is inside the destination; keep the seed outside the backup",
+                );
+            }
+            for src in &self.sources {
+                if seed_abs.starts_with(absolute_lexical(src)) {
+                    return invalid(
+                        "signing key file is inside a source; it would be backed up in plaintext",
+                    );
+                }
+            }
+        }
         // Overlapping sources would back the same files up twice
         // under two rel-path prefixes and make restore land them
         // twice; a duplicate is the same mistake spelled twice.
@@ -1104,6 +1128,9 @@ impl SnapshotManifest {
             }
             match parts[0] {
                 "crabby-backup-manifest" => {
+                    if parts.len() != 2 {
+                        return Err(bad("manifest header needs exactly one version"));
+                    }
                     m.version = parts
                         .get(1)
                         .and_then(|v| v.parse().ok())
@@ -1113,32 +1140,50 @@ impl SnapshotManifest {
                     }
                 }
                 "snapshot" => {
-                    m.snapshot_id = unescape(parts.get(1).ok_or_else(|| bad("snapshot"))?)
+                    if parts.len() != 2 {
+                        return Err(bad("snapshot needs exactly one id"));
+                    }
+                    m.snapshot_id = unescape(parts[1])
                 }
                 "job" => {
-                    m.job_id = unescape(parts.get(1).ok_or_else(|| bad("job id"))?);
+                    if !(2..=3).contains(&parts.len()) {
+                        return Err(bad("job needs id and optional name"));
+                    }
+                    m.job_id = unescape(parts[1]);
                     m.job_name = unescape(parts.get(2).copied().unwrap_or(""));
                 }
                 "created" => {
+                    if parts.len() != 2 {
+                        return Err(bad("created needs exactly one timestamp"));
+                    }
                     m.created_unix = parts
                         .get(1)
                         .and_then(|v| v.parse().ok())
                         .ok_or_else(|| bad("bad created"))?
                 }
                 "parent" => {
-                    let v = unescape(parts.get(1).copied().unwrap_or("-"));
+                    if parts.len() != 2 {
+                        return Err(bad("parent needs exactly one id"));
+                    }
+                    let v = unescape(parts[1]);
                     m.parent_id = if v == "-" { None } else { Some(v) };
                 }
                 "parent-manifest-sha256" => {
-                    let v = parts.get(1).copied().unwrap_or("");
+                    if parts.len() != 2 {
+                        return Err(bad("parent-manifest-sha256 needs exactly one digest"));
+                    }
+                    let v = parts[1];
                     if !is_sha256_hex(v) {
                         return Err(bad("parent-manifest-sha256 is not 64 hex digits"));
                     }
                     m.parent_manifest_sha256 = Some(v.to_ascii_lowercase());
                 }
-                "source" => m
-                    .sources
-                    .push(unescape(parts.get(1).ok_or_else(|| bad("source"))?)),
+                "source" => {
+                    if parts.len() != 2 {
+                        return Err(bad("source needs exactly one path"));
+                    }
+                    m.sources.push(unescape(parts[1]))
+                }
                 "empty-dir" => {
                     if parts.len() != 2 {
                         return Err(bad("empty-dir needs exactly one rel path"));
@@ -1317,6 +1362,25 @@ impl SnapshotManifest {
                     return invalid("manifest sources are empty or duplicated");
                 }
             }
+        }
+        // Control characters (raw or %-escaped, e.g. ESC) in
+        // header fields are terminal/log injection when ids and
+        // names are rendered; the writer only ever escapes
+        // tab/newline/CR, and only job_name/sources may carry
+        // those. Anything else is a spliced manifest.
+        let bad_control = |s: &str, allow_ws: bool| {
+            s.chars()
+                .any(|c| c.is_control() && !(allow_ws && matches!(c, '\t' | '\n' | '\r')))
+        };
+        if bad_control(&m.snapshot_id, false)
+            || bad_control(&m.job_id, false)
+            || bad_control(&m.job_name, true)
+            || m.parent_id
+                .as_deref()
+                .is_some_and(|id| bad_control(id, false))
+            || m.sources.iter().any(|src| bad_control(src, true))
+        {
+            return invalid("manifest header field contains a control character");
         }
         if m.snapshot_id.len() > 256
             || m.job_id.len() > 256
@@ -1632,7 +1696,14 @@ fn unescape(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        // Both escape bytes must be ASCII hex before slicing:
+        // `%a` + a multi-byte char otherwise slices across a
+        // char boundary and panics on a hostile manifest.
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
             if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                 out.push(v);
                 i += 3;
@@ -1646,6 +1717,38 @@ fn unescape(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------- hashing / scan
+
+/// Create a staging temp file without ever writing through a
+/// planted symlink at its (often predictable) name:
+/// `create_new` only. A leftover *regular* temp from a crashed
+/// run is removed and retried once; a symlink or other
+/// non-regular entry is refused, never followed or removed.
+pub(crate) fn create_temp_file(path: &Path) -> Result<fs::File> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(f) => Ok(f),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let regular = fs::symlink_metadata(path)
+                .map(|md| md.is_file() && !md.file_type().is_symlink())
+                .unwrap_or(false);
+            if !regular {
+                return invalid(format!(
+                    "temp file {} already exists and is not a regular file; refusing",
+                    path.display()
+                ));
+            }
+            fs::remove_file(path)?;
+            Ok(fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 
 pub fn hash_file(path: &Path) -> Result<(u64, String)> {
     let mut file = fs::File::open(path)?;
@@ -1782,6 +1885,22 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
             .map(|d| d.rel_path.clone())
             .filter(|d| !excluded.contains(d.as_str()))
             .collect();
+        // Ancestors of every kept file/link, once: scanning all
+        // files per directory is quadratic on large trees.
+        let mut content_ancestors: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        for rel in scan
+            .files
+            .iter()
+            .map(|(f, _)| f.rel_path.as_str())
+            .chain(scan.symlinks.iter().map(|l| l.rel_path.as_str()))
+        {
+            let mut rest = rel;
+            while let Some((parent, _)) = rest.rsplit_once('/') {
+                content_ancestors.insert(parent);
+                rest = parent;
+            }
+        }
         let mut deepest_first: Vec<&DirEntry> = dirs.iter().collect();
         deepest_first.sort_by_key(|d| std::cmp::Reverse(d.rel_path.matches('/').count()));
         for dir in deepest_first {
@@ -1789,11 +1908,7 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
                 continue;
             }
             let under = format!("{}/", dir.rel_path);
-            let keeps_something = scan
-                .files
-                .iter()
-                .any(|(f, _)| f.rel_path.starts_with(&under))
-                || scan.symlinks.iter().any(|l| l.rel_path.starts_with(&under))
+            let keeps_something = content_ancestors.contains(dir.rel_path.as_str())
                 || kept.iter().any(|k| k.starts_with(&under));
             if keeps_something {
                 kept.insert(dir.rel_path.clone());
@@ -1801,19 +1916,25 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
         }
         dirs.retain(|d| kept.contains(&d.rel_path));
     }
+    // Ancestor set once, not a full file/link scan per
+    // directory (quadratic on large trees).
+    let mut content_ancestors: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for rel in scan
+        .files
+        .iter()
+        .map(|(f, _)| f.rel_path.as_str())
+        .chain(scan.symlinks.iter().map(|l| l.rel_path.as_str()))
+    {
+        let mut rest = rel;
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            content_ancestors.insert(parent);
+            rest = parent;
+        }
+    }
     scan.empty_dirs = dirs
         .iter()
         .map(|d| d.rel_path.clone())
-        .filter(|dir| {
-            !scan
-                .files
-                .iter()
-                .any(|(f, _)| f.rel_path.starts_with(&format!("{dir}/")))
-                && !scan
-                    .symlinks
-                    .iter()
-                    .any(|l| l.rel_path.starts_with(&format!("{dir}/")))
-        })
+        .filter(|dir| !content_ancestors.contains(dir.as_str()))
         .collect();
     scan.dirs = dirs;
     Ok(scan)
@@ -2684,22 +2805,27 @@ pub fn run_backup_with_progress(
     // Unique snapshot id even for two runs in the same second.
     let base_id = snapshot_id_for(now_unix);
     let snapshots_dir = job.snapshots_dir();
-    fs::create_dir_all(&snapshots_dir)?;
+    // The job dir is lock-guarded and real (see JobLock); the
+    // snapshots component below it must be real too, or a
+    // planted symlink redirects every snapshot outside the
+    // destination the user chose.
+    ensure_real_dir(&snapshots_dir)?;
     let mut snapshot_id = base_id.clone();
     let mut n = 2;
-    while snapshots_dir.join(&snapshot_id).exists() {
+    while fs::symlink_metadata(snapshots_dir.join(&snapshot_id)).is_ok() {
         snapshot_id = format!("{base_id}-{n}");
         n += 1;
     }
     let partial = snapshots_dir.join(format!(".partial-{snapshot_id}"));
-    if partial.exists() {
+    if fs::symlink_metadata(&partial).is_ok() {
         return invalid(format!(
             "leftover partial snapshot {} - remove it to retry",
             partial.display()
         ));
     }
     let files_root = partial.join("files");
-    fs::create_dir_all(&files_root)?;
+    fs::create_dir(&partial)?;
+    fs::create_dir(&files_root)?;
 
     let unchanged: Vec<&str> = diff.unchanged.iter().map(|s| s.as_str()).collect();
     let store = job.chunk_store_dir();
@@ -2717,16 +2843,18 @@ pub fn run_backup_with_progress(
         let mut files_done = 0usize;
         let mut bytes_done = 0u64;
         for dir in &scan.empty_dirs {
-            fs::create_dir_all(files_root.join(dir))?;
+            ensure_rel_dirs(&files_root, dir)?;
         }
         for link in symlinks.iter_mut() {
             let dest = files_root.join(&link.rel_path);
-            let made = dest
-                .parent()
-                .map(fs::create_dir_all)
-                .transpose()
-                .map_err(BackupError::from)
-                .and_then(|_| create_symlink(&link.target, link.target_kind, &dest));
+            // Parents component-checked: a link stored earlier
+            // in this loop must not become a redirect for a
+            // later link's parent chain.
+            let made = match link.rel_path.rsplit_once('/') {
+                Some((parent_rel, _)) => ensure_rel_dirs(&files_root, parent_rel).map(|_| ()),
+                None => Ok(()),
+            }
+            .and_then(|_| create_symlink(&link.target, link.target_kind, &dest));
             // Manifest-only fallback: a platform that refuses
             // link creation (Windows privilege) must not fail
             // the whole backup, and the record says so honestly.
@@ -2798,7 +2926,7 @@ pub fn run_backup_with_progress(
         // Best-effort cleanup of the partial we just created.
         // Chunks already written stay in the store unreferenced;
         // plan-first GC reclaims them, never an implicit delete.
-        let _ = fs::remove_dir_all(&partial);
+        remove_partial_dir(&partial);
         let _ = append_history(
             &job.job_dir(),
             &HistoryEntry {
@@ -2822,7 +2950,7 @@ pub fn run_backup_with_progress(
         bytes_total,
         current: String::new(),
     }) {
-        let _ = fs::remove_dir_all(&partial);
+        remove_partial_dir(&partial);
         let _ = append_history(
             &job.job_dir(),
             &HistoryEntry {
@@ -2855,7 +2983,14 @@ pub fn run_backup_with_progress(
         dirs: scan.dirs.clone(),
         files: current,
     };
-    fs::write(partial.join(MANIFEST_NAME), manifest.to_text())?;
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(partial.join(MANIFEST_NAME))?;
+        f.write_all(manifest.to_text().as_bytes())?;
+        f.sync_all()?;
+    }
     // Sign inside the partial folder so the sidecar lands
     // atomically with the snapshot rename; a signing failure
     // removes the partial and records the failure, exactly
@@ -2864,7 +2999,7 @@ pub fn run_backup_with_progress(
         Some(seed) => match signing::sign_manifest(&partial, &job.id, seed, now_unix) {
             Ok(sig) => Some(signing::key_id(&sig.public_key)),
             Err(e) => {
-                let _ = fs::remove_dir_all(&partial);
+                remove_partial_dir(&partial);
                 let _ = append_history(
                     &job.job_dir(),
                     &HistoryEntry {
@@ -2883,6 +3018,13 @@ pub fn run_backup_with_progress(
         None => None,
     };
     let snapshot_dir = snapshots_dir.join(&snapshot_id);
+    if fs::symlink_metadata(&snapshot_dir).is_ok() {
+        remove_partial_dir(&partial);
+        return invalid(format!(
+            "snapshot {} appeared during backup; refusing to overwrite it",
+            snapshot_id
+        ));
+    }
     fs::rename(&partial, &snapshot_dir)?;
 
     append_history(
@@ -3182,23 +3324,33 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
     // deleted file's folder) is unlisted content. For a legacy
     // manifest with no empty-dir records this reduces to exactly
     // the file ancestors an old snapshot would contain.
-    let expected_dir = |dir: &str| {
-        manifest.empty_dirs.iter().any(|d| d == dir)
-            || manifest
-                .files
-                .iter()
-                .filter(|f| !f.is_chunked())
-                .any(|f| f.rel_path.starts_with(&format!("{dir}/")))
-            || manifest
-                .empty_dirs
-                .iter()
-                .any(|d| d.starts_with(&format!("{dir}/")))
-            || manifest
+    // Expected dirs = recorded empty dirs plus every ancestor
+    // of a listed path, computed once: testing each on-disk
+    // directory against every manifest record (with a fresh
+    // format! per pair) is quadratic on hostile snapshots.
+    let mut expected_dirs: std::collections::HashSet<&str> =
+        manifest.empty_dirs.iter().map(String::as_str).collect();
+    for rel in manifest
+        .files
+        .iter()
+        .filter(|f| !f.is_chunked())
+        .map(|f| f.rel_path.as_str())
+        .chain(manifest.empty_dirs.iter().map(String::as_str))
+        .chain(
+            manifest
                 .symlinks
                 .iter()
                 .filter(|l| l.stored)
-                .any(|l| l.rel_path.starts_with(&format!("{dir}/")))
-    };
+                .map(|l| l.rel_path.as_str()),
+        )
+    {
+        let mut rest = rel;
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            expected_dirs.insert(parent);
+            rest = parent;
+        }
+    }
+    let expected_dir = |dir: &str| expected_dirs.contains(dir);
     report.missing_chunks.sort();
     report.missing_chunks.dedup();
     report.corrupt_chunks.sort();
@@ -3222,33 +3374,43 @@ fn collect_snapshot_files(
     dirs_out: &mut Vec<String>,
     report: &mut VerifyReport,
 ) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && prefix.is_empty() => return,
-        Err(_) => {
-            if !prefix.is_empty() {
-                report.corrupt.push(prefix.to_string());
+    // Explicit stack, not recursion: nesting depth on disk is
+    // attacker-controlled and must not become stack depth.
+    let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), prefix.to_string())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && prefix.is_empty() => continue,
+            Err(_) => {
+                if !prefix.is_empty() {
+                    report.corrupt.push(prefix);
+                }
+                continue;
             }
-            return;
-        }
-    };
-    let mut names: Vec<_> = entries.flatten().collect();
-    names.sort_by_key(|e| e.file_name());
-    for entry in names {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let rel = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
         };
-        match fs::symlink_metadata(entry.path()) {
-            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
-                dirs_out.push(rel.clone());
-                collect_snapshot_files(&entry.path(), &rel, out, dirs_out, report)
+        let mut names: Vec<_> = entries.flatten().collect();
+        names.sort_by_key(|e| e.file_name());
+        // Push in reverse so traversal order matches the old
+        // recursive walk (callers sort, but corrupt order is
+        // user-visible).
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        for entry in names {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            match fs::symlink_metadata(entry.path()) {
+                Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                    dirs_out.push(rel.clone());
+                    subdirs.push((entry.path(), rel));
+                }
+                Ok(_) => out.push(rel),
+                Err(_) => report.corrupt.push(rel),
             }
-            Ok(_) => out.push(rel),
-            Err(_) => report.corrupt.push(rel),
         }
+        stack.extend(subdirs.into_iter().rev());
     }
 }
 
@@ -3485,8 +3647,9 @@ impl RestorePlan {
             // content bytes; one whose primary was filtered
             // out of a selective plan copies, and counts.
             .filter(|a| self.hardlink_primary(a).is_none())
-            .map(|a| a.size)
-            .sum()
+            // Hostile legacy sizes near u64::MAX must saturate,
+            // not panic (debug) or wrap to a tiny total (release).
+            .fold(0u64, |acc, a| acc.saturating_add(a.size))
     }
     pub fn summary(&self) -> String {
         let count = |k: RestoreActionKind| self.actions.iter().filter(|a| a.kind == k).count();
@@ -4071,18 +4234,23 @@ fn restore_ancestor_has_symlink(target_root: &Path, destination: &Path) -> bool 
     false
 }
 
-/// Create the staging temp file beside a restore destination
-/// (same directory, so landing is a same-filesystem rename).
-fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
+/// Create a staging temp file in `dir` that no pre-planted
+/// entry can redirect: the name carries pid + a process-wide
+/// sequence and is opened `create_new`, so a symlink (or any
+/// file) planted at a guessed name is never followed or
+/// truncated — the next sequence number is tried instead.
+/// Every atomic-write path in this crate (restore, bundle
+/// export/import, encryption, signing, repair, chunk store,
+/// shared store) stages through here; a predictable
+/// `File::create` temp name would let anyone who can write
+/// the directory aim the write at a victim file through a
+/// planted symlink.
+pub(crate) fn create_unique_temp(dir: &Path, prefix: &str) -> Result<(PathBuf, fs::File)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let parent = destination
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
     for _ in 0..100 {
         let seq = SEQ.fetch_add(1, Ordering::SeqCst);
-        let candidate = parent.join(format!(".crabby-restore-{}-{seq}", std::process::id()));
+        let candidate = dir.join(format!(".{prefix}-{}-{seq}", std::process::id()));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -4093,7 +4261,107 @@ fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
             Err(e) => return Err(e.into()),
         }
     }
-    invalid("restore refused: cannot create a temp file beside the destination")
+    invalid(format!(
+        "cannot create a temp file in {}; refusing",
+        dir.display()
+    ))
+}
+
+/// Refuse when `path` exists but is not a real directory (a
+/// planted symlink must never redirect writes below a root
+/// the caller chose), creating it when absent. Only the
+/// final component is created; callers walk components so
+/// every level below their root is checked.
+pub(crate) fn ensure_real_dir(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => Ok(()),
+        Ok(_) => invalid(format!(
+            "{} exists but is not a real directory; refusing to write through it",
+            path.display()
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            // A concurrent creator (another ingest landing the
+            // same fanout) is fine iff what appeared is a real
+            // directory; anything else still refuses.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                match fs::symlink_metadata(path) {
+                    Ok(md) if md.is_dir() && !md.file_type().is_symlink() => Ok(()),
+                    _ => invalid(format!(
+                        "{} exists but is not a real directory; refusing to write through it",
+                        path.display()
+                    )),
+                }
+            }
+            Err(e) => Err(e.into()),
+        },
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Create `root/<rel>` component by component, refusing any
+/// existing component that is not a real directory: a planted
+/// symlink inside a tree we are writing (partial snapshot,
+/// bundle import, repair) must never redirect a file, empty
+/// dir or link outside that tree. `rel` must already be
+/// `check_rel_path`-clean (or scan-produced with the same
+/// shape).
+pub(crate) fn ensure_rel_dirs(root: &Path, rel: &str) -> Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for component in rel.split('/') {
+        cur.push(component);
+        ensure_real_dir(&cur)?;
+    }
+    Ok(cur)
+}
+
+/// Remove a partial snapshot/import directory we created, but
+/// only while it is still a real directory: if it was swapped
+/// for a symlink meanwhile, leave the link (and its target)
+/// alone.
+pub(crate) fn remove_partial_dir(partial: &Path) {
+    if fs::symlink_metadata(partial)
+        .map(|md| md.is_dir() && !md.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir_all(partial);
+    }
+}
+
+/// Land a staged temp over its target. Plain rename replaces a
+/// symlink at the target itself (never its target) on Unix;
+/// Windows rename refuses an existing file, so fall back to
+/// removing the file/link itself and renaming again. A
+/// directory at the target is never removed.
+pub(crate) fn rename_replace(tmp: &Path, dst: &Path) -> Result<()> {
+    match fs::rename(tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let replaceable = fs::symlink_metadata(dst)
+                .map(|m| m.is_file() || m.file_type().is_symlink())
+                .unwrap_or(false);
+            if replaceable && fs::remove_file(dst).is_ok() {
+                fs::rename(tmp, dst)?;
+                Ok(())
+            } else {
+                Err(e.into())
+            }
+        }
+    }
+}
+
+/// Create the staging temp file beside a restore destination
+/// (same directory, so landing is a same-filesystem rename).
+fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
+    let parent = destination
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    create_unique_temp(&parent, "crabby-restore").map_err(|_| {
+        BackupError::Invalid(
+            "restore refused: cannot create a temp file beside the destination".into(),
+        )
+    })
 }
 
 /// Land a hash-verified, fsynced staging temp at its destination
@@ -5494,6 +5762,16 @@ pub struct Args {
     /// replaces the default exclude list (`*.tmp`, `.DS_Store`)
     /// when at least one is given. See [`excludes`].
     pub excludes: Vec<String>,
+    /// `--exclude-check`: print pattern diagnostics and, for
+    /// each `--exclude-path`, the verdict with its full match
+    /// trace, then exit (1 when anything is excluded or any
+    /// diagnostic fires). Patterns come from `--exclude`;
+    /// needs no jobs file and touches no disk.
+    pub exclude_check: bool,
+    /// `--exclude-path <rel-path>` (repeatable, with
+    /// `--exclude-check`): a path relative to a source root;
+    /// a trailing `/` marks a directory.
+    pub exclude_paths: Vec<String>,
     /// `--run-job <id>`: back up one job from the jobs file now.
     pub run_job: Option<String>,
     /// `--gc-plan <id>`: print the chunk GC plan for a job
@@ -5995,6 +6273,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                         .ok_or_else(|| BackupError::Invalid("--exclude needs a pattern".into()))?,
                 );
             }
+            "--exclude-check" => a.exclude_check = true,
+            "--exclude-path" => {
+                a.exclude_paths.push(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--exclude-path needs a relative path".into())
+                })?);
+            }
             "--daemon-once" => {
                 a.daemon_once = Some(it.next().ok_or_else(|| {
                     BackupError::Invalid("--daemon-once needs a jobs file path".into())
@@ -6340,6 +6624,15 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    /build anchors to the root, build/ matches
                    directories only, ** spans segments, and a
                    later !pattern re-includes (last match wins)
+  --exclude-check --exclude <pattern>...
+                   [--exclude-path <rel-path>...]
+                   Check exclude patterns without a backup:
+                   print pattern warnings (dead/shadowed/
+                   over-broad patterns) and, per path, whether
+                   it is backed up or excluded with every
+                   matching pattern in order (trailing / on a
+                   path means directory). Exit 1 when a path
+                   is excluded or a warning fires
   --run-job <id>   Back up one job from the jobs file now
   --list-jobs      List jobs from the jobs file and exit
   --enable-job <id> / --disable-job <id>
@@ -6876,6 +7169,12 @@ mod tests {
         assert!(check_rel_path("a/b.txt").is_ok());
         let evil = m.to_text().replace("0-documents/a b.txt", "../escape");
         assert!(SnapshotManifest::from_text(&evil).is_err());
+        // A '%' followed by one ASCII byte and a multi-byte char
+        // must not slice across the char boundary (panic on a
+        // hostile manifest); the escape is simply not valid hex.
+        let hostile = m.to_text().replace("My%09Documents %25100", "%a\u{e9}");
+        let parsed = SnapshotManifest::from_text(&hostile).unwrap();
+        assert_eq!(parsed.job_name, "%a\u{e9}");
     }
 
     #[test]
@@ -7930,6 +8229,24 @@ mod tests {
         assert!(parse_args(["--exclude"].into_iter().map(String::from)).is_err());
         assert!(HELP.contains("--exclude"));
         let a = parse_args(
+            [
+                "--exclude-check",
+                "--exclude",
+                "build/",
+                "--exclude-path",
+                "build/keep.txt",
+                "--exclude-path",
+                "src/",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(a.exclude_check);
+        assert_eq!(a.exclude_paths, vec!["build/keep.txt", "src/"]);
+        assert!(parse_args(["--exclude-path"].into_iter().map(String::from)).is_err());
+        assert!(HELP.contains("--exclude-check"));
+        let a = parse_args(
             ["--locale", "fr-FR", "--version"]
                 .into_iter()
                 .map(String::from),
@@ -8496,6 +8813,46 @@ mod empty_dir_tests {
         assert!(dirs[2].join("files/0-documents/empty/nested/deep").is_dir());
         assert!(verify_snapshot(&dirs[2]).unwrap().is_healthy());
         assert_eq!(list_snapshots(&job).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_symlinks_never_redirect_backup_writes() {
+        let (tmp, job) = fixture();
+        // Victim directory outside the job destination.
+        let victim = tmp.path().join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        // snapshots/ planted as a symlink: backup refuses and
+        // nothing lands in the victim.
+        fs::create_dir_all(job.job_dir()).unwrap();
+        std::os::unix::fs::symlink(&victim, job.snapshots_dir()).unwrap();
+        assert!(run_backup(&job, 1_765_000_000).is_err());
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
+        fs::remove_file(job.snapshots_dir()).unwrap();
+        // ensure_rel_dirs refuses a symlinked component and
+        // creates real nested dirs otherwise.
+        let root = tmp.path().join("tree");
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("link")).unwrap();
+        assert!(ensure_rel_dirs(&root, "link/sub").is_err());
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
+        let made = ensure_rel_dirs(&root, "a/b").unwrap();
+        assert!(made.is_dir());
+        assert!(ensure_rel_dirs(&root, "a/b").is_ok(), "idempotent");
+        // A regular file where a directory must go refuses.
+        fs::write(root.join("plain"), "x").unwrap();
+        assert!(ensure_real_dir(&root.join("plain")).is_err());
+        // Job dir itself planted as a symlink: the lock (and
+        // therefore the backup) refuses before writing.
+        let job2 = BackupJob::new(
+            "Other",
+            vec![tmp.path().join("src")],
+            tmp.path().join("dest2"),
+        );
+        fs::create_dir_all(tmp.path().join("dest2")).unwrap();
+        std::os::unix::fs::symlink(&victim, job2.job_dir()).unwrap();
+        assert!(run_backup(&job2, 1_765_000_000).is_err());
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
     }
 
     #[test]
@@ -9358,5 +9715,70 @@ mod hardlink_tests {
         assert!(job.validate().is_err());
         job.retention.keep_last = 7;
         assert!(job.validate().is_ok());
+    }
+
+    #[test]
+    fn manifest_header_extra_fields_and_controls_are_refused() {
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJob\ncreated\t100\nparent\t-\nsource\t/src\n";
+        assert!(SnapshotManifest::from_text(base).is_ok());
+        for evil in [
+            base.replace("snapshot\ts1", "snapshot\ts1\textra"),
+            base.replace("created\t100", "created\t100\tgarbage"),
+            base.replace("job\tj\tJob", "job\tj\tJob\textra"),
+            base.replace("source\t/src", "source\t/src\textra"),
+            base.replace("parent\t-", "parent\t-\textra"),
+            // ESC smuggled through percent-escaping or raw.
+            base.replace("job\tj\tJob", "job\tj\tJob%1B[31m"),
+            base.replace("snapshot\ts1", "snapshot\ts%1B1"),
+            base.replace("job\tj\tJob", "job\tj%00x\tJob"),
+        ] {
+            assert!(SnapshotManifest::from_text(&evil).is_err(), "{evil:?}");
+        }
+    }
+
+    #[test]
+    fn proof5_signing_seed_outside_sources_and_destination() {
+        let mut job = BackupJob::new(
+            "Docs",
+            vec![PathBuf::from("/data/docs")],
+            PathBuf::from("/backups"),
+        );
+        job.signing_key_file = Some(PathBuf::from("/data/docs/seed.txt"));
+        assert!(job.validate().is_err(), "seed inside source accepted");
+        job.signing_key_file = Some(PathBuf::from("/backups/seed.txt"));
+        assert!(job.validate().is_err(), "seed inside destination accepted");
+        job.signing_key_file = Some(PathBuf::from("/keys/seed.txt"));
+        assert!(job.validate().is_ok());
+    }
+
+    #[test]
+    fn proof5_writable_bytes_saturates() {
+        let action = |rel: &str, size: u64| RestoreAction {
+            rel_path: rel.into(),
+            source: PathBuf::from("/snap/files/x"),
+            destination: PathBuf::from("/target/x"),
+            kind: RestoreActionKind::Copy,
+            size,
+            sha256_hex: String::new(),
+            chunks: Vec::new(),
+            modified_unix: 0,
+            mode: None,
+            hardlink_of: None,
+        };
+        let plan = RestorePlan {
+            snapshot_id: "s".into(),
+            snapshot_dir: PathBuf::from("/snap"),
+            target_root: PathBuf::from("/target"),
+            policy: ConflictPolicy::SkipExisting,
+            actions: vec![action("a", u64::MAX / 2 + 1), action("b", u64::MAX / 2 + 1)],
+            empty_dirs: Vec::new(),
+            links: Vec::new(),
+            dir_meta: Vec::new(),
+        };
+        assert_eq!(plan.writable_bytes(), u64::MAX);
+        assert_eq!(
+            crate::compare::estimate_plan(&plan, Vec::new()).bytes_to_write,
+            u64::MAX
+        );
     }
 }

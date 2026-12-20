@@ -55,6 +55,116 @@ fn row_h() -> f32 {
     78.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
 }
 
+/// CardDAV sidecars (Chunk 3): address book as vCards, planner
+/// state, and server+username. The password is never written.
+fn load_carddav_sidecars(book: &mut AddressBook, state: &mut CardDavState, gui: &mut CardDavGui) {
+    let dir = app_data_dir();
+    if let Ok(text) = std::fs::read_to_string(dir.join("carddav-addressbook.vcf")) {
+        let (contacts, _report) = parse_vcards(&text);
+        for contact in contacts {
+            let _ = book.add(contact, now_unix());
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("carddav-state.txt")) {
+        if let Ok(parsed) = CardDavState::parse(&text) {
+            *state = parsed;
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("carddav-server.txt")) {
+        let mut lines = text.lines();
+        if let Some(server) = lines.next() {
+            if gui.server.is_empty() {
+                gui.server = server.to_string();
+            }
+        }
+        if let Some(username) = lines.next() {
+            if gui.username.is_empty() {
+                gui.username = username.to_string();
+            }
+        }
+    }
+}
+
+fn save_carddav_sidecars(
+    book: &AddressBook,
+    state: &CardDavState,
+    gui: &CardDavGui,
+) -> Result<(), String> {
+    let dir = app_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let write_atomic = |name: &str, text: &str| -> Result<(), String> {
+        let tmp = dir.join(format!("{name}.tmp"));
+        std::fs::write(&tmp, text).map_err(|e| format!("cannot write {name}: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("cannot save {name}: {e}"))
+    };
+    write_atomic("carddav-addressbook.vcf", &write_vcards(&book.contacts))?;
+    write_atomic("carddav-state.txt", &state.serialize())?;
+    write_atomic(
+        "carddav-server.txt",
+        &format!("{}\n{}\n", gui.server.trim(), gui.username.trim()),
+    )
+}
+
+/// One CardDAV round on the worker thread: dial, discover
+/// when needed, sync. TLS via the foundation client (system
+/// roots); plain TCP only for loopback endpoints, which the
+/// credential check has already gated.
+fn run_carddav_round(
+    endpoint: DavEndpoint,
+    auth: DavAuth,
+    book: &mut AddressBook,
+    state: &mut CardDavState,
+    options: CardDavPlanOptions,
+) -> Result<CardDavSyncRoundReport, String> {
+    fn round<S: std::io::Read + std::io::Write>(
+        stream: S,
+        endpoint: DavEndpoint,
+        auth: DavAuth,
+        book: &mut AddressBook,
+        state: &mut CardDavState,
+        options: CardDavPlanOptions,
+    ) -> Result<CardDavSyncRoundReport, String> {
+        let mut session = CardDavSession::new(stream, endpoint, auth).map_err(|e| e.to_string())?;
+        if state.collection_href.trim().is_empty() {
+            let discovery = session.discover("").map_err(|e| e.to_string())?;
+            let collection = discovery
+                .collections
+                .iter()
+                .find(|c| c.is_addressbook)
+                .or_else(|| discovery.collections.first())
+                .ok_or_else(|| "server reported no address book collection".to_string())?;
+            *state = CardDavState::new(collection.href.clone());
+        }
+        session
+            .sync_round(book, state, options, now_unix())
+            .map_err(|e| e.to_string())
+    }
+    if endpoint.secure {
+        let roots = foundation::tls_client::RootStore::system_cached()
+            .map_err(|e| format!("loading system trust roots: {e}"))?;
+        let mut cfg = foundation::tls_client::TlsConnectConfig::new(roots);
+        cfg.alpn = Vec::new();
+        cfg.timeout = Some(Duration::from_secs(30));
+        let host = endpoint.host.trim_matches(['[', ']']).to_string();
+        let stream = foundation::tls_client::TlsStream::connect(&host, endpoint.port, &cfg)
+            .map_err(|e| format!("connecting to {}: {e}", endpoint.host))?;
+        round(stream, endpoint, auth, book, state, options)
+    } else {
+        // Loopback only: may_send_credentials gated this.
+        let host = endpoint.host.trim_matches(['[', ']']).to_string();
+        let stream = std::net::TcpStream::connect((host.as_str(), endpoint.port))
+            .map_err(|e| format!("connecting to {}: {e}", endpoint.host))?;
+        stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
+        round(stream, endpoint, auth, book, state, options)
+    }
+}
+
 /// Load the OpenPGP keyring from the app-data dir. A missing
 /// or unreadable file is an empty keyring (the reading pane
 /// then honestly reports unknown keys), never a crash.
@@ -592,6 +702,53 @@ struct ComposeState {
     note: String,
 }
 
+/// CardDAV contacts-sync dialog state (Chunk 3). The
+/// password is session-only: never persisted, never shown
+/// in the semantics tree. Server + username persist in a
+/// sidecar; the address book and sync state persist as
+/// vCards + the planner state file.
+struct CardDavGui {
+    server: String,
+    username: String,
+    password: String,
+    /// 0 = server, 1 = username, 2 = password.
+    field: usize,
+    allow_deletes: bool,
+    model: CardDavSyncModel,
+    notice: String,
+    /// Sidecars loaded once per session (persist mode), so a
+    /// pre-populated address book never skips state/server.
+    loaded: bool,
+}
+
+impl Default for CardDavGui {
+    fn default() -> Self {
+        CardDavGui {
+            server: String::new(),
+            username: String::new(),
+            password: String::new(),
+            field: 0,
+            allow_deletes: false,
+            model: CardDavSyncModel {
+                status: "Not synced yet this session.".into(),
+                rows: Vec::new(),
+                selected: 0,
+            },
+            notice: String::new(),
+            loaded: false,
+        }
+    }
+}
+
+/// Result of a background CardDAV round: updated book +
+/// state + report, or the honest failure. Credentials never
+/// travel back.
+type CardDavResult = (
+    AddressBook,
+    CardDavState,
+    Result<CardDavSyncRoundReport, String>,
+);
+
 struct SetupState {
     form: AccountSetupForm,
     /// 0..=8: name, email, IMAP host/port/user, SMTP
@@ -709,6 +866,14 @@ struct App {
     handoff_selected: usize,
     handoff_armed: Option<String>,
     handoff_notice: String,
+    /// CardDAV contacts sync (Chunk 3): dialog state, the
+    /// local address book it syncs, persisted planner state,
+    /// and the background round result channel.
+    carddav_open: bool,
+    carddav: CardDavGui,
+    address_book: AddressBook,
+    carddav_state: CardDavState,
+    carddav_rx: Option<Receiver<CardDavResult>>,
 }
 
 impl App {
@@ -836,6 +1001,11 @@ impl App {
             handoff_selected: 0,
             handoff_armed: None,
             handoff_notice: String::new(),
+            carddav_open: false,
+            carddav: CardDavGui::default(),
+            address_book: AddressBook::new(),
+            carddav_state: CardDavState::new(""),
+            carddav_rx: None,
         }
     }
 
@@ -2759,6 +2929,129 @@ impl App {
         }
     }
 
+    /// Open the CardDAV dialog, loading sidecars once on
+    /// first open (persist mode only; render/demo stays in
+    /// memory). Loading merges by e-mail, so contacts already
+    /// in memory are never duplicated or skipped over.
+    fn open_carddav_dialog(&mut self) {
+        self.keys_open = false;
+        self.handoff_open = false;
+        if self.persist && !self.carddav.loaded {
+            load_carddav_sidecars(
+                &mut self.address_book,
+                &mut self.carddav_state,
+                &mut self.carddav,
+            );
+            self.carddav.loaded = true;
+        }
+        self.carddav_open = true;
+        self.carddav.notice = format!(
+            "{} local contact(s). HTTPS only (loopback http for test servers); password stays in this session. Conflicts are listed, never auto-resolved.",
+            self.address_book.contacts.len()
+        );
+        self.status = self.carddav.notice.clone();
+    }
+
+    /// Validate + start one CardDAV round on a worker thread:
+    /// dial (TLS, or plain loopback), discover when no
+    /// collection is configured, then the executor's sync
+    /// round. Deletes only when the toggle allows them.
+    fn start_carddav_sync(&mut self) {
+        if self.carddav_rx.is_some() {
+            self.carddav.notice = "CardDAV sync already running.".into();
+            return;
+        }
+        let endpoint = match DavEndpoint::parse(&self.carddav.server) {
+            Ok(e) => e,
+            Err(e) => {
+                self.carddav.notice = format!("CardDAV server: {e}");
+                self.status = self.carddav.notice.clone();
+                return;
+            }
+        };
+        if self.carddav.username.trim().is_empty() || self.carddav.password.is_empty() {
+            self.carddav.notice =
+                "Enter the CardDAV username and password (session-only) first.".into();
+            self.status = self.carddav.notice.clone();
+            return;
+        }
+        if !endpoint.may_send_credentials() {
+            self.carddav.notice =
+                "Refusing to send credentials over plaintext: use https:// (http only for loopback test servers).".into();
+            self.status = self.carddav.notice.clone();
+            return;
+        }
+        let auth = DavAuth::Basic {
+            username: self.carddav.username.trim().to_string(),
+            password: self.carddav.password.clone(),
+        };
+        let mut book = std::mem::replace(&mut self.address_book, AddressBook::new());
+        let mut state = std::mem::replace(&mut self.carddav_state, CardDavState::new(""));
+        let options = CardDavPlanOptions {
+            allow_deletes: self.carddav.allow_deletes,
+            full_listing: false,
+        };
+        let (tx, rx) = channel();
+        self.carddav_rx = Some(rx);
+        self.carddav.notice = "CardDAV sync running...".into();
+        self.status = self.carddav.notice.clone();
+        std::thread::spawn(move || {
+            let report = run_carddav_round(endpoint, auth, &mut book, &mut state, options);
+            let result = (book, state, report);
+            let _ = tx.send(result);
+        });
+    }
+
+    /// Collect a finished CardDAV round, if any.
+    fn poll_carddav(&mut self) -> bool {
+        let Some(rx) = &self.carddav_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((book, state, Ok(report))) => {
+                self.carddav_rx = None;
+                self.address_book = book;
+                self.carddav_state = state;
+                self.carddav.model = CardDavSyncModel::from_report(&report);
+                self.carddav.notice = format!(
+                    "CardDAV: {}. {} local contact(s) now.",
+                    report.summary(),
+                    self.address_book.contacts.len()
+                );
+                if self.persist {
+                    if let Err(e) = save_carddav_sidecars(
+                        &self.address_book,
+                        &self.carddav_state,
+                        &self.carddav,
+                    ) {
+                        self.carddav.notice =
+                            format!("{} (sidecars not saved: {e})", self.carddav.notice);
+                    }
+                }
+                self.status = self.carddav.notice.clone();
+                true
+            }
+            Ok((book, state, Err(e))) => {
+                self.carddav_rx = None;
+                // The worker returns book/state even on
+                // failure, so local contacts are never lost
+                // to a failed round.
+                self.address_book = book;
+                self.carddav_state = state;
+                self.carddav.notice = format!("CardDAV sync failed: {e}");
+                self.status = self.carddav.notice.clone();
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.carddav_rx = None;
+                self.carddav.notice = "CardDAV worker stopped unexpectedly.".into();
+                self.status = self.carddav.notice.clone();
+                true
+            }
+        }
+    }
+
     /// Leap-18: open the Scheduling replies dialog over the
     /// Calendar handoff inbox. Opening reviews; it queues
     /// and sends nothing.
@@ -3286,13 +3579,13 @@ fn rules_card_rect(app: &App, l: &Layout) -> Option<Rect> {
         l.sidebar.width() - 28.0,
         34.0 + app.store.rules.len() as f32 * 24.0,
     );
-    (card.bottom() < l.sidebar.bottom() - 236.0).then_some(card)
+    (card.bottom() < l.sidebar.bottom() - 284.0).then_some(card)
 }
 
 fn smart_btn_rect(app: &App, l: &Layout) -> Rect {
     let y = match rules_card_rect(app, l) {
         Some(card) => card.bottom() + 12.0,
-        None => l.sidebar.bottom() - 228.0,
+        None => l.sidebar.bottom() - 276.0,
     };
     Rect::new(l.sidebar.x() + 14.0, y, l.sidebar.width() - 28.0, 40.0)
 }
@@ -3309,6 +3602,12 @@ fn keys_btn_rect(app: &App, l: &Layout) -> Rect {
 fn handoff_btn_rect(app: &App, l: &Layout) -> Rect {
     let keys = keys_btn_rect(app, l);
     Rect::new(keys.x(), keys.bottom() + 8.0, keys.width(), 40.0)
+}
+
+/// CardDAV contacts entry, below Scheduling replies.
+fn carddav_btn_rect(app: &App, l: &Layout) -> Rect {
+    let handoff = handoff_btn_rect(app, l);
+    Rect::new(handoff.x(), handoff.bottom() + 8.0, handoff.width(), 40.0)
 }
 
 fn attachment_rects(app: &App, l: &Layout) -> Vec<Rect> {
@@ -3790,6 +4089,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.handoff_open {
         draw_handoff_dialog(app, text, &mut p, w, h);
     }
+    if app.carddav_open {
+        draw_carddav_dialog(app, text, &mut p, w, h);
+    }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
@@ -4256,6 +4558,53 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         },
         handoff_btn.right() - 12.0,
         handoff_btn.center().y + 4.5,
+        11.5,
+        NAVY_MUTED,
+    );
+
+    // CardDAV contacts sync entry.
+    let carddav_btn = carddav_btn_rect(app, l);
+    p.rounded_rect(
+        carddav_btn,
+        11.0,
+        if carddav_btn.contains(app.hover) {
+            Color::WHITE.with_alpha(30)
+        } else {
+            Color::WHITE.with_alpha(16)
+        },
+    );
+    p.border(carddav_btn, 11.0, 1.0, Color::WHITE.with_alpha(36));
+    // Address-book glyph: book + tab, drawn vector.
+    p.border(
+        Rect::new(
+            carddav_btn.x() + 14.0,
+            carddav_btn.center().y - 8.0,
+            14.0,
+            16.0,
+        ),
+        3.0,
+        1.8,
+        BRAND,
+    );
+    p.line(
+        Point::new(carddav_btn.x() + 18.0, carddav_btn.center().y - 8.0),
+        Point::new(carddav_btn.x() + 18.0, carddav_btn.center().y + 8.0),
+        1.8,
+        BRAND,
+    );
+    text.draw_bold(
+        p,
+        "Contacts (CardDAV)",
+        carddav_btn.x() + 38.0,
+        carddav_btn.center().y + 5.0,
+        13.0,
+        NAVY_TEXT,
+    );
+    text.draw_right(
+        p,
+        &format!("{}", app.address_book.contacts.len()),
+        carddav_btn.right() - 12.0,
+        carddav_btn.center().y + 4.5,
         11.5,
         NAVY_MUTED,
     );
@@ -6106,6 +6455,225 @@ fn handoff_window(app: &App) -> (usize, usize) {
     (start, (start + 4).min(total))
 }
 
+fn carddav_card(w: f32, h: f32) -> Rect {
+    let cw = 760.0f32.min(w - 48.0);
+    let ch = 660.0f32.min(h - 48.0);
+    Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
+}
+
+/// (fields, visible result rows, buttons: deletes toggle,
+/// Sync now, Close). Four rows per page.
+fn carddav_rects(card: Rect, total_rows: usize) -> ([Rect; 3], Vec<Rect>, [Rect; 3]) {
+    let x = card.x() + 28.0;
+    let w = card.width() - 56.0;
+    let fields = std::array::from_fn(|i| Rect::new(x, card.y() + 104.0 + i as f32 * 54.0, w, 40.0));
+    let visible = total_rows.min(4);
+    let rows = (0..visible)
+        .map(|i| Rect::new(x, card.y() + 330.0 + i as f32 * 52.0, w, 44.0))
+        .collect();
+    let bw = (w - 20.0) / 3.0;
+    let buttons = std::array::from_fn(|i| {
+        Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0)
+    });
+    (fields, rows, buttons)
+}
+
+fn carddav_window(app: &App) -> (usize, usize) {
+    let total = app.carddav.model.rows.len();
+    let start = (app.carddav.model.selected / 4) * 4;
+    (start, (start + 4).min(total))
+}
+
+fn draw_carddav_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let card = carddav_card(w, h);
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 16.0, t.dialog_surface());
+    p.border(card, 16.0, 1.0, t.border);
+    crab_mark(p, card.x() + 36.0, card.y() + 36.0, 11.0);
+    text.draw_bold(
+        p,
+        "Contacts (CardDAV)",
+        card.x() + 58.0,
+        card.y() + 42.0,
+        18.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            "Sync the local address book with a CardDAV server. Discovery runs automatically; conflicts are listed for review, never auto-resolved.",
+            12.5,
+            card.width() - 56.0,
+        ),
+        card.x() + 28.0,
+        card.y() + 70.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw_right(
+        p,
+        &format!("{} local contact(s)", app.address_book.contacts.len()),
+        card.right() - 28.0,
+        card.y() + 42.0,
+        12.5,
+        t.text_muted,
+    );
+    let (fields, row_rects, buttons) = carddav_rects(card, app.carddav.model.rows.len());
+    let labels = [
+        "Server (https://...)",
+        "Username",
+        "Password (session only)",
+    ];
+    let values = [
+        app.carddav.server.clone(),
+        app.carddav.username.clone(),
+        "\u{2022}".repeat(app.carddav.password.chars().count()),
+    ];
+    let placeholders = [
+        "https://dav.example.com/",
+        "you@example.com",
+        "app password",
+    ];
+    for i in 0..3 {
+        let fr = fields[i];
+        text.draw(p, labels[i], fr.x(), fr.y() - 6.0, 12.0, t.text_muted);
+        p.rounded_rect(fr, 9.0, t.dialog_card());
+        p.border(
+            fr,
+            9.0,
+            if app.carddav.field == i { 1.6 } else { 1.0 },
+            if app.carddav.field == i {
+                BRAND
+            } else {
+                t.border
+            },
+        );
+        if values[i].is_empty() {
+            text.draw(
+                p,
+                placeholders[i],
+                fr.x() + 14.0,
+                fr.center().y + 5.0,
+                13.5,
+                t.text_faint,
+            );
+        } else {
+            text.draw(
+                p,
+                &text.fit(&values[i], 13.5, fr.width() - 28.0),
+                fr.x() + 14.0,
+                fr.center().y + 5.0,
+                13.5,
+                t.text,
+            );
+        }
+    }
+    text.draw_bold(
+        p,
+        &text.fit(&app.carddav.model.status, 13.0, card.width() - 56.0),
+        card.x() + 28.0,
+        card.y() + 306.0,
+        13.0,
+        t.text,
+    );
+    if app.carddav.model.rows.is_empty() {
+        text.draw(
+            p,
+            "No conflicts, failures or skips to review.",
+            card.x() + 28.0,
+            card.y() + 356.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    let (start, _end) = carddav_window(app);
+    for (offset, rect) in row_rects.iter().enumerate() {
+        let i = start + offset;
+        let row = &app.carddav.model.rows[i];
+        let selected = i == app.carddav.model.selected;
+        p.rounded_rect(
+            *rect,
+            10.0,
+            if selected { t.control } else { t.dialog_card() },
+        );
+        p.border(
+            *rect,
+            10.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { BRAND } else { t.border },
+        );
+        text.draw_bold(
+            p,
+            &row.label,
+            rect.x() + 14.0,
+            rect.y() + 19.0,
+            13.0,
+            if row.needs_review { t.danger } else { t.text },
+        );
+        text.draw(
+            p,
+            &text.fit(&row.detail, 12.0, rect.width() - 28.0),
+            rect.x() + 14.0,
+            rect.y() + 37.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+    if !app.carddav.notice.is_empty() {
+        for (i, line) in text
+            .wrap(&app.carddav.notice, 12.5, card.width() - 56.0)
+            .iter()
+            .take(2)
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                card.x() + 28.0,
+                card.bottom() - 96.0 + i as f32 * 17.0,
+                12.5,
+                t.text_muted,
+            );
+        }
+    }
+    let labels = [
+        if app.carddav.allow_deletes {
+            "Deletes: allowed"
+        } else {
+            "Deletes: off"
+        },
+        if app.carddav_rx.is_some() {
+            "Syncing..."
+        } else {
+            "Sync now"
+        },
+        "Close",
+    ];
+    for (i, (rect, label)) in buttons.iter().zip(labels).enumerate() {
+        button(
+            text,
+            p,
+            *rect,
+            label,
+            if i == 1 {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
+            app.hover,
+            app.theme.kind,
+        );
+    }
+}
+
 fn draw_handoff_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = &app.theme;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
@@ -6991,6 +7559,59 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         }
         return hits;
     }
+    if app.carddav_open {
+        let card = carddav_card(w, h);
+        let (fields, rows, buttons) = carddav_rects(card, app.carddav.model.rows.len());
+        for (i, label) in [
+            format!("CardDAV server: {}", app.carddav.server),
+            format!("CardDAV username: {}", app.carddav.username),
+            // Never put the password itself in the tree.
+            "CardDAV password (session only)".to_string(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            hits.push_semantic(
+                fields[i],
+                format!("carddav-field-{i}"),
+                HitMeta::button(label.clone())
+                    .role(Role::TextField)
+                    .group("carddav fields"),
+            );
+        }
+        let (start, _end) = carddav_window(app);
+        for (offset, r) in rows.iter().enumerate() {
+            let i = start + offset;
+            hits.push_semantic(
+                *r,
+                format!("carddav-row-{i}"),
+                HitMeta::button(app.carddav.model.rows[i].a11y_label.clone())
+                    .role(Role::ListItem)
+                    .selected(i == app.carddav.model.selected)
+                    .group("carddav results"),
+            );
+        }
+        for (i, label) in [
+            if app.carddav.allow_deletes {
+                "Allow deletes on"
+            } else {
+                "Allow deletes off"
+            },
+            "Sync contacts now",
+            "Close CardDAV dialog",
+        ]
+        .iter()
+        .enumerate()
+        {
+            btn(
+                &mut hits,
+                buttons[i],
+                format!("carddav-btn-{i}"),
+                label.to_string(),
+            );
+        }
+        return hits;
+    }
     if app.handoff_open {
         let card = handoff_card(w, h);
         let (start, end) = handoff_window(app);
@@ -7389,6 +8010,12 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         "handoff".into(),
         "Scheduling replies".into(),
     );
+    btn(
+        &mut hits,
+        carddav_btn_rect(app, &l),
+        "carddav".into(),
+        "Contacts CardDAV sync".into(),
+    );
     if let Some(card) = rules_card_rect(app, &l) {
         for (i, rule) in app.store.rules.iter().enumerate() {
             let row = Rect::new(
@@ -7619,6 +8246,37 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
 
+    if app.carddav_open {
+        let card = carddav_card(w, h);
+        let (fields, rows, buttons) = carddav_rects(card, app.carddav.model.rows.len());
+        for (i, r) in fields.iter().enumerate() {
+            if r.contains(pt) {
+                app.carddav.field = i;
+                return;
+            }
+        }
+        let (start, _end) = carddav_window(app);
+        for (offset, r) in rows.iter().enumerate() {
+            if r.contains(pt) {
+                app.carddav.model.selected = start + offset;
+                return;
+            }
+        }
+        for (i, r) in buttons.iter().enumerate() {
+            if r.contains(pt) {
+                match i {
+                    0 => app.carddav.allow_deletes = !app.carddav.allow_deletes,
+                    1 => app.start_carddav_sync(),
+                    _ => app.carddav_open = false,
+                }
+                return;
+            }
+        }
+        if !card.contains(pt) {
+            app.carddav_open = false;
+        }
+        return;
+    }
     if app.handoff_open {
         let card = handoff_card(w, h);
         let (start, end) = handoff_window(app);
@@ -8081,6 +8739,10 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         app.open_handoff_dialog();
         return;
     }
+    if carddav_btn_rect(app, &l).contains(pt) {
+        app.open_carddav_dialog();
+        return;
+    }
     if let Some(card) = rules_card_rect(app, &l) {
         for i in 0..app.store.rules.len() {
             let row = Rect::new(
@@ -8200,7 +8862,14 @@ fn compose_edit(app: &mut App, edit: impl FnOnce(&mut ComposeDraft)) {
 }
 
 fn handle_text(app: &mut App, s: &str) {
-    if app.keys_open && app.key_manager.verify.is_some() {
+    if app.carddav_open {
+        let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
+        match app.carddav.field {
+            0 => app.carddav.server.push_str(&filtered),
+            1 => app.carddav.username.push_str(&filtered),
+            _ => app.carddav.password.push_str(&filtered),
+        }
+    } else if app.keys_open && app.key_manager.verify.is_some() {
         if let Some(ceremony) = &mut app.key_manager.verify {
             ceremony.push_text(s);
         }
@@ -8260,7 +8929,13 @@ fn handle_text(app: &mut App, s: &str) {
 }
 
 fn handle_backspace(app: &mut App) {
-    if app.keys_open && app.key_manager.verify.is_some() {
+    if app.carddav_open {
+        match app.carddav.field {
+            0 => app.carddav.server.pop(),
+            1 => app.carddav.username.pop(),
+            _ => app.carddav.password.pop(),
+        };
+    } else if app.keys_open && app.key_manager.verify.is_some() {
         if let Some(ceremony) = &mut app.key_manager.verify {
             ceremony.backspace();
         }
@@ -8754,6 +9429,7 @@ fn main() {
             || app.poll_refetch()
             || app.poll_idle()
             || app.poll_oauth()
+            || app.poll_carddav()
             || app.poll_productivity()
             || app.is_syncing()
             || !app.pending_sends.is_empty();
@@ -8793,7 +9469,9 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.handoff_open {
+                    if app.carddav_open {
+                        app.carddav_open = false;
+                    } else if app.handoff_open {
                         app.handoff_open = false;
                     } else if app.keys_open && app.key_manager.verify.is_some() {
                         app.key_manager.cancel_verify();
@@ -8822,7 +9500,9 @@ fn main() {
                 }
                 Key::Backspace => handle_backspace(&mut app),
                 Key::Tab => {
-                    if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
+                    if app.carddav_open {
+                        app.carddav.field = (app.carddav.field + 1) % 3;
+                    } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
                         app.key_manager.form.next_field();
                     } else if let Some(state) = &mut app.setup {
                         state.field = (state.field + 1) % 9;
@@ -8839,7 +9519,13 @@ fn main() {
                     }
                 }
                 Key::Enter => {
-                    if app.handoff_open {
+                    if app.carddav_open {
+                        if app.carddav.field < 2 {
+                            app.carddav.field += 1;
+                        } else {
+                            app.start_carddav_sync();
+                        }
+                    } else if app.handoff_open {
                         app.handoff_queue_action();
                     } else if app.keys_open && app.key_manager.verify.is_some() {
                         if app
@@ -8874,6 +9560,8 @@ fn main() {
                         }
                     }
                 }
+                Key::Down if app.carddav_open => app.carddav.model.move_selection(1),
+                Key::Up if app.carddav_open => app.carddav.model.move_selection(-1),
                 Key::Down if app.handoff_open => {
                     if app.handoff_selected + 1 < app.handoff_entries.len() {
                         app.handoff_selected += 1;
@@ -8970,6 +9658,58 @@ mod tests {
             demo_mailbox(now_unix()),
             false,
         )
+    }
+
+    #[test]
+    fn carddav_dialog_opens_validates_and_never_persists_password() {
+        let mut app = demo_app();
+        app.open_carddav_dialog();
+        assert!(app.carddav_open);
+        // Empty server: validation notice, no worker started.
+        app.start_carddav_sync();
+        assert!(app.carddav_rx.is_none());
+        assert!(
+            app.carddav.notice.contains("CardDAV"),
+            "{}",
+            app.carddav.notice
+        );
+        // Plaintext non-loopback with credentials: refused.
+        app.carddav.server = "http://dav.example.com/".into();
+        app.carddav.username = "ada@example.com".into();
+        app.carddav.password = "secret".into();
+        app.start_carddav_sync();
+        assert!(app.carddav_rx.is_none());
+        assert!(
+            app.carddav.notice.contains("plaintext"),
+            "{}",
+            app.carddav.notice
+        );
+        // Semantics tree carries fields/buttons, never the password.
+        let hits = a11y_hits(&app, 1280.0, 800.0);
+        let ids: Vec<&str> = hits.entries().map(|(_, id, _)| id).collect();
+        for expected in ["carddav-field-0", "carddav-field-2", "carddav-btn-1"] {
+            assert!(ids.contains(&expected), "{ids:?}");
+        }
+        for (_, _, meta) in hits.entries() {
+            assert!(!format!("{meta:?}").contains("secret"));
+        }
+        // Typing goes to the focused field only.
+        app.carddav.field = 0;
+        app.carddav.server.clear();
+        handle_text(&mut app, "https://dav.example.com/");
+        assert_eq!(app.carddav.server, "https://dav.example.com/");
+        handle_backspace(&mut app);
+        assert_eq!(app.carddav.server, "https://dav.example.com");
+        // Sidebar entry sits below Scheduling replies and
+        // clear of the pinned rules/queue summary.
+        let l = layout(1280.0, 800.0);
+        let btn = carddav_btn_rect(&app, &l);
+        assert!(btn.y() >= handoff_btn_rect(&app, &l).bottom());
+        assert!(
+            btn.bottom() <= l.sidebar.bottom() - 82.0,
+            "{btn:?} vs sidebar {:?}",
+            l.sidebar
+        );
     }
 
     #[test]

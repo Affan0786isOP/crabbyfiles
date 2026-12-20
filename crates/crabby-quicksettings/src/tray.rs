@@ -16,10 +16,14 @@
 //! - Legacy XEmbed tray icons are explicitly out of scope.
 //!
 //! This crate ships the registry model + overflow/attention
-//! logic and the GUI preview. The D-Bus watcher/host transport
-//! is the integration step for crabby-shell (it already has a
-//! dbus client in the platform crate); nothing here pretends a
-//! live bus connection exists.
+//! logic, the GUI, and the D-Bus watcher/host transport
+//! (`tray_dbus`, over the platform crate's D-Bus client): in
+//! live mode it owns the watcher name when free (serving
+//! Register calls itself) or registers as a host with the
+//! existing watcher, fetches item properties and dbusmenu
+//! layouts, and sends Activate/ContextMenu/Scroll/menu clicks
+//! for real. Demo mode uses the labelled demo registry and
+//! never touches the bus.
 
 pub const WATCHER_SERVICE: &str = "org.kde.StatusNotifierWatcher";
 pub const WATCHER_PATH: &str = "/StatusNotifierWatcher";
@@ -129,12 +133,41 @@ pub struct TrayItem {
     /// transport concern, not modelled here.
     pub icon_name: String,
     pub tooltip: String,
+    /// dbusmenu object path (SNI `Menu` property); empty when
+    /// the item exposes no menu.
+    pub menu_path: String,
+    /// Flattened dbusmenu entries (submenu children indented
+    /// in `label`), fetched by the transport.
+    pub menu_entries: Vec<TrayMenuEntry>,
+    /// Labels only, kept in sync with `menu_entries` for
+    /// display/search consumers.
     pub menu_items: Vec<String>,
     /// User-pinned to the bar: pinned items are never pushed
     /// into overflow (same guarantee as NeedsAttention).
     pub pinned: bool,
     /// Registration order (stable tie-breaker).
     pub seq: u64,
+}
+
+/// One dbusmenu entry. `id` is the com.canonical.dbusmenu
+/// item id sent back with the `clicked` event; separators and
+/// disabled/invisible entries are kept (labelled) so the menu
+/// shape stays honest, but only enabled visible non-separator
+/// entries are clickable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayMenuEntry {
+    pub id: i32,
+    pub label: String,
+    pub enabled: bool,
+    pub visible: bool,
+    pub separator: bool,
+    pub depth: u8,
+}
+
+impl TrayMenuEntry {
+    pub fn clickable(&self) -> bool {
+        self.enabled && self.visible && !self.separator
+    }
 }
 
 /// Caps applied to app-supplied strings at registration, so a
@@ -145,14 +178,40 @@ pub const MAX_TOOLTIP_CHARS: usize = 256;
 pub const MAX_MENU_ITEMS: usize = 32;
 pub const MAX_MENU_ITEM_CHARS: usize = 128;
 pub const MAX_ID_CHARS: usize = 256;
+/// Registry cap: hostile SNI apps cannot grow the bar without bound.
+pub const MAX_TRAY_ITEMS: usize = 256;
 
+fn is_format_spoof(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                | '\u{feff}' | '\u{00ad}' | '\u{2060}'..='\u{2064}'
+        )
+}
 fn sanitize_text(raw: &str, max_chars: usize) -> String {
+    // Bound scanned input too: a megabyte of control chars is
+    // not scanned just to find the first printable one.
     raw.chars()
-        .filter(|c| !c.is_control())
+        .take(max_chars.saturating_mul(4).saturating_add(64))
+        .filter(|c| !is_format_spoof(*c))
         .take(max_chars)
         .collect::<String>()
         .trim()
         .to_string()
+}
+fn validate_identity(raw: &str, what: &str) -> Result<String, String> {
+    // Identity is rejected, never truncated/stripped into a
+    // collision with another app's service/path.
+    if raw.chars().take(MAX_ID_CHARS + 1).count() > MAX_ID_CHARS {
+        return Err(format!("tray item {what} is too long"));
+    }
+    if raw != raw.trim() || raw.chars().any(is_format_spoof) {
+        return Err(format!(
+            "tray item {what} contains control/format characters"
+        ));
+    }
+    Ok(raw.to_string())
 }
 
 impl TrayItem {
@@ -166,9 +225,11 @@ impl TrayItem {
     /// fields are sanitized in place. Returns a reason when the
     /// item cannot be registered at all.
     pub fn validate_and_sanitize(&mut self) -> Result<(), String> {
-        self.service = sanitize_text(&self.service, MAX_ID_CHARS);
-        self.path = sanitize_text(&self.path, MAX_ID_CHARS);
-        self.app_id = sanitize_text(&self.app_id, MAX_ID_CHARS);
+        self.service = validate_identity(&self.service, "service")?;
+        self.path = validate_identity(&self.path, "path")?;
+        if !self.app_id.is_empty() {
+            self.app_id = validate_identity(&self.app_id, "app id")?;
+        }
         if self.service.is_empty() {
             return Err("tray item has no service (bus name)".into());
         }
@@ -189,9 +250,39 @@ impl TrayItem {
         }
         self.icon_name = sanitize_text(&self.icon_name, MAX_ID_CHARS);
         self.tooltip = sanitize_text(&self.tooltip, MAX_TOOLTIP_CHARS);
+        if !self.menu_path.is_empty() {
+            self.menu_path = validate_identity(&self.menu_path, "menu path")?;
+            if !self.menu_path.starts_with('/') {
+                return Err("tray item menu path is not an object path".into());
+            }
+        }
+        self.menu_entries = self
+            .menu_entries
+            .iter()
+            .take(MAX_MENU_ITEMS * 4)
+            .map(|e| TrayMenuEntry {
+                id: e.id,
+                label: sanitize_text(&e.label, MAX_MENU_ITEM_CHARS),
+                enabled: e.enabled,
+                visible: e.visible,
+                separator: e.separator,
+                depth: e.depth.min(8),
+            })
+            .filter(|e| e.separator || !e.label.is_empty())
+            .take(MAX_MENU_ITEMS)
+            .collect();
+        if !self.menu_entries.is_empty() {
+            self.menu_items = self
+                .menu_entries
+                .iter()
+                .filter(|e| e.visible && !e.separator)
+                .map(|e| e.label.clone())
+                .collect();
+        }
         self.menu_items = self
             .menu_items
             .iter()
+            .take(MAX_MENU_ITEMS * 4)
             .map(|m| sanitize_text(m, MAX_MENU_ITEM_CHARS))
             .filter(|m| !m.is_empty())
             .take(MAX_MENU_ITEMS)
@@ -203,13 +294,24 @@ impl TrayItem {
     /// tooltip, for overflow-flyout search. Empty query matches
     /// everything.
     pub fn matches_query(&self, query: &str) -> bool {
-        let q = query.trim().to_lowercase();
+        let q: String = query
+            .trim()
+            .chars()
+            .take(128)
+            .collect::<String>()
+            .to_lowercase();
         if q.is_empty() {
             return true;
         }
-        self.title.to_lowercase().contains(&q)
-            || self.app_id.to_lowercase().contains(&q)
-            || self.tooltip.to_lowercase().contains(&q)
+        let contains = |field: &str| {
+            field
+                .chars()
+                .take(512)
+                .collect::<String>()
+                .to_lowercase()
+                .contains(&q)
+        };
+        contains(&self.title) || contains(&self.app_id) || contains(&self.tooltip)
     }
 }
 
@@ -240,11 +342,19 @@ impl TrayRegistry {
     pub fn try_register(&mut self, mut item: TrayItem) -> Result<bool, String> {
         item.validate_and_sanitize()?;
         let key = item.key();
-        if let Some(slot) = self.items.iter_mut().find(|i| i.key() == key) {
+        if let Some(slot) = self
+            .items
+            .iter_mut()
+            .find(|i| i.service == item.service && i.path == item.path)
+        {
             item.seq = slot.seq;
             item.pinned = slot.pinned;
             *slot = item;
             return Ok(true);
+        }
+        let _ = key;
+        if self.items.len() >= MAX_TRAY_ITEMS {
+            return Err(format!("tray registry is full ({MAX_TRAY_ITEMS} items)"));
         }
         if self.next_seq == u64::MAX {
             // Renumber in registration order instead of wrapping
@@ -452,6 +562,19 @@ pub fn demo_registry() -> TrayRegistry {
         status,
         icon_name: icon.into(),
         tooltip: tip.into(),
+        menu_path: "/MenuBar".into(),
+        menu_entries: menu
+            .iter()
+            .enumerate()
+            .map(|(i, s)| TrayMenuEntry {
+                id: i as i32 + 1,
+                label: s.to_string(),
+                enabled: true,
+                visible: true,
+                separator: false,
+                depth: 0,
+            })
+            .collect(),
         menu_items: menu.iter().map(|s| s.to_string()).collect(),
         pinned: false,
         seq: 0,
@@ -546,6 +669,8 @@ mod tests {
             status,
             icon_name: "app".into(),
             tooltip: String::new(),
+            menu_path: String::new(),
+            menu_entries: vec![],
             menu_items: vec![],
             pinned: false,
             seq: 0,
@@ -702,6 +827,29 @@ mod tests {
         assert_eq!(r.search("").len(), r.len());
         assert!(r.search("no-such-app").is_empty());
         assert_eq!(r.search("unread").len(), 1, "tooltip is searched");
+    }
+
+    #[test]
+    fn depth_registry_and_sanitize_are_bounded() {
+        let mut r = TrayRegistry::new();
+        for i in 0..400 {
+            let _ = r.try_register(item(&format!(":1.{i}"), TrayStatus::Active));
+        }
+        assert!(r.len() <= 256, "registry grew to {}", r.len());
+        // Re-registering an existing item still works at the cap.
+        assert_eq!(r.try_register(item(":1.0", TrayStatus::Passive)), Ok(true));
+        let mut noisy = item(":1.999", TrayStatus::Active);
+        noisy.title = format!("{}Mail", "\u{7}".repeat(100_000));
+        noisy.menu_items = (0..100_000).map(|_| "\u{7}".to_string()).collect();
+        let mut r2 = TrayRegistry::new();
+        r2.try_register(noisy).unwrap();
+        let stored = r2.get(":1.999", "/StatusNotifierItem").unwrap();
+        assert_eq!(
+            stored.title, ":1.999",
+            "bounded scan falls back, never stores controls"
+        );
+        assert!(stored.menu_items.is_empty());
+        assert!(!stored.matches_query(&"x".repeat(100_000)));
     }
 
     #[test]

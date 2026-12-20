@@ -625,6 +625,17 @@ impl AnnotationStore {
                 }
             }
         }
+        if self.items.len() > MAX_ANNOTATIONS {
+            // `items` is public, so an over-cap store is
+            // reachable: never present the capped export as
+            // the complete annotation list.
+            out.push_str(&format!(
+                "\n> Export truncated at cap: showing {} of {} annotations; {} omitted.\n",
+                MAX_ANNOTATIONS,
+                self.items.len(),
+                self.items.len() - MAX_ANNOTATIONS
+            ));
+        }
         out
     }
 
@@ -731,7 +742,24 @@ impl AnnotationStore {
         store
     }
 
+    /// Refuse to persist an over-cap store: `to_json` caps
+    /// at [`MAX_ANNOTATIONS`], so saving would silently
+    /// destroy the excess annotations on disk.
+    fn check_saveable(&self) -> std::io::Result<()> {
+        if self.items.len() > MAX_ANNOTATIONS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "annotation store holds {} items (cap {MAX_ANNOTATIONS}); refusing to save a truncated sidecar",
+                    self.items.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn save(&self, sidecar: &Path, document_name: &str) -> std::io::Result<()> {
+        self.check_saveable()?;
         crate::atomic_write(sidecar, self.to_json(document_name).to_pretty().as_bytes())
     }
 
@@ -741,6 +769,7 @@ impl AnnotationStore {
     /// file planted between probe and write is preserved and
     /// reported instead of clobbered.
     pub fn save_new(&self, sidecar: &Path, document_name: &str) -> std::io::Result<()> {
+        self.check_saveable()?;
         crate::atomic_write_new(sidecar, self.to_json(document_name).to_pretty().as_bytes())
     }
 
@@ -1328,6 +1357,47 @@ mod tests {
         assert!(md.contains("## Page 1"));
         assert!(md.contains("**Underline** [resolved] (Roshan): key phrase"));
         assert!(md.contains("**Text box**"));
+    }
+
+    #[test]
+    fn proof4_over_cap_store_export_notices_and_save_refuses() {
+        // `items` is public: a store can hold more than the
+        // cap. Export must say it omitted some, and save
+        // must refuse rather than silently truncating the
+        // sidecar (destroying the excess on disk).
+        let mut store = AnnotationStore::new();
+        for i in 0..MAX_ANNOTATIONS + 2 {
+            store.items.push(Annotation {
+                id: i as u64 + 1,
+                page: 0,
+                kind: AnnotationKind::Note {
+                    at: (0.0, 0.0),
+                    text: format!("n{i}"),
+                },
+                created_unix: 0,
+                quote: None,
+                author: None,
+                modified_unix: 0,
+                resolved: false,
+            });
+        }
+        let md = store.export_markdown("doc.pdf");
+        assert!(
+            md.contains("truncated"),
+            "export must notice: tail={}",
+            &md[md.len().saturating_sub(200)..]
+        );
+        assert!(md.contains("2 omitted"), "export must count omissions");
+        let dir = std::env::temp_dir().join(format!("crabby-proof4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("doc.pdf.crabby.json");
+        let err = store.save(&sidecar, "doc.pdf").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!sidecar.exists(), "refused save writes nothing");
+        let err = store.save_new(&sidecar, "doc.pdf").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!sidecar.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

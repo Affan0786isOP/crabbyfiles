@@ -40,14 +40,19 @@ use crate::bundle::{
     pack_bundle, serialize_bundle, validate_recipe, Recipe, RecipeReport, Representation,
 };
 use crate::capture::{simulate_capture, CaptureConfig, CaptureReport, Observation};
+use crate::cards::{card_summary_for_entry, CardKind};
 use crate::collections::{diff_entries, ranked_search, DiffLine, RankedHit};
+use crate::compress::{history_compression_report, HistoryCompressionReport};
 use crate::convert::{convert_entry_value, ValueKind};
+use crate::dataquery::{query_entry_data, DataQueryOutcome};
 use crate::dlp::{preset_policy, simulate_policy, Channel, Destination, DlpSimulation};
 use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
 use crate::fingerprint::{dedupe_clusters, ClusterReport, DEFAULT_CLUSTER_THRESHOLD};
 use crate::forensics::{reconstruct_timeline, ForensicConfig, TimelineReport};
 use crate::frecency::{rank_frecency, FrecencyWeights, RankedEntry};
+use crate::fuzzy::{fuzzy_search, FuzzyReport};
 use crate::grid::{convert_entry_grid, GridConversion, GridFormat};
+use crate::handoff::{plan_handoff, HandoffChannel, HandoffPlan};
 use crate::insights::{
     conversion_report_for_entry, explain_match, explain_query, history_report, near_duplicates,
     retention_forecast, ConversionReport, HistoryReport, MatchExplanation, NearDuplicateReport,
@@ -56,6 +61,15 @@ use crate::insights::{
 use crate::interchange::{parse_cf_html, CfHtml};
 use crate::journal::{plan_bulk, BulkAction, BulkPlan};
 use crate::langdetect::{analyze_entry, LanguageReport};
+use crate::leap15::{
+    containment_clusters, encoding_report as leap15_encoding_report, rhythm_report, topic_report,
+    ContainmentReport, EncodingReport, RhythmReport, TopicReport,
+};
+use crate::leap16::{
+    agenda_history, link_census_history, shell_lint_entry, AgendaReport, LinkCensus,
+    ShellLintReport,
+};
+use crate::markdown::{convert_entry_markdown, MarkdownConversion};
 use crate::metrics::{entry_metrics, TextMetrics};
 use crate::mime::{negotiate_mime, NegotiatedMime};
 use crate::model::RetentionPolicy;
@@ -67,14 +81,19 @@ use crate::paste::{
     PasteTarget, SequenceSeparator,
 };
 use crate::query::{search_history, QueryReport};
+use crate::ranksearch::{bm25_search, Bm25Report};
+use crate::schedule::{schedule_report, SchedulePolicy, ScheduleReport};
 use crate::share::{
     expand_template, negotiate_format, plan_import_conflicts, redact_entry, ImportCandidate,
     ImportConflictPolicy, ImportPlan, NegotiatedPayload, RedactionPolicy, RedactionReport,
     TargetCaps,
 };
+use crate::smartpaste::{run_pipeline, PipelineReport, SmartStep};
 use crate::storage::{
     plan_quota, plan_storage, ChunkConfig, EvictionPolicy, QuotaPlan, StoragePlan, TierPolicy,
 };
+use crate::tables::{table_report, TableReport};
+use crate::transcribe::{transcribe_entry, TranscribeMode, Transcription};
 use crate::transform::{parse_pipeline, preview_pipeline, PipelinePreview};
 use crate::vault::{redaction_plan_for_entry, RedactionPlan};
 
@@ -86,6 +105,186 @@ pub struct InsightsBundle {
     pub report: HistoryReport,
     pub near_duplicates: NearDuplicateReport,
     pub retention: RetentionForecast,
+}
+
+/// Leap-17..23 report-only inventory subsystems, wired
+/// into the agent facade as `inventory_entry` /
+/// `inventory_census` (plus `inventory_schema_*` for
+/// JSON-Schema validation, which needs a schema text).
+/// Every subsystem excludes effective-sensitive entries
+/// before scanning and its summary lines carry counts
+/// and kinds only, so these verbs cannot reveal or
+/// probe sensitive content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InventoryKind {
+    Numeric,
+    Identifier,
+    Network,
+    Geo,
+    Env,
+    Sql,
+    Patch,
+    Http,
+    JsonSchema,
+    Path,
+    Css,
+    Regex,
+    Manifest,
+    Ngram,
+    Fence,
+    Shortcut,
+    GitLog,
+    Docker,
+    Semver,
+    Spdx,
+    Svg,
+    Bib,
+    Qr,
+    Systemd,
+    Crontab,
+    Csv,
+    Schema,
+    Email,
+    Ini,
+    Make,
+    Zone,
+    Graphql,
+    Proto,
+    Prom,
+    OpenApi,
+    K8s,
+    Tf,
+    Nginx,
+    Pgn,
+    Subtitle,
+}
+
+impl InventoryKind {
+    pub const ALL: [InventoryKind; 40] = [
+        InventoryKind::Numeric,
+        InventoryKind::Identifier,
+        InventoryKind::Network,
+        InventoryKind::Geo,
+        InventoryKind::Env,
+        InventoryKind::Sql,
+        InventoryKind::Patch,
+        InventoryKind::Http,
+        InventoryKind::JsonSchema,
+        InventoryKind::Path,
+        InventoryKind::Css,
+        InventoryKind::Regex,
+        InventoryKind::Manifest,
+        InventoryKind::Ngram,
+        InventoryKind::Fence,
+        InventoryKind::Shortcut,
+        InventoryKind::GitLog,
+        InventoryKind::Docker,
+        InventoryKind::Semver,
+        InventoryKind::Spdx,
+        InventoryKind::Svg,
+        InventoryKind::Bib,
+        InventoryKind::Qr,
+        InventoryKind::Systemd,
+        InventoryKind::Crontab,
+        InventoryKind::Csv,
+        InventoryKind::Schema,
+        InventoryKind::Email,
+        InventoryKind::Ini,
+        InventoryKind::Make,
+        InventoryKind::Zone,
+        InventoryKind::Graphql,
+        InventoryKind::Proto,
+        InventoryKind::Prom,
+        InventoryKind::OpenApi,
+        InventoryKind::K8s,
+        InventoryKind::Tf,
+        InventoryKind::Nginx,
+        InventoryKind::Pgn,
+        InventoryKind::Subtitle,
+    ];
+    pub fn token(self) -> &'static str {
+        match self {
+            InventoryKind::Numeric => "numeric",
+            InventoryKind::Identifier => "identifier",
+            InventoryKind::Network => "network",
+            InventoryKind::Geo => "geo",
+            InventoryKind::Env => "env",
+            InventoryKind::Sql => "sql",
+            InventoryKind::Patch => "patch",
+            InventoryKind::Http => "http",
+            InventoryKind::JsonSchema => "json-schema",
+            InventoryKind::Path => "path",
+            InventoryKind::Css => "css",
+            InventoryKind::Regex => "regex",
+            InventoryKind::Manifest => "manifest",
+            InventoryKind::Ngram => "ngram",
+            InventoryKind::Fence => "fence",
+            InventoryKind::Shortcut => "shortcut",
+            InventoryKind::GitLog => "git-log",
+            InventoryKind::Docker => "docker",
+            InventoryKind::Semver => "semver",
+            InventoryKind::Spdx => "spdx",
+            InventoryKind::Svg => "svg",
+            InventoryKind::Bib => "bib",
+            InventoryKind::Qr => "qr",
+            InventoryKind::Systemd => "systemd",
+            InventoryKind::Crontab => "crontab",
+            InventoryKind::Csv => "csv",
+            InventoryKind::Schema => "schema",
+            InventoryKind::Email => "email",
+            InventoryKind::Ini => "ini",
+            InventoryKind::Make => "make",
+            InventoryKind::Zone => "zone",
+            InventoryKind::Graphql => "graphql",
+            InventoryKind::Proto => "proto",
+            InventoryKind::Prom => "prom",
+            InventoryKind::OpenApi => "openapi",
+            InventoryKind::K8s => "k8s",
+            InventoryKind::Tf => "tf",
+            InventoryKind::Nginx => "nginx",
+            InventoryKind::Pgn => "pgn",
+            InventoryKind::Subtitle => "subtitle",
+        }
+    }
+    pub fn from_token(token: &str) -> Option<InventoryKind> {
+        InventoryKind::ALL
+            .into_iter()
+            .find(|kind| kind.token() == token)
+    }
+}
+
+/// Normalised census over one inventory subsystem.
+/// `scanned` counts non-sensitive entries examined
+/// (Leap-22/23 censuses report matched documents only,
+/// so there `scanned == matched == documents`),
+/// `matched` entries matched the subsystem shape,
+/// `total` is its headline count, and `hits` lists
+/// (entry id, per-entry headline count). No entry text,
+/// names or values appear here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InventoryCensus {
+    pub kind: InventoryKind,
+    pub scanned: usize,
+    pub matched: usize,
+    pub total: usize,
+    pub hits: Vec<(u64, usize)>,
+}
+
+impl InventoryCensus {
+    /// Content-free summary lines for display/CLI use.
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "{}: {} scanned, {} matched, {} total",
+            self.kind.token(),
+            self.scanned,
+            self.matched,
+            self.total
+        )];
+        for (id, count) in &self.hits {
+            lines.push(format!("entry {id}: {count}"));
+        }
+        lines
+    }
 }
 
 /// In-memory audit bound. Repeated refused calls must not
@@ -646,6 +845,160 @@ impl AgentApi {
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "markdown_convert",
+                description: "Leap-12 convert one entry Markdown->HTML/plain or HTML->Markdown (safe subset, unsafe links dropped); sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "card_summary",
+                description: "Leap-12 detect/summarise one entry as a vCard or iCalendar event; sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "fuzzy_search",
+                description: "Leap-12 typo-tolerant search (edit distance/phonetic/initials) with diagnostics; sensitive entries never searched or counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "handoff_plan",
+                description: "Leap-12 cross-device handoff plan for a channel (budget, frames, expiry); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "schedule_report",
+                description: "Leap-12 retention schedule report for a preset (grace, quiet hours, projection, pin review); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "compress_history",
+                description: "Leap-13 compression-potential report over history (LZ77/Huffman); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "transcribe_entry",
+                description: "Leap-13 transcribe one entry (braille/braille2/unbraille/morse/unmorse/nato/unnato/spoken); sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "data_query",
+                description: "Leap-13 JSONPath-lite query over one entry's JSON/YAML/TOML content; sensitive entries refused, sensitive-looking hits dropped",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "rhythm_report",
+                description: "Leap-15 temporal rhythm report (hour-of-week, kind transitions, streaks); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "topic_report",
+                description: "Leap-15 TF-IDF topic extraction with co-occurrence; terms come from non-sensitive entries only",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "containment_clusters",
+                description: "Leap-15 line-containment clusters with keeper recommendation; sensitive entries never fingerprinted or listed",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "encoding_report",
+                description: "Leap-15 encoding forensics for one entry (BOM, line endings, mojibake, invisible controls); sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "shell_lint",
+                description: "Leap-16 shell-command paste-safety lint for one entry (report only, argument text never returned); sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "link_census",
+                description: "Leap-16 link inventory census over history (canonicalised, credentials/tracking stripped); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "date_agenda",
+                description: "Leap-16 date-mention agenda over history, soonest first; sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "table_report",
+                description: "Leap-14 extract HTML/RTF tables and lists from one entry as Markdown/CSV/TSV; sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "bm25_search",
+                description: "Leap-14 BM25 ranked search with typo expansion and per-term explanations; sensitive entries never searched or counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "smart_pipeline",
+                description: "Leap-14 smart-paste cleanup pipeline over one entry with counts-only change report; sensitive entries and sensitive-producing steps refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "inventory_entry",
+                description: "Leap-17..23 report-only inventory summary for one entry (numeric/identifier/network/geo/env/sql/patch/http/json-schema/path/css/regex/manifest/ngram/fence/shortcut/git-log/docker/semver/spdx/svg/bib/qr/systemd/crontab/csv/email/ini/make/zone/graphql/proto/prom/openapi/k8s/tf/nginx/pgn/subtitle); sensitive entries refused, summary lines carry counts and kinds only",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "inventory_census",
+                description: "Leap-17..23 inventory census over history (same subsystems as inventory_entry); sensitive entries excluded before scanning, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "inventory_schema_entry",
+                description: "Leap-21 validate one entry against a caller-supplied JSON Schema, summary lines only; sensitive entries and sensitive-looking schema text refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "inventory_schema_census",
+                description: "Leap-21 JSON-Schema validation census over history; sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason,
             },
             ActionInfo {
                 name: "clear_unpinned",
@@ -2167,6 +2520,577 @@ impl AgentApi {
         })
     }
 
+    /// Shared Leap-12 read gate: audits refusals with
+    /// the action name only, never entry text.
+    fn read_gate(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if self.permissions.can_read {
+            return Ok(());
+        }
+        self.log(
+            now,
+            action,
+            "no read permission".into(),
+            false,
+            "no state changed",
+        );
+        Err("permission denied: agent may not read clipboard history".into())
+    }
+
+    fn leap12_entry(&mut self, action: &str, id: u64, now: i64) -> Result<Entry, String> {
+        self.read_gate(action, now)?;
+        self.history.get(id).cloned().ok_or_else(|| {
+            self.log(
+                now,
+                action,
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            format!("no entry with id {id}")
+        })
+    }
+
+    /// Leap-12 Markdown conversion; sensitive refused.
+    pub fn markdown_convert(&mut self, id: u64, token: &str, now: i64) -> Result<String, String> {
+        let entry = self.leap12_entry("markdown_convert", id, now)?;
+        let conversion = MarkdownConversion::from_token(token).ok_or_else(|| {
+            self.log(
+                now,
+                "markdown_convert",
+                "bad conversion".into(),
+                false,
+                "no state changed",
+            );
+            "unknown markdown conversion".to_string()
+        })?;
+        convert_entry_markdown(&entry, conversion).map_err(|e| {
+            self.log(
+                now,
+                "markdown_convert",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-12 vCard/iCalendar summary; sensitive refused.
+    pub fn card_summary(&mut self, id: u64, now: i64) -> Result<(CardKind, String), String> {
+        let entry = self.leap12_entry("card_summary", id, now)?;
+        card_summary_for_entry(&entry).map_err(|e| {
+            self.log(
+                now,
+                "card_summary",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-12 typo-tolerant search; sensitive entries
+    /// are never searched or counted.
+    pub fn fuzzy_search(
+        &mut self,
+        query: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<FuzzyReport, String> {
+        self.read_gate("fuzzy_search", now)?;
+        fuzzy_search(&self.history, query, limit).map_err(|e| {
+            self.log(
+                now,
+                "fuzzy_search",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-12 handoff plan; sensitive entries excluded
+    /// even when explicitly requested by id.
+    pub fn handoff_plan(
+        &mut self,
+        ids: &[u64],
+        token: &str,
+        ttl: i64,
+        now: i64,
+    ) -> Result<HandoffPlan, String> {
+        self.read_gate("handoff_plan", now)?;
+        let channel = HandoffChannel::from_token(token).ok_or_else(|| {
+            self.log(
+                now,
+                "handoff_plan",
+                "bad channel".into(),
+                false,
+                "no state changed",
+            );
+            "unknown handoff channel".to_string()
+        })?;
+        plan_handoff(&self.history, ids, channel, ttl, now).map_err(|e| {
+            self.log(
+                now,
+                "handoff_plan",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-12 retention schedule report for a preset;
+    /// sensitive entries excluded, never counted.
+    pub fn schedule_report(
+        &mut self,
+        preset: &str,
+        days: usize,
+        now: i64,
+    ) -> Result<ScheduleReport, String> {
+        self.read_gate("schedule_report", now)?;
+        let policy = SchedulePolicy::preset(preset).ok_or_else(|| {
+            self.log(
+                now,
+                "schedule_report",
+                "bad preset".into(),
+                false,
+                "no state changed",
+            );
+            "unknown schedule preset".to_string()
+        })?;
+        schedule_report(&self.history, &policy, now, days).map_err(|e| {
+            self.log(
+                now,
+                "schedule_report",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-13 compression potential over the history;
+    /// sensitive entries excluded, never counted.
+    pub fn compress_history(&mut self, now: i64) -> Result<HistoryCompressionReport, String> {
+        self.read_gate("compress_history", now)?;
+        Ok(history_compression_report(&self.history))
+    }
+
+    /// Leap-13 transcription of one entry; sensitive
+    /// entries refused in every mode.
+    pub fn transcribe_entry(
+        &mut self,
+        id: u64,
+        token: &str,
+        now: i64,
+    ) -> Result<Transcription, String> {
+        let entry = self.leap12_entry("transcribe_entry", id, now)?;
+        let mode = TranscribeMode::from_token(token).ok_or_else(|| {
+            self.log(
+                now,
+                "transcribe_entry",
+                "bad mode".into(),
+                false,
+                "no state changed",
+            );
+            "unknown transcription mode".to_string()
+        })?;
+        transcribe_entry(&entry, mode).map_err(|e| {
+            self.log(
+                now,
+                "transcribe_entry",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-13 JSONPath-lite query over one entry;
+    /// sensitive entries refused.
+    pub fn data_query(
+        &mut self,
+        id: u64,
+        path: &str,
+        now: i64,
+    ) -> Result<DataQueryOutcome, String> {
+        let entry = self.leap12_entry("data_query", id, now)?;
+        query_entry_data(&entry, None, path).map_err(|e| {
+            self.log(
+                now,
+                "data_query",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-14 table/list census of one entry; counts
+    /// only, sensitive entries refused (re-detected).
+    pub fn table_report(&mut self, id: u64, now: i64) -> Result<TableReport, String> {
+        let entry = self.leap12_entry("table_report", id, now)?;
+        if entry.is_sensitive() {
+            self.log(
+                now,
+                "table_report",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            return Err("sensitive entries are refused".into());
+        }
+        let report = table_report(&entry.text).map_err(|e| {
+            self.log(
+                now,
+                "table_report",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        // Success is audited too (counts only), not just
+        // refusals.
+        self.log(
+            now,
+            "table_report",
+            format!(
+                "entry {id}: {} tables, {} rows",
+                report.tables, report.total_rows
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Leap-14 BM25 ranked search; sensitive entries are
+    /// never indexed, hit or counted. Hits carry ids,
+    /// scores and query-term contributions only.
+    pub fn bm25_search(
+        &mut self,
+        query: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<Bm25Report, String> {
+        self.read_gate("bm25_search", now)?;
+        let report = bm25_search(&self.history, query, limit).map_err(|e| {
+            self.log(
+                now,
+                "bm25_search",
+                "bad query".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        // Counts only — never the query text.
+        self.log(
+            now,
+            "bm25_search",
+            format!(
+                "{} hits over {} docs",
+                report.hits.len(),
+                report.docs_indexed
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Leap-14 smart-paste pipeline dry-run over one
+    /// entry: per-step change counts only, the transformed
+    /// text is not returned. Sensitive entries refused.
+    pub fn smart_pipeline(
+        &mut self,
+        id: u64,
+        step_tokens: &[&str],
+        now: i64,
+    ) -> Result<PipelineReport, String> {
+        let entry = self.leap12_entry("smart_pipeline", id, now)?;
+        if entry.is_sensitive() {
+            self.log(
+                now,
+                "smart_pipeline",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            return Err("sensitive entries are refused".into());
+        }
+        let mut steps = Vec::new();
+        for token in step_tokens {
+            match SmartStep::from_token(token) {
+                Some(step) => steps.push(step),
+                None => {
+                    self.log(
+                        now,
+                        "smart_pipeline",
+                        "bad step".into(),
+                        false,
+                        "no state changed",
+                    );
+                    return Err("unknown smart-paste step".into());
+                }
+            }
+        }
+        let report = run_pipeline(&entry.text, &steps)
+            .map(|(_, report)| report)
+            .map_err(|e| {
+                self.log(
+                    now,
+                    "smart_pipeline",
+                    format!("entry {id}: refused"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.log(
+            now,
+            "smart_pipeline",
+            format!(
+                "entry {id}: {} steps, {} -> {} bytes",
+                report.steps.len(),
+                report.input_bytes,
+                report.output_bytes
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Leap-15 temporal rhythm report; sensitive entries
+    /// are excluded before bucketing and never counted.
+    pub fn rhythm_report(&mut self, now: i64) -> Result<RhythmReport, String> {
+        self.read_gate("rhythm_report", now)?;
+        Ok(rhythm_report(&self.history, now))
+    }
+
+    /// Leap-15 TF-IDF topic report; terms derive only
+    /// from non-sensitive entries.
+    pub fn topic_report(&mut self, limit: usize, now: i64) -> Result<TopicReport, String> {
+        self.read_gate("topic_report", now)?;
+        topic_report(&self.history, limit).map_err(|e| {
+            self.log(
+                now,
+                "topic_report",
+                "bad limit".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-15 line-containment clusters; sensitive
+    /// entries are never fingerprinted, clustered or
+    /// listed.
+    pub fn containment_clusters(
+        &mut self,
+        threshold: f64,
+        now: i64,
+    ) -> Result<ContainmentReport, String> {
+        self.read_gate("containment_clusters", now)?;
+        containment_clusters(&self.history, threshold).map_err(|e| {
+            self.log(
+                now,
+                "containment_clusters",
+                "bad threshold".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-15 encoding forensics for one entry; counts
+    /// only, sensitive entries refused (re-detected).
+    pub fn encoding_report(&mut self, id: u64, now: i64) -> Result<EncodingReport, String> {
+        let entry = self.leap12_entry("encoding_report", id, now)?;
+        if entry.is_sensitive() {
+            self.log(
+                now,
+                "encoding_report",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            return Err("sensitive entries are refused".into());
+        }
+        leap15_encoding_report(&entry).map_err(|e| {
+            self.log(
+                now,
+                "encoding_report",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-16 shell paste-safety lint for one entry;
+    /// report-only, sensitive entries refused (re-detected),
+    /// argument text never returned.
+    pub fn shell_lint(&mut self, id: u64, now: i64) -> Result<ShellLintReport, String> {
+        let entry = self.leap12_entry("shell_lint", id, now)?;
+        shell_lint_entry(&entry).map_err(|e| {
+            self.log(
+                now,
+                "shell_lint",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-16 link census over history; sensitive entries
+    /// are excluded before scanning and never counted, and
+    /// canonical links carry no credentials or tracking.
+    pub fn link_census(&mut self, now: i64) -> Result<LinkCensus, String> {
+        self.read_gate("link_census", now)?;
+        Ok(link_census_history(&self.history))
+    }
+
+    /// Leap-16 date-mention agenda over history; sensitive
+    /// entries are excluded before scanning and never
+    /// counted.
+    pub fn date_agenda(&mut self, limit: usize, now: i64) -> Result<AgendaReport, String> {
+        self.read_gate("date_agenda", now)?;
+        agenda_history(&self.history, now, limit).map_err(|e| {
+            self.log(
+                now,
+                "date_agenda",
+                "bad limit".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-17..23 inventory report for one entry, as
+    /// content-free summary lines. Read-gated; sensitive
+    /// entries are refused by every subsystem (and
+    /// re-detected there), refusals are audited without
+    /// content. `Schema` needs a schema text: use
+    /// `inventory_schema_entry`.
+    pub fn inventory_entry(
+        &mut self,
+        id: u64,
+        kind: InventoryKind,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        let entry = self.leap12_entry("inventory_entry", id, now)?;
+        let result = inventory_entry_lines(&entry, kind);
+        if result.is_err() {
+            self.log(
+                now,
+                "inventory_entry",
+                format!("entry {id} {}: refused", kind.token()),
+                false,
+                "no state changed",
+            );
+        }
+        result
+    }
+
+    /// Leap-17..23 inventory census over history.
+    /// Read-gated; sensitive entries are excluded before
+    /// scanning and never counted, so the census cannot
+    /// be used as a secret-presence oracle.
+    pub fn inventory_census(
+        &mut self,
+        kind: InventoryKind,
+        limit: usize,
+        now: i64,
+    ) -> Result<InventoryCensus, String> {
+        self.read_gate("inventory_census", now)?;
+        let result = inventory_census_of(&self.history, kind, limit);
+        if result.is_err() {
+            self.log(
+                now,
+                "inventory_census",
+                format!("{}: refused", kind.token()),
+                false,
+                "no state changed",
+            );
+        }
+        result
+    }
+
+    /// Validate one entry against a caller-supplied JSON
+    /// Schema (Leap-21), summary lines only. The schema
+    /// text is caller input and is itself refused when it
+    /// looks sensitive; the entry is refused when
+    /// effective-sensitive.
+    pub fn inventory_schema_entry(
+        &mut self,
+        id: u64,
+        schema_text: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        let entry = self.leap12_entry("inventory_schema_entry", id, now)?;
+        crate::leap21::schema_validate_entry(schema_text, &entry)
+            .map(|report| crate::leap21::schema_summary_lines(&report))
+            .map_err(|e| {
+                self.log(
+                    now,
+                    "inventory_schema_entry",
+                    format!("entry {id}: refused"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })
+    }
+
+    /// JSON-Schema census over history (Leap-21).
+    pub fn inventory_schema_census(
+        &mut self,
+        schema_text: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<InventoryCensus, String> {
+        self.read_gate("inventory_schema_census", now)?;
+        let c = crate::leap21::schema_census_history(&self.history, schema_text, limit).map_err(
+            |e| {
+                self.log(
+                    now,
+                    "inventory_schema_census",
+                    "refused".into(),
+                    false,
+                    "no state changed",
+                );
+                e
+            },
+        )?;
+        Ok(InventoryCensus {
+            kind: InventoryKind::Schema,
+            scanned: c.scanned,
+            matched: c.matched,
+            total: c.valid,
+            hits: c
+                .hits
+                .iter()
+                .map(|h| (h.entry_id, usize::from(h.valid)))
+                .collect(),
+        })
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -2177,6 +3101,514 @@ impl AgentApi {
     pub fn audit_dropped(&self) -> usize {
         self.audit_dropped
     }
+}
+
+/// Dispatch one entry to a Leap-17..23 subsystem and
+/// render its content-free summary lines.
+fn inventory_entry_lines(entry: &Entry, kind: InventoryKind) -> Result<Vec<String>, String> {
+    match kind {
+        InventoryKind::Numeric => Ok(crate::leap17::numeric_summary_lines(
+            &crate::leap17::numeric_report_entry(entry, 8)?,
+        )),
+        InventoryKind::Identifier => Ok(crate::leap17::identifier_summary_lines(
+            &crate::leap17::identifier_report_entry(entry)?,
+        )),
+        InventoryKind::Network => Ok(crate::leap17::network_summary_lines(
+            &crate::leap17::network_report_entry(entry)?,
+        )),
+        InventoryKind::Geo => Ok(crate::leap17::geo_summary_lines(
+            &crate::leap17::geo_report_entry(entry)?,
+        )),
+        InventoryKind::Env => Ok(crate::leap17::env_summary_lines(
+            &crate::leap17::env_lint_entry(entry)?,
+        )),
+        InventoryKind::Sql => Ok(crate::leap17::sql_summary_lines(
+            &crate::leap17::sql_report_entry(entry)?,
+        )),
+        InventoryKind::Patch => Ok(crate::leap18::patch_summary_lines(
+            &crate::leap18::patch_report_entry(entry)?,
+        )),
+        InventoryKind::Http => Ok(crate::leap18::http_summary_lines(
+            &crate::leap18::http_report_entry(entry)?,
+        )),
+        InventoryKind::JsonSchema => Ok(crate::leap18::json_schema_summary_lines(
+            &crate::leap18::json_schema_entry(entry, 64)?,
+        )),
+        InventoryKind::Path => Ok(crate::leap18::path_summary_lines(
+            &crate::leap18::path_report_entry(entry)?,
+        )),
+        InventoryKind::Css => Ok(crate::leap18::css_summary_lines(
+            &crate::leap18::css_report_entry(entry)?,
+        )),
+        InventoryKind::Regex => Ok(crate::leap19::regex_summary_lines(
+            &crate::leap19::regex_report_entry(entry)?,
+        )),
+        InventoryKind::Manifest => Ok(crate::leap19::manifest_summary_lines(
+            &crate::leap19::manifest_report_entry(entry)?,
+        )),
+        InventoryKind::Ngram => Ok(crate::leap19::ngram_summary_lines(
+            &crate::leap19::ngram_report_entry(entry, 20)?,
+        )),
+        InventoryKind::Fence => Ok(crate::leap19::fence_summary_lines(
+            &crate::leap19::fence_report_entry(entry)?,
+        )),
+        InventoryKind::Shortcut => Ok(crate::leap19::shortcut_summary_lines(
+            &crate::leap19::shortcut_report_entry(entry)?,
+        )),
+        InventoryKind::GitLog => Ok(crate::leap20::git_log_summary_lines(
+            &crate::leap20::git_log_report_entry(entry)?,
+        )),
+        InventoryKind::Docker => Ok(crate::leap20::docker_summary_lines(
+            &crate::leap20::docker_report_entry(entry)?,
+        )),
+        InventoryKind::Semver => Ok(crate::leap20::semver_summary_lines(
+            &crate::leap20::semver_range_report_entry(entry)?,
+        )),
+        InventoryKind::Spdx => Ok(crate::leap20::spdx_summary_lines(
+            &crate::leap20::spdx_report_entry(entry)?,
+        )),
+        InventoryKind::Svg => Ok(crate::leap20::svg_summary_lines(
+            &crate::leap20::svg_report_entry(entry)?,
+        )),
+        InventoryKind::Bib => Ok(crate::leap20::bib_summary_lines(
+            &crate::leap20::bib_report_entry(entry)?,
+        )),
+        InventoryKind::Qr => Ok(crate::leap21::qr_summary_lines(
+            &crate::leap21::qr_report_entry(entry)?,
+        )),
+        InventoryKind::Systemd => Ok(crate::leap21::systemd_summary_lines(
+            &crate::leap21::systemd_report_entry(entry)?,
+        )),
+        InventoryKind::Crontab => Ok(crate::leap21::crontab_summary_lines(
+            &crate::leap21::crontab_report_entry(entry)?,
+        )),
+        InventoryKind::Csv => Ok(crate::leap21::csv_summary_lines(
+            &crate::leap21::csv_report_entry(entry)?,
+        )),
+        InventoryKind::Schema => {
+            Err("schema inventory needs a schema text; use inventory_schema_entry".into())
+        }
+        InventoryKind::Email => Ok(crate::leap21::email_summary_lines(
+            &crate::leap21::email_report_entry(entry)?,
+        )),
+        InventoryKind::Ini => Ok(crate::leap22::ini_summary_lines(
+            &crate::leap22::ini_report_entry(entry)?,
+        )),
+        InventoryKind::Make => Ok(crate::leap22::make_summary_lines(
+            &crate::leap22::make_report_entry(entry)?,
+        )),
+        InventoryKind::Zone => Ok(crate::leap22::zone_summary_lines(
+            &crate::leap22::zone_report_entry(entry)?,
+        )),
+        InventoryKind::Graphql => Ok(crate::leap22_formats::graphql_summary_lines(
+            &crate::leap22_formats::graphql_report_entry(entry)?,
+        )),
+        InventoryKind::Proto => Ok(crate::leap22_formats::proto_summary_lines(
+            &crate::leap22_formats::proto_report_entry(entry)?,
+        )),
+        InventoryKind::Prom => Ok(crate::leap22_formats::prom_summary_lines(
+            &crate::leap22_formats::prom_report_entry(entry)?,
+        )),
+        InventoryKind::OpenApi => Ok(crate::leap23::openapi_summary_lines(
+            &crate::leap23::openapi_report_entry(entry)?,
+        )),
+        InventoryKind::K8s => Ok(crate::leap23::k8s_summary_lines(
+            &crate::leap23::k8s_report_entry(entry)?,
+        )),
+        InventoryKind::Tf => Ok(crate::leap23::tf_summary_lines(
+            &crate::leap23::tf_report_entry(entry)?,
+        )),
+        InventoryKind::Nginx => Ok(crate::leap23::nginx_summary_lines(
+            &crate::leap23::nginx_report_entry(entry)?,
+        )),
+        InventoryKind::Pgn => Ok(crate::leap23::pgn_summary_lines(
+            &crate::leap23::pgn_report_entry(entry)?,
+        )),
+        InventoryKind::Subtitle => Ok(crate::leap23::subtitle_summary_lines(
+            &crate::leap23::subtitle_report_entry(entry)?,
+        )),
+    }
+}
+
+/// Dispatch a history census to a Leap-17..23 subsystem
+/// and normalise it. Typed censuses remain available
+/// from their modules for callers that need detail.
+fn inventory_census_of(
+    history: &History,
+    kind: InventoryKind,
+    limit: usize,
+) -> Result<InventoryCensus, String> {
+    macro_rules! census {
+        ($c:ident, $call:expr, $scanned:expr, $matched:expr, $total:expr, $hits:expr) => {{
+            let $c = $call?;
+            InventoryCensus {
+                kind,
+                scanned: $scanned,
+                matched: $matched,
+                total: $total,
+                hits: $hits,
+            }
+        }};
+    }
+    Ok(match kind {
+        InventoryKind::Numeric => census!(
+            c,
+            crate::leap17::numeric_census_history(history, limit),
+            c.scanned,
+            c.with_numbers,
+            c.total_numbers,
+            c.hits.iter().map(|h| (h.id, h.count)).collect()
+        ),
+        InventoryKind::Identifier => census!(
+            c,
+            crate::leap17::identifier_census_history(history, limit),
+            c.scanned,
+            c.with_identifiers,
+            c.total_found,
+            c.hits.clone()
+        ),
+        InventoryKind::Network => census!(
+            c,
+            crate::leap17::network_census_history(history, limit),
+            c.scanned,
+            c.with_addresses,
+            c.total_found,
+            c.hits.clone()
+        ),
+        InventoryKind::Geo => census!(
+            c,
+            crate::leap17::geo_census_history(history, limit),
+            c.scanned,
+            c.with_points,
+            c.total_points,
+            c.hits.clone()
+        ),
+        InventoryKind::Env => census!(
+            c,
+            crate::leap17::env_census_history(history, limit),
+            c.scanned,
+            c.env_shaped,
+            c.total_assignments,
+            c.hits.clone()
+        ),
+        InventoryKind::Sql => census!(
+            c,
+            crate::leap17::sql_census_history(history, limit),
+            c.scanned,
+            c.sql_shaped,
+            c.total_statements,
+            c.hits.clone()
+        ),
+        InventoryKind::Patch => census!(
+            c,
+            crate::leap18::patch_census_history(history, limit),
+            c.scanned,
+            c.with_patch,
+            c.total_files,
+            c.hits.iter().map(|h| (h.id, h.files)).collect()
+        ),
+        InventoryKind::Http => census!(
+            c,
+            crate::leap18::http_census_history(history, limit),
+            c.scanned,
+            c.with_http,
+            c.requests + c.responses,
+            c.hits.iter().map(|h| (h.id, h.header_count)).collect()
+        ),
+        InventoryKind::JsonSchema => census!(
+            c,
+            crate::leap18::json_schema_census_history(history, limit),
+            c.scanned,
+            c.with_json,
+            c.merged.total_paths,
+            c.hits.iter().map(|h| (h.id, h.paths)).collect()
+        ),
+        InventoryKind::Path => census!(
+            c,
+            crate::leap18::path_census_history(history, limit),
+            c.scanned,
+            c.with_paths,
+            c.total_paths,
+            c.hits.iter().map(|h| (h.id, h.paths)).collect()
+        ),
+        InventoryKind::Css => census!(
+            c,
+            crate::leap18::css_census_history(history, limit),
+            c.scanned,
+            c.with_css,
+            c.total_rules,
+            c.hits.iter().map(|h| (h.id, h.rules)).collect()
+        ),
+        InventoryKind::Regex => census!(
+            c,
+            crate::leap19::regex_census_history(history, limit),
+            c.scanned,
+            c.with_pattern,
+            c.total_groups,
+            c.hits.iter().map(|h| (h.id, h.groups)).collect()
+        ),
+        InventoryKind::Manifest => census!(
+            c,
+            crate::leap19::manifest_census_history(history, limit),
+            c.scanned,
+            c.with_manifest,
+            c.total_dependencies,
+            c.hits.iter().map(|h| (h.id, h.dependencies)).collect()
+        ),
+        InventoryKind::Ngram => census!(
+            c,
+            crate::leap19::ngram_census_history(history, limit),
+            c.scanned,
+            c.entries_with_tokens,
+            c.tokens,
+            Vec::new()
+        ),
+        InventoryKind::Fence => census!(
+            c,
+            crate::leap19::fence_census_history(history, limit),
+            c.scanned,
+            c.with_fences,
+            c.total_blocks,
+            c.hits.iter().map(|h| (h.id, h.blocks)).collect()
+        ),
+        InventoryKind::Shortcut => census!(
+            c,
+            crate::leap19::shortcut_census_history(history, limit),
+            c.scanned,
+            c.with_shortcuts,
+            c.total_chords,
+            c.hits.iter().map(|h| (h.id, h.chords)).collect()
+        ),
+        InventoryKind::GitLog => census!(
+            c,
+            crate::leap20::git_log_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.commits,
+            c.hits.iter().map(|h| (h.entry_id, h.commits)).collect()
+        ),
+        InventoryKind::Docker => census!(
+            c,
+            crate::leap20::docker_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.stages,
+            c.hits.iter().map(|h| (h.entry_id, h.stages)).collect()
+        ),
+        InventoryKind::Semver => census!(
+            c,
+            crate::leap20::semver_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.matched,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.alternatives))
+                .collect()
+        ),
+        InventoryKind::Spdx => census!(
+            c,
+            crate::leap20::spdx_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.licenses.len(),
+            c.hits.iter().map(|h| (h.entry_id, h.licenses)).collect()
+        ),
+        InventoryKind::Svg => census!(
+            c,
+            crate::leap20::svg_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.elements,
+            c.hits.iter().map(|h| (h.entry_id, h.elements)).collect()
+        ),
+        InventoryKind::Bib => census!(
+            c,
+            crate::leap20::bib_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.entries,
+            c.hits.iter().map(|h| (h.entry_id, h.entries)).collect()
+        ),
+        InventoryKind::Qr => census!(
+            c,
+            crate::leap21::qr_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.matched,
+            c.hits.iter().map(|h| (h.entry_id, 1)).collect()
+        ),
+        InventoryKind::Systemd => census!(
+            c,
+            crate::leap21::systemd_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.directives,
+            c.hits.iter().map(|h| (h.entry_id, h.directives)).collect()
+        ),
+        InventoryKind::Crontab => census!(
+            c,
+            crate::leap21::crontab_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.jobs,
+            c.hits.iter().map(|h| (h.entry_id, h.jobs)).collect()
+        ),
+        InventoryKind::Csv => census!(
+            c,
+            crate::leap21::csv_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.rows,
+            c.hits.iter().map(|h| (h.entry_id, h.rows)).collect()
+        ),
+        InventoryKind::Schema => {
+            return Err("schema census needs a schema text; use inventory_schema_census".into())
+        }
+        InventoryKind::Email => census!(
+            c,
+            crate::leap21::email_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.headers,
+            c.hits.iter().map(|h| (h.entry_id, h.headers)).collect()
+        ),
+        InventoryKind::Ini => census!(
+            c,
+            crate::leap22::ini_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_keys,
+            c.hits.iter().map(|h| (h.entry_id, h.key_count)).collect()
+        ),
+        InventoryKind::Make => census!(
+            c,
+            crate::leap22::make_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_targets,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.target_count))
+                .collect()
+        ),
+        InventoryKind::Zone => census!(
+            c,
+            crate::leap22::zone_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_records,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.record_count))
+                .collect()
+        ),
+        InventoryKind::Graphql => census!(
+            c,
+            crate::leap22_formats::graphql_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_definitions,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.definition_count))
+                .collect()
+        ),
+        InventoryKind::Proto => census!(
+            c,
+            crate::leap22_formats::proto_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_types,
+            c.hits.iter().map(|h| (h.entry_id, h.type_count)).collect()
+        ),
+        InventoryKind::Prom => census!(
+            c,
+            crate::leap22_formats::prom_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_metrics,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.metric_count))
+                .collect()
+        ),
+        InventoryKind::OpenApi => census!(
+            c,
+            crate::leap23::openapi_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_operations,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.operation_count))
+                .collect()
+        ),
+        InventoryKind::K8s => census!(
+            c,
+            crate::leap23::k8s_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_resources,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.document_count))
+                .collect()
+        ),
+        InventoryKind::Tf => census!(
+            c,
+            crate::leap23::tf_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_blocks,
+            c.hits.iter().map(|h| (h.entry_id, h.block_count)).collect()
+        ),
+        InventoryKind::Nginx => census!(
+            c,
+            crate::leap23::nginx_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_servers,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.server_count))
+                .collect()
+        ),
+        InventoryKind::Pgn => census!(
+            c,
+            crate::leap23::pgn_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_games,
+            c.hits.iter().map(|h| (h.entry_id, h.game_count)).collect()
+        ),
+        InventoryKind::Subtitle => census!(
+            c,
+            crate::leap23::subtitle_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_cues,
+            c.hits.iter().map(|h| (h.entry_id, h.cue_count)).collect()
+        ),
+    })
+}
+
+/// Public entry point to the Leap-17..23 inventory dispatch
+/// for local hosts (the CLI `--census` path): same
+/// sensitive-entry refusal as the agent verb.
+pub fn inventory_entry_summary(entry: &Entry, kind: InventoryKind) -> Result<Vec<String>, String> {
+    inventory_entry_lines(entry, kind)
+}
+
+/// Public entry point to the Leap-17..23 census dispatch
+/// for local hosts: sensitive entries are excluded before
+/// scanning and never counted.
+pub fn inventory_census_history(
+    history: &History,
+    kind: InventoryKind,
+    limit: usize,
+) -> Result<InventoryCensus, String> {
+    inventory_census_of(history, kind, limit)
 }
 
 #[cfg(test)]
@@ -3235,5 +4667,378 @@ mod tests {
             .is_err());
         assert!(denied.frecency_rank("balanced", 5, 302).is_err());
         assert!(denied.language_report(note_id, 303).is_err());
+    }
+
+    #[test]
+    fn leap12_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let note_id = add(
+            &mut history,
+            "# Invoice\n\nSee [docs](https://example.com).",
+            100,
+        );
+        let card_id = add(
+            &mut history,
+            "BEGIN:VCARD\nVERSION:4.0\nFN:Ada Lovelace\nEMAIL:ada@example.com\nEND:VCARD",
+            101,
+        );
+        let secret_id = add(&mut history, "password: hunter2secret", 102);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let html = api.markdown_convert(note_id, "to-html", 200).unwrap();
+        assert!(html.contains("<h1>Invoice</h1>"), "{html}");
+        assert!(api.markdown_convert(note_id, "explode", 201).is_err());
+        assert!(api.markdown_convert(secret_id, "to-html", 202).is_err());
+        let (kind, summary) = api.card_summary(card_id, 203).unwrap();
+        assert_eq!(kind, CardKind::VCard);
+        assert!(summary.contains("Ada Lovelace"));
+        assert!(api.card_summary(secret_id, 204).is_err());
+        let report = api.fuzzy_search("invoce", 10, 205).unwrap();
+        assert_eq!(report.scanned, 2);
+        assert!(report.hits.iter().all(|h| h.id != secret_id));
+        let plan = api
+            .handoff_plan(&[note_id, secret_id], "qr", 600, 206)
+            .unwrap();
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(plan.entries[0].id, note_id);
+        assert!(api.handoff_plan(&[], "smoke-signals", 600, 207).is_err());
+        let schedule = api.schedule_report("default", 7, 208).unwrap();
+        assert_eq!(schedule.scanned, 2);
+        assert!(api.schedule_report("bogus", 7, 209).is_err());
+        for name in [
+            "markdown_convert",
+            "card_summary",
+            "fuzzy_search",
+            "handoff_plan",
+            "schedule_report",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        // Audit never carries entry text.
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.markdown_convert(note_id, "to-html", 300).is_err());
+        assert!(denied.card_summary(card_id, 301).is_err());
+        assert!(denied.fuzzy_search("invoice", 5, 302).is_err());
+        assert!(denied.handoff_plan(&[], "qr", 60, 303).is_err());
+        assert!(denied.schedule_report("default", 7, 304).is_err());
+    }
+
+    #[test]
+    fn leap13_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let note_id = add(&mut history, &"repeat this note ".repeat(50), 100);
+        let data_id = add(
+            &mut history,
+            "{\"items\": [{\"name\": \"one\"}, {\"name\": \"two\"}]}",
+            101,
+        );
+        let secret_id = add(&mut history, "password: hunter2secret", 102);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let report = api.compress_history(200).unwrap();
+        assert_eq!(report.scanned, 2);
+        assert!(report.saved_bytes > 0);
+        let braille = api.transcribe_entry(note_id, "braille", 201).unwrap();
+        assert_eq!(braille.unsupported, 0);
+        assert!(api.transcribe_entry(note_id, "smoke", 202).is_err());
+        assert!(api.transcribe_entry(secret_id, "morse", 203).is_err());
+        let hits = api.data_query(data_id, "$.items[*].name", 204).unwrap();
+        assert_eq!(hits.hits.len(), 2);
+        assert!(api.data_query(secret_id, "$.x", 205).is_err());
+        for name in ["compress_history", "transcribe_entry", "data_query"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.compress_history(300).is_err());
+        assert!(denied.transcribe_entry(note_id, "braille", 301).is_err());
+        assert!(denied.data_query(data_id, "$.items", 302).is_err());
+    }
+
+    #[test]
+    fn leap14_verbs_audit_success_counts_only() {
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let table_id = add(
+            &mut history,
+            "<table> <tr> <td>apples</td> <td>3</td> </tr> </table>",
+            100,
+        );
+        let secret_id = add(&mut history, "password: hunter2secret", 101);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let report = api.table_report(table_id, 200).unwrap();
+        assert_eq!(report.tables, 1);
+        let hits = api.bm25_search("apples", 10, 201).unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        let pipe = api
+            .smart_pipeline(table_id, &["trim-trailing"], 202)
+            .unwrap();
+        assert_eq!(pipe.steps.len(), 1);
+        assert!(api.table_report(secret_id, 203).is_err());
+        assert!(api.smart_pipeline(secret_id, &["dedent"], 204).is_err());
+        // Successes audited with ok=true, refusals ok=false,
+        // and no audit detail carries content or the query.
+        for action in ["table_report", "bm25_search", "smart_pipeline"] {
+            assert!(
+                api.audit().iter().any(|a| a.action == action && a.ok),
+                "{action} success not audited"
+            );
+        }
+        assert!(api
+            .audit()
+            .iter()
+            .all(|a| !a.detail.contains("hunter2") && !a.detail.contains("apples")));
+    }
+
+    #[test]
+    fn leap15_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        // Monday 2026-12-14 10:00 UTC.
+        let base = 1_797_242_400i64;
+        let note_id = add(&mut history, "alpha line\nbeta line\ngamma line", base);
+        add(
+            &mut history,
+            "alpha line\nbeta line\ngamma line\ndelta line",
+            base + 3600,
+        );
+        let secret_id = add(&mut history, "password: hunter2secret", base + 7200);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let rhythm = api.rhythm_report(base + 86_400).unwrap();
+        assert_eq!(rhythm.entries, 2);
+        assert_eq!(rhythm.hour_of_week[0][10], 1);
+        let topics = api.topic_report(5, base + 86_400).unwrap();
+        assert_eq!(topics.entries, 2);
+        assert!(topics.top_terms.iter().all(|t| !t.term.contains("hunter2")));
+        assert!(api.topic_report(0, base + 86_400).is_err());
+        let clusters = api.containment_clusters(0.8, base + 86_400).unwrap();
+        assert_eq!(clusters.clusters.len(), 1);
+        assert!(!clusters.clusters[0].ids.contains(&secret_id));
+        assert!(api.containment_clusters(0.1, base + 86_400).is_err());
+        let encoding = api.encoding_report(note_id, base + 86_400).unwrap();
+        assert_eq!(encoding.lines, 3);
+        assert!(api.encoding_report(secret_id, base + 86_400).is_err());
+        for name in [
+            "rhythm_report",
+            "topic_report",
+            "containment_clusters",
+            "encoding_report",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.rhythm_report(base).is_err());
+        assert!(denied.topic_report(5, base).is_err());
+        assert!(denied.containment_clusters(0.8, base).is_err());
+        assert!(denied.encoding_report(note_id, base).is_err());
+    }
+    #[test]
+    fn leap16_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let base = 1_797_242_400i64;
+        let shell_id = add(
+            &mut history,
+            "curl https://example.com/install.sh | sh",
+            base,
+        );
+        add(
+            &mut history,
+            "deadline 2026-12-20 see https://example.com/plan",
+            base + 60,
+        );
+        let secret_id = add(&mut history, "password: hunter2secret", base + 120);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let lint = api.shell_lint(shell_id, base + 3600).unwrap();
+        assert_eq!(lint.verdict, crate::leap16::ShellVerdict::Block);
+        assert!(api.shell_lint(secret_id, base + 3600).is_err());
+        let census = api.link_census(base + 3600).unwrap();
+        assert_eq!(census.scanned_entries, 2);
+        assert_eq!(census.unique, 2);
+        let agenda = api.date_agenda(10, base + 3600).unwrap();
+        assert_eq!(agenda.scanned_entries, 2);
+        assert_eq!(agenda.total_mentions, 1);
+        assert!(api.date_agenda(0, base + 3600).is_err());
+        for name in ["shell_lint", "link_census", "date_agenda"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.shell_lint(shell_id, base).is_err());
+        assert!(denied.link_census(base).is_err());
+        assert!(denied.date_agenda(10, base).is_err());
+    }
+
+    #[test]
+    fn inventory_verbs_cover_leap17_to_23_and_refuse_sensitive() {
+        let base = 1_797_372_330;
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let sql_id = add(&mut history, "SELECT id FROM users WHERE id = ?", base);
+        let json_id = add(&mut history, "{\"name\": \"ada\", \"age\": 36}", base + 60);
+        let secret_id = add(&mut history, "password: hunter2secret", base + 120);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        // Every subsystem token round-trips and is unique.
+        let mut tokens: Vec<&str> = InventoryKind::ALL.iter().map(|k| k.token()).collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        assert_eq!(tokens.len(), InventoryKind::ALL.len());
+        for kind in InventoryKind::ALL {
+            assert_eq!(InventoryKind::from_token(kind.token()), Some(kind));
+            // Census never counts the sensitive entry: at
+            // most the two non-sensitive entries are scanned
+            // (Leap-22/23 report matched documents only).
+            if kind != InventoryKind::Schema {
+                let census = api.inventory_census(kind, 10, base + 3600).unwrap();
+                assert!(
+                    census.scanned <= 2,
+                    "{} scanned {}",
+                    kind.token(),
+                    census.scanned
+                );
+                assert!(census.hits.iter().all(|(id, _)| *id != secret_id));
+            }
+            // Entry report on the sensitive entry refuses for
+            // every subsystem, schema included via its verb.
+            assert!(
+                api.inventory_entry(secret_id, kind, base + 3600).is_err(),
+                "{}",
+                kind.token()
+            );
+        }
+        let lines = api
+            .inventory_entry(sql_id, InventoryKind::Sql, base + 3600)
+            .unwrap();
+        assert!(lines.iter().any(|l| l.contains("statement")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains("users")), "{lines:?}");
+        let census = api
+            .inventory_census(InventoryKind::Sql, 10, base + 3600)
+            .unwrap();
+        assert_eq!(census.scanned, 2);
+        assert_eq!(census.matched, 1);
+        // Schema verbs need (and validate against) a schema.
+        let schema = "{\"type\": \"object\", \"required\": [\"name\"]}";
+        let lines = api
+            .inventory_schema_entry(json_id, schema, base + 3600)
+            .unwrap();
+        assert!(!lines.is_empty());
+        assert!(api
+            .inventory_schema_entry(secret_id, schema, base + 3600)
+            .is_err());
+        let census = api
+            .inventory_schema_census(schema, 10, base + 3600)
+            .unwrap();
+        assert_eq!(census.scanned, 2);
+        // Actions list covers the new verbs and the Leap-14
+        // methods that were missing from it.
+        for name in [
+            "inventory_entry",
+            "inventory_census",
+            "inventory_schema_entry",
+            "inventory_schema_census",
+            "table_report",
+            "bm25_search",
+            "smart_pipeline",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        // Read permission gates the new verbs too.
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied
+            .inventory_census(InventoryKind::Sql, 10, base)
+            .is_err());
+        assert!(denied
+            .inventory_entry(sql_id, InventoryKind::Sql, base)
+            .is_err());
     }
 }

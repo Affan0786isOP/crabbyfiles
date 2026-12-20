@@ -333,14 +333,13 @@ struct EditorState {
     enabled: bool,
     error: Option<String>,
     confirm_delete: bool,
-    /// Orchestration settings carried through the edit
-    /// (Leap-22): not editable in the window yet, but saving
-    /// must never drop dependencies set in the jobs file.
-    orchestration: JobOrchestration,
-    /// Auto-sign seed path carried through the edit
-    /// (Leap-25): not editable in the window yet, but saving
-    /// must never drop custody set in the jobs file.
-    signing_key_file: Option<PathBuf>,
+    /// Orchestration as editable text (Leap-22 settings,
+    /// editor::orchestration_text grammar; empty = default).
+    orchestration: String,
+    /// Auto-sign seed path as editable text (Leap-25 custody;
+    /// empty = no auto-sign). Saving never drops either field
+    /// silently: both round-trip through the draft.
+    signing_key_file: String,
 }
 
 impl EditorState {
@@ -357,8 +356,8 @@ impl EditorState {
             enabled: true,
             error: None,
             confirm_delete: false,
-            orchestration: JobOrchestration::default(),
-            signing_key_file: None,
+            orchestration: String::new(),
+            signing_key_file: String::new(),
         }
     }
     fn from_job(job: &BackupJob) -> Self {
@@ -379,8 +378,12 @@ impl EditorState {
             enabled: draft.enabled,
             error: None,
             confirm_delete: false,
-            orchestration: draft.orchestration.clone(),
-            signing_key_file: draft.signing_key_file.clone(),
+            orchestration: orchestration_text(&draft.orchestration),
+            signing_key_file: draft
+                .signing_key_file
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
         }
     }
     fn field_mut(&mut self, id: &str) -> Option<&mut String> {
@@ -391,6 +394,8 @@ impl EditorState {
             "editor-field:excludes" => Some(&mut self.excludes),
             "editor-field:schedule" => Some(&mut self.schedule),
             "editor-field:retention" => Some(&mut self.retention),
+            "editor-field:orchestration" => Some(&mut self.orchestration),
+            "editor-field:signing-key" => Some(&mut self.signing_key_file),
             _ => None,
         }
     }
@@ -404,8 +409,16 @@ impl EditorState {
             retention: parse_retention_text(&self.retention).map_err(|e| e.to_string())?,
             enabled: self.enabled,
             excludes: parse_excludes_field(&self.excludes),
-            orchestration: self.orchestration.clone(),
-            signing_key_file: self.signing_key_file.clone(),
+            orchestration: parse_orchestration_text(&self.orchestration)
+                .map_err(|e| e.to_string())?,
+            signing_key_file: {
+                let path = self.signing_key_file.trim();
+                if path.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(path))
+                }
+            },
         })
     }
 }
@@ -1067,6 +1080,8 @@ impl App {
                 ("editor-field:excludes", &editor.excludes),
                 ("editor-field:schedule", &editor.schedule),
                 ("editor-field:retention", &editor.retention),
+                ("editor-field:orchestration", &editor.orchestration),
+                ("editor-field:signing-key", &editor.signing_key_file),
             ];
             for (id, label_key, _hint, rect) in editor_fields(w, h) {
                 let value = values
@@ -3692,7 +3707,7 @@ fn policy_rows(w: f32, h: f32) -> [Rect; 5] {
 
 fn editor_dialog_rect(w: f32, h: f32) -> Rect {
     let dw = (w - 160.0).min(720.0);
-    let dh = (h - 80.0).min(580.0);
+    let dh = (h - 40.0).min(680.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -3701,7 +3716,7 @@ fn editor_fields(w: f32, h: f32) -> Vec<(&'static str, &'static str, Option<&'st
     let d = editor_dialog_rect(w, h);
     let x = d.x() + 24.0;
     let fw = d.width() - 48.0;
-    let row = |i: usize| Rect::new(x, d.y() + 92.0 + i as f32 * 64.0, fw, 36.0);
+    let row = |i: usize| Rect::new(x, d.y() + 92.0 + i as f32 * 58.0, fw, 34.0);
     vec![
         ("editor-field:name", "editor.name", None, row(0)),
         (
@@ -3726,13 +3741,25 @@ fn editor_fields(w: f32, h: f32) -> Vec<(&'static str, &'static str, Option<&'st
             "editor-field:schedule",
             "editor.schedule",
             Some("editor.schedule_hint"),
-            Rect::new(x, d.y() + 92.0 + 4.0 * 64.0, fw - 150.0, 36.0),
+            Rect::new(x, d.y() + 92.0 + 4.0 * 58.0, fw - 150.0, 34.0),
         ),
         (
             "editor-field:retention",
             "editor.retention",
             Some("editor.retention_hint"),
-            Rect::new(x, d.y() + 92.0 + 5.0 * 64.0, 220.0, 36.0),
+            Rect::new(x, d.y() + 92.0 + 5.0 * 58.0, 220.0, 34.0),
+        ),
+        (
+            "editor-field:orchestration",
+            "editor.orchestration",
+            Some("editor.orchestration_hint"),
+            row(6),
+        ),
+        (
+            "editor-field:signing-key",
+            "editor.signing_key",
+            Some("editor.signing_key_hint"),
+            row(7),
         ),
     ]
 }
@@ -3741,14 +3768,14 @@ fn editor_cycle_rect(w: f32, h: f32) -> Rect {
     let d = editor_dialog_rect(w, h);
     Rect::new(
         d.right() - 24.0 - 138.0,
-        d.y() + 92.0 + 4.0 * 64.0,
+        d.y() + 92.0 + 4.0 * 58.0,
         138.0,
         36.0,
     )
 }
 fn editor_enabled_rect(w: f32, h: f32) -> Rect {
     let d = editor_dialog_rect(w, h);
-    Rect::new(d.x() + 24.0 + 244.0, d.y() + 92.0 + 5.0 * 64.0, 180.0, 36.0)
+    Rect::new(d.x() + 24.0 + 244.0, d.y() + 92.0 + 5.0 * 58.0, 180.0, 36.0)
 }
 fn editor_button_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
     let d = editor_dialog_rect(w, h);
@@ -5243,6 +5270,8 @@ fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         ("editor-field:excludes", &editor.excludes),
         ("editor-field:schedule", &editor.schedule),
         ("editor-field:retention", &editor.retention),
+        ("editor-field:orchestration", &editor.orchestration),
+        ("editor-field:signing-key", &editor.signing_key_file),
     ];
     for (id, label_key, hint_key, rect) in editor_fields(w, h) {
         let label = match hint_key {
@@ -5735,6 +5764,32 @@ fn main() {
             Err(e) => {
                 eprintln!("crabby-backup: {e}");
                 std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.exclude_check {
+        // Pattern check only: no jobs file, no disk access.
+        // Exit 1 when a checked path is excluded or a pattern
+        // warning fires, so scripts can gate on it.
+        if args.excludes.is_empty() {
+            eprintln!("crabby-backup: --exclude-check needs at least one --exclude <pattern>");
+            std::process::exit(2);
+        }
+        let report = ExcludeSet::parse_all(&args.excludes)
+            .and_then(|set| set.check_paths(&args.exclude_paths));
+        match report {
+            Ok(report) => {
+                for line in report.lines() {
+                    println!("{line}");
+                }
+                if !report.is_clean() {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
             }
         }
         return;
@@ -6354,7 +6409,21 @@ fn main() {
             // inconclusive, never a pass).
             let policy = match &args.drill_policy {
                 Some(path) => {
-                    let text = match std::fs::read_to_string(path) {
+                    // Bounded read: size refusal must not come
+                    // after reading a huge file whole.
+                    let read_policy = std::fs::File::open(path).and_then(|f| {
+                        use std::io::Read as _;
+                        let mut bytes = Vec::new();
+                        f.take(MAX_DRILL_POLICY_TEXT_BYTES as u64 + 1)
+                            .read_to_end(&mut bytes)?;
+                        String::from_utf8(bytes).map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "drill policy is not valid UTF-8",
+                            )
+                        })
+                    });
+                    let text = match read_policy {
                         Ok(t) if t.len() <= MAX_DRILL_POLICY_TEXT_BYTES => t,
                         Ok(_) => {
                             eprintln!(

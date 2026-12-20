@@ -79,8 +79,11 @@ pub enum ElfError {
     SegmentOverflow,    // vaddr+memsz wraps
     FileszExceedsMemsz,
     EmptySegment,
-    BadAlignment,     // p_align not a power of two, or vaddr/offset incongruent
-    WriteExecute,     // W+X segment or page
+    BadAlignment, // p_align not a power of two, or vaddr/offset incongruent
+    WriteExecute,
+    /// Segments sharing a page with differing permissions:
+    /// the page PTE would union them, widening the stricter one.
+    MixedPagePermissions, // W+X segment or page
     NoPermissions,    // PT_LOAD with no R/W/X at all
     UnknownFlags,     // flag bits outside R/W/X
     OutsideUserSpace, // segment or entry outside the user window
@@ -88,6 +91,9 @@ pub enum ElfError {
     ImageTooLarge,
     LoadBiasNotAligned,
     LoadBiasForExec, // ET_EXEC must load at bias 0
+    /// Two PT_LOAD byte ranges overlap: which segment's bytes
+    /// (or BSS zeroes) win would depend on copy order.
+    OverlappingSegments,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,13 +108,13 @@ pub struct LoadSegment {
 
 impl LoadSegment {
     pub fn end(&self) -> u64 {
-        self.vaddr + self.memsz
+        self.vaddr.saturating_add(self.memsz)
     }
     pub fn page_start(&self) -> u64 {
         self.vaddr & !(PAGE_SIZE - 1)
     }
     pub fn page_end(&self) -> u64 {
-        self.end().div_ceil(PAGE_SIZE) * PAGE_SIZE
+        self.end().div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE)
     }
     pub fn readable(&self) -> bool {
         self.flags & pf::R != 0
@@ -119,6 +125,25 @@ impl LoadSegment {
     pub fn executable(&self) -> bool {
         self.flags & pf::X != 0
     }
+}
+
+/// Does this segment satisfy every invariant `parse` enforces?
+/// `ElfImage`/`LoadSegment` fields are pub, so consumers of a
+/// hand-built image must re-check instead of trusting them.
+pub(crate) fn segment_is_valid(seg: &LoadSegment) -> bool {
+    seg.memsz > 0
+        && seg.filesz <= seg.memsz
+        && seg.flags & !(pf::R | pf::W | pf::X) == 0
+        && seg.readable()
+        && !(seg.writable() && seg.executable())
+        && seg.vaddr >= USER_VA_MIN
+        && seg
+            .vaddr
+            .checked_add(seg.memsz)
+            .is_some_and(|end| end <= USER_VA_MAX)
+        // file_offset+filesz must not wrap: the shell slices the
+        // image at copy offsets derived from these fields.
+        && seg.file_offset.checked_add(seg.filesz).is_some()
 }
 
 /// A validated image, ready for the shell to map.
@@ -169,6 +194,16 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
     }
     if bytes[6] != 1 {
         return Err(ElfError::BadVersion); // EV_CURRENT
+    }
+    // OSABI: SysV (0) or GNU (3) only -- a FreeBSD/standalone
+    // image expects a different syscall/ABI contract than this
+    // loader provides. ABI version and e_ident padding are
+    // zero for both, and e_flags must be 0 on x86-64.
+    if !matches!(bytes[7], 0 | 3) || bytes[8] != 0 || bytes[9..16].iter().any(|&b| b != 0) {
+        return Err(ElfError::BadVersion);
+    }
+    if rd32(bytes, 48) != 0 {
+        return Err(ElfError::BadVersion); // e_flags
     }
     let e_type = rd16(bytes, 16);
     let is_dyn = match e_type {
@@ -223,14 +258,46 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
     for i in 0..phnum as usize {
         let off = phoff as usize + i * phentsize as usize;
         let p_type = rd32(bytes, off);
-        match p_type {
-            pt::LOAD => {}
-            pt::DYNAMIC => return Err(ElfError::DynamicNotSupported),
-            pt::INTERP => return Err(ElfError::InterpNotSupported),
-            pt::TLS => return Err(ElfError::TlsNotSupported),
-            // NOTE/PHDR/GNU_* and unknown types carry no load
-            // semantics for us; ignoring them is the ELF contract.
-            _ => continue,
+        if p_type != pt::LOAD {
+            match p_type {
+                pt::DYNAMIC => return Err(ElfError::DynamicNotSupported),
+                pt::INTERP => return Err(ElfError::InterpNotSupported),
+                pt::TLS => return Err(ElfError::TlsNotSupported),
+                _ => {}
+            }
+            // Non-LOAD headers are not mapped, but the ones
+            // naming file bytes or stack semantics must not
+            // lie: a PT_PHDR disagreeing with the actual
+            // table, an executable-stack request our NX stack
+            // cannot honor, or a NOTE/EH_FRAME range outside
+            // the file are refused, not silently ignored.
+            let flags = rd32(bytes, off + 4);
+            let p_offset = rd64(bytes, off + 8);
+            let p_vaddr = rd64(bytes, off + 16);
+            let p_filesz = rd64(bytes, off + 32);
+            let p_memsz = rd64(bytes, off + 40);
+            if flags & !(pf::R | pf::W | pf::X) != 0 || p_filesz > p_memsz {
+                return Err(ElfError::UnknownFlags);
+            }
+            if p_type == pt::GNU_STACK && flags & pf::X != 0 {
+                return Err(ElfError::WriteExecute);
+            }
+            if p_filesz > 0
+                && p_offset
+                    .checked_add(p_filesz)
+                    .is_none_or(|end| end > bytes.len() as u64)
+            {
+                return Err(ElfError::SegmentOutOfBounds);
+            }
+            if p_type == pt::PHDR
+                && (p_offset != phoff
+                    || p_filesz != ph_bytes
+                    || p_memsz != ph_bytes
+                    || p_vaddr.checked_add(load_bias).is_none())
+            {
+                return Err(ElfError::ProgramHeadersOutOfBounds);
+            }
+            continue;
         }
         let flags = rd32(bytes, off + 4);
         let p_offset = rd64(bytes, off + 8);
@@ -259,7 +326,7 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
             return Err(ElfError::FileszExceedsMemsz);
         }
         if p_align > 1 {
-            if !p_align.is_power_of_two() || p_align > PAGE_SIZE {
+            if !p_align.is_power_of_two() || p_align > 2 * 1024 * 1024 {
                 return Err(ElfError::BadAlignment);
             }
             if p_vaddr % p_align != p_offset % p_align {
@@ -299,20 +366,54 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
     if image.segment_count == 0 {
         return Err(ElfError::NoLoadSegments);
     }
-    if image.map_end - image.map_start > MAX_IMAGE_BYTES {
-        return Err(ElfError::ImageTooLarge);
-    }
-
-    // W^X at page granularity: segments sharing a page union their
-    // permissions in that page's PTE.
-    let mut va = image.map_start;
-    while va < image.map_end {
-        if let Some(info) = page_info(&image, va) {
-            if info.flags & pf::W != 0 && info.flags & pf::X != 0 {
-                return Err(ElfError::WriteExecute);
+    // Byte-range overlap between load segments is ambiguous
+    // (file bytes vs file bytes, or file bytes vs BSS zeroes);
+    // sharing a page without overlapping bytes stays legal.
+    {
+        let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+        let segs: [Option<LoadSegment>; MAX_LOAD_SEGMENTS] = image.segments;
+        for (i, a) in segs[..live].iter().flatten().enumerate() {
+            for b in segs[..live].iter().flatten().skip(i + 1) {
+                if a.vaddr < b.end() && b.vaddr < a.end() {
+                    return Err(ElfError::OverlappingSegments);
+                }
             }
         }
-        va += PAGE_SIZE;
+    }
+    // Cap *mapped* bytes (union of segment pages), not the span:
+    // a sparse image with segments far apart maps few pages.
+    // Per-page permission check rides the same walk over live
+    // segments only (bounded by segment count, not span).
+    {
+        let mut mapped_pages: u64 = 0;
+        let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+        for (idx, seg) in image.segments[..live].iter().flatten().enumerate() {
+            let mut va = seg.page_start();
+            while va < seg.page_end() {
+                // Count each page once, under its first covering
+                // segment by identity: a duplicate segment must
+                // not count the same page a second time.
+                let first = image.segments[..live]
+                    .iter()
+                    .flatten()
+                    .position(|o| va >= o.page_start() && va < o.page_end());
+                if first == Some(idx) {
+                    mapped_pages += 1;
+                    if mapped_pages * PAGE_SIZE > MAX_IMAGE_BYTES {
+                        return Err(ElfError::ImageTooLarge);
+                    }
+                    // All segments covering this page must agree
+                    // on permissions exactly; a union would widen
+                    // the stricter segment's bytes.
+                    for o in image.segments[..live].iter().flatten() {
+                        if va >= o.page_start() && va < o.page_end() && o.flags != seg.flags {
+                            return Err(ElfError::MixedPagePermissions);
+                        }
+                    }
+                }
+                va += PAGE_SIZE;
+            }
+        }
     }
 
     let entry = entry_raw
@@ -340,6 +441,19 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
             break;
         }
     }
+    // A PT_PHDR segment must name exactly that table at
+    // exactly that address (bias applied): AT_PHDR and the
+    // segment disagreeing sends self-relocating code to the
+    // wrong headers.
+    for i in 0..phnum as usize {
+        let off = phoff as usize + i * phentsize as usize;
+        if rd32(bytes, off) == pt::PHDR {
+            let claimed = rd64(bytes, off + 16).checked_add(load_bias);
+            if image.phdr_vaddr == 0 || claimed != Some(image.phdr_vaddr) {
+                return Err(ElfError::ProgramHeadersOutOfBounds);
+            }
+        }
+    }
     Ok(image)
 }
 
@@ -358,7 +472,10 @@ pub struct PageInfo {
     pub va: u64,
     /// Union of PF_* flags of segments covering this page.
     pub flags: u32,
-    pub copies: [Option<PageCopy>; 4],
+    /// One slot per possible load segment: capping below
+    /// MAX_LOAD_SEGMENTS would silently drop file bytes when
+    /// many segments overlap one page.
+    pub copies: [Option<PageCopy>; MAX_LOAD_SEGMENTS],
     pub copy_count: usize,
 }
 
@@ -368,48 +485,104 @@ pub struct PageInfo {
 /// the shell zeroes every frame before copying, so nothing leaks
 /// from a previous occupant.
 pub fn page_info(image: &ElfImage, va: u64) -> Option<PageInfo> {
+    if !va.is_multiple_of(PAGE_SIZE) {
+        return None;
+    }
+    let page_end = va.checked_add(PAGE_SIZE)?;
     let mut info = PageInfo {
         va,
         flags: 0,
-        copies: [None; 4],
+        copies: [None; MAX_LOAD_SEGMENTS],
         copy_count: 0,
     };
-    for seg in image.segments.iter().flatten() {
-        if va >= seg.page_end() || va + PAGE_SIZE <= seg.page_start() {
+    // Only the first segment_count slots are live, and only
+    // segments parse() would have accepted contribute flags/copies.
+    let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+    // Forged overlapping segments covering this page have no
+    // unambiguous copy plan (parse rejects them; re-check here).
+    {
+        let covering = |s: &&LoadSegment| {
+            segment_is_valid(s) && va < s.page_end() && page_end > s.page_start()
+        };
+        for (i, a) in image.segments[..live]
+            .iter()
+            .flatten()
+            .filter(covering)
+            .enumerate()
+        {
+            for b in image.segments[..live]
+                .iter()
+                .flatten()
+                .filter(covering)
+                .skip(i + 1)
+            {
+                if a.vaddr < b.end() && b.vaddr < a.end() {
+                    return None;
+                }
+            }
+        }
+    }
+    for seg in image.segments[..live]
+        .iter()
+        .flatten()
+        .filter(|s| segment_is_valid(s))
+    {
+        if va >= seg.page_end() || page_end <= seg.page_start() {
             continue;
         }
         info.flags |= seg.flags;
         // File-backed intersection of [seg.vaddr, seg.vaddr+filesz)
         // with this page.
         let file_start = seg.vaddr;
-        let file_end = seg.vaddr + seg.filesz;
+        let file_end = seg.vaddr.saturating_add(seg.filesz);
         let lo = file_start.max(va);
-        let hi = file_end.min(va + PAGE_SIZE);
+        let hi = file_end.min(page_end);
         if lo < hi && info.copy_count < info.copies.len() {
             info.copies[info.copy_count] = Some(PageCopy {
                 dst_off: (lo - va) as u16,
-                file_offset: seg.file_offset + (lo - seg.vaddr),
+                file_offset: seg.file_offset.saturating_add(lo - seg.vaddr),
                 len: (hi - lo) as u16,
             });
             info.copy_count += 1;
         }
     }
-    if info.flags == 0 {
+    // Fail closed on a W+X union (forged image): never hand the
+    // shell a page plan it would map writable+executable.
+    if info.flags == 0 || (info.flags & pf::W != 0 && info.flags & pf::X != 0) {
         None
     } else {
         Some(info)
     }
 }
 
-/// Number of pages the shell will map for this image.
+/// Number of pages the shell will map for this image, derived
+/// from live valid segments (forged map bounds cannot change it).
 pub fn mapped_page_count(image: &ElfImage) -> u64 {
-    let mut n = 0;
-    let mut va = image.map_start;
-    while va < image.map_end {
-        if page_info(image, va).is_some() {
-            n += 1;
+    let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+    let mut n: u64 = 0;
+    for (i, seg) in image.segments[..live]
+        .iter()
+        .flatten()
+        .filter(|s| segment_is_valid(s))
+        .enumerate()
+    {
+        let mut va = seg.page_start();
+        while va < seg.page_end() {
+            // Count a page only under its first covering segment.
+            let covered_earlier = image.segments[..live]
+                .iter()
+                .flatten()
+                .filter(|s| segment_is_valid(s))
+                .take(i)
+                .any(|o| va >= o.page_start() && va < o.page_end());
+            if !covered_earlier {
+                n += 1;
+                if n * PAGE_SIZE > MAX_IMAGE_BYTES {
+                    return n; // cap: forged huge segment stops here
+                }
+            }
+            va += PAGE_SIZE;
         }
-        va += PAGE_SIZE;
     }
     n
 }
@@ -433,6 +606,9 @@ pub mod auxv {
 pub enum StackError {
     BufferTooSmall,
     ArgTooLong,
+    /// Hand-built image fields (entry/phdr/phnum) or argv0 that
+    /// parse() would never have produced.
+    InvalidImage,
 }
 
 /// Build the initial user stack image in `buf`, which the shell maps
@@ -450,36 +626,112 @@ pub fn build_initial_stack(
     if argv0.len() > 128 {
         return Err(StackError::ArgTooLong);
     }
+    // Auxv values come from pub image fields: a forged entry or
+    // phdr pointing into kernel space must not reach userland,
+    // and an interior NUL would silently truncate argv0.
+    if argv0.contains(&0)
+        || !(USER_VA_MIN..USER_VA_MAX).contains(&image.entry)
+        || (image.phdr_vaddr != 0 && !(USER_VA_MIN..USER_VA_MAX).contains(&image.phdr_vaddr))
+        || image.phnum == 0
+        || image.phnum > MAX_PROGRAM_HEADERS
+        || image.phent_size != 56
+    {
+        return Err(StackError::InvalidImage);
+    }
+    // Entry/AT_PHDR must name bytes this image actually maps:
+    // entry inside an executable file-backed segment, phdr table
+    // fully inside a file-backed segment. A forged auxv pointing
+    // elsewhere in user space (stack, brk) is not an image.
+    {
+        let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+        let segs = || {
+            image.segments[..live]
+                .iter()
+                .flatten()
+                .filter(|s| segment_is_valid(s))
+        };
+        let entry_ok = segs().any(|s| {
+            s.executable()
+                && image.entry >= s.vaddr
+                && image.entry < s.vaddr.saturating_add(s.filesz)
+        });
+        let phdr_ok = image.phdr_vaddr == 0
+            || segs().any(|s| {
+                let table_len = (image.phnum as u64) * (image.phent_size as u64);
+                image.phdr_vaddr >= s.vaddr
+                    && image
+                        .phdr_vaddr
+                        .checked_add(table_len)
+                        .is_some_and(|end| end <= s.vaddr.saturating_add(s.filesz))
+            });
+        if !entry_ok || !phdr_ok {
+            return Err(StackError::InvalidImage);
+        }
+    }
+    // The buffer maps below stack_top inside user space; a
+    // stack_top too small (or in kernel space) would underflow
+    // the RSP/argv pointer arithmetic below.
+    if stack_top > USER_VA_MAX || stack_top < USER_VA_MIN.saturating_add(buf.len() as u64) {
+        return Err(StackError::BufferTooSmall);
+    }
+    // The stack buffer must not land on image pages: writing
+    // argc/argv there would overwrite text/data before entry.
+    {
+        let stack_lo = stack_top - buf.len() as u64;
+        let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+        if image.segments[..live]
+            .iter()
+            .flatten()
+            .filter(|s| segment_is_valid(s))
+            .any(|s| stack_lo < s.page_end() && s.page_start() < stack_top)
+        {
+            return Err(StackError::InvalidImage);
+        }
+    }
+    // Strings region: argv0 + NUL at the very top. Size is
+    // checked before zeroing so an error leaves buf untouched.
+    let str_len = argv0.len() + 1;
+    if buf.len() < str_len + 8 * 24 + 16 {
+        return Err(StackError::BufferTooSmall);
+    }
     for b in buf.iter_mut() {
         *b = 0;
-    }
-    // Strings region: argv0 + NUL at the very top.
-    let str_len = argv0.len() + 1;
-    if buf.len() < str_len + 8 * 24 {
-        return Err(StackError::BufferTooSmall);
     }
     let str_off = buf.len() - str_len;
     buf[str_off..str_off + argv0.len()].copy_from_slice(argv0);
     let argv0_va = stack_top - str_len as u64;
 
-    let aux: [(u64, u64); 9] = [
-        (auxv::AT_PHDR, image.phdr_vaddr),
-        (auxv::AT_PHENT, image.phent_size as u64),
-        (auxv::AT_PHNUM, image.phnum as u64),
-        (auxv::AT_PAGESZ, PAGE_SIZE),
-        (auxv::AT_ENTRY, image.entry),
-        (auxv::AT_UID, 0),
-        (auxv::AT_EUID, 0),
-        (auxv::AT_GID, 0),
-        (auxv::AT_EGID, 0),
-    ];
+    // No phdr triple when phdrs are unmapped (AT_PHDR=0 invites
+    // a null deref); uid/gid are nobody (65534), never root.
+    let mut aux = [(0u64, 0u64); 9];
+    let mut aux_len = 0usize;
+    let mut push_aux = |k: u64, v: u64| {
+        aux[aux_len] = (k, v);
+        aux_len += 1;
+    };
+    if image.phdr_vaddr != 0 {
+        push_aux(auxv::AT_PHDR, image.phdr_vaddr);
+        push_aux(auxv::AT_PHENT, image.phent_size as u64);
+        push_aux(auxv::AT_PHNUM, image.phnum as u64);
+    }
+    push_aux(auxv::AT_PAGESZ, PAGE_SIZE);
+    push_aux(auxv::AT_ENTRY, image.entry);
+    push_aux(auxv::AT_UID, 65534);
+    push_aux(auxv::AT_EUID, 65534);
+    push_aux(auxv::AT_GID, 65534);
+    push_aux(auxv::AT_EGID, 65534);
+    let aux = &aux[..aux_len];
     // Words below the strings: argc, argv0, NULL, envp NULL,
     // auxv pairs, AT_NULL pair.
     let words = 1 + 2 + 1 + aux.len() * 2 + 2;
     let mut sp_off = str_off - words * 8;
-    // Align RSP to 16 (stack_top is page-aligned, so align offset).
-    sp_off &= !0xF;
-    let rsp_va = stack_top - (buf.len() - sp_off) as u64;
+    // Align RSP to 16 in VA space: stack_top/buf geometry is
+    // caller-supplied and need not be page-aligned, so aligning
+    // only the offset could return a misaligned RSP.
+    let rsp_va_unaligned = stack_top - (buf.len() - sp_off) as u64;
+    let align_down = (rsp_va_unaligned % 16) as usize;
+    sp_off -= align_down;
+    let rsp_va = rsp_va_unaligned - align_down as u64;
     let mut put = |idx: usize, val: u64| {
         buf[sp_off + idx * 8..sp_off + idx * 8 + 8].copy_from_slice(&val.to_le_bytes());
     };
@@ -652,5 +904,337 @@ mod tests {
         // argv0 string bytes at the top.
         let s_off = buf.len() - (top - argv0) as usize;
         assert_eq!(&buf[s_off..s_off + 7], b"init-a\0");
+    }
+    #[test]
+    fn proof7_osabi_padding_and_eflags_refused() {
+        // Foreign OSABI (FreeBSD=9), non-zero ABI version, dirty
+        // e_ident padding, and non-zero e_flags (must be 0 on
+        // x86-64) describe an image this loader does not run.
+        for (why, off, val) in [
+            ("osabi", 7usize, 9u8),
+            ("abiversion", 8, 1),
+            ("ident padding", 12, 1),
+        ] {
+            let mut b = make_elf();
+            b[off] = val;
+            assert!(parse(&b, 0).is_err(), "{why}");
+        }
+        let mut b = make_elf();
+        b[48..52].copy_from_slice(&1u32.to_le_bytes());
+        assert!(parse(&b, 0).is_err(), "e_flags");
+        // SysV (0) and GNU (3) remain accepted.
+        let mut b = make_elf();
+        b[7] = 3;
+        assert!(parse(&b, 0).is_ok(), "gnu osabi");
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    #[test]
+    fn page_info_many_overlapping_segments_all_copied() {
+        // 8 segments file-overlapping one page: every copy must be
+        // in the plan, not silently capped.
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        for i in 0..8 {
+            segments[i] = Some(LoadSegment {
+                vaddr: 0x400000 + (i as u64) * 0x100,
+                memsz: 0x100,
+                file_offset: (i as u64) * 0x100,
+                filesz: 0x100,
+                flags: pf::R,
+            });
+        }
+        let img = ElfImage {
+            entry: 0x400000,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 8,
+            map_start: 0x400000,
+            map_end: 0x401000,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 8,
+        };
+        let info = page_info(&img, 0x400000).unwrap();
+        assert_eq!(info.copy_count, 8);
+        assert!(page_info(&img, u64::MAX - 100).is_none());
+    }
+    #[test]
+    fn initial_stack_tiny_stack_top_rejected() {
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        segments[0] = Some(LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x100,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        });
+        let img = ElfImage {
+            entry: 0x400000,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 1,
+            map_start: 0x400000,
+            map_end: 0x401000,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 1,
+        };
+        let mut buf = [0u8; 4096];
+        assert!(build_initial_stack(&mut buf, 0x1000, &img, b"init").is_err());
+        assert!(build_initial_stack(&mut buf, u64::MAX, &img, b"init").is_err());
+    }
+    #[test]
+    fn forged_image_fields_do_not_drive_mapping() {
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        // W+X kernel-space segment past the live count.
+        segments[1] = Some(LoadSegment {
+            vaddr: 0xFFFF_8000_0000_0000,
+            memsz: 0x1000,
+            file_offset: 0,
+            filesz: 0x1000,
+            flags: pf::R | pf::W | pf::X,
+        });
+        segments[0] = Some(LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x100,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        });
+        let mut img = ElfImage {
+            entry: 0x400000,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 1,
+            map_start: 0,
+            map_end: u64::MAX & !0xFFF,
+            phdr_vaddr: 0xFFFF_8000_0000_0000,
+            phent_size: 56,
+            phnum: 1,
+        };
+        assert!(page_info(&img, 0x400001).is_none()); // unaligned va
+        assert_eq!(page_info(&img, 0x400000).unwrap().flags, pf::R | pf::X);
+        // Forged map span: count derives from segments (1 page).
+        assert_eq!(mapped_page_count(&img), 1);
+        // Forged auxv entry/phdr and interior-NUL argv0 refused,
+        // and a too-small buffer is left untouched on error.
+        let mut buf = [0xAAu8; 4096];
+        assert_eq!(
+            build_initial_stack(&mut buf, 0x7FFF_0000, &img, b"init"),
+            Err(StackError::InvalidImage)
+        );
+        img.phdr_vaddr = 0;
+        assert_eq!(
+            build_initial_stack(&mut buf, 0x7FFF_0000, &img, b"in\0it"),
+            Err(StackError::InvalidImage)
+        );
+        let mut tiny = [0xAAu8; 64];
+        assert!(build_initial_stack(&mut tiny, 0x7FFF_0000, &img, b"init").is_err());
+        assert!(tiny.iter().all(|&b| b == 0xAA));
+        // Unaligned stack_top still yields a 16-aligned RSP.
+        let rsp = build_initial_stack(&mut buf, 0x7FFF_0003, &img, b"init").unwrap();
+        assert_eq!(rsp % 16, 0);
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    fn image(seg: LoadSegment, entry: u64, phdr: u64) -> ElfImage {
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        segments[0] = Some(seg);
+        ElfImage {
+            entry,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 1,
+            map_start: seg.page_start(),
+            map_end: seg.page_end(),
+            phdr_vaddr: phdr,
+            phent_size: 56,
+            phnum: 1,
+        }
+    }
+    #[test]
+    fn forged_file_offset_wrap_segment_vouches_for_nothing() {
+        // file_offset+filesz wraps: shell copy slice would panic/OOB.
+        let seg = LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x1000,
+            file_offset: u64::MAX - 0xFF,
+            filesz: 0x1000,
+            flags: pf::R | pf::X,
+        };
+        let img = image(seg, 0x400000, 0);
+        assert!(page_info(&img, 0x400000).is_none());
+    }
+    #[test]
+    fn initial_stack_entry_and_phdr_must_be_in_image() {
+        let seg = LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x1000,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        };
+        let mut buf = [0xAAu8; 4096];
+        // Entry in user space but not in any executable segment.
+        let img = image(seg, 0x500000, 0);
+        assert_eq!(
+            build_initial_stack(&mut buf, 0x7FFF_0000, &img, b"init"),
+            Err(StackError::InvalidImage)
+        );
+        // AT_PHDR pointing outside the file-backed image (or wrapping).
+        let img = image(seg, 0x400000, 0x500000);
+        assert_eq!(
+            build_initial_stack(&mut buf, 0x7FFF_0000, &img, b"init"),
+            Err(StackError::InvalidImage)
+        );
+        let img = image(seg, 0x400000, USER_VA_MAX - 8);
+        assert_eq!(
+            build_initial_stack(&mut buf, 0x7FFF_0000, &img, b"init"),
+            Err(StackError::InvalidImage)
+        );
+        assert!(buf.iter().all(|&b| b == 0xAA));
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    fn elf_with_second(vaddr: u64, flags: u32) -> [u8; 0x2000] {
+        let mut b = [0u8; 0x2000];
+        b[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        b[4] = 2;
+        b[5] = 1;
+        b[6] = 1;
+        let w16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        w16(&mut b, 16, 2);
+        w16(&mut b, 18, 62);
+        w32(&mut b, 20, 1);
+        w64(&mut b, 24, 0x4000B0);
+        w64(&mut b, 32, 64);
+        w16(&mut b, 52, 64);
+        w16(&mut b, 54, 56);
+        w16(&mut b, 56, 2);
+        let p = 64;
+        w32(&mut b, p, pt::LOAD);
+        w32(&mut b, p + 4, pf::R | pf::X);
+        w64(&mut b, p + 16, 0x400000);
+        w64(&mut b, p + 32, 0x100);
+        w64(&mut b, p + 40, 0x100);
+        w64(&mut b, p + 48, 0x1000);
+        let p = 64 + 56;
+        w32(&mut b, p, pt::LOAD);
+        w32(&mut b, p + 4, flags);
+        w64(&mut b, p + 8, 0x1000);
+        w64(&mut b, p + 16, vaddr);
+        w64(&mut b, p + 32, 0x100);
+        w64(&mut b, p + 40, 0x100);
+        w64(&mut b, p + 48, 0x1000);
+        b
+    }
+    #[test]
+    fn overlapping_load_segments_rejected() {
+        // Second RX segment overlaps the first's bytes with
+        // different file content: load result would depend on
+        // copy order, so the image is ambiguous, not loadable.
+        assert!(parse(&elf_with_second(0x400080, pf::R | pf::X), 0).is_err());
+        assert!(parse(&elf_with_second(0x400000, pf::R | pf::X), 0).is_err());
+    }
+    fn forged(segs: &[LoadSegment], entry: u64, phdr: u64, phnum: u16) -> ElfImage {
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        for (i, s) in segs.iter().enumerate() {
+            segments[i] = Some(*s);
+        }
+        ElfImage {
+            entry,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: segs.len(),
+            map_start: 0x400000,
+            map_end: 0x401000,
+            phdr_vaddr: phdr,
+            phent_size: 56,
+            phnum,
+        }
+    }
+    #[test]
+    fn forged_duplicate_segments_counted_once_and_not_copied_twice() {
+        let seg = LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x100,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        };
+        let img = forged(&[seg, seg], 0x400000, 0, 1);
+        assert_eq!(mapped_page_count(&img), 1);
+        // Overlapping copies into one page: no unambiguous plan.
+        assert!(page_info(&img, 0x400000).is_none());
+    }
+    #[test]
+    fn initial_stack_phnum_zero_and_stack_overlap_rejected() {
+        let seg = LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x1000,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        };
+        let mut buf = [0u8; 4096];
+        // AT_PHDR with AT_PHNUM=0 is a table parse() never made.
+        let img = forged(&[seg], 0x400000, 0x400040, 0);
+        assert!(build_initial_stack(&mut buf, 0x7FFF_0000, &img, b"init").is_err());
+        // Stack buffer landing on the image page would overwrite it.
+        let img = forged(&[seg], 0x400000, 0, 1);
+        assert!(build_initial_stack(&mut buf, 0x401000, &img, b"init").is_err());
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_phdr_and_gnu_stack_and_nonload_ranges_walked() {
+        // PT_PHDR claiming a different table than the one
+        // AT_PHDR would name.
+        let mut elf = elf_with_second(0x401000, pf::R | pf::W);
+        elf[56..58].copy_from_slice(&3u16.to_le_bytes()); // phnum 3
+        let p = 64 + 2 * 56;
+        elf[p..p + 4].copy_from_slice(&pt::PHDR.to_le_bytes());
+        elf[p + 4..p + 8].copy_from_slice(&pf::R.to_le_bytes());
+        elf[p + 8..p + 16].copy_from_slice(&0x800u64.to_le_bytes()); // p_offset
+        elf[p + 16..p + 24].copy_from_slice(&0x400800u64.to_le_bytes()); // p_vaddr
+        elf[p + 32..p + 40].copy_from_slice(&(3 * 56u64).to_le_bytes());
+        elf[p + 40..p + 48].copy_from_slice(&(3 * 56u64).to_le_bytes());
+        assert!(parse(&elf, 0).is_err(), "inconsistent PT_PHDR");
+        // PT_GNU_STACK requesting an executable stack: our
+        // stack is always NX, so refuse rather than silently
+        // run with different semantics than the image asks.
+        let mut elf = elf_with_second(0x401000, pf::R | pf::W);
+        elf[56..58].copy_from_slice(&3u16.to_le_bytes());
+        let p = 64 + 2 * 56;
+        elf[p..p + 4].copy_from_slice(&pt::GNU_STACK.to_le_bytes());
+        elf[p + 4..p + 8].copy_from_slice(&(pf::R | pf::W | pf::X).to_le_bytes());
+        assert!(parse(&elf, 0).is_err(), "executable GNU_STACK");
+        // Non-LOAD segment whose file range is outside the
+        // image (NOTE/EH_FRAME the shell might later read).
+        let mut elf = elf_with_second(0x401000, pf::R | pf::W);
+        elf[56..58].copy_from_slice(&3u16.to_le_bytes());
+        let p = 64 + 2 * 56;
+        elf[p..p + 4].copy_from_slice(&pt::GNU_EH_FRAME.to_le_bytes());
+        elf[p + 4..p + 8].copy_from_slice(&pf::R.to_le_bytes());
+        elf[p + 8..p + 16].copy_from_slice(&0x9000u64.to_le_bytes());
+        elf[p + 16..p + 24].copy_from_slice(&0x400100u64.to_le_bytes());
+        elf[p + 32..p + 40].copy_from_slice(&0x100u64.to_le_bytes());
+        elf[p + 40..p + 48].copy_from_slice(&0x100u64.to_le_bytes());
+        assert!(parse(&elf, 0).is_err(), "EH_FRAME file range outside image");
     }
 }

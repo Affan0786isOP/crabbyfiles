@@ -74,11 +74,16 @@ MANIFEST="$ROOT/packaging/suite-apps.tsv"
 # silently drop packages from the build. Same shape as the
 # other packaging scripts' catalog loads.
 bounded_read() { # path cap -> stdout; rc1 unusable/oversize
-  [ -f "$1" ] || return 1
+  # Refuse symlinks/non-regular, then read cap+1 bytes: a file
+  # that grows (or lies about its size) after a wc check must
+  # refuse whole, never truncate silently into a partial catalog.
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
   _size=$(wc -c < "$1" 2>/dev/null | tr -d ' \t')
   case "$_size" in ''|*[!0-9]*) return 1 ;; esac
   [ "$_size" -le "$2" ] || return 1
-  head -c "$2" "$1" 2>/dev/null
+  _data=$(head -c "$(($2 + 1))" "$1" 2>/dev/null) || return 1
+  [ "${#_data}" -le "$2" ] || return 1
+  printf '%s' "$_data"
 }
 CATALOG_TEXT=$(bounded_read "$MANIFEST" 262144) || {
   echo "cannot read catalog '$MANIFEST' (missing, not a regular file, or over 262144 bytes)" >&2
@@ -95,6 +100,17 @@ while IFS="$(printf '\037')" read -r id _bin _display _group _cats \
     _comment _nodisplay _generic _mime _keywords _args pkg _terminal; do
   case "$id" in ''|'#'*|id) continue ;; esac
   ROWS=$((ROWS + 1))
+  # $PKGS is word-split into the cargo command line: a catalog
+  # package field carrying spaces/flags would inject cargo
+  # options (e.g. --config rustc-wrapper). Slugs only.
+  case "$pkg" in
+    ''|*[!A-Za-z0-9_-]*|-*)
+      echo "catalog package field is not a plain slug: $pkg" >&2; exit 1 ;;
+  esac
+  case "$_bin" in
+    ''|*[!A-Za-z0-9_-]*|-*)
+      echo "catalog binary field is not a plain slug: $_bin" >&2; exit 1 ;;
+  esac
   case " $PKGS " in *" -p $pkg "*) ;; *) PKGS="$PKGS -p $pkg" ;; esac
 done <<EOF
 $(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')
@@ -112,12 +128,27 @@ fi
 
 echo "== staging profile in $WORK =="
 mkdir -p "$WORK"
-cp -r "$PROFILE/config" "$WORK/"
-INC="$WORK/config/includes.chroot"
+# Fresh-config swap: cp -r into an existing $WORK/config merges,
+# so a payload file removed from the profile would keep shipping
+# from the stale tree. Stage into a fresh sibling and swap it in
+# only once staging succeeds; the old config is then removed
+# whole (rm -rf never follows symlinks inside it, and the config
+# dir itself was refused above if it is a symlink). A failed
+# stage leaves the previous config untouched.
+STAGE_DIR="$WORK/.config-staging.$$"
+if [ -e "$STAGE_DIR" ] || [ -L "$STAGE_DIR" ]; then
+  echo "refusing pre-existing staging dir: $STAGE_DIR" >&2; exit 2
+fi
+trap 'rm -rf "$STAGE_DIR"' EXIT INT TERM
+cp -r "$PROFILE/config" "$STAGE_DIR"
+INC="$STAGE_DIR/includes.chroot"
 if ! sh "$ROOT/packaging/distro/stage-suite.sh" "$ROOT/target/release" "$INC"; then
   echo "build them first (cargo build --release$PKGS) or unset SKIP_CARGO" >&2
   exit 1
 fi
+rm -rf "$WORK/config"
+mv "$STAGE_DIR" "$WORK/config"
+trap - EXIT INT TERM
 
 cd "$WORK"
 lb config \

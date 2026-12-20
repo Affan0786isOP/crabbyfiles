@@ -77,7 +77,10 @@ def main():
         pathlib.Path(__file__).resolve().parents[2]))
     if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
         ap.error("--root given more than once")
-    root = pathlib.Path(ap.parse_args().root)
+    _root_arg = ap.parse_args().root
+    if _root_arg == "":
+        ap.error("--root must not be empty")
+    root = pathlib.Path(_root_arg)
     errors = []
 
     def err(msg):
@@ -123,13 +126,19 @@ def main():
     if not sizes:
         err("icon size loop not found in postInstall")
     for src in re.findall(r'install -Dm644 (\S+)', pkg):
-        if "$size" in src:
-            for size in sizes:
-                rel = src.replace("$size", size)
-                if not (root / rel).is_file():
-                    err(f"postInstall installs missing file {rel}")
-        elif not (root / src).is_file():
-            err(f"postInstall installs missing file {src}")
+        expanded = [src.replace("$size", size) for size in sizes] \
+            if "$size" in src else [src]
+        for rel in expanded:
+            # Absolute / escaping sources satisfied the exists
+            # check with a file outside the tree (/etc/hostname
+            # passed as an installed repo file).
+            parts = rel.split("/")
+            if rel.startswith(("/", "\\")) or "\\" in rel or \
+                    any(p in ("", ".", "..") for p in parts):
+                err(f"postInstall source {rel!r} is not a plain "
+                    "repo-relative path")
+            elif not (root / rel).is_file():
+                err(f"postInstall installs missing file {rel}")
 
     if "MIT License" in read_text_bounded((root / "LICENSE"))[:200]:
         if "license = lib.licenses.mit;" not in pkg:

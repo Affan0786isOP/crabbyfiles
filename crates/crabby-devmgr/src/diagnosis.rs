@@ -180,6 +180,8 @@ pub fn diagnose(d: &Device) -> Diagnosis {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HealthSummary {
+    /// Unix seconds when this summary was computed (0 = unknown).
+    pub captured_at: i64,
     pub total: usize,
     pub ok: usize,
     pub info: usize,
@@ -190,6 +192,9 @@ pub struct HealthSummary {
 }
 
 impl HealthSummary {
+    pub fn freshness_label(&self, now: i64, max_age_secs: i64) -> String {
+        crate::freshness_label(self.captured_at, now, max_age_secs)
+    }
     pub fn headline(&self) -> String {
         if self.total == 0 {
             return "No devices enumerated".into();
@@ -206,6 +211,7 @@ impl HealthSummary {
 
 pub fn health_summary(devices: &[Device]) -> HealthSummary {
     let mut s = HealthSummary {
+        captured_at: crate::now_unix_secs(),
         total: devices.len(),
         ..Default::default()
     };

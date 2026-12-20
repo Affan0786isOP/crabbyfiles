@@ -8,6 +8,7 @@ honest-limits prose. Static check only -- a live guest run
 stays owed in docs/TESTING_BACKLOG.md.
 """
 import os
+import re
 import pathlib
 import stat
 import sys
@@ -21,10 +22,19 @@ def read_bounded(path):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"{path} is not a regular file")
-        data = os.read(fd, MAX_BYTES + 1)
-        if len(data) > MAX_BYTES:
+        # Loop: one os.read may return short, which would
+        # silently check a prefix of the file (and miss the
+        # oversize proof) instead of the whole surface.
+        chunks, total = [], 0
+        while total < MAX_BYTES + 1:
+            chunk = os.read(fd, min(65536, MAX_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_BYTES:
             raise ValueError(f"{path} exceeds {MAX_BYTES} bytes")
-        return data.decode("utf-8")
+        return b"".join(chunks).decode("utf-8")
     finally:
         os.close(fd)
 
@@ -67,7 +77,8 @@ def problems(root):
     ]:
         if needle not in script:
             out.append(f"sync script missing {needle!r}")
-    for banned in ["eval ", "sh -c", "bash -c"]:
+    for banned in ["eval ", "eval\t", "sh -c", "sh\t-c",
+                   "bash -c", "bash\t-c"]:
         if banned in script:
             out.append(f"sync script must not contain {banned!r}")
     units = {
@@ -108,7 +119,9 @@ def problems(root):
         for needle in needles:
             if needle not in text:
                 out.append(f"{name} missing {needle!r}")
-        if "User=root" in text or "WantedBy=multi-user.target" in text:
+        if re.search(r"^\s*User\s*=\s*root\s*$", text, re.M) or \
+                re.search(r"^\s*WantedBy\s*=\s*multi-user\.target\s*$",
+                          text, re.M):
             out.append(f"{name} must stay a graphical user unit")
     try:
         readme = read_bounded(base / "README.md")
@@ -129,7 +142,8 @@ def main(argv):
     root = pathlib.Path(__file__).resolve().parents[2]
     args = argv[1:]
     if args:
-        if len(args) == 2 and args[0] == "--root":
+        if len(args) == 2 and args[0] == "--root" and args[1] \
+                and not args[1].startswith("-"):
             root = pathlib.Path(args[1])
         else:
             print("usage: check-guest-agent.py [--root DIR]",

@@ -43,7 +43,10 @@ use std::path::{Path, PathBuf};
 use foundation::crypto::sha256;
 use foundation::verify::{ed25519_public_key, sign_ed25519, verify_ed25519};
 
-use crate::{hex, list_snapshots, read_manifest_text, BackupError, BackupJob, Result};
+use crate::{
+    create_unique_temp, hex, list_snapshots, read_manifest_text, rename_replace, BackupError,
+    BackupJob, Result,
+};
 
 pub const SIGNATURE_NAME: &str = "manifest.sig";
 const SIG_HEADER: &str = "crabby-backup-manifest-sig v1";
@@ -315,13 +318,15 @@ pub fn sign_manifest(
             ));
         }
     }
-    let tmp = snapshot_dir.join(".manifest.sig.tmp");
+    let (tmp, mut f) = create_unique_temp(snapshot_dir, "manifest-sig")?;
     {
-        let mut f = fs::File::create(&tmp)?;
         f.write_all(sig.to_text().as_bytes())?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, &target)?;
+    if let Err(e) = rename_replace(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(sig)
 }
 
@@ -1123,6 +1128,20 @@ mod tests {
         bad.signing_key_file = Some(root.join("missing-seed.txt"));
         assert!(run_backup(&bad, 1_700_000_000).is_err());
         assert!(list_snapshots(&bad).is_empty(), "no snapshot on bad key");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signing_does_not_write_through_planted_temp_symlink() {
+        let (root, job) = job_with_snapshots("planted", 1);
+        let snaps = list_snapshots(&job);
+        let victim = root.join("victim.txt");
+        fs::write(&victim, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&victim, snaps[0].dir.join(".manifest.sig.tmp")).unwrap();
+        // Unique create_new temp names: planted symlink untouched.
+        assert!(sign_manifest(&snaps[0].dir, &job.id, &SEED, 1_700_100_000).is_ok());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep me");
         let _ = fs::remove_dir_all(root);
     }
 }

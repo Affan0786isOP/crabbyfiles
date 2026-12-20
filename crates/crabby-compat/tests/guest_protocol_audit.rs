@@ -60,15 +60,127 @@ fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
 }
 
 fn png_payload(width: u32, height: u32) -> Vec<u8> {
-    let mut data = Vec::with_capacity(33);
-    data.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    data.extend_from_slice(&13u32.to_be_bytes());
-    data.extend_from_slice(b"IHDR");
-    data.extend_from_slice(&width.to_be_bytes());
-    data.extend_from_slice(&height.to_be_bytes());
-    data.extend_from_slice(&[8, 6, 0, 0, 0]); // depth, colour, comp, filter, interlace
-    data.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder (decoder's job, not codec's)
-    assert_eq!(data.len(), 33);
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let mut input = kind.to_vec();
+        input.extend_from_slice(body);
+        out.extend_from_slice(&crc32(&input).to_be_bytes());
+    }
+    // A real zlib stream for an all-zero RGBA8 raster: one
+    // fixed-Huffman block, literal 0 then length-258 /
+    // distance-1 matches, so a 640x480 seed stays a few KiB.
+    // Out-of-bounds dimensions keep a placeholder IDAT: those
+    // fixtures are refused on IHDR before inflate ever runs.
+    fn zero_raster_zlib(total: usize) -> Vec<u8> {
+        struct Bits {
+            bytes: Vec<u8>,
+            cur: u32,
+            nbits: u32,
+        }
+        impl Bits {
+            fn bits(&mut self, value: u32, count: u32) {
+                self.cur |= value << self.nbits;
+                self.nbits += count;
+                while self.nbits >= 8 {
+                    self.bytes.push(self.cur as u8);
+                    self.cur >>= 8;
+                    self.nbits -= 8;
+                }
+            }
+            fn code(&mut self, code: u32, count: u32) {
+                self.bits(code.reverse_bits() >> (32 - count), count);
+            }
+        }
+        const LEN_BASE: [usize; 29] = [
+            3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
+            115, 131, 163, 195, 227, 258,
+        ];
+        const LEN_EXTRA: [u32; 29] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+        ];
+        let mut w = Bits {
+            bytes: Vec::new(),
+            cur: 0,
+            nbits: 0,
+        };
+        w.bits(1, 1); // BFINAL
+        w.bits(1, 2); // BTYPE fixed
+        if total > 0 {
+            w.code(0x30, 8); // literal 0
+            let mut remaining = total - 1;
+            while remaining > 0 {
+                let len = remaining.min(258);
+                let len = if remaining - len == 1 || remaining - len == 2 {
+                    len - (3 - (remaining - len))
+                } else {
+                    len
+                };
+                if len < 3 {
+                    for _ in 0..len {
+                        w.code(0x30, 8);
+                    }
+                    break;
+                }
+                let idx = (0..29)
+                    .rev()
+                    .find(|&i| LEN_BASE[i] <= len && (len < 258 || i == 28))
+                    .unwrap();
+                let symbol = 257 + idx as u32;
+                // Fixed literal/length codes for 256..=287.
+                let (code, clen) = if symbol < 280 {
+                    (symbol - 256, 7)
+                } else {
+                    (0xc0 + (symbol - 280), 8)
+                };
+                w.code(code, clen);
+                w.bits((len - LEN_BASE[idx]) as u32, LEN_EXTRA[idx]);
+                w.code(0, 5); // distance symbol 0 = distance 1
+                remaining -= len;
+            }
+        }
+        w.code(0, 7); // end of block (256)
+        if w.nbits > 0 {
+            w.bytes.push(w.cur as u8);
+        }
+        let mut out = vec![0x78, 0x9c];
+        out.extend_from_slice(&w.bytes);
+        // Adler-32 of `total` zero bytes.
+        let adler = (((total % 65521) as u32) << 16) | 1;
+        out.extend_from_slice(&adler.to_be_bytes());
+        out
+    }
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut data, b"IHDR", &ihdr);
+    let decoded = (u64::from(width) * 4 + 1).checked_mul(u64::from(height));
+    match decoded {
+        Some(decoded)
+            if width > 0
+                && width <= 16384
+                && height > 0
+                && height <= 16384
+                && decoded <= 1 << 24 =>
+        {
+            chunk(&mut data, b"IDAT", &zero_raster_zlib(decoded as usize));
+        }
+        _ => chunk(&mut data, b"IDAT", b"placeholder"),
+    }
+    chunk(&mut data, b"IEND", &[]);
     data
 }
 
@@ -83,7 +195,7 @@ fn seed_messages() -> Vec<AgentMessage> {
         },
         AgentMessage::Hello {
             version: PROTOCOL_VERSION,
-            agent_name: String::new(),
+            agent_name: "a".into(),
             caps: 0,
         },
         AgentMessage::HelloAck {
@@ -151,7 +263,7 @@ fn seed_messages() -> Vec<AgentMessage> {
             guest_to_host: false,
             name: "n".repeat(128), // exactly MAX_NAME_BYTES
             size: MAX_FILE_BYTES,
-            sha256: [0; 32],
+            sha256: [0x5A; 32],
         },
         AgentMessage::FileAccept { transfer_id: 1 },
         AgentMessage::FileChunk {

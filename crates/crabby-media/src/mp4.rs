@@ -88,9 +88,25 @@ const MAX_FTYP_BYTES: u64 = 1024 * 1024;
 /// these bounds keep a corrupt sample table from forcing
 /// unbounded expansion work or text allocation.
 const MAX_SUBTITLE_SAMPLES: u64 = 1_000_000;
+/// Aggregate retained subtitle/caption cues across all
+/// tracks of one extraction (mirrors the Matroska cap).
+/// The sample cap alone does not bound cues: one `stpp`
+/// sample carries many cues, edit-list repeats multiply
+/// them, CEA-608/708 flip-flop per frame, and many tracks
+/// can point at the same sample bytes. Excess cues are
+/// dropped (first wins), counted in `dropped_cues`, warned,
+/// and flagged `cues_truncated` -- never silently retained
+/// unbounded or presented as the complete track.
+const MAX_SUBTITLE_CUES: usize = 200_000;
 const MAX_SUBTITLE_CHUNKS: u64 = 1_000_000;
 const MAX_SUBTITLE_TEXT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXTRACTION_WARNINGS: usize = 32;
+/// Edit-list segments retained for sample mapping. The
+/// list is consulted per sample, so an unbounded elst is a
+/// samples x segments amplifier (and one sample repeated
+/// by every segment multiplies cues); real edit lists are
+/// a handful of segments.
+const MAX_EDIT_SEGMENTS: usize = 4096;
 /// Caps for the ALAC frame index ([`index_alac_frames`]):
 /// at 4096 samples/frame and 44.1 kHz, two million frames
 /// is roughly 52 hours of audio.
@@ -1227,7 +1243,9 @@ fn parse_moov(body: &[u8], info: &mut Mp4Info) -> Result<()> {
         match typ {
             b"mvhd" => {
                 if saw_mvhd {
-                    info.warnings.push("duplicate mvhd; first wins".to_string());
+                    if info.warnings.len() < 64 {
+                        info.warnings.push("duplicate mvhd; first wins".to_string());
+                    }
                 } else {
                     saw_mvhd = true;
                     parse_mvhd(child, info)?;
@@ -1318,18 +1336,48 @@ fn blank_track() -> Mp4Track {
 fn parse_trak(body: &[u8], warnings: &mut Vec<String>) -> Result<Mp4Track> {
     let mut track = blank_track();
     let mut handler_name: Option<String> = None;
+    // Duplicate singleton boxes: first wins, warned (the
+    // mvhd precedent), never a silent overwrite/merge.
+    let mut saw_tkhd = false;
+    let mut saw_mdia = false;
+    let mut saw_elst = false;
     for_each_child(body, "trak", &mut |typ, child| {
         match typ {
-            b"tkhd" => parse_tkhd(child, &mut track)?,
+            b"tkhd" => {
+                if saw_tkhd {
+                    if warnings.len() < 64 {
+                        warnings.push("duplicate tkhd; first wins".to_string());
+                    }
+                } else {
+                    saw_tkhd = true;
+                    parse_tkhd(child, &mut track)?;
+                }
+            }
             b"edts" => {
                 for_each_child(child, "edts", &mut |typ, child| {
                     if typ == b"elst" {
-                        parse_elst(child, &mut track)?;
+                        if saw_elst {
+                            if warnings.len() < 64 {
+                                warnings.push("duplicate elst; first wins".to_string());
+                            }
+                        } else {
+                            saw_elst = true;
+                            parse_elst(child, &mut track)?;
+                        }
                     }
                     Ok(())
                 })?;
             }
-            b"mdia" => parse_mdia(child, &mut track, &mut handler_name, warnings)?,
+            b"mdia" => {
+                if saw_mdia {
+                    if warnings.len() < 64 {
+                        warnings.push("duplicate mdia; first wins".to_string());
+                    }
+                } else {
+                    saw_mdia = true;
+                    parse_mdia(child, &mut track, &mut handler_name, warnings)?;
+                }
+            }
             b"tref" => {
                 for_each_child(child, "tref", &mut |typ, child| {
                     if typ == b"chap" {
@@ -1889,7 +1937,9 @@ fn parse_audio_entry(
     let mut chan_layout: Option<u32> = None;
     parse_audio_children(children, track, &mut audio, &mut chan_layout, warnings)?;
     if let (Some(config), Some(tag)) = (&mut track.alac, chan_layout) {
-        if config.channel_layout_tag.is_none() {
+        // Only claim a sibling layout that describes the
+        // config's own channel count.
+        if config.channel_layout_tag.is_none() && tag & 0xFFFF == config.channels as u32 {
             config.channel_layout_tag = Some(tag);
         }
     }
@@ -3932,6 +3982,10 @@ pub struct Mp4SubtitleExtraction {
     /// Empty gap samples (zero-length text, the normal way
     /// muxers space cues) are not counted here.
     pub dropped_cues: usize,
+    /// The aggregate cue cap dropped excess cues; the
+    /// retained cues are a first-wins prefix, not the
+    /// complete subtitle/caption track.
+    pub cues_truncated: bool,
     /// Some sample bytes lie past the end of the buffer
     /// (truncated file or head window); cues whose samples
     /// are fully present are still returned.
@@ -4086,6 +4140,7 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<Mp4SubtitleExtraction> {
         tracks: Vec::new(),
         skipped_tracks: Vec::new(),
         dropped_cues: 0,
+        cues_truncated: false,
         truncated: info.truncated,
         warnings: Vec::new(),
         duration_secs: info.duration_secs,
@@ -4162,6 +4217,7 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<Mp4SubtitleExtraction> {
         }
         extraction.duration_secs = end.filter(|e| *e > 0.0);
     }
+    let mut cues_seen = 0usize;
     for track_pending in &mut pending {
         let track = &info.tracks[track_pending.track_index];
         let cues = cues_from_samples(
@@ -4170,6 +4226,7 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<Mp4SubtitleExtraction> {
             track,
             &track_pending.edits,
             &mut extraction,
+            &mut cues_seen,
         )?;
         extraction.tracks.push(Mp4SubtitleCues {
             track_id: track.id,
@@ -4272,9 +4329,19 @@ fn counted_u32s(body: &[u8], per_entry: usize, ctx: &str) -> Result<Vec<Vec<u32>
 fn parse_sample_tables(trak_body: &[u8], kind: &str, max_samples: u64) -> Result<SampleTables> {
     let mut tables = SampleTables::default();
     let mut saw_elst = false;
+    // One edts/mdia/minf/stbl per track: tables split
+    // across duplicate containers must not merge into a
+    // Franken-track no player would read.
+    let saw_edts = std::cell::Cell::new(false);
+    let saw_mdia = std::cell::Cell::new(false);
+    let saw_minf = std::cell::Cell::new(false);
+    let saw_stbl = std::cell::Cell::new(false);
     for_each_child(trak_body, "trak", &mut |typ, child| {
         match typ {
             b"edts" => {
+                if saw_edts.replace(true) {
+                    return invalid(format!("edts: duplicate box in {kind} track"));
+                }
                 for_each_child(child, "edts", &mut |typ, child| {
                     if typ == b"elst" {
                         if saw_elst {
@@ -4287,10 +4354,19 @@ fn parse_sample_tables(trak_body: &[u8], kind: &str, max_samples: u64) -> Result
                 })?;
             }
             b"mdia" => {
+                if saw_mdia.replace(true) {
+                    return invalid(format!("mdia: duplicate box in {kind} track"));
+                }
                 for_each_child(child, "mdia", &mut |typ, child| {
                     if typ == b"minf" {
+                        if saw_minf.replace(true) {
+                            return invalid(format!("minf: duplicate box in {kind} track"));
+                        }
                         for_each_child(child, "minf", &mut |typ, child| {
                             if typ == b"stbl" {
+                                if saw_stbl.replace(true) {
+                                    return invalid(format!("stbl: duplicate box in {kind} track"));
+                                }
                                 parse_stbl_tables(child, &mut tables, kind, max_samples)?;
                             }
                             Ok(())
@@ -4310,6 +4386,9 @@ fn parse_elst_full(body: &[u8]) -> Result<Vec<EditSegment>> {
     let version = table_version(body, "elst", &[0, 1])?;
     need(body, 8, "elst")?;
     let count = be32(body, 4).unwrap_or(0) as usize;
+    if count > MAX_EDIT_SEGMENTS {
+        return invalid(format!("elst: {count} entries, cap is {MAX_EDIT_SEGMENTS}"));
+    }
     let entry_len = if version == 1 { 20 } else { 12 };
     if 8 + count.saturating_mul(entry_len) > body.len() {
         return invalid(format!(
@@ -4550,22 +4629,34 @@ fn map_through_edits(
         let segment_secs = edit.segment_duration as f64 / movie_ts;
         if edit.media_time >= 0 && segment_secs > 0.0 {
             if edit.rate == 0.0 {
-                push_warning(
-                    warnings,
-                    format!(
-                        "track {track_id}: elst dwell segment (rate 0) not modelled; \
-                         cues frozen by it are skipped"
-                    ),
-                );
+                // Guard before formatting: this runs per
+                // sample per segment, and formatting a
+                // deduped warning a million times is the
+                // allocation the cap exists to prevent.
+                if warnings.len() < MAX_EXTRACTION_WARNINGS
+                    && !warnings.iter().any(|w| w.contains("dwell segment"))
+                {
+                    push_warning(
+                        warnings,
+                        format!(
+                            "track {track_id}: elst dwell segment (rate 0) not modelled; \
+                             cues frozen by it are skipped"
+                        ),
+                    );
+                }
             } else if edit.rate < 0.0 {
-                push_warning(
-                    warnings,
-                    format!(
-                        "track {track_id}: elst reverse segment (rate {}) not modelled; \
-                         its cues are skipped",
-                        edit.rate
-                    ),
-                );
+                if warnings.len() < MAX_EXTRACTION_WARNINGS
+                    && !warnings.iter().any(|w| w.contains("reverse segment"))
+                {
+                    push_warning(
+                        warnings,
+                        format!(
+                            "track {track_id}: elst reverse segment (rate {}) not modelled; \
+                             its cues are skipped",
+                            edit.rate
+                        ),
+                    );
+                }
             } else {
                 // Media span this segment presents, in ticks.
                 let media_lo = edit.media_time as f64;
@@ -4689,26 +4780,25 @@ fn layout_table_samples(
         }
     }
 
+    if stsc[0].0 > 1 {
+        return invalid(format!(
+            "stsc: first entry starts at chunk {}, chunk 1 is uncovered",
+            stsc[0].0
+        ));
+    }
     let mut placed: Vec<(u64, u32, u32, u32)> = Vec::with_capacity(sample_count);
     let mut sample_idx = 0usize;
+    // Covering-run pointer: chunk numbers increase and
+    // runs are ordered, so advance monotonically instead
+    // of rescanning every run for every chunk (quadratic
+    // on a run-per-chunk table).
+    let mut run_idx = 0usize;
     for (chunk_idx, chunk_offset) in chunk_offsets.iter().enumerate() {
         let chunk_no = chunk_idx as u32 + 1;
-        // The run covering this chunk is the last whose
-        // first_chunk <= chunk_no; runs must be ordered.
-        let mut covering: Option<&(u32, u32, u32)> = None;
-        for run in stsc {
-            if run.0 <= chunk_no {
-                covering = Some(run);
-            } else {
-                break;
-            }
+        while run_idx + 1 < stsc.len() && stsc[run_idx + 1].0 <= chunk_no {
+            run_idx += 1;
         }
-        let Some(&(_, per_chunk, description)) = covering else {
-            return invalid(format!(
-                "stsc: first entry starts at chunk {}, chunk 1 is uncovered",
-                stsc[0].0
-            ));
-        };
+        let &(_, per_chunk, description) = &stsc[run_idx];
         if per_chunk == 0 {
             return invalid(format!(
                 "stsc: chunk {chunk_no} declares zero samples per chunk"
@@ -4857,6 +4947,7 @@ fn cues_from_samples(
     track: &Mp4Track,
     edits: &[EditSegment],
     extraction: &mut Mp4SubtitleExtraction,
+    cues_seen: &mut usize,
 ) -> Result<Vec<Mp4SubtitleCue>> {
     samples.sort_by_key(|sample| sample.composition_ticks);
     let mut cues: Vec<Mp4SubtitleCue> = Vec::new();
@@ -4929,6 +5020,9 @@ fn cues_from_samples(
                         continue;
                     }
                 }
+                if !cue_cap_allows(extraction, cues_seen, track.id) {
+                    continue;
+                }
                 check_text_cap(&mut text_bytes, payload_cue.text.len())?;
                 cues.push(Mp4SubtitleCue {
                     start_secs,
@@ -4958,6 +5052,18 @@ fn cues_from_samples(
                 ),
             );
         }
+        if decoder.dropped_cues > 0 {
+            extraction.dropped_cues += decoder.dropped_cues;
+            extraction.cues_truncated = true;
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: CEA-608 caption cues past the \
+                     {MAX_SUBTITLE_CUES}-cue cap were dropped",
+                    track.id
+                ),
+            );
+        }
         push_caption_cues(
             decoder.finish(),
             info,
@@ -4966,6 +5072,7 @@ fn cues_from_samples(
             extraction,
             &mut cues,
             &mut text_bytes,
+            cues_seen,
         )?;
     }
     if let Some(decoder) = cea708 {
@@ -5011,6 +5118,18 @@ fn cues_from_samples(
                 ),
             );
         }
+        if result.dropped_cues > 0 {
+            extraction.dropped_cues += result.dropped_cues;
+            extraction.cues_truncated = true;
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: CEA-708 caption cues past the \
+                     {MAX_SUBTITLE_CUES}-cue cap were dropped",
+                    track.id
+                ),
+            );
+        }
         push_caption_cues(
             result.cues,
             info,
@@ -5019,6 +5138,7 @@ fn cues_from_samples(
             extraction,
             &mut cues,
             &mut text_bytes,
+            cues_seen,
         )?;
     }
     cues.sort_by(|a, b| {
@@ -5105,6 +5225,30 @@ fn feed_clcp_sample(
 /// shift a caption, clipping trims it, and a repeated
 /// segment repeats it. An unknown caption end stays
 /// unknown rather than adopting the interval end.
+/// Aggregate cue-cap gate: `true` (and counts the cue)
+/// while under [`MAX_SUBTITLE_CUES`]; past it, counts the
+/// drop, flags `cues_truncated`, warns once per track.
+fn cue_cap_allows(
+    extraction: &mut Mp4SubtitleExtraction,
+    cues_seen: &mut usize,
+    track_id: u32,
+) -> bool {
+    if *cues_seen >= MAX_SUBTITLE_CUES {
+        extraction.dropped_cues += 1;
+        extraction.cues_truncated = true;
+        push_warning(
+            &mut extraction.warnings,
+            format!(
+                "track {track_id}: subtitle/caption cues past the \
+                 {MAX_SUBTITLE_CUES}-cue cap were dropped"
+            ),
+        );
+        return false;
+    }
+    *cues_seen += 1;
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_caption_cues(
     caption_cues: Vec<(f64, Option<f64>, String)>,
@@ -5114,6 +5258,7 @@ fn push_caption_cues(
     extraction: &mut Mp4SubtitleExtraction,
     cues: &mut Vec<Mp4SubtitleCue>,
     text_bytes: &mut usize,
+    cues_seen: &mut usize,
 ) -> Result<()> {
     for (start_secs, end_secs, text) in caption_cues {
         let start_ticks = (start_secs * track.timescale as f64).round() as i64;
@@ -5134,6 +5279,9 @@ fn push_caption_cues(
             &mut extraction.warnings,
         )?;
         for (interval_start, interval_end) in intervals {
+            if !cue_cap_allows(extraction, cues_seen, track.id) {
+                continue;
+            }
             *text_bytes += text.len();
             if *text_bytes > MAX_SUBTITLE_TEXT_BYTES {
                 return invalid(format!(
@@ -9310,5 +9458,162 @@ mod tests {
             }
             let _ = extract_subtitle_cues(&mutated);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::test_fixtures::*;
+    use super::*;
+
+    #[test]
+    fn proof3_subtitle_cue_flood_is_capped_and_signalled() {
+        // One past the aggregate cue cap: retained cues are
+        // capped, the excess dropped + counted + warned,
+        // never silently presented as the whole track.
+        let samples: Vec<(u32, Vec<u8>)> = (0..=MAX_SUBTITLE_CUES)
+            .map(|_| (1, tx3g_sample("x")))
+            .collect();
+        let data = subtitle_mp4(b"tx3g", b"sbtl", 1000, &samples);
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(extraction.total_cues(), MAX_SUBTITLE_CUES);
+        assert!(extraction.cues_truncated);
+        assert!(extraction.dropped_cues > 0);
+        assert!(
+            extraction.warnings.iter().any(|w| w.contains("cap")),
+            "warnings: {:?}",
+            extraction.warnings
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof8_tests {
+    use super::test_fixtures::*;
+    use super::*;
+
+    fn subtitle_trak(stbl_children: Vec<Vec<u8>>, extra: Vec<Vec<u8>>) -> Vec<u8> {
+        trak_extra(
+            tkhd(1, 10_000, 0, 0),
+            mdhd(1000, 10_000, "eng"),
+            hdlr(b"sbtl", "Subtitles"),
+            stbl_children,
+            extra,
+        )
+    }
+
+    #[test]
+    fn proof8_stsc_many_runs_layout_exact() {
+        // One stsc run per chunk: the covering-run lookup
+        // must advance a pointer, not rescan every run for
+        // every chunk (60k x 60k/2 comparisons pre-fix).
+        const N: u32 = 60_000;
+        let sample = tx3g_sample("x");
+        let runs: Vec<(u32, u32, u32)> = (1..=N).map(|i| (i, 1, 1)).collect();
+        let data = assemble_with_mdat(&sample, |offset| {
+            subtitle_trak(
+                vec![
+                    stsd(tx3g_entry()),
+                    stts(&[(N, 1)]),
+                    stsc_runs(&runs),
+                    stsz_const(sample.len() as u32, N),
+                    stco_list(&vec![offset; N as usize]),
+                ],
+                Vec::new(),
+            )
+        });
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(extraction.total_cues(), N as usize);
+        assert!(!extraction.cues_truncated);
+    }
+
+    #[test]
+    fn proof8_elst_flood_refused() {
+        // Edit segments are mapped per sample; an unbounded
+        // elst is a samples x edits amplifier. Real edit
+        // lists are a handful of segments.
+        let sample = tx3g_sample("hi");
+        let edits: Vec<(u32, i32, i16)> = (0..20_000).map(|_| (1, 0, 1)).collect();
+        let edts = bx(b"edts", &elst(&edits));
+        let data = assemble_with_mdat(&sample, |offset| {
+            subtitle_trak(
+                vec![
+                    stsd(tx3g_entry()),
+                    stts(&[(1, 1000)]),
+                    stsc_runs(&[(1, 1, 1)]),
+                    stsz_list(&[sample.len() as u32]),
+                    stco(offset),
+                ],
+                vec![edts.clone()],
+            )
+        });
+        match extract_subtitle_cues(&data) {
+            Err(e) => assert!(e.to_string().contains("elst"), "{e}"),
+            Ok(x) => panic!("expected elst cap refusal, got {} cues", x.total_cues()),
+        }
+    }
+
+    #[test]
+    fn proof8_duplicate_mdia_tables_not_merged() {
+        // Sample tables split across two mdia/minf/stbl
+        // trees must not merge into a Franken-track.
+        let sample = tx3g_sample("hi");
+        let data = assemble_with_mdat(&sample, |offset| {
+            let mdia = |stbl_children: Vec<Vec<u8>>| {
+                bx(
+                    b"mdia",
+                    &[
+                        mdhd(1000, 10_000, "eng"),
+                        hdlr(b"sbtl", "Subtitles"),
+                        bx(b"minf", &bx(b"stbl", &stbl_children.concat())),
+                    ]
+                    .concat(),
+                )
+            };
+            bx(
+                b"trak",
+                &[
+                    tkhd(1, 10_000, 0, 0),
+                    mdia(vec![stsd(tx3g_entry()), stts(&[(1, 1000)])]),
+                    mdia(vec![
+                        stsc_runs(&[(1, 1, 1)]),
+                        stsz_list(&[sample.len() as u32]),
+                        stco(offset),
+                    ]),
+                ]
+                .concat(),
+            )
+        });
+        match extract_subtitle_cues(&data) {
+            Err(e) => assert!(e.to_string().contains("duplicate"), "{e}"),
+            Ok(x) => panic!(
+                "expected duplicate mdia refusal, got {} cues",
+                x.total_cues()
+            ),
+        }
+    }
+
+    #[test]
+    fn proof8_duplicate_tkhd_first_wins_warned() {
+        let sample = tx3g_sample("hi");
+        let data = assemble_with_mdat(&sample, |offset| {
+            subtitle_trak(
+                vec![
+                    stsd(tx3g_entry()),
+                    stts(&[(1, 1000)]),
+                    stsc_runs(&[(1, 1, 1)]),
+                    stsz_list(&[sample.len() as u32]),
+                    stco(offset),
+                ],
+                vec![tkhd(99, 10_000, 0, 0)],
+            )
+        });
+        let info = parse_mp4(&data).unwrap();
+        assert_eq!(info.tracks[0].id, 1, "second tkhd must not overwrite");
+        assert!(
+            info.warnings.iter().any(|w| w.contains("duplicate tkhd")),
+            "warnings: {:?}",
+            info.warnings
+        );
     }
 }

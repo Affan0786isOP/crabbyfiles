@@ -19,9 +19,11 @@
 //! but execution is disabled by default and currently returns
 //! `NotImplemented` even after a correct typed confirmation. That is
 //! deliberate: this tool must never be one misclick away from wiping
-//! a disk. Mount/unmount are the only mutating actions that can run,
-//! they refuse system mounts, and they go through `udisksctl` so
-//! polkit, not this process, decides whether the user may do it.
+//! a disk. Mount/unmount, filesystem check (UDisks2 `Check`, never
+//! `Repair`) and label change (UDisks2 `SetLabel`) are the actions
+//! that can run; they refuse system mounts where relevant and go
+//! through udisks2 so polkit, not this process, decides whether
+//! the user may do it.
 
 use std::collections::HashMap;
 
@@ -136,7 +138,7 @@ impl HealthSignals {
         let state = self.device_state.as_deref()?;
         match state {
             "running" | "live" | "new" => None,
-            other => Some(format!("kernel reports device state \"{other}\"")),
+            other => Some(format!("kernel reports device state {other:?}")),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -381,7 +383,10 @@ impl Disk {
     /// Bytes not covered by any partition (alignment, free space,
     /// or a filesystem directly on the device).
     pub fn unallocated_bytes(&self) -> u64 {
-        let used: u64 = self.partitions.iter().map(|p| p.size_bytes).sum();
+        let used: u64 = self
+            .partitions
+            .iter()
+            .fold(0u64, |a, p| a.saturating_add(p.size_bytes));
         self.size_bytes.saturating_sub(used)
     }
     pub fn is_mounted(&self) -> bool {
@@ -417,6 +422,9 @@ impl Volume {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DiskSnapshot {
+    /// Unix seconds when this snapshot was captured (0 = unknown,
+    /// e.g. a hand-built fixture). See `freshness_label`.
+    pub captured_at: i64,
     pub disks: Vec<Disk>,
     /// Non-pseudo mounted volumes, de-duplicated by mount point.
     pub volumes: Vec<Volume>,
@@ -426,6 +434,9 @@ pub struct DiskSnapshot {
 }
 
 impl DiskSnapshot {
+    pub fn freshness_label(&self, now: i64, max_age_secs: i64) -> String {
+        freshness_label(self.captured_at, now, max_age_secs)
+    }
     pub fn total_capacity_bytes(&self) -> u64 {
         // Device-mapper/loop devices usually re-present space that is
         // already counted on a physical/virtual disk; only sum the
@@ -438,8 +449,7 @@ impl DiskSnapshot {
                     DiskKind::Physical | DiskKind::Virtual | DiskKind::PersistentMemory
                 )
             })
-            .map(|d| d.size_bytes)
-            .sum()
+            .fold(0u64, |a, d| a.saturating_add(d.size_bytes))
     }
     pub fn partition_count(&self) -> usize {
         self.disks.iter().map(|d| d.partitions.len()).sum()
@@ -715,7 +725,7 @@ pub fn parse_sysfs_bool(text: &str) -> Option<bool> {
 
 /// Clean a sysfs model/vendor string (trailing spaces are common).
 pub fn clean_sysfs_string(text: &str) -> Option<String> {
-    let s = text.trim().trim_matches('\0').trim().to_string();
+    let s = sanitize_untrusted(text.trim().trim_matches('\0').trim(), 512);
     if s.is_empty() {
         None
     } else {
@@ -745,6 +755,7 @@ pub fn sample_disks() -> DiskSnapshot {
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         DiskSnapshot {
+            captured_at: now_unix_secs(),
             note: "Disk enumeration is not implemented on this platform yet.".into(),
             ..Default::default()
         }
@@ -881,6 +892,7 @@ pub fn assemble_snapshot(
     });
 
     DiskSnapshot {
+        captured_at: now_unix_secs(),
         disks,
         volumes,
         note: String::new(),
@@ -906,7 +918,7 @@ pub fn kernel_name_for_source(
 
 #[cfg(target_os = "linux")]
 fn sample_linux() -> DiskSnapshot {
-    let mut mounts = std::fs::read_to_string("/proc/mounts")
+    let mut mounts = read_bounded_text(std::path::Path::new("/proc/mounts"), 4 * 1024 * 1024)
         .map(|s| parse_proc_mounts(&s))
         .unwrap_or_default();
     // Drop single-file bind mounts (/etc/hosts and friends): they
@@ -924,7 +936,7 @@ fn sample_linux() -> DiskSnapshot {
     let mut warnings = Vec::new();
     match std::fs::read_dir("/sys/block") {
         Ok(rd) => {
-            for entry in rd.flatten() {
+            for entry in rd.flatten().take(8192) {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 devices.push(read_sysfs_device(&name));
             }
@@ -934,7 +946,9 @@ fn sample_linux() -> DiskSnapshot {
             warnings.push(format!(
                 "/sys/block unreadable ({e}); using /proc/partitions"
             ));
-            if let Ok(text) = std::fs::read_to_string("/proc/partitions") {
+            if let Some(text) =
+                read_bounded_text(std::path::Path::new("/proc/partitions"), 4 * 1024 * 1024)
+            {
                 devices = devices_from_proc_partitions(&parse_proc_partitions(&text));
             }
         }
@@ -980,10 +994,15 @@ pub fn devices_from_proc_partitions(parts: &[ProcPartition]) -> Vec<RawDevice> {
 #[cfg(target_os = "linux")]
 fn read_sysfs_device(name: &str) -> RawDevice {
     let base = format!("/sys/block/{name}");
-    let read = |rel: &str| std::fs::read_to_string(format!("{base}/{rel}")).ok();
+    let read = |rel: &str| {
+        read_bounded_text(
+            std::path::Path::new(&format!("{base}/{rel}")),
+            64 * 1024,
+        )
+    };
     let mut partitions = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&base) {
-        for entry in rd.flatten() {
+        for entry in rd.flatten().take(8192) {
             let pname = entry.file_name().to_string_lossy().into_owned();
             // Partition subdirs are named <disk><n> / <disk>p<n> and
             // contain a `partition` file; that file is the reliable
@@ -992,7 +1011,12 @@ fn read_sysfs_device(name: &str) -> RawDevice {
             if !std::path::Path::new(&format!("{pbase}/partition")).exists() {
                 continue;
             }
-            let pread = |rel: &str| std::fs::read_to_string(format!("{pbase}/{rel}")).ok();
+            let pread = |rel: &str| {
+                read_bounded_text(
+                    std::path::Path::new(&format!("{pbase}/{rel}")),
+                    64 * 1024,
+                )
+            };
             partitions.push(RawPartition {
                 name: pname,
                 size_bytes: pread("size")
@@ -1037,9 +1061,11 @@ fn read_health_signals(name: &str, read: &dyn Fn(&str) -> Option<String>) -> Hea
     // nvme0n1 -> controller nvme0 (namespaces share the controller).
     if let Some(ctrl) = nvme_controller_name(name) {
         let cread = |rel: &str| {
-            std::fs::read_to_string(format!("/sys/class/nvme/{ctrl}/{rel}"))
-                .ok()
-                .and_then(|s| clean_sysfs_string(&s))
+            read_bounded_text(
+                std::path::Path::new(&format!("/sys/class/nvme/{ctrl}/{rel}")),
+                64 * 1024,
+            )
+            .and_then(|s| clean_sysfs_string(&s))
         };
         if state.is_none() {
             state = cread("state");
@@ -1067,10 +1093,13 @@ fn read_disk_by(kind: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let dir = format!("/dev/disk/by-{kind}");
     if let Ok(rd) = std::fs::read_dir(&dir) {
-        for entry in rd.flatten() {
-            let value = entry.file_name().to_string_lossy().into_owned();
+        for entry in rd.flatten().take(8192) {
+            let value = sanitize_untrusted(&entry.file_name().to_string_lossy(), 256);
             if let Ok(target) = std::fs::read_link(entry.path()) {
-                if let Some(kernel) = target.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                if let Some(kernel) = target
+                    .file_name()
+                    .map(|n| sanitize_untrusted(&n.to_string_lossy(), 256))
+                {
                     map.entry(kernel).or_insert(value);
                 }
             }
@@ -1408,19 +1437,40 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
         kind: ActionKind::CheckFilesystem,
         target_id: part.name.clone(),
         risk: Risk::Caution,
-        permission: Permission::NotImplemented(
-            "filesystem check (fsck) integration is not implemented yet".into(),
-        ),
+        permission: if part.is_mounted() {
+            Permission::Denied(format!(
+                "{} is mounted; unmount it before a filesystem check",
+                part.name
+            ))
+        } else {
+            Permission::RequiresConfirmation
+        },
         requires_typed_confirmation: false,
-        explanation: "Read-only filesystem consistency check.".into(),
+        explanation: format!(
+            "Read-only filesystem consistency check of {} via UDisks2 Check (polkit decides). Repair is never run automatically.",
+            part.device_path()
+        ),
     });
     out.push(ActionDescriptor {
         kind: ActionKind::ChangeLabel,
         target_id: part.name.clone(),
         risk: Risk::Caution,
-        permission: Permission::NotImplemented("label editing is not implemented yet".into()),
+        permission: if disk.read_only || part.read_only {
+            Permission::Denied(format!("{} is read-only", part.name))
+        } else if part.has_system_mount() {
+            Permission::Denied(format!(
+                "{} holds a system mount ({}); its label is not renamed from here",
+                part.name,
+                part.mount_points.join(", ")
+            ))
+        } else {
+            Permission::RequiresConfirmation
+        },
         requires_typed_confirmation: false,
-        explanation: "Rename the filesystem label.".into(),
+        explanation: format!(
+            "Rename the filesystem label of {} via UDisks2 SetLabel (polkit decides).",
+            part.device_path()
+        ),
     });
     let blocked = if part.has_system_mount() {
         Some(format!(
@@ -1525,6 +1575,9 @@ pub struct ActionRequest {
     pub dry_run: bool,
     /// Who is asking: "gui", "cli", or an agent identifier.
     pub actor: String,
+    /// Proposed label for ChangeLabel; validated at plan time
+    /// against the filesystem's real limits.
+    pub new_label: Option<String>,
 }
 
 impl ActionRequest {
@@ -1536,6 +1589,7 @@ impl ActionRequest {
             confirmed: false,
             dry_run: false,
             actor: actor.to_string(),
+            new_label: None,
         }
     }
 }
@@ -1575,7 +1629,145 @@ pub struct ActionPlan {
     pub descriptor: ActionDescriptor,
     pub argv: Vec<String>,
     pub summary: String,
+    pub transport: PlanTransport,
 }
+/// How a planned action actually runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanTransport {
+    /// External command argv (udisksctl mount/unmount).
+    Argv,
+    /// UDisks2 `Filesystem.SetLabel` on the system bus (polkit
+    /// decides), with the exact object path and label.
+    UdisksSetLabel { object_path: String, label: String },
+    /// UDisks2 `Filesystem.Check` (read-only consistency check;
+    /// polkit decides). Never Repair: fixing is a separate,
+    /// explicitly destructive-adjacent decision.
+    UdisksCheck { object_path: String },
+}
+
+/// UDisks2 block-device object path for a kernel device name:
+/// `/org/freedesktop/UDisks2/block_devices/<escaped>` where
+/// every non-alphanumeric byte is `_XX` hex (dm-0 -> dm_2d0).
+/// Refuses names that could escape the block_devices subtree.
+pub fn udisks_block_object_path(device_name: &str) -> Option<String> {
+    if device_name.is_empty()
+        || device_name.len() > 128
+        || !device_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || device_name.starts_with('.')
+        || device_name.contains("..")
+    {
+        return None;
+    }
+    let mut out = String::from("/org/freedesktop/UDisks2/block_devices/");
+    for b in device_name.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("_{b:02x}"));
+        }
+    }
+    Some(out)
+}
+
+/// Validate a proposed filesystem label against the target
+/// filesystem's real limits. Returns the trimmed label.
+pub fn validate_label(filesystem: Option<&str>, label: &str) -> Result<String, String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err("label must not be empty".into());
+    }
+    if label.chars().any(|c| c.is_control() || c == '/' || c == '\\') {
+        return Err("label contains control or path characters".into());
+    }
+    let max_bytes = match filesystem.map(|f| f.to_ascii_lowercase()).as_deref() {
+        Some("vfat" | "fat" | "fat32" | "exfat") => 11,
+        Some("ext2" | "ext3" | "ext4") => 16,
+        Some("xfs") => 12,
+        Some("ntfs") => 32,
+        Some("btrfs") => 256,
+        _ => 64,
+    };
+    if label.len() > max_bytes {
+        return Err(format!(
+            "label is {} bytes; {} allows at most {max_bytes}",
+            label.len(),
+            filesystem.unwrap_or("this filesystem")
+        ));
+    }
+    Ok(label.to_string())
+}
+
+#[cfg(unix)]
+fn run_udisks_filesystem_call(
+    object_path: &str,
+    method: &str,
+    label: Option<&str>,
+) -> Result<String, ActionError> {
+    use platform::dbus::Value as V;
+    use std::time::Duration;
+    let addresses = match std::env::var("DBUS_SYSTEM_BUS_ADDRESS") {
+        Ok(addr) if !addr.is_empty() => platform::dbus_client::parse_bus_addresses(&addr)
+            .map_err(|e| ActionError::ExecutionFailed(format!("bad system bus address: {e}")))?,
+        _ => vec![platform::dbus_client::BusAddress::UnixPath(
+            "/run/dbus/system_bus_socket".into(),
+        )],
+    };
+    let mut conn = platform::dbus_client::Connection::connect_any(&addresses).map_err(|e| {
+        ActionError::ExecutionFailed(format!(
+            "no system bus for UDisks2 ({e}); is dbus/udisks2 installed?"
+        ))
+    })?;
+    let options = V::dict("s", "v", Vec::new());
+    let args: Vec<V> = match label {
+        Some(label) => vec![V::String(label.to_string()), options],
+        None => vec![options],
+    };
+    // Check can take minutes on large filesystems; SetLabel is
+    // quick but may wait on polkit auth.
+    let timeout = if method == "Check" {
+        Duration::from_secs(1800)
+    } else {
+        Duration::from_secs(120)
+    };
+    let reply = conn
+        .call_timeout(
+            Some("org.freedesktop.UDisks2"),
+            object_path,
+            Some("org.freedesktop.UDisks2.Filesystem"),
+            method,
+            &args,
+            timeout,
+        )
+        .map_err(|e| ActionError::ExecutionFailed(format!("UDisks2 {method} failed: {e}")))?;
+    Ok(match (method, reply.first()) {
+        ("Check", Some(V::Bool(true))) => {
+            "Filesystem check passed (UDisks2 Check: consistent)".into()
+        }
+        ("Check", Some(V::Bool(false))) => {
+            return Err(ActionError::ExecutionFailed(
+                "filesystem check reported inconsistencies (UDisks2 Check returned false); \
+                 repair is not run automatically"
+                    .into(),
+            ))
+        }
+        ("SetLabel", _) => format!("Label set to {:?} via UDisks2", label.unwrap_or_default()),
+        _ => format!("UDisks2 {method} succeeded"),
+    })
+}
+
+#[cfg(not(unix))]
+fn run_udisks_filesystem_call(
+    _object_path: &str,
+    method: &str,
+    _label: Option<&str>,
+) -> Result<String, ActionError> {
+    Err(ActionError::NotImplemented(format!(
+        "UDisks2 {method} is Linux-only in this build"
+    )))
+}
+
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuditEntry {
@@ -1593,6 +1785,8 @@ pub struct AuditEntry {
 #[derive(Clone, Debug, Default)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
+    dropped: u64,
+    next_seq: u64,
 }
 
 impl AuditLog {
@@ -1607,7 +1801,8 @@ impl AuditLog {
         outcome: &str,
         detail: &str,
     ) -> &AuditEntry {
-        let seq = self.entries.len() as u64 + 1;
+        let seq = self.next_seq + 1;
+        self.next_seq = seq;
         let unix_time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1615,16 +1810,25 @@ impl AuditLog {
         self.entries.push(AuditEntry {
             seq,
             unix_time,
-            actor: actor.to_string(),
-            action: action.to_string(),
-            target_id: target_id.to_string(),
-            outcome: outcome.to_string(),
-            detail: detail.to_string(),
+            actor: cap_audit_field(actor),
+            action: cap_audit_field(action),
+            target_id: cap_audit_field(target_id),
+            outcome: cap_audit_field(outcome),
+            detail: cap_audit_field(detail),
         });
+        if self.entries.len() > AUDIT_CAP {
+            let excess = self.entries.len() - AUDIT_CAP;
+            self.entries.drain(..excess);
+            self.dropped += excess as u64;
+        }
         self.entries.last().unwrap()
     }
     pub fn entries(&self) -> &[AuditEntry] {
         &self.entries
+    }
+    /// Older entries dropped by the retention cap (seq stays monotonic).
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
     pub fn to_json(&self) -> String {
         let items: Vec<String> = self
@@ -1768,6 +1972,7 @@ impl DiskManager {
                 },
                 argv: Vec::new(),
                 summary: "Refresh disk snapshot".into(),
+                transport: PlanTransport::Argv,
             });
         }
         let descriptor = self
@@ -1806,29 +2011,71 @@ impl DiskManager {
         }
 
         let device = self.device_path_for(&req.target_id);
-        let argv = match req.kind {
-            ActionKind::Mount => vec![
-                "udisksctl".into(),
-                "mount".into(),
-                "-b".into(),
-                device.clone(),
-            ],
-            ActionKind::Unmount => vec![
-                "udisksctl".into(),
-                "unmount".into(),
-                "-b".into(),
-                device.clone(),
-            ],
-            _ => Vec::new(),
+        let device_name = device.rsplit('/').next().unwrap_or_default().to_string();
+        let (argv, transport, summary) = match req.kind {
+            ActionKind::Mount | ActionKind::Unmount => {
+                let argv = vec![
+                    "udisksctl".into(),
+                    if req.kind == ActionKind::Mount {
+                        "mount".into()
+                    } else {
+                        "unmount".into()
+                    },
+                    "-b".into(),
+                    device.clone(),
+                ];
+                let summary = argv.join(" ");
+                (argv, PlanTransport::Argv, summary)
+            }
+            ActionKind::CheckFilesystem => {
+                let object_path = udisks_block_object_path(&device_name).ok_or_else(|| {
+                    ActionError::Denied(format!("implausible device name {device_name:?}"))
+                })?;
+                let summary = format!(
+                    "UDisks2 Filesystem.Check on {object_path} ({device}, read-only)"
+                );
+                (
+                    Vec::new(),
+                    PlanTransport::UdisksCheck { object_path },
+                    summary,
+                )
+            }
+            ActionKind::ChangeLabel => {
+                let filesystem = self
+                    .get_partition(&req.target_id)
+                    .and_then(|(_, p)| p.filesystem.clone())
+                    .or_else(|| {
+                        self.get_disk(&req.target_id)
+                            .and_then(|d| d.filesystem.clone())
+                    });
+                let raw = req.new_label.as_deref().ok_or_else(|| {
+                    ActionError::Denied("change_label needs a new_label".into())
+                })?;
+                let label = validate_label(filesystem.as_deref(), raw)
+                    .map_err(ActionError::Denied)?;
+                let object_path = udisks_block_object_path(&device_name).ok_or_else(|| {
+                    ActionError::Denied(format!("implausible device name {device_name:?}"))
+                })?;
+                let summary = format!(
+                    "UDisks2 Filesystem.SetLabel({label:?}) on {object_path} ({device})"
+                );
+                (
+                    Vec::new(),
+                    PlanTransport::UdisksSetLabel { object_path, label },
+                    summary,
+                )
+            }
+            _ => (
+                Vec::new(),
+                PlanTransport::Argv,
+                format!("{} {}", req.kind.label(), req.target_id),
+            ),
         };
         Ok(ActionPlan {
-            summary: if argv.is_empty() {
-                format!("{} {}", req.kind.label(), req.target_id)
-            } else {
-                argv.join(" ")
-            },
+            summary,
             descriptor,
             argv,
+            transport,
         })
     }
 
@@ -1845,10 +2092,11 @@ impl DiskManager {
         format!("/dev/{id}")
     }
 
-    /// Execute a request. Only mount/unmount can actually run (via
-    /// udisksctl + polkit); everything else is refused by `plan`
-    /// before this point, and destructive actions additionally hit
-    /// the `DESTRUCTIVE_ACTIONS_ENABLED` gate.
+    /// Execute a request. Mount/unmount (udisksctl), filesystem
+    /// check and label change (UDisks2 D-Bus) can run, all
+    /// polkit-gated; everything else is refused by `plan` before
+    /// this point, and destructive actions additionally hit the
+    /// `DESTRUCTIVE_ACTIONS_ENABLED` gate.
     pub fn execute(&mut self, req: &ActionRequest) -> Result<String, ActionError> {
         if req.kind.is_destructive() && !DESTRUCTIVE_ACTIONS_ENABLED {
             // Still run the full gate (permissions + typed
@@ -1880,21 +2128,30 @@ impl DiskManager {
             self.refresh();
             return Ok("Disk snapshot refreshed".into());
         }
-        if plan.argv.is_empty() {
-            let err = ActionError::NotImplemented(format!(
-                "{} has no executable implementation yet",
-                req.kind.label()
-            ));
-            self.audit.record(
-                &req.actor,
-                req.kind.id(),
-                &req.target_id,
-                "refused",
-                &err.to_string(),
-            );
-            return Err(err);
-        }
-        match run_argv(&plan.argv) {
+        let result = match &plan.transport {
+            PlanTransport::UdisksSetLabel { object_path, label } => {
+                run_udisks_filesystem_call(object_path, "SetLabel", Some(label))
+            }
+            PlanTransport::UdisksCheck { object_path } => {
+                run_udisks_filesystem_call(object_path, "Check", None)
+            }
+            PlanTransport::Argv if plan.argv.is_empty() => {
+                let err = ActionError::NotImplemented(format!(
+                    "{} has no executable implementation yet",
+                    req.kind.label()
+                ));
+                self.audit.record(
+                    &req.actor,
+                    req.kind.id(),
+                    &req.target_id,
+                    "refused",
+                    &err.to_string(),
+                );
+                return Err(err);
+            }
+            PlanTransport::Argv => run_argv(&plan.argv),
+        };
+        match result {
             Ok(out) => {
                 self.audit
                     .record(&req.actor, req.kind.id(), &req.target_id, "executed", &out);
@@ -1926,7 +2183,12 @@ fn check_typed_confirmation(req: &ActionRequest) -> Result<(), ActionError> {
 
 fn run_argv(argv: &[String]) -> Result<String, ActionError> {
     let (prog, args) = argv.split_first().expect("argv checked non-empty");
-    match std::process::Command::new(prog).args(args).output() {
+    // udisksctl may wait on polkit auth: generous deadline, bounded
+    // drained output, pinned PATH/cleared env (session bus kept).
+    match run_bounded_cmd(prog, args, std::time::Duration::from_secs(120), 1024 * 1024) {
+        Ok(o) if o.timed_out => Err(ActionError::ExecutionFailed(format!(
+            "{prog} timed out after 120s"
+        ))),
         Ok(o) if o.status.success() => {
             let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
             Ok(if out.is_empty() {
@@ -2096,6 +2358,401 @@ pub enum ThemeChoice {
     Glass,
 }
 
+
+// ---------- chunk3 hardening helpers (argv/render/audit/subprocess) ----------
+
+/// Collect argv as UTF-8 strings. `std::env::args()` panics on a
+/// non-UTF8 argument; a usage error is the honest refusal.
+pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
+}
+
+/// Refuse a render destination written through a symlink: the file
+/// itself and every existing parent component must be plain
+/// (macOS canonical /tmp, /var, /etc links exempt).
+pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+/// Write a render PNG through the destination guard; errors, never panics.
+pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
+/// In-memory audit retention cap (oldest dropped, counted).
+pub const AUDIT_CAP: usize = 512;
+/// Per-field audit string cap (chars).
+pub const AUDIT_FIELD_CAP: usize = 512;
+
+/// Strip control/bidi-override chars and cap length for untrusted
+/// strings (device names, audit fields, partition names, ...).
+#[allow(dead_code)]
+pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(max_chars)
+        .collect()
+}
+
+#[allow(dead_code)]
+pub(crate) fn cap_audit_field(text: &str) -> String {
+    sanitize_untrusted(text, AUDIT_FIELD_CAP)
+}
+
+/// Current Unix time in seconds (0 before epoch / on clock failure).
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Age of a snapshot in seconds; `None` when unstamped (0) or future.
+pub fn snapshot_age_secs(captured_at: i64, now: i64) -> Option<i64> {
+    if captured_at <= 0 || now < captured_at {
+        None
+    } else {
+        Some(now - captured_at)
+    }
+}
+
+pub fn snapshot_is_stale(captured_at: i64, now: i64, max_age_secs: i64) -> bool {
+    match snapshot_age_secs(captured_at, now) {
+        Some(age) => age > max_age_secs.max(0),
+        None => true,
+    }
+}
+
+/// Human freshness label, e.g. `captured 5s ago` / `stale (2m old)` /
+/// `capture time unknown`.
+pub fn freshness_label(captured_at: i64, now: i64, max_age_secs: i64) -> String {
+    match snapshot_age_secs(captured_at, now) {
+        None => "capture time unknown".to_string(),
+        Some(age) => {
+            let human = if age < 60 {
+                format!("{age}s")
+            } else if age < 3600 {
+                format!("{}m", age / 60)
+            } else {
+                format!("{}h", age / 3600)
+            };
+            if age > max_age_secs.max(0) {
+                format!("stale ({human} old)")
+            } else {
+                format!("captured {human} ago")
+            }
+        }
+    }
+}
+
+/// Bounded read of a regular file (sysfs/proc/config): opens
+/// nonblocking on unix so a FIFO swap cannot hang us, refuses
+/// non-regular files, retains at most `cap` bytes.
+pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    let mut f = opts.open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.by_ref().take(cap as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+pub fn read_bounded_text(path: &std::path::Path, cap: usize) -> Option<String> {
+    read_bounded_bytes(path, cap).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Output of a bounded subprocess run.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct BoundedOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub status: std::process::ExitStatus,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+#[allow(dead_code)]
+impl BoundedOutput {
+    pub fn success(&self) -> bool {
+        !self.timed_out && self.status.success()
+    }
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+#[allow(dead_code)]
+fn drain_capped<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(kept.len());
+                    if room > 0 {
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    if n > room {
+                        truncated = true;
+                    }
+                    // Keep draining past the cap: a spewing child
+                    // must never block on a full pipe (deadlock /
+                    // false timeout).
+                }
+                Err(_) => break,
+            }
+        }
+        (kept, truncated)
+    })
+}
+
+/// Run a tool with pinned PATH, cleared environment (small allowlist
+/// passthrough for session buses / display / Windows system vars),
+/// stdin closed, stdout+stderr drained on threads with byte caps,
+/// and a deadline kill. Never a shell.
+#[allow(dead_code)]
+pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
+    prog: &str,
+    args: &[S],
+    timeout: std::time::Duration,
+    cap: usize,
+) -> std::io::Result<BoundedOutput> {
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.env("PATH", r"C:\Windows\System32;C:\Windows");
+    #[cfg(not(windows))]
+    cmd.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+    cmd.env("LANG", "C");
+    for key in [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "HOME",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "SystemRoot",
+        "SystemDrive",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    let mut child = cmd.spawn()?;
+    let out_thread = child.stdout.take().map(|p| drain_capped(p, cap));
+    let err_thread = child.stderr.take().map(|p| drain_capped(p, cap));
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    };
+    let (stdout, t1) = out_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    let (stderr, t2) = err_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    Ok(BoundedOutput {
+        stdout,
+        stderr,
+        status,
+        timed_out,
+        truncated: t1 || t2,
+    })
+}
+
+#[cfg(test)]
+mod chunk3_guard_tests {
+    use super::*;
+    #[test]
+    fn non_utf8_arg_refused_not_panicked() {
+        assert!(utf8_args([std::ffi::OsString::from("--help")].into_iter()).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let bad = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            assert!(utf8_args([bad].into_iter()).is_err());
+        }
+    }
+    #[test]
+    fn symlinked_render_destination_and_parent_refused_victim_intact() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-chunk3-render-{}-{}",
+            std::process::id(),
+            module_path!().replace("::", "-")
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::write(base.join("real/victim.png"), b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
+                .unwrap();
+            std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
+            assert!(
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil")
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read(base.join("real/victim.png")).unwrap(),
+                b"keep"
+            );
+        }
+        assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), b"png").is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn freshness_labels() {
+        assert_eq!(freshness_label(0, 100, 30), "capture time unknown");
+        assert_eq!(freshness_label(95, 100, 30), "captured 5s ago");
+        assert!(freshness_label(0 + 10, 1000, 30).starts_with("stale"));
+        assert!(snapshot_is_stale(0, 100, 30));
+        assert!(!snapshot_is_stale(95, 100, 30));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_drains_stderr_spew_and_caps() {
+        // ~200KB to stderr: must not deadlock/false-timeout.
+        let out = run_bounded_cmd(
+            "sh",
+            &[
+                "-c",
+                "i=0; while [ $i -lt 3000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; i=$((i+1)); done; echo done",
+            ],
+            std::time::Duration::from_secs(20),
+            4096,
+        )
+        .unwrap();
+        assert!(!out.timed_out, "stderr spew false-timed-out");
+        assert!(out.success());
+        assert!(out.stderr.len() <= 4096 && out.truncated);
+        assert!(out.stdout_text().contains("done"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_deadline_kills() {
+        let out = run_bounded_cmd(
+            "sleep",
+            &["30"],
+            std::time::Duration::from_millis(200),
+            1024,
+        )
+        .unwrap();
+        assert!(out.timed_out && !out.success());
+    }
+}
+
+
+#[cfg(test)]
+mod chunk3_args_tests {
+    #[test]
+    fn duplicate_and_boolean_value_flags_refused() {
+        for bad in [vec!["--once","--once"], vec!["--fstab=x"], vec!["--render","a.png","--render=b.png"], vec!["--render","--once"], vec!["--render="]] {
+            let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(super::parse_args(v.into_iter()).is_err(), "{bad:?}");
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
@@ -2109,57 +2766,80 @@ pub struct Args {
     pub help: bool,
 }
 
-pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
+pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
+
+    fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
+        match inline {
+            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            None => Ok(()),
+        }
+    }
+    fn take_value<I: Iterator<Item = String>>(
+        inline: Option<String>,
+        it: &mut std::iter::Peekable<I>,
+        name: &str,
+    ) -> Result<String, String> {
+        let v = match inline {
+            Some(v) => v,
+            None => match it.peek() {
+                Some(n) if !n.starts_with("--") => it.next().unwrap(),
+                _ => return Err(format!("{name} needs a value")),
+            },
+        };
+        if v.is_empty() {
+            return Err(format!("{name} needs a non-empty value"));
+        }
+        Ok(v)
+    }
     let mut a = Args::default();
+    let mut seen: Vec<&'static str> = Vec::new();
+    let mut it = it.peekable();
     while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--once" => a.once = true,
-            "--json" => a.json = true,
+        if arg.len() > 8192 {
+            return Err("argument is oversized".into());
+        }
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        // Duplicate flags (any spelling) are refused.
+        let canon: &'static str = match key.as_str() {
+            "--help" | "-h" => "--help",
+            "--once" => "--once",
+            "--json" => "--json",
+            "--fstab" => "--fstab",
+            "--theme" => "--theme",
+            "--render" => "--render",
+            "--locale" => "--locale",
+            "--table" => "--table",
+            "--actions" => "--actions",
+            _ => "",
+        };
+        if !canon.is_empty() {
+            if seen.contains(&canon) {
+                return Err(format!("{canon} given more than once"));
+            }
+            seen.push(canon);
+        }
+        match key.as_str() {
+            "--help" | "-h" => { no_value(&inline, "--help")?; a.help = true; }
+            "--once" => { no_value(&inline, "--once")?; a.once = true; }
+            "--json" => { no_value(&inline, "--json")?; a.json = true; }
+            "--fstab" => { no_value(&inline, "--fstab")?; a.fstab = true; }
             "--theme" => {
-                let v = it.next().ok_or("--theme needs light|dark|glass")?;
+                let v = take_value(inline, &mut it, "--theme")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
             }
-            "--render" => {
-                a.render = Some(it.next().ok_or("--render needs a .png path")?);
-            }
-            "--fstab" => a.fstab = true,
+            "--render" => a.render = Some(take_value(inline, &mut it, "--render")?),
             "--locale" => {
-                let v = it.next().ok_or("--locale needs en|fr|de|es")?;
+                let v = take_value(inline, &mut it, "--locale")?;
                 if !["en", "fr", "de", "es"].contains(&v.as_str()) {
-                    return Err(format!("--locale needs en|fr|de|es, got {v}"));
+                    return Err(format!("--locale needs en|fr|de|es, got {v:?}"));
                 }
                 a.locale = Some(v);
             }
-            "--table" => {
-                a.table_for = Some(it.next().ok_or("--table needs a device/image path")?);
-            }
-            "--actions" => {
-                a.actions_for = Some(
-                    it.next()
-                        .ok_or("--actions needs a disk/partition/mount id")?,
-                );
-            }
-            other if other.starts_with("--theme=") => {
-                let v = &other["--theme=".len()..];
-                a.theme = Some(parse_theme(v).ok_or(format!("unknown theme {v:?}"))?);
-            }
-            other if other.starts_with("--render=") => {
-                a.render = Some(other["--render=".len()..].to_string());
-            }
-            other if other.starts_with("--locale=") => {
-                let v = &other["--locale=".len()..];
-                if !["en", "fr", "de", "es"].contains(&v) {
-                    return Err(format!("--locale needs en|fr|de|es, got {v}"));
-                }
-                a.locale = Some(v.to_string());
-            }
-            other if other.starts_with("--table=") => {
-                a.table_for = Some(other["--table=".len()..].to_string());
-            }
-            other if other.starts_with("--actions=") => {
-                a.actions_for = Some(other["--actions=".len()..].to_string());
-            }
+            "--table" => a.table_for = Some(take_value(inline, &mut it, "--table")?),
+            "--actions" => a.actions_for = Some(take_value(inline, &mut it, "--actions")?),
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -2705,6 +3385,50 @@ mod tests {
         assert!(mgr.audit.to_json().contains("\"outcome\":\"refused\""));
     }
 
+#[test]
+    fn check_and_label_plans_via_udisks2() {
+        let mut mgr = DiskManager::with_snapshot(fixture());
+        // Mounted partition: check denied; unmounted: UDisks2 plan.
+        let mut req = ActionRequest::new(ActionKind::CheckFilesystem, "sdb1", "test");
+        req.confirmed = true;
+        assert!(matches!(mgr.plan(&req), Err(ActionError::Denied(_))));
+        let mut req = ActionRequest::new(ActionKind::CheckFilesystem, "nvme0n1p3", "test");
+        req.confirmed = true;
+        req.dry_run = true;
+        let plan = mgr.plan(&req).unwrap();
+        assert_eq!(
+            plan.transport,
+            PlanTransport::UdisksCheck {
+                object_path: "/org/freedesktop/UDisks2/block_devices/nvme0n1p3".into()
+            }
+        );
+        assert!(mgr.execute(&req).unwrap().contains("Dry run"));
+        // Label: needs new_label, validated per filesystem.
+        let mut req = ActionRequest::new(ActionKind::ChangeLabel, "nvme0n1p3", "test");
+        req.confirmed = true;
+        assert!(matches!(mgr.plan(&req), Err(ActionError::Denied(_))));
+        req.new_label = Some("  DATA  ".into());
+        let plan = mgr.plan(&req).unwrap();
+        assert!(matches!(
+            plan.transport,
+            PlanTransport::UdisksSetLabel { ref label, .. } if label == "DATA"
+        ));
+        req.new_label = Some("bad/label".into());
+        assert!(matches!(mgr.plan(&req), Err(ActionError::Denied(_))));
+        // Object-path escaping + hostile names.
+        assert_eq!(
+            udisks_block_object_path("dm-0").unwrap(),
+            "/org/freedesktop/UDisks2/block_devices/dm_2d0"
+        );
+        assert!(udisks_block_object_path("../etc").is_none());
+        assert!(udisks_block_object_path("sda1;rm").is_none());
+        // Per-filesystem label caps.
+        assert!(validate_label(Some("vfat"), "TOOLONG LABEL!").is_err());
+        assert!(validate_label(Some("ext4"), "0123456789abcdef").is_ok());
+        assert!(validate_label(Some("ext4"), "0123456789abcdefg").is_err());
+        assert!(validate_label(None, "").is_err());
+    }
+
     #[test]
     fn mount_unmount_plans_and_system_refusal() {
         let mut mgr = DiskManager::with_snapshot(fixture());
@@ -2860,4 +3584,44 @@ mod tests {
         ));
         assert!(!snap.disks[0].health.label().contains("Healthy"));
     }
+}
+
+#[cfg(test)]
+mod chunk3_audit_tests {
+    use super::*;
+    #[test]
+    fn audit_cap_dropped_and_monotonic_seq() {
+        let mut log = AuditLog::new();
+        let long = "y".repeat(5000);
+        for _ in 0..(AUDIT_CAP + 5) {
+            log.record(&long, "act", "tgt", "ok", &long);
+        }
+        assert_eq!(log.entries().len(), AUDIT_CAP);
+        assert_eq!(log.dropped(), 5);
+        assert_eq!(log.entries()[0].seq, 6);
+        assert_eq!(log.entries().last().unwrap().seq, (AUDIT_CAP + 5) as u64);
+        assert!(log.entries()[0].detail.chars().count() <= AUDIT_FIELD_CAP);
+    }
+}
+
+#[cfg(test)]
+mod chunk3_defect_tests {
+    use super::*;
+    #[test]
+    fn capacity_sums_saturate() {
+        let mk = |name: &str, size: u64| Disk {
+            name: name.into(), kind: DiskKind::Physical, model: None, vendor: None,
+            mapper_name: None, size_bytes: size, removable: false, read_only: false,
+            rotational: None, partitions: vec![], mount_points: vec![],
+            filesystem: None, usage: None, health: Health::Unknown("x".into()),
+        };
+        let snap = DiskSnapshot {
+            captured_at: 100, disks: vec![mk("sda", u64::MAX), mk("sdb", u64::MAX)],
+            volumes: vec![], note: String::new(), warnings: vec![],
+        };
+        assert_eq!(snap.total_capacity_bytes(), u64::MAX);
+        assert!(snap.freshness_label(105, 30).contains("5s"));
+    }
+
+
 }

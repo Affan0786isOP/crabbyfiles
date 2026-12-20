@@ -39,83 +39,26 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CATALOG="$REPO_ROOT/packaging/suite-apps.tsv"
-PREFIX="${CRABBY_PREFIX:-$HOME/.local}"
-# Uninstall rm's paths under $PREFIX, so refuse prefixes that
-# would aim it at system dirs or the caller's cwd: the prefix
-# must be absolute, not "/", and free of control characters
-# (a newline cannot be represented in a desktop Exec line).
-while [[ "$PREFIX" == */ && "$PREFIX" != / ]]; do PREFIX="${PREFIX%/}"; done
-case "$PREFIX" in
-    /*) ;;
-    *) echo "error: CRABBY_PREFIX must be an absolute path (got '$PREFIX')" >&2; exit 1 ;;
-esac
-# Dot components or doubled slashes could spell a system dir
-# past the check below (/tmp/../usr/local, //usr/local).
-case "$PREFIX" in
-    *//*|*/./*|*/.|*/../*|*/..)
-        echo "error: CRABBY_PREFIX must be a plain absolute path (got '$PREFIX')" >&2; exit 1 ;;
-esac
-refuse_system_prefix() { # path
-    case "$1" in
-        ""|/|/home|/var|/usr|/usr/*|/etc|/etc/*|/bin|/bin/*|/sbin|/sbin/*|\
-/boot|/boot/*|/sys|/sys/*|/proc|/proc/*|/dev|/dev/*|/root|/root/*)
-            echo "error: refusing system prefix '$PREFIX' (per-user install; use ~/.local)" >&2; exit 1 ;;
-    esac
-}
-refuse_system_prefix "$PREFIX"
-if [[ "$PREFIX" == *[$'\001'-$'\037'$'\177']* ]]; then
-    echo "error: CRABBY_PREFIX contains control characters" >&2; exit 1
+# Arguments are parsed (and --help/--list-apps answered) before
+# the CRABBY_PREFIX guard below: a bad prefix must not break
+# read-only queries that never touch the prefix.
+usage() { sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+
+# --help must not touch the tree: the catalog load below used
+# to run first, so a fifo suite-apps.tsv hung even --help
+# forever. --help is only meaningful alone; mixed with other
+# arguments it would silently ignore them.
+if [[ "$#" -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+    usage; exit 0
 fi
-# A symlinked prefix (or symlinked ancestor of a not-yet-created
-# prefix) spells past the check above: a link to /usr/local is
-# accepted as spelled, and uninstall then rm's through it into
-# the target. Resolve the nearest existing ancestor physically,
-# re-check the system list on the resolved path, and refuse an
-# existing prefix component that is not a directory.
-probe="$PREFIX" suffix=""
-while [[ ! -d "$probe" ]]; do
-    if [[ -e "$probe" || -L "$probe" ]]; then
-        echo "error: CRABBY_PREFIX '$PREFIX' is not a directory" >&2; exit 1
-    fi
-    suffix="/${probe##*/}$suffix"
-    probe="${probe%/*}"
-    [[ -n "$probe" ]] || probe="/"
-done
-resolved="$(cd "$probe" 2>/dev/null && pwd -P)" || resolved=""
-if [[ -z "$resolved" ]]; then
-    echo "error: cannot resolve CRABBY_PREFIX '$PREFIX'" >&2; exit 1
-fi
-[[ "$resolved" == / ]] && resolved=""
-refuse_system_prefix "$resolved$suffix"
-BIN_DIR="$PREFIX/bin"
-APP_DIR="$PREFIX/share/applications"
-ICON_BASE="$PREFIX/share/icons/hicolor"
-MANIFEST="$PREFIX/share/crabbyfiles/installed-apps.txt"
-SIZES="16 24 32 48 64 128 256 512"
-# The same write/remove-through-a-link aim one level down: a
-# symlinked bin/share/... component redirects installs and
-# uninstall rm's outside the prefix the user named. Refuse any
-# existing symlinked component this script writes or removes
-# under (the manifest and its .tmp are truncated/moved over).
-for sub in bin share share/applications share/icons \
-        share/icons/hicolor share/icons/hicolor/scalable \
-        share/icons/hicolor/scalable/apps share/crabbyfiles \
-        share/nautilus share/nautilus/scripts share/kio \
-        share/kio/servicemenus share/nemo share/nemo/actions \
-        share/crabbyfiles/installed-apps.txt \
-        share/crabbyfiles/installed-apps.txt.tmp; do
-    if [[ -L "$PREFIX/$sub" ]]; then
-        echo "error: refusing symlinked prefix component '$PREFIX/$sub'" >&2; exit 1
-    fi
-done
-for size in $SIZES; do
-    for sub in "share/icons/hicolor/${size}x${size}" \
-            "share/icons/hicolor/${size}x${size}/apps"; do
-        if [[ -L "$PREFIX/$sub" ]]; then
-            echo "error: refusing symlinked prefix component '$PREFIX/$sub'" >&2; exit 1
-        fi
+if [[ "$#" -gt 1 ]]; then
+    for arg in "$@"; do
+        case "$arg" in
+            --help|-h)
+                echo "error: --help takes no other arguments" >&2; exit 1 ;;
+        esac
     done
-done
+fi
 
 refresh_caches() {
     command -v update-desktop-database >/dev/null 2>&1 &&
@@ -133,6 +76,10 @@ exec_quote() { # path -> Exec-safe form
     if [[ "$p" =~ ^[A-Za-z0-9_/.:+-]+$ ]]; then
         printf '%s' "$p"
     else
+        # % starts a desktop field code (%f, %U, ...); a literal
+        # % in the path must be doubled or the launcher expands
+        # it into bogus arguments.
+        p="${p//%/%%}"
         p="${p//\\/\\\\}"; p="${p//\"/\\\"}"
         p="${p//\`/\\\`}"; p="${p//\$/\\\$}"
         printf '"%s"' "$p"
@@ -154,23 +101,6 @@ rewrite_exec() { # desktop-file bare-name installed-path
     sed -i "s|^Exec=$2\$|Exec=$esc|; s|^Exec=$2 |Exec=$esc |" "$1"
 }
 
-usage() { sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
-
-# --help must not touch the tree: the catalog load below used
-# to run first, so a fifo suite-apps.tsv hung even --help
-# forever. --help is only meaningful alone; mixed with other
-# arguments it would silently ignore them.
-if [[ "$#" -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
-    usage; exit 0
-fi
-if [[ "$#" -gt 1 ]]; then
-    for arg in "$@"; do
-        case "$arg" in
-            --help|-h)
-                echo "error: --help takes no other arguments" >&2; exit 1 ;;
-        esac
-    done
-fi
 
 # Bounded, regular-file-only read: a fifo catalog/manifest
 # would hang the installer forever and a huge one would load
@@ -192,12 +122,24 @@ bounded_read() { # path cap -> stdout; rc1 unusable/oversize
 # anything is installed or removed.
 check_manifest() {
     [[ -e "$MANIFEST" || -L "$MANIFEST" ]] || return 0
+    # Selective uninstall rewrites the manifest in place: a
+    # hardlinked manifest would truncate the other link.
+    if [[ -f "$MANIFEST" && "$(stat -c %h -- "$MANIFEST" 2>/dev/null || echo 1)" != 1 ]]; then
+        echo "error: refusing hardlinked manifest '$MANIFEST'" >&2
+        exit 1
+    fi
     bounded_read "$MANIFEST" 65536 >/dev/null || {
         echo "error: refusing manifest '$MANIFEST' (not a regular file or over 65536 bytes)" >&2
         exit 1
     }
 }
 
+# Manifest lines are only ever catalog ids; anything else in a
+# hand-edited/planted manifest is dropped on the next union or
+# prune instead of being carried forever as a phantom install.
+filter_known_ids() { # stdin ids -> stdout, catalog ids only
+    grep -xF -f <(printf '%s\n' "${IDS[@]}") || true
+}
 # Catalog rows, parallel arrays indexed alike.
 IDS=() BINARIES=() DISPLAYS=() APP_GROUPS=() CATEGORIES=() COMMENTS=()
 NODISPLAY=() GENERICS=() MIMETYPES=() KEYWORDS=() EXECARGS=()
@@ -209,9 +151,93 @@ CATALOG_TEXT="$(bounded_read "$CATALOG" 262144)" || {
 # Tab is IFS whitespace and would collapse the catalog's empty
 # MimeType/ExecArgs fields; translate to \037 (unit separator)
 # so empty fields survive the read.
+SEEN_HEADER=0 CORE_ROWS=0
 while IFS=$'\037' read -r id binary display group categories comment \
         nodisplay generic mimetype keywords execargs package terminal; do
-    case "$id" in ''|'#'*|id) continue ;; esac
+    case "$id" in ''|'#'*) continue ;; esac
+    # The header is the first data line and names every column
+    # in order: a renamed/duplicated/second header means this
+    # is not the catalog shape the positional parse assumes.
+    if [[ "$SEEN_HEADER" == 0 ]]; then
+        if [[ "$id" != id || "$binary" != binary || "$display" != display \
+                || "$group" != group || "$categories" != categories \
+                || "$comment" != comment || "$nodisplay" != nodisplay \
+                || "$generic" != generic || "$mimetype" != mimetype \
+                || "$keywords" != keywords || "$execargs" != execargs \
+                || "$package" != package || "$terminal" != terminal ]]; then
+            echo "error: catalog header must be id/binary/display/group/categories/comment/nodisplay/generic/mimetype/keywords/execargs/package/terminal" >&2
+            exit 1
+        fi
+        SEEN_HEADER=1
+        continue
+    fi
+    if [[ "$id" == id ]]; then
+        echo "error: catalog has a second header row" >&2; exit 1
+    fi
+    # Ids/binaries become path components under the prefix on
+    # install AND uninstall (rm): a catalog row spelling
+    # ../../etc/cron.d/x must refuse here, not aim those writes
+    # and removals outside the prefix. Groups/booleans are the
+    # catalog's closed vocabularies; duplicates would make
+    # selection and the manifest ambiguous.
+    if [[ ! "$id" =~ ^[a-z0-9][a-z0-9-]*$ \
+            || ! "$binary" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+        echo "error: catalog row has unsafe id/binary '$id'/'$binary'" >&2
+        exit 1
+    fi
+    case "$group" in core|apps|tools|shell) ;; *)
+        echo "error: catalog row '$id' has unknown group '$group'" >&2
+        exit 1 ;;
+    esac
+    case "$nodisplay" in true|false) ;; *)
+        echo "error: catalog row '$id' has bad nodisplay '$nodisplay'" >&2
+        exit 1 ;;
+    esac
+    case "$terminal" in true|false) ;; *)
+        echo "error: catalog row '$id' has bad terminal '$terminal'" >&2
+        exit 1 ;;
+    esac
+    # Remaining fields land verbatim in generated .desktop
+    # entries (Name/GenericName/Comment/Categories/MimeType/
+    # Keywords/Exec): closed shapes only, no control chars,
+    # no display that is not a plain shortcut name, execargs
+    # only the field codes the catalog checker allows.
+    if [[ -z "$display" || -z "$comment" || -z "$generic" \
+            || "$display" == *[[:cntrl:]/\\:\*\?\"\<\>\|]* \
+            || "$display" == .* || "$display" == *. \
+            || "$display" == ' '* || "$display" == *' ' \
+            || "$comment" == *[[:cntrl:]]* \
+            || "$generic" == *[[:cntrl:]]* ]]; then
+        echo "error: catalog row '$id' has unsafe display/comment/generic" >&2
+        exit 1
+    fi
+    if [[ ! "$categories" =~ ^([A-Za-z]+\;)+$ \
+            || ! "$keywords" =~ ^([a-z0-9][a-z0-9\ -]*\;)*$ \
+            || ! "$mimetype" =~ ^([a-z0-9][a-z0-9+.-]*/[a-z0-9][a-z0-9+.-]*\;)*$ \
+            || ! "$package" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+        echo "error: catalog row '$id' has malformed categories/keywords/mimetype/package" >&2
+        exit 1
+    fi
+    case "$execargs" in ''|%F|%U) ;; *)
+        echo "error: catalog row '$id' has bad execargs '$execargs'" >&2
+        exit 1 ;;
+    esac
+    [[ "$group" == core ]] && CORE_ROWS=$((CORE_ROWS + 1))
+    for seen in "${IDS[@]:-}"; do
+        if [[ "$seen" == "$id" ]]; then
+            echo "error: catalog has duplicate id '$id'" >&2; exit 1
+        fi
+    done
+    for seen in "${BINARIES[@]:-}"; do
+        if [[ "$seen" == "$binary" ]]; then
+            echo "error: catalog has duplicate binary '$binary'" >&2; exit 1
+        fi
+    done
+    for seen in "${DISPLAYS[@]:-}"; do
+        if [[ "${seen,,}" == "${display,,}" ]]; then
+            echo "error: catalog has duplicate display '$display'" >&2; exit 1
+        fi
+    done
     IDS+=("$id") BINARIES+=("$binary") DISPLAYS+=("$display")
     APP_GROUPS+=("$group") CATEGORIES+=("$categories") COMMENTS+=("$comment")
     NODISPLAY+=("$nodisplay") GENERICS+=("$generic")
@@ -220,18 +246,23 @@ while IFS=$'\037' read -r id binary display group categories comment \
 done < <(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')
 [[ "${#IDS[@]}" -gt 0 ]] || {
     echo "error: catalog '$CATALOG' has no app rows" >&2; exit 1; }
+[[ "$CORE_ROWS" == 1 ]] || {
+    echo "error: catalog '$CATALOG' must have exactly one core row (got $CORE_ROWS)" >&2; exit 1; }
 
-icon_asset_for() { # binary -> suite SVG basename (no ext), or empty
+icon_asset_name() { # binary -> suite SVG basename (no ext)
     # Per-app icons live in assets/icons/suite/; a few asset names
     # differ from the binary/desktop Icon name they serve.
-    local asset
     case "$1" in
-        crabby-devmgr) asset=crabby-device-manager ;;
-        crabby-diskmgr) asset=crabby-disk-management ;;
-        crabby-eventviewer) asset=crabby-event-viewer ;;
-        crabby-wm) asset=crabby-window-management ;;
-        *) asset="$1" ;;
+        crabby-devmgr) echo crabby-device-manager ;;
+        crabby-diskmgr) echo crabby-disk-management ;;
+        crabby-eventviewer) echo crabby-event-viewer ;;
+        crabby-wm) echo crabby-window-management ;;
+        *) echo "$1" ;;
     esac
+}
+icon_asset_for() { # binary -> suite SVG basename (no ext), or empty
+    local asset
+    asset="$(icon_asset_name "$1")"
     [[ -f "$REPO_ROOT/assets/icons/suite/$asset.svg" ]] && echo "$asset"
     return 0
 }
@@ -333,6 +364,96 @@ if [[ "$LIST" == 1 ]]; then
     exit 0
 fi
 
+PREFIX="${CRABBY_PREFIX:-$HOME/.local}"
+# Uninstall rm's paths under $PREFIX, so refuse prefixes that
+# would aim it at system dirs or the caller's cwd: the prefix
+# must be absolute, not "/", and free of control characters
+# (a newline cannot be represented in a desktop Exec line).
+while [[ "$PREFIX" == */ && "$PREFIX" != / ]]; do PREFIX="${PREFIX%/}"; done
+case "$PREFIX" in
+    /*) ;;
+    *) echo "error: CRABBY_PREFIX must be an absolute path (got '$PREFIX')" >&2; exit 1 ;;
+esac
+# Dot components or doubled slashes could spell a system dir
+# past the check below (/tmp/../usr/local, //usr/local).
+case "$PREFIX" in
+    *//*|*/./*|*/.|*/../*|*/..)
+        echo "error: CRABBY_PREFIX must be a plain absolute path (got '$PREFIX')" >&2; exit 1 ;;
+esac
+refuse_system_prefix() { # path
+    case "$1" in
+        ""|/|/home|/var|/usr|/usr/*|/etc|/etc/*|/bin|/bin/*|/sbin|/sbin/*|\
+/boot|/boot/*|/sys|/sys/*|/proc|/proc/*|/dev|/dev/*|/root|/root/*)
+            echo "error: refusing system prefix '$PREFIX' (per-user install; use ~/.local)" >&2; exit 1 ;;
+    esac
+}
+refuse_system_prefix "$PREFIX"
+if [[ "$PREFIX" == *[$'\001'-$'\037'$'\177']* ]]; then
+    echo "error: CRABBY_PREFIX contains control characters" >&2; exit 1
+fi
+# A symlinked prefix (or symlinked ancestor of a not-yet-created
+# prefix) spells past the check above: a link to /usr/local is
+# accepted as spelled, and uninstall then rm's through it into
+# the target. Resolve the nearest existing ancestor physically,
+# re-check the system list on the resolved path, and refuse an
+# existing prefix component that is not a directory.
+probe="$PREFIX" suffix=""
+while [[ ! -d "$probe" ]]; do
+    if [[ -e "$probe" || -L "$probe" ]]; then
+        echo "error: CRABBY_PREFIX '$PREFIX' is not a directory" >&2; exit 1
+    fi
+    suffix="/${probe##*/}$suffix"
+    probe="${probe%/*}"
+    [[ -n "$probe" ]] || probe="/"
+done
+resolved="$(cd "$probe" 2>/dev/null && pwd -P)" || resolved=""
+if [[ -z "$resolved" ]]; then
+    echo "error: cannot resolve CRABBY_PREFIX '$PREFIX'" >&2; exit 1
+fi
+[[ "$resolved" == / ]] && resolved=""
+refuse_system_prefix "$resolved$suffix"
+BIN_DIR="$PREFIX/bin"
+APP_DIR="$PREFIX/share/applications"
+ICON_BASE="$PREFIX/share/icons/hicolor"
+MANIFEST="$PREFIX/share/crabbyfiles/installed-apps.txt"
+SIZES="16 24 32 48 64 128 256 512"
+# The same write/remove-through-a-link aim one level down: a
+# symlinked bin/share/... component redirects installs and
+# uninstall rm's outside the prefix the user named. Refuse any
+# existing symlinked component this script writes or removes
+# under (the manifest and its .tmp are truncated/moved over).
+for sub in bin share share/applications share/icons \
+        share/icons/hicolor share/icons/hicolor/scalable \
+        share/icons/hicolor/scalable/apps share/crabbyfiles \
+        share/nautilus share/nautilus/scripts share/kio \
+        share/kio/servicemenus share/nemo share/nemo/actions; do
+    if [[ -L "$PREFIX/$sub" ]]; then
+        echo "error: refusing symlinked prefix component '$PREFIX/$sub'" >&2; exit 1
+    fi
+    # An existing non-directory component (regular file, fifo)
+    # would fail mid-install after earlier apps landed.
+    if [[ -e "$PREFIX/$sub" && ! -d "$PREFIX/$sub" ]]; then
+        echo "error: refusing non-directory prefix component '$PREFIX/$sub'" >&2; exit 1
+    fi
+done
+for sub in share/crabbyfiles/installed-apps.txt \
+        share/crabbyfiles/installed-apps.txt.tmp; do
+    if [[ -L "$PREFIX/$sub" ]]; then
+        echo "error: refusing symlinked prefix component '$PREFIX/$sub'" >&2; exit 1
+    fi
+done
+for size in $SIZES; do
+    for sub in "share/icons/hicolor/${size}x${size}" \
+            "share/icons/hicolor/${size}x${size}/apps"; do
+        if [[ -L "$PREFIX/$sub" ]]; then
+            echo "error: refusing symlinked prefix component '$PREFIX/$sub'" >&2; exit 1
+        fi
+        if [[ -e "$PREFIX/$sub" && ! -d "$PREFIX/$sub" ]]; then
+            echo "error: refusing non-directory prefix component '$PREFIX/$sub'" >&2; exit 1
+        fi
+    done
+done
+
 # Dedupe SELECTED, preserving order.
 DEDUPED=()
 for id in "${SELECTED[@]:-}"; do
@@ -363,13 +484,31 @@ if [[ "$UNINSTALL" == 1 ]]; then
         [[ "$id" == files ]] && removed_core=1
         echo "removed ${DISPLAYS[$i]}"
     done
-    if [[ "$removed_core" == 0 && -f "$MANIFEST" ]]; then
-        # Keep the manifest truthful after a selective uninstall.
-        manifest_text="$(bounded_read "$MANIFEST" 65536)" || {
-            echo "error: cannot read manifest '$MANIFEST'" >&2; exit 1; }
-        remaining="$(printf '%s\n' "$manifest_text" \
-            | grep -vxF -f <(printf '%s\n' "${SELECTED[@]}") || true)"
+    if [[ "$removed_core" == 0 ]]; then
+        # Keep the manifest truthful after a selective uninstall:
+        # it survives while any suite app (or core) remains
+        # installed, even if the old manifest only listed the
+        # apps just removed or was missing entirely. Remaining
+        # ids = old manifest minus selection, union catalog ids
+        # whose binary is still in $BIN_DIR.
+        remaining=""
+        if [[ -f "$MANIFEST" ]]; then
+            manifest_text="$(bounded_read "$MANIFEST" 65536)" || {
+                echo "error: cannot read manifest '$MANIFEST'" >&2; exit 1; }
+            remaining="$(printf '%s\n' "$manifest_text" \
+                | grep -vxF -f <(printf '%s\n' "${SELECTED[@]}") || true)"
+        fi
+        for i in "${!IDS[@]}"; do
+            case " ${SELECTED[*]} " in
+                *" ${IDS[$i]} "*) continue ;;
+            esac
+            if [[ -f "$BIN_DIR/${BINARIES[$i]}" ]]; then
+                remaining="${remaining:+$remaining$'\n'}${IDS[$i]}"
+            fi
+        done
+        remaining="$(printf '%s\n' "$remaining" | filter_known_ids | sort -u || true)"
         if [[ -n "$remaining" ]]; then
+            mkdir -p "$(dirname "$MANIFEST")"
             printf '%s\n' "$remaining" > "$MANIFEST"
         else
             rm -f "$MANIFEST"
@@ -401,11 +540,15 @@ if [[ -z "$SOURCE_DIR" ]]; then
     fi
 fi
 missing=()
-[[ -x "$CORE_BINARY" ]] || missing+=("crabbyfiles ($CORE_BINARY)")
+# Regular file AND executable: a directory passes -x, and
+# install -Dm755 of a directory/fifo would fail or hang after
+# earlier apps were already installed (partial install).
+[[ -f "$CORE_BINARY" && -x "$CORE_BINARY" ]] ||
+    missing+=("crabbyfiles ($CORE_BINARY)")
 for id in "${SELECTED[@]:-}"; do
     [[ -n "$id" && "$id" != files ]] || continue
     i="$(index_of "$id")"
-    [[ -x "$SOURCE_DIR/${BINARIES[$i]}" ]] ||
+    [[ -f "$SOURCE_DIR/${BINARIES[$i]}" && -x "$SOURCE_DIR/${BINARIES[$i]}" ]] ||
         missing+=("${BINARIES[$i]} ($SOURCE_DIR/${BINARIES[$i]})")
 done
 if [[ "${#missing[@]}" -gt 0 ]]; then
@@ -415,6 +558,43 @@ if [[ "${#missing[@]}" -gt 0 ]]; then
     echo "Or point at prebuilt binaries with --bin-dir=DIR." >&2
     exit 1
 fi
+
+# Source preflight: every file this install copies from must
+# be a regular file before anything is installed. A directory
+# or fifo desktop/icon/context-menu source would otherwise
+# fail or hang mid-install, leaving a partial install. Icons
+# that simply do not exist stay optional (shared icon /
+# generated PNGs); existing-but-not-regular refuses.
+SOURCES=("$SCRIPT_DIR/crabbyfiles.desktop"
+         "$REPO_ROOT/assets/icon.svg")
+for size in $SIZES; do
+    icon="$REPO_ROOT/assets/icons/crabbyfiles-${size}.png"
+    if [[ -e "$icon" || -L "$icon" ]]; then
+        SOURCES+=("$icon")
+    fi
+done
+for id in "${SELECTED[@]:-}"; do
+    [[ -n "$id" && "$id" != files ]] || continue
+    i="$(index_of "$id")"
+    suite_icon="$REPO_ROOT/assets/icons/suite/$(icon_asset_name "${BINARIES[$i]}").svg"
+    if [[ -e "$suite_icon" || -L "$suite_icon" ]]; then
+        SOURCES+=("$suite_icon")
+    fi
+    if [[ "$id" == shell ]]; then
+        SOURCES+=("$SCRIPT_DIR/crabby-shell.desktop")
+    fi
+done
+if [[ "$CONTEXT_MENUS" == 1 ]]; then
+    SOURCES+=("$SCRIPT_DIR/shell/Open in CrabbyFiles"
+              "$SCRIPT_DIR/shell/crabbyfiles-servicemenu.desktop"
+              "$SCRIPT_DIR/shell/crabbyfiles.nemo_action")
+fi
+for src in "${SOURCES[@]}"; do
+    if [[ ! -f "$src" ]]; then
+        echo "error: install source missing or not a regular file: $src (nothing installed)" >&2
+        exit 1
+    fi
+done
 
 # Destination files: the component guard above covers the
 # directories, but a planted symlink at a destination file
@@ -428,8 +608,11 @@ DESTS=("$BIN_DIR/crabbyfiles" "$APP_DIR/crabbyfiles.desktop"
        "$ICON_BASE/scalable/apps/crabbyfiles.svg"
        "$MANIFEST" "$MANIFEST.tmp")
 for size in $SIZES; do
-    [[ -f "$REPO_ROOT/assets/icons/crabbyfiles-${size}.png" ]] &&
-        DESTS+=("$ICON_BASE/${size}x${size}/apps/crabbyfiles.png")
+    # Always, not only when the source PNG exists now: missing
+    # icons are generated below, after this preflight, and a
+    # symlinked destination must refuse before that generation
+    # makes the install write through it.
+    DESTS+=("$ICON_BASE/${size}x${size}/apps/crabbyfiles.png")
 done
 for id in "${SELECTED[@]:-}"; do
     [[ -n "$id" && "$id" != files ]] || continue
@@ -446,6 +629,13 @@ fi
 for dest in "${DESTS[@]}"; do
     if [[ -L "$dest" || ( -e "$dest" && ! -f "$dest" ) ]]; then
         echo "error: refusing install destination '$dest' (symlink or not a regular file)" >&2
+        exit 1
+    fi
+    # Generated desktops/manifest are written by redirect,
+    # which truncates a hardlinked destination's other link
+    # outside the prefix.
+    if [[ -f "$dest" && "$(stat -c %h -- "$dest" 2>/dev/null || echo 1)" != 1 ]]; then
+        echo "error: refusing hardlinked install destination '$dest'" >&2
         exit 1
     fi
 done
@@ -526,7 +716,7 @@ mkdir -p "$(dirname "$MANIFEST")"
 # install must not erase the record of the first.
 { echo files; printf '%s\n' "${SELECTED[@]:-}"
   [[ -f "$MANIFEST" ]] && bounded_read "$MANIFEST" 65536; true
-} | grep -v '^$' | sort -u > "$MANIFEST.tmp"
+} | filter_known_ids | sort -u > "$MANIFEST.tmp"
 mv "$MANIFEST.tmp" "$MANIFEST"
 
 if [[ "$CONTEXT_MENUS" == "1" ]]; then

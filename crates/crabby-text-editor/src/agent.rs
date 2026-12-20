@@ -42,9 +42,12 @@ use crate::a11y::{a11y_summary, audit_accessibility, A11yReport};
 use crate::annotations::{
     annotation_summary, scan_annotations, AnnotationOptions, AnnotationReport,
 };
+use crate::bidi::{bidi_report, BidiReport};
+use crate::brackets::{diagnose as diagnose_brackets, BracketDiagnosis, DiagnoseOptions};
 use crate::breadcrumbs::{breadcrumb_trail, Crumb};
 use crate::colors::{color_summary, scan_colors, ColorScan, ColorScanOptions};
 use crate::column::ColumnSelection;
+use crate::completion::{completion_report, CompletionReport};
 use crate::conflicts::{conflict_report, ConflictReport};
 use crate::diff::{diff_texts, DiffStats};
 use crate::emmet::{expand as expand_emmet, Expansion};
@@ -56,21 +59,34 @@ use crate::guides::{indent_guides, whitespace_marks, LineGuides, WhitespaceMark,
 use crate::heading_ops::{generate_toc, heading_report, HeadingReport, TocOptions};
 use crate::keymap::{plan_keymap, KeymapPlan};
 use crate::largefile::{index_stats, IndexStats, LargeFilePolicy};
+use crate::leap15::{
+    multi_search, normalization_report, width_report, word_segment_report, AcOptions, AcReport,
+    NormalizationReport, WidthReport, WordSegReport,
+};
+use crate::leap16::{
+    code_metrics, find_clones, parse_gitignore, CloneOptions, CloneReport, CodeMetrics, IgnoreAudit,
+};
 use crate::links::{audit_links, link_summary, LinkReport};
 use crate::macros::{expand_macro, MacroLibrary, PlaybackPlan};
 use crate::merge3::{merge3, MergeOptions, MergeOutcome};
 use crate::multi_plan::{plan_template, EditPlan, TemplateOptions};
 use crate::patch::{apply_patch, parse_patch, ApplyOptions};
+use crate::phonetic::{rank_suggestions, Suggestion};
 use crate::prose::{lint_style, StyleOptions, StyleReport};
 use crate::quickfix::{parse_output as parse_quickfix_output, ParseReport as QuickfixParseReport};
 use crate::references::{find_references, rename_preview, ReferenceReport, RenamePreview};
+use crate::regex_nfa::{search_report as regex_search_report, RegexReport};
+use crate::rope::{Rope, RopeStats};
 use crate::save::write_atomic;
+use crate::semantic_tokens::{report as semantic_token_report, TokenReport as SemanticTokenReport};
 use crate::sorting::SortMode;
 use crate::spell::{check_text, Dictionary, SpellReport};
 use crate::structured::{check_structured, sniff_structured, StructuredKind, StructuredReport};
+use crate::syntax_tree::{parse as parse_syntax_tree, TreeStats as SyntaxTreeStats};
 use crate::table::{detect_delimiter, parse_table, TableReport};
 use crate::table_ops::{infer_schema, ColumnSchema};
 use crate::textobjects::{expand_selection, text_object, Scope, TextObjectKind};
+use crate::tsquery::{query_report as ts_query_report, QueryReport};
 use crate::unicode_audit::{audit_unicode, UnicodeAudit};
 use crate::{Document, Editor};
 use std::path::{Path, PathBuf};
@@ -713,6 +729,41 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             info(
+                "reverse_lines",
+                "Reverse lines in a tab (whole document; in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
+            ),
+            info(
+                "remove_duplicate_lines",
+                "Remove duplicate lines in a tab, first occurrence kept (whole document; in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
+            ),
+            info(
+                "convert_indentation",
+                "Convert leading indentation in a tab to tabs or spaces at a width 1-16 (whole document; in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
+            ),
+            info(
+                "adjust_number",
+                "Increment/decrement the number at the caret by a delta (in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
+            ),
+            info(
+                "transpose_chars",
+                "Transpose the grapheme clusters around the caret (in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
+            ),
+            info(
                 "document_stats",
                 "Line/word counts and detected indentation (audited, counts only)",
                 p.can_read_body,
@@ -946,6 +997,118 @@ impl AgentApi {
             info(
                 "a11y_audit_tab",
                 "Accessibility audit for a tab: alt text, vague link text, empty headings, reading-order blocks (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "rope_stats_tab",
+                "Rope-core statistics for a tab: chunks, lines, fragmentation (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "bracket_diagnosis_tab",
+                "Bracket diagnosis for a tab: unmatched/mismatched/unclosed issues with positions (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "phonetic_suggestions_tab",
+                "Phonetic/keyboard-aware correction suggestions for a word against a tab's vocabulary (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "syntax_tree_tab",
+                "Incremental syntax-tree statistics for a tab: nodes, depth, errors, blocks (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "regex_search_tab",
+                "Linear-time NFA regex search in a tab: match count and first span (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "semantic_tokens_tab",
+                "LSP semantic-token classification report for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "bidi_report_tab",
+                "Bidirectional layout report for a tab: rtl chars, levels, runs (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "completion_report_tab",
+                "Local completion report at a tab caret: harvested/returned counts (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "ts_query_tab",
+                "Tree-sitter-style structural query match counts for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "normalization_report_tab",
+                "Unicode normalization audit of a tab: combining/precomposed/Hangul counts, NFC/NFD state (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "word_segment_report_tab",
+                "UAX #29 word segmentation counts for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "width_report_tab",
+                "Display-width audit of a tab: lines, max width, wide/zero-width chars (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "multi_search_tab",
+                "Aho-Corasick multi-pattern search in a tab: total and per-pattern counts (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "code_metrics_tab",
+                "Code metrics for a tab: functions, cyclomatic complexity, nesting, maintainability (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "clone_report_tab",
+                "Duplicated-block (clone) report for a tab: groups, occurrences, duplication percent (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "gitignore_audit_tab",
+                "Audit paths against a tab parsed as .gitignore: ignored/allowed counts with deciding rules (body grant; audited counts only, never the paths)",
                 p.can_read_body,
                 false,
                 body_reason.clone(),
@@ -1758,6 +1921,161 @@ impl AgentApi {
             "undo in the editor to revert",
         );
         Ok(changed)
+    }
+
+    /// Reverse the whole document's lines (in memory,
+    /// undoable). Document-scoped like `sort_lines`: the
+    /// selection-scoped form is a GUI concept.
+    pub fn reverse_lines(&mut self, tab: usize, confirmed: bool, now: i64) -> Result<bool, String> {
+        self.gate("reverse_lines", confirmed, now)?;
+        self.doc_or_err("reverse_lines", tab, now)?;
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let done = doc.reverse_lines();
+        doc.reseed_multi();
+        self.log(
+            now,
+            "reverse_lines",
+            format!("reversed lines in tab {tab} {title:?}: {done}"),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(done)
+    }
+
+    /// Remove duplicate lines document-wide, first occurrence
+    /// kept; returns lines removed (in memory, undoable).
+    pub fn remove_duplicate_lines(
+        &mut self,
+        tab: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("remove_duplicate_lines", confirmed, now)?;
+        self.doc_or_err("remove_duplicate_lines", tab, now)?;
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let removed = doc.remove_duplicate_lines();
+        doc.reseed_multi();
+        self.log(
+            now,
+            "remove_duplicate_lines",
+            format!("removed {removed} duplicate lines in tab {tab} {title:?}"),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(removed)
+    }
+
+    /// Convert leading indentation document-wide to tabs or
+    /// spaces at `width` columns per level (1..=16); returns
+    /// lines changed (in memory, undoable). Interior
+    /// whitespace is untouched.
+    pub fn convert_indentation(
+        &mut self,
+        tab: usize,
+        to_tabs: bool,
+        width: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("convert_indentation", confirmed, now)?;
+        self.doc_or_err("convert_indentation", tab, now)?;
+        if !(1..=16).contains(&width) {
+            self.log(
+                now,
+                "convert_indentation",
+                format!("refused: indent width {width} out of range"),
+                false,
+                "no state changed",
+            );
+            return Err("indent width must be between 1 and 16".into());
+        }
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let changed = doc.convert_indentation(to_tabs, width);
+        doc.reseed_multi();
+        self.log(
+            now,
+            "convert_indentation",
+            format!(
+                "converted indentation to {} (width {width}) on {changed} lines in tab {tab} {title:?}",
+                if to_tabs { "tabs" } else { "spaces" }
+            ),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(changed)
+    }
+
+    /// Increment/decrement the number at the caret by
+    /// `delta` (non-zero, |delta| <= 1000; decimal, fraction
+    /// and 0x/0b/0o literals, padding/case preserved,
+    /// identifier-embedded digits never touched). Returns
+    /// numbers adjusted (0 = none at the caret). In memory,
+    /// undoable. The caret is wherever the tab's caret is —
+    /// position it with the editing verbs first.
+    pub fn adjust_number(
+        &mut self,
+        tab: usize,
+        delta: i64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("adjust_number", confirmed, now)?;
+        self.doc_or_err("adjust_number", tab, now)?;
+        if delta == 0 || delta.abs() > 1000 {
+            self.log(
+                now,
+                "adjust_number",
+                format!("refused: delta {delta} out of range"),
+                false,
+                "no state changed",
+            );
+            return Err("delta must be non-zero with |delta| <= 1000".into());
+        }
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let adjusted = doc.adjust_number(delta);
+        doc.reseed_multi();
+        self.log(
+            now,
+            "adjust_number",
+            format!("adjusted {adjusted} numbers by {delta} in tab {tab} {title:?}"),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(adjusted)
+    }
+
+    /// Transpose the grapheme clusters around the caret (in
+    /// memory, undoable). False when there is nothing to
+    /// transpose (document edge / empty).
+    pub fn transpose_chars(
+        &mut self,
+        tab: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate("transpose_chars", confirmed, now)?;
+        self.doc_or_err("transpose_chars", tab, now)?;
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let done = doc.transpose_chars();
+        doc.reseed_multi();
+        self.log(
+            now,
+            "transpose_chars",
+            format!("transposed characters in tab {tab} {title:?}: {done}"),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(done)
     }
 
     /// Counts-only document statistics: (lines, words,
@@ -2886,6 +3204,394 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Rope-core statistics of a tab (Leap-12). Body grant
+    /// required (chunking derives from the text); audit counts
+    /// only.
+    pub fn rope_stats_tab(&mut self, tab: usize, now: i64) -> Result<RopeStats, String> {
+        self.body_gate("rope_stats_tab", tab, now)?;
+        self.doc_or_err("rope_stats_tab", tab, now)?;
+        // Surface refusal (e.g. text over the rope byte cap)
+        // instead of reporting zeroed stats as success.
+        let stats = match Rope::from_str(&self.editor.tabs[tab].text) {
+            Ok(r) => r.stats(),
+            Err(e) => {
+                self.log(
+                    now,
+                    "rope_stats_tab",
+                    format!("rope stats refused for tab {tab}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        self.log(
+            now,
+            "rope_stats_tab",
+            format!("rope-statsed tab {tab}: {}", stats.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(stats)
+    }
+
+    /// Bracket diagnosis of a tab (Leap-12). Body grant
+    /// required (issue messages quote positions in the text);
+    /// audit counts only.
+    pub fn bracket_diagnosis_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<BracketDiagnosis, String> {
+        self.body_gate("bracket_diagnosis_tab", tab, now)?;
+        self.doc_or_err("bracket_diagnosis_tab", tab, now)?;
+        let diag = diagnose_brackets(&self.editor.tabs[tab].text, &DiagnoseOptions::default());
+        self.log(
+            now,
+            "bracket_diagnosis_tab",
+            format!("bracket-diagnosed tab {tab}: {}", diag.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(diag)
+    }
+
+    /// Phonetic/keyboard-aware suggestions for `word` drawn
+    /// from a tab's own vocabulary (Leap-12). Body grant
+    /// required (suggestions are document words); the audit
+    /// carries counts only, never the query or suggestions.
+    pub fn phonetic_suggestions_tab(
+        &mut self,
+        tab: usize,
+        word: &str,
+        now: i64,
+    ) -> Result<Vec<Suggestion>, String> {
+        self.body_gate("phonetic_suggestions_tab", tab, now)?;
+        self.doc_or_err("phonetic_suggestions_tab", tab, now)?;
+        let text = &self.editor.tabs[tab].text;
+        let mut vocab: Vec<&str> = Vec::new();
+        for w in text.split(|c: char| !c.is_ascii_alphabetic()) {
+            if w.len() >= 2 && vocab.len() < 20_000 && !vocab.contains(&w) {
+                vocab.push(w);
+            }
+        }
+        let suggestions = rank_suggestions(word, vocab.iter().copied(), 10);
+        self.log(
+            now,
+            "phonetic_suggestions_tab",
+            format!(
+                "phonetic suggestions on tab {tab}: {} suggestion(s)",
+                suggestions.len()
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(suggestions)
+    }
+
+    /// Syntax-tree statistics of a tab (Leap-13). Body grant
+    /// required (structure derives from the text); audit counts only.
+    pub fn syntax_tree_tab(&mut self, tab: usize, now: i64) -> Result<SyntaxTreeStats, String> {
+        self.body_gate("syntax_tree_tab", tab, now)?;
+        self.doc_or_err("syntax_tree_tab", tab, now)?;
+        let stats = parse_syntax_tree(&self.editor.tabs[tab].text)
+            .map(|t| t.stats())
+            .unwrap_or_default();
+        self.log(
+            now,
+            "syntax_tree_tab",
+            format!("syntax-tree tab {tab}: {}", stats.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(stats)
+    }
+
+    /// Linear-time regex search in a tab (Leap-13). Body grant
+    /// required (match spans are a content oracle); the audit
+    /// carries counts only, never the pattern or matched text.
+    pub fn regex_search_tab(
+        &mut self,
+        tab: usize,
+        pattern: &str,
+        now: i64,
+    ) -> Result<RegexReport, String> {
+        self.body_gate("regex_search_tab", tab, now)?;
+        self.doc_or_err("regex_search_tab", tab, now)?;
+        let report =
+            regex_search_report(pattern, &self.editor.tabs[tab].text, 1_000).map_err(|e| {
+                self.log(
+                    now,
+                    "regex_search_tab",
+                    format!("regex search on tab {tab}: invalid pattern"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.log(
+            now,
+            "regex_search_tab",
+            format!("regex search on tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Semantic-token classification report for a tab (Leap-13).
+    /// Body grant required; audit counts only.
+    pub fn semantic_tokens_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<SemanticTokenReport, String> {
+        self.body_gate("semantic_tokens_tab", tab, now)?;
+        self.doc_or_err("semantic_tokens_tab", tab, now)?;
+        let report = semantic_token_report(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "semantic_tokens_tab",
+            format!("semantic tokens on tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Bidi layout report for a tab (Leap-14). Body grant;
+    /// audit counts only.
+    pub fn bidi_report_tab(&mut self, tab: usize, now: i64) -> Result<BidiReport, String> {
+        self.body_gate("bidi_report_tab", tab, now)?;
+        self.doc_or_err("bidi_report_tab", tab, now)?;
+        let report = bidi_report(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "bidi_report_tab",
+            format!("bidi tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Local completion report at the tab caret (Leap-14).
+    /// Body grant; audit counts only, never labels/prefix.
+    pub fn completion_report_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<CompletionReport, String> {
+        self.body_gate("completion_report_tab", tab, now)?;
+        self.doc_or_err("completion_report_tab", tab, now)?;
+        let doc = &self.editor.tabs[tab];
+        let report = completion_report(&doc.text, doc.cursor);
+        self.log(
+            now,
+            "completion_report_tab",
+            format!("completion tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Tree-sitter-style structural query over a tab (Leap-14).
+    /// Body grant; audit counts only, never the query text.
+    pub fn ts_query_tab(
+        &mut self,
+        tab: usize,
+        query: &str,
+        now: i64,
+    ) -> Result<QueryReport, String> {
+        self.body_gate("ts_query_tab", tab, now)?;
+        self.doc_or_err("ts_query_tab", tab, now)?;
+        let text = &self.editor.tabs[tab].text;
+        let tree = parse_syntax_tree(text).map_err(|e| e)?;
+        let report = ts_query_report(query, &tree, text).map_err(|e| {
+            self.log(
+                now,
+                "ts_query_tab",
+                format!("ts query on tab {tab}: invalid query"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        self.log(
+            now,
+            "ts_query_tab",
+            format!("ts query tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Unicode normalization audit of a tab (Leap-15). Body
+    /// grant; audit counts only, never the text.
+    pub fn normalization_report_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<NormalizationReport, String> {
+        self.body_gate("normalization_report_tab", tab, now)?;
+        self.doc_or_err("normalization_report_tab", tab, now)?;
+        let report = normalization_report(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "normalization_report_tab",
+            format!("normalization tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// UAX #29 word segmentation counts for a tab (Leap-15).
+    /// Body grant; audit counts only.
+    pub fn word_segment_report_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<WordSegReport, String> {
+        self.body_gate("word_segment_report_tab", tab, now)?;
+        self.doc_or_err("word_segment_report_tab", tab, now)?;
+        let report = word_segment_report(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "word_segment_report_tab",
+            format!("word segments tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Display-width audit of a tab (Leap-15). Body grant;
+    /// audit counts only.
+    pub fn width_report_tab(&mut self, tab: usize, now: i64) -> Result<WidthReport, String> {
+        self.body_gate("width_report_tab", tab, now)?;
+        self.doc_or_err("width_report_tab", tab, now)?;
+        let report = width_report(&self.editor.tabs[tab].text, 4);
+        self.log(
+            now,
+            "width_report_tab",
+            format!("width tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Aho-Corasick multi-pattern search in a tab (Leap-15).
+    /// Body grant; audit counts only, never the patterns or
+    /// matched text.
+    pub fn multi_search_tab(
+        &mut self,
+        tab: usize,
+        patterns: &[&str],
+        now: i64,
+    ) -> Result<AcReport, String> {
+        self.body_gate("multi_search_tab", tab, now)?;
+        self.doc_or_err("multi_search_tab", tab, now)?;
+        let report = multi_search(&self.editor.tabs[tab].text, patterns, AcOptions::default())
+            .map_err(|e| {
+                self.log(
+                    now,
+                    "multi_search_tab",
+                    format!("multi search on tab {tab}: invalid patterns"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.log(
+            now,
+            "multi_search_tab",
+            format!("multi search tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Code metrics for a tab (Leap-16). Body grant; audit
+    /// counts only, never the text or function names.
+    pub fn code_metrics_tab(&mut self, tab: usize, now: i64) -> Result<CodeMetrics, String> {
+        self.body_gate("code_metrics_tab", tab, now)?;
+        self.doc_or_err("code_metrics_tab", tab, now)?;
+        let report = code_metrics(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "code_metrics_tab",
+            format!("code metrics tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Duplicated-block report for a tab (Leap-16). Body
+    /// grant; audit counts only, never block previews.
+    pub fn clone_report_tab(&mut self, tab: usize, now: i64) -> Result<CloneReport, String> {
+        self.body_gate("clone_report_tab", tab, now)?;
+        self.doc_or_err("clone_report_tab", tab, now)?;
+        let report = find_clones(&self.editor.tabs[tab].text, CloneOptions::default());
+        self.log(
+            now,
+            "clone_report_tab",
+            format!("clones tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Audit `paths` against a tab parsed as `.gitignore`
+    /// (Leap-16). A trailing `/` on a path marks it a
+    /// directory. Body grant; audit counts only, never the
+    /// paths or patterns.
+    pub fn gitignore_audit_tab(
+        &mut self,
+        tab: usize,
+        paths: &[&str],
+        now: i64,
+    ) -> Result<IgnoreAudit, String> {
+        self.body_gate("gitignore_audit_tab", tab, now)?;
+        self.doc_or_err("gitignore_audit_tab", tab, now)?;
+        if paths.is_empty() || paths.len() > crate::leap16::MAX_IGNORE_AUDIT_PATHS {
+            self.log(
+                now,
+                "gitignore_audit_tab",
+                format!("gitignore audit on tab {tab}: invalid path list"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "path list must hold 1..={} paths",
+                crate::leap16::MAX_IGNORE_AUDIT_PATHS
+            ));
+        }
+        let set = parse_gitignore(&self.editor.tabs[tab].text);
+        let pairs: Vec<(&str, bool)> = paths
+            .iter()
+            .map(|p| match p.strip_suffix('/') {
+                Some(dir) if !dir.is_empty() => (dir, true),
+                _ => (*p, false),
+            })
+            .collect();
+        let report = set.audit(&pairs);
+        self.log(
+            now,
+            "gitignore_audit_tab",
+            format!("gitignore tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -3613,6 +4319,63 @@ mod tests {
     }
 
     #[test]
+    fn transform_verbs_grants_validation_and_undo() {
+        let now = 1_700_000_100;
+        // Read-only: transform verbs refuse like sort/trim.
+        let mut api = AgentApi::new(editor_with("a\nb\n"), AgentPermissions::default());
+        assert!(api.reverse_lines(0, true, now).is_err());
+        assert!(api.remove_duplicate_lines(0, true, now).is_err());
+        assert!(api.convert_indentation(0, true, 4, true, now).is_err());
+        assert!(api.adjust_number(0, 1, true, now).is_err());
+        assert!(api.transpose_chars(0, true, now).is_err());
+        let perms = AgentPermissions {
+            can_control: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("    x = 41\n    x = 41\ny\n"), perms);
+        assert_eq!(api.remove_duplicate_lines(0, true, now).unwrap(), 1);
+        assert_eq!(api.convert_indentation(0, true, 4, true, now).unwrap(), 1);
+        assert_eq!(api.editor.tabs[0].text, "\tx = 41\ny\n");
+        // Width validation refuses without touching the text.
+        assert!(api.convert_indentation(0, false, 0, true, now).is_err());
+        assert!(api.convert_indentation(0, false, 99, true, now).is_err());
+        assert_eq!(api.editor.tabs[0].text, "\tx = 41\ny\n");
+        // Number at the caret.
+        api.editor.tabs[0].cursor = 7; // inside "41"
+        api.editor.tabs[0].anchor = 7;
+        assert_eq!(api.adjust_number(0, 1, true, now).unwrap(), 1);
+        assert_eq!(api.editor.tabs[0].text, "\tx = 42\ny\n");
+        assert!(api.adjust_number(0, 0, true, now).is_err());
+        assert!(api.adjust_number(0, 100_000, true, now).is_err());
+        // Reverse + transpose, each one undo step.
+        assert!(api.reverse_lines(0, true, now).unwrap());
+        assert_eq!(api.editor.tabs[0].text, "y\n\tx = 42\n");
+        api.editor.tabs[0].cursor = 1;
+        api.editor.tabs[0].anchor = 1;
+        assert!(
+            !api.transpose_chars(0, true, now).unwrap(),
+            "single-char line"
+        );
+        api.editor.tabs[0].cursor = 4;
+        api.editor.tabs[0].anchor = 4;
+        assert!(api.transpose_chars(0, true, now).unwrap());
+        assert!(api.editor.tabs[0].undo());
+        // Catalog lists them as control verbs.
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "reverse_lines",
+            "remove_duplicate_lines",
+            "convert_indentation",
+            "adjust_number",
+            "transpose_chars",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        // Audit details carry counts, never document text.
+        assert!(api.audit().iter().all(|e| !e.detail.contains("x = 4")));
+    }
+
+    #[test]
     fn health_counts_only_and_regex_error_redacted() {
         let now = 1_700_000_200;
         // Default (read-metadata) grant: health works and
@@ -3997,7 +4760,20 @@ mod leap9_agent_tests {
         }
         // 46 catalog entries before Leap-9, +3 = 49, +4 in
         // Leap-10 = 53, +4 in Leap-11 = 57.
-        assert_eq!(names.len(), 57);
+        assert_eq!(names.len(), 78);
+    }
+
+    #[test]
+    fn rope_stats_oversized_tab_errors_not_zero_stats() {
+        let now = 1_700_003_100;
+        let text = "x".repeat(crate::rope::MAX_ROPE_BYTES + 1);
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with(&text), perms);
+        assert!(api.rope_stats_tab(0, now).is_err());
+        assert!(api.audit().iter().any(|e| !e.ok));
     }
 }
 
@@ -4064,7 +4840,7 @@ mod leap10_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 57);
+        assert_eq!(names.len(), 78);
     }
 }
 
@@ -4118,6 +4894,220 @@ mod leap11_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 57);
+        assert_eq!(names.len(), 78);
+    }
+}
+
+#[cfg(test)]
+mod leap12_agent_tests {
+    use super::*;
+
+    fn editor_with(text: &str) -> Editor {
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        e
+    }
+
+    #[test]
+    fn leap12_verbs_gated_and_audited_without_text() {
+        let now = 1_700_003_000;
+        let text = "fn secretword() { let phone = (1; }\n";
+        let mut api = AgentApi::new(editor_with(text), AgentPermissions::default());
+        assert!(api.rope_stats_tab(0, now).is_err());
+        assert!(api.bracket_diagnosis_tab(0, now).is_err());
+        assert!(api.phonetic_suggestions_tab(0, "fone", now).is_err());
+
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with(text), perms);
+        let stats = api.rope_stats_tab(0, now).unwrap();
+        assert_eq!(stats.bytes, text.len());
+        let diag = api.bracket_diagnosis_tab(0, now).unwrap();
+        assert!(!diag.is_balanced());
+        let suggestions = api.phonetic_suggestions_tab(0, "fone", now).unwrap();
+        assert!(suggestions.iter().any(|s| s.word == "phone"));
+        assert!(api.rope_stats_tab(99, now).is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("secretword") && !e.detail.contains("fone")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "rope_stats_tab",
+            "bracket_diagnosis_tab",
+            "phonetic_suggestions_tab",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        assert_eq!(names.len(), 78);
+    }
+}
+
+#[cfg(test)]
+mod leap13_agent_tests {
+    use super::*;
+
+    fn editor_with(text: &str) -> Editor {
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        e
+    }
+
+    #[test]
+    fn leap13_verbs_gated_and_audited_without_text() {
+        let now = 1_700_004_000;
+        let text = "pub fn secretword() { let n = 42; }\n";
+        let mut api = AgentApi::new(editor_with(text), AgentPermissions::default());
+        assert!(api.syntax_tree_tab(0, now).is_err());
+        assert!(api.regex_search_tab(0, "secretword", now).is_err());
+        assert!(api.semantic_tokens_tab(0, now).is_err());
+
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with(text), perms);
+        let stats = api.syntax_tree_tab(0, now).unwrap();
+        assert!(stats.nodes > 0);
+        assert_eq!(stats.errors, 0);
+        let report = api.regex_search_tab(0, r"\d+", now).unwrap();
+        assert_eq!(report.matches, 1);
+        assert!(api.regex_search_tab(0, "(", now).is_err());
+        let tokens = api.semantic_tokens_tab(0, now).unwrap();
+        assert!(tokens.tokens > 0);
+        assert!(api.syntax_tree_tab(99, now).is_err());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretword")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in ["syntax_tree_tab", "regex_search_tab", "semantic_tokens_tab"] {
+            assert!(names.contains(&name), "{name}");
+        }
+        assert_eq!(names.len(), 78);
+    }
+}
+
+#[cfg(test)]
+mod leap14_agent_tests {
+    use super::*;
+
+    #[test]
+    fn leap14_verbs_gated_and_audited_without_text() {
+        let now = 1_700_005_000;
+        let text = "let secretword = compute(secretword);\n";
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        let mut api = AgentApi::new(e, AgentPermissions::default());
+        assert!(api.bidi_report_tab(0, now).is_err());
+        assert!(api.completion_report_tab(0, now).is_err());
+        assert!(api.ts_query_tab(0, "(identifier) @x", now).is_err());
+
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(e, perms);
+        assert!(api.bidi_report_tab(0, now).unwrap().chars > 0);
+        assert!(api.completion_report_tab(0, now).unwrap().harvested > 0);
+        let q = api.ts_query_tab(0, "(identifier) @x", now).unwrap();
+        assert!(q.matches >= 2);
+        assert!(api.ts_query_tab(0, "(identifier", now).is_err());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretword")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in ["bidi_report_tab", "completion_report_tab", "ts_query_tab"] {
+            assert!(names.contains(&name), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod leap15_agent_tests {
+    use super::*;
+
+    #[test]
+    fn leap15_verbs_gated_and_audited_without_text() {
+        let now = 1_700_006_000;
+        let text = "let secretword = caf\u{00E9}; // secretword\n";
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        let mut api = AgentApi::new(e, AgentPermissions::default());
+        assert!(api.normalization_report_tab(0, now).is_err());
+        assert!(api.word_segment_report_tab(0, now).is_err());
+        assert!(api.width_report_tab(0, now).is_err());
+        assert!(api.multi_search_tab(0, &["secretword"], now).is_err());
+
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(e, perms);
+        assert!(api.normalization_report_tab(0, now).unwrap().chars > 0);
+        assert!(api.word_segment_report_tab(0, now).unwrap().words >= 3);
+        assert!(api.width_report_tab(0, now).unwrap().max_width > 0);
+        let r = api
+            .multi_search_tab(0, &["secretword", "caf"], now)
+            .unwrap();
+        assert_eq!(r.total, 3);
+        assert!(api.multi_search_tab(0, &[""], now).is_err());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretword")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "normalization_report_tab",
+            "word_segment_report_tab",
+            "width_report_tab",
+            "multi_search_tab",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod leap16_agent_tests {
+    use super::*;
+
+    #[test]
+    fn leap16_verbs_gated_and_audited_without_text() {
+        let now = 1_700_007_000;
+        let block = "let a1 = f1();\nlet a2 = f2();\nlet a3 = f3();\nlet a4 = f4();\nlet a5 = f5();\nlet a6 = f6();\n";
+        let text = format!("fn secretword() {{\n{block}}}\nfn other() {{\n{block}}}\n*.log\n");
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.clone());
+        let mut api = AgentApi::new(e, AgentPermissions::default());
+        assert!(api.code_metrics_tab(0, now).is_err());
+        assert!(api.clone_report_tab(0, now).is_err());
+        assert!(api.gitignore_audit_tab(0, &["a.log"], now).is_err());
+
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text);
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(e, perms);
+        let metrics = api.code_metrics_tab(0, now).unwrap();
+        assert_eq!(metrics.functions.len(), 2);
+        let clones = api.clone_report_tab(0, now).unwrap();
+        assert_eq!(clones.groups.len(), 1);
+        let audit = api
+            .gitignore_audit_tab(0, &["secretword.log", "main.rs", "build/"], now)
+            .unwrap();
+        assert_eq!(audit.total, 3);
+        assert_eq!(audit.ignored, 1);
+        assert!(api.gitignore_audit_tab(0, &[], now).is_err());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretword")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "code_metrics_tab",
+            "clone_report_tab",
+            "gitignore_audit_tab",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        assert_eq!(names.len(), 78);
     }
 }

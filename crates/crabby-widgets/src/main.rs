@@ -19,26 +19,38 @@
 //! (see `persist::default_store_path`); sibling suite files
 //! are read-only and only when a path is given.
 //!
-//! Honest limits, labelled in the window: weather and media
-//! have no provider/session backend connected yet and show a
-//! not-connected state rather than invented data; system,
-//! battery and network readouts are real on Linux (/proc,
-//! /sys) and labelled unavailable elsewhere; times use a
-//! fixed UTC offset (no DST database).
+//! Weather is Open-Meteo current conditions (no API key;
+//! geocode + forecast over the foundation TLS client, stale
+//! cache labelled stale). Media is MPRIS over the D-Bus
+//! session bus with capability-gated transport controls.
+//! Both refresh on worker threads via the refresh scheduler
+//! (weather 30m, media 2s); demo/render never fetches or
+//! touches the bus and labels both cards not-fetched.
+//! Honest limits, labelled in the window: no hourly
+//! forecast/alerts are fetched; Windows SMTC / macOS
+//! MediaRemote are not implemented; system, battery and
+//! network readouts are real on Linux (/proc, /sys) and
+//! labelled unavailable elsewhere; times use a fixed UTC
+//! offset (no DST database).
 
 use crabby_suite_ui::chrome;
 mod view;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
-use crabby_widgets::media::{MediaProvider, MediaState, StubMediaProvider};
+use crabby_widgets::media::{
+    MediaCommand, MediaProvider, MediaState, MprisProvider, TransportAction,
+};
 use crabby_widgets::model::{Board, TodoItem, WidgetConfig, WidgetKind, BOARD_COLUMNS};
+use crabby_widgets::scheduler::{Freshness, RefreshScheduler};
 use crabby_widgets::suite_data::{load_suite_data, SuiteData, SuitePaths};
 use crabby_widgets::system::{cpu_busy_percent, read_snapshot, CpuTimes, SystemSnapshot};
 use crabby_widgets::time::{discover_offset_min, OffsetSource};
-use crabby_widgets::weather::{StubWeatherProvider, WeatherProvider, WeatherState};
+use crabby_widgets::weather::{OpenMeteoProvider, WeatherProvider, WeatherState};
 use crabby_widgets::{
     default_store_path, encode_png_argb, load_board_or_recover, save_board, BoardLoad,
 };
@@ -95,6 +107,24 @@ struct App {
     suite_paths: SuitePaths,
     suite: SuiteData,
     last_suite_refresh: Instant,
+    /// Board-level refresh scheduling (weather 30m via
+    /// Open-Meteo, media 2s via MPRIS, plus the local
+    /// readouts). Worker threads report back over channels
+    /// so network/D-Bus latency never blocks the window.
+    scheduler: RefreshScheduler,
+    weather_provider: Arc<OpenMeteoProvider>,
+    media_provider: Arc<MprisProvider>,
+    weather_states: HashMap<u64, WeatherState>,
+    media_state: MediaState,
+    weather_tx: mpsc::Sender<(u64, WeatherState)>,
+    weather_rx: mpsc::Receiver<(u64, WeatherState)>,
+    media_tx: mpsc::Sender<MediaState>,
+    media_rx: mpsc::Receiver<MediaState>,
+    command_tx: mpsc::Sender<Result<String, String>>,
+    command_rx: mpsc::Receiver<Result<String, String>>,
+    weather_inflight: HashSet<u64>,
+    weather_forced: HashSet<u64>,
+    media_inflight: bool,
 }
 
 impl App {
@@ -111,7 +141,7 @@ impl App {
         let status: String;
         if demo {
             seed_demo(&mut board);
-            status = "Demo board: frozen clock and seeded notes; system readouts are live.".into();
+            status = "Demo board: frozen clock and seeded notes; system readouts are live; weather/media not fetched.".into();
         } else if let Some(path) = &store_path {
             match load_board_or_recover(path, crabby_widgets::now_unix()) {
                 BoardLoad::Loaded(loaded) => {
@@ -148,6 +178,12 @@ impl App {
                     .into();
         }
         let selected = board.widgets.first().map(|w| w.id);
+        let (weather_tx, weather_rx) = mpsc::channel();
+        let (media_tx, media_rx) = mpsc::channel();
+        let (command_tx, command_rx) = mpsc::channel();
+        let mut scheduler = RefreshScheduler::new();
+        scheduler.max_per_tick = 8;
+        scheduler.sync_board(&board);
         let mut app = Self {
             kind,
             hover: Point::new(-10.0, -10.0),
@@ -178,6 +214,24 @@ impl App {
             suite: SuiteData::default(),
             suite_paths,
             last_suite_refresh: Instant::now(),
+            scheduler,
+            weather_provider: Arc::new(OpenMeteoProvider::new()),
+            media_provider: Arc::new(MprisProvider::new()),
+            weather_states: HashMap::new(),
+            media_state: if demo {
+                MediaState::demo()
+            } else {
+                MediaState::Loading
+            },
+            weather_tx,
+            weather_rx,
+            media_tx,
+            media_rx,
+            command_tx,
+            command_rx,
+            weather_inflight: HashSet::new(),
+            weather_forced: HashSet::new(),
+            media_inflight: false,
         };
         app.suite = load_suite_data(&app.suite_paths, app.now_unix(), app.offset_min);
         app.refresh_snapshot(true);
@@ -215,8 +269,11 @@ impl App {
         self.last_snapshot = Instant::now();
     }
 
-    /// Refresh live readouts once a second; returns whether
-    /// anything changed (so the window can skip redraws).
+    /// Refresh live readouts; returns whether anything
+    /// changed (so the window can skip redraws). The refresh
+    /// scheduler decides what is due (weather 30m, media 2s,
+    /// local readouts at their cadences, failures backing
+    /// off); weather/media run on worker threads.
     fn tick(&mut self) -> bool {
         let mut changed = false;
         if self.last_snapshot.elapsed() >= Duration::from_secs(1) {
@@ -231,7 +288,162 @@ impl App {
             self.last_suite_refresh = Instant::now();
             changed = true;
         }
+        if self.demo {
+            // Demo/render never fetches weather or touches
+            // the session bus.
+            return changed;
+        }
+        // Collect worker results.
+        while let Ok((wid, state)) = self.weather_rx.try_recv() {
+            self.weather_inflight.remove(&wid);
+            let now = crabby_widgets::now_unix();
+            if state.refresh_ok() {
+                self.scheduler.record_success(wid, now);
+            } else {
+                let reason = state
+                    .failure_reason()
+                    .unwrap_or_else(|| "fetch failed".into());
+                self.scheduler.record_failure(wid, now, &reason);
+                self.status = format!("Weather update failed: {reason}");
+            }
+            self.weather_states.insert(wid, state);
+            changed = true;
+        }
+        while let Ok(state) = self.media_rx.try_recv() {
+            self.media_inflight = false;
+            let now = crabby_widgets::now_unix();
+            for w in &self.board.widgets {
+                if w.kind == WidgetKind::Media {
+                    self.scheduler.record_success(w.id, now);
+                }
+            }
+            self.media_state = state;
+            changed = true;
+        }
+        while let Ok(result) = self.command_rx.try_recv() {
+            self.status = match result {
+                Ok(msg) => msg,
+                Err(e) => e,
+            };
+            // Poll soon so the card reflects the command.
+            let media_ids: Vec<u64> = self
+                .board
+                .widgets
+                .iter()
+                .filter(|w| w.kind == WidgetKind::Media)
+                .map(|w| w.id)
+                .collect();
+            for id in media_ids {
+                self.scheduler.force_due(id);
+            }
+            changed = true;
+        }
+        // Spawn whatever the scheduler says is due.
+        self.scheduler.sync_board(&self.board);
+        let now = crabby_widgets::now_unix();
+        for wid in self.scheduler.due(now) {
+            let Some(widget) = self.board.get(wid).cloned() else {
+                continue;
+            };
+            match widget.kind {
+                WidgetKind::Weather => {
+                    let location = widget.config.location.trim().to_string();
+                    if location.is_empty() {
+                        self.weather_states.insert(wid, WeatherState::no_place());
+                        self.scheduler.record_success(wid, now);
+                        changed = true;
+                    } else if !self.weather_inflight.contains(&wid) {
+                        self.spawn_weather(wid, location);
+                        changed = true;
+                    }
+                }
+                WidgetKind::Media => {
+                    if !self.media_inflight {
+                        self.spawn_media();
+                        changed = true;
+                    }
+                }
+                // Local readouts are refreshed by the loops
+                // above at or inside their intervals.
+                _ => {
+                    self.scheduler.record_success(wid, now);
+                }
+            }
+        }
         changed
+    }
+
+    fn spawn_weather(&mut self, wid: u64, location: String) {
+        let forced = self.weather_forced.remove(&wid);
+        self.weather_inflight.insert(wid);
+        // Keep showing a previous reading (labelled by age)
+        // while refreshing; only a first fetch is Loading.
+        let has_reading = self
+            .weather_states
+            .get(&wid)
+            .is_some_and(|s| s.reading().is_some());
+        if !has_reading {
+            self.weather_states.insert(
+                wid,
+                WeatherState::Loading {
+                    location: location.clone(),
+                },
+            );
+        }
+        let provider = Arc::clone(&self.weather_provider);
+        let tx = self.weather_tx.clone();
+        std::thread::spawn(move || {
+            let now = crabby_widgets::now_unix();
+            let state = if forced {
+                provider.fetch_forced(&location, now)
+            } else {
+                provider.fetch(&location, now)
+            };
+            let _ = tx.send((wid, state));
+        });
+    }
+
+    fn spawn_media(&mut self) {
+        self.media_inflight = true;
+        if self.media_state.session().is_none() {
+            self.media_state = MediaState::Loading;
+        }
+        let provider = Arc::clone(&self.media_provider);
+        let tx = self.media_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(provider.current());
+        });
+    }
+
+    /// Send a transport command to the current MPRIS
+    /// session on a worker thread; the result lands in the
+    /// status bar and triggers a re-poll.
+    fn media_command(&mut self, command: MediaCommand) {
+        if self.demo {
+            self.status = "Demo board: media controls are disabled and no session was read.".into();
+            return;
+        }
+        let Some(session) = self.media_state.session().cloned() else {
+            self.status = "No media session: nothing to control.".into();
+            return;
+        };
+        if !command.allowed_on(&session) {
+            self.status = format!(
+                "{} is not available: {} does not advertise it.",
+                command.label(),
+                session.source
+            );
+            return;
+        }
+        self.status = format!("{} → {}", command.label(), session.source);
+        let provider = Arc::clone(&self.media_provider);
+        let tx = self.command_tx.clone();
+        std::thread::spawn(move || {
+            let result = provider
+                .command(&session, command)
+                .map(|_| format!("{} sent to {}.", command.label(), session.source));
+            let _ = tx.send(result);
+        });
     }
 
     fn persist(&mut self) {
@@ -248,11 +460,82 @@ impl App {
             .get(widget_id)
             .map(|w| w.config.location.clone())
             .unwrap_or_default();
-        StubWeatherProvider.fetch(&location, self.now_unix())
+        if self.demo {
+            return WeatherState::demo(&location);
+        }
+        if location.trim().is_empty() {
+            return WeatherState::no_place();
+        }
+        self.weather_states
+            .get(&widget_id)
+            .cloned()
+            .unwrap_or(WeatherState::Loading { location })
     }
 
     fn media_state(&self) -> MediaState {
-        StubMediaProvider.current()
+        if self.demo {
+            MediaState::demo()
+        } else {
+            self.media_state.clone()
+        }
+    }
+
+    fn selected_kind(&self) -> Option<WidgetKind> {
+        self.selected
+            .and_then(|id| self.board.get(id))
+            .map(|w| w.kind)
+    }
+
+    /// Scheduler freshness + footer label for one widget.
+    fn freshness_for(&self, widget_id: u64, kind: WidgetKind) -> (Freshness, String) {
+        if self.demo {
+            return match kind {
+                WidgetKind::Weather => (Freshness::Static, "Demo · not fetched".into()),
+                WidgetKind::Media => (Freshness::Static, "Demo · not read".into()),
+                WidgetKind::Clock | WidgetKind::System => (Freshness::Fresh, "Live".into()),
+                _ => (Freshness::Fresh, "Demo board".into()),
+            };
+        }
+        match kind {
+            WidgetKind::Weather => {
+                let state = self.weather_state(widget_id);
+                match &state {
+                    WeatherState::Reading(r) => (
+                        Freshness::Fresh,
+                        r.freshness_label(crabby_widgets::now_unix()),
+                    ),
+                    WeatherState::Stale { reading, .. } => {
+                        let label = reading.freshness_label(crabby_widgets::now_unix());
+                        let label = if label.starts_with("Stale") {
+                            label
+                        } else {
+                            format!("Stale · {label}")
+                        };
+                        (Freshness::Error, label)
+                    }
+                    WeatherState::Unavailable { .. } => (Freshness::Error, "Update failed".into()),
+                    WeatherState::Loading { .. } => (Freshness::Stale, "Fetching…".into()),
+                    WeatherState::NotConnected { .. } => (Freshness::Static, "No place set".into()),
+                }
+            }
+            WidgetKind::Media => match &self.media_state {
+                MediaState::Session(_) => (Freshness::Fresh, "Live · MPRIS".into()),
+                MediaState::Loading => (Freshness::Stale, "Looking…".into()),
+                MediaState::NotConnected { .. } => (Freshness::Static, "No session".into()),
+            },
+            _ => {
+                let freshness = self
+                    .scheduler
+                    .freshness(widget_id, crabby_widgets::now_unix());
+                let label = match freshness {
+                    Freshness::Fresh if kind.refresh_interval_secs() == Some(1) => {
+                        "Live".to_string()
+                    }
+                    other => other.label().to_string(),
+                };
+                (freshness, label)
+            }
+        }
     }
 
     fn click(&mut self, pt: Point) {
@@ -275,6 +558,19 @@ impl App {
             return;
         }
         match id {
+            // Unscoped transport ids (kept for compatibility):
+            // routed through the same capability-gated,
+            // demo-guarded async command path as the
+            // widget-scoped ids, instead of a synchronous
+            // ungated send on the UI thread.
+            "media-prev" | "media-play" | "media-next" => {
+                let action = match id {
+                    "media-prev" => TransportAction::Previous,
+                    "media-next" => TransportAction::Next,
+                    _ => TransportAction::PlayPause,
+                };
+                self.media_command(MediaCommand::from(action));
+            }
             "edit-toggle" => {
                 self.edit_mode = !self.edit_mode;
                 self.status = if self.edit_mode {
@@ -362,6 +658,21 @@ impl App {
             self.focus = None;
             return;
         }
+        // Progress-bar seek: "media-seekpos:<id>:<permille>".
+        if let Some(rest) = id.strip_prefix("media-seekpos:") {
+            if let Some((wid, permille)) = rest.split_once(':') {
+                if let (Ok(wid), Ok(permille)) = (wid.parse::<u64>(), permille.parse::<u32>()) {
+                    self.selected = Some(wid);
+                    if let Some(session) = self.media_state.session() {
+                        if let Some(dur) = session.duration_secs {
+                            let target = dur * (permille.min(1000) as f64) / 1000.0;
+                            self.media_command(MediaCommand::SetPosition(target));
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // Widget-scoped actions: "<verb>:<id>".
         if let Some((verb, rest)) = id.split_once(':') {
             if verb == "todo-toggle" {
@@ -421,11 +732,46 @@ impl App {
                     self.focus = None;
                 }
                 "w-config" => self.open_configure(wid),
+                "w-refresh" => {
+                    self.selected = Some(wid);
+                    if self.demo {
+                        self.status =
+                            "Demo board: weather is not fetched in demo/render mode.".into();
+                    } else {
+                        self.weather_forced.insert(wid);
+                        self.scheduler.force_due(wid);
+                        self.status = "Refreshing weather from Open-Meteo…".into();
+                    }
+                }
+                "media-playpause" => {
+                    self.selected = Some(wid);
+                    self.media_command(MediaCommand::PlayPause);
+                }
+                "media-next" => {
+                    self.selected = Some(wid);
+                    self.media_command(MediaCommand::Next);
+                }
+                "media-prev" => {
+                    self.selected = Some(wid);
+                    self.media_command(MediaCommand::Previous);
+                }
+                "media-stop" => {
+                    self.selected = Some(wid);
+                    self.media_command(MediaCommand::Stop);
+                }
+                "media-seek-back" => {
+                    self.selected = Some(wid);
+                    self.media_command(MediaCommand::SeekBy(-10.0));
+                }
+                "media-seek-fwd" => {
+                    self.selected = Some(wid);
+                    self.media_command(MediaCommand::SeekBy(10.0));
+                }
                 "w-units" => {
                     if let Some(w) = self.board.get_mut(wid) {
                         w.config.units_celsius = !w.config.units_celsius;
                         self.status = format!(
-                            "Weather units: {} (applies once a provider is connected).",
+                            "Weather units: {}.",
                             if w.config.units_celsius {
                                 "Celsius"
                             } else {
@@ -474,9 +820,20 @@ impl App {
                 });
                 self.draft_todo.clear();
             }
+            let is_weather = self
+                .board
+                .get(wid)
+                .is_some_and(|w| w.kind == WidgetKind::Weather);
             match self.board.configure(wid, self.draft.clone()) {
                 Ok(_) => {
                     self.status = "Widget configuration saved.".into();
+                    if is_weather && !self.demo {
+                        // New place: drop the old reading and
+                        // fetch now instead of in 30 minutes.
+                        self.weather_states.remove(&wid);
+                        self.weather_forced.insert(wid);
+                        self.scheduler.force_due(wid);
+                    }
                     self.persist();
                 }
                 Err(e) => self.status = e,
@@ -523,7 +880,8 @@ impl App {
 /// Demo board: starter layout, seeded notes/to-dos and a
 /// weather place, all labelled demo in the window. System,
 /// battery and network cards still show live readouts;
-/// weather/media still show their not-connected state.
+/// weather/media are labelled not-fetched/not-read and no
+/// network or D-Bus call is made.
 fn seed_demo(board: &mut Board) {
     for w in &mut board.widgets {
         match w.kind {
@@ -535,11 +893,11 @@ fn seed_demo(board: &mut Board) {
                         done: true,
                     },
                     TodoItem {
-                        text: "Wire a weather provider".into(),
+                        text: "Check Open-Meteo weather".into(),
                         done: false,
                     },
                     TodoItem {
-                        text: "Connect the media session".into(),
+                        text: "Play something via MPRIS".into(),
                         done: false,
                     },
                 ];
@@ -624,6 +982,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
         let weather = app.weather_state(widget.id);
         let media = app.media_state();
+        let (freshness, freshness_label) = app.freshness_for(widget.id, widget.kind);
         let ctx = view::CardCtx {
             now_unix: app.now_unix(),
             offset_min: app.offset_min,
@@ -632,6 +991,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             cpu_percent: app.cpu_percent,
             weather: &weather,
             media: &media,
+            demo: app.demo,
+            freshness,
+            freshness_label,
             calendar_month_offset: app.calendar_month_offset,
             suite: &app.suite,
             edit_mode: app.edit_mode,
@@ -741,7 +1103,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
         .count();
     text.draw(
         p,
-        &format!("{live} live sources · layout saved per board"),
+        &format!("{live} data sources · layout saved per board"),
         BOARD_PAD + 262.0 + text.width(&count, 12.5) + 18.0,
         y + 22.0,
         12.5,
@@ -780,7 +1142,7 @@ fn draw_add_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, 
     chrome::heading(text, p, "Add a widget", r.x() + 22.0, r.y() + 36.0, pal);
     text.draw(
         p,
-        "Data sources are labelled honestly; stubs say so.",
+        "Data sources are labelled honestly; unavailable says why.",
         r.x() + 22.0,
         r.y() + 58.0,
         12.5,
@@ -1034,11 +1396,13 @@ fn draw_configure_dialog(
             );
             y += 52.0;
             for line in text.wrap(
-                "No weather provider is connected yet, so no forecast is shown. \
-                 The place and units are stored for when one is.",
+                "Current conditions come from Open-Meteo (no API key): \
+                 the place is geocoded, then temperature, condition, \
+                 humidity and wind refresh every 30 minutes. A failed \
+                 refresh shows the cached reading labelled stale.",
                 12.0,
                 inner.width(),
-                3,
+                4,
             ) {
                 text.draw(p, &line, inner.x(), y + 14.0, 12.0, pal.muted);
                 y += 17.0;
@@ -1094,12 +1458,15 @@ fn draw_configure_dialog(
         }
         WidgetKind::Media => {
             for line in text.wrap(
-                "No system media session is connected yet (MPRIS on Linux, \
-                 SMTC on Windows, MediaRemote on macOS). The card shows a \
-                 not-connected state and disabled controls until then.",
+                "Now-playing comes from MPRIS players on the D-Bus \
+                 session bus (Linux), polled every 2 seconds; transport \
+                 controls follow each player's advertised capabilities. \
+                 Keys with the card selected: Space play/pause, Left/Right \
+                 seek 10s, n next, p previous, s stop. Windows SMTC and \
+                 macOS MediaRemote are not implemented.",
                 12.0,
                 inner.width(),
-                4,
+                6,
             ) {
                 text.draw(p, &line, inner.x(), y + 14.0, 12.0, pal.muted);
                 y += 17.0;
@@ -1284,7 +1651,7 @@ struct Args {
     now: Option<i64>,
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut a = Args {
         theme: None,
         render: None,
@@ -1300,67 +1667,201 @@ fn parse_args() -> Result<Args, String> {
         offset_min: None,
         now: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut count = 0usize;
+    let mut it = args.into_iter().peekable();
+    fn flag(inline: &Option<String>, name: &str) -> Result<(), String> {
+        match inline {
+            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            None => Ok(()),
+        }
+    }
+    fn dup(seen: bool, name: &str) -> Result<(), String> {
+        if seen {
+            Err(format!("{name} given more than once"))
+        } else {
+            Ok(())
+        }
+    }
     while let Some(arg) = it.next() {
+        count += 1;
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
-        let value =
-            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-                inline
-                    .clone()
-                    .or_else(|| it.next())
-                    .ok_or_else(|| format!("{name} needs a value"))
+        // `neg` allows a following negative number (offset/now).
+        let value = |it: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
+                     name: &str,
+                     neg: bool|
+         -> Result<String, String> {
+            let v = match &inline {
+                Some(v) => v.clone(),
+                None => match it.peek() {
+                    Some(n)
+                        if !n.starts_with('-')
+                            || n.as_str() == "-"
+                            || (neg
+                                && n.len() > 1
+                                && n[1..].chars().all(|c| c.is_ascii_digit())) =>
+                    {
+                        it.next().unwrap()
+                    }
+                    _ => return Err(format!("{name} needs a value")),
+                },
             };
+            if v.is_empty() {
+                return Err(format!("{name} needs a non-empty value"));
+            }
+            Ok(v)
+        };
         match key.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--demo" => a.demo = true,
-            "--edit" => a.edit = true,
+            "--help" | "-h" => {
+                flag(&inline, "--help")?;
+                dup(a.help, "--help")?;
+                a.help = true;
+            }
+            "--demo" => {
+                flag(&inline, "--demo")?;
+                dup(a.demo, "--demo")?;
+                a.demo = true;
+            }
+            "--edit" => {
+                flag(&inline, "--edit")?;
+                dup(a.edit, "--edit")?;
+                a.edit = true;
+            }
+            "--session-only" => {
+                flag(&inline, "--session-only")?;
+                dup(a.session_only, "--session-only")?;
+                a.session_only = true;
+            }
             "--theme" => {
-                let v = value(&mut it, "--theme")?;
+                dup(a.theme.is_some(), "--theme")?;
+                let v = value(&mut it, "--theme", false)?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
                         .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
                 );
             }
-            "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--render" => {
+                dup(a.render.is_some(), "--render")?;
+                a.render = Some(value(&mut it, "--render", false)?);
+            }
             "--view" => {
-                let v = value(&mut it, "--view")?;
+                dup(a.view.is_some(), "--view")?;
+                let v = value(&mut it, "--view", false)?;
                 match v.as_str() {
                     "board" | "add" | "configure" | "confirm" => a.view = Some(v),
                     _ => return Err(format!("unknown view {v:?}")),
                 }
             }
-            "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
-            "--session-only" => a.session_only = true,
+            "--store" => {
+                dup(a.store.is_some(), "--store")?;
+                a.store = Some(PathBuf::from(value(&mut it, "--store", false)?));
+            }
             "--notes-store" => {
-                a.notes_store = Some(PathBuf::from(value(&mut it, "--notes-store")?))
+                dup(a.notes_store.is_some(), "--notes-store")?;
+                a.notes_store = Some(PathBuf::from(value(&mut it, "--notes-store", false)?));
             }
             "--clock-store" => {
-                a.clock_store = Some(PathBuf::from(value(&mut it, "--clock-store")?))
+                dup(a.clock_store.is_some(), "--clock-store")?;
+                a.clock_store = Some(PathBuf::from(value(&mut it, "--clock-store", false)?));
             }
             "--calendar-ics" => {
-                a.calendar_ics = Some(PathBuf::from(value(&mut it, "--calendar-ics")?))
+                dup(a.calendar_ics.is_some(), "--calendar-ics")?;
+                a.calendar_ics = Some(PathBuf::from(value(&mut it, "--calendar-ics", false)?));
             }
             "--offset-min" => {
-                let v = value(&mut it, "--offset-min")?;
-                a.offset_min = Some(
-                    v.parse()
-                        .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?,
-                );
+                dup(a.offset_min.is_some(), "--offset-min")?;
+                let v = value(&mut it, "--offset-min", true)?;
+                let n: i32 = v
+                    .parse()
+                    .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
+                if !(-840..=840).contains(&n) {
+                    return Err(format!("--offset-min out of range -840..=840, got {n}"));
+                }
+                a.offset_min = Some(n);
             }
             "--now" => {
-                let v = value(&mut it, "--now")?;
-                a.now = Some(
-                    v.parse()
-                        .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?,
-                );
+                dup(a.now.is_some(), "--now")?;
+                let v = value(&mut it, "--now", true)?;
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
+                if !(0..=253_402_300_799).contains(&n) {
+                    return Err(format!("--now out of range 0..=253402300799, got {n}"));
+                }
+                a.now = Some(n);
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
+    if a.help && count > 1 {
+        return Err("--help cannot be combined with other arguments".into());
+    }
     Ok(a)
+}
+
+fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
+fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
 }
 
 const HELP: &str = "\
@@ -1409,16 +1910,30 @@ Usage: crabby-widgets [--theme light|dark|glass] [--demo]
                    those states for screenshots)
   --help           This text
 
-Honest limits: weather and media have no provider/session
-backend connected yet and show a not-connected state rather
-than invented data. System, battery and network readouts are
-real on Linux (/proc, /sys) and labelled unavailable
-elsewhere. Times use a fixed UTC offset (no DST database).
+Weather: Open-Meteo current conditions for the configured
+place (no API key), refreshed every 30 minutes; stale cache
+is labelled stale. Media: MPRIS players on the D-Bus session
+bus (Linux), polled every 2 seconds, with transport controls;
+keys with the media card selected: Space, Left/Right, n, p, s.
+Demo/render never fetches weather or reads the media session.
+
+Honest limits: no hourly forecast/alerts are fetched; Windows
+SMTC / macOS MediaRemote are not implemented. System, battery
+and network readouts are real on Linux (/proc, /sys) and
+labelled unavailable elsewhere. Times use a fixed UTC offset
+(no DST database).
 ";
 
 fn main() {
     platform::enable_dpi_awareness();
-    let args = match parse_args() {
+    let argv = match utf8_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-widgets: {e}");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(argv) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-widgets: {e}");
@@ -1437,10 +1952,11 @@ fn main() {
                 .and_then(|v| chrome::theme_from_str(&v))
         })
         .unwrap_or(ThemeKind::Light);
-    let render = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_WIDGETS_RENDER").ok());
+    let render = args.render.clone().or_else(|| {
+        std::env::var("CRABBY_WIDGETS_RENDER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
     let demo = args.demo || render.is_some();
     let (offset_min, offset_source) = match args.offset_min {
         Some(n) => (n, OffsetSource::Explicit),
@@ -1495,7 +2011,7 @@ fn main() {
         Some("add") => app.dialog = Dialog::Add,
         Some("configure") => {
             // Configure the weather widget: it exercises place,
-            // units and the honest not-connected note.
+            // units and the Open-Meteo source note.
             if let Some(w) = app
                 .board
                 .widgets
@@ -1532,12 +2048,10 @@ fn main() {
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        if let Some(parent) = PathBuf::from(&path).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        if let Err(e) = write_render_png(&path, &png) {
+            eprintln!("crabby-widgets: {e}");
+            std::process::exit(2);
         }
-        std::fs::write(&path, png).expect("write screenshot png");
         println!("rendered {path} ({w}x{h})");
         return;
     }
@@ -1609,9 +2123,33 @@ fn main() {
                             app.edit_mode = false;
                         }
                     }
+                    PKey::Space if app.dialog == Dialog::None && app.focus.is_none() => {
+                        if app.selected_kind() == Some(WidgetKind::Media) {
+                            app.media_command(MediaCommand::PlayPause);
+                        }
+                    }
+                    PKey::Left if app.dialog == Dialog::None && app.focus.is_none() => {
+                        if app.selected_kind() == Some(WidgetKind::Media) {
+                            app.media_command(MediaCommand::SeekBy(-10.0));
+                        }
+                    }
+                    PKey::Right if app.dialog == Dialog::None && app.focus.is_none() => {
+                        if app.selected_kind() == Some(WidgetKind::Media) {
+                            app.media_command(MediaCommand::SeekBy(10.0));
+                        }
+                    }
                     PKey::Char(c) if app.dialog == Dialog::None && app.focus.is_none() => match c {
                         'e' | 'E' => app.activate("edit-toggle"),
                         'a' | 'A' => app.activate("add-open"),
+                        'n' | 'N' if app.selected_kind() == Some(WidgetKind::Media) => {
+                            app.media_command(MediaCommand::Next)
+                        }
+                        'p' | 'P' if app.selected_kind() == Some(WidgetKind::Media) => {
+                            app.media_command(MediaCommand::Previous)
+                        }
+                        's' | 'S' if app.selected_kind() == Some(WidgetKind::Media) => {
+                            app.media_command(MediaCommand::Stop)
+                        }
                         _ => {}
                     },
                     _ => {}
@@ -1713,5 +2251,86 @@ mod tests {
         assert_eq!(app.board.widgets.len(), before);
         assert_eq!(app.calendar_month_offset, 0);
         assert!(app.dialog == Dialog::None);
+    }
+
+    #[test]
+    fn demo_never_fetches_weather_or_reads_media() {
+        let mut app = demo();
+        let weather_id = app
+            .board
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Weather)
+            .unwrap()
+            .id;
+        let state = app.weather_state(weather_id);
+        assert!(state.detail().contains("not fetched in demo"));
+        assert!(state.reading().is_none());
+        assert!(app.media_state().detail().contains("not read in"));
+        assert!(!app.media_state().controls_enabled());
+        // Tick spawns nothing in demo.
+        app.tick();
+        assert!(app.weather_inflight.is_empty());
+        assert!(!app.media_inflight);
+        // Refresh / transport clicks explain, never fetch.
+        app.activate(&format!("w-refresh:{weather_id}"));
+        assert!(app.status.contains("not fetched in demo"));
+        let media_id = app
+            .board
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Media)
+            .unwrap()
+            .id;
+        app.activate(&format!("media-playpause:{media_id}"));
+        assert!(app.status.contains("Demo board"));
+        let (freshness, label) = app.freshness_for(weather_id, WidgetKind::Weather);
+        assert_eq!(freshness, Freshness::Static);
+        assert!(label.contains("not fetched"));
+    }
+
+    #[test]
+    fn strict_args_ranges_utf8_render_guard() {
+        let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert!(p(&["--offset-min", "-300", "--now", "0"]).is_ok());
+        assert!(p(&["--offset-min=840"]).is_ok());
+        for bad in [
+            vec!["--demo", "--demo"],
+            vec!["--edit=x"],
+            vec!["--session-only=1"],
+            vec!["--store", "a", "--store", "b"],
+            vec!["--render", "--demo"],
+            vec!["--render="],
+            vec!["--offset-min", "841"],
+            vec!["--offset-min", "-841"],
+            vec!["--now", "-1"],
+            vec!["--now", "253402300800"],
+            vec!["--help", "--demo"],
+            vec!["--bogus"],
+        ] {
+            assert!(p(&bad).is_err(), "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert!(utf8_args([std::ffi::OsString::from_vec(vec![0xff])].into_iter()).is_err());
+            let base =
+                std::env::temp_dir().join(format!("crabby-widgets-render-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("real")).unwrap();
+            std::fs::write(base.join("real/victim.png"), b"keep").unwrap();
+            std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
+                .unwrap();
+            std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"x").is_err());
+            assert!(
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"x").is_err()
+            );
+            assert_eq!(
+                std::fs::read(base.join("real/victim.png")).unwrap(),
+                b"keep"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

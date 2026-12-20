@@ -22,6 +22,73 @@ use crate::sheet::{
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
 
+/// Write a save/export payload atomically: stage in a uniquely
+/// named `create_new` temp beside the target, fsync, rename.
+/// A plain `fs::write` truncates through a symlink planted at
+/// the (predictable) save name in the working directory and
+/// leaves a torn file on crash; the rename replaces a symlink
+/// at the target itself, never its target. The
+/// remove-then-rename fallback is for Windows, whose rename
+/// does not replace an existing file.
+fn write_payload_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "office".into());
+    let mut staged = None;
+    for _ in 0..100 {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{stem}.tmp-{}-{n}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => {
+                staged = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((tmp, mut f)) = staged else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create a temp file beside the save target",
+        ));
+    };
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let replaceable = std::fs::symlink_metadata(path)
+                .map(|m| m.is_file() || m.file_type().is_symlink())
+                .unwrap_or(false);
+            if replaceable && std::fs::remove_file(path).is_ok() {
+                std::fs::rename(&tmp, path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                })
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppMode {
     Writer,
@@ -422,7 +489,7 @@ impl OfficeApp {
     /// (the imported Office source is never overwritten).
     pub fn save_to_disk(&mut self) {
         let (name, payload) = self.save_payload();
-        let result = std::fs::write(&name, payload);
+        let result = write_payload_atomic(std::path::Path::new(&name), payload.as_bytes());
         if result.is_ok() {
             self.dirty = false;
         }
@@ -539,12 +606,12 @@ impl OfficeApp {
                 self.deck.outline().into_bytes(),
             ));
         }
-        self.status = match std::fs::write(&name, payload) {
+        self.status = match write_payload_atomic(std::path::Path::new(&name), &payload) {
             Ok(()) => {
                 let mut written = vec![name];
                 let mut failed: Vec<String> = Vec::new();
                 for (other_name, other_payload) in secondaries {
-                    match std::fs::write(&other_name, other_payload) {
+                    match write_payload_atomic(std::path::Path::new(&other_name), &other_payload) {
                         Ok(()) => written.push(other_name),
                         Err(e) => failed.push(format!("{other_name}: {e}")),
                     }
@@ -616,7 +683,7 @@ impl OfficeApp {
 
     /// Ctrl+F / Find button: in-window Find prompt (Writer).
     pub fn begin_find(&mut self) {
-        if self.mode != AppMode::Writer {
+        if self.mode == AppMode::Sheets {
             self.status = self.locale.t("find.writer.only").into();
             return;
         }
@@ -633,6 +700,23 @@ impl OfficeApp {
         };
         if needle.trim().is_empty() {
             self.status = self.locale.t("find.empty").into();
+            return;
+        }
+        if self.mode == AppMode::Slides {
+            let hits = self.deck.find(&needle);
+            if hits.is_empty() {
+                self.status = self.locale.tf("find.nomatch", &[&needle]);
+                return;
+            }
+            let idx = self.find_cursor % hits.len();
+            self.deck.current = hits[idx].0;
+            self.find_cursor = idx + 1;
+            self.status = format!(
+                "Match {} of {} for {needle:?} on slide {}",
+                idx + 1,
+                hits.len(),
+                hits[idx].0 + 1
+            );
             return;
         }
         let hits = self.doc.find(&needle);
@@ -653,7 +737,7 @@ impl OfficeApp {
     /// (Writer). The model replace-all existed without a GUI;
     /// this wires it with an honest count in the status line.
     pub fn begin_replace(&mut self) {
-        if self.mode != AppMode::Writer {
+        if self.mode == AppMode::Sheets {
             self.status = self.locale.t("replace.writer.only").into();
             return;
         }
@@ -674,7 +758,11 @@ impl OfficeApp {
                 self.status = self.locale.t("replace.empty").into();
                 return;
             }
-            let hits = self.doc.find(&needle).len();
+            let hits = if self.mode == AppMode::Slides {
+                self.deck.find(&needle).len()
+            } else {
+                self.doc.find(&needle).len()
+            };
             self.replace_prompt = Some((needle.clone(), replacement, true));
             self.status = self
                 .locale
@@ -682,7 +770,11 @@ impl OfficeApp {
             return;
         }
         self.replace_prompt = None;
-        let n = self.doc.replace_all(&needle, &replacement);
+        let n = if self.mode == AppMode::Slides {
+            self.deck.replace_all(&needle, &replacement)
+        } else {
+            self.doc.replace_all(&needle, &replacement)
+        };
         if n > 0 {
             self.dirty = true;
         }
@@ -1871,6 +1963,36 @@ impl OfficeApp {
                 self.writer_block = at;
                 self.status = "Inserted a Heading 2.".into();
             }
+            (AppMode::Writer, "toc") => {
+                let at = (self.writer_block + 1).min(self.doc.blocks.len());
+                let n = self.doc.insert_table_of_contents(at);
+                if n == 0 {
+                    self.status = "No headings yet: add Heading 1-3 paragraphs, then insert Contents.".into();
+                } else {
+                    self.dirty = true;
+                    self.status = format!("Inserted Contents with {n} heading(s) (no page numbers: no pagination model).");
+                }
+            }
+            (AppMode::Writer, "stats") => {
+                let st = self.doc.stats();
+                self.status = format!(
+                    "{} words, {} characters ({} without spaces), {} sentences, {} paragraphs, {} headings, {} tables; reading {} min, speaking {} min",
+                    st.words, st.chars, st.chars_no_spaces, st.sentences, st.paragraphs,
+                    st.headings, st.tables, st.reading_minutes, st.speaking_minutes
+                );
+            }
+            (AppMode::Slides, "timing") => {
+                let plan = self.deck.timing_plan(130, 5);
+                let total: u32 = plan.iter().map(|t| t.total_secs).sum();
+                let no_notes = plan.iter().filter(|t| !t.has_notes).count();
+                self.status = format!(
+                    "Estimated talk {}:{:02} at 130 wpm + 5s transitions ({} slides, {} without notes)",
+                    total / 60,
+                    total % 60,
+                    plan.len(),
+                    no_notes
+                );
+            }
             (_, "lint") => self.run_lint(),
             (_, "lint-close") => self.escape(),
             (_, "find") => self.begin_find(),
@@ -2740,6 +2862,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:table", "Table", "table"),
                     b("act:heading", "Heading", "heading"),
+                    b("act:toc", "Contents", "heading"),
+                    b("act:stats", "Stats", "lint"),
                 ],
             },
             RibbonGroup {
@@ -2769,6 +2893,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 label: "Review",
                 buttons: vec![
                     b("act:lint", "Lint", "lint"),
+                    b("act:stats", "Stats", "lint"),
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
                     b("act:undo", "Undo", "undo"),
@@ -2889,6 +3014,9 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:from-start", "From start", "play"),
                     b("act:present", "Present", "play"),
+                    b("act:timing", "Timing", "lint"),
+                    b("act:find", "Find", "find"),
+                    b("act:replace", "Replace", "find"),
                     b("act:undo", "Undo", "undo"),
                 ],
             },
@@ -2919,7 +3047,12 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
             },
             RibbonGroup {
                 label: "Review",
-                buttons: vec![b("act:lint", "Lint", "lint")],
+                buttons: vec![
+                    b("act:lint", "Lint", "lint"),
+                    b("act:timing", "Timing", "lint"),
+                    b("act:find", "Find", "find"),
+                    b("act:replace", "Replace", "find"),
+                ],
             },
         ],
     }
@@ -6564,6 +6697,32 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn payload_write_never_follows_a_planted_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-atomic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        let target = dir.join("document.crabby");
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+        write_payload_atomic(&target, b"payload").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+        assert!(!std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // Overwriting our own previous save still works.
+        write_payload_atomic(&target, b"payload v2").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload v2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn app_switch_and_theme_hits() {

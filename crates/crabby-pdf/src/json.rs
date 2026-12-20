@@ -51,7 +51,9 @@ impl Json {
     }
     pub fn as_u64(&self) -> Option<u64> {
         self.as_f64().and_then(|n| {
-            if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 {
+            // Strictly below 2^64: u64::MAX as f64 rounds up
+            // to 2^64, whose cast back saturates to u64::MAX.
+            if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < 18446744073709551616.0 {
                 Some(n as u64)
             } else {
                 None
@@ -75,6 +77,13 @@ impl Json {
     }
 
     fn write(&self, out: &mut String, depth: usize) {
+        // Parsed values nest at most 65 deep; a programmatically
+        // built value must not recurse (or indent) without
+        // bound and overflow the stack.
+        if depth > 64 {
+            out.push_str("null");
+            return;
+        }
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -135,7 +144,11 @@ impl Json {
 
     pub fn parse(text: &str) -> Result<Json, JsonError> {
         let bytes = text.as_bytes();
-        let mut p = Parser { bytes, pos: 0 };
+        let mut p = Parser {
+            bytes,
+            pos: 0,
+            nodes: 0,
+        };
         p.ws();
         let v = p.value(0)?;
         p.ws();
@@ -171,9 +184,16 @@ impl fmt::Display for JsonError {
 }
 impl std::error::Error for JsonError {}
 
+/// Values materialised per parse. Sidecars are size-capped
+/// before this runs, but a 16 MiB array of `null`s is still
+/// ~4M values; past the cap the parse refuses instead of
+/// allocating several times the input.
+const MAX_JSON_NODES: usize = 2_000_000;
+
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    nodes: usize,
 }
 
 impl Parser<'_> {
@@ -194,6 +214,10 @@ impl Parser<'_> {
         if depth > 64 {
             return Err(self.err("nesting too deep"));
         }
+        self.nodes += 1;
+        if self.nodes > MAX_JSON_NODES {
+            return Err(self.err("too many values"));
+        }
         match self.peek().ok_or_else(|| self.err("unexpected end"))? {
             b'{' => {
                 self.pos += 1;
@@ -213,7 +237,12 @@ impl Parser<'_> {
                     self.pos += 1;
                     self.ws();
                     let val = self.value(depth + 1)?;
-                    map.insert(key, val);
+                    // Duplicate keys: last-wins would let a
+                    // planted sidecar show one value to a human
+                    // reviewer and another to the reader.
+                    if map.insert(key, val).is_some() {
+                        return Err(self.err("duplicate object key"));
+                    }
                     self.ws();
                     match self.peek() {
                         Some(b',') => self.pos += 1,
@@ -264,18 +293,51 @@ impl Parser<'_> {
         }
     }
     fn number(&mut self) -> Result<Json, JsonError> {
+        // Strict JSON number grammar: `-?(0|[1-9][0-9]*)
+        // (.[0-9]+)?([eE][+-]?[0-9]+)?`. A permissive scan
+        // accepted `01`, `1.` and `1e` spellings other parsers
+        // reject, so a sidecar could mean different things to
+        // different readers.
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        while matches!(
-            self.peek(),
-            Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-        ) {
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.err("bad number")),
+        }
+        if self.peek() == Some(b'.') {
             self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err("bad number"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err("bad number"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.err("bad number"))?;
+        // Overflow to f64 infinity (1e999) is deliberately
+        // accepted here: downstream readers drop non-finite
+        // fields individually, so one planted rect cannot
+        // void a whole sidecar, and `to_pretty` writes null.
         text.parse::<f64>()
             .map(Json::Num)
             .map_err(|_| self.err("bad number"))
@@ -306,26 +368,42 @@ impl Parser<'_> {
                         b'u' => {
                             let hi = self.hex4()?;
                             if (0xd800..0xdc00).contains(&hi) {
-                                // High surrogate: expect \uXXXX low half.
-                                if self.peek() == Some(b'\\') {
-                                    self.pos += 1;
-                                    if self.peek() == Some(b'u') {
-                                        self.pos += 1;
-                                        let lo = self.hex4()?;
-                                        let c = 0x10000
-                                            + ((hi - 0xd800) << 10)
-                                            + lo.wrapping_sub(0xdc00);
-                                        out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
-                                        continue;
-                                    }
+                                // High surrogate: a \uXXXX low
+                                // half must follow. Anything else
+                                // is malformed JSON, not a
+                                // replacement character: silently
+                                // mangling it would also swallow
+                                // the following escape's meaning.
+                                if self.peek() != Some(b'\\') {
+                                    return Err(self.err("lone high surrogate"));
                                 }
-                                out.push('\u{fffd}');
+                                self.pos += 1;
+                                if self.peek() != Some(b'u') {
+                                    return Err(self.err("lone high surrogate"));
+                                }
+                                self.pos += 1;
+                                let lo = self.hex4()?;
+                                if !(0xdc00..0xe000).contains(&lo) {
+                                    return Err(self.err("lone high surrogate"));
+                                }
+                                let c = 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00);
+                                out.push(
+                                    char::from_u32(c)
+                                        .ok_or_else(|| self.err("bad surrogate pair"))?,
+                                );
+                            } else if (0xdc00..0xe000).contains(&hi) {
+                                return Err(self.err("lone low surrogate"));
                             } else {
-                                out.push(char::from_u32(hi).unwrap_or('\u{fffd}'));
+                                out.push(
+                                    char::from_u32(hi).ok_or_else(|| self.err("bad \\u escape"))?,
+                                );
                             }
                         }
                         _ => return Err(self.err("bad escape")),
                     }
+                }
+                0x00..=0x1f => {
+                    return Err(self.err("raw control character in string"));
                 }
                 _ => {
                     // Copy the full UTF-8 sequence for this byte.
@@ -424,5 +502,56 @@ mod tests {
         assert!(Json::parse("[1,]").is_err());
         assert!(Json::parse("{} extra").is_err());
         assert!(Json::parse("").is_err());
+    }
+
+    #[test]
+    fn strict_grammar_rejects_ambiguous_sidecars() {
+        for bad in [
+            "{\"a\":1,\"a\":2}", // duplicate key
+            "[01]",
+            "[1.]",
+            "[1e]",
+            "[-]",
+            "[1-2]",
+            "{\"a\":\"x\ny\"}",     // raw control char in string
+            "[\"\\ud800\"]",        // lone high surrogate
+            "[\"\\udc00\"]",        // lone low surrogate
+            "[\"\\ud800\\u0041\"]", // high surrogate + non-low
+        ] {
+            assert!(Json::parse(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(Json::parse("[0,-0.5e+10,\"\\ud83d\\ude00\"]").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+
+    #[test]
+    fn proof5_out_of_range_u64_rejected() {
+        // 2^64 is past u64::MAX; the f64 cast saturates, so a
+        // planted id/page must not read back as u64::MAX.
+        assert_eq!(Json::Num(18446744073709551616.0).as_u64(), None);
+        assert_eq!(
+            Json::Num(18446744073709549568.0).as_u64(),
+            Some(18446744073709549568)
+        );
+    }
+
+    #[test]
+    fn proof5_to_pretty_deep_nesting_is_bounded() {
+        let mut v = Json::Null;
+        for _ in 0..10_000 {
+            v = Json::Arr(vec![v]);
+        }
+        let text = v.to_pretty();
+        assert!(
+            text.len() < 100_000,
+            "pretty output unbounded: {}",
+            text.len()
+        );
+        // Dropping a 10k-deep value recurses; leak it instead.
+        std::mem::forget(v);
     }
 }

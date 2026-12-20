@@ -76,7 +76,15 @@
 //! redirects), matching cookies are sent, fresh cache entries are
 //! served without a network round trip and stale ones revalidate
 //! with ETag/Last-Modified. Forms ([`crate::forms`]) submit real
-//! GET/POST requests through the same path.
+//! GET/POST requests through the same path. Transport security
+//! ([`crate::transport_security`]) is wired at the same choke
+//! points: HSTS pins observed on https responses rewrite later
+//! http URLs (navigations, subresources, `fetch()`, redirect
+//! hops) to https before any cleartext request; `Referer` is
+//! sent per the document/element/fetch-init Referrer-Policy
+//! (default `strict-origin-when-cross-origin`); and
+//! `X-Content-Type-Options: nosniff` blocks script/stylesheet
+//! loads whose Content-Type is not a script/`text/css` essence.
 //!
 //! * Webfonts: `@font-face` WOFF/TTF/OTF fetched as
 //!   subresources, decoded, measured and rasterized as the
@@ -118,6 +126,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::url::parse_absolute;
+use crate::transport_security::{
+    nosniff_block, referrer_header, NosniffKind, ReferrerPolicy,
+};
+use crate::web_security::{CspSet, ResourceKind};
 
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Cap for a downloaded navigation body held in memory before
@@ -462,23 +474,30 @@ impl Element {
         out
     }
     pub(crate) fn find_first<'a>(&'a self, tag: &str) -> Option<&'a Element> {
-        if self.tag == tag {
-            return Some(self);
-        }
-        for child in &self.children {
-            if let Node::Element(el) = child {
-                if let Some(found) = el.find_first(tag) {
-                    return Some(found);
+        // Iterative pre-order (explicit stack): DOM walks
+        // must not recurse on hostile tree depth.
+        let mut stack: Vec<&Element> = vec![self];
+        while let Some(el) = stack.pop() {
+            if el.tag == tag {
+                return Some(el);
+            }
+            for child in el.children.iter().rev() {
+                if let Node::Element(child_el) = child {
+                    stack.push(child_el);
                 }
             }
         }
         None
     }
     pub(crate) fn count_tag(&self, tag: &str) -> usize {
-        let mut n = usize::from(self.tag == tag);
-        for child in &self.children {
-            if let Node::Element(el) = child {
-                n += el.count_tag(tag);
+        let mut n = 0usize;
+        let mut stack: Vec<&Element> = vec![self];
+        while let Some(el) = stack.pop() {
+            n += usize::from(el.tag == tag);
+            for child in &el.children {
+                if let Node::Element(child_el) = child {
+                    stack.push(child_el);
+                }
             }
         }
         n
@@ -486,12 +505,14 @@ impl Element {
 }
 
 fn collect_text(el: &Element, out: &mut String) {
-    for child in &el.children {
-        match child {
+    // Iterative pre-order; script/style subtrees excluded.
+    let mut stack: Vec<&Node> = el.children.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        match node {
             Node::Text(t) => out.push_str(t),
             Node::Element(e) => {
                 if !matches!(e.tag.as_str(), "script" | "style") {
-                    collect_text(e, out);
+                    stack.extend(e.children.iter().rev());
                 }
             }
         }
@@ -530,6 +551,23 @@ pub struct Document {
     /// layout (`set_media_env`); headless callers get the
     /// desktop-light default.
     pub media_env: MediaEnv,
+    /// Enforced Content Security Policies (meta policies from
+    /// parse, header policies via
+    /// [`Document::apply_csp_headers`]). Every subresource
+    /// load, inline script/style, and form submission checks
+    /// this set; see [`crate::web_security`].
+    pub csp: CspSet,
+    /// Referrer policy for loads this document issues
+    /// (`<meta name="referrer">` at parse, `Referrer-Policy`
+    /// header via [`Document::apply_response_security_headers`];
+    /// header wins over meta, as in browsers). Default
+    /// `strict-origin-when-cross-origin`.
+    pub referrer_policy: ReferrerPolicy,
+    /// The `Referer` value this document was navigated with
+    /// (`document.referrer`); empty for typed/bookmark loads
+    /// and policy-suppressed navigations. Set by the shell
+    /// from the actual navigation, never by page content.
+    pub referrer: String,
 }
 
 impl Document {
@@ -548,6 +586,68 @@ impl Document {
         if dppx.is_finite() && dppx > 0.0 {
             self.media_env.resolution_dppx = dppx;
         }
+    }
+
+    /// Attach `Content-Security-Policy` response headers and
+    /// re-apply the parts of policy that act on already-parsed
+    /// content: a `<base href>` the policy forbids is undone,
+    /// inline `<style>` blocks the policy forbids are dropped
+    /// from the cascade, and inline event-handler/style
+    /// attributes the policy forbids are stripped. Call
+    /// before loading subresources or running scripts.
+    /// Returns the number of enforced header policies added.
+    pub fn apply_csp_headers(&mut self, headers: &[(String, String)]) -> usize {
+        let added = self.csp.add_from_headers(headers);
+        if added > 0 {
+            self.enforce_csp_on_dom();
+        }
+        added
+    }
+
+    /// Attach response security headers before subresources
+    /// or scripts run: CSP (as [`Document::apply_csp_headers`])
+    /// plus `Referrer-Policy`, which overrides any
+    /// `<meta name="referrer">` policy from parse. HSTS is
+    /// handled in the fetch layer itself (it must apply to
+    /// redirect hops and non-document responses too).
+    /// Returns the number of enforced CSP header policies.
+    pub fn apply_response_security_headers(
+        &mut self,
+        headers: &[(String, String)],
+    ) -> usize {
+        if let Some(policy) = ReferrerPolicy::from_headers(headers) {
+            self.referrer_policy = policy;
+        }
+        self.apply_csp_headers(headers)
+    }
+
+    /// Re-apply current CSP to parsed DOM/cascade (base URI,
+    /// inline style elements, inline handler/style attrs).
+    pub fn enforce_csp_on_dom(&mut self) {
+        if self.csp.is_empty() {
+            return;
+        }
+        if self.base_url != self.source_url
+            && !self.csp.allows_url(
+                ResourceKind::BaseUri,
+                &self.source_url.clone(),
+                &self.base_url.clone(),
+                None,
+            )
+        {
+            self.base_url = self.source_url.clone();
+            self.notes
+                .push("Content Security Policy blocked the page <base> URL".into());
+        }
+        // Rebuild inline sheets under policy (external sheets
+        // are (re)loaded by load_external_stylesheets, which
+        // checks each URL; sheets already fetched before a
+        // header policy arrived are dropped here and refetched
+        // under policy by that call).
+        let mut sheets = Vec::new();
+        collect_styles_csp(&self.root, &self.csp, &mut sheets);
+        self.stylesheets = sheets;
+        strip_csp_forbidden_attrs(&mut self.root, &self.csp);
     }
 
     /// All `@font-face` rules from inline + external sheets.
@@ -652,14 +752,23 @@ impl Document {
     /// Returns (loaded, failed). Call before running scripts.
     pub fn load_external_stylesheets(&mut self) -> (usize, usize) {
         enum SheetSource {
-            Inline(String, Option<String>),
-            External(String, Option<String>),
+            // (css, media, nonce)
+            Inline(String, Option<String>, Option<String>),
+            // (url, media, nonce, integrity, element referrer policy)
+            External(
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<ReferrerPolicy>,
+            ),
         }
         fn walk(el: &Element, base: &str, out: &mut Vec<SheetSource>) {
             if el.tag == "style" {
                 out.push(SheetSource::Inline(
                     el.text_content(),
                     el.attr("media").map(|m| m.to_string()),
+                    el.attr("nonce").map(|n| n.to_string()),
                 ));
             } else if el.tag == "link"
                 && el
@@ -672,6 +781,9 @@ impl Document {
                         out.push(SheetSource::External(
                             url,
                             el.attr("media").map(|m| m.to_string()),
+                            el.attr("nonce").map(|n| n.to_string()),
+                            el.attr("integrity").map(|i| i.to_string()),
+                            element_referrer_policy(el),
                         ));
                     }
                 }
@@ -691,6 +803,8 @@ impl Document {
             mut sheet: StyleSheet,
             base: &str,
             source_url: &str,
+            csp: &CspSet,
+            referrer_policy: ReferrerPolicy,
             depth: usize,
             visited: &mut Vec<String>,
             sheets: &mut Vec<StyleSheet>,
@@ -708,8 +822,35 @@ impl Document {
                         continue;
                     }
                     visited.push(url.clone());
-                    match fetch_subresource_from(&url, source_url) {
-                        Ok(fetched) if fetched.body.len() <= 512 * 1024 => {
+                    // @import is a stylesheet load of the
+                    // document: CSP style-src + mixed content
+                    // apply exactly as for <link>.
+                    let url = hsts_upgraded_url(&url);
+                    let url = match csp.check_load(
+                        ResourceKind::StyleElem,
+                        source_url,
+                        &url,
+                        None,
+                    ) {
+                        Ok(url) => url,
+                        Err(_) => {
+                            *failed += 1;
+                            continue;
+                        }
+                    };
+                    match fetch_subresource_with_referrer(
+                        &url,
+                        source_url,
+                        referrer_policy,
+                    ) {
+                        Ok(fetched)
+                            if fetched.body.len() <= 512 * 1024
+                                && nosniff_block(
+                                    &fetched.headers,
+                                    NosniffKind::Style,
+                                )
+                                .is_none() =>
+                        {
                             let mut imported = parse_css(&fetched.body);
                             imported.base_url = Some(fetched.final_url.clone());
                             *loaded += 1;
@@ -717,6 +858,8 @@ impl Document {
                                 imported,
                                 &fetched.final_url.clone(),
                                 source_url,
+                                csp,
+                                referrer_policy,
                                 depth + 1,
                                 visited,
                                 sheets,
@@ -736,7 +879,7 @@ impl Document {
             .iter()
             .any(|s| matches!(s, SheetSource::External(..)));
         let has_imports = sources.iter().any(|s| match s {
-            SheetSource::Inline(css, _) => css.to_ascii_lowercase().contains("@import"),
+            SheetSource::Inline(css, ..) => css.to_ascii_lowercase().contains("@import"),
             SheetSource::External(..) => false,
         });
         if !has_external && !has_imports {
@@ -747,17 +890,28 @@ impl Document {
         let mut visited: Vec<String> = Vec::new();
         for source in sources {
             match source {
-                SheetSource::Inline(css, media) => {
+                SheetSource::Inline(css, media, nonce) => {
+                    if !self.csp.allows_inline(
+                        ResourceKind::StyleElem,
+                        nonce.as_deref(),
+                        &css,
+                    ) {
+                        failed += 1;
+                        continue;
+                    }
                     let mut sheet = parse_css(&css);
                     if let Some(media) = &media {
                         sheet.apply_media(&parse_media_query_list(media));
                     }
                     let base = self.base_url.clone();
                     let source_url = self.source_url.clone();
+                    let csp = self.csp.clone();
                     expand(
                         sheet,
                         &base,
                         &source_url,
+                        &csp,
+                        self.referrer_policy,
                         0,
                         &mut visited,
                         &mut sheets,
@@ -765,13 +919,45 @@ impl Document {
                         &mut failed,
                     );
                 }
-                SheetSource::External(url, media) => {
+                SheetSource::External(url, media, nonce, integrity, element_policy) => {
                     if loaded + failed >= 16 {
                         failed += 1;
                         continue;
                     }
-                    match fetch_subresource_from(&url, &self.source_url.clone()) {
-                        Ok(fetched) if fetched.body.len() <= 512 * 1024 => {
+                    let url = hsts_upgraded_url(&url);
+                    let url = match self.csp.check_load(
+                        ResourceKind::StyleElem,
+                        &self.source_url.clone(),
+                        &url,
+                        nonce.as_deref(),
+                    ) {
+                        Ok(url) => url,
+                        Err(_) => {
+                            failed += 1;
+                            continue;
+                        }
+                    };
+                    let policy = element_policy.unwrap_or(self.referrer_policy);
+                    match fetch_subresource_with_referrer(
+                        &url,
+                        &self.source_url.clone(),
+                        policy,
+                    ) {
+                        Ok(fetched)
+                            if fetched.body.len() <= 512 * 1024
+                                && nosniff_block(
+                                    &fetched.headers,
+                                    NosniffKind::Style,
+                                )
+                                .is_none()
+                                && integrity.as_deref().is_none_or(|i| {
+                                    crate::web_security::verify_integrity(
+                                        i,
+                                        &fetched.bytes,
+                                    )
+                                    .is_ok()
+                                }) =>
+                        {
                             let mut sheet = parse_css(&fetched.body);
                             // Relative @font-face sources resolve
                             // against the sheet URL (final URL
@@ -782,10 +968,13 @@ impl Document {
                             }
                             loaded += 1;
                             let source_url = self.source_url.clone();
+                            let csp = self.csp.clone();
                             expand(
                                 sheet,
                                 &fetched.final_url.clone(),
                                 &source_url,
+                                &csp,
+                                self.referrer_policy,
                                 0,
                                 &mut visited,
                                 &mut sheets,
@@ -819,11 +1008,11 @@ impl Document {
     /// Failures are recorded in `image_errors` and keep the alt
     /// placeholder; nothing is faked. Returns (loaded, failed).
     pub fn load_images(&mut self) -> (usize, usize) {
-        let mut urls: Vec<String> = Vec::new();
+        let mut urls: Vec<(String, Option<ReferrerPolicy>)> = Vec::new();
         collect_image_urls(&self.root, &self.base_url, &mut urls);
-        urls.dedup();
+        urls.dedup_by(|a, b| a.0 == b.0);
         let (mut loaded, mut failed) = (0usize, 0usize);
-        for url in urls {
+        for (url, element_policy) in urls {
             if self.images.contains_key(&url) {
                 loaded += 1;
                 continue;
@@ -834,7 +1023,29 @@ impl Document {
                 failed += 1;
                 continue;
             }
-            match fetch_binary(&url) {
+            // CSP img-src + mixed content (passive http images
+            // on https pages auto-upgrade; the upgraded URL is
+            // fetched, the authored URL stays the map key).
+            let check_url = hsts_upgraded_url(&url);
+            let fetch_url = match self.csp.check_load(
+                ResourceKind::Img,
+                &self.source_url.clone(),
+                &check_url,
+                None,
+            ) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.image_errors.insert(url, e);
+                    failed += 1;
+                    continue;
+                }
+            };
+            let policy = element_policy.unwrap_or(self.referrer_policy);
+            match fetch_binary_with_referrer(
+                &fetch_url,
+                Some(&self.source_url.clone()),
+                policy,
+            ) {
                 Ok((_final, _mime, bytes)) => match render::decode_image(&bytes) {
                     Ok(img) if img.width <= 4096 && img.height <= 4096 => {
                         // Downscale huge decodes so layout/paint stay
@@ -954,7 +1165,24 @@ impl Document {
                     last_error = "only http/https/file/data font sources load".into();
                     continue;
                 }
-                match fetch_binary_from(&url, Some(&self.source_url.clone())) {
+                let url = hsts_upgraded_url(&url);
+                let url = match self.csp.check_load(
+                    ResourceKind::Font,
+                    &self.source_url.clone(),
+                    &url,
+                    None,
+                ) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        last_error = e;
+                        continue;
+                    }
+                };
+                match fetch_binary_with_referrer(
+                    &url,
+                    Some(&self.source_url.clone()),
+                    self.referrer_policy,
+                ) {
                     Ok((final_url, _mime, bytes)) => {
                         if bytes.len() > MAX_WEBFONT_BYTES {
                             last_error = format!(
@@ -1197,6 +1425,34 @@ fn implied_close(tag: &str) -> &'static [&'static str] {
     }
 }
 
+/// Byte index of the `</tag` that closes a raw-text element
+/// starting the search at `from`, ASCII case-insensitive.
+/// Scans bytes directly: lowercasing the rest of the
+/// document per raw-text element (the previous approach)
+/// is quadratic on script-heavy pages.
+fn find_raw_text_close(html: &str, from: usize, tag: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let tag = tag.as_bytes();
+    let mut i = from;
+    while i + 2 + tag.len() <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Element-count cap for one document (hostile-page bound):
+/// a 2 MiB body of `<p>` repeats would otherwise build
+/// ~700k elements for layout/paint/cascade to walk. Past
+/// the cap, tags are dropped and text still flows into the
+/// current parent (labeled subset limit).
+pub const MAX_HTML_ELEMENTS: usize = 250_000;
+
 /// Tokenize + build a DOM. Recovery: unmatched end tags are
 /// ignored, an end tag closes everything opened inside it, EOF
 /// closes the rest. Depth is capped so hostile markup cannot
@@ -1210,6 +1466,7 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         children: Vec::new(),
     }];
     let mut i = 0usize;
+    let mut element_count = 0usize;
     let push_text = |stack: &mut Vec<Element>, raw: &str| {
         if raw.is_empty() {
             return;
@@ -1283,6 +1540,24 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         if tag.is_empty() {
             continue;
         }
+        element_count += 1;
+        if element_count > MAX_HTML_ELEMENTS {
+            // Past the cap tags drop, but raw-text content
+            // (script/style) must still be consumed as raw
+            // text, not reparsed as page content.
+            if RAW_TEXT_TAGS.contains(&tag.as_str()) && !self_closing {
+                let end = find_raw_text_close(html, i, &tag).unwrap_or(bytes.len());
+                i = if end < bytes.len() {
+                    html[end..]
+                        .find('>')
+                        .map(|p| end + p + 1)
+                        .unwrap_or(bytes.len())
+                } else {
+                    end
+                };
+            }
+            continue;
+        }
         for close in implied_close(&tag) {
             if stack.last().map(|el| el.tag.as_str()) == Some(close) {
                 let done = stack.pop().unwrap();
@@ -1303,9 +1578,9 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
             continue;
         }
         if RAW_TEXT_TAGS.contains(&tag.as_str()) {
-            let close = format!("</{tag}");
-            let lower = html[i..].to_ascii_lowercase();
-            let end = lower.find(&close).unwrap_or(bytes.len() - i);
+            let end = find_raw_text_close(html, i, &tag)
+                .map(|at| at - i)
+                .unwrap_or(bytes.len() - i);
             let raw = &html[i..i + end];
             let mut element = element;
             let text = if tag == "title" || tag == "textarea" {
@@ -1337,7 +1612,24 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         let done = stack.pop().unwrap();
         stack.last_mut().unwrap().children.push(Node::Element(done));
     }
-    let root = stack.pop().unwrap();
+    let mut root = stack.pop().unwrap();
+
+    // <meta http-equiv="Content-Security-Policy"> policies.
+    // (Header policies arrive later via apply_csp_headers;
+    // both intersect.) Meta policy applies to the whole
+    // document in this engine -- scripts/styles are not run
+    // incrementally during parsing, so there is no
+    // before-the-meta execution window to preserve.
+    let mut csp = CspSet::default();
+    collect_meta_csp(&root, &mut csp);
+    // <meta name="referrer" content="...">: last recognized
+    // policy in document order wins; a Referrer-Policy
+    // response header overrides it later.
+    let mut referrer_policy = ReferrerPolicy::default();
+    collect_meta_referrer(&root, &mut referrer_policy);
+    if !csp.is_empty() {
+        strip_csp_forbidden_attrs(&mut root, &csp);
+    }
 
     let title = root
         .find_first("title")
@@ -1347,9 +1639,12 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         .find_first("base")
         .and_then(|b| b.attr("href"))
         .and_then(|href| resolve_url(source_url, href))
+        .filter(|candidate| {
+            csp.allows_url(ResourceKind::BaseUri, source_url, candidate, None)
+        })
         .unwrap_or_else(|| source_url.to_string());
     let mut stylesheets = Vec::new();
-    collect_styles(&root, &mut stylesheets);
+    collect_styles_csp(&root, &csp, &mut stylesheets);
     let script_count = root.count_tag("script");
     let image_count = root.count_tag("img");
     let external_css = count_external_css(&root);
@@ -1392,20 +1687,129 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         webfonts: Vec::new(),
         webfont_errors: Vec::new(),
         media_env: MediaEnv::default(),
+        csp,
+        referrer_policy,
+        referrer: String::new(),
+    }
+}
+
+/// Collect `<meta name="referrer">` policies in document
+/// order (last recognized wins).
+fn collect_meta_referrer(el: &Element, policy: &mut ReferrerPolicy) {
+    if el.tag == "meta"
+        && el
+            .attr("name")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("referrer"))
+    {
+        if let Some(content) = el.attr("content") {
+            if let Some(found) = ReferrerPolicy::parse_header(content) {
+                *policy = found;
+            }
+        }
+    }
+    for child in &el.children {
+        if let Node::Element(e) = child {
+            collect_meta_referrer(e, policy);
+        }
+    }
+}
+
+/// Collect `<meta http-equiv="Content-Security-Policy">`
+/// policies in document order (capped by [`CspSet`]).
+fn collect_meta_csp(el: &Element, csp: &mut CspSet) {
+    if el.tag == "meta"
+        && el
+            .attr("http-equiv")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy"))
+    {
+        if let Some(content) = el.attr("content") {
+            csp.add_from_meta(content);
+        }
+    }
+    for child in &el.children {
+        if let Node::Element(e) = child {
+            collect_meta_csp(e, csp);
+        }
+    }
+}
+
+/// Strip inline attributes CSP forbids: `on*` event handlers
+/// (script-src-attr) and `style=` (style-src-attr), unless
+/// the element carries a matching nonce or the content hash
+/// matches (with 'unsafe-hashes'). Also strips
+/// `javascript:` hrefs when inline script is forbidden --
+/// clicking one is inline script execution.
+/// Per-element referrer policy: `rel="noreferrer"` forces
+/// `no-referrer` (it wins over `referrerpolicy`, per HTML),
+/// otherwise a recognized `referrerpolicy` attribute value.
+/// `None` inherits the document policy.
+pub(crate) fn element_referrer_policy(el: &Element) -> Option<ReferrerPolicy> {
+    if el.attr("rel").is_some_and(|rel| {
+        rel.split_ascii_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("noreferrer"))
+    }) {
+        return Some(ReferrerPolicy::NoReferrer);
+    }
+    el.attr("referrerpolicy")
+        .and_then(ReferrerPolicy::parse_token)
+}
+
+pub(crate) fn strip_csp_forbidden_attrs(el: &mut Element, csp: &CspSet) {
+    let nonce = el.attr("nonce").map(|n| n.to_string());
+    el.attrs.retain(|(name, value)| {
+        let lower = name.to_ascii_lowercase();
+        if lower.len() > 2 && lower.starts_with("on") {
+            return csp.allows_inline(
+                ResourceKind::ScriptAttr,
+                nonce.as_deref(),
+                value,
+            );
+        }
+        if lower == "style" {
+            return csp.allows_inline(
+                ResourceKind::StyleAttr,
+                nonce.as_deref(),
+                value,
+            );
+        }
+        if (lower == "href" || lower == "xlink:href")
+            && value
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("javascript:")
+        {
+            return csp.allows_inline(ResourceKind::ScriptAttr, None, "");
+        }
+        true
+    });
+    for child in &mut el.children {
+        if let Node::Element(e) = child {
+            strip_csp_forbidden_attrs(e, csp);
+        }
     }
 }
 
 pub(crate) fn collect_styles(el: &Element, out: &mut Vec<StyleSheet>) {
+    collect_styles_csp(el, &CspSet::default(), out);
+}
+
+/// [`collect_styles`] under CSP: inline `<style>` blocks the
+/// policy forbids (style-src-elem, nonce/hash honored) never
+/// enter the cascade.
+pub(crate) fn collect_styles_csp(el: &Element, csp: &CspSet, out: &mut Vec<StyleSheet>) {
     if el.tag == "style" {
-        let mut sheet = parse_css(&el.text_content());
-        if let Some(media) = el.attr("media") {
-            sheet.apply_media(&parse_media_query_list(media));
+        let css = el.text_content();
+        if csp.allows_inline(ResourceKind::StyleElem, el.attr("nonce"), &css) {
+            let mut sheet = parse_css(&css);
+            if let Some(media) = el.attr("media") {
+                sheet.apply_media(&parse_media_query_list(media));
+            }
+            out.push(sheet);
         }
-        out.push(sheet);
     }
     for child in &el.children {
         if let Node::Element(e) = child {
-            collect_styles(e, out);
+            collect_styles_csp(e, csp, out);
         }
     }
 }
@@ -1456,10 +1860,14 @@ pub fn image_url_for(el: &Element, base: &str) -> Option<String> {
     resolve_url(base, raw)
 }
 
-fn collect_image_urls(el: &Element, base: &str, out: &mut Vec<String>) {
+fn collect_image_urls(
+    el: &Element,
+    base: &str,
+    out: &mut Vec<(String, Option<ReferrerPolicy>)>,
+) {
     if el.tag == "img" {
         if let Some(url) = image_url_for(el, base) {
-            out.push(url);
+            out.push((url, element_referrer_policy(el)));
         }
     }
     if el.tag == "picture" {
@@ -1473,7 +1881,7 @@ fn collect_image_urls(el: &Element, base: &str, out: &mut Vec<String>) {
                         .and_then(pick_srcset)
                         .and_then(|u| resolve_url(base, &u))
                     {
-                        out.push(url);
+                        out.push((url, element_referrer_policy(src)));
                         break;
                     }
                 }
@@ -1487,7 +1895,7 @@ fn collect_image_urls(el: &Element, base: &str, out: &mut Vec<String>) {
             .unwrap_or(false)
     {
         if let Some(url) = image_url_for(el, base) {
-            out.push(url);
+            out.push((url, element_referrer_policy(el)));
         }
     }
     for child in &el.children {
@@ -2086,6 +2494,7 @@ fn media_length_px(value: &str, env: &MediaEnv) -> Option<f32> {
     let mut parser = MediaCalc {
         chars: v.chars().peekable(),
         env,
+        depth: 0,
     };
     let (amount, is_length) = parser.parse_sum()?;
     parser.skip_ws();
@@ -2107,6 +2516,10 @@ fn media_length_px(value: &str, env: &MediaEnv) -> Option<f32> {
 struct MediaCalc<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
     env: &'a MediaEnv,
+    /// Factor nesting (parens, unary signs, calc/min/max/
+    /// clamp calls), capped like the main calc parser so a
+    /// hostile media query cannot overflow the stack.
+    depth: usize,
 }
 
 impl MediaCalc<'_> {
@@ -2174,6 +2587,17 @@ impl MediaCalc<'_> {
     }
 
     fn parse_factor(&mut self) -> Option<(f32, bool)> {
+        self.depth += 1;
+        if self.depth > 32 {
+            self.depth -= 1;
+            return None;
+        }
+        let value = self.parse_factor_inner();
+        self.depth -= 1;
+        value
+    }
+
+    fn parse_factor_inner(&mut self) -> Option<(f32, bool)> {
         self.skip_ws();
         match self.chars.peek()? {
             '(' => {
@@ -2566,6 +2990,11 @@ const MEDIA_INVALID: (&str, &str) = ("__invalid__", "");
 /// never-match instead of exploding combinatorially.
 const MEDIA_MAX_ALTERNATIVES: usize = 64;
 const MEDIA_MAX_LEAVES: usize = 512;
+/// Condition nesting cap (`not not not ...`, `((((...))))`):
+/// the condition parser recurses per level, so a hostile
+/// stylesheet could overflow the stack; past the cap the
+/// condition degrades to never-match like the DNF caps.
+const MEDIA_MAX_DEPTH: usize = 32;
 
 fn media_dnf_capped(alternatives: Vec<MediaAlternative>) -> Vec<MediaAlternative> {
     let leaves: usize = alternatives.iter().map(|a| a.len()).sum();
@@ -2662,33 +3091,37 @@ fn media_tokenize(text: &str) -> Vec<MediaToken> {
 /// than `or`; the spec forbids mixing them unparenthesized,
 /// this parser accepts it with that precedence rather than
 /// dropping a rule a site clearly meant).
-fn media_parse_condition(tokens: &[MediaToken]) -> Vec<MediaAlternative> {
-    fn parse_or(tokens: &[MediaToken], pos: &mut usize) -> Vec<MediaAlternative> {
-        let mut alternatives = parse_and(tokens, pos);
+fn media_parse_condition(tokens: &[MediaToken], depth: usize) -> Vec<MediaAlternative> {
+    fn parse_or(tokens: &[MediaToken], pos: &mut usize, depth: usize) -> Vec<MediaAlternative> {
+        let mut alternatives = parse_and(tokens, pos, depth);
         while matches!(tokens.get(*pos), Some(MediaToken::Word(w)) if w == "or") {
             *pos += 1;
-            alternatives.extend(parse_and(tokens, pos));
+            alternatives.extend(parse_and(tokens, pos, depth));
             alternatives = media_dnf_capped(alternatives);
         }
         alternatives
     }
-    fn parse_and(tokens: &[MediaToken], pos: &mut usize) -> Vec<MediaAlternative> {
-        let mut alternatives = parse_unary(tokens, pos);
+    fn parse_and(tokens: &[MediaToken], pos: &mut usize, depth: usize) -> Vec<MediaAlternative> {
+        let mut alternatives = parse_unary(tokens, pos, depth);
         while matches!(tokens.get(*pos), Some(MediaToken::Word(w)) if w == "and") {
             *pos += 1;
-            alternatives = media_dnf_and(alternatives, parse_unary(tokens, pos));
+            alternatives = media_dnf_and(alternatives, parse_unary(tokens, pos, depth));
         }
         alternatives
     }
-    fn parse_unary(tokens: &[MediaToken], pos: &mut usize) -> Vec<MediaAlternative> {
+    fn parse_unary(tokens: &[MediaToken], pos: &mut usize, depth: usize) -> Vec<MediaAlternative> {
+        if depth > MEDIA_MAX_DEPTH {
+            *pos = tokens.len();
+            return vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]];
+        }
         match tokens.get(*pos) {
             Some(MediaToken::Word(w)) if w == "not" => {
                 *pos += 1;
-                media_dnf_not(parse_unary(tokens, pos))
+                media_dnf_not(parse_unary(tokens, pos, depth + 1))
             }
             Some(MediaToken::Group(inner)) => {
                 *pos += 1;
-                media_parse_group(inner)
+                media_parse_group(inner, depth + 1)
             }
             _ => {
                 // Stray word / missing operand: never matches,
@@ -2701,7 +3134,7 @@ fn media_parse_condition(tokens: &[MediaToken]) -> Vec<MediaAlternative> {
         }
     }
     let mut pos = 0;
-    let alternatives = parse_or(tokens, &mut pos);
+    let alternatives = parse_or(tokens, &mut pos, depth);
     if pos != tokens.len() {
         // Trailing junk the grammar did not consume.
         return vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]];
@@ -2713,7 +3146,7 @@ fn media_parse_condition(tokens: &[MediaToken]) -> Vec<MediaAlternative> {
 /// (`(min-width: 600px)`, `(hover)`, `(400px <= width)`) or a
 /// nested condition (`((hover) or (pointer: coarse))`,
 /// `(not (color))`).
-fn media_parse_group(inner: &str) -> Vec<MediaAlternative> {
+fn media_parse_group(inner: &str, depth: usize) -> Vec<MediaAlternative> {
     let inner = inner.trim();
     if inner.is_empty() {
         return vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]];
@@ -2738,7 +3171,7 @@ fn media_parse_group(inner: &str) -> Vec<MediaAlternative> {
         // Boolean-context feature: `(hover)`, `(width)`.
         return vec![vec![(inner.to_string(), String::new())]];
     }
-    media_parse_condition(&media_tokenize(inner))
+    media_parse_condition(&media_tokenize(inner), depth)
 }
 
 /// Range leaves for `(width >= 600px)`, `(600px < width)`,
@@ -2912,7 +3345,7 @@ pub fn parse_media_query_list(text: &str) -> MediaQueryList {
             pos += 1;
         }
         let alternatives = if pos < tokens.len() {
-            media_parse_condition(&tokens[pos..])
+            media_parse_condition(&tokens[pos..], 0)
         } else {
             vec![Vec::new()]
         };
@@ -3025,6 +3458,17 @@ impl StyleRule {
     }
 }
 
+/// Stylesheet size caps (hostile-page bounds): cascade cost
+/// is rules x elements, and each selector in a list clones
+/// the declaration block, so an uncapped sheet from a 2 MiB
+/// body could hold ~100k rules. Past the caps, later rules
+/// are dropped (labeled subset limit).
+pub const MAX_CSS_RULES: usize = 32_768;
+pub const MAX_FONT_FACES: usize = 256;
+pub const MAX_CSS_IMPORTS: usize = 256;
+/// Declaration-block cap, same reasoning (inline styles too).
+pub const MAX_DECLARATIONS: usize = 4_096;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StyleSheet {
     pub rules: Vec<StyleRule>,
@@ -3114,6 +3558,9 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
     }
     let mut rest = css;
     loop {
+        if sheet.rules.len() >= MAX_CSS_RULES {
+            return;
+        }
         rest = rest.trim_start();
         if rest.is_empty() {
             return;
@@ -3147,8 +3594,10 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
         let Some((idx, kind)) = end else { return };
         let prelude = rest[..idx].trim();
         if kind == ';' {
-            if let Some(import) = parse_import(prelude) {
-                sheet.imports.push(import);
+            if sheet.imports.len() < MAX_CSS_IMPORTS {
+                if let Some(import) = parse_import(prelude) {
+                    sheet.imports.push(import);
+                }
             }
             rest = &rest[idx + 1..];
             continue;
@@ -3185,10 +3634,12 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
 
         let lower = prelude.to_ascii_lowercase();
         if lower == "@font-face" {
-            if let Some(face) =
-                crate::webfonts::font_face_from_declarations(&parse_declarations(body))
-            {
-                sheet.font_faces.push(face);
+            if sheet.font_faces.len() < MAX_FONT_FACES {
+                if let Some(face) =
+                    crate::webfonts::font_face_from_declarations(&parse_declarations(body))
+                {
+                    sheet.font_faces.push(face);
+                }
             }
         } else if let Some(query) = lower.strip_prefix("@media") {
             let inner = parse_media_query_list(query.trim());
@@ -3251,6 +3702,9 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
                 continue;
             }
             for one in split_top_level(prelude, ',') {
+                if sheet.rules.len() >= MAX_CSS_RULES {
+                    break;
+                }
                 if let Some(selector) = parse_selector(one.trim()) {
                     sheet.rules.push(StyleRule {
                         selector,
@@ -3499,47 +3953,122 @@ fn balanced_css_value(value: &str) -> bool {
     depth == 0 && quote.is_none()
 }
 
-fn supports_condition(cond: &str) -> bool {
-    let cond = cond.trim();
-    if let Some(inner) = cond.strip_prefix("not ") {
-        return !supports_condition(inner.trim());
+/// Split `cond` on a top-level (paren depth 0) word
+/// operator (`" or "` / `" and "`), iteratively so long
+/// operator chains do not recurse.
+fn split_supports_word<'a>(cond: &'a str, word: &str) -> Vec<&'a str> {
+    let bytes = cond.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + word.len() <= cond.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && cond[i..].starts_with(word) {
+            parts.push(&cond[start..i]);
+            i += word.len();
+            start = i;
+            continue;
+        }
+        i += 1;
     }
-    // Top-level `or` / `and` (word-boundary, depth 0).
-    for (word, is_or) in [(" or ", true), (" and ", false)] {
-        let mut depth = 0i32;
-        let bytes = cond.as_bytes();
-        let mut i = 0;
-        while i + word.len() <= cond.len() {
-            match bytes[i] {
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                _ => {}
+    parts.push(&cond[start..]);
+    parts
+}
+
+/// True when `cond` is one fully parenthesized group:
+/// the opening paren's match is the final character.
+fn supports_fully_parenthesized(cond: &str) -> bool {
+    if !(cond.starts_with('(') && cond.ends_with(')')) {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (i, b) in cond.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i == cond.len() - 1;
+                }
             }
-            if depth == 0 && cond[i..].starts_with(word) {
-                let left = supports_condition(&cond[..i]);
-                let right = supports_condition(&cond[i + word.len()..]);
-                return if is_or { left || right } else { left && right };
-            }
-            i += 1;
+            _ => {}
         }
     }
-    if let Some(inner) = cond
-        .strip_prefix("selector(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return parse_selector(inner.trim()).is_some();
+    false
+}
+
+fn supports_condition(cond: &str) -> bool {
+    supports_condition_depth(cond, 0)
+}
+
+/// `@supports` evaluation with hostile-input bounds:
+/// `not` chains and `and`/`or` chains are iterative, and
+/// parenthesized-group nesting past 32 levels degrades to
+/// false (never-match) instead of recursing to the
+/// stylesheet size cap and overflowing the stack. The
+/// same bound covers `CSS.supports()`, which shares this
+/// evaluator.
+fn supports_condition_depth(cond: &str, mut depth: usize) -> bool {
+    let mut cond = cond.trim();
+    let mut negated = false;
+    loop {
+        // `not` parity, iteratively (`not not not ...`).
+        while let Some(inner) = cond.strip_prefix("not ") {
+            negated = !negated;
+            cond = inner.trim();
+        }
+        // Top-level `or` / `and` (`and` binds tighter, as
+        // before): split iteratively, evaluate each operand
+        // one level down.
+        let ors = split_supports_word(cond, " or ");
+        if ors.len() > 1 {
+            return negated
+                ^ ors
+                    .iter()
+                    .any(|part| supports_condition_depth(part, depth + 1));
+        }
+        let ands = split_supports_word(cond, " and ");
+        if ands.len() > 1 {
+            return negated
+                ^ ands
+                    .iter()
+                    .all(|part| supports_condition_depth(part, depth + 1));
+        }
+        if let Some(inner) = cond
+            .strip_prefix("selector(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return negated ^ parse_selector(inner.trim()).is_some();
+        }
+        if supports_fully_parenthesized(cond) {
+            // Fully parenthesized sub-condition, e.g.
+            // ((display: flex)) or ((a) and (b)). A value
+            // containing parens, e.g. (transform:
+            // rotate(1deg)), is not fully parenthesized
+            // around a condition and falls through to the
+            // property test below once unwrapped.
+            let inner = cond[1..cond.len() - 1].trim();
+            if inner.starts_with('(') || inner.starts_with("not ") {
+                depth += 1;
+                if depth > 32 {
+                    return false;
+                }
+                cond = inner;
+                continue;
+            }
+            return negated ^ supports_property_test(inner);
+        }
+        return negated ^ supports_property_test(cond);
     }
-    let inner = cond
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(cond)
-        .trim();
-    if inner.starts_with('(') && inner.ends_with(')') {
-        // Fully parenthesized sub-condition: ((display: flex)).
-        // A value containing parens, e.g. (transform: rotate(1deg)),
-        // falls through to the property test below.
-        return supports_condition(inner);
-    }
+}
+
+/// The `(property: value)` / `(property)` leaf test.
+fn supports_property_test(inner: &str) -> bool {
     let property = inner
         .split(':')
         .next()
@@ -3559,6 +4088,12 @@ fn supports_condition(cond: &str) -> bool {
 /// so hostile stylesheets cannot overflow the parser/matcher
 /// stack. Past the cap the selector is dropped, never guessed.
 const MAX_SELECTOR_DEPTH: usize = 32;
+/// Compound-selector (combinator chain) cap: matching
+/// recurses once per compound with descendant backtracking,
+/// so `div div div ...` to the stylesheet size cap would
+/// overflow the stack and worse. Past the cap the selector
+/// is invalid (rule dropped), like a parse error.
+const MAX_SELECTOR_PARTS: usize = 64;
 
 pub(crate) fn parse_selector(text: &str) -> Option<Selector> {
     parse_selector_inner(text, false, 0)
@@ -3649,6 +4184,14 @@ fn parse_selector_inner(text: &str, in_has: bool, depth: usize) -> Option<Select
     flush(&mut current, &mut toks);
     if matches!(toks.last(), Some(Tok::Combinator(Combinator::Descendant))) {
         toks.pop();
+    }
+    if toks
+        .iter()
+        .filter(|tok| matches!(tok, Tok::Compound(_)))
+        .count()
+        > MAX_SELECTOR_PARTS
+    {
+        return None;
     }
     // Validate alternation compound (combinator compound)*.
     let mut parts = Vec::new();
@@ -4145,6 +4688,7 @@ pub fn parse_declarations_full(text: &str) -> Vec<Declaration> {
                 })
             }
         })
+        .take(MAX_DECLARATIONS)
         .collect()
 }
 
@@ -8208,6 +8752,9 @@ pub enum ControlKind {
     Button {
         submit: bool,
         reset: bool,
+        /// `<input type=image>`: a submit button that reports
+        /// click coordinates (see forms::ControlKind::Image).
+        image: bool,
     },
     File {
         /// `accept` attribute, verbatim (picker filter).
@@ -8865,6 +9412,9 @@ pub struct LinkHit {
     /// `download` attribute value when present (empty string =
     /// attribute present with no suggested name).
     pub download: Option<String>,
+    /// Per-anchor referrer policy (`rel="noreferrer"` /
+    /// `referrerpolicy`); `None` inherits the document's.
+    pub referrer_policy: Option<ReferrerPolicy>,
     /// Child-index path of the anchor element in the DOM
     /// (JS event dispatch target).
     pub path: Vec<usize>,
@@ -8876,6 +9426,7 @@ pub struct LinkHit {
 struct LinkInfo {
     url: String,
     download: Option<String>,
+    referrer_policy: Option<ReferrerPolicy>,
     path: Vec<usize>,
 }
 
@@ -8927,6 +9478,11 @@ pub struct Layout {
     /// zoomed y offset, first in document order wins. The shell
     /// scrolls here for `#fragment` navigation.
     pub anchors: Vec<(String, f32)>,
+    /// Border-box top (zoomed document px) by child-index DOM
+    /// path, for `scrollIntoView` on elements without an id.
+    /// Block boxes and inline-flow elements are recorded;
+    /// first layout of a path wins.
+    pub element_offsets: Vec<(Vec<usize>, f32)>,
 }
 
 impl Layout {
@@ -8986,6 +9542,14 @@ impl Layout {
     }
     /// Zoomed y offset for a `#fragment` target (the fragment
     /// may be percent-encoded), if the page has that anchor.
+    /// Zoomed y offset of the element at a child-index DOM
+    /// path (`scrollIntoView` target), if it was laid out.
+    pub fn element_y(&self, path: &[usize]) -> Option<f32> {
+        self.element_offsets
+            .iter()
+            .find(|(p, _)| p.as_slice() == path)
+            .map(|(_, y)| *y)
+    }
     pub fn anchor_y(&self, fragment: &str) -> Option<f32> {
         let decoded = String::from_utf8_lossy(&percent_decode_bytes(fragment)).into_owned();
         self.anchors
@@ -9157,6 +9721,9 @@ struct Ctx<'a> {
     viewport_h: f32,
     /// Fragment anchors (unzoomed y), first occurrence wins.
     anchors: Vec<(String, f32)>,
+    /// Element border-box tops by DOM path (unzoomed y).
+    element_offsets: Vec<(Vec<usize>, f32)>,
+    element_offsets_seen: std::collections::HashSet<Vec<usize>>,
     /// Used-overflow overrides by element pointer: the
     /// element whose overflow propagated to the viewport
     /// computes to `visible` itself, whatever the cascade
@@ -9545,6 +10112,8 @@ fn layout_document_inner(
         viewport_w: width,
         viewport_h: height_vp,
         anchors: Vec::new(),
+        element_offsets: Vec::new(),
+        element_offsets_seen: std::collections::HashSet::new(),
         overflow_override: HashMap::new(),
         anim,
         last_block_box: (0.0, 0.0),
@@ -9783,6 +10352,11 @@ fn layout_document_inner(
             .into_iter()
             .map(|(name, y)| (name, y * zoom))
             .collect(),
+        element_offsets: ctx
+            .element_offsets
+            .into_iter()
+            .map(|(path, y)| (path, y * zoom))
+            .collect(),
     }
 }
 
@@ -9810,6 +10384,18 @@ impl Ctx<'_> {
     /// Record a fragment target (`id`, or `<a name>`) at an
     /// unzoomed y. First in document order wins, as in browsers.
     fn record_anchor(&mut self, el: &Element, y: f32) {
+        // Every laid-out box also records its top by DOM path
+        // for scrollIntoView (first layout wins; relayouts of
+        // the same element keep the first, in-flow position).
+        if let Some(path) = self
+            .element_paths
+            .get(&(el as *const Element as usize))
+            .cloned()
+        {
+            if self.element_offsets_seen.insert(path.clone()) {
+                self.element_offsets.push((path, y.max(0.0)));
+            }
+        }
         let name = el.attr("id").filter(|id| !id.is_empty()).or_else(|| {
             if el.tag == "a" {
                 el.attr("name").filter(|n| !n.is_empty())
@@ -10275,6 +10861,7 @@ impl Ctx<'_> {
         // slice, so they escape the clip, as in CSS.
         let clip_start = self.marks();
         let anchors_start = self.anchors.len();
+        let offsets_start = self.element_offsets.len();
         // Positioned boxes are containing blocks for abspos
         // descendants (padding box); layout/paint containment
         // boxes are containing blocks for abspos *and* fixed
@@ -10470,6 +11057,9 @@ impl Ctx<'_> {
                 );
                 for (_, anchor_y) in &mut self.anchors[anchors_start..] {
                     *anchor_y = (*anchor_y - scroll_y / self.zoom).max(0.0);
+                }
+                for (_, offset_y) in &mut self.element_offsets[offsets_start..] {
+                    *offset_y = (*offset_y - scroll_y / self.zoom).max(0.0);
                 }
             }
             pending_scroll_box = Some(ScrollBox {
@@ -12459,6 +13049,7 @@ impl Ctx<'_> {
                     ControlKind::Button {
                         submit: input_type == "submit",
                         reset: input_type == "reset",
+                        image: false,
                     },
                     label.clone(),
                     el.attr("value").unwrap_or("").to_string(),
@@ -12560,6 +13151,7 @@ impl Ctx<'_> {
                             ControlKind::Button {
                                 submit: input_type == "submit" || input_type == "image",
                                 reset: input_type == "reset",
+                                image: input_type == "image",
                             },
                             label.clone(),
                             el.attr("value").unwrap_or("").to_string(),
@@ -12940,6 +13532,7 @@ impl Ctx<'_> {
                             own_link = LinkInfo {
                                 url,
                                 download: el.attr("download").map(|v| v.to_string()),
+                                referrer_policy: element_referrer_policy(el),
                                 path: self
                                     .element_paths
                                     .get(&(el as *const Element as usize))
@@ -13140,6 +13733,7 @@ impl Ctx<'_> {
                         h: line_h * self.zoom,
                         url: link.url.clone(),
                         download: link.download.clone(),
+                        referrer_policy: link.referrer_policy,
                         path: link.path.clone(),
                         z: self.z_key(2),
                     });
@@ -13646,7 +14240,36 @@ pub fn clear_cookies() -> usize {
     let mut state = lock_net();
     let n = state.cookies.clear();
     state.save_cookies();
+    // HSTS pins are site data too (and a known tracking
+    // vector when kept after cookies are cleared), so
+    // clearing cookies/site data drops them as in browsers.
+    if state.hsts.clear() > 0 {
+        state.save_hsts();
+    }
     n
+}
+
+/// Number of hosts currently pinned by HSTS (privacy UI /
+/// agent reporting; hosts themselves are not exposed).
+pub fn hsts_pinned_count() -> usize {
+    lock_net().hsts.len()
+}
+
+/// Rewrite `url` to https when its host is HSTS-pinned.
+/// `url` rewritten to https when its host is HSTS-pinned,
+/// else unchanged. Load sites call this before CSP/mixed-
+/// content checks so a pinned http subresource on an https
+/// page is upgraded (browser behavior) instead of blocked
+/// as mixed content, and CSP source matching sees the URL
+/// that will actually be fetched.
+pub fn hsts_upgraded_url(url: &str) -> String {
+    hsts_upgrade(url).unwrap_or_else(|| url.to_string())
+}
+
+fn hsts_upgrade(url: &str) -> Option<String> {
+    lock_net()
+        .hsts
+        .upgrade_url(url, crate::netstate::now_unix())
 }
 
 pub fn clear_cache() -> u64 {
@@ -13687,6 +14310,15 @@ struct RequestContext {
     /// never intercepted (a worker must not intercept its own
     /// update).
     bypass_service_worker: bool,
+    /// Referrer policy of the issuing document (element
+    /// policy already folded in by the caller where the
+    /// loader captures it).
+    referrer_policy: ReferrerPolicy,
+    /// Navigation initiator URL for the Referer header
+    /// (link click / form / script navigation). Distinct
+    /// from `client_url`, which is service-worker control
+    /// context and stays None for navigations.
+    referrer_url: Option<String>,
 }
 
 impl RequestContext {
@@ -13697,9 +14329,17 @@ impl RequestContext {
             require_public: false,
             client_url: None,
             bypass_service_worker: false,
+            referrer_policy: ReferrerPolicy::default(),
+            referrer_url: None,
         }
     }
     fn subresource(top_level_url: Option<&str>) -> Self {
+        Self::subresource_with_policy(top_level_url, ReferrerPolicy::default())
+    }
+    fn subresource_with_policy(
+        top_level_url: Option<&str>,
+        referrer_policy: ReferrerPolicy,
+    ) -> Self {
         RequestContext {
             top_level_host: top_level_url
                 .and_then(|u| parse_absolute(u))
@@ -13708,6 +14348,8 @@ impl RequestContext {
             require_public: false,
             client_url: top_level_url.map(|u| u.to_string()),
             bypass_service_worker: false,
+            referrer_policy,
+            referrer_url: top_level_url.map(|u| u.to_string()),
         }
     }
 }
@@ -13757,6 +14399,18 @@ pub enum RedirectMode {
     Error,
 }
 
+/// Fetch credentials mode (`fetch()` init `credentials`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CredentialsMode {
+    /// Cookies only same-origin (the fetch default).
+    #[default]
+    SameOrigin,
+    /// Cookies even cross-origin (CORS credentialed mode).
+    Include,
+    /// Never send or store cookies.
+    Omit,
+}
+
 /// One HTTP request to send (form submissions and JS `fetch()`
 /// carry a body and custom headers).
 #[derive(Clone, Debug)]
@@ -13770,6 +14424,19 @@ pub struct HttpRequest {
     /// time; values with CR/LF are dropped whole.
     pub headers: Vec<(String, String)>,
     pub redirect: RedirectMode,
+    /// Serialized origin to send as `Origin:` (CORS requests
+    /// and POSTs). Set by the engine/JS layer, never by page
+    /// script -- `Origin` stays a forbidden custom header.
+    pub origin: Option<String>,
+    pub credentials: CredentialsMode,
+    /// Explicit referrer URL (fetch() `referrer` init, form
+    /// document). `None` falls back to the request context's
+    /// client/initiator URL. An empty string suppresses the
+    /// header entirely (fetch() `referrer: ""`).
+    pub referrer_url: Option<String>,
+    /// Explicit referrer policy (fetch() `referrerPolicy`
+    /// init, form document). `None` uses the context's.
+    pub referrer_policy: Option<ReferrerPolicy>,
 }
 
 impl HttpRequest {
@@ -13780,6 +14447,10 @@ impl HttpRequest {
             body: Vec::new(),
             headers: Vec::new(),
             redirect: RedirectMode::Follow,
+            origin: None,
+            credentials: CredentialsMode::SameOrigin,
+            referrer_url: None,
+            referrer_policy: None,
         }
     }
     pub fn post(content_type: &str, body: Vec<u8>) -> Self {
@@ -13789,6 +14460,10 @@ impl HttpRequest {
             body,
             headers: Vec::new(),
             redirect: RedirectMode::Follow,
+            origin: None,
+            credentials: CredentialsMode::SameOrigin,
+            referrer_url: None,
+            referrer_policy: None,
         }
     }
     fn is_get(&self) -> bool {
@@ -13861,12 +14536,26 @@ pub fn fetch_download(url: &str) -> FetchResult<Fetched> {
 /// click): SameSite=Strict cookies are withheld cross-site,
 /// Lax cookies are sent on the GET, as in real browsers.
 pub fn fetch_from(url: &str, initiator_url: &str) -> FetchResult<Fetched> {
+    fetch_from_with_policy(url, initiator_url, ReferrerPolicy::default())
+}
+
+/// [`fetch_from`] with the initiating document's (or the
+/// clicked element's) referrer policy, so a page that set
+/// `Referrer-Policy: no-referrer` or a `rel="noreferrer"`
+/// link does not leak its URL on navigation.
+pub fn fetch_from_with_policy(
+    url: &str,
+    initiator_url: &str,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<Fetched> {
     let ctx = RequestContext {
         top_level_host: parse_absolute(initiator_url).map(|u| u.host),
         top_level_navigation: true,
         require_public: false,
         client_url: None,
         bypass_service_worker: false,
+        referrer_policy,
+        referrer_url: Some(initiator_url.to_string()),
     };
     fetch_kind(url, FetchKind::Document, &HttpRequest::get(), &ctx)
 }
@@ -13897,11 +14586,21 @@ pub fn fetch_subresource(url: &str) -> FetchResult<Fetched> {
 /// Subresource fetch that knows its top-level document, so
 /// third-party cookie rules can apply.
 pub fn fetch_subresource_from(url: &str, top_level_url: &str) -> FetchResult<Fetched> {
+    fetch_subresource_with_referrer(url, top_level_url, ReferrerPolicy::default())
+}
+
+/// [`fetch_subresource_from`] with the issuing document's
+/// (or element's) referrer policy.
+pub fn fetch_subresource_with_referrer(
+    url: &str,
+    top_level_url: &str,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<Fetched> {
     fetch_kind(
         url,
         FetchKind::Subresource,
         &HttpRequest::get(),
-        &RequestContext::subresource(Some(top_level_url)),
+        &RequestContext::subresource_with_policy(Some(top_level_url), referrer_policy),
     )
 }
 
@@ -13943,11 +14642,21 @@ pub fn fetch_binary_from(
     url: &str,
     top_level_url: Option<&str>,
 ) -> FetchResult<(String, String, Vec<u8>)> {
+    fetch_binary_with_referrer(url, top_level_url, ReferrerPolicy::default())
+}
+
+/// [`fetch_binary_from`] with the issuing document's (or
+/// element's) referrer policy.
+pub fn fetch_binary_with_referrer(
+    url: &str,
+    top_level_url: Option<&str>,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<(String, String, Vec<u8>)> {
     let fetched = fetch_kind(
         url,
         FetchKind::Binary,
         &HttpRequest::get(),
-        &RequestContext::subresource(top_level_url),
+        &RequestContext::subresource_with_policy(top_level_url, referrer_policy),
     )?;
     Ok((fetched.final_url, fetched.content_type, fetched.bytes))
 }
@@ -13969,6 +14678,19 @@ fn fetch_kind(
         }
         return fetch_data(url, kind);
     }
+    // HSTS: a pinned host's http URL is rewritten to https
+    // before anything else (mixed-content check, service
+    // worker interception, network), so no cleartext request
+    // for a known-https host ever leaves. Redirect hops are
+    // rewritten again in fetch_http_via_ctx.
+    let upgraded;
+    let url = match hsts_upgrade(url) {
+        Some(u) => {
+            upgraded = u;
+            upgraded.as_str()
+        }
+        None => url,
+    };
     let parsed = parse_absolute(url)
         .ok_or_else(|| FetchError::Unsupported(format!("not a valid URL: {url}")))?;
     // A public page must not read local files or private
@@ -13991,6 +14713,27 @@ fn fetch_kind(
                     "subresource load of non-public host {} from a public page was refused",
                     parsed.host
                 )));
+            }
+        }
+    }
+    // Mixed-content backstop: an https document's
+    // subresource/fetch/worker loads may not go to http
+    // (loopback exempt). Passive images and
+    // upgrade-insecure-requests loads are rewritten to https
+    // by the document-level check before reaching here, so
+    // anything still http at this choke point is active
+    // mixed content. Top-level navigation is exempt.
+    if !ctx.top_level_navigation && parsed.scheme == "http" {
+        if let Some(client) = &ctx.client_url {
+            if let Some(client_parsed) = parse_absolute(client) {
+                if client_parsed.scheme == "https"
+                    && !crate::url::is_local_host(&parsed.host)
+                {
+                    return Err(FetchError::Unsupported(format!(
+                        "mixed content blocked: https page may not load http subresource {}",
+                        parsed.display()
+                    )));
+                }
             }
         }
     }
@@ -14720,6 +15463,18 @@ fn fetch_http_via_ctx(
     if redirects > MAX_REDIRECTS {
         return Err(FetchError::Unsupported("too many redirects".into()));
     }
+    // HSTS rewrite per hop: a redirect to http on a pinned
+    // host is upgraded before the request is built (the
+    // first hop was already rewritten in fetch_kind; this
+    // covers redirect targets, which recurse directly here).
+    let upgraded;
+    let url = match hsts_upgrade(url) {
+        Some(u) => {
+            upgraded = u;
+            upgraded.as_str()
+        }
+        None => url,
+    };
     let parsed = parse_absolute(url)
         .ok_or_else(|| FetchError::Unsupported(format!("not a valid URL: {url}")))?;
     let secure = parsed.scheme == "https";
@@ -14763,6 +15518,15 @@ fn fetch_http_via_ctx(
         let lookup = lock_net().cache.lookup(url, now);
         match lookup {
             crate::netstate::CacheLookup::Fresh(entry) => {
+                // A cached https response's STS header still
+                // counts (browsers process it from cache);
+                // observe_response itself refuses non-https.
+                {
+                    let mut state = lock_net();
+                    if state.hsts.observe_response(url, &entry.headers, now) {
+                        state.save_hsts();
+                    }
+                }
                 return fetched_from_parts(
                     url,
                     entry.status,
@@ -14806,7 +15570,21 @@ fn fetch_http_via_ctx(
         FetchKind::Binary => "image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,font/woff,font/woff2,font/ttf,font/otf,application/octet-stream;q=0.5,*/*;q=0.1",
         FetchKind::FetchApi => "*/*",
     };
-    let cookie_header = {
+    // Credentials mode: `omit` never sends cookies;
+    // `same-origin` withholds them cross-origin (compared
+    // against the client document, when known). Form posts
+    // and navigations use the default and keep jar rules.
+    let send_cookies = match request.credentials {
+        CredentialsMode::Omit => false,
+        CredentialsMode::Include => true,
+        CredentialsMode::SameOrigin => match &ctx.client_url {
+            Some(client) => !crate::web_security::is_cross_origin(client, url),
+            None => true,
+        },
+    };
+    let cookie_header = if !send_cookies {
+        None
+    } else {
         let state = lock_net();
         let cookie_ctx = state.context(
             ctx.top_level_host.clone(),
@@ -14825,6 +15603,35 @@ fn fetch_http_via_ctx(
         head.push_str(&format!("Accept: {accept}\r\n"));
     }
     head.push_str("Accept-Encoding: gzip, deflate\r\nAccept-Language: en\r\n");
+    if let Some(origin) = &request.origin {
+        // Origin values are engine-serialized; still refuse
+        // anything that could split the request head.
+        if !origin.contains(['\r', '\n', '\0', ' ']) {
+            head.push_str(&format!("Origin: {origin}\r\n"));
+        }
+    }
+    // Referer: explicit request referrer (fetch() init /
+    // form document) wins, else the context's client or
+    // navigation initiator. An explicit empty referrer
+    // suppresses the header. Policy is re-evaluated against
+    // this hop's URL, so a redirect that downgrades or
+    // crosses origins trims/strips exactly as a fresh
+    // request would. `Referer` stays a forbidden custom
+    // header, so page script cannot forge it.
+    let referrer_source = match &request.referrer_url {
+        Some(explicit) if explicit.is_empty() => None,
+        Some(explicit) => Some(explicit.as_str()),
+        None => ctx
+            .referrer_url
+            .as_deref()
+            .or(ctx.client_url.as_deref()),
+    };
+    if let Some(source) = referrer_source {
+        let policy = request.referrer_policy.unwrap_or(ctx.referrer_policy);
+        if let Some(value) = referrer_header(policy, source, url) {
+            head.push_str(&format!("Referer: {value}\r\n"));
+        }
+    }
     for (name, value) in &custom {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -14878,9 +15685,20 @@ fn fetch_http_via_ctx(
     };
     let response = parse_http_response(&raw)?;
 
+    // HSTS is observed from every https response, redirects
+    // included, before status handling (a login redirect
+    // that pins the host counts). observe_response refuses
+    // http responses, so a cleartext hop cannot pin/unpin.
+    {
+        let mut state = lock_net();
+        if state.hsts.observe_response(url, &response.headers, now) {
+            state.save_hsts();
+        }
+    }
+
     // Cookies are stored from every response, redirects included,
     // before any status handling (a login 302 sets the session).
-    {
+    if send_cookies {
         let mut state = lock_net();
         let cookie_ctx = state.context(
             ctx.top_level_host.clone(),
@@ -14933,6 +15751,10 @@ fn fetch_http_via_ctx(
         if let Some(location) = response.header("location") {
             let next = resolve_url(url, location)
                 .ok_or_else(|| FetchError::Unsupported("bad redirect location".into()))?;
+            // HSTS rewrite before downgrade/private refusal:
+            // a redirect to http on a pinned host goes to
+            // https, it is not a downgrade to refuse.
+            let next = hsts_upgraded_url(&next);
             if is_blocked_link(&next) {
                 return Err(FetchError::Unsupported(
                     "redirect to a blocked scheme was refused".into(),
@@ -14963,6 +15785,10 @@ fn fetch_http_via_ctx(
                 let mut get = HttpRequest::get();
                 get.headers = request.headers.clone();
                 get.redirect = request.redirect;
+                get.origin = request.origin.clone();
+                get.credentials = request.credentials;
+                get.referrer_url = request.referrer_url.clone();
+                get.referrer_policy = request.referrer_policy;
                 get
             } else {
                 request.clone()
@@ -15552,6 +16378,192 @@ mod tests {
         );
         assert!(redirect_refusal("https://example.com/a", "https://cdn.example.com/b").is_none());
         assert!(redirect_refusal("http://example.com/a", "https://example.com/b").is_none());
+    }
+
+    #[test]
+    fn referer_header_sent_per_policy_and_suppressed_when_typed() {
+        // Capture three requests: same-origin navigation
+        // (full URL), no-referrer navigation (none), typed
+        // navigation (none). Cross-origin origin-only is
+        // covered by transport_security unit tests plus the
+        // fetch() integration test in js.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let Some(mut stream) = accept_timeout(&listener) else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let body = "<h1>ok</h1>";
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                         Cache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+            requests
+        });
+        let initiator = format!("http://127.0.0.1:{port}/from/page?x=1#frag");
+        fetch_from(&format!("http://127.0.0.1:{port}/to"), &initiator).unwrap();
+        fetch_from_with_policy(
+            &format!("http://127.0.0.1:{port}/to2"),
+            &initiator,
+            ReferrerPolicy::NoReferrer,
+        )
+        .unwrap();
+        fetch(&format!("http://127.0.0.1:{port}/typed")).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(
+            requests[0].contains(&format!(
+                "Referer: http://127.0.0.1:{port}/from/page?x=1\r\n"
+            )),
+            "{}",
+            requests[0]
+        );
+        assert!(!requests[1].contains("Referer:"), "{}", requests[1]);
+        assert!(!requests[2].contains("Referer:"), "{}", requests[2]);
+    }
+
+    #[test]
+    fn meta_referrer_policy_and_header_override() {
+        let mut doc = parse_html(
+            "<html><head><meta name=\"referrer\" content=\"no-referrer\"></head>\
+             <body>hi</body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(doc.referrer_policy, ReferrerPolicy::NoReferrer);
+        doc.apply_response_security_headers(&[(
+            "Referrer-Policy".into(),
+            "same-origin".into(),
+        )]);
+        assert_eq!(doc.referrer_policy, ReferrerPolicy::SameOrigin);
+        // Unrecognized header value keeps the meta policy.
+        let mut doc = parse_html(
+            "<meta name=\"referrer\" content=\"origin\"><p>hi</p>",
+            "https://example.com/",
+        );
+        doc.apply_response_security_headers(&[(
+            "Referrer-Policy".into(),
+            "bogus".into(),
+        )]);
+        assert_eq!(doc.referrer_policy, ReferrerPolicy::Origin);
+        // No meta/header: browser default.
+        let doc = parse_html("<p>hi</p>", "https://example.com/");
+        assert_eq!(
+            doc.referrer_policy,
+            ReferrerPolicy::StrictOriginWhenCrossOrigin
+        );
+    }
+
+    #[test]
+    fn hsts_pinned_host_upgrades_before_proxy_connect() {
+        // Pin a unique host directly in the process store
+        // (as an https response would), then prove an http
+        // fetch is rewritten to https: through a proxy that
+        // shows up as CONNECT host:443, never an absolute-form
+        // http GET. Unpin afterwards so parallel tests and
+        // later runs are unaffected.
+        let host = "pinned-lane2-1041.example";
+        {
+            let mut state = lock_net();
+            assert!(state.hsts.observe_response(
+                &format!("https://{host}/"),
+                &[(
+                    "Strict-Transport-Security".into(),
+                    "max-age=3600; includeSubDomains".into()
+                )],
+                crate::netstate::now_unix(),
+            ));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut first_line = String::new();
+            if let Some(mut stream) = accept_timeout(&listener) {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                // Refuse the tunnel: the upgrade is proven by
+                // the CONNECT line alone.
+                let _ = stream
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+            }
+            first_line
+        });
+        let proxy = parse_proxy(&format!("http://127.0.0.1:{port}")).unwrap();
+        let result = fetch_http_via(
+            &format!("http://sub.{host}/page"),
+            0,
+            Some(&proxy),
+            FetchKind::Document,
+        );
+        assert!(result.is_err(), "proxy refused the tunnel");
+        let first_line = server.join().unwrap();
+        assert_eq!(first_line, format!("CONNECT sub.{host}:443 HTTP/1.1"));
+        // Unpin (max-age=0 from the host itself).
+        let mut state = lock_net();
+        state.hsts.observe_response(
+            &format!("https://{host}/"),
+            &[("Strict-Transport-Security".into(), "max-age=0".into())],
+            crate::netstate::now_unix(),
+        );
+        assert!(!state
+            .hsts
+            .is_pinned(host, crate::netstate::now_unix()));
+    }
+
+    #[test]
+    fn nosniff_stylesheet_blocked_and_css_allowed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Some(mut stream) = accept_timeout(&listener) else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (mime, body) = if request.contains("/bad.css") {
+                    ("text/plain", "h1 { color: red; }")
+                } else {
+                    ("text/css", "h1 { color: green; }")
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n\
+                         X-Content-Type-Options: nosniff\r\n\
+                         Cache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let mut doc = parse_html(
+            &format!(
+                "<html><head>\
+                 <link rel=\"stylesheet\" href=\"http://127.0.0.1:{port}/bad.css\">\
+                 <link rel=\"stylesheet\" href=\"http://127.0.0.1:{port}/good.css\">\
+                 </head><body><h1>hi</h1></body></html>"
+            ),
+            &format!("http://127.0.0.1:{port}/page.html"),
+        );
+        let (loaded, failed) = doc.load_external_stylesheets();
+        assert_eq!((loaded, failed), (1, 1));
+        server.join().unwrap();
     }
 
     #[test]
@@ -16472,6 +17484,10 @@ mod tests {
                 ("x-bad".into(), "a\r\nInjected: yes".into()),
             ],
             redirect: RedirectMode::Manual,
+            origin: None,
+            credentials: CredentialsMode::SameOrigin,
+            referrer_url: None,
+            referrer_policy: None,
         };
         let fetched = fetch_api(
             &format!("http://127.0.0.1:{port}/thing"),
@@ -18843,6 +19859,83 @@ mod tests {
         assert_eq!(text_color(&layout, "NestedQ"), CssColor::rgb(12, 0, 0));
         assert_eq!(text_color(&layout, "AttrCite"), CssColor::rgb(13, 0, 0));
         assert_ne!(text_color(&layout, "RangeEm"), CssColor::rgb(6, 0, 0));
+    }
+
+    #[test]
+    fn hostile_css_and_html_are_capped_not_crashes() {
+        let env = MediaEnv {
+            width: 1000.0,
+            height: 500.0,
+            dark: false,
+            reduced_motion: false,
+            resolution_dppx: 1.0,
+        };
+        // Media condition nesting recursed per `not`/group.
+        let nots = format!("{} (width: 1000px)", "not ".repeat(5000));
+        assert!(!parse_media_query_list(&nots).matches(&env));
+        let groups = format!("{}(width: 1000px){}", "(".repeat(5000), ")".repeat(5000));
+        assert!(!parse_media_query_list(&groups).matches(&env));
+        assert!(parse_media_query_list("((width: 1000px))").matches(&env));
+        // @supports condition nesting/chains recursed per
+        // `not`, group, and operator.
+        assert!(!supports_condition(&format!(
+            "{} (display: flex)",
+            "not ".repeat(5001)
+        )));
+        assert!(supports_condition(&format!(
+            "{} (display: flex)",
+            "not ".repeat(5000)
+        )));
+        assert!(!supports_condition(&format!(
+            "{}(display: flex){}",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        )));
+        assert!(supports_condition("((display: flex))"));
+        assert!(supports_condition(
+            &vec!["(display: flex)"; 5000].join(" and ")
+        ));
+        assert!(supports_condition(
+            &vec!["(bogus-prop: x)"; 5000]
+                .join(" or ")
+                .replace("(bogus-prop: x)", "(display: flex)")
+        ));
+        assert!(!supports_condition("(display: flex) and (bogus-prop: x)"));
+        // Media calc factor nesting recursed per paren/sign/call.
+        let deep_calc = format!(
+            "(width: {}1000px{})",
+            "calc(".repeat(5000),
+            ")".repeat(5000)
+        );
+        assert!(!parse_media_query_list(&deep_calc).matches(&env));
+        let deep_signs = format!("(width: {}1000px)", "-".repeat(5000));
+        assert!(!parse_media_query_list(&deep_signs).matches(&env));
+        assert!(parse_media_query_list("(width: calc(calc(1000px)))").matches(&env));
+        // Combinator chains recurse in matching.
+        assert!(parse_selector(&vec!["div"; 5000].join(" ")).is_none());
+        assert!(parse_selector(&vec!["div"; 40].join(" > ")).is_some());
+        // Rule/declaration/import/font-face floods.
+        let sheet = parse_css(&"p{color:red}".repeat(100_000));
+        assert_eq!(sheet.rules.len(), MAX_CSS_RULES);
+        let sheet = parse_css(&format!("{} {{color:red}}", vec!["p"; 100_000].join(",")));
+        assert_eq!(sheet.rules.len(), MAX_CSS_RULES);
+        assert_eq!(
+            parse_declarations_full(&"color:red;".repeat(100_000)).len(),
+            MAX_DECLARATIONS
+        );
+        let sheet = parse_css(&"@import \"x.css\";".repeat(10_000));
+        assert_eq!(sheet.imports.len(), MAX_CSS_IMPORTS);
+        // Element flood: tags past the cap drop, text remains,
+        // raw-text content past the cap is not reparsed.
+        let html = format!(
+            "<body>{}<script>var leaked = 1;</script>tail</body>",
+            "<p>x</p>".repeat(MAX_HTML_ELEMENTS + 10_000)
+        );
+        let doc = parse_html(&html, "https://example.com/");
+        assert!(doc.root.count_tag("p") <= MAX_HTML_ELEMENTS);
+        assert_eq!(doc.root.count_tag("script"), 0);
+        assert!(doc.plain_text().contains("tail"));
+        assert!(!doc.plain_text().contains("leaked"));
     }
 
     #[test]

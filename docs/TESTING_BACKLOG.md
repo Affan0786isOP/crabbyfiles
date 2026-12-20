@@ -2320,3 +2320,160 @@ app, the testing still owed before the app can be called done.
       a real host session (grants + confirmation tokens +
       approver plans) against real jobs/store home; unit
       dispatch + catalog pin only so far
+
+## Swoop agent fold-in (2026-12-18, chief chunk 5, catalog 691 -> 739)
+- [ ] GUI/gallery proof for the wired verbs' surfaces in
+      Light/Dark/Glass where a GUI surface exists (Notes
+      recurring reminder, Archive edit dialog, Media playlist
+      import/export, PDF split, Store portability preview,
+      Task Manager inspector/efficiency/affinity, Image
+      Viewer strip-copy, Explorer cleanup dialog): headless
+      renders owed, gallery recount after
+- [ ] Real-host proof: task_manager efficiency/affinity on
+      real Linux/Windows processes (taskset/NtSetInformation
+      paths), process inspector against real /proc + Windows
+      process handles, strip-copy on real JPEG/PNG/WebP
+      photos, CardDAV preview against a real server listing,
+      backup rotation plan against a real signed job +
+      CLI execute round-trip, store import preview against a
+      real persisted store home
+- [ ] Agent-host/MCP live proof of the 13 verbs through the
+      host confirmation flow (offline registry dispatch
+      covered; host prompt rendering owed)
+
+## Settings display advertised-mode gate (2026-12-18, chief chunk 5)
+- [ ] Real-display proof: advertised resolution applies via
+      xrandr on a real X11 session, unadvertised stored value
+      shows the stored/not-advertised suffix and leaves the
+      mode untouched, orientation-only apply keeps the
+      preferred mode (offline unit tests cover the gate)
+- [ ] Route GUI display apply through `plan_display_mode`
+      runner/read-back chain (gate landed; read-back
+      verification still owed)
+
+## Integrator landing chunks 1-5 + Remy Leap-13 (2026-12-19, catalog 739 -> 761)
+- [ ] Chunk 1/2/4 test suites were NOT completed before
+      landing (load/OOM): run Explorer trash/cleanup +
+      Task Manager report, Browser PSL/CHIPS/forms +
+      Viewer PCX/XMP/metadata, Archive TAR.BZ2 + PDF/Media/
+      Store/Backup/Office GUI-adjacent suites offline and
+      record results; chunk 3 (3 crates check + 3 targeted
+      tests) and chunk 5 (agent check, bus/host/ttev subsets,
+      catalog pin, release-facts) had partial proof, with
+      pre-existing failures distinguished (calculator typo,
+      live undo env, gated facade verbs set-equality)
+- [ ] Integrator union proof: files.cleanup_plan categories/
+      fingerprint/protected-root + kind-aware exclusion
+      targeted tests, office 6-verb bus dispatch,
+      write_metadata_copy bus call/undo, process_report
+      redaction through the bus (offline registry covered
+      only by catalog pin + check at landing)
+- [ ] GUI Light/Dark/Glass renders + gallery indexing for
+      new surfaces (trash batch/health, CardDAV/scheduling/
+      reminder dialogs, PDF merge/split, XSPF, Store
+      portability, Backup editor, Office TOC/stats/slides,
+      cleanup dialog); gallery stays 2,163 until rendered
+- [ ] Real-hardware proof: Windows/macOS trash + cleanup
+      scan on a large profile, process_report on real
+      Linux/Windows processes, XMP embed on real
+      JPEG/PNG/WebP photos, CardDAV against a real server
+
+## Integrator union: lane 5 onto main bad4bee4 (2026-12-19)
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      on the union tree (targeted journal/search/registry/
+      deeplink/apply-engine subsets run offline at union;
+      CI stays disabled_manually)
+- [ ] Real-host proof: journal undo/redo on applet-backend
+      pages (advanced / explorer_options / speech) resyncs
+      backend state and re-runs the host executor on
+      GNOME/Windows/macOS; host-page undo re-applies;
+      backend-write undo stored-only copy in the GUI
+- [ ] Remy Leap-12 surfaces (Paint/Text Editor/Terminal/
+      Calculator/Clock/Clipboard): full offline suites per
+      crate at end gate, Light/Dark/Glass renders for new
+      UI states, real-input proof on Windows/macOS
+- [ ] Compat union status bridges (VM/prefix/profile/
+      gaming/learn/image): live QEMU guest + real
+      Proton/Wine prefix proof; fixture/status-seam
+      evidence only so far
+- [ ] Agent catalog bus dispatch for every verb counted in
+      the 761 pin (facade-only verbs still owed dispatch
+      tests where noted in `crates/crabby-agent/src/apps.rs`)
+- [ ] Light/Dark/Glass captures owed for Leap-14 and Glint
+      depth-superset surfaces landed on main without
+      renders (gallery still 2,163); #695 Clock landed in
+      bad4bee4, its surfaces included
+
+## Settings round-2 registry wiring (2026-12-19, chief lane 5)
+- [ ] Real-host proof for the twelve round-2 surfaces:
+      GNOME gsettings/dbus writes + read-back from the
+      Settings GUI, Windows HKCU/ConsentStore legs, macOS
+      defaults legs (MockRunner/fixture only so far)
+- [ ] Visual pass on a real display: round-2 apply-button
+      rows + confirmation dialogs + Partial/Refused status
+      lines in Light/Dark/Glass; headless gallery captures
+      for the new host pages
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      (targeted settings_registry/settings_apply_engine
+      subsets run offline this cycle)
+
+## Shell/Settings/Search depth: journal + deep links (2026-12-19, chief lane 5)
+- [ ] Undo/redo GUI affordances (Ctrl+Z / Ctrl+Shift+Z /
+      Ctrl+Y, Search actions, CLI) real-input proof with
+      Light/Dark/Glass status lines (see affordances
+      section below)
+- [ ] Real-host proof: undo on a host-module page re-applies
+      through the executor on GNOME/Windows/macOS;
+      backend-write row undo stored-only copy verified in
+      the GUI
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      (targeted settings subsets run offline this cycle;
+      one pre-existing failure in
+      `config_change_batch_dry_run_and_journal` from the
+      round-2 batch mapping was fixed this cycle)
+
+## Settings journal undo/redo affordances (2026-12-19, chief lane 5)
+- [x] Offline unit tests: journal status labels skip
+      redacted entries and track the cursor (no secret text
+      in labels); Search journal actions offered only when
+      the host corpus reports undo/redo available (builtin
+      agent corpus offers none)
+- [ ] Real-input proof: Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y in
+      Settings and Search "Undo last settings change"
+      activation on a real display, Light/Dark/Glass status
+      lines; CLI `settings undo|redo|journal` against a
+      seeded journal on GNOME/Windows/macOS
+
+## Shell/Settings/Search hostile-input hardening (2026-12-19, chief lane 5)
+- [ ] Real-input proof: Search overlay with a host corpus
+      containing duplicate installed-app/recent ids and
+      control-char subtitles renders one cleaned row per
+      id in Light/Dark/Glass; Settings journal status
+      labels match the entry undo/redo actually restores
+      when redacted entries sit at the cursor
+- [ ] Planted-file proof on a real profile: oversized /
+      FIFO / corrupt `settings-journal.txt` and
+      `search-history.txt` read as empty-or-valid-prefix
+      without blocking Settings/Search startup
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      (targeted journal/search/registry subsets run
+      offline this cycle; see commit message for results)
+
+## Chief 09:11 EST five-lane landing (2026-12-19)
+- [ ] Task Manager: real Windows/macOS identity verification
+      (Linux /proc real; non-Linux no-op documented), GUI
+      Light/Dark/Glass screenshot of reused-pid refusal state
+- [ ] Browser: CSP violation reporting client, strict-dynamic,
+      frame-ancestors with a real iframe model, CORS redirect
+      chains + preflight cache, worker-script CSP capture
+- [ ] Notes ENEX: real Evernote-export file from a live
+      account, Library export button Light/Dark/Glass render
+- [ ] Backup/Office/Store: real Windows rename-fallback and
+      macOS runs; residual check-then-act TOCTOU vs live
+      attacker (no O_NOFOLLOW/openat2 equivalent in use)
+- [ ] Shell/Search/notifications: real-input + live D-Bus
+      toast/snooze proof on a real session
+- [ ] Security vault/TOTP (Glint landings): live GUI session
+      proof, screenshot verification Light/Dark/Glass
+- [ ] Full workspace test suite + CI re-enable only at
+      completion for GitHub-only checks (Roshan 2026-12-18)

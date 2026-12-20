@@ -1,6 +1,13 @@
 # Classic Control Panel Applets — registry, mapping & QA
 
-Status: **pure model landed, UI wiring pending** (2026-12-15; seventeen later-applet models added 2026-12-18, completing the map).
+Status: **catalogue wired into Settings** (model 2026-12-15; seventeen
+later-applet models added 2026-12-18, completing the map; activation,
+confirmation, and anchor wiring verified 2026-12-19). The 61 applets
+render as registry rows under Default Apps > Control Panel; admin
+applets (24) and Credential Manager render danger-styled, say they ask
+for confirmation, and park in the pending-confirm dialog before
+anything opens or launches. Settings-page applets carry their page and
+anchor through activation and scroll the anchor row into view.
 Code: `crates/crabby-shell/src/settings_control_applets.rs`
 (pure `std`, no new dependencies, no I/O, **no process execution**).
 Companions: `docs/SETTINGS_CONTROL_PANEL.md` (integration contract),
@@ -251,20 +258,26 @@ appends an `AuditEntry`; search queries are logged by length
 only unless `include_queries` is explicitly on. Enabled-without-
 audit is a validation error and the gate refuses to construct.
 
-## 8. Wiring (integrator checklist — not done in this change)
+## 8. Wiring (done; verified 2026-12-19)
 
-1. `lib.rs`: `pub mod settings_control_applets;`
-2. Settings sidebar / Start: "Control Panel" entry rendering
-   `category_view()` / `icon_view()` with `layout_for()`, search
-   box bound to `search()`, view selector bound to `UserState.view`.
-3. Activation: `plan_launch(id, &[])` → confirmation if
-   `requires_confirmation` → execute plan / navigate deep-link /
-   switch to collection filter → `record_launch` + persist state.
-4. Persist `UserState::serialize()` next to the other settings
-   files; load with `deserialize()` (prunes stale ids).
-5. Agent API: expose `AgentGate` behind the same policy/audit
-   config surface as the other `settings_*.rs` modules.
-6. As each `settings_*.rs` page gets rendered UI, flip its
+1. `lib.rs`: `pub mod settings_control_applets;` — done.
+2. Settings renders the catalogue as registry rows
+   (`ext.control_applets.*` under Default Apps) with panel search;
+   the classic category/icon views above remain the layout spec for
+   a dedicated Control Panel surface, not yet a separate window.
+3. Activation: `plan_launch(id, &[])` → `AppletActivation` carrying
+   `requires_confirmation` + page + anchor → pending-confirm dialog
+   for admin/Credential Manager → execute plan / navigate to the
+   anchor row / switch to collection filter → `record_launch` +
+   persist state (only after confirmation, where required).
+4. `UserState` persists in the settings file
+   (`ext.control_applets.__state`); load prunes stale ids.
+5. `crabby-shell settings applets [query]` lists the catalogue;
+   `crabby-shell settings applet-plan <module>` reports read-only
+   plan/status for the 16 applet-backend modules plus
+   `graphics_diag` (inventory absent = explicit "not probed";
+   no helper/process spawned).
+6. As each `settings_*.rs` page gains a real backend, flip its
    applets from `ModelOnly` to `Partial`/`Available` in the
    catalogue — coverage numbers and this table regenerate from
    code; never edit the numbers by hand.
@@ -290,15 +303,16 @@ unblurred backdrop).
 | 9 | Credential Manager list (redacted) | ☐ | ☐ | ☐ | No unredacted username anywhere |
 | 10 | Narrow window (1 column) each view | ☐ | ☐ | ☐ | No horizontal scroll, chrome wraps |
 
-## 10. Known gaps
+## 10. Known gaps (2026-12-19)
 
-17 not-implemented (see table): largest clusters are power
-(Power Options), fonts/character map, task scheduling, remote
-settings, and by-design absences (Registry Editor, Group Policy
-— configuration is documented local files, and the tiles say
-so). 27 model-only applets are the bigger honesty risk: the
-models exist and are tested, but until the integrator renders
-those Settings pages the tiles must keep their Preview badge.
-Power Options and Fonts are the recommended next models —
-both are high-frequency classic destinations with no current
-equivalent at all.
+0 not-implemented: every applet maps to a sibling program, a
+Settings page, or a collection. 44 applets are still `ModelOnly`
+in catalogue status — their Settings pages render in the panel
+and 16 applet modules have guarded file backends, but the
+classic applet surface itself (a dedicated Control Panel window
+with category/icon views) is not built, and several backends are
+state-only with no external consumer driven (the rows and
+`applet-plan` output say so). 8 Available + 9 Partial is the
+honest "real equivalent" count; do not quote 61/61 mapped as
+61 done. (Historical note: the 2026-12-15 draft of this section
+reported 17 not-implemented / 27 model-only; superseded above.)

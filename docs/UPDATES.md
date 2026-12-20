@@ -224,28 +224,51 @@ separate so neither can impersonate the other:
    user-initiated `crabby-update-check` status wrapper (`--status`
    parses deb822 stanzas as apt does — case-insensitive fields,
    continuation lines: per-suite presence in enabled stanzas,
-   non-empty Signed-By, main component, no `Trusted` bypass,
+   Signed-By naming an existing non-empty regular keyring file,
+   main component, no `Trusted` bypass,
    Debian URIs only, duplicate fields malformed; incomplete
-   channel exits 3; extra arguments refused). The apply flow is
+   channel exits 3; extra arguments refused). `--check`
+   (package-list refresh) is gated root + installed-session like
+   download, and every apt invocation (check, simulation,
+   download, apply) is pinned to that one sources file
+   (`-o Dir::Etc::sourcelist=... -o Dir::Etc::sourceparts=-`,
+   unauthenticated/insecure repositories refused by `-o`
+   overrides), so another `sources.list.d` stanza or an
+   `apt.conf.d` setting cannot bypass the channel gate. The
+   apply flow is
    `crabby-update` in the image: `--plan` (read-only channel
    status + parsed apt simulation), `--download` and `--apply`
    as separate explicit root steps. The simulation gate refuses
    the whole transaction on any downgrade, removal, or
    unauthenticated package; apply is refused in a live session
    (replace the ISO, keep persistence), refuses a kernel update
-   with no existing kernel in `/boot` to fall back to, and
-   requires `--i-understand-no-snapshot` when no snapshot tool
-   (snapper/timeshift) is configured, so the missing rollback
-   story is an explicit user decision, never a silent default.
+   with no distinct-version existing kernel in `/boot` to fall
+   back to (symlinks and `*.dpkg-old` leftovers do not count),
+   and requires `--i-understand-no-snapshot` when no snapshot
+   tool (snapper/timeshift) is configured, so the missing
+   rollback story is an explicit user decision, never a silent
+   default. The simulation's exact `pkg=version` pins are what
+   download/apply install (never a bare `upgrade` re-resolved
+   at apply time): the pinned transaction is re-simulated
+   first and refused if apt wants anything beyond the pins,
+   `--download` records its pins and `--apply` refuses if the
+   transaction changed since, and `--apply` takes the
+   pre-update snapshot itself (`snapper -c root create --type
+   pre` / `timeshift --create`), recording the snapshot id in
+   the journal for `--rollback-plan`; a snapshot failure
+   refuses the apply unless `--i-understand-no-snapshot` was
+   given explicitly.
    Read-only `--status` reports channel, live/installed session,
    snapshot tool, kernel count, and the last-apply journal;
    `--rollback-plan` prints the exact manual snapper/timeshift
-   rollback steps (executing nothing) or refuses honestly when
-   no snapshot tool exists. Apply writes a guarded journal entry
-   (`/var/lib/crabby-update/last-apply.txt`, symlinked state dir
-   or journal refused) recording the transaction before apt
-   runs; apt replaces the process, so the journal claims apply
-   intent only, never apt's exit status.
+   rollback steps (executing nothing, referencing the recorded
+   pre-update snapshot id when one exists) or refuses honestly
+   when no snapshot tool exists. Apply writes a guarded journal
+   entry (`/var/lib/crabby-update/last-apply.txt`, symlinked
+   state dir or journal refused, `mktemp` in the state dir +
+   fsync + rename) recording the transaction and snapshot id
+   before apt runs; apt replaces the process, so the journal
+   claims apply intent only, never apt's exit status.
 2. **Crabby suite**: a Crabby apt repository carrying only
    `crabby-*` packages, signed by a dedicated offline key whose
    public half is pinned in the image at build time. No key
@@ -283,14 +306,23 @@ reports would-proceed/would-refuse and writes nothing. Apply
 refuses, writing nothing, in a live session (`boot=live`), on a
 non-btrfs root, when snapper is absent, when a snapper config
 already exists, or through symlinked path components. Timeshift
-is only reported — ready when an existing
-`/etc/timeshift/timeshift.json` is present, otherwise
-"installed, not configured (backup device choice required)" —
-because configuring it needs a backup-device choice the tool
-must not invent. `crabby-update` likewise counts snapper as
-configured only when both the config and the `/.snapshots`
-directory exist. This is staging, not proof: converting
-`/.snapshots` to a real btrfs subvolume and a real snapshot +
-rollback on an installed btrfs system are still owed
-(fixture-tested only), and `--apply` prints that caveat rather
-than claiming rollback works.
+is only reported — ready when a valid
+`/etc/timeshift/timeshift.json` (a JSON object carrying a
+backup-device choice) and the timeshift binary are present,
+otherwise "installed, not configured (backup device choice
+required)" — because configuring it needs a backup-device
+choice the tool must not invent. Readiness is a content check,
+not a filename check: snapper counts as configured only when
+the binary is present, the root config actually carries
+`SUBVOLUME="/"` and `FSTYPE="btrfs"`, and `/.snapshots` exists
+(`crabby-update` applies the same rule), and a relative or
+symlinked `CRABBY_ROOT_PREFIX` fixture root is refused.
+Converting an empty plain `/.snapshots` to a real btrfs
+subvolume is shipped: `--convert-subvolume` does it explicitly
+(root, installed system, staged config; a non-empty plain
+directory is refused, never moved) and `--boot-apply` converts
+opportunistically without ever failing the boot. This is
+staging, not proof: a real snapshot + rollback on an installed
+btrfs system is still owed (fixture-tested only), and
+`--apply` prints that caveat rather than claiming rollback
+works.

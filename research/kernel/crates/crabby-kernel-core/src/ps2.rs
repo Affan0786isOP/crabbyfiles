@@ -23,22 +23,75 @@ pub struct KeyEvent {
 #[derive(Debug, Clone, Copy)]
 pub struct ScancodeDecoder {
     extended_pending: bool,
-    shift: bool,
+    shift_left: bool,
+    shift_right: bool,
+    ctrl_left: bool,
+    ctrl_right: bool,
+    alt_left: bool,
+    alt_right: bool,
+    num_lock: bool,
     caps_lock: bool,
+    caps_held: bool,
+    num_held: bool,
+    /// Bytes left to swallow of a Pause (0xE1) sequence.
+    pause_remaining: u8,
+    /// PrintScreen sends E0 2A E0 37 / E0 B7 E0 AA: the fake
+    /// shift codes must not toggle shift state.
+    print_screen: bool,
 }
 
 impl ScancodeDecoder {
     pub const fn new() -> Self {
         ScancodeDecoder {
             extended_pending: false,
-            shift: false,
+            shift_left: false,
+            shift_right: false,
+            ctrl_left: false,
+            ctrl_right: false,
+            alt_left: false,
+            alt_right: false,
+            num_lock: false,
             caps_lock: false,
+            caps_held: false,
+            num_held: false,
+            pause_remaining: 0,
+            print_screen: false,
         }
     }
 
     /// Feed one byte from the controller. Returns `None` for the
     /// 0xE0 prefix byte itself (the event follows on the next byte).
     pub fn feed(&mut self, byte: u8) -> Option<KeyEvent> {
+        // Pause sends E1 1D 45 E1 9D C5; without swallowing it,
+        // the inner bytes decode as phantom Ctrl/NumLock keys.
+        if self.pause_remaining > 0 {
+            self.pause_remaining -= 1;
+            return None;
+        }
+        if byte == 0xE1 {
+            self.pause_remaining = 5;
+            self.extended_pending = false;
+            return None;
+        }
+        if byte == 0x00 || byte == 0xFF {
+            // Overrun / keyboard error, not a key — and it cancels
+            // a pending E0 prefix, or the next real key decodes as
+            // a phantom extended key. Held modifiers are reset
+            // too: a lost break code must not stick shift/ctrl
+            // for every later key. (Caps/num lock toggles stay:
+            // they are latched state, not held keys.)
+            self.extended_pending = false;
+            self.shift_left = false;
+            self.shift_right = false;
+            self.ctrl_left = false;
+            self.ctrl_right = false;
+            self.alt_left = false;
+            self.alt_right = false;
+            self.caps_held = false;
+            self.num_held = false;
+            self.print_screen = false;
+            return None;
+        }
         if byte == 0xE0 {
             self.extended_pending = true;
             return None;
@@ -47,15 +100,84 @@ impl ScancodeDecoder {
         self.extended_pending = false;
         let pressed = byte & 0x80 == 0;
         let code = byte & 0x7F;
+        if extended && code == 0x2A {
+            // Fake shift prefix of PrintScreen make: swallow.
+            self.print_screen = true;
+            return None;
+        }
+        if extended && code == 0x37 && self.print_screen {
+            self.print_screen = false;
+            return Some(KeyEvent {
+                code,
+                extended,
+                pressed,
+                ascii: None,
+            });
+        }
+        if extended && code == 0x37 {
+            self.print_screen = true; // break sequence starts
+        }
+        // Ctrl/Alt exist in both plain (left) and extended
+        // (right) forms, tracked separately like shift: releasing
+        // one side must not clear a modifier the other hand holds.
+        match (code, extended) {
+            (0x1D, false) => self.ctrl_left = pressed,
+            (0x1D, true) => self.ctrl_right = pressed,
+            (0x38, false) => self.alt_left = pressed,
+            (0x38, true) => self.alt_right = pressed,
+            _ => {}
+        }
         if !extended {
             match code {
-                0x2A | 0x36 => self.shift = pressed, // left/right shift
-                0x3A if pressed => self.caps_lock = !self.caps_lock,
+                0x2A => self.shift_left = pressed,
+                0x36 => self.shift_right = pressed,
+                0x45 => {
+                    // Toggle once per physical press, like caps:
+                    // typematic repeats must not flip the mode.
+                    if pressed && !self.num_held {
+                        self.num_lock = !self.num_lock;
+                    }
+                    self.num_held = pressed;
+                }
+                0x3A => {
+                    // Toggle once per physical press; typematic
+                    // repeats arrive as extra makes with no break.
+                    if pressed && !self.caps_held {
+                        self.caps_lock = !self.caps_lock;
+                    }
+                    self.caps_held = pressed;
+                }
                 _ => {}
             }
         }
-        let ascii = if pressed && !extended {
-            decode_ascii(code, self.shift, self.caps_lock)
+        let shift = self.shift_left || self.shift_right;
+        let ctrl = self.ctrl_left || self.ctrl_right;
+        let alt = self.alt_left || self.alt_right;
+        // Alt+key (and Ctrl+extended key, whose plain branch
+        // below never runs) is a command chord, not text:
+        // KeyEvent carries no modifier fields, so emitting
+        // plain ASCII would inject characters into a consumer
+        // that trusts `ascii`.
+        let ascii = if pressed && (alt || (ctrl && extended)) {
+            None
+        } else if pressed && ctrl && !extended {
+            // Ctrl+letter is a control code, not the plain letter.
+            decode_ascii(code, false, false).and_then(|c| {
+                if c.is_ascii_alphabetic() {
+                    Some(c & 0x1F)
+                } else {
+                    None
+                }
+            })
+        } else if pressed && extended {
+            // Extended Enter / keypad slash.
+            match code {
+                0x1C => Some(b'\n'),
+                0x35 => Some(b'/'),
+                _ => None,
+            }
+        } else if pressed {
+            decode_ascii(code, shift, self.caps_lock).or_else(|| keypad_ascii(code, self.num_lock))
         } else {
             None
         };
@@ -72,6 +194,28 @@ impl Default for ScancodeDecoder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn keypad_ascii(code: u8, num_lock: bool) -> Option<u8> {
+    // Keypad operators always; digits only with NumLock on
+    // (otherwise they are navigation keys, no ASCII).
+    Some(match code {
+        0x37 => b'*',
+        0x4A => b'-',
+        0x4E => b'+',
+        0x47 if num_lock => b'7',
+        0x48 if num_lock => b'8',
+        0x49 if num_lock => b'9',
+        0x4B if num_lock => b'4',
+        0x4C if num_lock => b'5',
+        0x4D if num_lock => b'6',
+        0x4F if num_lock => b'1',
+        0x50 if num_lock => b'2',
+        0x51 if num_lock => b'3',
+        0x52 if num_lock => b'0',
+        0x53 if num_lock => b'.',
+        _ => return None,
+    })
 }
 
 fn decode_ascii(code: u8, shift: bool, caps: bool) -> Option<u8> {
@@ -175,7 +319,7 @@ impl<const N: usize> ScancodeRing<N> {
 
     pub fn push(&mut self, byte: u8) {
         if self.len == N {
-            self.dropped += 1;
+            self.dropped = self.dropped.saturating_add(1);
             return;
         }
         self.buf[self.tail] = byte;
@@ -267,5 +411,146 @@ mod tests {
         assert_eq!(ring.pop(), Some(5));
         assert_eq!(ring.pop(), None);
         assert!(ring.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    #[test]
+    fn both_shifts_and_caps_repeat() {
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x2A);
+        d.feed(0x36);
+        d.feed(0xAA); // L+R down, L up: still shifted
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'A'));
+        d.feed(0xB6);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+        // Typematic caps repeats (make without break) toggle once.
+        d.feed(0x3A);
+        d.feed(0x3A);
+        d.feed(0x3A);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'A'));
+        d.feed(0xBA);
+        d.feed(0x3A);
+        d.feed(0xBA);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+    }
+    #[test]
+    fn pause_sequence_and_overrun_swallowed() {
+        let mut d = ScancodeDecoder::new();
+        for b in [0xE1u8, 0x1D, 0x45, 0xE1, 0x9D, 0xC5] {
+            assert_eq!(d.feed(b), None);
+        }
+        assert_eq!(d.feed(0x00), None);
+        assert_eq!(d.feed(0xFF), None);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+    }
+    #[test]
+    fn zero_capacity_ring() {
+        let mut r = ScancodeRing::<0>::new();
+        r.push(1);
+        assert_eq!(r.dropped, 1);
+        assert_eq!(r.pop(), None);
+    }
+    #[test]
+    fn print_screen_fake_shifts_do_not_shift() {
+        let mut d = ScancodeDecoder::new();
+        // Make: E0 2A E0 37; break: E0 B7 E0 AA.
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0x2A), None);
+        assert_eq!(d.feed(0xE0), None);
+        let ev = d.feed(0x37).unwrap();
+        assert!(ev.extended && ev.pressed && ev.code == 0x37);
+        assert_eq!(d.feed(0xE0), None);
+        let ev = d.feed(0xB7).unwrap();
+        assert!(ev.extended && !ev.pressed);
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0xAA), None);
+        // No phantom shift left behind.
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    #[test]
+    fn error_byte_cancels_extended_prefix() {
+        let mut d = ScancodeDecoder::new();
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0x00), None); // overrun
+        let ev = d.feed(0x1E).unwrap(); // 'a', not extended
+        assert!(!ev.extended);
+        assert_eq!(ev.ascii, Some(b'a'));
+        let mut d = ScancodeDecoder::new();
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0xFF), None); // keyboard error
+        let ev = d.feed(0x1E).unwrap();
+        assert!(!ev.extended);
+        assert_eq!(ev.ascii, Some(b'a'));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    #[test]
+    fn numlock_typematic_repeats_toggle_once() {
+        let mut d = ScancodeDecoder::new();
+        // Hold NumLock: make, make (typematic repeat), break.
+        d.feed(0x45);
+        d.feed(0x45);
+        d.feed(0xC5);
+        // NumLock is on: keypad 7 decodes as '7'.
+        assert_eq!(d.feed(0x47).unwrap().ascii, Some(b'7'));
+    }
+
+    #[test]
+    fn left_and_right_ctrl_alt_are_independent() {
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x1D); // LCtrl down
+        d.feed(0xE0);
+        d.feed(0x1D); // RCtrl down
+        d.feed(0x9D); // LCtrl up; RCtrl still held
+        assert_eq!(d.feed(0x2E).unwrap().ascii, Some(0x03)); // Ctrl-C
+        d.feed(0xE0);
+        d.feed(0x9D); // RCtrl up
+        assert_eq!(d.feed(0x2E).unwrap().ascii, Some(b'c'));
+    }
+
+    #[test]
+    fn alt_letter_emits_no_plain_ascii() {
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x38); // LAlt down
+        assert_eq!(d.feed(0x1E).unwrap().ascii, None);
+        d.feed(0xB8); // LAlt up
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_extended_enter_and_slash_emit_no_plain_ascii() {
+        // Ctrl+keypad-Enter / Ctrl+keypad-slash are command
+        // chords like Alt+key: KeyEvent has no modifier fields,
+        // so plain '\n'/'/' would inject text into a consumer
+        // that trusts `ascii` (the extended branch skipped the
+        // Ctrl check the plain branch applies).
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x1D); // LCtrl down
+        d.feed(0xE0);
+        assert_eq!(d.feed(0x1C).unwrap().ascii, None); // KP Enter
+        d.feed(0xE0);
+        assert_eq!(d.feed(0x35).unwrap().ascii, None); // KP slash
+        d.feed(0x9D); // LCtrl up
+        d.feed(0xE0);
+        assert_eq!(d.feed(0x1C).unwrap().ascii, Some(b'\n'));
+        d.feed(0xE0);
+        assert_eq!(d.feed(0x35).unwrap().ascii, Some(b'/'));
     }
 }

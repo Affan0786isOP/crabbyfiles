@@ -45,6 +45,16 @@ pub const MAX_REGEX_STEPS: u64 = 200_000;
 /// values are far below this; a body test over a huge body
 /// reports the bound instead of recursing over megabytes.
 pub const MAX_REGEX_VALUE_CHARS: usize = 16_384;
+/// Matcher recursion-depth cap. Group repeats recurse once per
+/// consumed occurrence, so without this a pattern like `(a+)+$`
+/// over a long value overflows the stack (abort) long before
+/// the step budget runs out. Exceeding it is an honest `Err`,
+/// like budget exhaustion; single-char repeats are iterative
+/// and unaffected. Depth counts continuation frames, so a
+/// group nested N deep costs ~2N per occurrence; 256 keeps
+/// ordinary nested patterns matching while staying far below
+/// a 2 MiB thread stack even with debug-sized frames.
+pub const MAX_REGEX_MATCH_DEPTH: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClassKind {
@@ -485,7 +495,7 @@ impl Regex {
             .collect();
         let budget = std::cell::Cell::new(MAX_REGEX_STEPS);
         for start in 0..=input.len() {
-            match match_node(&self.root, &input, start, &budget) {
+            match match_node(&self.root, &input, start, &budget, 0) {
                 Ok(true) => return Ok(true),
                 Ok(false) => {}
                 Err(e) => return Err(e),
@@ -510,9 +520,10 @@ fn match_node(
     input: &[char],
     pos: usize,
     budget: &std::cell::Cell<u64>,
+    depth: usize,
 ) -> Result<bool, String> {
     for branch in &node.branches {
-        if match_seq(branch, input, pos, budget, &mut |_| Ok(true))? {
+        if match_seq(branch, input, pos, budget, depth, &mut |_, _| Ok(true))? {
             return Ok(true);
         }
     }
@@ -520,22 +531,78 @@ fn match_node(
 }
 
 /// Match `seq` at `pos`; on success call `rest` with the end
-/// position (continuation-passing so groups and repeats
-/// backtrack into what follows them).
+/// position and the actual recursion depth reached
+/// (continuation-passing so groups and repeats backtrack into
+/// what follows them). Carrying depth through the continuation
+/// is load-bearing: a quantified group nested ten deep adds
+/// ten stack levels per occurrence, so recursing at
+/// `depth + 1` from the repeat alone would undercount the
+/// real stack by the nesting factor and overflow before the
+/// cap fires.
 fn match_seq(
     seq: &[Repeat],
     input: &[char],
     pos: usize,
     budget: &std::cell::Cell<u64>,
-    rest: &mut dyn FnMut(usize) -> Result<bool, String>,
+    depth: usize,
+    rest: &mut dyn FnMut(usize, usize) -> Result<bool, String>,
 ) -> Result<bool, String> {
-    spend(budget)?;
-    let Some((first, tail)) = seq.split_first() else {
-        return rest(pos);
-    };
-    match_repeat(first, 0, input, pos, budget, &mut |next| {
-        match_seq(tail, input, next, budget, rest)
-    })
+    // Deterministic single-occurrence atoms (literal chars,
+    // classes, anchors) need no backtracking choice, so consume
+    // them iteratively: a long literal pattern must not recurse
+    // once per character. Recursion (and the depth cap) then
+    // only governs genuine choice points: quantified atoms,
+    // groups, and alternation.
+    let mut seq = seq;
+    let mut pos = pos;
+    loop {
+        spend(budget)?;
+        if depth > MAX_REGEX_MATCH_DEPTH {
+            return Err(format!(
+                "regex matching exceeded {MAX_REGEX_MATCH_DEPTH} recursion depth (pattern too complex for local preview)"
+            ));
+        }
+        let Some((first, tail)) = seq.split_first() else {
+            return rest(pos, depth);
+        };
+        if first.min == 1 && first.max == Some(1) {
+            match &first.atom {
+                Atom::StartAnchor => {
+                    if pos != 0 {
+                        return Ok(false);
+                    }
+                    seq = tail;
+                    continue;
+                }
+                Atom::EndAnchor => {
+                    if pos != input.len() {
+                        return Ok(false);
+                    }
+                    seq = tail;
+                    continue;
+                }
+                atom => {
+                    if let Some(matches) =
+                        input.get(pos).and_then(|&c| single_char_matches(atom, c))
+                    {
+                        if !matches {
+                            return Ok(false);
+                        }
+                        pos += 1;
+                        seq = tail;
+                        continue;
+                    }
+                    if matches!(atom, Atom::Char(_) | Atom::AnyChar | Atom::Class { .. }) {
+                        // End of input on a required char.
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        return match_repeat(first, 0, input, pos, budget, depth, &mut |next, d| {
+            match_seq(tail, input, next, budget, d + 1, rest)
+        });
+    }
 }
 
 /// Single-char atoms match at most one char, so their repeats
@@ -564,9 +631,15 @@ fn match_repeat(
     input: &[char],
     pos: usize,
     budget: &std::cell::Cell<u64>,
-    rest: &mut dyn FnMut(usize) -> Result<bool, String>,
+    depth: usize,
+    rest: &mut dyn FnMut(usize, usize) -> Result<bool, String>,
 ) -> Result<bool, String> {
     spend(budget)?;
+    if depth > MAX_REGEX_MATCH_DEPTH {
+        return Err(format!(
+            "regex matching exceeded {MAX_REGEX_MATCH_DEPTH} recursion depth (pattern too complex for local preview)"
+        ));
+    }
     if count == 0 {
         if let Some(_) = input
             .get(pos)
@@ -586,7 +659,7 @@ fn match_repeat(
             }
             let mut try_count = taken;
             loop {
-                if try_count >= repeat.min && rest(pos + try_count as usize)? {
+                if try_count >= repeat.min && rest(pos + try_count as usize, depth)? {
                     return Ok(true);
                 }
                 if try_count == 0 {
@@ -603,7 +676,7 @@ fn match_repeat(
         ) {
             // End of input: only a zero-minimum repeat matches.
             return if repeat.min == 0 {
-                rest(pos)
+                rest(pos, depth)
             } else {
                 Ok(false)
             };
@@ -614,24 +687,21 @@ fn match_repeat(
     // matches empty must not loop: it can satisfy `min` once,
     // after which only `rest` is tried.
     if repeat.max.is_none_or(|max| count < max) {
-        let matched_more = match_atom(&repeat.atom, input, pos, budget, &mut |next| {
+        let matched_more = match_atom(&repeat.atom, input, pos, budget, depth, &mut |next, d| {
             if next == pos {
-                if count + 1 >= repeat.min {
-                    return rest(next);
-                }
-                // Empty match below min: count it once toward
-                // min, then require rest (further empty matches
-                // change nothing).
-                return rest(next);
+                // Empty match: it can satisfy `min` once, after
+                // which only `rest` is tried (further empty
+                // matches change nothing and must not loop).
+                return rest(next, d);
             }
-            match_repeat(repeat, count + 1, input, next, budget, rest)
+            match_repeat(repeat, count + 1, input, next, budget, d + 1, rest)
         })?;
         if matched_more {
             return Ok(true);
         }
     }
     if count >= repeat.min {
-        return rest(pos);
+        return rest(pos, depth);
     }
     Ok(false)
 }
@@ -641,19 +711,20 @@ fn match_atom(
     input: &[char],
     pos: usize,
     budget: &std::cell::Cell<u64>,
-    rest: &mut dyn FnMut(usize) -> Result<bool, String>,
+    depth: usize,
+    rest: &mut dyn FnMut(usize, usize) -> Result<bool, String>,
 ) -> Result<bool, String> {
     spend(budget)?;
     match atom {
         Atom::Char(c) => {
             if input.get(pos) == Some(c) {
-                rest(pos + 1)
+                rest(pos + 1, depth)
             } else {
                 Ok(false)
             }
         }
         Atom::AnyChar => match input.get(pos) {
-            Some(&c) if c != '\n' => rest(pos + 1),
+            Some(&c) if c != '\n' => rest(pos + 1, depth),
             _ => Ok(false),
         },
         Atom::Class {
@@ -665,7 +736,7 @@ fn match_atom(
                 let inside = ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi)
                     || classes.iter().any(|class| class.contains(c));
                 if inside != *negated {
-                    rest(pos + 1)
+                    rest(pos + 1, depth)
                 } else {
                     Ok(false)
                 }
@@ -674,21 +745,21 @@ fn match_atom(
         },
         Atom::StartAnchor => {
             if pos == 0 {
-                rest(pos)
+                rest(pos, depth)
             } else {
                 Ok(false)
             }
         }
         Atom::EndAnchor => {
             if pos == input.len() {
-                rest(pos)
+                rest(pos, depth)
             } else {
                 Ok(false)
             }
         }
         Atom::Group(inner) => {
             for branch in &inner.branches {
-                if match_seq(branch, input, pos, budget, rest)? {
+                if match_seq(branch, input, pos, budget, depth + 1, rest)? {
                     return Ok(true);
                 }
             }
@@ -777,6 +848,30 @@ mod tests {
         }
         // `{` that is not an interval is a literal.
         assert!(m("a{b}", "a{b}"));
+    }
+
+    #[test]
+    fn long_literal_and_group_repeat_stay_off_the_stack() {
+        // Deterministic atoms are consumed iteratively, so a
+        // literal far longer than the recursion-depth cap still
+        // matches exactly (no depth error, no stack growth).
+        let literal = "invoice-".repeat(200);
+        assert!(m(&format!("^{literal}$"), &literal));
+        assert!(!m(&format!("^{literal}$"), &format!("{literal}x")));
+        // A quantified group recurses per occurrence; past the
+        // depth cap that is an honest Err, never an abort.
+        let many = "ab".repeat(500);
+        let result = regex_matches("^(ab)+$", &many, false);
+        assert!(result.is_err(), "depth cap reported: {result:?}");
+        // Within the cap it still matches.
+        assert!(m("^(ab)+$", &"ab".repeat(40)));
+        // Deeply nested quantified group: depth must count the
+        // nesting per occurrence, or this overflows the stack
+        // long before the cap (regression: hostile-parser fuzz).
+        let nested = "((((((((((a))))))))))*$";
+        let result = regex_matches(nested, &"a".repeat(200), false);
+        assert!(result.is_err(), "nested depth cap reported: {result:?}");
+        assert!(m(nested, &"a".repeat(5)));
     }
 
     #[test]

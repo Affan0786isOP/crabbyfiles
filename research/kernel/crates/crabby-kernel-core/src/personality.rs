@@ -246,18 +246,30 @@ fn validate_component(comp: &[u8]) -> Result<(), KernelError> {
     // Trailing dot/space and ADS/drive colons are Windows aliases;
     // refuse them in both personalities so a Linux process cannot
     // plant a name a Windows process would interpret differently.
-    if comp.ends_with(b".") || comp.ends_with(b" ") {
+    if comp.ends_with(b".") || comp.ends_with(b" ") || comp.starts_with(b" ") {
         return Err(KernelError::InvalidArgument);
     }
     for &b in comp {
-        if b < 0x20 || b == 0x7f || b == b':' || b == b'\\' || b == 0 {
+        // Printable ASCII only, minus the characters Windows
+        // forbids or interprets (<>:"/\\|?*): a name one
+        // personality can plant must mean the same in the other.
+        if !(0x20..=0x7e).contains(&b)
+            || matches!(b, b':' | b'\\' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*')
+        {
             return Err(KernelError::InvalidArgument);
         }
     }
     // Windows reserved device names, with or without extension.
     let stem_end = comp.iter().position(|&b| b == b'.').unwrap_or(comp.len());
-    let stem = &comp[..stem_end];
-    let reserved: [&[u8]; 7] = [b"CON", b"PRN", b"AUX", b"NUL", b"COM1", b"LPT1", b"CONIN$"];
+    // Windows trims trailing spaces/dots from the stem too:
+    // "CON .txt" is still the CON device there.
+    let mut stem = &comp[..stem_end];
+    while matches!(stem.last(), Some(b' ') | Some(b'.')) {
+        stem = &stem[..stem.len() - 1];
+    }
+    let reserved: [&[u8]; 8] = [
+        b"CON", b"PRN", b"AUX", b"NUL", b"COM1", b"LPT1", b"CONIN$", b"CONOUT$",
+    ];
     for r in reserved {
         if stem.eq_ignore_ascii_case(r) {
             return Err(KernelError::InvalidArgument);
@@ -278,7 +290,10 @@ fn validate_component(comp: &[u8]) -> Result<(), KernelError> {
 /// under a directory capability; there is no cwd to escape from
 /// and `..` is refused outright rather than resolved).
 pub fn normalize_posix_path(path: &[u8]) -> Result<NormalizedName, KernelError> {
-    if path.is_empty() || path.contains(&0) {
+    // Bounded work: a valid name is at most MAX_NAME bytes plus
+    // separators; megabytes of slashes are refused up front
+    // instead of scanned.
+    if path.is_empty() || path.len() > MAX_NAME + 16 || path.contains(&0) {
         return Err(KernelError::InvalidArgument);
     }
     let mut components: [&[u8]; 16] = [&[]; 16];
@@ -315,9 +330,41 @@ pub fn normalize_windows_path(path: &[u16]) -> Result<NormalizedName, KernelErro
         ascii[i] = unit as u8;
     }
     let mut rest = &ascii[..path.len()];
-    // NT object-manager prefix \??\ (also spelled \\?\ in Win32).
-    if rest.starts_with(b"\\??\\") {
+    // Win32 extended-length \\?\ and NT \??\ prefixes, only
+    // before a drive path. UNC (\\server\share), device
+    // (\Device\...), and pipe paths are refused, not aliased
+    // into the local namespace.
+    // Separator- and case-agnostic: Windows treats '/' as a
+    // separator and the device namespace case-insensitively, so
+    // `//server/share`, `/device/...`, and `\DEVICE\...` are the
+    // same escapes as their backslash spellings.
+    let sep = |b: u8| b == b'\\' || b == b'/';
+    let starts_ci = |rest: &[u8], prefix: &[u8]| {
+        rest.len() >= prefix.len()
+            && rest[..prefix.len()]
+                .iter()
+                .zip(prefix)
+                .all(|(&a, &b)| a.eq_ignore_ascii_case(&b) || (sep(a) && sep(b)))
+    };
+    let extended = rest.len() >= 4
+        && sep(rest[0])
+        && ((sep(rest[1]) && rest[2] == b'?' && sep(rest[3]))
+            || (rest[1] == b'?' && rest[2] == b'?' && sep(rest[3])));
+    if extended {
         rest = &rest[4..];
+        if !(rest.len() >= 3 && rest[0].is_ascii_alphabetic() && rest[1] == b':' && sep(rest[2])) {
+            return Err(KernelError::InvalidArgument);
+        }
+    } else if (rest.len() >= 2 && sep(rest[0]) && sep(rest[1]))
+        || starts_ci(rest, br"\device\")
+        || starts_ci(rest, br"\dosdevices\")
+        || starts_ci(rest, br"\global??\")
+        || (rest.len() > 1
+            && sep(rest[0])
+            && (rest[1..].eq_ignore_ascii_case(b"device")
+                || rest[1..].eq_ignore_ascii_case(b"dosdevices")))
+    {
+        return Err(KernelError::InvalidArgument);
     }
     // Drive prefix X:\ or X:/ — after this, any remaining colon
     // is an alternate-data-stream attempt and validate_component
@@ -329,6 +376,13 @@ pub fn normalize_windows_path(path: &[u16]) -> Result<NormalizedName, KernelErro
     {
         rest = &rest[3..];
     }
+    // Windows lookup is case-insensitive: fold to lowercase so
+    // Notes.txt and notes.txt are the same object.
+    let mut folded = [0u8; MAX_NAME + 8];
+    for (i, &b) in rest.iter().enumerate() {
+        folded[i] = b.to_ascii_lowercase();
+    }
+    let rest = &folded[..rest.len()];
     let mut components: [&[u8]; 16] = [&[]; 16];
     let mut count = 0usize;
     for comp in rest.split(|&b| b == b'\\' || b == b'/') {
@@ -463,6 +517,7 @@ pub enum KernelOpKind {
     Wait,
     Exit,
     GetPid,
+    Query,
 }
 
 /// One row of the structured syscall table: what an operation
@@ -540,6 +595,14 @@ pub const SYSCALL_TABLE: &[SyscallDescriptor] = &[
         required_rights: Rights::NONE,
         object_kind: None,
         mutating: true,
+        undoable: false,
+    },
+    SyscallDescriptor {
+        kind: KernelOpKind::Query,
+        name: "query",
+        required_rights: Rights::QUERY,
+        object_kind: None,
+        mutating: false,
         undoable: false,
     },
     SyscallDescriptor {
@@ -625,6 +688,11 @@ pub enum CommonRequest {
         code: i32,
     },
     GetPid,
+    /// Inspect size (file/dir) or exit code (process, -1 while
+    /// running) under a QUERY capability.
+    Query {
+        handle: ForeignHandle,
+    },
 }
 
 impl CommonRequest {
@@ -638,6 +706,7 @@ impl CommonRequest {
             CommonRequest::Wait { .. } => KernelOpKind::Wait,
             CommonRequest::Exit { .. } => KernelOpKind::Exit,
             CommonRequest::GetPid => KernelOpKind::GetPid,
+            CommonRequest::Query { .. } => KernelOpKind::Query,
         }
     }
 }
@@ -877,7 +946,8 @@ pub fn translate_windows(req: WindowsRequest) -> Result<CommonRequest, KernelErr
                 (true, false, false) => AccessMode::Read,
                 (false, true, false) => AccessMode::Write,
                 (true, true, _) => AccessMode::ReadWrite,
-                (false, false, true) => AccessMode::Append,
+                (false, _, true) => AccessMode::Append,
+                (true, false, true) => AccessMode::ReadWrite,
                 // SYNCHRONIZE-only or empty access opens nothing
                 // this subset can honour.
                 _ => return Err(KernelError::InvalidArgument),
@@ -980,6 +1050,13 @@ struct Object {
     size: u64,
     exit_code: Option<i32>,
     owner_pid: u32,
+    /// Directory object this file lives in. Files created via
+    /// Open are scoped to the directory capability used: a
+    /// capability for directory B cannot name, open, or collide
+    /// with a file created in directory A. `None` is the
+    /// kernel-registered root namespace (pre-existing objects
+    /// the kernel itself placed, e.g. shared files/images).
+    parent: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1002,9 +1079,26 @@ struct HandleEntry {
 
 #[derive(Debug, Clone, Copy)]
 enum Inverse {
-    TruncateTo { object: u64, prev_size: u64 },
-    RemoveCreated { object: u64 },
-    TerminateSpawned { object: u64 },
+    /// Restore `prev_size`, but only if the object still has
+    /// exactly `expected_size` (the size this operation left):
+    /// undoing over later writes would destroy them.
+    TruncateTo {
+        object: u64,
+        prev_size: u64,
+        expected_size: u64,
+    },
+    RemoveCreated {
+        object: u64,
+    },
+    /// Agent create+write: remove the file only if it still has
+    /// exactly the size that write left.
+    RemoveCreatedWithSize {
+        object: u64,
+        expected_size: u64,
+    },
+    TerminateSpawned {
+        object: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1055,6 +1149,9 @@ pub struct PersonalityKernel {
     next_object: u64,
     next_handle: u32,
     next_pid: u32,
+    /// Set by dispatch_inner: actual object/mutating for audit.
+    audit_object: Option<u64>,
+    audit_mutating: bool,
 }
 
 impl PersonalityKernel {
@@ -1074,6 +1171,8 @@ impl PersonalityKernel {
             next_object: 1,
             next_handle: 3, // above Linux stdio / Windows pseudo range
             next_pid: 100,
+            audit_object: None,
+            audit_mutating: false,
         }
     }
 
@@ -1087,6 +1186,10 @@ impl PersonalityKernel {
         &mut self,
         binding: ProcessBinding,
     ) -> Result<KernelObjectId, KernelError> {
+        if binding.pid == 0 {
+            // pid 0 is the owner_pid sentinel for kernel objects.
+            return Err(KernelError::InvalidArgument);
+        }
         if self.is_registered(binding) {
             let id = self
                 .objects
@@ -1101,12 +1204,23 @@ impl PersonalityKernel {
                 .ok_or(KernelError::NotFound)?;
             return Ok(KernelObjectId(id));
         }
+        // Preflight both tables: claiming the process slot and
+        // then failing to allocate its object would leave a
+        // half-registered binding that dispatch accepts.
+        if !self.processes.iter().any(|p| p.is_none()) || !self.objects.iter().any(|o| o.is_none())
+        {
+            return Err(KernelError::TableFull);
+        }
         let slot = self
             .processes
             .iter_mut()
             .find(|p| p.is_none())
             .ok_or(KernelError::TableFull)?;
         *slot = Some(binding);
+        // Spawn must never assign a pid that is already registered.
+        if binding.pid >= self.next_pid && binding.pid < u32::MAX {
+            self.next_pid = binding.pid + 1;
+        }
         let id = self.alloc_object(Object {
             id: 0,
             kind: ObjectKind::Process,
@@ -1116,12 +1230,25 @@ impl PersonalityKernel {
             size: 0,
             exit_code: None,
             owner_pid: binding.pid,
+            parent: None,
         })?;
         Ok(KernelObjectId(id))
     }
 
     fn is_registered(&self, binding: ProcessBinding) -> bool {
         self.processes.iter().flatten().any(|p| *p == binding)
+    }
+
+    /// Registered and not exited: the only bindings that may
+    /// hold or exercise authority.
+    fn is_live_binding(&self, binding: ProcessBinding) -> bool {
+        self.is_registered(binding)
+            && !self.objects.iter().flatten().any(|o| {
+                o.kind == ObjectKind::Process
+                    && o.owner_pid == binding.pid
+                    && o.owner == binding.personality
+                    && o.exit_code.is_some()
+            })
     }
 
     /// Register a pre-existing object (e.g. the root directory,
@@ -1134,6 +1261,7 @@ impl PersonalityKernel {
         owner: Personality,
         shared: bool,
     ) -> Result<KernelObjectId, KernelError> {
+        self.check_no_duplicate_name(name, None)?;
         let id = self.alloc_object(Object {
             id: 0,
             kind,
@@ -1143,11 +1271,72 @@ impl PersonalityKernel {
             size: 0,
             exit_code: None,
             owner_pid: 0,
+            parent: None,
         })?;
         Ok(KernelObjectId(id))
     }
 
+    fn check_no_duplicate_name(
+        &self,
+        name: Option<NormalizedName>,
+        parent: Option<u64>,
+    ) -> Result<(), KernelError> {
+        // Duplicate (name, parent) would shadow: lookup finds
+        // the first, the second is unreachable/wrong-kind bait.
+        if name.is_some()
+            && self
+                .objects
+                .iter()
+                .flatten()
+                .any(|o| o.name == name && o.parent == parent)
+        {
+            return Err(KernelError::AlreadyExists);
+        }
+        Ok(())
+    }
+
+    /// Register a pre-existing object inside a directory, so
+    /// only a capability for that directory can name it.
+    pub fn register_object_in(
+        &mut self,
+        directory: KernelObjectId,
+        kind: ObjectKind,
+        name: Option<NormalizedName>,
+        owner: Personality,
+        shared: bool,
+    ) -> Result<KernelObjectId, KernelError> {
+        let dir = self.object(directory.0).ok_or(KernelError::NotFound)?;
+        if dir.kind != ObjectKind::Directory {
+            return Err(KernelError::WrongKind);
+        }
+        self.check_no_duplicate_name(name, Some(directory.0))?;
+        let id = self.alloc_object(Object {
+            id: 0,
+            kind,
+            name,
+            owner,
+            shared,
+            size: 0,
+            exit_code: None,
+            owner_pid: 0,
+            parent: Some(directory.0),
+        })?;
+        Ok(KernelObjectId(id))
+    }
+
+    fn has_grant_slot(&self) -> bool {
+        self.grants
+            .iter()
+            .any(|g| g.is_none() || (!g.unwrap().live && g.unwrap().generation < u32::MAX))
+    }
+    fn has_handle_slot(&self) -> bool {
+        self.handles.iter().any(|h| h.is_none())
+    }
+
     fn alloc_object(&mut self, mut obj: Object) -> Result<u64, KernelError> {
+        if self.next_object == u64::MAX {
+            return Err(KernelError::TableFull); // ids must not wrap/reuse
+        }
         let slot = self
             .objects
             .iter_mut()
@@ -1182,6 +1371,9 @@ impl PersonalityKernel {
         if !rights.is_known() || rights == Rights::NONE {
             return Err(KernelError::InvalidArgument);
         }
+        if !self.is_live_binding(binding) {
+            return Err(KernelError::UnknownProcess);
+        }
         let obj = self.object(object.0).ok_or(KernelError::NotFound)?;
         if obj.owner != binding.personality && !obj.shared {
             return Err(KernelError::AccessDenied);
@@ -1204,13 +1396,18 @@ impl PersonalityKernel {
                     chosen = Some(i);
                     break;
                 }
-                Some(grant) if !grant.live && chosen.is_none() => chosen = Some(i),
+                // A slot whose generation would wrap is retired,
+                // not reused: wrapping to 1 could resurrect the
+                // slot's first token if fields happen to match.
+                Some(grant) if !grant.live && grant.generation < u32::MAX && chosen.is_none() => {
+                    chosen = Some(i)
+                }
                 _ => {}
             }
         }
         let idx = chosen.ok_or(KernelError::TableFull)?;
         let generation = match self.grants[idx] {
-            Some(old) => old.generation.wrapping_add(1).max(1),
+            Some(old) => old.generation + 1,
             None => 1,
         };
         self.grants[idx] = Some(Grant {
@@ -1257,8 +1454,12 @@ impl PersonalityKernel {
     /// Revoke a grant. Kernel-side; the token becomes a forgery
     /// from this moment on, including after slot reuse.
     pub fn revoke(&mut self, token: CapabilityToken) {
-        if let Some(Some(grant)) = self.grants.get_mut(token.slot as usize) {
-            if grant.generation == token.generation && grant.object == token.object {
+        // Full token validation: slot+generation+object are
+        // small guessable integers, so revoking on those alone
+        // would let anyone kill another process's grant.
+        let binding = ProcessBinding::new(token.pid, token.personality);
+        if self.validate(binding, token).is_ok() {
+            if let Some(Some(grant)) = self.grants.get_mut(token.slot as usize) {
                 grant.live = false;
             }
         }
@@ -1329,11 +1530,123 @@ impl PersonalityKernel {
         token: CapabilityToken,
         rights: Rights,
     ) -> Result<CapabilityToken, KernelError> {
+        self.attenuate_audited(binding, token, rights, &mut NullAuditSink)
+    }
+
+    /// Audited attenuation with dedupe + per-binding quota, so
+    /// looping it cannot starve every other binding's grants.
+    pub fn attenuate_audited(
+        &mut self,
+        binding: ProcessBinding,
+        token: CapabilityToken,
+        rights: Rights,
+        sink: &mut dyn AuditSink,
+    ) -> Result<CapabilityToken, KernelError> {
+        let result = self.attenuate_inner(binding, token, rights);
+        let outcome = if result.is_ok() {
+            AuditOutcome::Allowed
+        } else {
+            AuditOutcome::Denied
+        };
+        self.audit(
+            sink,
+            binding,
+            "attenuate",
+            Some(token.object),
+            outcome,
+            false,
+        );
+        result
+    }
+
+    fn attenuate_inner(
+        &mut self,
+        binding: ProcessBinding,
+        token: CapabilityToken,
+        rights: Rights,
+    ) -> Result<CapabilityToken, KernelError> {
+        if !self.is_live_binding(binding) {
+            return Err(KernelError::UnknownProcess);
+        }
         let grant = self.validate(binding, token)?;
         if !rights.is_known() || rights == Rights::NONE || !rights.is_subset_of(grant.rights) {
             return Err(KernelError::AccessDenied);
         }
-        self.install_grant(binding, grant.object, rights)
+        self.install_grant_deduped(binding, grant.object, rights)
+    }
+
+    fn install_grant_deduped(
+        &mut self,
+        binding: ProcessBinding,
+        object: u64,
+        rights: Rights,
+    ) -> Result<CapabilityToken, KernelError> {
+        // Identical live grant: return its token, no new slot.
+        for (i, g) in self.grants.iter().enumerate() {
+            if let Some(g) = g {
+                if g.live
+                    && g.object == object
+                    && g.rights == rights
+                    && g.pid == binding.pid
+                    && g.personality == binding.personality
+                {
+                    return Ok(self.token_for(i as u16, g.generation, object, rights, binding));
+                }
+            }
+        }
+        // Per-binding quota (quarter of the table).
+        let live = self
+            .grants
+            .iter()
+            .flatten()
+            .filter(|g| g.live && g.pid == binding.pid && g.personality == binding.personality)
+            .count();
+        if live >= MAX_GRANTS / 4 {
+            return Err(KernelError::TableFull);
+        }
+        self.install_grant(binding, object, rights)
+    }
+
+    /// Delegate a narrowed token to another live binding. The
+    /// recipient must be able to see the object (owner
+    /// personality or explicitly shared); the delegator's own
+    /// token is unchanged.
+    pub fn delegate(
+        &mut self,
+        binding: ProcessBinding,
+        token: CapabilityToken,
+        recipient: ProcessBinding,
+        rights: Rights,
+        sink: &mut dyn AuditSink,
+    ) -> Result<CapabilityToken, KernelError> {
+        let result = (|| {
+            if !self.is_live_binding(binding) || !self.is_live_binding(recipient) {
+                return Err(KernelError::UnknownProcess);
+            }
+            let grant = self.validate(binding, token)?;
+            if !rights.is_known() || rights == Rights::NONE || !rights.is_subset_of(grant.rights) {
+                return Err(KernelError::AccessDenied);
+            }
+            let obj = self.object(grant.object).ok_or(KernelError::NotFound)?;
+            if obj.owner != recipient.personality && !obj.shared {
+                return Err(KernelError::AccessDenied);
+            }
+            self.install_grant_deduped(recipient, grant.object, rights)
+        })();
+        let outcome = if result.is_ok() {
+            AuditOutcome::Allowed
+        } else {
+            AuditOutcome::Denied
+        };
+        self.audit(
+            sink,
+            binding,
+            "delegate",
+            Some(token.object),
+            outcome,
+            false,
+        );
+        result
     }
 
     fn resolve_handle(
@@ -1362,6 +1675,9 @@ impl PersonalityKernel {
         binding: ProcessBinding,
         object: u64,
     ) -> Result<ForeignHandle, KernelError> {
+        if self.next_handle == u32::MAX {
+            return Err(KernelError::TableFull);
+        }
         let slot = self
             .handles
             .iter_mut()
@@ -1393,7 +1709,7 @@ impl PersonalityKernel {
         mutating: bool,
     ) -> u64 {
         let seq = self.audit_next;
-        self.audit_next += 1;
+        self.audit_next = self.audit_next.saturating_add(1);
         let record = AuditRecord {
             seq,
             pid: binding.pid,
@@ -1421,8 +1737,26 @@ impl PersonalityKernel {
     }
 
     fn record_undo(&mut self, binding: ProcessBinding, inverse: Inverse) -> Option<UndoToken> {
+        // Reuse spent slots: used records otherwise exhaust the
+        // table after MAX_UNDO mutations for the kernel's life.
+        // Full of unspent records: evict the oldest (its token
+        // becomes a forgery) rather than silently returning no
+        // undo for a mutation the table calls undoable.
         let seq = self.audit_next; // unique: audit seq of this op follows
-        let slot = self.undo_records.iter_mut().find(|u| u.is_none())?;
+        let idx = match self
+            .undo_records
+            .iter()
+            .position(|u| u.is_none() || u.unwrap().used)
+        {
+            Some(i) => i,
+            None => self
+                .undo_records
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, u)| u.unwrap().seq)
+                .map(|(i, _)| i)?,
+        };
+        let slot = &mut self.undo_records[idx];
         *slot = Some(UndoRecord {
             seq,
             pid: binding.pid,
@@ -1434,6 +1768,31 @@ impl PersonalityKernel {
             seq,
             check: mix(self.secret, &[0x554e_444f, seq, binding.pid as u64]),
         })
+    }
+
+    /// Compose create+write undo for the agent gateway: spends
+    /// the create undo record and returns one token whose undo
+    /// removes the created file (if unchanged since the write),
+    /// instead of leaving an empty file squatting the name.
+    pub fn compose_create_write_undo(
+        &mut self,
+        binding: ProcessBinding,
+        create_undo: UndoToken,
+        object: KernelObjectId,
+        expected_size: u64,
+    ) -> Option<UndoToken> {
+        let idx = self
+            .undo_records
+            .iter()
+            .position(|u| matches!(u, Some(r) if r.seq == create_undo.seq && !r.used))?;
+        self.undo_records[idx].as_mut().unwrap().used = true;
+        self.record_undo(
+            binding,
+            Inverse::RemoveCreatedWithSize {
+                object: object.0,
+                expected_size,
+            },
+        )
     }
 
     /// Undo a previous invertible mutation. Single-use, bound
@@ -1455,6 +1814,9 @@ impl PersonalityKernel {
     }
 
     fn undo_inner(&mut self, binding: ProcessBinding, token: UndoToken) -> Result<(), KernelError> {
+        if !self.is_live_binding(binding) {
+            return Err(KernelError::UnknownProcess);
+        }
         let expected = mix(self.secret, &[0x554e_444f, token.seq, binding.pid as u64]);
         if !ct_eq(expected, token.check) {
             return Err(KernelError::InvalidCapability);
@@ -1469,11 +1831,15 @@ impl PersonalityKernel {
             return Err(KernelError::InvalidCapability);
         }
         match record.inverse {
-            Inverse::TruncateTo { object, prev_size } => {
-                if let Some(obj) = self.object_mut(object) {
-                    obj.size = prev_size;
-                }
-            }
+            Inverse::TruncateTo {
+                object,
+                prev_size,
+                expected_size,
+            } => match self.object_mut(object) {
+                Some(obj) if obj.size == expected_size => obj.size = prev_size,
+                Some(_) => return Err(KernelError::AccessDenied),
+                None => {}
+            },
             Inverse::RemoveCreated { object } => {
                 // Only remove if still empty: undo must not
                 // destroy data written after creation.
@@ -1491,6 +1857,22 @@ impl PersonalityKernel {
                     None => {}
                 }
             }
+            Inverse::RemoveCreatedWithSize {
+                object,
+                expected_size,
+            } => match self.object(object) {
+                Some(obj) if obj.size == expected_size => {
+                    if let Some(slot) = self
+                        .objects
+                        .iter_mut()
+                        .find(|o| matches!(o, Some(x) if x.id == object))
+                    {
+                        *slot = None;
+                    }
+                }
+                Some(_) => return Err(KernelError::AccessDenied),
+                None => {}
+            },
             Inverse::TerminateSpawned { object } => {
                 if let Some(obj) = self.object_mut(object) {
                     if obj.exit_code.is_none() {
@@ -1533,19 +1915,21 @@ impl PersonalityKernel {
         sink: &mut dyn AuditSink,
     ) -> Result<DispatchOutcome, KernelError> {
         let desc = descriptor(request.kind());
-        let result = if self.is_registered(binding) {
+        let result = if self.is_live_binding(binding) {
             self.dispatch_inner(binding, token, request)
         } else {
             Err(KernelError::UnknownProcess)
         };
-        let (outcome, object) = match &result {
-            Ok(out) => (AuditOutcome::Allowed, out.capability.map(|c| c.object)),
+        let outcome = match &result {
+            Ok(_) => AuditOutcome::Allowed,
             Err(KernelError::AccessDenied)
             | Err(KernelError::InvalidCapability)
-            | Err(KernelError::UnknownProcess) => (AuditOutcome::Denied, None),
-            Err(_) => (AuditOutcome::Failed, None),
+            | Err(KernelError::UnknownProcess) => AuditOutcome::Denied,
+            Err(_) => AuditOutcome::Failed,
         };
-        self.audit(sink, binding, desc.name, object, outcome, desc.mutating);
+        let object = self.audit_object;
+        let mutating = self.audit_mutating;
+        self.audit(sink, binding, desc.name, object, outcome, mutating);
         result
     }
 
@@ -1576,19 +1960,47 @@ impl PersonalityKernel {
         token: Option<CapabilityToken>,
         request: CommonRequest,
     ) -> Result<DispatchOutcome, KernelError> {
+        self.audit_object = None;
+        self.audit_mutating = descriptor(request.kind()).mutating;
         match request {
-            CommonRequest::GetPid => Ok(DispatchOutcome::value(binding.pid as i64)),
+            CommonRequest::GetPid => {
+                // A presented token is validated even though the
+                // op needs none: forged tokens never audit Allowed.
+                if let Some(t) = token {
+                    self.validate(binding, t)?;
+                }
+                Ok(DispatchOutcome::value(binding.pid as i64))
+            }
             CommonRequest::Exit { code } => {
+                if let Some(t) = token {
+                    self.validate(binding, t)?;
+                }
                 // Mark this binding's own process object exited;
                 // a waiter holding a WAIT capability on it can
                 // now collect the code. Reaping/scheduling is
                 // the shell's job, not modelled here.
+                let mut own = None;
                 if let Some(obj) = self.objects.iter_mut().flatten().find(|o| {
                     o.kind == ObjectKind::Process
                         && o.owner_pid == binding.pid
                         && o.owner == binding.personality
                 }) {
                     obj.exit_code = Some(code);
+                    own = Some(obj.id);
+                }
+                self.audit_object = own;
+                // Exit closes handles and revokes grants: slots
+                // must not leak for the kernel's lifetime.
+                for h in self.handles.iter_mut() {
+                    if matches!(h, Some(e) if e.pid == binding.pid && e.personality == binding.personality)
+                    {
+                        *h = None;
+                    }
+                }
+                for g in self.grants.iter_mut().flatten() {
+                    if g.pid == binding.pid && g.personality == binding.personality {
+                        g.live = false;
+                    }
                 }
                 Ok(DispatchOutcome::value(code as i64))
             }
@@ -1604,22 +2016,32 @@ impl PersonalityKernel {
                 if dir.kind != ObjectKind::Directory {
                     return Err(KernelError::WrongKind);
                 }
-                let mut needed = access.rights();
-                if create {
-                    needed = needed.union(Rights::CREATE);
-                }
-                if !grant.rights.contains(needed) {
+                if !grant.rights.contains(access.rights()) {
                     return Err(KernelError::AccessDenied);
                 }
                 if truncate && !access.rights().contains(Rights::WRITE) {
                     return Err(KernelError::AccessDenied);
                 }
+                // Preflight grant+handle so a TableFull failure
+                // cannot leave a created/truncated file behind
+                // with its undo token lost.
+                if !self.has_grant_slot() || !self.has_handle_slot() || self.next_handle == u32::MAX
+                {
+                    return Err(KernelError::TableFull);
+                }
                 let existing = self
                     .objects
                     .iter()
                     .flatten()
-                    .find(|o| o.name == Some(name))
+                    .find(|o| {
+                        o.name == Some(name)
+                            && (o.parent == Some(grant.object) || o.parent.is_none())
+                    })
                     .map(|o| o.id);
+                self.audit_mutating = truncate
+                    && existing
+                        .and_then(|id| self.object(id))
+                        .is_some_and(|o| o.size > 0);
                 let (object_id, mut undo) = match existing {
                     Some(id) => {
                         let obj = self.object(id).unwrap();
@@ -1638,6 +2060,7 @@ impl PersonalityKernel {
                                 Inverse::TruncateTo {
                                     object: id,
                                     prev_size: prev,
+                                    expected_size: 0,
                                 },
                             );
                             self.object_mut(id).unwrap().size = 0;
@@ -1648,6 +2071,12 @@ impl PersonalityKernel {
                         if !create {
                             return Err(KernelError::NotFound);
                         }
+                        // CREATE is required only for actual
+                        // creation, not opening an existing file.
+                        if !grant.rights.contains(Rights::CREATE) {
+                            return Err(KernelError::AccessDenied);
+                        }
+                        self.audit_mutating = true;
                         let id = self.alloc_object(Object {
                             id: 0,
                             kind: ObjectKind::File,
@@ -1657,11 +2086,13 @@ impl PersonalityKernel {
                             size: 0,
                             exit_code: None,
                             owner_pid: binding.pid,
+                            parent: Some(grant.object),
                         })?;
                         let undo = self.record_undo(binding, Inverse::RemoveCreated { object: id });
                         (id, undo)
                     }
                 };
+                self.audit_object = Some(object_id);
                 let rights = access.rights().union(Rights::QUERY);
                 let capability = self.install_grant(binding, object_id, rights)?;
                 let handle = self.install_handle(binding, object_id)?;
@@ -1683,24 +2114,31 @@ impl PersonalityKernel {
                 if grant.object != object_id {
                     return Err(KernelError::AccessDenied);
                 }
-                let obj = self.object(object_id).ok_or(KernelError::NotFound)?;
+                let obj = *self.object(object_id).ok_or(KernelError::NotFound)?;
                 if obj.kind != ObjectKind::File {
                     return Err(KernelError::WrongKind);
                 }
+                self.audit_object = Some(object_id);
                 let needed = if writing { Rights::WRITE } else { Rights::READ };
                 if !grant.rights.contains(needed) {
                     return Err(KernelError::AccessDenied);
                 }
                 if writing {
                     let prev = obj.size;
-                    let undo = self.record_undo(
-                        binding,
-                        Inverse::TruncateTo {
-                            object: object_id,
-                            prev_size: prev,
-                        },
-                    );
-                    self.object_mut(object_id).unwrap().size = prev + len as u64;
+                    let new_size = prev.saturating_add(len as u64);
+                    let undo = if len == 0 {
+                        None
+                    } else {
+                        self.record_undo(
+                            binding,
+                            Inverse::TruncateTo {
+                                object: object_id,
+                                prev_size: prev,
+                                expected_size: new_size,
+                            },
+                        )
+                    };
+                    self.object_mut(object_id).unwrap().size = new_size;
                     let mut out = DispatchOutcome::value(len as i64);
                     out.undo = undo;
                     Ok(out)
@@ -1718,6 +2156,15 @@ impl PersonalityKernel {
                 if grant.object != object_id {
                     return Err(KernelError::AccessDenied);
                 }
+                // Close policy: QUERY alone cannot close; an
+                // access/wait right is required.
+                if !grant.rights.contains(Rights::READ)
+                    && !grant.rights.contains(Rights::WRITE)
+                    && !grant.rights.contains(Rights::WAIT)
+                {
+                    return Err(KernelError::AccessDenied);
+                }
+                self.audit_object = Some(object_id);
                 if let Some(slot) = self.handles.iter_mut().find(|h| {
                     matches!(h, Some(e) if e.pid == binding.pid
                         && e.personality == binding.personality
@@ -1740,7 +2187,10 @@ impl PersonalityKernel {
                     .objects
                     .iter()
                     .flatten()
-                    .find(|o| o.name == Some(image))
+                    .find(|o| {
+                        o.name == Some(image)
+                            && (o.parent == Some(grant.object) || o.parent.is_none())
+                    })
                     .map(|o| o.id)
                     .ok_or(KernelError::NotFound)?;
                 let img = self.object(image_id).unwrap();
@@ -1748,11 +2198,42 @@ impl PersonalityKernel {
                 if img.kind != ObjectKind::File {
                     return Err(KernelError::WrongKind);
                 }
+                // Preflight every table spawn touches, so failure
+                // cannot leave a half-registered child behind.
+                if !self.processes.iter().any(|p| p.is_none())
+                    || !self.objects.iter().any(|o| o.is_none())
+                    || !self.has_grant_slot()
+                    || !self.has_handle_slot()
+                    || self.next_handle == u32::MAX
+                    || self.next_pid == u32::MAX
+                {
+                    return Err(KernelError::TableFull);
+                }
                 // Child inherits the parent's personality. There
                 // is no spawn-into-another-personality operation;
                 // cross-personality launch is a host decision
                 // that would register a fresh binding and mint
                 // fresh capabilities, never a syscall flag.
+                // Skip any pid already registered or owning a
+                // process object (manual registration may have
+                // claimed the next spawn pid).
+                while self.next_pid < u32::MAX
+                    && (self
+                        .processes
+                        .iter()
+                        .flatten()
+                        .any(|p| p.pid == self.next_pid)
+                        || self
+                            .objects
+                            .iter()
+                            .flatten()
+                            .any(|o| o.kind == ObjectKind::Process && o.owner_pid == self.next_pid))
+                {
+                    self.next_pid += 1;
+                }
+                if self.next_pid == u32::MAX {
+                    return Err(KernelError::TableFull);
+                }
                 let child_pid = self.next_pid;
                 self.next_pid += 1;
                 let child = ProcessBinding::new(child_pid, binding.personality);
@@ -1771,7 +2252,9 @@ impl PersonalityKernel {
                     size: 0,
                     exit_code: None,
                     owner_pid: child_pid,
+                    parent: None,
                 })?;
+                self.audit_object = Some(object_id);
                 let undo =
                     self.record_undo(binding, Inverse::TerminateSpawned { object: object_id });
                 let capability =
@@ -1791,17 +2274,64 @@ impl PersonalityKernel {
                 if grant.object != object_id {
                     return Err(KernelError::AccessDenied);
                 }
-                let obj = self.object(object_id).ok_or(KernelError::NotFound)?;
+                let obj = *self.object(object_id).ok_or(KernelError::NotFound)?;
                 if obj.kind != ObjectKind::Process {
                     return Err(KernelError::WrongKind);
                 }
                 if !grant.rights.contains(Rights::WAIT) {
                     return Err(KernelError::AccessDenied);
                 }
+                self.audit_object = Some(object_id);
+                let child = ProcessBinding::new(obj.owner_pid, obj.owner);
                 match obj.exit_code {
-                    Some(code) => Ok(DispatchOutcome::value(code as i64)),
+                    Some(code) => {
+                        // Wait reaps: binding, process object,
+                        // and the child's handles/grants are
+                        // freed, so spawn/exit/wait cycles do
+                        // not exhaust the fixed tables.
+                        for p in self.processes.iter_mut() {
+                            if *p == Some(child) {
+                                *p = None;
+                            }
+                        }
+                        for h in self.handles.iter_mut() {
+                            if matches!(h, Some(e) if e.pid == child.pid && e.personality == child.personality)
+                            {
+                                *h = None;
+                            }
+                        }
+                        for g in self.grants.iter_mut().flatten() {
+                            if g.pid == child.pid && g.personality == child.personality {
+                                g.live = false;
+                            }
+                        }
+                        if let Some(slot) = self
+                            .objects
+                            .iter_mut()
+                            .find(|o| matches!(o, Some(x) if x.id == object_id))
+                        {
+                            *slot = None;
+                        }
+                        Ok(DispatchOutcome::value(code as i64))
+                    }
                     None => Err(KernelError::WouldBlock),
                 }
+            }
+            CommonRequest::Query { handle } => {
+                let grant = self.require_token(binding, token)?;
+                let object_id = self.resolve_handle(binding, handle)?;
+                if grant.object != object_id {
+                    return Err(KernelError::AccessDenied);
+                }
+                if !grant.rights.contains(Rights::QUERY) {
+                    return Err(KernelError::AccessDenied);
+                }
+                let obj = *self.object(object_id).ok_or(KernelError::NotFound)?;
+                self.audit_object = Some(object_id);
+                Ok(DispatchOutcome::value(match obj.kind {
+                    ObjectKind::Process => obj.exit_code.map(|c| c as i64).unwrap_or(-1),
+                    _ => obj.size.min(i64::MAX as u64) as i64,
+                }))
             }
         }
     }
@@ -1845,45 +2375,78 @@ pub mod agent {
                 SemanticAction::WriteFile { name, len } => (2u64, *name, *len as u64),
                 SemanticAction::Launch { name } => (3u64, *name, 0),
             };
-            let mut words = [0u64; 10];
-            words[0] = tag;
-            words[1] = len;
-            words[2] = name.len() as u64;
-            for (i, chunk) in name.chunks(8).take(7).enumerate() {
+            // Hash every name byte: truncating at a fixed chunk
+            // count would let a confirmation for one long name
+            // authorize a different name sharing the prefix.
+            let mut h = mix(0xa6e7_7a6e_7a6e_7a6e, &[tag, len, name.len() as u64]);
+            for chunk in name.chunks(8) {
                 let mut w = 0u64;
                 for (j, &b) in chunk.iter().enumerate() {
                     w |= (b as u64) << (8 * j);
                 }
-                words[3 + i] = w;
+                h = mix(h, &[w]);
             }
-            mix(0xa6e7_7a6e_7a6e_7a6e, &words)
+            h
         }
     }
 
-    /// Host-issued confirmation, bound to one exact action.
-    /// Only [`HostAuthority`] can mint one; swapping the action
-    /// after confirmation invalidates it.
+    /// Host-issued confirmation, bound to one exact action and
+    /// single-use: it carries a host nonce the gateway records
+    /// as spent, so approving one write does not authorize
+    /// replaying it forever. Only [`HostAuthority`] can mint
+    /// one; swapping the action after confirmation invalidates it.
     #[derive(Debug, Clone, Copy)]
     pub struct HostConfirmation {
         digest: u64,
+        nonce: u64,
         check: u64,
+        /// Gateway binding + directory object this approval is
+        /// for: a confirmation cannot be spent at another
+        /// gateway sharing the host secret.
+        bound_pid: u32,
+        bound_personality: Personality,
+        bound_directory: u64,
     }
 
     /// The host (user-facing shell) that approves agent
     /// mutations. Lives outside both kernel and gateway.
     pub struct HostAuthority {
         secret: u64,
+        next_nonce: u64,
     }
 
     impl HostAuthority {
         pub fn new(secret: u64) -> Self {
-            HostAuthority { secret }
+            HostAuthority {
+                secret,
+                next_nonce: 1,
+            }
         }
-        pub fn confirm(&self, action: SemanticAction) -> HostConfirmation {
+        pub fn confirm_bound(
+            &mut self,
+            action: SemanticAction,
+            binding: ProcessBinding,
+            directory: KernelObjectId,
+        ) -> HostConfirmation {
             let digest = action.digest();
+            let nonce = self.next_nonce;
+            self.next_nonce = self.next_nonce.saturating_add(1);
             HostConfirmation {
                 digest,
-                check: mix(self.secret, &[digest]),
+                nonce,
+                check: mix(
+                    self.secret,
+                    &[
+                        digest,
+                        nonce,
+                        binding.pid as u64,
+                        personality_tag(binding.personality),
+                        directory.0,
+                    ],
+                ),
+                bound_pid: binding.pid,
+                bound_personality: binding.personality,
+                bound_directory: directory.0,
             }
         }
     }
@@ -1892,6 +2455,9 @@ pub mod agent {
         binding: ProcessBinding,
         directory: Option<CapabilityToken>,
         host_secret: u64,
+        /// Spent confirmation nonces (bounded; when full,
+        /// mutations fail closed rather than forgetting).
+        spent: [Option<u64>; 32],
     }
 
     impl AgentGateway {
@@ -1902,6 +2468,7 @@ pub mod agent {
                 binding,
                 directory: None,
                 host_secret,
+                spent: [None; 32],
             }
         }
 
@@ -1916,14 +2483,67 @@ pub mod agent {
             confirmation: Option<HostConfirmation>,
             sink: &mut dyn AuditSink,
         ) -> Result<DispatchOutcome, KernelError> {
+            // Bounded digest work: names longer than any valid
+            // normalized name are refused before hashing.
+            let name_len = match action {
+                SemanticAction::ReadFile { name, .. }
+                | SemanticAction::WriteFile { name, .. }
+                | SemanticAction::Launch { name } => name.len(),
+            };
+            // Validate name/length before spending a
+            // confirmation: an invalid action must not burn the
+            // host's approval, and the failure is audited.
+            let (name_bytes, action_len) = match action {
+                SemanticAction::ReadFile { name, len }
+                | SemanticAction::WriteFile { name, len } => (name, len),
+                SemanticAction::Launch { name } => (name, 0),
+            };
+            if name_len > MAX_NAME + 16
+                || action_len > IO_MAX
+                || normalize_posix_path(name_bytes).is_err()
+            {
+                kernel.record_external_audit(
+                    self.binding,
+                    action.op_name(),
+                    AuditOutcome::Failed,
+                    action.mutating(),
+                    sink,
+                );
+                return Err(KernelError::InvalidArgument);
+            }
             if action.mutating() {
+                let dir_obj = self.directory.map(|t| t.object).unwrap_or(0);
                 let ok = match confirmation {
                     Some(c) => {
                         c.digest == action.digest()
-                            && ct_eq(c.check, mix(self.host_secret, &[c.digest]))
+                            && c.bound_pid == self.binding.pid
+                            && c.bound_personality == self.binding.personality
+                            && c.bound_directory == dir_obj
+                            && ct_eq(
+                                c.check,
+                                mix(
+                                    self.host_secret,
+                                    &[
+                                        c.digest,
+                                        c.nonce,
+                                        c.bound_pid as u64,
+                                        personality_tag(c.bound_personality),
+                                        c.bound_directory,
+                                    ],
+                                ),
+                            )
+                            && !self.spent.contains(&Some(c.nonce))
+                            && self.spent.iter().any(|s| s.is_none())
                     }
                     None => false,
                 };
+                if ok {
+                    if let Some(c) = confirmation {
+                        if let Some(slot) = self.spent.iter_mut().find(|s| s.is_none()) {
+                            *slot = Some(c.nonce);
+                        }
+                    }
+                }
                 if !ok {
                     kernel.record_external_audit(
                         self.binding,
@@ -1965,6 +2585,11 @@ pub mod agent {
             writing: bool,
             sink: &mut dyn AuditSink,
         ) -> Result<DispatchOutcome, KernelError> {
+            // Validate before opening: an over-long write must
+            // not create the file and then fail.
+            if len > IO_MAX {
+                return Err(KernelError::InvalidArgument);
+            }
             let normalized = normalize_posix_path(name)?;
             let opened = kernel.dispatch(
                 self.binding,
@@ -1987,11 +2612,35 @@ pub mod agent {
             };
             let result = kernel.dispatch(self.binding, cap, request, sink);
             // Always close, even on failure; a close failure
-            // does not mask the operation's own result.
+            // does not mask the operation's own result. The
+            // internal capability is revoked too, or every
+            // file_op leaks a grant slot for the kernel's life.
             let _ = kernel.dispatch(self.binding, cap, CommonRequest::Close { handle }, sink);
+            if let Some(cap) = cap {
+                kernel.revoke(cap);
+            }
+            if result.is_err() {
+                // Roll back a file this call created.
+                if let Some(undo) = opened.undo {
+                    let _ = kernel.undo(self.binding, undo, sink);
+                }
+            }
             let mut out = result?;
-            if out.undo.is_none() {
-                out.undo = opened.undo;
+            match (opened.undo, out.undo) {
+                // Created + wrote: one composite undo that
+                // removes the file, not an empty squatter.
+                (Some(create_undo), Some(_)) if writing => {
+                    if let Some(cap) = cap {
+                        out.undo = kernel.compose_create_write_undo(
+                            self.binding,
+                            create_undo,
+                            cap.object(),
+                            len as u64,
+                        );
+                    }
+                }
+                (Some(create_undo), None) => out.undo = Some(create_undo),
+                _ => {}
             }
             Ok(out)
         }
@@ -2094,7 +2743,7 @@ mod tests {
             }
             assert_eq!(descriptor(a.kind).name, a.name);
         }
-        assert_eq!(SYSCALL_TABLE.len(), 8);
+        assert_eq!(SYSCALL_TABLE.len(), 9);
         // Unknown numbers/names are refused, never guessed.
         assert_eq!(linux_syscall_kind(999), Err(KernelError::NotImplemented));
         assert_eq!(
@@ -2567,7 +3216,7 @@ mod tests {
     #[test]
     fn agent_gateway_needs_capability_and_confirmation() {
         let mut f = fixture();
-        let host = HostAuthority::new(0xA6E7);
+        let mut host = HostAuthority::new(0xA6E7);
         let mut gateway = AgentGateway::new(AGENT, 0xA6E7);
 
         // No capability granted: even a read is denied.
@@ -2610,10 +3259,14 @@ mod tests {
         assert_eq!(f.sink.denied, denied_before + 1);
 
         // Confirmation for a different action does not transfer.
-        let other = host.confirm(SemanticAction::WriteFile {
-            name: b"other.txt",
-            len: 4,
-        });
+        let other = host.confirm_bound(
+            SemanticAction::WriteFile {
+                name: b"other.txt",
+                len: 4,
+            },
+            AGENT,
+            root,
+        );
         assert_eq!(
             gateway
                 .execute(&mut f.kernel, write, Some(other), &mut f.sink)
@@ -2622,7 +3275,7 @@ mod tests {
         );
 
         // Exact confirmation: write succeeds, read needs none.
-        let confirmation = host.confirm(write);
+        let confirmation = host.confirm_bound(write, AGENT, root);
         let written = gateway
             .execute(&mut f.kernel, write, Some(confirmation), &mut f.sink)
             .unwrap();
@@ -2640,22 +3293,25 @@ mod tests {
             .unwrap();
         assert_eq!(read.value, 4);
 
-        // Undo the agent's write through the same kernel hook.
+        // Undo removes the created file entirely (not an empty
+        // squatter): a later read is NotFound.
         f.kernel
             .undo(AGENT, written.undo.unwrap(), &mut f.sink)
             .unwrap();
-        let read = gateway
-            .execute(
-                &mut f.kernel,
-                SemanticAction::ReadFile {
-                    name: b"agent.txt",
-                    len: 100,
-                },
-                None,
-                &mut f.sink,
-            )
-            .unwrap();
-        assert_eq!(read.value, 0);
+        assert_eq!(
+            gateway
+                .execute(
+                    &mut f.kernel,
+                    SemanticAction::ReadFile {
+                        name: b"agent.txt",
+                        len: 100,
+                    },
+                    None,
+                    &mut f.sink,
+                )
+                .err(),
+            Some(KernelError::NotFound)
+        );
     }
 
     #[test]
@@ -2671,5 +3327,427 @@ mod tests {
         assert_eq!(last.seq, f.kernel.audit_len() - 1);
         assert_eq!(last.op, "getpid");
         // AuditRecord has no name/path/content fields by type.
+    }
+    #[test]
+    fn forged_revoke_and_unregistered_mint_do_nothing() {
+        let mut f = fixture();
+        let opened = f.linux_create(b"a.txt");
+        let cap = opened.capability.unwrap();
+        let handle = opened.handle.unwrap();
+        // Guessed slot/generation/object with a bogus check must
+        // not revoke the real grant.
+        let forged = CapabilityToken::from_raw_parts(
+            cap.slot,
+            cap.generation,
+            cap.object,
+            cap.rights,
+            cap.pid,
+            cap.personality,
+            0,
+        );
+        f.kernel.revoke(forged);
+        let read = CommonRequest::Read { handle, len: 1 };
+        assert!(f
+            .kernel
+            .dispatch(LINUX, Some(cap), read, &mut f.sink)
+            .is_ok());
+        // Minting for a never-registered binding is refused, so
+        // the token cannot become valid if that pid registers later.
+        let ghost = ProcessBinding::new(999, Personality::Linux);
+        assert!(f
+            .kernel
+            .mint_capability(ghost, cap.object(), Rights::READ)
+            .is_err());
+    }
+    #[test]
+    fn stale_undo_does_not_destroy_later_writes() {
+        let mut f = fixture();
+        let opened = f.linux_create(b"a.txt");
+        let (cap, handle) = (opened.capability.unwrap(), opened.handle.unwrap());
+        let w1 = f
+            .kernel
+            .dispatch(
+                LINUX,
+                Some(cap),
+                CommonRequest::Write { handle, len: 10 },
+                &mut f.sink,
+            )
+            .unwrap();
+        f.kernel
+            .dispatch(
+                LINUX,
+                Some(cap),
+                CommonRequest::Write { handle, len: 5 },
+                &mut f.sink,
+            )
+            .unwrap();
+        // Undoing the first write now would erase the second.
+        assert!(f.kernel.undo(LINUX, w1.undo.unwrap(), &mut f.sink).is_err());
+        let read = f
+            .kernel
+            .dispatch(
+                LINUX,
+                Some(cap),
+                CommonRequest::Read { handle, len: 100 },
+                &mut f.sink,
+            )
+            .unwrap();
+        assert_eq!(read.value, 15);
+    }
+    #[test]
+    fn host_confirmation_is_single_use() {
+        let mut f = fixture();
+        let mut host = HostAuthority::new(0xA6E7);
+        let mut gateway = AgentGateway::new(AGENT, 0xA6E7);
+        let root = f
+            .kernel
+            .register_object(ObjectKind::Directory, None, Personality::Native, true)
+            .unwrap();
+        let dir = f.kernel.mint_capability(AGENT, root, DIR_RIGHTS).unwrap();
+        gateway.grant_directory(dir);
+        let write = SemanticAction::WriteFile {
+            name: b"agent.txt",
+            len: 4,
+        };
+        let confirmation = host.confirm_bound(write, AGENT, root);
+        assert!(gateway
+            .execute(&mut f.kernel, write, Some(confirmation), &mut f.sink)
+            .is_ok());
+        // Replay of the same approval is denied; a fresh
+        // confirmation for the same action works.
+        assert!(gateway
+            .execute(&mut f.kernel, write, Some(confirmation), &mut f.sink)
+            .is_err());
+        let confirmation = host.confirm_bound(write, AGENT, root);
+        assert!(gateway
+            .execute(&mut f.kernel, write, Some(confirmation), &mut f.sink)
+            .is_ok());
+    }
+    #[test]
+    fn path_aliases_and_unbounded_paths_refused() {
+        for bad in [
+            &b"CON .txt"[..],
+            b"CONOUT$",
+            b"a|b.txt",
+            b"a?b.txt",
+            b" leading.txt",
+            "caf\u{e9}.txt".as_bytes(),
+        ] {
+            assert!(normalize_posix_path(bad).is_err(), "{bad:?}");
+        }
+        let long = [b'/'; 4096];
+        assert!(normalize_posix_path(&long).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::agent::*;
+    use super::*;
+    #[test]
+    fn host_confirmation_binds_full_long_name() {
+        // Names differing only after byte 56 must not share a digest.
+        let mut a = [b'a'; 64];
+        a[63] = b'x';
+        let mut b = [b'a'; 64];
+        b[63] = b'y';
+        let mut host = HostAuthority::new(7);
+        let conf = host.confirm_bound(
+            SemanticAction::WriteFile { name: &a, len: 1 },
+            ProcessBinding::new(50, Personality::Native),
+            KernelObjectId(2),
+        );
+        let mut kernel = PersonalityKernel::new(9);
+        let binding = ProcessBinding::new(50, Personality::Native);
+        kernel.register_process(binding).unwrap();
+        let root = kernel
+            .register_object(ObjectKind::Directory, None, Personality::Native, true)
+            .unwrap();
+        let dir = kernel
+            .mint_capability(
+                binding,
+                root,
+                Rights::READ.union(Rights::WRITE).union(Rights::CREATE),
+            )
+            .unwrap();
+        let mut gw = AgentGateway::new(binding, 7);
+        gw.grant_directory(dir);
+        let mut sink = NullAuditSink;
+        // Confirmation was for `a`, action names `b`: must be denied.
+        assert!(gw
+            .execute(
+                &mut kernel,
+                SemanticAction::WriteFile { name: &b, len: 1 },
+                Some(conf),
+                &mut sink
+            )
+            .is_err());
+    }
+    #[test]
+    fn exited_process_cannot_dispatch() {
+        let mut kernel = PersonalityKernel::new(9);
+        let binding = ProcessBinding::new(10, Personality::Linux);
+        kernel.register_process(binding).unwrap();
+        let mut sink = NullAuditSink;
+        kernel
+            .dispatch(binding, None, CommonRequest::Exit { code: 0 }, &mut sink)
+            .unwrap();
+        assert!(kernel
+            .dispatch(binding, None, CommonRequest::GetPid, &mut sink)
+            .is_err());
+    }
+    #[test]
+    fn windows_write_plus_append_access_accepted() {
+        let path: [u16; 5] = [
+            b'f' as u16,
+            b'.' as u16,
+            b't' as u16,
+            b'x' as u16,
+            b't' as u16,
+        ];
+        let req = translate_windows(WindowsRequest::CreateFile {
+            path: &path,
+            desired_access: windows_access::GENERIC_WRITE | windows_access::FILE_APPEND_DATA,
+            disposition: windows_disposition::FILE_OPEN_IF,
+        })
+        .unwrap();
+        assert!(matches!(
+            req,
+            CommonRequest::Open {
+                access: AccessMode::Append,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn register_process_failure_leaves_no_binding() {
+        let mut kernel = PersonalityKernel::new(9);
+        // Fill object table with directories.
+        for _ in 0..MAX_OBJECTS {
+            kernel
+                .register_object(ObjectKind::Directory, None, Personality::Native, true)
+                .unwrap();
+        }
+        let binding = ProcessBinding::new(10, Personality::Linux);
+        assert!(kernel.register_process(binding).is_err());
+        let mut sink = NullAuditSink;
+        // Not half-registered: dispatch says unknown process, and a
+        // retry still fails cleanly rather than NotFound.
+        assert_eq!(
+            kernel
+                .dispatch(binding, None, CommonRequest::GetPid, &mut sink)
+                .err(),
+            Some(KernelError::UnknownProcess)
+        );
+        assert_eq!(
+            kernel.register_process(binding).err(),
+            Some(KernelError::TableFull)
+        );
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    const LINUX: ProcessBinding = ProcessBinding::new(10, Personality::Linux);
+    const DIR_RIGHTS: Rights =
+        Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::CREATE.0 | Rights::SPAWN.0);
+    fn setup() -> (PersonalityKernel, CapabilityToken, NullAuditSink) {
+        let mut kernel = PersonalityKernel::new(0x1234_5678);
+        kernel.register_process(LINUX).unwrap();
+        let root = kernel
+            .register_object(ObjectKind::Directory, None, Personality::Linux, false)
+            .unwrap();
+        let dir = kernel.mint_capability(LINUX, root, DIR_RIGHTS).unwrap();
+        (kernel, dir, NullAuditSink)
+    }
+    #[test]
+    fn pid_zero_and_spawn_pid_collision_rejected() {
+        let (mut kernel, dir, mut sink) = setup();
+        assert!(kernel
+            .register_process(ProcessBinding::new(0, Personality::Linux))
+            .is_err());
+        // Register the pid spawn would assign next (100): the child
+        // must not alias that binding's process object.
+        kernel
+            .register_process(ProcessBinding::new(100, Personality::Linux))
+            .unwrap();
+        let image = normalize_posix_path(b"init").unwrap();
+        // Create the image file first.
+        let req = translate_linux(LinuxRequest::Open {
+            path: b"init",
+            flags: linux_flags::O_RDWR | linux_flags::O_CREAT,
+        })
+        .unwrap();
+        kernel.dispatch(LINUX, Some(dir), req, &mut sink).unwrap();
+        let out = kernel
+            .dispatch(LINUX, Some(dir), CommonRequest::Spawn { image }, &mut sink)
+            .unwrap();
+        assert_ne!(out.value, 100);
+        // Exiting the child must not mark pid 100 (or the parent) dead:
+        // parent can still dispatch.
+        let child = ProcessBinding::new(out.value as u32, Personality::Linux);
+        kernel
+            .dispatch(child, None, CommonRequest::Exit { code: 0 }, &mut sink)
+            .unwrap();
+        assert!(kernel
+            .dispatch(LINUX, None, CommonRequest::GetPid, &mut sink)
+            .is_ok());
+        assert!(kernel
+            .dispatch(
+                ProcessBinding::new(100, Personality::Linux),
+                None,
+                CommonRequest::GetPid,
+                &mut sink
+            )
+            .is_ok());
+    }
+    #[test]
+    fn undo_window_evicts_oldest_not_silent_none() {
+        let (mut kernel, dir, mut sink) = setup();
+        let req = translate_linux(LinuxRequest::Open {
+            path: b"f",
+            flags: linux_flags::O_RDWR | linux_flags::O_CREAT,
+        })
+        .unwrap();
+        let opened = kernel.dispatch(LINUX, Some(dir), req, &mut sink).unwrap();
+        let cap = opened.capability;
+        let handle = opened.handle.unwrap();
+        let mut first_undo = None;
+        let mut last_undo = None;
+        for i in 0..(MAX_UNDO + 2) {
+            let out = kernel
+                .dispatch(
+                    LINUX,
+                    cap,
+                    CommonRequest::Write { handle, len: 1 },
+                    &mut sink,
+                )
+                .unwrap();
+            assert!(out.undo.is_some(), "write {i} lost its undo token");
+            if i == 0 {
+                first_undo = out.undo;
+            }
+            last_undo = out.undo;
+        }
+        // Latest undo works; the evicted oldest is a forgery now.
+        assert!(kernel.undo(LINUX, last_undo.unwrap(), &mut sink).is_ok());
+        assert!(kernel.undo(LINUX, first_undo.unwrap(), &mut sink).is_err());
+    }
+}
+
+#[cfg(test)]
+mod directory_scope_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Sink;
+    impl AuditSink for Sink {
+        fn record(&mut self, _record: &AuditRecord) {}
+    }
+
+    #[test]
+    fn directory_capabilities_scope_names() {
+        let linux = ProcessBinding::new(10, Personality::Linux);
+        let mut kernel = PersonalityKernel::new(0xABCD);
+        kernel.register_process(linux).unwrap();
+        let rights = Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::CREATE.0 | Rights::SPAWN.0);
+        let dir_a = kernel
+            .register_object(ObjectKind::Directory, None, Personality::Linux, false)
+            .unwrap();
+        let dir_b = kernel
+            .register_object(ObjectKind::Directory, None, Personality::Linux, false)
+            .unwrap();
+        let cap_a = kernel.mint_capability(linux, dir_a, rights).unwrap();
+        let cap_b = kernel.mint_capability(linux, dir_b, rights).unwrap();
+        let name = normalize_posix_path(b"notes.txt").unwrap();
+        let create = CommonRequest::Open {
+            name,
+            access: AccessMode::ReadWrite,
+            create: true,
+            create_exclusive: true,
+            truncate: false,
+        };
+        let mut sink = Sink;
+        let out_a = kernel
+            .dispatch(linux, Some(cap_a), create, &mut sink)
+            .unwrap();
+        // Directory B cannot see A's file: open without create
+        // is NotFound, and exclusive create makes a distinct file.
+        let open = CommonRequest::Open {
+            name,
+            access: AccessMode::Read,
+            create: false,
+            create_exclusive: false,
+            truncate: false,
+        };
+        assert_eq!(
+            kernel.dispatch(linux, Some(cap_b), open, &mut sink).err(),
+            Some(KernelError::NotFound)
+        );
+        let out_b = kernel
+            .dispatch(linux, Some(cap_b), create, &mut sink)
+            .unwrap();
+        assert_ne!(
+            out_a.capability.unwrap().object,
+            out_b.capability.unwrap().object
+        );
+        // Spawn is scoped the same way.
+        let spawn = CommonRequest::Spawn { image: name };
+        assert!(kernel
+            .dispatch(linux, Some(cap_a), spawn, &mut sink)
+            .is_ok());
+        // A kernel-registered file inside B is invisible from A
+        // under a fresh name.
+        let img = normalize_posix_path(b"tool").unwrap();
+        kernel
+            .register_object_in(
+                dir_b,
+                ObjectKind::File,
+                Some(img),
+                Personality::Linux,
+                false,
+            )
+            .unwrap();
+        let spawn = CommonRequest::Spawn { image: img };
+        assert_eq!(
+            kernel.dispatch(linux, Some(cap_a), spawn, &mut sink).err(),
+            Some(KernelError::NotFound)
+        );
+        assert!(kernel
+            .dispatch(linux, Some(cap_b), spawn, &mut sink)
+            .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    fn win(s: &str) -> Result<NormalizedName, KernelError> {
+        let mut units = [0u16; 64];
+        let mut n = 0;
+        for u in s.encode_utf16() {
+            units[n] = u;
+            n += 1;
+        }
+        normalize_windows_path(&units[..n])
+    }
+    #[test]
+    fn windows_device_and_unc_aliases_refused_any_case_or_separator() {
+        for bad in [
+            r"\device\harddisk0\notes.txt",
+            r"\DEVICE\notes.txt",
+            r"/device/notes.txt",
+            r"\DosDevices\C:\notes.txt",
+            r"\global??\C:\notes.txt",
+            r"//server/share/notes.txt",
+            r"\/server/share/notes.txt",
+            r"//./pipe/notes",
+            r"\\?\UNC\server\share\notes.txt",
+        ] {
+            assert!(win(bad).is_err(), "{bad} must be refused");
+        }
+        assert!(win(r"\??\C:\notes.txt").is_ok());
+        assert!(win(r"C:\notes.txt").is_ok());
     }
 }

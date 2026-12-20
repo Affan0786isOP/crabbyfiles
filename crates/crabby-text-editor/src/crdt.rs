@@ -1,0 +1,1149 @@
+//! Sequence CRDT for collaborative text (Leap-14): an RGA
+//! (Replicated Growable Array) with tombstones, causal
+//! delivery buffering, version vectors, and stability-based
+//! tombstone garbage collection. Complements `ot` (which
+//! transforms concurrent ops against a central order): here
+//! replicas converge with no server and ops may arrive in any
+//! order, duplicated, or before their causal dependencies.
+//!
+//! Model: every inserted char is an element with a globally
+//! unique id `(actor, seq)` and a predecessor link (the element
+//! it was inserted after; `None` = document start). The visible
+//! order is a deterministic depth-first walk: children of a
+//! predecessor are ordered by descending Lamport timestamp
+//! (then actor), which is the classic RGA tie-break and
+//! makes concurrent inserts at the same spot converge. Deletes
+//! tombstone in place; the char stays so later inserts anchored
+//! on it still have a home.
+//!
+//! Causal delivery: an insert whose predecessor is unknown, or
+//! a delete whose target is unknown, is buffered (bounded) and
+//! retried after every successful integration. Duplicate ops
+//! are idempotent no-ops. A version vector tracks the highest
+//! contiguous seq integrated per actor; ops arriving with a seq
+//! gap are still integrated (RGA does not need contiguity) but
+//! the vector only advances across the gap once it fills — that
+//! is what makes [`Crdt::collect_garbage`] safe: a tombstone is
+//! dropped only when every known replica's vector (supplied by
+//! the caller) has passed both the insert and the delete, and
+//! no live element is anchored on it.
+//!
+//! Hostile-input rules: caps on elements, buffered ops, actors,
+//! and op payload; checked seq arithmetic (a seq at `u64::MAX`
+//! is refused, never wraps); unknown-actor floods are refused
+//! past the actor cap; no panics on any op stream.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Cap on elements (live + tombstoned) in one replica.
+pub const MAX_ELEMENTS: usize = 200_000;
+/// Cap on causally-buffered (not yet integrable) ops.
+pub const MAX_PENDING: usize = 10_000;
+/// Cap on distinct actors tracked (including this replica's
+/// own id, whose slot is always reserved, and actors that so
+/// far appear only in the pending buffer).
+pub const MAX_ACTORS: usize = 1_024;
+/// Cap on non-contiguous integrated op ids retained for
+/// duplicate detection (`seen`/`ahead`). Contiguous ops are
+/// covered by the version-vector frontier and pruned from
+/// `seen`, so in-order streams never grow it; only ops that
+/// arrive with a seq gap occupy it, and those are refused past
+/// this cap instead of growing memory without bound (distinct
+/// `Delete` ops included — deletes have no element cap).
+pub const MAX_SEEN: usize = MAX_ELEMENTS;
+/// Cap on chars in one local insert batch.
+pub const MAX_BATCH: usize = 10_000;
+
+/// Globally unique element/op id. Ordered by `(seq, actor)` for
+/// the RGA sibling tie-break: a later insert at the same anchor
+/// sorts before earlier siblings, matching typing intuition
+/// (new text pushes older concurrent text right).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Id {
+    pub actor: u32,
+    pub seq: u64,
+}
+
+impl Ord for Id {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.seq.cmp(&other.seq).then(self.actor.cmp(&other.actor))
+    }
+}
+impl PartialOrd for Id {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// One replicated operation. `Insert` carries the predecessor
+/// anchor; `Delete` tombstones its target. Both carry their own
+/// id (a delete's id is the deleter's next seq, so version
+/// vectors cover deletes too).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Insert {
+        id: Id,
+        after: Option<Id>,
+        ch: char,
+        /// Lamport timestamp: sibling ordering key. A replica
+        /// that has observed text stamps new inserts higher
+        /// than anything seen, so an insert lands before the
+        /// existing sibling it was typed in front of, on every
+        /// replica.
+        ts: u64,
+    },
+    Delete {
+        id: Id,
+        target: Id,
+    },
+}
+
+impl Op {
+    pub fn id(&self) -> Id {
+        match *self {
+            Op::Insert { id, .. } | Op::Delete { id, .. } => id,
+        }
+    }
+    /// The id that must already be integrated before this op can
+    /// be (its causal dependency), if any.
+    pub fn dependency(&self) -> Option<Id> {
+        match *self {
+            Op::Insert { after, .. } => after,
+            Op::Delete { target, .. } => Some(target),
+        }
+    }
+}
+
+/// Outcome of integrating a (possibly remote) op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Integrated {
+    /// Applied now (and may have unblocked buffered ops).
+    Applied,
+    /// Already known; idempotent no-op.
+    Duplicate,
+    /// Causal dependency missing; held in the pending buffer.
+    Buffered,
+    /// Refused: a cap was hit or the op is malformed.
+    Refused,
+}
+
+#[derive(Clone, Debug)]
+struct Element {
+    id: Id,
+    after: Option<Id>,
+    ch: char,
+    ts: u64,
+    deleted_by: Option<Id>,
+}
+
+/// Counts-only summary for status/audit (never text).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CrdtStats {
+    pub elements: usize,
+    pub live: usize,
+    pub tombstones: usize,
+    pub pending: usize,
+    pub actors: usize,
+    pub applied_ops: u64,
+    pub duplicate_ops: u64,
+    pub refused_ops: u64,
+}
+
+impl CrdtStats {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} live, {} tombstones, {} pending, {} actors",
+            self.live, self.tombstones, self.pending, self.actors
+        )
+    }
+}
+
+/// One replica. `actor` is this replica's own id for local ops.
+pub struct Crdt {
+    actor: u32,
+    next_seq: u64,
+    clock: u64,
+    elements: HashMap<Id, Element>,
+    /// children[anchor] sorted descending by id (RGA order).
+    children: HashMap<Option<Id>, Vec<Id>>,
+    pending: Vec<Op>,
+    seen: BTreeSet<Id>,
+    /// Highest contiguous seq integrated per actor.
+    vector: BTreeMap<u32, u64>,
+    /// Integrated seqs above the contiguous frontier, per actor.
+    ahead: BTreeMap<u32, BTreeSet<u64>>,
+    stats: CrdtStats,
+}
+
+impl Crdt {
+    pub fn new(actor: u32) -> Self {
+        Crdt {
+            actor,
+            next_seq: 1,
+            clock: 0,
+            elements: HashMap::new(),
+            children: HashMap::new(),
+            pending: Vec::new(),
+            seen: BTreeSet::new(),
+            vector: BTreeMap::new(),
+            ahead: BTreeMap::new(),
+            stats: CrdtStats::default(),
+        }
+    }
+
+    pub fn actor(&self) -> u32 {
+        self.actor
+    }
+
+    fn fresh_id(&mut self) -> Option<Id> {
+        let seq = self.next_seq;
+        self.next_seq = seq.checked_add(1)?;
+        Some(Id {
+            actor: self.actor,
+            seq,
+        })
+    }
+
+    /// Visible element ids in document order (tombstones
+    /// skipped, but their subtrees still walked).
+    fn ordered_ids(&self) -> Vec<Id> {
+        let mut out = Vec::with_capacity(self.elements.len());
+        // Iterative DFS; depth is bounded by element count but a
+        // hostile chain must not overflow the call stack.
+        let mut stack: Vec<Id> = Vec::new();
+        if let Some(roots) = self.children.get(&None) {
+            stack.extend(roots.iter().rev());
+        }
+        while let Some(id) = stack.pop() {
+            out.push(id);
+            if let Some(kids) = self.children.get(&Some(id)) {
+                stack.extend(kids.iter().rev());
+            }
+        }
+        out
+    }
+
+    /// The current visible text.
+    pub fn text(&self) -> String {
+        let mut s = String::new();
+        for id in self.ordered_ids() {
+            if let Some(el) = self.elements.get(&id) {
+                if el.deleted_by.is_none() {
+                    s.push(el.ch);
+                }
+            }
+        }
+        s
+    }
+
+    pub fn live_len(&self) -> usize {
+        self.elements
+            .values()
+            .filter(|e| e.deleted_by.is_none())
+            .count()
+    }
+
+    /// Anchor for a local insert at visible char index `at`:
+    /// the element just left of the caret (tombstone or not —
+    /// anchoring on the nearest preceding element in full order
+    /// keeps concurrent-insert ordering stable), or `None` at 0.
+    fn anchor_at(&self, at: usize) -> Option<Option<Id>> {
+        if at == 0 {
+            return Some(None);
+        }
+        let mut live_seen = 0usize;
+        let mut last: Option<Id> = None;
+        for id in self.ordered_ids() {
+            if live_seen == at {
+                return Some(last);
+            }
+            last = Some(id);
+            if self
+                .elements
+                .get(&id)
+                .is_some_and(|e| e.deleted_by.is_none())
+            {
+                live_seen += 1;
+            }
+        }
+        if live_seen == at {
+            Some(last)
+        } else {
+            None // past the end
+        }
+    }
+
+    /// Insert `text` at visible char index `at`. Returns the ops
+    /// to broadcast (already integrated locally), or `None` if
+    /// `at` is out of range / a cap refuses the batch whole.
+    pub fn insert_local(&mut self, at: usize, text: &str) -> Option<Vec<Op>> {
+        let chars: Vec<char> = text.chars().take(MAX_BATCH + 1).collect();
+        if chars.len() > MAX_BATCH
+            || self.elements.len().saturating_add(chars.len()) > MAX_ELEMENTS
+            || self.seen.len().saturating_add(chars.len()) > MAX_SEEN
+        {
+            return None;
+        }
+        let mut anchor = self.anchor_at(at)?;
+        // Pre-check seq space so a batch never half-applies.
+        self.next_seq.checked_add(chars.len() as u64)?;
+        let mut ops = Vec::with_capacity(chars.len());
+        for ch in chars {
+            let id = self.fresh_id()?;
+            self.clock = self.clock.saturating_add(1);
+            let op = Op::Insert {
+                id,
+                after: anchor,
+                ch,
+                ts: self.clock,
+            };
+            self.apply(op);
+            ops.push(op);
+            anchor = Some(id);
+        }
+        Some(ops)
+    }
+
+    /// Delete the visible char at index `at`. Returns the op to
+    /// broadcast, or `None` if out of range.
+    pub fn delete_local(&mut self, at: usize) -> Option<Op> {
+        if self.seen.len() >= MAX_SEEN {
+            return None;
+        }
+        let target = self
+            .ordered_ids()
+            .into_iter()
+            .filter(|id| {
+                self.elements
+                    .get(id)
+                    .is_some_and(|e| e.deleted_by.is_none())
+            })
+            .nth(at)?;
+        let id = self.fresh_id()?;
+        let op = Op::Delete { id, target };
+        self.apply(op);
+        Some(op)
+    }
+
+    /// Delete a visible char range `[start, end)`.
+    pub fn delete_range_local(&mut self, start: usize, end: usize) -> Option<Vec<Op>> {
+        if start > end
+            || end > self.live_len()
+            || self.seen.len().saturating_add(end - start) > MAX_SEEN
+        {
+            return None;
+        }
+        let targets: Vec<Id> = self
+            .ordered_ids()
+            .into_iter()
+            .filter(|id| {
+                self.elements
+                    .get(id)
+                    .is_some_and(|e| e.deleted_by.is_none())
+            })
+            .skip(start)
+            .take(end - start)
+            .collect();
+        self.next_seq.checked_add(targets.len() as u64)?;
+        let mut ops = Vec::with_capacity(targets.len());
+        for target in targets {
+            let id = self.fresh_id()?;
+            let op = Op::Delete { id, target };
+            self.apply(op);
+            ops.push(op);
+        }
+        Some(ops)
+    }
+
+    /// Already integrated? Contiguous seqs are covered by the
+    /// version-vector frontier; `seen` only retains the
+    /// non-contiguous remainder, so it stays bounded by
+    /// [`MAX_SEEN`] instead of growing with every applied op.
+    fn is_seen(&self, id: Id) -> bool {
+        self.seen.contains(&id) || self.vector.get(&id.actor).is_some_and(|&f| id.seq <= f)
+    }
+
+    fn note_integrated(&mut self, id: Id) {
+        self.stats.applied_ops = self.stats.applied_ops.saturating_add(1);
+        let frontier = self.vector.entry(id.actor).or_insert(0);
+        if id.seq == frontier.saturating_add(1) {
+            *frontier = id.seq;
+            if let Some(set) = self.ahead.get_mut(&id.actor) {
+                while set.remove(&frontier.saturating_add(1)) {
+                    *frontier += 1;
+                    // Now covered by the frontier; prune `seen`.
+                    // Each seq is pruned once, so this is
+                    // amortized O(1) per integrated op.
+                    self.seen.remove(&Id {
+                        actor: id.actor,
+                        seq: *frontier,
+                    });
+                }
+            }
+        } else if id.seq > *frontier {
+            self.seen.insert(id);
+            self.ahead.entry(id.actor).or_default().insert(id.seq);
+        }
+        // Keep local seq ahead of anything echoed back to us.
+        if id.actor == self.actor && id.seq >= self.next_seq {
+            self.next_seq = id.seq.saturating_add(1);
+        }
+    }
+
+    /// Integrate an op whose dependency is present (or a local
+    /// op). Caller guarantees it is not a duplicate.
+    fn apply(&mut self, op: Op) {
+        match op {
+            Op::Insert { id, after, ch, ts } => {
+                self.clock = self.clock.max(ts);
+                let key = (ts, id.actor, id.seq);
+                // Position among siblings: descending (ts, actor, seq).
+                let pos = {
+                    let siblings = self.children.entry(after).or_default();
+                    let mut pos = siblings.len();
+                    for (i, sib) in siblings.iter().enumerate() {
+                        let sib_key = self
+                            .elements
+                            .get(sib)
+                            .map_or((0, sib.actor, sib.seq), |e| (e.ts, sib.actor, sib.seq));
+                        if key > sib_key {
+                            pos = i;
+                            break;
+                        }
+                    }
+                    pos
+                };
+                self.elements.insert(
+                    id,
+                    Element {
+                        id,
+                        after,
+                        ch,
+                        ts,
+                        deleted_by: None,
+                    },
+                );
+                self.children.entry(after).or_default().insert(pos, id);
+            }
+            Op::Delete { id, target } => {
+                if let Some(el) = self.elements.get_mut(&target) {
+                    if el.deleted_by.is_none() {
+                        el.deleted_by = Some(id);
+                    }
+                }
+            }
+        }
+        self.note_integrated(op.id());
+    }
+
+    fn dependency_met(&self, op: &Op) -> bool {
+        match op.dependency() {
+            None => true,
+            Some(dep) => self.elements.contains_key(&dep),
+        }
+    }
+
+    /// Would applying `op` right now breach a cap? Checked both
+    /// at admission and again when a buffered op drains, so the
+    /// pending buffer can never smuggle ops past the caps.
+    fn apply_cap_refused(&self, op: &Op) -> bool {
+        let actor = op.id().actor;
+        if actor != self.actor
+            && !self.vector.contains_key(&actor)
+            && self.vector.len() + usize::from(!self.vector.contains_key(&self.actor)) >= MAX_ACTORS
+        {
+            return true;
+        }
+        if matches!(op, Op::Insert { .. }) && self.elements.len() >= MAX_ELEMENTS {
+            return true;
+        }
+        // A non-contiguous op occupies `seen`/`ahead` until its
+        // gap fills; refuse past the cap (deletes included).
+        let frontier = self.vector.get(&actor).copied().unwrap_or(0);
+        op.id().seq > frontier.saturating_add(1) && self.seen.len() >= MAX_SEEN
+    }
+
+    /// Admission check for an incoming op, reserving room for
+    /// everything already buffered: pending actors count toward
+    /// [`MAX_ACTORS`], pending inserts toward [`MAX_ELEMENTS`],
+    /// and pending ops toward [`MAX_SEEN`], so a later drain
+    /// cannot overshoot any cap. The exact pending scans only
+    /// run near a cap, keeping the common path O(1).
+    fn admission_cap_refused(&self, op: &Op) -> bool {
+        if self.apply_cap_refused(op) {
+            return true;
+        }
+        let actor = op.id().actor;
+        if actor != self.actor
+            && !self.vector.contains_key(&actor)
+            && self.vector.len() + self.pending.len() + 1 >= MAX_ACTORS
+        {
+            // Distinct actors that exist only in the buffer.
+            let mut pending_actors: BTreeSet<u32> = BTreeSet::new();
+            for p in &self.pending {
+                let a = p.id().actor;
+                if a != self.actor && !self.vector.contains_key(&a) {
+                    pending_actors.insert(a);
+                }
+            }
+            let tracked = self.vector.len()
+                + usize::from(!self.vector.contains_key(&self.actor))
+                + pending_actors.len();
+            if !pending_actors.contains(&actor) && tracked >= MAX_ACTORS {
+                return true;
+            }
+        }
+        if matches!(op, Op::Insert { .. })
+            && self.elements.len() + self.pending.len() >= MAX_ELEMENTS
+        {
+            let pending_inserts = self
+                .pending
+                .iter()
+                .filter(|p| matches!(p, Op::Insert { .. }))
+                .count();
+            if self.elements.len() + pending_inserts >= MAX_ELEMENTS {
+                return true;
+            }
+        }
+        let frontier = self.vector.get(&actor).copied().unwrap_or(0);
+        op.id().seq > frontier.saturating_add(1) && self.seen.len() + self.pending.len() >= MAX_SEEN
+    }
+
+    /// Integrate a remote (or echoed) op with causal buffering.
+    pub fn integrate(&mut self, op: Op) -> Integrated {
+        if op.id().seq == 0 || op.id().seq == u64::MAX {
+            self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+            return Integrated::Refused;
+        }
+        if self.is_seen(op.id()) || self.pending.iter().any(|p| p.id() == op.id()) {
+            self.stats.duplicate_ops = self.stats.duplicate_ops.saturating_add(1);
+            return Integrated::Duplicate;
+        }
+        if self.admission_cap_refused(&op) {
+            self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+            return Integrated::Refused;
+        }
+        if !self.dependency_met(&op) {
+            if self.pending.len() >= MAX_PENDING {
+                self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+                return Integrated::Refused;
+            }
+            self.pending.push(op);
+            return Integrated::Buffered;
+        }
+        self.apply(op);
+        self.drain_pending();
+        Integrated::Applied
+    }
+
+    /// Retry buffered ops until none can progress. Each pass
+    /// applies at least one op or stops, so this terminates.
+    /// Caps are rechecked per op: a buffered op that would now
+    /// breach [`MAX_ACTORS`]/[`MAX_ELEMENTS`]/[`MAX_SEEN`] is
+    /// dropped and counted refused rather than applied.
+    fn drain_pending(&mut self) {
+        loop {
+            let mut progressed = false;
+            let mut i = 0;
+            while i < self.pending.len() {
+                let op = self.pending[i];
+                if self.is_seen(op.id()) {
+                    self.pending.swap_remove(i);
+                    progressed = true;
+                } else if self.dependency_met(&op) {
+                    self.pending.swap_remove(i);
+                    if self.apply_cap_refused(&op) {
+                        self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
+                    } else {
+                        self.apply(op);
+                    }
+                    progressed = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    /// This replica's version vector (actor → highest contiguous
+    /// seq integrated). Exchange these for GC stability checks
+    /// and for anti-entropy ("send me ops after my vector").
+    pub fn version_vector(&self) -> BTreeMap<u32, u64> {
+        self.vector.clone()
+    }
+
+    /// Has this replica integrated `id` (or a later contiguous
+    /// seq from the same actor)?
+    pub fn has_seen(&self, id: Id) -> bool {
+        self.seen.contains(&id) || self.vector.get(&id.actor).is_some_and(|&f| id.seq <= f)
+    }
+
+    /// Drop tombstones that are causally stable: every vector in
+    /// `replica_vectors` (which should include this replica's
+    /// own and every peer's latest) has passed both the insert
+    /// and the delete, and no element is anchored on the
+    /// tombstone. Returns how many were collected. Dropping a
+    /// tombstone that still has children would orphan them, so
+    /// those stay until their subtrees are collected first —
+    /// repeated calls peel chains leaf-up.
+    pub fn collect_garbage(&mut self, replica_vectors: &[BTreeMap<u32, u64>]) -> usize {
+        if replica_vectors.is_empty() {
+            return 0;
+        }
+        let stable = |id: Id| {
+            replica_vectors
+                .iter()
+                .all(|v| v.get(&id.actor).is_some_and(|&f| f >= id.seq))
+        };
+        let mut doomed: Vec<Id> = Vec::new();
+        for el in self.elements.values() {
+            let Some(deleter) = el.deleted_by else {
+                continue;
+            };
+            let has_children = self
+                .children
+                .get(&Some(el.id))
+                .is_some_and(|c| !c.is_empty());
+            if !has_children && stable(el.id) && stable(deleter) {
+                doomed.push(el.id);
+            }
+        }
+        let mut removed = 0;
+        for id in doomed {
+            if let Some(el) = self.elements.remove(&id) {
+                if let Some(siblings) = self.children.get_mut(&el.after) {
+                    siblings.retain(|s| *s != id);
+                }
+                self.children.remove(&Some(id));
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Merge another replica's full state (state-based sync for
+    /// a late joiner): integrates every element/delete it knows
+    /// that we don't, in causal order. Returns ops applied.
+    /// Elements whose anchor we still lack after the pass stay
+    /// buffered via the pending path.
+    pub fn merge_state(&mut self, other: &Crdt) -> usize {
+        let mut ops: Vec<Op> = Vec::new();
+        for el in other.elements.values() {
+            ops.push(Op::Insert {
+                id: el.id,
+                after: el.after,
+                ch: el.ch,
+                ts: el.ts,
+            });
+            if let Some(deleter) = el.deleted_by {
+                ops.push(Op::Delete {
+                    id: deleter,
+                    target: el.id,
+                });
+            }
+        }
+        // Inserts before deletes, lower seq first: dependencies
+        // (anchors have smaller causal history) mostly resolve
+        // in one pass; the pending buffer catches the rest.
+        ops.sort_by_key(|op| (matches!(op, Op::Delete { .. }), op.id().seq, op.id().actor));
+        let mut applied = 0;
+        for op in ops {
+            if self.integrate(op) == Integrated::Applied {
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    pub fn stats(&self) -> CrdtStats {
+        let tombstones = self
+            .elements
+            .values()
+            .filter(|e| e.deleted_by.is_some())
+            .count();
+        CrdtStats {
+            elements: self.elements.len(),
+            live: self.elements.len() - tombstones,
+            tombstones,
+            pending: self.pending.len(),
+            actors: self.vector.len(),
+            ..self.stats
+        }
+    }
+
+    /// Encode an op as one compact line for a wire/log format:
+    /// `i <actor> <seq> <after_actor|-1> <after_seq> <char_code> <ts>`
+    /// or `d <actor> <seq> <target_actor> <target_seq>`.
+    pub fn encode_op(op: &Op) -> String {
+        match *op {
+            Op::Insert { id, after, ch, ts } => {
+                let (aa, aseq) = after.map_or((-1i64, 0u64), |a| (a.actor as i64, a.seq));
+                format!(
+                    "i {} {} {} {} {} {}",
+                    id.actor, id.seq, aa, aseq, ch as u32, ts
+                )
+            }
+            Op::Delete { id, target } => {
+                format!("d {} {} {} {}", id.actor, id.seq, target.actor, target.seq)
+            }
+        }
+    }
+
+    /// Decode one [`Crdt::encode_op`] line. `None` on any
+    /// malformation (bad numbers, invalid char, seq 0/MAX).
+    pub fn decode_op(line: &str) -> Option<Op> {
+        let mut it = line.split_whitespace();
+        let kind = it.next()?;
+        let num = |s: Option<&str>| s?.parse::<u64>().ok();
+        let actor = u32::try_from(num(it.next())?).ok()?;
+        let seq = num(it.next())?;
+        if seq == 0 || seq == u64::MAX {
+            return None;
+        }
+        let id = Id { actor, seq };
+        match kind {
+            "i" => {
+                let after_actor: i64 = it.next()?.parse().ok()?;
+                let after_seq = num(it.next())?;
+                let code = u32::try_from(num(it.next())?).ok()?;
+                let ch = char::from_u32(code)?;
+                let ts = num(it.next())?;
+                let after = if after_actor < 0 {
+                    None
+                } else {
+                    if after_seq == 0 {
+                        return None;
+                    }
+                    Some(Id {
+                        actor: u32::try_from(after_actor).ok()?,
+                        seq: after_seq,
+                    })
+                };
+                if it.next().is_some() {
+                    return None;
+                }
+                Some(Op::Insert { id, after, ch, ts })
+            }
+            "d" => {
+                let t_actor = u32::try_from(num(it.next())?).ok()?;
+                let t_seq = num(it.next())?;
+                if t_seq == 0 || it.next().is_some() {
+                    return None;
+                }
+                Some(Op::Delete {
+                    id,
+                    target: Id {
+                        actor: t_actor,
+                        seq: t_seq,
+                    },
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Build a replica pre-loaded with `text` as if `actor` typed it
+/// (bootstrap / import). Refuses over-cap text whole.
+pub fn from_text(actor: u32, text: &str) -> Option<Crdt> {
+    if text.chars().count() > MAX_ELEMENTS {
+        return None;
+    }
+    let mut c = Crdt::new(actor);
+    // Insert in batches so the batch cap doesn't refuse imports.
+    let mut at = 0usize;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let take: usize = rest
+            .char_indices()
+            .nth(MAX_BATCH)
+            .map_or(rest.len(), |(i, _)| i);
+        let (chunk, tail) = rest.split_at(take);
+        c.insert_local(at, chunk)?;
+        at += chunk.chars().count();
+        rest = tail;
+    }
+    Some(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sync(a: &mut Crdt, b: &mut Crdt, ops: &[Op]) {
+        for op in ops {
+            b.integrate(*op);
+        }
+        let _ = a;
+    }
+
+    #[test]
+    fn local_edit_round_trip() {
+        let mut c = Crdt::new(1);
+        c.insert_local(0, "hello").unwrap();
+        assert_eq!(c.text(), "hello");
+        c.insert_local(5, " world").unwrap();
+        c.delete_local(0).unwrap();
+        assert_eq!(c.text(), "ello world");
+        c.delete_range_local(0, 4).unwrap();
+        assert_eq!(c.text(), " world");
+        assert!(c.insert_local(99, "x").is_none());
+        assert!(c.delete_local(99).is_none());
+        assert!(c.delete_range_local(3, 2).is_none());
+    }
+
+    #[test]
+    fn concurrent_inserts_converge_any_order() {
+        let mut a = Crdt::new(1);
+        let mut b = Crdt::new(2);
+        let base = a.insert_local(0, "ac").unwrap();
+        sync(&mut a, &mut b, &base);
+        // Both insert between a and c concurrently.
+        let oa = a.insert_local(1, "X").unwrap();
+        let ob = b.insert_local(1, "Y").unwrap();
+        sync(&mut a, &mut b, &oa);
+        sync(&mut b, &mut a, &ob);
+        assert_eq!(a.text(), b.text());
+        assert_eq!(a.text().len(), 4);
+        // Deterministic: both stamped ts=3 (Lamport, after
+        // observing a,c); higher actor wins the tie -> Y first.
+        assert_eq!(a.text(), "aYXc");
+    }
+
+    #[test]
+    fn out_of_order_and_duplicates_buffer() {
+        let mut a = Crdt::new(1);
+        let ops = a.insert_local(0, "abc").unwrap();
+        let del = a.delete_local(1).unwrap();
+        let mut b = Crdt::new(2);
+        // Reverse delivery: delete first, then c, b, a.
+        assert_eq!(b.integrate(del), Integrated::Buffered);
+        assert_eq!(b.integrate(ops[2]), Integrated::Buffered);
+        assert_eq!(b.integrate(ops[2]), Integrated::Duplicate);
+        assert_eq!(b.integrate(ops[1]), Integrated::Buffered);
+        assert_eq!(b.integrate(ops[0]), Integrated::Applied);
+        assert_eq!(b.text(), "ac");
+        assert_eq!(b.stats().pending, 0);
+        assert_eq!(b.integrate(ops[0]), Integrated::Duplicate);
+    }
+
+    #[test]
+    fn version_vector_tracks_contiguity() {
+        let mut b = Crdt::new(9);
+        let mk = |seq| Op::Insert {
+            id: Id { actor: 1, seq },
+            after: if seq == 1 {
+                None
+            } else {
+                Some(Id {
+                    actor: 1,
+                    seq: seq - 1,
+                })
+            },
+            ch: 'x',
+            ts: seq,
+        };
+        b.integrate(mk(1));
+        b.integrate(mk(3)); // buffered (needs 2), vector stays 1
+        assert_eq!(b.version_vector().get(&1), Some(&1));
+        b.integrate(mk(2)); // fills gap, drains 3
+        assert_eq!(b.version_vector().get(&1), Some(&3));
+        assert!(b.has_seen(Id { actor: 1, seq: 2 }));
+    }
+
+    #[test]
+    fn gc_only_when_stable_and_childless() {
+        let mut a = Crdt::new(1);
+        a.insert_local(0, "ab").unwrap();
+        a.delete_local(1).unwrap(); // tombstone b (childless)
+        let mine = a.version_vector();
+        // A lagging peer vector blocks GC.
+        let lagging: BTreeMap<u32, u64> = [(1, 1)].into_iter().collect();
+        assert_eq!(a.collect_garbage(&[mine.clone(), lagging]), 0);
+        assert_eq!(a.collect_garbage(&[]), 0);
+        assert_eq!(a.collect_garbage(&[mine]), 1);
+        assert_eq!(a.text(), "a");
+        assert_eq!(a.stats().tombstones, 0);
+    }
+
+    #[test]
+    fn merge_state_late_joiner() {
+        let mut a = from_text(1, "shared doc").unwrap();
+        a.delete_range_local(0, 7).unwrap();
+        let mut late = Crdt::new(2);
+        late.merge_state(&a);
+        assert_eq!(late.text(), "doc");
+        assert_eq!(late.stats().tombstones, a.stats().tombstones);
+    }
+
+    #[test]
+    fn encode_decode_round_trip_and_hostile() {
+        let ops = [
+            Op::Insert {
+                id: Id { actor: 3, seq: 7 },
+                after: None,
+                ch: 'é',
+                ts: 7,
+            },
+            Op::Insert {
+                id: Id { actor: 3, seq: 8 },
+                after: Some(Id { actor: 3, seq: 7 }),
+                ch: '\n',
+                ts: 8,
+            },
+            Op::Delete {
+                id: Id { actor: 4, seq: 1 },
+                target: Id { actor: 3, seq: 7 },
+            },
+        ];
+        for op in ops {
+            assert_eq!(Crdt::decode_op(&Crdt::encode_op(&op)), Some(op));
+        }
+        for bad in [
+            "",
+            "x 1 2",
+            "i 1 0 -1 0 65 1",
+            "i 1 18446744073709551615 -1 0 65 1",
+            "i 1 2 -1 0 1114112 1",
+            "i 1 2 -1 0 55296 1", // surrogate
+            "d 1 2 3 0",
+            "d 1 2 3 4 extra",
+            "i -1 2 -1 0 65 1",
+        ] {
+            assert_eq!(Crdt::decode_op(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn hostile_ops_refused_not_panicking() {
+        let mut c = Crdt::new(1);
+        assert_eq!(
+            c.integrate(Op::Insert {
+                id: Id {
+                    actor: 2,
+                    seq: u64::MAX
+                },
+                after: None,
+                ch: 'x',
+                ts: 1
+            }),
+            Integrated::Refused
+        );
+        // Self-anchored insert can never integrate; buffers.
+        assert_eq!(
+            c.integrate(Op::Insert {
+                id: Id { actor: 2, seq: 5 },
+                after: Some(Id { actor: 2, seq: 5 }),
+                ch: 'x',
+                ts: 5
+            }),
+            Integrated::Buffered
+        );
+        assert_eq!(c.text(), "");
+        // Delete of unknown target buffers; double delete is fine.
+        c.insert_local(0, "a").unwrap();
+        let d1 = c.delete_local(0).unwrap();
+        let mut other = Crdt::new(3);
+        other.merge_state(&c);
+        assert_eq!(other.integrate(d1), Integrated::Duplicate);
+    }
+
+    #[test]
+    fn pending_actor_flood_cannot_bypass_actor_cap() {
+        // Regression: buffered inserts from 2,000 distinct
+        // actors used to drain past MAX_ACTORS (actors=2001)
+        // because pending actors weren't counted and drain
+        // didn't recheck. Pending actors now reserve slots.
+        let mut c = Crdt::new(1);
+        let anchor = Id { actor: 100, seq: 1 };
+        let mut refused = 0;
+        for actor in 100..2100u32 {
+            let op = Op::Insert {
+                id: Id {
+                    actor,
+                    seq: if actor == 100 { 2 } else { 1 },
+                },
+                after: Some(anchor),
+                ch: 'x',
+                ts: 1,
+            };
+            if c.integrate(op) == Integrated::Refused {
+                refused += 1;
+            }
+        }
+        assert!(refused > 0, "actor flood was not refused");
+        assert!(c.stats().pending <= MAX_ACTORS);
+        // The anchor (an already-reserved pending actor) lands
+        // and drains the buffer without breaching the cap.
+        assert_eq!(
+            c.integrate(Op::Insert {
+                id: anchor,
+                after: None,
+                ch: 'a',
+                ts: 1,
+            }),
+            Integrated::Applied
+        );
+        assert_eq!(c.stats().pending, 0);
+        assert!(
+            c.stats().actors <= MAX_ACTORS,
+            "actors={}",
+            c.stats().actors
+        );
+    }
+
+    #[test]
+    fn drain_pending_rechecks_caps() {
+        // Even if ops reach the buffer without admission checks
+        // (defense in depth), drain must not overshoot caps.
+        let mut c = Crdt::new(1);
+        c.insert_local(0, "a").unwrap();
+        let anchor = Id { actor: 1, seq: 1 };
+        for actor in 1000..3000u32 {
+            c.pending.push(Op::Insert {
+                id: Id { actor, seq: 1 },
+                after: Some(anchor),
+                ch: 'x',
+                ts: 1,
+            });
+        }
+        c.drain_pending();
+        assert_eq!(c.stats().pending, 0);
+        assert_eq!(c.stats().actors, MAX_ACTORS);
+        assert!(c.stats().refused_ops > 0);
+
+        // Element cap on drain.
+        let mut c = Crdt::new(1);
+        c.insert_local(0, "a").unwrap();
+        for seq in 1..=(MAX_ELEMENTS - 3) as u64 {
+            let id = Id { actor: 50, seq };
+            c.elements.insert(
+                id,
+                Element {
+                    id,
+                    after: None,
+                    ch: 'y',
+                    ts: 1,
+                    deleted_by: None,
+                },
+            );
+        }
+        for seq in 1..=10u64 {
+            c.pending.push(Op::Insert {
+                id: Id { actor: 60, seq },
+                after: Some(anchor),
+                ch: 'x',
+                ts: 1,
+            });
+        }
+        c.drain_pending();
+        assert_eq!(c.stats().elements, MAX_ELEMENTS);
+        assert_eq!(c.stats().pending, 0);
+        assert!(c.stats().refused_ops > 0);
+    }
+
+    #[test]
+    fn pending_inserts_reserve_element_cap() {
+        let mut c = Crdt::new(1);
+        for seq in 1..=(MAX_ELEMENTS - 10) as u64 {
+            let id = Id { actor: 50, seq };
+            c.elements.insert(
+                id,
+                Element {
+                    id,
+                    after: None,
+                    ch: 'y',
+                    ts: 1,
+                    deleted_by: None,
+                },
+            );
+        }
+        let anchor = Id { actor: 61, seq: 1 };
+        let mut buffered = 0;
+        for seq in 1..=20u64 {
+            if c.integrate(Op::Insert {
+                id: Id { actor: 60, seq },
+                after: Some(anchor),
+                ch: 'x',
+                ts: 1,
+            }) == Integrated::Buffered
+            {
+                buffered += 1;
+            }
+        }
+        // Admission reserves element slots for buffered inserts.
+        assert!(buffered < 20, "buffered={buffered}");
+        assert!(c.stats().elements + c.stats().pending <= MAX_ELEMENTS);
+    }
+
+    #[test]
+    fn delete_flood_seen_set_is_bounded() {
+        // Regression: applied deletes grew `seen` without any
+        // cap. Contiguous deletes are now covered by the
+        // version-vector frontier (seen stays empty, duplicates
+        // still detected); gapped deletes occupy `seen` only up
+        // to MAX_SEEN and are then refused.
+        let mut c = Crdt::new(1);
+        c.insert_local(0, "a").unwrap();
+        let target = Id { actor: 1, seq: 1 };
+        for seq in 1..=1000u64 {
+            assert_eq!(
+                c.integrate(Op::Delete {
+                    id: Id { actor: 2, seq },
+                    target,
+                }),
+                Integrated::Applied
+            );
+        }
+        assert_eq!(c.seen.len(), 0);
+        assert_eq!(c.version_vector().get(&2), Some(&1000));
+        assert_eq!(
+            c.integrate(Op::Delete {
+                id: Id { actor: 2, seq: 500 },
+                target,
+            }),
+            Integrated::Duplicate
+        );
+
+        let mut c = Crdt::new(1);
+        c.insert_local(0, "a").unwrap();
+        let mut refused = 0;
+        for i in 0..(MAX_SEEN as u64 + 5) {
+            // Even seqs only: frontier stuck at 0, all gapped.
+            if c.integrate(Op::Delete {
+                id: Id {
+                    actor: 2,
+                    seq: 2 * (i + 1),
+                },
+                target,
+            }) == Integrated::Refused
+            {
+                refused += 1;
+            }
+        }
+        assert_eq!(c.seen.len(), MAX_SEEN);
+        assert!(refused > 0, "gapped delete flood was not refused");
+    }
+
+    #[test]
+    fn interleaved_typing_converges() {
+        // Two replicas type whole words at the same anchor
+        // concurrently; RGA interleaves deterministically and
+        // both sides agree byte-for-byte.
+        let mut a = Crdt::new(1);
+        let mut b = Crdt::new(2);
+        let oa = a.insert_local(0, "cat").unwrap();
+        let ob = b.insert_local(0, "dog").unwrap();
+        for op in &ob {
+            a.integrate(*op);
+        }
+        for op in &oa {
+            b.integrate(*op);
+        }
+        assert_eq!(a.text(), b.text());
+        assert_eq!(a.text().chars().count(), 6);
+    }
+}

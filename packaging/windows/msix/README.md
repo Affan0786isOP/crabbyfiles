@@ -10,7 +10,10 @@ What is ready in this folder:
 
 - `AppxManifest.xml.in` — full-trust Win32 manifest template
   (`runFullTrust` + LAN capability for nearby sharing).
-- `build-msix.ps1` — stages the exe, generates all logo assets from
+- `build-msix.ps1` — stages the exe + `crabby_shell.dll` beside
+  it (thumbnail COM server; a real build without the DLL
+  refuses unless `-AllowMissingShellDll`, and `-StubBinary`
+  output is named `*-stub.msix`), generates all logo assets from
   `assets/icons/crabbyfiles-512.png`, substitutes identity tokens,
   packs an **unsigned** `.msix` with MakeAppx. `-StubBinary` for CI
   pack proof, `-SelfSign` for local sideload smoke only.
@@ -96,7 +99,22 @@ $19 individual / $99 company fees are waived). Conditions:
 
 ## Honest gaps before submitting
 
-- Identity values are placeholders until the name is reserved.
+- Identity values are placeholders until the name is reserved
+  (the build warns on a placeholder in any of identity name,
+  publisher, or publisher display name).
+- `crabby_shell.dll` staging is scripted but unverified on
+  Windows: confirm the DLL loads from the MSIX install folder
+  (read-only, per-user) and the Settings thumbnail toggle
+  enables; COM registration inside an MSIX container may need
+  manifest `com:Extension` declarations the template does not
+  have yet.
+- Network capability verification is owed: the manifest
+  declares `privateNetworkClientServer` for Nearby Sharing,
+  but nobody has verified discovery/transfer actually works
+  under MSIX network isolation, or that certification accepts
+  the capability for this app. Test on real Windows before
+  submitting; drop the capability if sharing does not work
+  packaged.
 - Only the core explorer ships in this package (not the 40-binary
   suite); suite apps can be added as extra `<Application>` entries
   in a later submission once each is Store-ready.

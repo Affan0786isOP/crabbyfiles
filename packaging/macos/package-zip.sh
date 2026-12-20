@@ -21,6 +21,10 @@
 # Unsigned/unnotarized until Developer ID signing exists; there
 # is no .pkg installer with a component-choice page yet, users
 # drag the bundles they want to /Applications.
+# Env: CRABBY_ALLOW_STUB_BINARIES=1 (dry-run/tests ONLY) skips
+# the Mach-O magic/CPU arch gate in make-app.sh; without it a
+# binary that is not a Mach-O for the named arch refuses, so a
+# stub or wrong-arch binary cannot ship under this arch label.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -38,13 +42,17 @@ for arg in "$@"; do
                 *) SUITE_ARG=$arg ;;
             esac ;;
         --help|-h) [ "$#" -eq 1 ] || { echo "error: --help takes no other arguments" >&2; exit 2; }
-            sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+            sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         --*) echo "error: unknown option $arg (see --help)" >&2; exit 2 ;;
         *) if [ -z "$BIN" ]; then BIN=$arg
            elif [ -z "$ARCH" ]; then ARCH=$arg
            else echo "error: unexpected argument $arg" >&2; exit 2; fi ;;
     esac
 done
+case "${CRABBY_ALLOW_STUB_BINARIES:-0}" in
+    0|1) ;;
+    *) echo "error: CRABBY_ALLOW_STUB_BINARIES must be unset, 0, or 1" >&2; exit 2 ;;
+esac
 BIN=${BIN:-"$ROOT/target/release/crabbyfiles"}
 ARCH=${ARCH:-$(uname -m)}
 case "$ARCH" in
@@ -133,13 +141,28 @@ done
 
 command -v zip >/dev/null 2>&1 || { echo "zip not found in PATH" >&2; exit 1; }
 
+# Stage cleanup on failure (see windows package-zip.sh): armed
+# only after our own rm -rf, so preflight refusals leave a
+# pre-existing stage dir untouched.
+STAGE_CREATED=0
+cleanup_stage() {
+    _rc=$?
+    if [ "$STAGE_CREATED" = 1 ]; then rm -rf "$STAGE"; fi
+    exit "$_rc"
+}
+trap cleanup_stage EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 rm -rf "$STAGE"
+STAGE_CREATED=1
 mkdir -p "$STAGE"
+# CRABBY_MACHO_ARCH pins make-app.sh's Mach-O CPU check to the
+# arch this zip is labelled with (core and every suite binary).
 if [ -n "$SUITE_ARG" ]; then
-    "$ROOT/packaging/macos/make-app.sh" "$SUITE_ARG" \
+    CRABBY_MACHO_ARCH="$ARCH" "$ROOT/packaging/macos/make-app.sh" "$SUITE_ARG" \
         --bin-dir="$(dirname "$BIN")" --out="$STAGE" "$BIN"
 else
-    "$ROOT/packaging/macos/make-app.sh" "$BIN" "$STAGE"
+    CRABBY_MACHO_ARCH="$ARCH" "$ROOT/packaging/macos/make-app.sh" "$BIN" "$STAGE"
 fi
 cp "$ROOT/packaging/macos/INSTALL-MACOS.md" "$STAGE/"
 cp "$ROOT/LICENSE" "$STAGE/"
@@ -151,6 +174,7 @@ rm -f "$ZIP"
 # is stored in the entry permissions and restored by unzip/Finder.
 (cd "$STAGE" && zip -qrX "$ZIP" ./*.app INSTALL-MACOS.md LICENSE)
 rm -rf "$STAGE"
+STAGE_CREATED=0
 
 echo "Wrote $ZIP"
 if command -v sha256sum >/dev/null 2>&1; then

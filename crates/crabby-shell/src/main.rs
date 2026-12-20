@@ -75,7 +75,7 @@
 //!     set <id> <value> [--confirm] |
 //!     reset [id|category:Name] [--confirm] | --json
 //!   crabby-shell settings export [path] | import <path> [--confirm] |
-//!     history [n] | reset-all [--confirm] | applets [query] |
+//!     history [n] | undo | redo | journal | reset-all [--confirm] | applets [query] |
 //!     profile list|capture <name>|apply <name> [--confirm]|
 //!     delete <name> [--confirm]
 //!
@@ -98,6 +98,7 @@
 //!     [--tz-offset-secs N | --tz-file PATH]
 //!     [--lock-idle-secs N] [--dry-run] [--family-child NAME]
 //!     [--no-family-gate-publish]
+//!     [--foreground-app-file PATH | --no-foreground-app-feed]
 //!     [--activity-file PATH] [--activity-input-dir PATH]
 //!     [--power-root PATH]
 //!     [--session-kind x11|wayland|unknown]
@@ -113,6 +114,54 @@
 //!     created 0600 if missing, parent must already exist,
 //!     symlinks and non-regular files refused; conflicts with
 //!     every loop flag above)
+//! Foreground-app identity feed (producer/reader for the
+//! seam the session-services loop reads every tick when
+//! --family-child is set, so the family-gate verdict checks
+//! the real foreground app against the allowed-apps list
+//! with no operator flag on the loop; strict args, exit 2
+//! on unknown/repeated/conflicting flags, exit 1 on
+//! validation/IO failure or an unusable seam in --show):
+//!   crabby-shell foreground-app --app NAME [--file PATH]
+//!   crabby-shell foreground-app --none [--file PATH]
+//!   crabby-shell foreground-app --show [--file PATH]
+//!   --file defaults to applets/foreground-app.txt under the
+//!   backend roots. A publish is a stamped snapshot: refresh
+//!   it while the app stays foregrounded, or it ages out
+//!   (600s) into unknown identity, never a pinned stale app.
+//!   The real producer is `crabby-wm
+//!   --publish-foreground-app`, auto-started only when an
+//!   operator enables the packaged opt-in
+//!   `crabby-foreground-app.service` user unit (packaging
+//!   enables nothing); this CLI remains the operator
+//!   producer/reader. Producer supervision (strict args,
+//!   exit 2 on unknown/repeated/conflicting flags):
+//!   crabby-shell foreground-producer [--plan] [--file PATH]
+//!     [--watch-secs N] [--display NAME] [--unit-file PATH]
+//!     (dry-run default: print the exact producer argv, seam
+//!     parent/target state, and opt-in enable step; writes,
+//!     enables, and starts nothing)
+//!   crabby-shell foreground-producer --status [--file PATH]
+//!     [--max-age-secs N]
+//!     (metadata-only status from seam stamp + writer pid,
+//!     never the app identity; exit 0 only when live, file
+//!     presence alone is not live)
+//! Foreground-app aliases (producer identity, e.g. a
+//! WM_CLASS value, mapped to the exact allowed-apps
+//! identity; strict args validated before the file is
+//! read, exit 2; file-state/IO failure exit 1 with the
+//! existing file left intact):
+//!   crabby-shell foreground-app-alias --list [--file PATH]
+//!   crabby-shell foreground-app-alias --add PRODUCER
+//!     --allowed NAME [--execute] [--file PATH]
+//!   crabby-shell foreground-app-alias --remove PRODUCER
+//!     [--execute] [--file PATH]
+//!   --file defaults to applets/foreground-app-aliases.txt
+//!   under the backend roots. Add/remove are dry-run plans
+//!   unless --execute writes (guarded atomic 0600, planned
+//!   file re-parsed through the reader first, corrupt or
+//!   symlinked existing file refused with the remedy
+//!   named, never silently overwritten).
+//!
 //! Honest limits: user activity is the --activity-file
 //! mtime seam and/or, only when explicitly opted in with
 //! --activity-input-dir PATH (e.g. /dev/input), the mtime
@@ -139,16 +188,22 @@
 //! With --status-file the loop also publishes a counts-only
 //! status seam (state, tick/action/family/audit/status error
 //! counts, next wake, dry-run and family-child flags, epoch
-//! stamps; no names, paths, or command text) on start, each
-//! tick, and finish; publishing errors are counted, never
-//! fatal. The --status reader loads that seam and prints one
-//! summary line (load/parse failure exits 1).
+//! stamps, writer pid; no names, paths, or command text) on
+//! start, each tick, and finish; publishing errors are
+//! counted, never fatal. The --status reader loads that
+//! seam and prints one summary line including writer pid,
+//! freshness (legacy/live/writer-gone/finished), and age;
+//! load/parse failure exits 1, and so does a starting/
+//! running seam whose writer process is gone.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crabby_shell::a11y_input::{
+    self, A11yRuntime, AnnouncePriority, Mods, MouseButtonKind, OskAction,
+};
 use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
 use crabby_shell::config_watch::{ConfigReload, ConfigWatcher, CONFIG_POLL_MS};
 use crabby_shell::core::{
@@ -457,6 +512,33 @@ struct Shell {
     cal_month: u32,
     cal_day: u32,
     last_desktop_refresh: Instant,
+    /// Accessibility + input preferences (registry-built from
+    /// the shared settings file) and their in-shell runtime:
+    /// sticky/filter/mouse/dwell keys, pointer transform,
+    /// announcements/captions, on-screen keyboard. Refreshed
+    /// whenever settings reload; see `a11y_input`.
+    a11y: crabby_shell::settings_accessibility::AccessibilitySettings,
+    input: crabby_shell::settings_input::InputSettings,
+    a11y_rt: A11yRuntime,
+    /// Mouse-keys direction currently held (numpad), if any.
+    mouse_key_dir: Option<(i32, i32)>,
+    last_announced_status: String,
+    /// Live StatusNotifierItem tray (crabby-quicksettings
+    /// transport); started in the run loop, never in tests/render.
+    sni: Option<crabby_quicksettings::SniTransport>,
+    sni_started: bool,
+    sni_overflow_open: bool,
+    /// Do-Not-Disturb schedule (system_tray_model), persisted.
+    dnd_schedule: crabby_shell::system_tray_model::DndSchedule,
+    /// Start pins/folders + recommended (start_menu_model).
+    start_pins: crabby_shell::start_menu_model::StartPins,
+    start_recommended: crabby_shell::start_menu_model::Recommended,
+    /// Taskbar badges + progress (taskbar_pins/progress models),
+    /// fed by notifications and Unity LauncherEntry signals.
+    badges: crabby_shell::taskbar_pins::BadgeStore,
+    progress: crabby_shell::taskbar_progress_model::TaskbarProgress,
+    jump_lists: crabby_shell::taskbar_pins::JumpLists,
+    last_dnd_sent: bool,
 }
 
 /// A consequential Settings action waiting on the opaque
@@ -650,6 +732,38 @@ impl Shell {
             cal_month: 1,
             cal_day: 1,
             last_desktop_refresh: Instant::now() - Duration::from_secs(10),
+            a11y: {
+                let cfg = settings::load_config_file();
+                settings_registry::build_accessibility(&cfg)
+            },
+            input: {
+                let cfg = settings::load_config_file();
+                settings_registry::build_input(&cfg)
+            },
+            a11y_rt: A11yRuntime::default(),
+            mouse_key_dir: None,
+            last_announced_status: String::new(),
+            sni: None,
+            sni_started: false,
+            sni_overflow_open: false,
+            dnd_schedule: crabby_shell::system_tray_model::DndSchedule::load_from(
+                &crabby_shell::system_tray_model::dnd_path(&data_dir()),
+            ),
+            start_pins: crabby_shell::start_menu_model::StartPins::load_from(
+                &crabby_shell::start_menu_model::start_pins_path(&data_dir()),
+            ),
+            start_recommended: {
+                let path = data_dir().join("start-recommended.txt");
+                std::fs::read_to_string(&path)
+                    .map(|t| crabby_shell::start_menu_model::Recommended::from_text(&t))
+                    .unwrap_or_default()
+            },
+            badges: crabby_shell::taskbar_pins::BadgeStore::new(),
+            progress: crabby_shell::taskbar_progress_model::TaskbarProgress::new(),
+            jump_lists: crabby_shell::taskbar_pins::JumpLists::load_from(
+                &crabby_shell::taskbar_pins::jump_lists_path(&data_dir()),
+            ),
+            last_dnd_sent: false,
             hover: std::env::var("CRABBY_SHELL_HOVER")
                 .ok()
                 .and_then(|v| {
@@ -956,6 +1070,10 @@ impl Shell {
             recents,
             include_suite_apps: true,
             include_actions: true,
+            settings_journal: {
+                let s = settings_registry::journal_status();
+                Some((s.can_undo, s.can_redo))
+            },
         }
     }
     fn open_search(&mut self, query: &str) {
@@ -1048,6 +1166,57 @@ impl Shell {
         out.geometry_changed || out.tiles_changed
     }
 
+    /// Effective Do Not Disturb: manual toggle or an active
+    /// schedule rule (system_tray_model::DndSchedule).
+    fn effective_dnd(&self) -> bool {
+        if self.settings.do_not_disturb {
+            return true;
+        }
+        let now = unix_now() + i64::from(tz_offset());
+        let days = now.div_euclid(86_400);
+        // 1970-01-01 was Thursday; weekday 0=Sunday.
+        let weekday = (days + 4).rem_euclid(7) as u8;
+        let minute = (now.rem_euclid(86_400) / 60) as u16;
+        self.dnd_schedule.is_active(weekday, minute)
+    }
+
+    fn persist_start(&self) {
+        let _ = self
+            .start_pins
+            .save_to(&crabby_shell::start_menu_model::start_pins_path(&data_dir()));
+        let _ = self
+            .start_recommended
+            .save_to(&data_dir().join("start-recommended.txt"));
+        let _ = self
+            .jump_lists
+            .save_to(&crabby_shell::taskbar_pins::jump_lists_path(&data_dir()));
+    }
+
+    /// Reload accessibility/input preferences from the shared
+    /// settings file and sync the runtime. Called on every
+    /// settings reload path so chrome behaviour follows the
+    /// stored preferences without a restart.
+    fn refresh_a11y_input(&mut self) {
+        let cfg = settings::load_config_file();
+        self.a11y = settings_registry::build_accessibility(&cfg);
+        self.input = settings_registry::build_input(&cfg);
+        self.a11y_rt.sync_settings(&self.a11y);
+    }
+
+    /// Announce through narrator/captions/visual-alert wiring.
+    fn announce(&mut self, text: &str, priority: AnnouncePriority) {
+        let a11y = self.a11y.clone();
+        if let Some(shown) = self
+            .a11y_rt
+            .announcer
+            .announce(text, priority, now_ms(), &a11y)
+        {
+            if a11y.hearing.visual_alerts || a11y.vision.narrator.enabled {
+                self.status = shown;
+            }
+        }
+    }
+
     /// Poll the shared settings file for external edits and
     /// apply them live. Returns true when live state
     /// changed (redraw). Deferred while a confirmation
@@ -1071,9 +1240,18 @@ impl Shell {
             Some(ConfigReload::Changed(cfg)) => {
                 let new_settings = Settings::from_config(&cfg);
                 let new_alt_tab = AltTabPrefs::from_overrides(|k| cfg.get_string(k));
-                if new_settings == self.settings && new_alt_tab == self.alt_tab_prefs {
+                let new_a11y = settings_registry::build_accessibility(&cfg);
+                let new_input = settings_registry::build_input(&cfg);
+                if new_settings == self.settings
+                    && new_alt_tab == self.alt_tab_prefs
+                    && new_a11y == self.a11y
+                    && new_input == self.input
+                {
                     return false;
                 }
+                self.a11y = new_a11y;
+                self.input = new_input;
+                self.a11y_rt.sync_settings(&self.a11y);
                 self.settings = new_settings;
                 self.alt_tab_prefs = new_alt_tab;
                 // QA theme override wins over the file, same
@@ -1085,6 +1263,7 @@ impl Shell {
                     self.theme = theme_for(&self.settings.theme);
                 }
                 self.settings.publish_density();
+                self.refresh_a11y_input();
                 self.snapshot = settings::snapshot();
                 // An open Alt-Tab strip resizes/reorders
                 // live; the helper may replace the status
@@ -1263,6 +1442,19 @@ impl Shell {
         if let Err(e) = settings::write_config_document(&merged) {
             return format!("Could not save settings: {e}");
         }
+        // Profiles capture ext.* overrides too: resync affected
+        // applet backends like import-apply does, or backend
+        // files keep serving pre-profile values. Failures ride
+        // in the status line, never silently claimed applied.
+        let resync_suffix = {
+            let outcomes = settings_bundle::resync_imported_applets(&merged, &changed);
+            if outcomes.is_empty() {
+                String::new()
+            } else {
+                let notes: Vec<&str> = outcomes.iter().map(|o| o.note.as_str()).collect();
+                format!("; applet resync: {}", notes.join("; "))
+            }
+        };
         let report = apply_engine::run_config_change_batch(
             &crabby_shell::settings_backends::SystemRunner::default(),
             &self.snapshot,
@@ -1279,6 +1471,7 @@ impl Shell {
         self.settings = Settings::load();
         self.theme = theme_for(&self.settings.theme);
         self.settings.publish_density();
+        self.refresh_a11y_input();
         self.snapshot = settings::snapshot();
         self.refresh_alt_tab_prefs();
         self.config_watch.note_current();
@@ -1298,13 +1491,13 @@ impl Shell {
                     unix_now(),
                 );
                 format!(
-                    "Profile {name}: {} setting(s) written; system changes: {}. {journal}",
+                    "Profile {name}: {} setting(s) written; system changes: {}. {journal}{resync_suffix}",
                     changed.len(),
                     report.summary()
                 )
             }
             Err(e) => format!(
-                "Profile {name}: {} setting(s) written; system batch refused: {e}",
+                "Profile {name}: {} setting(s) written; system batch refused: {e}{resync_suffix}",
                 changed.len()
             ),
         }
@@ -1394,6 +1587,10 @@ impl Shell {
                     self.view = View::Desktop;
                 }
             },
+            SearchIntent::SettingsJournal { undo } => {
+                self.view = View::Control;
+                self.settings_journal_step(undo);
+            }
             SearchIntent::RunQuery { query } => {
                 // Re-open with the past query; activation closed
                 // the overlay, so rebuild corpus + state.
@@ -1578,7 +1775,7 @@ impl Shell {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let suppressed = self.settings.do_not_disturb && urgency != Urgency::Critical;
+            let suppressed = self.effective_dnd() && urgency != Urgency::Critical;
             let id = self
                 .notifications
                 .push("Crabby Shell", title, body, urgency, now);
@@ -1603,6 +1800,16 @@ impl Shell {
         self.launch_inner(name, exec, fallback);
     }
     fn launch_inner(&mut self, name: &str, exec: &str, fallback: Option<&str>) {
+        if !exec.starts_with('@') {
+            self.start_recommended.record_open(
+                exec,
+                name,
+                crabby_shell::start_menu_model::RecentKind::App,
+                unix_now(),
+            );
+            self.jump_lists.record_recent(exec, name);
+            self.persist_start();
+        }
         if !exec.starts_with("@screenshot") && self.launch_history.record(exec, unix_now()) {
             let _ = self
                 .launch_history
@@ -1750,9 +1957,41 @@ impl Shell {
     }
 
     fn activate_control_applet(&mut self, applet_id: &str, label: &str) {
-        // Record recent/favourites state for every activation
-        // attempt that resolves to a real plan.
         let activation = settings_bundle::activate_applet(applet_id);
+        // Admin applets and Credential Manager park in the
+        // pending-confirm dialog first; nothing opens, launches,
+        // or records a launch until the user confirms.
+        if activation.requires_confirmation() {
+            self.pending_confirm = Some(PendingConfirm {
+                id: format!("shell.applet_launch.{applet_id}"),
+                action: Action::Press,
+                choice_value: None,
+                confirmation: Confirmation {
+                    title: format!("Open {label}?"),
+                    body: format!(
+                        "{label} is an administrator applet. Confirming opens it; cancelling changes nothing."
+                    ),
+                    confirm_label: "Open".into(),
+                    danger: true,
+                },
+                reset_category: None,
+                ext_row: None,
+            });
+            self.status = format!("{label}: confirmation required");
+            return;
+        }
+        self.execute_applet_activation(applet_id, label, activation);
+    }
+
+    fn execute_applet_activation(
+        &mut self,
+        applet_id: &str,
+        label: &str,
+        activation: AppletActivation,
+    ) {
+        // Record recent/favourites state for every activation
+        // that resolves to a real plan (after confirmation, for
+        // admin applets).
         if !matches!(activation, AppletActivation::Unavailable(_)) {
             let cfg = settings::load_config_file();
             let mut state = settings_bundle::load_applet_state(&cfg);
@@ -1766,16 +2005,27 @@ impl Shell {
             );
         }
         self.status = match activation {
-            AppletActivation::OpenCategory(cat) => {
+            AppletActivation::OpenCategory {
+                category: cat,
+                page,
+                anchor,
+                ..
+            } => {
                 self.category = cat;
                 self.settings_query.clear();
-                self.settings_scroll = 0;
+                // Anchor resolves to a row on the target page
+                // and scrolls it into view (focus), instead of
+                // landing at the top of the category.
+                let rows = settings_rows(self);
+                let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+                self.settings_scroll =
+                    settings_bundle::resolve_anchor_row(&ids, page, anchor).unwrap_or(0);
                 format!(
-                    "{label}: {}",
+                    "{label}: {} ({page}#{anchor})",
                     settings_bundle::category_label(cat, Lang::from_id(&self.settings.language))
                 )
             }
-            AppletActivation::LaunchSibling { program, args } => {
+            AppletActivation::LaunchSibling { program, args, .. } => {
                 let exec = if args.is_empty() {
                     program.clone()
                 } else {
@@ -1784,12 +2034,58 @@ impl Shell {
                 self.launch(label, &exec);
                 format!("Opening {label} ({program})")
             }
-            AppletActivation::Collection { filter } => {
+            AppletActivation::Collection { filter, .. } => {
                 self.settings_query = filter.to_string();
                 format!("{label}: showing {filter}")
             }
             AppletActivation::Unavailable(why) => why,
         };
+    }
+
+    /// Park a sibling core page (Device Manager, Services,
+    /// Security, Firewall, Recovery) in the confirmation
+    /// dialog; confirming launches the sibling program. A
+    /// click must never dead-end on a deep link to a row that
+    /// does not exist.
+    fn request_sibling_launch(&mut self, page: &crabby_shell::settings_core::CorePage) {
+        let Some(program) = page.sibling else {
+            return;
+        };
+        self.category = page.category;
+        self.settings_query.clear();
+        self.pending_confirm = Some(PendingConfirm {
+            id: format!("shell.sibling_launch.{}", page.id),
+            action: Action::Press,
+            choice_value: None,
+            confirmation: Confirmation {
+                title: format!("Open {}?", page.title),
+                body: format!(
+                    "{} opens the sibling program {program}. Confirming launches it; cancelling changes nothing.",
+                    page.title
+                ),
+                confirm_label: "Open".into(),
+                danger: true,
+            },
+            reset_category: None,
+            ext_row: None,
+        });
+        self.status = format!("{}: confirmation required", page.title);
+    }
+
+    /// Land on a core page's host category without launching
+    /// anything (back/forward navigation): sibling pages show
+    /// their category, ext pages scroll to their header row.
+    fn open_core_page_category(&mut self, page: &crabby_shell::settings_core::CorePage) {
+        self.category = page.category;
+        self.settings_query.clear();
+        self.settings_scroll = 0;
+        if let Some(module) = page.ext_module {
+            let rows = settings_rows(self);
+            let header = format!("ext.{module}.__header");
+            if let Some(i) = rows.iter().position(|r| r.id == header) {
+                self.settings_scroll = i;
+            }
+        }
     }
 
     /// Open a deep-link: switch category, clear search, scroll the
@@ -1798,6 +2094,14 @@ impl Shell {
         let Some((cat, id)) = settings_registry::parse_deep_link(link) else {
             return false;
         };
+        // Sibling core page id: confirmation-gated launch, not
+        // a dead deep link to a nonexistent row.
+        if let Some(page) = crabby_shell::settings_core::page_by_id(&id) {
+            if page.sibling.is_some() {
+                self.request_sibling_launch(page);
+                return true;
+            }
+        }
         let cat = cat
             .or_else(|| settings_registry::category_for_ext_id(&id))
             .or_else(|| {
@@ -1810,6 +2114,12 @@ impl Shell {
         let Some(cat) = cat else { return false };
         self.category = cat;
         self.settings_query.clear();
+        // Category-only link (row is the category slug itself).
+        if id == crabby_shell::settings_deeplink::category_slug(cat) {
+            self.settings_scroll = 0;
+            self.status = settings_registry::deep_link(cat, &id);
+            return true;
+        }
         let rows = settings_rows(self);
         match rows.iter().position(|r| r.id == id) {
             Some(i) => {
@@ -1818,6 +2128,37 @@ impl Shell {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y and the Search journal
+    /// actions land here: restore the journaled override (host
+    /// pages re-apply inside the registry; backend rows say
+    /// stored-only), then refresh every live mirror so the
+    /// restored value is what the GUI shows.
+    fn settings_journal_step(&mut self, undo: bool) {
+        let result = if undo {
+            settings_registry::undo_last_ext_write()
+        } else {
+            settings_registry::redo_last_ext_write()
+        };
+        match result {
+            Ok(message) => {
+                self.settings = Settings::load();
+                self.theme = theme_for(&self.settings.theme);
+                self.settings.publish_density();
+                self.refresh_a11y_input();
+                self.snapshot = settings::snapshot();
+                self.refresh_alt_tab_prefs();
+                self.status = message;
+            }
+            Err(e) => {
+                self.status = if undo {
+                    format!("Undo: {e}")
+                } else {
+                    format!("Redo: {e}")
+                };
+            }
         }
     }
 
@@ -1855,20 +2196,51 @@ impl Shell {
                 self.settings = Settings::load();
                 self.theme = theme_for(&self.settings.theme);
                 self.settings.publish_density();
+                self.refresh_a11y_input();
                 self.snapshot = settings::snapshot();
             }
             if row.id.starts_with(switcher::ALT_TAB_EXT_PREFIX) {
                 self.refresh_alt_tab_prefs();
             }
+            self.refresh_a11y_input();
             return;
         }
         if let Some(cat) = pending.reset_category {
             let n = settings::reset_category(&mut self.settings, cat);
             self.theme = theme_for(&self.settings.theme);
             self.settings.publish_density();
+            self.refresh_a11y_input();
             self.status = format!("Reset {n} {} setting(s) to defaults", cat.label());
             if let Err(e) = self.settings.save() {
                 self.status = format!("Could not save settings: {e}");
+            }
+            return;
+        }
+        // Confirmed applet / sibling launches: re-derive the
+        // plan from the registry/catalogue (never from dialog
+        // state) and execute it now, and only now.
+        if let Some(applet_id) = pending.id.strip_prefix("shell.applet_launch.") {
+            let label = crabby_shell::settings_control_applets::applet(applet_id)
+                .map(|a| a.name.to_string())
+                .unwrap_or_else(|| applet_id.to_string());
+            let activation = settings_bundle::activate_applet(applet_id);
+            self.execute_applet_activation(applet_id, &label, activation);
+            return;
+        }
+        if let Some(page_id) = pending.id.strip_prefix("shell.sibling_launch.") {
+            match crabby_shell::settings_core::page_by_id(page_id) {
+                Some(page) => match page.sibling {
+                    Some(program) => {
+                        self.launch(page.title, program);
+                        self.status = format!("Opening {} ({program})", page.title);
+                    }
+                    None => {
+                        self.status = format!("{} has no sibling program", page.title);
+                    }
+                },
+                None => {
+                    self.status = format!("Unknown settings page {page_id}");
+                }
             }
             return;
         }
@@ -2056,9 +2428,7 @@ impl Shell {
                         self.snapshot = settings::snapshot();
                     }
                     Effect::DoNotDisturb => {
-                        self.service_send(ServiceCommand::SetDoNotDisturb(
-                            self.settings.do_not_disturb,
-                        ));
+                        self.service_send(ServiceCommand::SetDoNotDisturb(self.effective_dnd()));
                         status.push_str(" (notification server updated)");
                     }
                     // Radio toggles reach here only after the UI
@@ -2253,6 +2623,35 @@ fn status_rect(w: f32, h: f32, bh: f32) -> Rect {
         40.0 * ui,
     )
 }
+/// Live SNI tray icons: up to 4 visible left of the shell
+/// tool buttons, the rest behind an overflow chevron.
+fn sni_visible_count(shell: &Shell) -> usize {
+    shell
+        .sni
+        .as_ref()
+        .map(|t| t.registry.len().min(4))
+        .unwrap_or(0)
+}
+fn sni_rect(shell: &Shell, i: usize, w: f32, h: f32, bh: f32) -> Rect {
+    let ui = crabby_suite_ui::current_density().ui();
+    let n = sni_visible_count(shell);
+    let overflow = shell.sni.as_ref().is_some_and(|t| t.registry.len() > 4);
+    let slots = n + usize::from(overflow);
+    Rect::new(
+        tray_rect(0, w, h, bh).x() - 8.0 * ui - (slots - i) as f32 * 44.0 * ui,
+        h - bh + (bh - 40.0 * ui) / 2.0,
+        40.0 * ui,
+        40.0 * ui,
+    )
+}
+fn sni_overflow_rect(shell: &Shell, w: f32, h: f32, bh: f32) -> Option<Rect> {
+    let t = shell.sni.as_ref()?;
+    if t.registry.len() <= 4 {
+        return None;
+    }
+    Some(sni_rect(shell, 4, w, h, bh))
+}
+
 /// Tray icon buttons (notifications, clipboard, calculator,
 /// screenshot), left of the system-status pill.
 fn tray_rect(i: usize, w: f32, h: f32, bh: f32) -> Rect {
@@ -2466,7 +2865,31 @@ fn start_footer_rects(menu: Rect) -> (Rect, Rect, Rect) {
 }
 /// Shared OS tokens for the shell's current theme + accent.
 fn os_tokens(shell: &Shell) -> os::OsTokens {
-    os::tokens(shell.theme.kind, accent_color(&shell.settings))
+    let mut tok = os::tokens(shell.theme.kind, accent_color(&shell.settings));
+    // Accessibility contrast (high/custom, validated) overrides
+    // chrome text/surfaces; reduce-transparency makes acrylic
+    // opaque. Theme choice stays the user's underneath.
+    let pres = a11y_input::presentation(&shell.a11y);
+    if let Some((fgc, bgc, link)) = pres.contrast {
+        let fg = Color::rgb(fgc.r, fgc.g, fgc.b);
+        let bg = Color::rgb(bgc.r, bgc.g, bgc.b);
+        tok.text = fg;
+        tok.muted = fg;
+        tok.faint = fg;
+        tok.surface0 = bg;
+        tok.surface1 = bg;
+        tok.surface2 = bg;
+        tok.surface3 = bg;
+        tok.acrylic = bg;
+        tok.acrylic_strong = bg;
+        tok.accent = Color::rgb(link.r, link.g, link.b);
+        tok.stroke = fg;
+        tok.stroke_strong = fg;
+    } else if pres.reduce_transparency {
+        tok.acrylic = tok.surface1;
+        tok.acrylic_strong = tok.surface1;
+    }
+    tok
 }
 fn accent(shell: &Shell) -> Color {
     Color::from_hex(&shell.config.accent).unwrap_or(Color::rgb(0xf0, 0x64, 0x23))
@@ -3085,6 +3508,71 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     draw_taskbar_overflow(shell, text, &mut p, w, h, &tok);
     draw_taskbar_tooltip(shell, text, &mut p, w, h, &tok);
     draw_context_menu(shell, text, &mut p, &tok);
+    draw_a11y_overlays(shell, text, &mut p, w, h);
+    drop(p);
+    // Magnifier lens/docked/full-screen: nearest-neighbour
+    // resample of the already-drawn frame (smooth_edges uses
+    // bilinear). Source is snapshotted first so the lens never
+    // magnifies itself.
+    if let Some((dest, src)) = a11y_input::magnifier_rects(
+        &shell.a11y,
+        (w, h),
+        (shell.hover.x.max(0.0), shell.hover.y.max(0.0)),
+    ) {
+        let (fw, fh) = (fb.width() as usize, fb.height() as usize);
+        if fw > 0 && fh > 0 && fb.pixels().len() == fw * fh {
+            let snapshot: Vec<u32> = fb.pixels().to_vec();
+            let smooth = shell.a11y.vision.magnifier.smooth_edges;
+            let pixels = fb.pixels_mut();
+            let x0 = (dest.0 * scale).max(0.0) as usize;
+            let y0 = (dest.1 * scale).max(0.0) as usize;
+            let x1 = ((dest.0 + dest.2) * scale).min(fw as f32) as usize;
+            let y1 = ((dest.1 + dest.3) * scale).min(fh as f32) as usize;
+            for y in y0..y1 {
+                let v = (y as f32 / scale - dest.1) / dest.3.max(1.0);
+                let sy = (src.1 + v * src.3) * scale;
+                for x in x0..x1 {
+                    let u = (x as f32 / scale - dest.0) / dest.2.max(1.0);
+                    let sx = (src.0 + u * src.2) * scale;
+                    pixels[y * fw + x] = if smooth {
+                        let (ix, iy) = (sx.floor() as i32, sy.floor() as i32);
+                        let (fx, fy) = (sx - ix as f32, sy - iy as f32);
+                        let sample = |cx: i32, cy: i32| -> (f32, f32, f32) {
+                            let cx = cx.clamp(0, fw as i32 - 1) as usize;
+                            let cy = cy.clamp(0, fh as i32 - 1) as usize;
+                            let px = snapshot[cy * fw + cx];
+                            (
+                                ((px >> 16) & 0xff) as f32,
+                                ((px >> 8) & 0xff) as f32,
+                                (px & 0xff) as f32,
+                            )
+                        };
+                        let (r00, g00, b00) = sample(ix, iy);
+                        let (r10, g10, b10) = sample(ix + 1, iy);
+                        let (r01, g01, b01) = sample(ix, iy + 1);
+                        let (r11, g11, b11) = sample(ix + 1, iy + 1);
+                        let mix = |a: f32, b: f32, c: f32, d: f32| -> u32 {
+                            (a * (1.0 - fx) * (1.0 - fy)
+                                + b * fx * (1.0 - fy)
+                                + c * (1.0 - fx) * fy
+                                + d * fx * fy)
+                                .round()
+                                .clamp(0.0, 255.0) as u32
+                        };
+                        0xff00_0000
+                            | (mix(r00, r10, r01, r11) << 16)
+                            | (mix(g00, g10, g01, g11) << 8)
+                            | mix(b00, b10, b01, b11)
+                    } else {
+                        let ix = (sx as i32).clamp(0, fw as i32 - 1) as usize;
+                        let iy = (sy as i32).clamp(0, fh as i32 - 1) as usize;
+                        snapshot[iy * fw + ix]
+                    };
+                }
+            }
+        }
+    }
+    a11y_input::apply_color_filter(fb.pixels_mut(), &shell.a11y);
 }
 
 /// Desktop icons: suite apps first, then real `~/Desktop`
@@ -3917,6 +4405,43 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         if running || focused {
             os::draw_running_indicator(p, r, tok, focused);
         }
+        // Badge (notifications + Unity count) and progress bar.
+        let badge_count = shell.badges.count(exec).max(shell.badges.count(name));
+        if badge_count > 0 {
+            let badge = Rect::new(r.right() - 18.0, r.y() + 1.0, 17.0, 16.0);
+            p.rounded_rect(badge, 8.0, Color::rgb(0xdc, 0x26, 0x26));
+            let n = badge_count.min(99).to_string();
+            text.draw(
+                p,
+                &n,
+                badge.center().x - text.width(&n, 10.0) / 2.0,
+                badge.center().y + 3.5,
+                10.0,
+                Color::WHITE,
+            );
+        }
+        if let Some(prog) = shell
+            .progress
+            .app_progress(exec)
+            .or_else(|| shell.progress.app_progress(name))
+        {
+            use crabby_shell::taskbar_progress_model::ProgressState;
+            let bar = Rect::new(r.x() + 6.0, r.bottom() - 5.0, r.width() - 12.0, 3.0);
+            p.rounded_rect(bar, 1.5, tok.stroke);
+            let (frac, color) = match prog.state {
+                ProgressState::Error => (1.0, Color::rgb(0xdc, 0x26, 0x26)),
+                ProgressState::Paused => (prog.fraction, Color::rgb(0xd9, 0x77, 0x06)),
+                ProgressState::Indeterminate => (0.35, tok.accent),
+                _ => (prog.fraction, tok.accent),
+            };
+            if frac > 0.0 {
+                p.rounded_rect(
+                    Rect::new(bar.x(), bar.y(), bar.width() * frac.clamp(0.0, 1.0), 3.0),
+                    1.5,
+                    color,
+                );
+            }
+        }
     }
     if let Some(r) = chevron {
         if shell.taskbar_overflow_open {
@@ -3983,6 +4508,87 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
             );
         }
     }
+    // Live SNI tray icons (real apps via StatusNotifierItem).
+    if let Some(t) = &shell.sni {
+        for (i, item) in t.registry.ordered().iter().take(4).enumerate() {
+            let r = sni_rect(shell, i, w, h, bh);
+            if r.contains(shell.hover) {
+                p.rounded_rect(r, 10.0, tok.hover);
+            }
+            let initial = item
+                .title
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string();
+            p.circle(r.center(), 13.0, tok.surface2);
+            p.circle_border(r.center(), 13.0, 1.0, tok.stroke);
+            text.draw(
+                p,
+                &initial,
+                r.center().x - text.width(&initial, 13.0) / 2.0,
+                r.center().y + 4.5,
+                13.0,
+                tok.text,
+            );
+            if item.status == crabby_quicksettings::TrayStatus::NeedsAttention {
+                p.circle(
+                    Point::new(r.right() - 6.0, r.y() + 6.0),
+                    4.0,
+                    Color::rgb(0xdc, 0x26, 0x26),
+                );
+            }
+        }
+        if let Some(r) = sni_overflow_rect(shell, w, h, bh) {
+            if shell.sni_overflow_open || r.contains(shell.hover) {
+                p.rounded_rect(r, 10.0, tok.hover);
+            }
+            os::draw_tray_glyph(p, TrayGlyph::ChevronUp, r.center(), 9.0, tok.text);
+        }
+        if shell.sni_overflow_open && t.registry.len() > 4 {
+            let items: Vec<_> = t.registry.ordered().into_iter().skip(4).collect();
+            let fw = 300.0;
+            let fh = 16.0 + items.len() as f32 * 40.0;
+            let fr = Rect::new(tray_rect(0, w, h, bh).x() - fw, h - bh - fh - 8.0, fw, fh);
+            p.shadow(
+                fr,
+                14.0,
+                Point::new(0.0, 6.0),
+                16.0,
+                Color::BLACK.with_alpha(90),
+            );
+            p.rounded_rect(fr, 14.0, panel_bg(shell));
+            p.border(fr, 14.0, 1.0, tok.stroke);
+            for (i, item) in items.iter().enumerate() {
+                let row = Rect::new(
+                    fr.x() + 8.0,
+                    fr.y() + 8.0 + i as f32 * 40.0,
+                    fw - 16.0,
+                    36.0,
+                );
+                if row.contains(shell.hover) {
+                    p.rounded_rect(row, 8.0, tok.hover);
+                }
+                text.draw(
+                    p,
+                    &text.fit(&item.title, 13.5, fw - 90.0),
+                    row.x() + 12.0,
+                    row.center().y + 4.5,
+                    13.5,
+                    tok.text,
+                );
+                text.draw(
+                    p,
+                    item.status.label(),
+                    row.right() - 10.0 - text.width(item.status.label(), 11.0),
+                    row.center().y + 4.0,
+                    11.0,
+                    tok.muted,
+                );
+            }
+        }
+    }
     // Tray icon buttons.
     for i in 0..4 {
         let r = tray_rect(i, w, h, bh);
@@ -4037,27 +4643,91 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         8.0,
         tok.muted,
     );
+    // Real status: wifi only with a gateway/interface, volume
+    // muted state, battery only when hardware reports one,
+    // DND (manual or scheduled) replaces the chevron slot dot.
+    let cluster = {
+        use crabby_shell::system_tray_model::{
+            IndicatorKind, IndicatorState, StatusCluster, StatusIndicator,
+        };
+        let mut indicators = vec![
+            StatusIndicator {
+                kind: IndicatorKind::Network,
+                state: if shell.snapshot.gateway.is_some() {
+                    IndicatorState::Ok
+                } else if shell.snapshot.interfaces.is_empty() {
+                    IndicatorState::Absent
+                } else {
+                    IndicatorState::Notice
+                },
+                label: shell
+                    .snapshot
+                    .gateway
+                    .clone()
+                    .unwrap_or_else(|| "no gateway".into()),
+            },
+            StatusIndicator {
+                kind: IndicatorKind::Volume,
+                state: if shell.settings.muted {
+                    IndicatorState::Notice
+                } else {
+                    IndicatorState::Ok
+                },
+                label: format!("{}%", shell.settings.volume_pct),
+            },
+        ];
+        if let Some((_, pct, status)) = &shell.snapshot.battery {
+            indicators.push(crabby_shell::system_tray_model::StatusCluster::battery(
+                Some(*pct),
+                status.eq_ignore_ascii_case("charging"),
+            ));
+        }
+        StatusCluster { indicators }
+    };
+    let ink_for = |kind: crabby_shell::system_tray_model::IndicatorKind| {
+        use crabby_shell::system_tray_model::IndicatorState;
+        match cluster
+            .indicators
+            .iter()
+            .find(|i| i.kind == kind)
+            .map(|i| i.state)
+        {
+            Some(IndicatorState::Absent) | None => tok.faint,
+            Some(IndicatorState::Notice) => Color::rgb(0xd9, 0x77, 0x06),
+            Some(IndicatorState::Problem) => Color::rgb(0xdc, 0x26, 0x26),
+            _ => tok.text,
+        }
+    };
     os::draw_tray_glyph(
         p,
         TrayGlyph::Wifi,
         Point::new(st.x() + 42.0, st.center().y),
         10.0,
-        tok.text,
+        ink_for(crabby_shell::system_tray_model::IndicatorKind::Network),
     );
     os::draw_tray_glyph(
         p,
         TrayGlyph::Volume,
         Point::new(st.x() + 68.0, st.center().y),
         10.0,
-        tok.text,
+        ink_for(crabby_shell::system_tray_model::IndicatorKind::Volume),
     );
-    os::draw_tray_glyph(
-        p,
-        TrayGlyph::Battery,
-        Point::new(st.x() + 96.0, st.center().y),
-        10.0,
-        tok.text,
-    );
+    if shell.snapshot.battery.is_some() {
+        os::draw_tray_glyph(
+            p,
+            TrayGlyph::Battery,
+            Point::new(st.x() + 96.0, st.center().y),
+            10.0,
+            ink_for(crabby_shell::system_tray_model::IndicatorKind::Battery),
+        );
+    }
+    if shell.effective_dnd() {
+        p.circle(
+            Point::new(st.right() - 8.0, st.y() + 8.0),
+            4.0,
+            Color::rgb(0x7c, 0x3a, 0xed),
+        );
+    }
     // Clock + date.
     if shell.config.show_clock && shell.settings.show_taskbar_clock {
         let (clock, date) = now_clock(shell);
@@ -5163,6 +5833,49 @@ fn clip_row_rect(body: Rect, i: usize) -> Rect {
     )
 }
 
+/// Start grid order: search ranking when querying; otherwise
+/// Start-pinned apps first (pin order, folders flattened),
+/// then the category filter order. Pins persist via
+/// start_menu_model::StartPins.
+fn start_apps(shell: &Shell) -> Vec<LauncherApp> {
+    let base = launcher_apps(&shell.apps, shell.filter, &shell.query);
+    if !shell.query.trim().is_empty() || shell.start_pins.pins().is_empty() {
+        return base.into_iter().cloned().collect();
+    }
+    let mut out: Vec<LauncherApp> = Vec::new();
+    for pin in shell.start_pins.pins() {
+        if let Some(app) = shell.apps.iter().find(|a| a.exec == pin.app_id) {
+            if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
+                out.push(app.clone());
+            }
+        }
+    }
+    for app in base {
+        if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
+            out.push(app.clone());
+        }
+    }
+    out
+}
+
+/// Toggle Start pin for the selected launcher app.
+fn toggle_start_pin(shell: &mut Shell) {
+    let apps = start_apps(&shell);
+    let Some(app) = apps.get(shell.selected).or_else(|| apps.first()).cloned() else {
+        return;
+    };
+    if shell.start_pins.is_pinned(&app.exec) {
+        let _ = shell.start_pins.unpin(&app.exec);
+        shell.status = format!("Unpinned {} from Start", app.name);
+    } else {
+        match shell.start_pins.pin(&app.exec, &app.name) {
+            Ok(()) => shell.status = format!("Pinned {} to Start", app.name),
+            Err(e) => shell.status = e,
+        }
+    }
+    shell.persist_start();
+}
+
 /// Recommended apps for Start's right pane: recently launched
 /// first, then everyday suite picks, de-duplicated.
 fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
@@ -5180,6 +5893,18 @@ fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
         .iter()
         .map(|(_, e)| e.as_str())
         .collect();
+    // start_menu_model Recommended (dismiss/block aware) first.
+    let exclude: std::collections::BTreeSet<String> = shell
+        .start_pins
+        .pins()
+        .iter()
+        .map(|p| p.app_id.clone())
+        .collect();
+    for item in shell.start_recommended.top(unix_now(), 6, &exclude) {
+        if let Some(app) = shell.apps.iter().find(|a| a.exec == item.id) {
+            push(app, &mut out);
+        }
+    }
     for record in shell.launch_history.ranked(unix_now(), 6, &pinned) {
         if let Some(app) = shell.apps.iter().find(|a| a.exec == record.exec) {
             push(app, &mut out);
@@ -5694,7 +6419,7 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
         tok.muted,
     );
     // Pinned grid: transparent cells, hover/selected plate only.
-    let apps = launcher_apps(&shell.apps, shell.filter, &shell.query);
+    let apps = start_apps(&shell);
     let per_page = launcher_per_page(body);
     let pages = apps.len().div_ceil(per_page).max(1);
     let page = shell.page.min(pages - 1);
@@ -6076,7 +6801,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     if on { Color::WHITE } else { pal.muted },
                 );
             }
-            let apps = launcher_apps(&shell.apps, shell.filter, &shell.query);
+            let apps = start_apps(&shell);
             let per_page = launcher_per_page(body);
             let pages = apps.len().div_ceil(per_page).max(1);
             let page = shell.page.min(pages - 1);
@@ -7505,8 +8230,12 @@ fn settings_rows(shell: &Shell) -> Vec<settings::Row> {
                     page.status.label()
                 ),
                 kind: settings::RowKind::Button {
-                    label: "Open".into(),
-                    danger: false,
+                    label: if page.sibling.is_some() {
+                        "Open\u{2026}".into()
+                    } else {
+                        "Open".into()
+                    },
+                    danger: page.sibling.is_some(),
                 },
             })
             .collect();
@@ -8135,6 +8864,17 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                         .next()
                         .unwrap_or(&options[j])
                         .replace('_', " ");
+                    // Language picker: languages without a
+                    // Settings catalogue are labelled partial
+                    // (display only; the option value is
+                    // unchanged).
+                    let display = if row.id == "time.language"
+                        || row.id.ends_with(".language") && row.id.starts_with("ext.time_language")
+                    {
+                        settings_bundle::language_picker_label_for_name(&display)
+                    } else {
+                        display
+                    };
                     // Shrink long choice labels before truncating.
                     let mut font = if options.len() >= 5 { 11.5 } else { 12.5 };
                     while font > 7.0 && text.width(&display, font) > seg.width() - 8.0 {
@@ -8296,7 +9036,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
         }
     }
     let hint = if shell.status.is_empty() {
-        "Type to search - scroll or PgUp/PgDn - Up/Down category - R resets - saved locally"
+        "Type to search - PgUp/PgDn scroll - Up/Down category - Ctrl+Z undo - Ctrl+Shift+Z redo - R resets"
             .to_string()
     } else {
         shell.status.clone()
@@ -8638,6 +9378,40 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
+        if shell.sni.is_some() {
+            let visible: Vec<_> = shell
+                .sni
+                .as_ref()
+                .unwrap()
+                .registry
+                .ordered()
+                .into_iter()
+                .take(4)
+                .cloned()
+                .collect();
+            for (i, item) in visible.iter().enumerate() {
+                if sni_rect(shell, i, w, h, bh).contains(pt) {
+                    // First dbusmenu entry click is the context
+                    // action when a menu exists; otherwise the
+                    // SNI ContextMenu call.
+                    if let Some(t) = &mut shell.sni {
+                        shell.status = match t.context_menu(item, x as i32, y as i32) {
+                            Ok(()) => format!(
+                                "{} menu: {}",
+                                item.title,
+                                if item.menu_items.is_empty() {
+                                    "ContextMenu sent".to_string()
+                                } else {
+                                    item.menu_items.join(" · ")
+                                }
+                            ),
+                            Err(e) => e,
+                        };
+                    }
+                    return;
+                }
+            }
+        }
         if clock_rect(w, h, bh).contains(pt) || status_rect(w, h, bh).contains(pt) {
             shell.open_context_menu(CtxTarget::Clock, x, y - 8.0, w, h);
         } else {
@@ -8667,6 +9441,26 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         shell.context_menu = None;
         return;
     }
+    if shell.view == View::Launcher {
+        // Right-click a Start tile toggles its Start pin.
+        let menu = start_menu_rect(w, h, bh);
+        let body = launcher_body(menu);
+        let apps = start_apps(&shell);
+        let per_page = launcher_per_page(body);
+        let page = shell.page.min(apps.len().div_ceil(per_page).max(1) - 1);
+        for i in 0..per_page {
+            if launcher_cell(body, i).contains(pt) {
+                if let Some(app) = apps.get(page * per_page + i).cloned() {
+                    shell.selected = page * per_page + i;
+                    toggle_start_pin(shell);
+                    let _ = app;
+                }
+                return;
+            }
+        }
+        shell.context_menu = None;
+        return;
+    }
     if shell.view != View::Desktop {
         shell.context_menu = None;
         return;
@@ -8687,6 +9481,637 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     shell.open_context_menu(CtxTarget::EmptyDesktop, x, y, w, h);
 }
 
+// ---------- accessibility/input wiring (a11y_input) ----------
+
+fn to_mods(m: platform::Modifiers) -> Mods {
+    Mods {
+        shift: m.shift,
+        ctrl: m.ctrl,
+        alt: m.alt,
+        meta: m.meta,
+    }
+}
+fn from_mods(m: Mods) -> platform::Modifiers {
+    platform::Modifiers {
+        shift: m.shift,
+        ctrl: m.ctrl,
+        alt: m.alt,
+        meta: m.meta,
+    }
+}
+fn key_label(key: Key) -> String {
+    match key {
+        Key::Char(c) => c.to_string(),
+        Key::Enter => "Enter".into(),
+        Key::Escape => "Escape".into(),
+        Key::Backspace => "Backspace".into(),
+        Key::Delete => "Delete".into(),
+        Key::Tab => "Tab".into(),
+        Key::Space => "Space".into(),
+        Key::Left => "Left".into(),
+        Key::Right => "Right".into(),
+        Key::Up => "Up".into(),
+        Key::Down => "Down".into(),
+        Key::Home => "Home".into(),
+        Key::End => "End".into(),
+        Key::PageUp => "PageUp".into(),
+        Key::PageDown => "PageDown".into(),
+        Key::F(n) => format!("F{n}"),
+        Key::Unknown(n) => format!("Unknown{n}"),
+    }
+}
+fn key_from_label(label: &str) -> Option<Key> {
+    Some(match label {
+        "Enter" => Key::Enter,
+        "Escape" => Key::Escape,
+        "Backspace" => Key::Backspace,
+        "Delete" => Key::Delete,
+        "Tab" => Key::Tab,
+        "Space" => Key::Space,
+        "Left" => Key::Left,
+        "Right" => Key::Right,
+        "Up" => Key::Up,
+        "Down" => Key::Down,
+        "Home" => Key::Home,
+        "End" => Key::End,
+        "PageUp" => Key::PageUp,
+        "PageDown" => Key::PageDown,
+        other => {
+            let mut chars = other.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Key::Char(c),
+                _ => return None,
+            }
+        }
+    })
+}
+
+/// Transform one platform event through accessibility/input
+/// preferences. Returns None when the event was absorbed
+/// (filter keys, mouse keys, emulated middle release).
+fn a11y_transform_event(shell: &mut Shell, ev: Option<Event>, w: f32, h: f32) -> Option<Event> {
+    let ev = ev?;
+    let now = now_ms();
+    match ev {
+        Event::MouseMove { x, y, modifiers } => {
+            let msgs = shell
+                .a11y_rt
+                .note_modifiers(to_mods(modifiers), now, &shell.a11y.clone());
+            for m in msgs {
+                shell.announce(&m, AnnouncePriority::Normal);
+            }
+            let (vx, vy) =
+                shell
+                    .a11y_rt
+                    .pointer
+                    .map_move(x as f32, y as f32, &shell.input.clone(), (w, h));
+            if shell.a11y.mobility.dwell_click.enabled {
+                let d = shell.a11y.mobility.dwell_click;
+                let (progress, fire) = shell.a11y_rt.dwell.update(
+                    vx,
+                    vy,
+                    now,
+                    d.dwell_time_ms,
+                    d.movement_tolerance_px,
+                );
+                shell.a11y_rt.dwell_progress = progress;
+                if fire {
+                    shell.hover = Point::new(vx, vy);
+                    click(shell, vx, vy, w, h);
+                    shell.announce("Dwell click", AnnouncePriority::Low);
+                }
+            }
+            Some(Event::MouseMove {
+                x: vx.round() as i32,
+                y: vy.round() as i32,
+                modifiers,
+            })
+        }
+        Event::MouseDown {
+            x,
+            y,
+            button,
+            modifiers,
+        } => {
+            shell.a11y_rt.dwell.reset();
+            shell.a11y_rt.dwell_progress = 0.0;
+            let kind = match button {
+                MouseButton::Left => MouseButtonKind::Left,
+                MouseButton::Middle => MouseButtonKind::Middle,
+                MouseButton::Right => MouseButtonKind::Right,
+                MouseButton::Other(_) => {
+                    return Some(Event::MouseDown {
+                        x,
+                        y,
+                        button,
+                        modifiers,
+                    })
+                }
+            };
+            let effective = shell
+                .a11y_rt
+                .pointer
+                .map_button(kind, true, &shell.input.clone())?;
+            let _ = shell.a11y_rt.pointer.is_double_click(
+                now,
+                x as f32,
+                y as f32,
+                effective,
+                &shell.input.clone(),
+            );
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: match effective {
+                    MouseButtonKind::Left => MouseButton::Left,
+                    MouseButtonKind::Middle => MouseButton::Middle,
+                    MouseButtonKind::Right => MouseButton::Right,
+                },
+                modifiers,
+            })
+        }
+        Event::MouseUp {
+            x,
+            y,
+            button,
+            modifiers,
+        } => {
+            let kind = match button {
+                MouseButton::Left => MouseButtonKind::Left,
+                MouseButton::Middle => MouseButtonKind::Middle,
+                MouseButton::Right => MouseButtonKind::Right,
+                MouseButton::Other(_) => {
+                    return Some(Event::MouseUp {
+                        x,
+                        y,
+                        button,
+                        modifiers,
+                    })
+                }
+            };
+            let effective = shell
+                .a11y_rt
+                .pointer
+                .map_button(kind, false, &shell.input.clone())?;
+            Some(Event::MouseUp {
+                x,
+                y,
+                button: match effective {
+                    MouseButtonKind::Left => MouseButton::Left,
+                    MouseButtonKind::Middle => MouseButton::Middle,
+                    MouseButtonKind::Right => MouseButton::Right,
+                },
+                modifiers,
+            })
+        }
+        Event::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+            modifiers,
+        } => {
+            let (dx, dy) = shell
+                .a11y_rt
+                .pointer
+                .map_scroll(delta_y, delta_x, &shell.input.clone());
+            Some(Event::Wheel {
+                x,
+                y,
+                delta_x: dx,
+                delta_y: dy,
+                modifiers,
+            })
+        }
+        Event::Key {
+            key,
+            pressed,
+            modifiers,
+        } => {
+            let a11y = shell.a11y.clone();
+            let msgs = shell.a11y_rt.note_modifiers(to_mods(modifiers), now, &a11y);
+            for m in msgs {
+                shell.announce(&m, AnnouncePriority::Normal);
+            }
+            // Mouse keys: numpad chars in non-text views.
+            if a11y.mobility.mouse_keys.enabled
+                && !matches!(
+                    shell.view,
+                    View::Launcher | View::Search | View::Control | View::Calculator
+                )
+            {
+                if let Key::Char(c) = key {
+                    if let Some((action, double)) = a11y_input::mouse_key_action(c) {
+                        if pressed {
+                            match action {
+                                a11y_input::MouseKeyAction::Move { dx, dy } => {
+                                    shell.mouse_key_dir = Some((dx, dy));
+                                }
+                                a11y_input::MouseKeyAction::Click => {
+                                    let (hx, hy) = (shell.hover.x, shell.hover.y);
+                                    match shell.a11y_rt.mouse_keys.button {
+                                        MouseButtonKind::Right => right_click(shell, hx, hy, w, h),
+                                        _ => {
+                                            click(shell, hx, hy, w, h);
+                                            if double {
+                                                click(shell, hx, hy, w, h);
+                                            }
+                                        }
+                                    }
+                                }
+                                a11y_input::MouseKeyAction::DragLock => {
+                                    shell.a11y_rt.mouse_keys.drag_locked = true;
+                                    shell.status = "Mouse keys: drag locked".into();
+                                }
+                                a11y_input::MouseKeyAction::DragRelease => {
+                                    shell.a11y_rt.mouse_keys.drag_locked = false;
+                                    shell.status = "Mouse keys: drag released".into();
+                                }
+                                a11y_input::MouseKeyAction::SelectLeft => {
+                                    shell.a11y_rt.mouse_keys.button = MouseButtonKind::Left;
+                                }
+                                a11y_input::MouseKeyAction::SelectBoth => {
+                                    shell.a11y_rt.mouse_keys.button = MouseButtonKind::Middle;
+                                }
+                                a11y_input::MouseKeyAction::SelectRight => {
+                                    shell.a11y_rt.mouse_keys.button = MouseButtonKind::Right;
+                                }
+                            }
+                        } else if matches!(action, a11y_input::MouseKeyAction::Move { .. }) {
+                            shell.mouse_key_dir = None;
+                            shell.a11y_rt.mouse_keys.release_direction();
+                        }
+                        return None;
+                    }
+                }
+            }
+            // Filter keys (slow/bounce/repeat ownership).
+            let fk = a11y.mobility.filter_keys;
+            let kb = &shell.input.keyboard;
+            let filter_active = fk.enabled
+                && (fk.slow_keys_delay_ms > 0
+                    || fk.bounce_keys_delay_ms > 0
+                    || fk.repeat_rate_per_sec > 0);
+            if filter_active {
+                let label = key_label(key);
+                if pressed {
+                    match shell.a11y_rt.filter.press(
+                        &label,
+                        now,
+                        fk.slow_keys_delay_ms,
+                        fk.bounce_keys_delay_ms,
+                    ) {
+                        a11y_input::KeyDecision::Deliver => {}
+                        _ => return None,
+                    }
+                } else {
+                    shell.a11y_rt.filter.release(&label, now);
+                }
+            } else if !kb.repeat_enabled && pressed {
+                // Keyboard repeat off: swallow platform repeats
+                // of a key still held (tracked via filter state).
+                let label = key_label(key);
+                if shell.a11y_rt.filter.is_held(&label) {
+                    return None;
+                }
+                shell.a11y_rt.filter.press(&label, now, 0, 0);
+            } else if !pressed {
+                shell.a11y_rt.filter.release(&key_label(key), now);
+            }
+            let effective = if pressed {
+                shell.a11y_rt.effective_mods(to_mods(modifiers))
+            } else {
+                to_mods(modifiers).union(shell.a11y_rt.sticky.active())
+            };
+            Some(Event::Key {
+                key,
+                pressed,
+                modifiers: from_mods(effective),
+            })
+        }
+        other => Some(other),
+    }
+}
+
+/// Per-frame a11y tick: filter-key emissions, mouse-keys
+/// motion, dwell progress, status announcements/captions.
+/// Returns synthetic key presses to dispatch.
+fn a11y_tick(shell: &mut Shell, w: f32, h: f32) -> Vec<Key> {
+    let now = now_ms();
+    let fk = shell.a11y.mobility.filter_keys;
+    let mut keys = Vec::new();
+    if fk.enabled {
+        for label in shell.a11y_rt.filter.tick(
+            now,
+            fk.slow_keys_delay_ms,
+            fk.repeat_delay_ms,
+            fk.repeat_rate_per_sec,
+        ) {
+            if let Some(key) = key_from_label(&label) {
+                keys.push(key);
+            }
+        }
+    }
+    if let Some(dir) = shell.mouse_key_dir {
+        let mk = shell.a11y.mobility.mouse_keys;
+        let (dx, dy) = shell.a11y_rt.mouse_keys.velocity(
+            dir,
+            now,
+            mk.max_speed_px_per_sec,
+            mk.acceleration_ms,
+            Mods::default(),
+            mk.ctrl_shift_adjusts_speed,
+            50,
+        );
+        shell.hover = Point::new(
+            (shell.hover.x + dx).clamp(0.0, w),
+            (shell.hover.y + dy).clamp(0.0, h),
+        );
+        shell
+            .a11y_rt
+            .pointer
+            .sync_virtual(shell.hover.x, shell.hover.y);
+    }
+    if shell.a11y.mobility.dwell_click.enabled && shell.hover.x >= 0.0 {
+        let d = shell.a11y.mobility.dwell_click;
+        let (progress, fire) = shell.a11y_rt.dwell.update(
+            shell.hover.x,
+            shell.hover.y,
+            now,
+            d.dwell_time_ms,
+            d.movement_tolerance_px,
+        );
+        shell.a11y_rt.dwell_progress = progress;
+        if fire {
+            let (hx, hy) = (shell.hover.x, shell.hover.y);
+            click(shell, hx, hy, w, h);
+        }
+    }
+    // Status line changes are announced/captioned.
+    if (shell.a11y.vision.narrator.enabled
+        || shell.a11y.hearing.captions.enabled
+        || shell.a11y.hearing.visual_alerts)
+        && !shell.status.is_empty()
+        && shell.status != shell.last_announced_status
+    {
+        shell.last_announced_status = shell.status.clone();
+        let status = shell.status.clone();
+        shell.announce(&status, AnnouncePriority::Normal);
+    }
+    keys
+}
+
+/// Dispatch a filter-keys synthetic press (slow-key
+/// registration / shell repeat) into text-entry and navigation
+/// surfaces — the keys repeat/slow actually applies to.
+fn dispatch_synthetic_key(shell: &mut Shell, key: Key) {
+    match key {
+        Key::Char(c) => match shell.view {
+            View::Search => {
+                let mut q = shell.search.query().to_string();
+                q.push(c);
+                shell.search.set_query(&q);
+                shell.search_scroll = 0;
+            }
+            View::Launcher => {
+                shell.query.push(c);
+                shell.selected = 0;
+                shell.page = 0;
+            }
+            View::Control => {
+                shell.settings_query.push(c);
+                shell.settings_scroll = 0;
+            }
+            View::Calculator => shell.calc.press(&c.to_string()),
+            _ => {}
+        },
+        Key::Space => dispatch_synthetic_key(shell, Key::Char(' ')),
+        Key::Backspace | Key::Delete => match shell.view {
+            View::Search => {
+                let mut q = shell.search.query().to_string();
+                q.pop();
+                shell.search.set_query(&q);
+                shell.search_scroll = 0;
+            }
+            View::Launcher => {
+                shell.query.pop();
+                shell.selected = 0;
+            }
+            View::Control => {
+                shell.settings_query.pop();
+                shell.settings_scroll = 0;
+            }
+            View::Calculator => shell.calc.press("back"),
+            _ => {}
+        },
+        Key::Down => match shell.view {
+            View::Launcher => {
+                shell.selected = shell.selected.saturating_add(1);
+            }
+            View::Control => {
+                shell.settings_scroll = shell.settings_scroll.saturating_add(1);
+            }
+            _ => {}
+        },
+        Key::Up => match shell.view {
+            View::Launcher => {
+                shell.selected = shell.selected.saturating_sub(1);
+            }
+            View::Control => {
+                shell.settings_scroll = shell.settings_scroll.saturating_sub(1);
+            }
+            _ => {}
+        },
+        Key::Escape => {
+            shell.view = View::Desktop;
+            shell.context_menu = None;
+            shell.taskbar_overflow_open = false;
+        }
+        _ => {}
+    }
+}
+
+/// On-screen keyboard geometry: (panel, rows of (rect,label,key)).
+fn osk_layout(
+    shell: &Shell,
+    w: f32,
+    h: f32,
+) -> Option<(Rect, Vec<Vec<(Rect, String, a11y_input::OskKey)>>)> {
+    if !shell.a11y.mobility.on_screen_keyboard {
+        return None;
+    }
+    let rows = shell.a11y_rt.osk.rows();
+    let panel_w = (w - 48.0).min(860.0);
+    let key_h = 44.0;
+    let panel_h = rows.len() as f32 * (key_h + 6.0) + 18.0;
+    let panel = Rect::new(
+        (w - panel_w) / 2.0,
+        h - bar_h(shell) - panel_h - 12.0,
+        panel_w,
+        panel_h,
+    );
+    let mut out = Vec::new();
+    for (ri, row) in rows.iter().enumerate() {
+        let n = row.len().max(1) as f32;
+        let kw = (panel_w - 24.0 - (n - 1.0) * 6.0) / n;
+        let y = panel.y() + 12.0 + ri as f32 * (key_h + 6.0);
+        out.push(
+            row.iter()
+                .enumerate()
+                .map(|(ci, (label, key))| {
+                    (
+                        Rect::new(panel.x() + 12.0 + ci as f32 * (kw + 6.0), y, kw, key_h),
+                        label.clone(),
+                        *key,
+                    )
+                })
+                .collect(),
+        );
+    }
+    Some((panel, out))
+}
+
+fn osk_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let Some((panel, rows)) = osk_layout(shell, w, h) else {
+        return false;
+    };
+    if !panel.contains(Point::new(x, y)) {
+        return false;
+    }
+    for row in rows {
+        for (rect, _label, key) in row {
+            if rect.contains(Point::new(x, y)) {
+                match shell.a11y_rt.osk.press(key) {
+                    Some(OskAction::Insert(text)) => match shell.view {
+                        View::Search => {
+                            let mut q = shell.search.query().to_string();
+                            q.push_str(&text);
+                            shell.search.set_query(&q);
+                            shell.search_scroll = 0;
+                        }
+                        View::Launcher => {
+                            shell.query.push_str(&text);
+                            shell.selected = 0;
+                            shell.page = 0;
+                        }
+                        View::Control => {
+                            shell.settings_query.push_str(&text);
+                            shell.settings_scroll = 0;
+                        }
+                        View::Calculator => {
+                            for ch in text.chars() {
+                                shell.calc.press(&ch.to_string());
+                            }
+                        }
+                        _ => {}
+                    },
+                    Some(OskAction::Backspace) => match shell.view {
+                        View::Search => {
+                            let mut q = shell.search.query().to_string();
+                            q.pop();
+                            shell.search.set_query(&q);
+                        }
+                        View::Launcher => {
+                            shell.query.pop();
+                        }
+                        View::Control => {
+                            shell.settings_query.pop();
+                        }
+                        _ => {}
+                    },
+                    Some(OskAction::Enter) => {
+                        shell.status = "On-screen keyboard: Enter".into();
+                    }
+                    None => {}
+                }
+                return true;
+            }
+        }
+    }
+    true
+}
+
+/// Captions bar, dwell progress ring, sticky indicator,
+/// on-screen keyboard. Drawn last (above panels/taskbar).
+fn draw_a11y_overlays(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let bh = bar_h(shell);
+    // Captions.
+    if shell.a11y.hearing.captions.enabled {
+        if let Some((caption, expires)) = &shell.a11y_rt.announcer.caption {
+            if now_ms() <= *expires {
+                let cap = &shell.a11y.hearing.captions;
+                let size = 16.0 * cap.font_scale_pct.clamp(50, 300) as f32 / 100.0;
+                let tw = (text.width(caption, size) + 36.0).min(w - 32.0);
+                let y = match cap.position {
+                    crabby_shell::settings_accessibility::CaptionPosition::Top => 16.0,
+                    crabby_shell::settings_accessibility::CaptionPosition::Bottom => h - bh - 64.0,
+                };
+                let r = Rect::new((w - tw) / 2.0, y, tw, size + 24.0);
+                let bg = Color::rgb(cap.background.r, cap.background.g, cap.background.b)
+                    .with_alpha((cap.background_opacity_pct.min(100) as u16 * 255 / 100) as u8);
+                p.rounded_rect(r, 8.0, bg);
+                text.draw(
+                    p,
+                    &text.fit(caption, size, tw - 28.0),
+                    r.x() + 14.0,
+                    r.y() + size + 8.0,
+                    size,
+                    Color::rgb(cap.foreground.r, cap.foreground.g, cap.foreground.b),
+                );
+            }
+        }
+    }
+    // Sticky-keys indicator.
+    let active = shell.a11y_rt.sticky.active();
+    if active.any() {
+        let label = format!("Sticky: {}", active.label());
+        let tw = text.width(&label, 12.5) + 24.0;
+        let r = Rect::new(w - tw - 12.0, 12.0, tw, 28.0);
+        p.rounded_rect(r, 8.0, Color::rgb(0x10, 0x24, 0x3e).with_alpha(235));
+        text.draw(p, &label, r.x() + 12.0, r.y() + 19.0, 12.5, Color::WHITE);
+    }
+    // Dwell progress.
+    if shell.a11y.mobility.dwell_click.enabled && shell.a11y_rt.dwell_progress > 0.0 {
+        let c = shell.hover;
+        p.circle(c, 14.0, Color::WHITE.with_alpha(70));
+        p.circle(c, 4.0 + 8.0 * shell.a11y_rt.dwell_progress, accent(shell));
+    }
+    // On-screen keyboard.
+    if let Some((panel, rows)) = osk_layout(shell, w, h) {
+        p.shadow(
+            panel,
+            14.0,
+            Point::new(0.0, 6.0),
+            16.0,
+            Color::BLACK.with_alpha(90),
+        );
+        p.rounded_rect(panel, 14.0, panel_bg(shell));
+        p.border(panel, 14.0, 1.0, fg_a(shell, 70));
+        for row in rows {
+            for (rect, label, _key) in row {
+                let hover = rect.contains(shell.hover);
+                p.rounded_rect(
+                    rect,
+                    8.0,
+                    if hover {
+                        accent(shell).with_alpha(200)
+                    } else {
+                        fg_a(shell, 28)
+                    },
+                );
+                text.draw(
+                    p,
+                    &label,
+                    rect.center().x - text.width(&label, 14.0) / 2.0,
+                    rect.center().y + 5.0,
+                    14.0,
+                    if hover { Color::WHITE } else { fg(shell) },
+                );
+            }
+        }
+    }
+}
+
 fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     if shell.pending_confirm.is_some() {
@@ -8697,6 +10122,9 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             shell.pending_confirm = None;
             shell.status = "Cancelled".into();
         }
+        return;
+    }
+    if osk_click(shell, x, y, w, h) {
         return;
     }
     let bh = bar_h(shell);
@@ -8855,6 +10283,67 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         };
         return;
     }
+    // Live SNI tray icons: click activates, overflow chevron
+    // opens the hidden-icons flyout.
+    if shell.sni.is_some() {
+        if let Some(r) = sni_overflow_rect(shell, w, h, bh) {
+            if r.contains(pt) {
+                shell.sni_overflow_open = !shell.sni_overflow_open;
+                return;
+            }
+        }
+        if shell.sni_overflow_open {
+            let items: Vec<_> = shell
+                .sni
+                .as_ref()
+                .unwrap()
+                .registry
+                .ordered()
+                .into_iter()
+                .skip(4)
+                .cloned()
+                .collect();
+            let fw = 300.0;
+            let fh = 16.0 + items.len() as f32 * 40.0;
+            let fr = Rect::new(tray_rect(0, w, h, bh).x() - fw, h - bh - fh - 8.0, fw, fh);
+            if fr.contains(pt) {
+                let row = ((pt.y - fr.y() - 8.0) / 40.0).floor() as i32;
+                if row >= 0 && (row as usize) < items.len() {
+                    let item = items[row as usize].clone();
+                    shell.sni_overflow_open = false;
+                    if let Some(t) = &mut shell.sni {
+                        shell.status = match t.activate(&item, x as i32, y as i32) {
+                            Ok(()) => format!("Activated {}", item.title),
+                            Err(e) => e,
+                        };
+                    }
+                }
+                return;
+            }
+            shell.sni_overflow_open = false;
+        }
+        let visible: Vec<_> = shell
+            .sni
+            .as_ref()
+            .unwrap()
+            .registry
+            .ordered()
+            .into_iter()
+            .take(4)
+            .cloned()
+            .collect();
+        for (i, item) in visible.iter().enumerate() {
+            if sni_rect(shell, i, w, h, bh).contains(pt) {
+                if let Some(t) = &mut shell.sni {
+                    shell.status = match t.activate(item, x as i32, y as i32) {
+                        Ok(()) => format!("Activated {}", item.title),
+                        Err(e) => e,
+                    };
+                }
+                return;
+            }
+        }
+    }
     for (i, exec) in ["@notifications", "@clipboard", "@calculator", "@screenshot"]
         .iter()
         .enumerate()
@@ -8999,10 +10488,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
-        let apps: Vec<LauncherApp> = launcher_apps(&shell.apps, shell.filter, &shell.query)
-            .into_iter()
-            .cloned()
-            .collect();
+        let apps: Vec<LauncherApp> = start_apps(&shell);
         let per_page = launcher_per_page(body);
         let pages = apps.len().div_ceil(per_page).max(1);
         // Paging dots row: left half prev, right half next.
@@ -9099,10 +10585,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     return;
                 }
             }
-            let apps: Vec<LauncherApp> = launcher_apps(&shell.apps, shell.filter, &shell.query)
-                .into_iter()
-                .cloned()
-                .collect();
+            let apps: Vec<LauncherApp> = start_apps(&shell);
             let per_page = launcher_per_page(body);
             let pages = apps.len().div_ceil(per_page).max(1);
             let page = shell.page.min(pages - 1);
@@ -9169,8 +10652,15 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     if let Some(page) = crabby_shell::settings_core::page_by_id(page_id) {
                         shell.settings_nav.visit(page.id);
                         shell.persist_settings_nav();
-                        let link = crabby_shell::settings_core::deep_link(page);
-                        shell.open_settings_link(&link);
+                        if page.sibling.is_some() {
+                            // Sibling pages launch their program
+                            // (confirmation-gated), never a dead
+                            // deep link.
+                            shell.request_sibling_launch(page);
+                        } else {
+                            let link = crabby_shell::settings_core::deep_link(page);
+                            shell.open_settings_link(&link);
+                        }
                     }
                     return;
                 }
@@ -9321,6 +10811,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     .is_some()
                                     {
                                         shell.settings.publish_density();
+                                        shell.refresh_a11y_input();
                                         shell.status = format!("{}: {value}%", row.label);
                                         if let Err(e) = shell.settings.save() {
                                             shell.status = format!("Could not save settings: {e}");
@@ -9693,6 +11184,470 @@ fn write_new_private(path: &str, text: &str) -> std::io::Result<()> {
 /// --confirm the document is written first, then the batch
 /// runs BestEffort and reports applied vs stored-only per
 /// step; the journal records ids + outcomes only.
+/// Strict `settings` CLI grammar, validated before anything
+/// runs: exact arity per subcommand, extra positionals refused,
+/// and `--confirm` accepted at most once and only as the
+/// trailing token of a subcommand where it is meaningful
+/// (set/import/reset/reset-all/clear-history/profile
+/// apply/delete). A literal `--confirm` in a value position
+/// stays a value (`settings set <id> --confirm` sets the value
+/// "--confirm"; `settings search --confirm` searches for it).
+/// Returns the cleaned args (confirm stripped) and whether
+/// confirmation was given. Errors are usage errors (exit 2).
+fn validate_settings_cli_args<'a>(args: &'a [String]) -> Result<(Vec<&'a str>, bool), String> {
+    let raw: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    let usage = |want: &str| -> String { format!("usage: crabby-shell settings {want}") };
+    let Some(cmd) = raw.first().copied() else {
+        return Err(usage(
+            "list [category] | get <id> | set <id> <value> [--confirm] | \
+             reset [id|category:Name] [--confirm] | export [path] | \
+             import <path> [--confirm] | history [n] | reset-all [--confirm] | \
+             applets [query] | applet-plan <module> | pages [--ext] | \
+             search <query> | profile <list|capture|apply|delete> ... | \
+             shortcuts [list|set|unbind|reset] ... | clear-history [--confirm] | --json",
+        ));
+    };
+    // Split a trailing --confirm only where the grammar allows
+    // one and only after the required positionals are present,
+    // so a value that literally is "--confirm" is preserved.
+    let split_confirm = |rest: &[&'a str], min_positionals: usize| -> (Vec<&'a str>, bool) {
+        if rest.len() > min_positionals && rest.last() == Some(&"--confirm") {
+            (rest[..rest.len() - 1].to_vec(), true)
+        } else {
+            (rest.to_vec(), false)
+        }
+    };
+    let exact = |rest: &[&str], n: usize, want: &str| -> Result<(), String> {
+        if rest.len() == n {
+            Ok(())
+        } else {
+            Err(usage(want))
+        }
+    };
+    let at_most = |rest: &[&str], n: usize, want: &str| -> Result<(), String> {
+        if rest.len() <= n {
+            Ok(())
+        } else {
+            Err(usage(want))
+        }
+    };
+    let rest = &raw[1..];
+    let (cleaned_rest, confirmed): (Vec<&str>, bool) = match cmd {
+        "--json" | "json" => {
+            exact(rest, 0, "--json")?;
+            (Vec::new(), false)
+        }
+        "list" => {
+            at_most(rest, 1, "list [category]")?;
+            (rest.to_vec(), false)
+        }
+        "get" => {
+            exact(rest, 1, "get <id>")?;
+            (rest.to_vec(), false)
+        }
+        "set" => {
+            let (rest, confirmed) = split_confirm(rest, 2);
+            exact(&rest, 2, "set <id> <value> [--confirm]")?;
+            (rest, confirmed)
+        }
+        "search" => {
+            exact(rest, 1, "search <query>")?;
+            (rest.to_vec(), false)
+        }
+        "export" => {
+            at_most(rest, 1, "export [path]")?;
+            (rest.to_vec(), false)
+        }
+        "import" => {
+            let (rest, confirmed) = split_confirm(rest, 1);
+            exact(&rest, 1, "import <path> [--confirm]")?;
+            (rest, confirmed)
+        }
+        "history" => {
+            at_most(rest, 1, "history [n]")?;
+            if let Some(n) = rest.first() {
+                // Canonical decimal count only; anything else
+                // is a usage error, never a silent default.
+                if n.is_empty()
+                    || !n.bytes().all(|b| b.is_ascii_digit())
+                    || n.parse::<usize>().is_err()
+                {
+                    return Err(usage("history [n] (n a non-negative count)"));
+                }
+            }
+            (rest.to_vec(), false)
+        }
+        "reset-all" | "clear-history" => {
+            let (rest, confirmed) = split_confirm(rest, 0);
+            exact(&rest, 0, &format!("{cmd} [--confirm]"))?;
+            (rest, confirmed)
+        }
+        "reset" => {
+            // `reset --confirm` confirms a full reset;
+            // `reset <target> --confirm` confirms that target.
+            let (rest, confirmed) = split_confirm(rest, 0);
+            at_most(&rest, 1, "reset [id|category:Name] [--confirm]")?;
+            (rest, confirmed)
+        }
+        "applets" => {
+            at_most(rest, 1, "applets [query]")?;
+            (rest.to_vec(), false)
+        }
+        "applet-plan" => {
+            exact(rest, 1, "applet-plan <module>")?;
+            (rest.to_vec(), false)
+        }
+        "pages" => {
+            at_most(rest, 1, "pages [--ext]")?;
+            if let Some(flag) = rest.first() {
+                if *flag != "--ext" {
+                    return Err(usage("pages [--ext]"));
+                }
+            }
+            (rest.to_vec(), false)
+        }
+        "shortcuts" => {
+            match rest.first().copied() {
+                None | Some("list") => {
+                    exact(rest, usize::from(!rest.is_empty()), "shortcuts [list]")?
+                }
+                Some("set") => exact(rest, 3, "shortcuts set <action> <chord>")?,
+                Some("unbind") => exact(rest, 2, "shortcuts unbind <action>")?,
+                Some("reset") => at_most(rest, 2, "shortcuts reset [action]")?,
+                Some(other) => {
+                    return Err(format!(
+                        "unknown shortcuts command: {other} (list|set|unbind|reset)"
+                    ))
+                }
+            }
+            (rest.to_vec(), false)
+        }
+        "profile" => {
+            let (rest, confirmed) = match rest.first().copied() {
+                Some("apply") | Some("delete") => split_confirm(rest, 2),
+                _ => (rest.to_vec(), false),
+            };
+            match rest.first().copied() {
+                None | Some("list") => {
+                    exact(&rest, usize::from(!rest.is_empty()), "profile [list]")?
+                }
+                Some("capture") => exact(&rest, 2, "profile capture <name>")?,
+                Some("apply") => exact(&rest, 2, "profile apply <name> [--confirm]")?,
+                Some("delete") => exact(&rest, 2, "profile delete <name> [--confirm]")?,
+                Some(other) => {
+                    return Err(format!(
+                        "unknown profile command: {other} (list|capture|apply|delete)"
+                    ))
+                }
+            }
+            (rest, confirmed)
+        }
+        other => {
+            return Err(format!(
+                "unknown settings command: {other} (list|get|set|reset|export|import|history|reset-all|applets|applet-plan|pages|search|profile|shortcuts|clear-history|--json)"
+            ));
+        }
+    };
+    let mut cleaned = vec![cmd];
+    cleaned.extend(cleaned_rest);
+    Ok((cleaned, confirmed))
+}
+
+/// `settings applet-plan <module>`: read-only plan/status for
+/// one applet module, wiring the pure planners/probes
+/// (`settings_applet_plans`, `settings_applet_probes`,
+/// troubleshooting host probes) to inputs built from backend
+/// state. Inventory the backend state does not hold is
+/// reported as explicit `not probed`, never as a zero/default
+/// measurement, and no helper or process is ever spawned.
+fn applet_plan_report(
+    module: &str,
+    roots: &crabby_shell::settings_applet_backends::BackendRoots,
+) -> Result<Vec<String>, String> {
+    use crabby_shell::settings_applet_backends as backends;
+    use crabby_shell::settings_applet_plans as plans;
+    use crabby_shell::settings_applet_probes as probes;
+    let known = backends::has_backend(module) || module == "graphics_diag";
+    if !known {
+        return Err(format!(
+            "unknown applet module {module:?} (one of: {}, graphics_diag)",
+            backends::APPLET_BACKEND_MODULES.join(", ")
+        ));
+    }
+    let state_text = backends::load_state_text(roots, module);
+    let mut out = vec![
+        format!("module={module}"),
+        format!(
+            "backend={}",
+            if backends::has_backend(module) {
+                "applet-state-file"
+            } else {
+                "none (report-only)"
+            }
+        ),
+        format!(
+            "state={}",
+            if state_text.is_some() {
+                "present"
+            } else {
+                "absent (model defaults; nothing probed)"
+            }
+        ),
+        "mode=read-only plan; no helper or process spawned".to_string(),
+    ];
+    let text = state_text.as_deref().unwrap_or("");
+    match module {
+        "storage_spaces" => {
+            let settings =
+                crabby_shell::settings_storage_spaces::StorageSpacesSettings::from_text(text);
+            if settings.pool.disks.is_empty() {
+                out.push("inventory=not probed (no disks in backend state)".into());
+                out.push("plan=not probed".into());
+            } else {
+                let resiliency = settings
+                    .pool
+                    .spaces
+                    .first()
+                    .map(|sp| match sp.resiliency {
+                        crabby_shell::settings_storage_spaces::Resiliency::Simple => {
+                            plans::PoolResiliency::Simple
+                        }
+                        crabby_shell::settings_storage_spaces::Resiliency::Mirror => {
+                            plans::PoolResiliency::Mirror
+                        }
+                        crabby_shell::settings_storage_spaces::Resiliency::Parity => {
+                            plans::PoolResiliency::Parity
+                        }
+                    })
+                    .unwrap_or(plans::PoolResiliency::Simple);
+                out.push(
+                    "inventory=backend state disks; media/system/boot/data flags not probed".into(),
+                );
+                let request = plans::PoolPlanRequest {
+                    members: settings
+                        .pool
+                        .disks
+                        .iter()
+                        .map(|d| plans::PoolMember {
+                            id: d.id.clone(),
+                            size_bytes: d.bytes,
+                            media: plans::MemberMedia::Unknown,
+                            is_system: false,
+                            is_boot: false,
+                            has_data: false,
+                        })
+                        .collect(),
+                    resiliency,
+                    acknowledge_data_erasure: false,
+                };
+                match plans::plan_storage_pool(&request) {
+                    Ok(plan) => {
+                        out.push(format!(
+                            "plan=ok resiliency={} members={} raw-bytes={} usable-bytes={} fault-tolerance={}",
+                            plan.resiliency.slug(),
+                            plan.member_ids.len(),
+                            plan.raw_bytes,
+                            plan.usable_bytes,
+                            plan.fault_tolerance
+                        ));
+                        for warning in &plan.warnings {
+                            out.push(format!("warning={warning}"));
+                        }
+                    }
+                    Err(refusals) => {
+                        for refusal in refusals {
+                            out.push(format!("plan=refused {refusal}"));
+                        }
+                    }
+                }
+            }
+        }
+        "optimize" => {
+            let settings = crabby_shell::settings_optimize::OptimizeSettings::from_text(text);
+            if settings.drives.is_empty() {
+                out.push("inventory=not probed (no drives in backend state)".into());
+                out.push("plan=not probed".into());
+            } else {
+                out.push("inventory=backend state drives; filesystem/free-space not probed".into());
+                let drives: Vec<plans::OptimizeDriveInput> = settings
+                    .drives
+                    .iter()
+                    .map(|d| plans::OptimizeDriveInput {
+                        mount: d.id.clone(),
+                        filesystem: "unknown".into(),
+                        media: match d.media {
+                            crabby_shell::settings_optimize::MediaKind::Ssd => {
+                                plans::MemberMedia::Ssd
+                            }
+                            crabby_shell::settings_optimize::MediaKind::Hdd => {
+                                plans::MemberMedia::Hdd
+                            }
+                            _ => plans::MemberMedia::Unknown,
+                        },
+                        size_bytes: d.size_bytes,
+                        // Free space is not in backend state;
+                        // size is passed so no low-space warning
+                        // is invented, and the line above says so.
+                        free_bytes: d.size_bytes,
+                    })
+                    .collect();
+                match plans::plan_optimize(&drives) {
+                    Ok(plan) => {
+                        for step in &plan.steps {
+                            out.push(format!(
+                                "step={} {} {}",
+                                step.kind.slug(),
+                                step.mount,
+                                step.reason
+                            ));
+                        }
+                    }
+                    Err(refusals) => {
+                        for refusal in refusals {
+                            out.push(format!("plan=refused {refusal}"));
+                        }
+                    }
+                }
+            }
+        }
+        "color" => {
+            let (settings, _) =
+                crabby_shell::settings_color::ColorSettings::from_text(text).unwrap_or_default();
+            if settings.assignments.is_empty() {
+                out.push("inventory=not probed (no color assignments in backend state)".into());
+                out.push("plan=not probed".into());
+            } else {
+                out.push(
+                    "inventory=backend state assignments; profile path/size/header not probed"
+                        .into(),
+                );
+                let request = plans::ColorPlanRequest {
+                    displays: settings
+                        .assignments
+                        .iter()
+                        .map(|(device, _, _)| plans::DisplayInput {
+                            id: device.clone(),
+                            name: device.clone(),
+                        })
+                        .collect(),
+                    profiles: settings
+                        .profiles
+                        .iter()
+                        .map(|profile| plans::IccProfileInput {
+                            id: profile.file.clone(),
+                            path: profile.file.clone(),
+                            size_bytes: 0,
+                            valid_header: false,
+                        })
+                        .collect(),
+                    assignments: settings
+                        .assignments
+                        .iter()
+                        .map(|(device, _, file)| plans::ColorAssignmentInput {
+                            display_id: device.clone(),
+                            profile_id: file.clone(),
+                        })
+                        .collect(),
+                };
+                match plans::plan_color_assignments(&request) {
+                    Ok(plan) => {
+                        for step in &plan.steps {
+                            out.push(format!(
+                                "step=assign {} {} {}",
+                                step.display_id, step.profile_id, step.description
+                            ));
+                        }
+                    }
+                    Err(refusals) => {
+                        for refusal in refusals {
+                            out.push(format!("plan=refused {refusal}"));
+                        }
+                    }
+                }
+            }
+        }
+        "remote" => {
+            let (settings, _) =
+                crabby_shell::settings_remote::RemoteSettings::from_text(text).unwrap_or_default();
+            out.push(
+                "inventory=backend state; auth/lan-only/session-cap not in state (safe defaults assumed and labelled)"
+                    .into(),
+            );
+            let config = probes::RemoteHostConfig {
+                enabled: settings.desktop.enabled,
+                port: settings.desktop.port,
+                auth: probes::RemoteAuth::Password,
+                allow_lan_only: true,
+                max_sessions: 4,
+            };
+            match probes::RemoteHostPlan::from_config(config) {
+                Ok(plan) => {
+                    out.push(format!(
+                        "plan=ok enabled={} port={} auth={} lan-only={} max-sessions={} (no host service driven)",
+                        plan.config.enabled,
+                        plan.config.port,
+                        plan.config.auth.slug(),
+                        plan.config.allow_lan_only,
+                        plan.config.max_sessions
+                    ));
+                    for warning in &plan.warnings {
+                        out.push(format!("warning={}", warning.message()));
+                    }
+                }
+                Err(e) => out.push(format!("plan=refused {e}")),
+            }
+        }
+        "phone_modem" => {
+            let (settings, _) =
+                crabby_shell::settings_phone_modem::PhoneModemSettings::from_text(text)
+                    .unwrap_or_default();
+            out.push(format!(
+                "locations={} current={}",
+                settings.locations.len(),
+                settings.current_location.as_deref().unwrap_or("none")
+            ));
+            // Modem inventory comes from a ModemManager probe
+            // this command never runs.
+            out.push("inventory=not probed (modems not enumerated)".into());
+            out.push("plan=not probed (no dial plan without a probed modem)".into());
+        }
+        "speech" => {
+            let (settings, _) =
+                crabby_shell::settings_speech::SpeechSettings::from_text(text).unwrap_or_default();
+            out.push(format!(
+                "profiles={} enabled={}",
+                settings.profiles.len(),
+                settings.enabled
+            ));
+            out.push("inventory=not probed (voices not enumerated)".into());
+            out.push("plan=not probed (no calibration plan without a probed voice)".into());
+        }
+        "troubleshooting" => {
+            let probe_roots = crabby_shell::settings_applet_consumers::ProbeRoots::default();
+            for probe in crabby_shell::settings_applet_consumers::run_probes(roots, &probe_roots) {
+                out.push(format!(
+                    "probe={} {} {}",
+                    probe.id,
+                    if probe.ok { "ok" } else { "problem" },
+                    probe.detail
+                ));
+            }
+            out.push("plan=observe-only probes; no fix executed".into());
+        }
+        "graphics_diag" => {
+            out.push("inventory=not probed (no graphics inventory collected)".into());
+            out.push("plan=not probed".into());
+        }
+        _ => {
+            let scalars = backends::state_scalars(roots, module);
+            out.push(format!("state-scalars={}", scalars.len()));
+            out.push("inventory=not probed".into());
+            out.push("plan=no plan model for this module; backend state only".into());
+        }
+    }
+    Ok(out)
+}
+
 fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
     let path = settings_profiles::profiles_path(&data_dir());
     let mut store = ProfileStore::load_from(&path);
@@ -9795,6 +11750,13 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
                             for key in &changed {
                                 println!("  change {key}");
                             }
+                            let plan =
+                                settings_bundle::import_applet_resync_plan(&merged, &changed);
+                            if !plan.is_empty() {
+                                let modules: Vec<&str> =
+                                    plan.iter().map(|p| p.module.as_str()).collect();
+                                println!("applet resync on apply: {}", modules.join(", "));
+                            }
                             println!("system changes: {}", report.summary());
                             for step in &report.steps {
                                 println!("  {}: {}", step.id, step.outcome.label());
@@ -9811,6 +11773,22 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
                     if let Err(e) = settings::write_config_document(&merged) {
                         eprintln!("could not save settings: {e}");
                         return 1;
+                    }
+                    // Same applet resync as import-apply:
+                    // profile ext.* overrides must reach
+                    // backend/consumer state, failures reported
+                    // and failing the command.
+                    let resync = settings_bundle::resync_imported_applets(&merged, &changed);
+                    let resync_failed = resync.iter().filter(|o| !o.ok).count();
+                    for outcome in &resync {
+                        println!("applet resync: {}", outcome.note);
+                    }
+                    if resync_failed > 0 {
+                        eprintln!(
+                            "settings written; applet resync failed for \
+                             {resync_failed} module(s) — profile values are \
+                             stored but not applied to those applets"
+                        );
                     }
                     let report = apply_engine::run_config_change_batch(
                         &runner,
@@ -9848,7 +11826,11 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
                                     unix_now(),
                                 )
                             );
-                            0
+                            if resync_failed > 0 {
+                                1
+                            } else {
+                                0
+                            }
                         }
                         Err(e) => {
                             eprintln!(
@@ -9900,12 +11882,13 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
 }
 
 fn settings_cli(args: &[String]) -> i32 {
-    let confirmed = args.iter().any(|a| a == "--confirm");
-    let args: Vec<&str> = args
-        .iter()
-        .map(|a| a.as_str())
-        .filter(|a| *a != "--confirm")
-        .collect();
+    let (args, confirmed) = match validate_settings_cli_args(args) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
     let mut api = AgentApi::new(
         Settings::load(),
         settings::snapshot(),
@@ -10123,12 +12106,12 @@ fn settings_cli(args: &[String]) -> i32 {
             if args.get(1).copied() == Some("--ext") {
                 for page in settings_registry::PAGES {
                     println!(
-                        "{}\t{}\t{}\t{} rows\tsettings://{}/ext.{}",
+                        "{}\t{}\t{}\t{} rows\tsettings://{}/ext.{}.__header",
                         page.module,
                         page.title,
                         page.category.label(),
                         settings_registry::module_rows(page).len(),
-                        page.category.label().to_ascii_lowercase().replace(' ', "-"),
+                        crabby_shell::settings_deeplink::category_slug(page.category),
                         page.module
                     );
                 }
@@ -10247,6 +12230,30 @@ fn settings_cli(args: &[String]) -> i32 {
                         // before anything is written.
                         let merged_preview = settings_bundle::import_apply(&current, &text)
                             .map(|(merged, _)| merged);
+                        // Applet modules the apply would resync
+                        // (backend state + external consumers +
+                        // host executor), named in the preview so
+                        // --confirm is informed; the dry run
+                        // itself resyncs nothing.
+                        if let Ok(merged) = &merged_preview {
+                            let plan = settings_bundle::import_applet_resync_plan(
+                                merged,
+                                &preview.changed,
+                            );
+                            if !plan.is_empty() {
+                                let modules: Vec<String> = plan
+                                    .iter()
+                                    .map(|p| {
+                                        format!(
+                                            "{} ({} key(s))",
+                                            p.module,
+                                            p.changed_keys.len() + p.stored_only_keys.len()
+                                        )
+                                    })
+                                    .collect();
+                                println!("applet resync on apply: {}", modules.join(", "));
+                            }
+                        }
                         if let Ok(merged) = &merged_preview {
                             let snap = settings::snapshot();
                             let runner = crabby_shell::settings_backends::SystemRunner::default();
@@ -10283,6 +12290,34 @@ fn settings_cli(args: &[String]) -> i32 {
                                             &format!("{} keys", applied.changed.len()),
                                         );
                                         println!("imported {} setting(s)", applied.changed.len());
+                                        // Resync every applet module
+                                        // the import touched (backend
+                                        // state, external consumers,
+                                        // host executor), mirroring
+                                        // reset/clear: without it the
+                                        // backend files keep serving
+                                        // pre-import values. A refused
+                                        // resync (corrupt state) is
+                                        // reported and fails the
+                                        // command — the import is
+                                        // stored, not applied to that
+                                        // applet — but the independent
+                                        // system batch below still runs.
+                                        let resync = settings_bundle::resync_imported_applets(
+                                            &merged,
+                                            &applied.changed,
+                                        );
+                                        let resync_failed = resync.iter().filter(|o| !o.ok).count();
+                                        for outcome in &resync {
+                                            println!("applet resync: {}", outcome.note);
+                                        }
+                                        if resync_failed > 0 {
+                                            eprintln!(
+                                                "settings written; applet resync failed for \
+                                                 {resync_failed} module(s) — imported values \
+                                                 are stored but not applied to those applets"
+                                            );
+                                        }
                                         // System-plan steps for the
                                         // imported keys, one batch;
                                         // --confirm already gated
@@ -10332,7 +12367,11 @@ fn settings_cli(args: &[String]) -> i32 {
                                                 return 1;
                                             }
                                         }
-                                        0
+                                        if resync_failed > 0 {
+                                            1
+                                        } else {
+                                            0
+                                        }
                                     }
                                     Err(e) => {
                                         eprintln!("could not save settings: {e}");
@@ -10357,6 +12396,40 @@ fn settings_cli(args: &[String]) -> i32 {
                 2
             }
         },
+        Some("undo") | Some("redo") => {
+            // Journal undo/redo of confirmed extension writes.
+            // No --confirm: the step is itself reversible (the
+            // opposite step re-applies), and host pages re-apply
+            // through their executor inside the registry.
+            let undo = args.first().copied() == Some("undo");
+            match if undo {
+                settings_registry::undo_last_ext_write()
+            } else {
+                settings_registry::redo_last_ext_write()
+            } {
+                Ok(message) => {
+                    println!("{message}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        Some("journal") => {
+            let s = settings_registry::journal_status();
+            println!("applied\t{}", s.applied);
+            println!(
+                "undo\t{}",
+                s.undo_label.as_deref().unwrap_or("(nothing to undo)")
+            );
+            println!(
+                "redo\t{}",
+                s.redo_label.as_deref().unwrap_or("(nothing to redo)")
+            );
+            0
+        }
         Some("history") => {
             let n: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(20);
             for e in settings_bundle::recent_history(n.min(200)) {
@@ -10378,6 +12451,11 @@ fn settings_cli(args: &[String]) -> i32 {
                     return 1;
                 }
             };
+            // Capture cleared keys first: applet backends and
+            // host pages resync exactly those keys after the
+            // clear, so backend/consumer files and the host
+            // stop serving stale values.
+            let cleared = settings_bundle::ext_override_keys(&cfg);
             let ext = settings_bundle::reset_ext_overrides(&mut cfg);
             match settings::write_config_document(&cfg)
                 .and_then(|()| api.reset(None, true).map_err(std::io::Error::other))
@@ -10389,6 +12467,9 @@ fn settings_cli(args: &[String]) -> i32 {
                         &format!("{ext} ext overrides cleared"),
                     );
                     println!("all settings reset ({ext} extension override(s) cleared)");
+                    for note in settings_registry::resync_cleared_applets(&cleared) {
+                        println!("resync: {note}");
+                    }
                     0
                 }
                 Err(e) => {
@@ -10421,6 +12502,22 @@ fn settings_cli(args: &[String]) -> i32 {
             }
             0
         }
+        Some("applet-plan") => {
+            let module = args.get(1).copied().unwrap_or("");
+            let roots = crabby_shell::settings_applet_backends::default_roots();
+            match applet_plan_report(module, &roots) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    2
+                }
+            }
+        }
         Some("reset") => match api.reset(args.get(1).copied(), confirmed) {
             Ok(status) => match api.settings.save() {
                 Ok(()) => {
@@ -10439,7 +12536,7 @@ fn settings_cli(args: &[String]) -> i32 {
         },
         _ => {
             eprintln!(
-                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | export [path] | import <path> [--confirm] | history [n] | reset-all [--confirm] | applets [query] | pages | search <query> | --json"
+                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | export [path] | import <path> [--confirm] | history [n] | undo | redo | journal | reset-all [--confirm] | applets [query] | applet-plan <module> | pages [--ext] | search <query> | profile ... | shortcuts ... | clear-history [--confirm] | --json"
             );
             2
         }
@@ -10454,12 +12551,14 @@ usage: crabby-shell session-services [--once | --max-ticks N]
          [--tz-offset-secs N | --tz-file PATH]
          [--lock-idle-secs N] [--dry-run] [--family-child NAME]
          [--no-family-gate-publish]
+         [--foreground-app-file PATH | --no-foreground-app-feed]
          [--activity-file PATH] [--activity-input-dir PATH]
          [--power-root PATH]
          [--session-kind x11|wayland|unknown]
          [--status-file PATH]
        crabby-shell session-services --status
-         --status-file PATH
+         --status-file PATH [--require-stamp]
+         [--max-age-secs N]
        crabby-shell session-services --touch-activity
          --activity-file PATH
   --once               run exactly one tick (conflicts with --max-ticks)
@@ -10488,6 +12587,23 @@ usage: crabby-shell session-services [--once | --max-ticks N]
                        with --family-child, do not publish the
                        family-gate seam (the block is then only
                        surfaced and audited, as before)
+  --foreground-app-file PATH
+                       foreground-app identity seam to read each
+                       tick (default: applets/foreground-app.txt
+                       under the backend roots, read whenever
+                       --family-child is set, no flag needed; a
+                       missing/stale/unusable seam reads as
+                       unknown identity and the gate records
+                       app none). Conflicts with
+                       --no-foreground-app-feed/--status/
+                       --touch-activity. Publish it with
+                       `crabby-shell foreground-app --app NAME`
+  --no-foreground-app-feed
+                       do not consult the foreground-app seam;
+                       identity stays unknown (app none) even
+                       when a producer publishes it. Conflicts
+                       with --foreground-app-file/--status/
+                       --touch-activity
   --activity-file PATH activity seam: a file whose mtime advancing
                        counts as user activity (no input events read)
   --activity-input-dir PATH
@@ -10509,8 +12625,11 @@ usage: crabby-shell session-services [--once | --max-ticks N]
                        --tz-offset-secs/--tz-file/--lock-idle-secs/
                        --dry-run/--family-child/
                        --no-family-gate-publish/
+                       --foreground-app-file/
+                       --no-foreground-app-feed/
                        --activity-input-dir/--power-root/
-                       --session-kind/--status-file/--status)
+                       --session-kind/--status-file/--status/
+                       --require-stamp/--max-age-secs)
   --power-root PATH    power-supply sysfs root
                        (default /sys/class/power_supply)
   --session-kind KIND  x11|wayland|unknown (default: detect from
@@ -10518,17 +12637,49 @@ usage: crabby-shell session-services [--once | --max-ticks N]
   --status-file PATH   counts-only status seam: the loop publishes
                        its state and tick/action/family/audit/
                        status-error counts, next wake, dry-run and
-                       family-child flags, and epoch stamps (no
-                       names, paths, or command text) to PATH on
-                       start, each tick, and finish; publishing
-                       errors are counted, never fatal. Conflicts
-                       with --touch-activity
+                       family-child flags, epoch stamps, and its
+                       writer pid (no names, paths, or command
+                       text) to PATH on start, each tick, and
+                       finish; publishing errors are counted,
+                       never fatal. Conflicts with
+                       --touch-activity
   --status             reader mode: load the --status-file seam,
-                       print one summary line, and exit; requires
-                       --status-file and conflicts with every loop
-                       flag except --status-file (including
-                       --touch-activity and --activity-file).
-                       A load/parse failure exits 1
+                       print one summary line (including writer
+                       pid, freshness legacy/live/writer-gone/
+                       finished/clock-skew/stale-age, and age
+                       in seconds), and exit; requires
+                       --status-file and conflicts with every
+                       loop flag except --status-file,
+                       --require-stamp, and --max-age-secs
+                       (including --touch-activity and
+                       --activity-file). A load/parse failure
+                       exits 1, as does a starting/running seam
+                       whose writer process is gone
+                       (freshness=writer-gone), whose stamp is
+                       ahead of the reader clock beyond
+                       tolerance (freshness=clock-skew), or
+                       that is judged stale by --max-age-secs
+                       (freshness=stale-age); live and finished
+                       seams exit 0, and a legacy seam exits 0
+                       unless --require-stamp is given
+  --require-stamp      reader only (with --status): a legacy
+                       unstamped (v1, no writer pid) seam
+                       exits 1 instead of 0 -- the v1 sunset
+                       switch for callers that must not accept
+                       freshness-unknown seams; stamped seams
+                       are judged as usual. Without --status
+                       it is a usage error
+  --max-age-secs N     reader only (with --status): judge the
+                       seam's age -- a starting/running
+                       stamped seam older than N seconds is
+                       freshness=stale-age and exits 1 (an age
+                       exactly N is still live; N is a
+                       canonical decimal, N >= 0). Without
+                       it the printed age-secs is advisory
+                       only and a merely old seam is judged
+                       by writer liveness alone. Finished and
+                       legacy seams are never age-judged.
+                       Without --status it is a usage error
 WARNING: --dry-run is OFF by default. Without it, idle deadlines
 run real commands (systemctl suspend/hibernate, loginctl
 lock-session, xset dpms) through the command executor.";
@@ -10550,6 +12701,11 @@ struct SessionServicesArgs {
     /// change (only meaningful with `family_child`; harmless
     /// without one, like the flag itself).
     no_family_gate_publish: bool,
+    /// Explicit foreground-app seam path; `None` = the
+    /// default seam under the backend roots.
+    foreground_app_file: Option<std::path::PathBuf>,
+    /// Opt out of consulting the foreground-app seam.
+    no_foreground_app_feed: bool,
     activity_file: Option<std::path::PathBuf>,
     /// Opt-in input-device activity directory (e.g.
     /// `/dev/input`): `event<digits>` entry mtime metadata
@@ -10568,6 +12724,14 @@ struct SessionServicesArgs {
     /// instead of running the loop (parse guarantees the
     /// file is set and no loop flag is present).
     status: bool,
+    /// Reader-only v1 sunset switch: a legacy unstamped
+    /// seam exits 1 instead of 0 (parse guarantees reader
+    /// mode when set).
+    require_stamp: bool,
+    /// Reader-only maximum seam age to judge against:
+    /// `None` leaves the printed age advisory (parse
+    /// guarantees reader mode when set).
+    max_age_secs: Option<u64>,
     power_root: std::path::PathBuf,
     session_kind: Option<crabby_shell::idle_actuators::SessionKind>,
 }
@@ -10592,6 +12756,23 @@ fn session_services_number<T: std::str::FromStr>(flag: &str, value: &str) -> Res
         .map_err(|_| format!("{flag}: {value:?} is not a valid number"))
 }
 
+/// Canonical `u64` decimal for `--max-age-secs`: digits
+/// only, no sign, and no leading zero unless the value is
+/// exactly `0` (which is allowed), mirroring the status
+/// seam's own canonical-decimal rule so a script cannot
+/// smuggle in a signed or padded spelling.
+fn session_services_canonical_u64(flag: &str, value: &str) -> Result<u64, String> {
+    if value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return Err(format!("{flag}: {value:?} is not a canonical u64 decimal"));
+    }
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("{flag}: {value:?} is not a canonical u64 decimal"))
+}
+
 /// Strict parse: every argument is optional, but unknown,
 /// repeated, conflicting, out-of-range, or value-less flags
 /// are all errors (the caller prints usage and exits 2).
@@ -10606,11 +12787,15 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     let mut dry_run = false;
     let mut family_child: Option<String> = None;
     let mut no_family_gate_publish = false;
+    let mut foreground_app_file: Option<std::path::PathBuf> = None;
+    let mut no_foreground_app_feed = false;
     let mut activity_file: Option<std::path::PathBuf> = None;
     let mut activity_input_dir: Option<std::path::PathBuf> = None;
     let mut touch_activity = false;
     let mut status_file: Option<std::path::PathBuf> = None;
     let mut status = false;
+    let mut require_stamp = false;
+    let mut max_age_secs: Option<u64> = None;
     let mut power_root: Option<std::path::PathBuf> = None;
     let mut session_kind: Option<SessionKind> = None;
     let mut i = 0;
@@ -10634,6 +12819,22 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                 }
                 no_family_gate_publish = true;
             }
+            "--no-foreground-app-feed" => {
+                if no_foreground_app_feed {
+                    return Err("--no-foreground-app-feed given more than once".into());
+                }
+                no_foreground_app_feed = true;
+            }
+            "--foreground-app-file" => {
+                if foreground_app_file.is_some() {
+                    return Err("--foreground-app-file given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--foreground-app-file")?;
+                if value.is_empty() {
+                    return Err("--foreground-app-file must be non-empty".into());
+                }
+                foreground_app_file = Some(std::path::PathBuf::from(value));
+            }
             "--touch-activity" => {
                 if touch_activity {
                     return Err("--touch-activity given more than once".into());
@@ -10645,6 +12846,19 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                     return Err("--status given more than once".into());
                 }
                 status = true;
+            }
+            "--require-stamp" => {
+                if require_stamp {
+                    return Err("--require-stamp given more than once".into());
+                }
+                require_stamp = true;
+            }
+            "--max-age-secs" => {
+                if max_age_secs.is_some() {
+                    return Err("--max-age-secs given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--max-age-secs")?;
+                max_age_secs = Some(session_services_canonical_u64("--max-age-secs", &value)?);
             }
             "--max-ticks" => {
                 if max_ticks.is_some() {
@@ -10705,10 +12919,17 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                     return Err("--family-child given more than once".into());
                 }
                 let value = session_services_value(args, &mut i, "--family-child")?;
-                if value.is_empty() || value.chars().any(char::is_control) {
-                    return Err("--family-child must be non-empty with no control \
-                         characters"
-                        .into());
+                // Same validator as the family model itself
+                // (length cap, no control/`=`/`:` characters, no
+                // leading/trailing space), so a name the model
+                // would refuse cannot enter through the CLI.
+                if crabby_shell::settings_family::ChildProfile::new(
+                    &value,
+                    crabby_shell::settings_family::AgeBand::Under13,
+                )
+                .is_err()
+                {
+                    return Err("--family-child must be a valid family child name".into());
                 }
                 family_child = Some(value);
             }
@@ -10781,12 +13002,23 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     if tz_file.is_some() && tz_offset_secs.is_some() {
         return Err("--tz-file conflicts with --tz-offset-secs".into());
     }
+    if foreground_app_file.is_some() && no_foreground_app_feed {
+        return Err("--foreground-app-file conflicts with --no-foreground-app-feed".into());
+    }
+    if !status && require_stamp {
+        return Err("--require-stamp requires --status".into());
+    }
+    if !status && max_age_secs.is_some() {
+        return Err("--max-age-secs requires --status".into());
+    }
     if status {
         // Reader mode loads the status seam and exits; every
         // loop-shaping flag (and the producer mode) is
         // meaningless there, so each is a conflict rather
         // than silently ignored. Only --status-file, which
-        // names the seam to read, may accompany --status.
+        // names the seam to read, and the reader-only
+        // --require-stamp/--max-age-secs judgements may
+        // accompany --status.
         let conflict = if once {
             Some("--once")
         } else if max_ticks.is_some() {
@@ -10805,8 +13037,14 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
             Some("--family-child")
         } else if no_family_gate_publish {
             Some("--no-family-gate-publish")
+        } else if foreground_app_file.is_some() {
+            Some("--foreground-app-file")
+        } else if no_foreground_app_feed {
+            Some("--no-foreground-app-feed")
         } else if activity_file.is_some() {
             Some("--activity-file")
+        } else if activity_input_dir.is_some() {
+            Some("--activity-input-dir")
         } else if touch_activity {
             Some("--touch-activity")
         } else if power_root.is_some() {
@@ -10845,6 +13083,10 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
             Some("--family-child")
         } else if no_family_gate_publish {
             Some("--no-family-gate-publish")
+        } else if foreground_app_file.is_some() {
+            Some("--foreground-app-file")
+        } else if no_foreground_app_feed {
+            Some("--no-foreground-app-feed")
         } else if activity_input_dir.is_some() {
             Some("--activity-input-dir")
         } else if power_root.is_some() {
@@ -10874,11 +13116,15 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
         dry_run,
         family_child,
         no_family_gate_publish,
+        foreground_app_file,
+        no_foreground_app_feed,
         activity_file,
         activity_input_dir,
         touch_activity,
         status_file,
         status,
+        require_stamp,
+        max_age_secs,
         power_root: power_root
             .unwrap_or_else(|| std::path::PathBuf::from("/sys/class/power_supply")),
         session_kind,
@@ -11038,20 +13284,29 @@ fn session_services_one_line(text: &str) -> String {
 /// by the `--status` reader. Counts and flags only, mirroring
 /// what the seam itself carries (no names, paths, or command
 /// text); `next-wake=none` when the loop has no scheduled
-/// wake (e.g. finished), booleans as `0`/`1`.
+/// wake (e.g. finished), booleans as `0`/`1`. The reader's
+/// freshness verdict and the seam's age trail the seam's own
+/// fields: `writer-pid=none` for a legacy pid-less seam.
 fn format_session_services_status(
     status: &crabby_shell::session_services_status::SessionServicesStatus,
+    freshness: &crabby_shell::session_services_status::StatusFreshness,
+    age_secs: i64,
 ) -> String {
     let next_wake = status
         .next_wake_delay_secs
         .map(|secs| secs.to_string())
+        .unwrap_or_else(|| "none".into());
+    let writer_pid = status
+        .writer_pid
+        .map(|pid| pid.to_string())
         .unwrap_or_else(|| "none".into());
     format!(
         "session-services status state={} ticks={} executed={} \
          refusals={} failures={} family-blocks={} \
          family-gate-publishes={} family-gate-errors={} \
          audit-errors={} status-errors={} next-wake={next_wake} \
-         dry-run={} family-child={} updated={}",
+         dry-run={} family-child={} updated={} \
+         writer-pid={writer_pid} freshness={} age-secs={age_secs}",
         status.state.as_str(),
         status.ticks,
         status.executed,
@@ -11065,7 +13320,31 @@ fn format_session_services_status(
         u8::from(status.dry_run),
         u8::from(status.family_child_configured),
         status.updated_epoch_secs,
+        freshness.as_str(),
     )
+}
+
+/// Exit code for a successfully loaded `--status` seam: 1
+/// when the seam claims starting/running but its writer
+/// process is gone (a crashed or killed loop left it
+/// behind), when its stamp is ahead of the reader clock
+/// beyond tolerance (`clock-skew`), or when the reader
+/// judged it older than `--max-age-secs` (`stale-age`); a
+/// legacy unstamped seam exits 1 only under
+/// `--require-stamp` (the v1 sunset switch), else 0; live
+/// and finished seams exit 0.
+fn session_services_status_exit_code(
+    freshness: &crabby_shell::session_services_status::StatusFreshness,
+    require_stamp: bool,
+) -> i32 {
+    use crabby_shell::session_services_status::StatusFreshness;
+    match freshness {
+        StatusFreshness::WriterGone
+        | StatusFreshness::ClockSkew { .. }
+        | StatusFreshness::StaleAge { .. } => 1,
+        StatusFreshness::Legacy => i32::from(require_stamp),
+        StatusFreshness::Live | StatusFreshness::Finished => 0,
+    }
 }
 
 /// Per-tick report: one summary line, plus a line per family
@@ -11110,6 +13389,12 @@ fn print_session_services_tick(report: &crabby_shell::session_services::SessionT
             session_services_one_line(error)
         );
     }
+    if let Some(error) = &report.family_foreground_error {
+        println!(
+            "session-services family-foreground-error {}",
+            session_services_one_line(error)
+        );
+    }
     if let Some(error) = &report.family_gate_error {
         println!(
             "session-services family-gate-error {}",
@@ -11137,9 +13422,15 @@ fn print_session_services_tick(report: &crabby_shell::session_services::SessionT
 /// `touch_activity_seam`), print one confirmation line, and
 /// exit without loading services or running any command.
 /// With `--status` this is the status seam's reader instead:
-/// load `--status-file`, print one counts-only summary line,
-/// and exit (load/parse failure exits 1) without loading
-/// services or running any command; in loop mode
+/// load `--status-file`, print one counts-only summary line
+/// (with writer pid, freshness, and age), and exit without
+/// loading services or running any command: load/parse
+/// failure exits 1, as does a starting/running seam whose
+/// writer is gone, whose stamp is clock-skewed ahead of
+/// the reader, or that `--max-age-secs` judges stale, and
+/// a legacy unstamped seam exits 1 only under
+/// `--require-stamp`, while live/finished (and legacy
+/// without `--require-stamp`) exit 0; in loop mode
 /// `--status-file` publishes that seam on start, each tick,
 /// and finish, with publishing errors counted, never fatal.
 /// Honest limits: user activity is the `--activity-file`
@@ -11187,8 +13478,27 @@ fn session_services_cli(args: &[String]) -> i32 {
         };
         return match crabby_shell::session_services_status::load_status(path) {
             Ok(status) => {
-                println!("{}", format_session_services_status(&status));
-                0
+                // A pre-epoch system clock cannot age the
+                // seam; fall back to its own stamp (age 0)
+                // rather than panicking or inventing an age.
+                let now_epoch_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+                    .unwrap_or(status.updated_epoch_secs);
+                let freshness = status.freshness_at(
+                    std::path::Path::new("/proc"),
+                    now_epoch_secs,
+                    parsed.max_age_secs,
+                );
+                println!(
+                    "{}",
+                    format_session_services_status(
+                        &status,
+                        &freshness,
+                        status.age_secs(now_epoch_secs),
+                    )
+                );
+                session_services_status_exit_code(&freshness, parsed.require_stamp)
             }
             Err(error) => {
                 eprintln!(
@@ -11261,6 +13571,18 @@ fn session_services_cli(args: &[String]) -> i32 {
     config.family = family;
     config.roots = Some(roots);
     config.publish_family_gate = !parsed.no_family_gate_publish;
+    // Foreground identity: default (None) reads the
+    // applets/foreground-app.txt seam under the roots every
+    // tick; the flags only relocate or disable that feed.
+    config.foreground_app_feed = if parsed.no_foreground_app_feed {
+        Some(crabby_shell::foreground_app::ForegroundAppFeed::Disabled)
+    } else {
+        parsed.foreground_app_file.as_ref().map(|path| {
+            crabby_shell::foreground_app::ForegroundAppFeed::File(
+                crabby_shell::foreground_app::FileForegroundAppSource::new(path.clone()),
+            )
+        })
+    };
     let mut services = SessionServices::new(config);
     let options = LoopOptions {
         max_ticks: parsed.max_ticks,
@@ -11411,6 +13733,20 @@ fn parse_family_gate_args(args: &[String]) -> Result<FamilyGateArgs, String> {
 /// success, including blocked decisions (this is a report,
 /// not enforcement); 1 on validation/IO failure; 2 on usage
 /// errors.
+/// Canonical decimal hour: digits only, no sign, no leading
+/// zero unless the value is exactly `0`, range 0..=23 — the
+/// same canonical-decimal rule the status seam uses, so
+/// `+7`, `07`, ` 7` and `-1` are all refused spellings.
+fn parse_family_gate_hour(raw: &str) -> Option<u8> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse::<u8>().ok().filter(|h| *h <= 23)
+}
+
 fn family_gate_cli(args: &[String]) -> i32 {
     use crabby_shell::family_gate::{
         decision_token, family_gate_file, publish_family_gate, render_family_gate,
@@ -11427,10 +13763,12 @@ fn family_gate_cli(args: &[String]) -> i32 {
         crabby_shell::session_services_loop::civil_date_hour(unix_now(), tz_offset());
     let date = parsed.date.unwrap_or(today);
     let hour = match &parsed.hour {
-        Some(raw) => match raw.parse::<i64>() {
-            Ok(h) if (0..=23).contains(&h) => h as u8,
-            _ => {
-                eprintln!("crabby-shell family-gate: invalid hour: {raw:?} (0..=23)");
+        Some(raw) => match parse_family_gate_hour(raw) {
+            Some(h) => h,
+            None => {
+                eprintln!(
+                    "crabby-shell family-gate: invalid hour: {raw:?} (canonical decimal 0..=23)"
+                );
                 return 1;
             }
         },
@@ -11474,13 +13812,391 @@ fn family_gate_cli(args: &[String]) -> i32 {
     0
 }
 
+/// Usage for `crabby-shell foreground-app`, printed to
+/// stderr on any structural argument error (exit 2).
+const FOREGROUND_APP_USAGE: &str = "\
+usage: crabby-shell foreground-app --app NAME [--file PATH]
+       crabby-shell foreground-app --none [--file PATH]
+       crabby-shell foreground-app --show [--file PATH]
+  --app NAME   publish NAME as the current foreground app
+               identity (the producer half of the seam the
+               session-services loop reads each tick)
+  --none       publish 'no app foregrounded' (explicit
+               unknown identity)
+  --show       read the seam and print the current identity
+               (app=NAME, or app=none when unknown/absent;
+               an unusable seam prints the reason and exits 1)
+  --file PATH  seam path (default: applets/foreground-app.txt
+               under the backend roots)
+A publish is a stamped snapshot, not a subscription:
+refresh it while the app stays foregrounded (readers treat
+a stamp older than 600s as unknown, never as a pinned
+identity). Exactly one of --app/--none/--show is required.";
+
+enum ForegroundAppMode {
+    Publish(Option<String>),
+    Show,
+}
+
+struct ForegroundAppArgs {
+    mode: ForegroundAppMode,
+    file: Option<std::path::PathBuf>,
+}
+
+/// Strict structural parse, mirroring family-gate:
+/// unknown, repeated, conflicting, or value-less flags and
+/// a missing mode are errors (caller prints usage, exits
+/// 2). Identity validation is the caller's exit-1 path, via
+/// `foreground_app` itself.
+fn parse_foreground_app_args(args: &[String]) -> Result<ForegroundAppArgs, String> {
+    let mut app: Option<String> = None;
+    let mut none = false;
+    let mut show = false;
+    let mut file: Option<std::path::PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--app" => {
+                if app.is_some() {
+                    return Err("--app given more than once".into());
+                }
+                app = Some(session_services_value(args, &mut i, "--app")?);
+            }
+            "--none" => {
+                if none {
+                    return Err("--none given more than once".into());
+                }
+                none = true;
+            }
+            "--show" => {
+                if show {
+                    return Err("--show given more than once".into());
+                }
+                show = true;
+            }
+            "--file" => {
+                if file.is_some() {
+                    return Err("--file given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--file")?;
+                if value.is_empty() {
+                    return Err("--file must be non-empty".into());
+                }
+                file = Some(std::path::PathBuf::from(value));
+            }
+            other => {
+                return Err(format!("unknown argument: {other}"));
+            }
+        }
+        i += 1;
+    }
+    let modes = usize::from(app.is_some()) + usize::from(none) + usize::from(show);
+    if modes != 1 {
+        return Err("exactly one of --app/--none/--show is required".into());
+    }
+    let mode = if show {
+        ForegroundAppMode::Show
+    } else {
+        ForegroundAppMode::Publish(app)
+    };
+    Ok(ForegroundAppArgs { mode, file })
+}
+
+/// `crabby-shell foreground-app` — producer/reader for the
+/// foreground-app identity seam
+/// ([`crabby_shell::foreground_app`]). This is the operator
+/// producer until a launcher/compositor writes the seam
+/// itself; publishing here is what makes the
+/// session-services loop's allowed-apps check (and the
+/// family-gate verdict login/lock read) name a real app.
+fn foreground_app_cli(args: &[String]) -> i32 {
+    use crabby_shell::foreground_app::{
+        foreground_app_file, publish_foreground_app, FileForegroundAppSource, ForegroundAppSource,
+    };
+    let parsed = match parse_foreground_app_args(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("crabby-shell foreground-app: {error}");
+            eprintln!("{FOREGROUND_APP_USAGE}");
+            return 2;
+        }
+    };
+    let path = parsed.file.unwrap_or_else(|| {
+        foreground_app_file(&crabby_shell::settings_applet_backends::default_roots())
+    });
+    match parsed.mode {
+        ForegroundAppMode::Publish(app) => {
+            let now = unix_now().max(0) as u64;
+            match publish_foreground_app(&path, app.as_deref(), std::process::id(), now) {
+                Ok(_) => {
+                    println!("path={}", path.display());
+                    println!("app={}", app.as_deref().unwrap_or("none"));
+                    0
+                }
+                Err(error) => {
+                    eprintln!("crabby-shell foreground-app: {error}");
+                    1
+                }
+            }
+        }
+        ForegroundAppMode::Show => {
+            let mut source = FileForegroundAppSource::new(path.clone());
+            let reading = source.current_foreground_app(unix_now());
+            println!("path={}", path.display());
+            println!("app={}", reading.app.as_deref().unwrap_or("none"));
+            match reading.error {
+                Some(error) => {
+                    eprintln!(
+                        "crabby-shell foreground-app: {}",
+                        session_services_one_line(&error)
+                    );
+                    1
+                }
+                None => 0,
+            }
+        }
+    }
+}
+
+/// Usage for `crabby-shell foreground-app-alias`, printed
+/// to stderr on any argument error (exit 2).
+const FOREGROUND_APP_ALIAS_USAGE: &str = "\
+usage: crabby-shell foreground-app-alias --list [--file PATH]
+       crabby-shell foreground-app-alias --add PRODUCER --allowed NAME [--execute] [--file PATH]
+       crabby-shell foreground-app-alias --remove PRODUCER [--execute] [--file PATH]
+  --list          print the aliases in file order, one
+                  <producer><TAB><allowed> line per entry
+                  (read-only; an absent file lists zero)
+  --add PRODUCER  plan mapping the exact producer identity
+                  (e.g. a WM_CLASS value like Firefox) to
+                  the allowed-apps identity --allowed
+  --allowed NAME  the exact allowed-apps identity for --add
+  --remove PRODUCER
+                  plan removing PRODUCER's alias
+  --execute       write the planned change; without it the
+                  add/remove is a dry run and nothing is
+                  written or created
+  --file PATH     alias file path (default:
+                  applets/foreground-app-aliases.txt under
+                  the backend roots, beside the seam; point
+                  it beside a custom --foreground-app-file
+                  seam when the loop uses one)
+Identities are exact strings (case and spaces kept, never
+trimmed or folded): non-empty, at most 96 bytes, no control
+characters, not the reserved 'none', and a producer may not
+start with '#'. Adding a producer that already has an alias
+is refused (remove it first); a corrupt or symlinked alias
+file is refused, never silently overwritten. Exactly one
+of --list/--add/--remove is required.";
+
+enum ForegroundAppAliasMode {
+    List,
+    Add { producer: String, allowed: String },
+    Remove { producer: String },
+}
+
+struct ForegroundAppAliasArgs {
+    mode: ForegroundAppAliasMode,
+    execute: bool,
+    file: Option<std::path::PathBuf>,
+}
+
+/// Strict parse, mirroring `foreground-app`: unknown,
+/// repeated, conflicting, or value-less flags and a missing
+/// or doubled mode are errors (caller prints usage, exits
+/// 2). Unlike `foreground-app`, identity validation also
+/// happens here — via the reader contract in
+/// `foreground_app` — so every argument is proven before
+/// the alias file is read at all; only file-state failures
+/// (duplicate, caps, corrupt/symlinked/missing entry, IO)
+/// are the caller's exit-1 path.
+fn parse_foreground_app_alias_args(args: &[String]) -> Result<ForegroundAppAliasArgs, String> {
+    use crabby_shell::foreground_app::{
+        validate_foreground_app_alias, validate_foreground_app_alias_producer,
+    };
+    let mut list = false;
+    let mut add: Option<String> = None;
+    let mut allowed: Option<String> = None;
+    let mut remove: Option<String> = None;
+    let mut execute = false;
+    let mut file: Option<std::path::PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--list" => {
+                if list {
+                    return Err("--list given more than once".into());
+                }
+                list = true;
+            }
+            "--add" => {
+                if add.is_some() {
+                    return Err("--add given more than once".into());
+                }
+                add = Some(session_services_value(args, &mut i, "--add")?);
+            }
+            "--allowed" => {
+                if allowed.is_some() {
+                    return Err("--allowed given more than once".into());
+                }
+                allowed = Some(session_services_value(args, &mut i, "--allowed")?);
+            }
+            "--remove" => {
+                if remove.is_some() {
+                    return Err("--remove given more than once".into());
+                }
+                remove = Some(session_services_value(args, &mut i, "--remove")?);
+            }
+            "--execute" => {
+                if execute {
+                    return Err("--execute given more than once".into());
+                }
+                execute = true;
+            }
+            "--file" => {
+                if file.is_some() {
+                    return Err("--file given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--file")?;
+                if value.is_empty() {
+                    return Err("--file must be non-empty".into());
+                }
+                file = Some(std::path::PathBuf::from(value));
+            }
+            other => {
+                return Err(format!("unknown argument: {other}"));
+            }
+        }
+        i += 1;
+    }
+    let modes = usize::from(list) + usize::from(add.is_some()) + usize::from(remove.is_some());
+    if modes != 1 {
+        return Err("exactly one of --list/--add/--remove is required".into());
+    }
+    if allowed.is_some() && add.is_none() {
+        return Err("--allowed requires --add".into());
+    }
+    if execute && list {
+        return Err("--execute conflicts with --list (list is read-only)".into());
+    }
+    let mode = if list {
+        ForegroundAppAliasMode::List
+    } else if let Some(producer) = add {
+        let Some(allowed) = allowed else {
+            return Err("--add requires --allowed NAME".into());
+        };
+        validate_foreground_app_alias(&producer, &allowed)?;
+        ForegroundAppAliasMode::Add { producer, allowed }
+    } else {
+        let producer = remove.expect("exactly one mode checked above");
+        validate_foreground_app_alias_producer(&producer)?;
+        ForegroundAppAliasMode::Remove { producer }
+    };
+    Ok(ForegroundAppAliasArgs {
+        mode,
+        execute,
+        file,
+    })
+}
+
+/// `crabby-shell foreground-app-alias` — list/add/remove
+/// the producer-identity → allowed-apps-identity aliases
+/// ([`crabby_shell::foreground_app`]) the session-services
+/// loop applies to the foreground-app seam. Add/remove are
+/// dry-run plans unless `--execute` is given (the house
+/// convention); exit 2 on any argument error, before the
+/// file is read; exit 1 on a corrupt/symlinked file, a
+/// duplicate or missing alias, a cap, or an IO failure —
+/// in every refusal the existing file is left intact.
+fn foreground_app_alias_cli(args: &[String]) -> i32 {
+    use crabby_shell::foreground_app::{
+        add_foreground_app_alias, foreground_app_aliases_file, load_foreground_app_aliases,
+        remove_foreground_app_alias,
+    };
+    let parsed = match parse_foreground_app_alias_args(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!(
+                "crabby-shell foreground-app-alias: {}",
+                session_services_one_line(&error)
+            );
+            eprintln!("{FOREGROUND_APP_ALIAS_USAGE}");
+            return 2;
+        }
+    };
+    let path = parsed.file.unwrap_or_else(|| {
+        foreground_app_aliases_file(&crabby_shell::settings_applet_backends::default_roots())
+    });
+    match parsed.mode {
+        ForegroundAppAliasMode::List => match load_foreground_app_aliases(&path) {
+            Ok(aliases) => {
+                println!("path={}", path.display());
+                println!("present={}", u8::from(aliases.is_some()));
+                let aliases = aliases.unwrap_or_default();
+                println!("aliases={}", aliases.len());
+                for (producer, allowed) in aliases.entries() {
+                    println!("{producer}\t{allowed}");
+                }
+                0
+            }
+            Err(error) => {
+                eprintln!(
+                    "crabby-shell foreground-app-alias: {}",
+                    session_services_one_line(&error)
+                );
+                1
+            }
+        },
+        ForegroundAppAliasMode::Add { producer, allowed } => {
+            let change = add_foreground_app_alias(&path, &producer, &allowed, parsed.execute);
+            print_foreground_app_alias_change("add", &producer, change, parsed.execute)
+        }
+        ForegroundAppAliasMode::Remove { producer } => {
+            let change = remove_foreground_app_alias(&path, &producer, parsed.execute);
+            print_foreground_app_alias_change("remove", &producer, change, parsed.execute)
+        }
+    }
+}
+
+/// Report one planned/written alias change, or its refusal
+/// (exit 1, file intact — the library guarantees it).
+fn print_foreground_app_alias_change(
+    action: &str,
+    producer: &str,
+    change: Result<crabby_shell::foreground_app::ForegroundAppAliasChange, String>,
+    execute: bool,
+) -> i32 {
+    match change {
+        Ok(change) => {
+            println!("path={}", change.path.display());
+            println!("action={action}");
+            println!("producer={producer}");
+            println!("allowed={}", change.allowed);
+            println!("aliases={}", change.entries.len());
+            println!("dry-run={}", u8::from(!execute));
+            println!("written={}", u8::from(change.written));
+            if !execute {
+                println!("dry run: nothing written (pass --execute to write)");
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!(
+                "crabby-shell foreground-app-alias: {}",
+                session_services_one_line(&error)
+            );
+            1
+        }
+    }
+}
+
 #[cfg(unix)]
 fn start_notification_server(shell: &mut Shell) {
     use crabby_shell::services::{spawn_notification_server, NotificationService};
     let (events_tx, events_rx) = std::sync::mpsc::channel();
     let (cmds_tx, cmds_rx) = std::sync::mpsc::channel();
     let mut service = NotificationService::new(shell.notifications.clone());
-    service.do_not_disturb = shell.settings.do_not_disturb;
+    service.do_not_disturb = shell.effective_dnd();
     let replace = std::env::var("CRABBY_NOTIFICATIONS_REPLACE").as_deref() == Ok("1");
     spawn_notification_server(service, events_tx, cmds_rx, replace);
     shell.service_events = Some(events_rx);
@@ -11526,6 +14242,9 @@ fn serve_notifications_headless() {
                     mirror.dismiss(u64::from(id));
                     let _ = mirror.save_to(&notifications_path());
                 }
+                ServiceEvent::LauncherEntry { app_uri, .. } => {
+                    println!("launcher entry update: {app_uri}");
+                }
                 ServiceEvent::Status(status) => {
                     println!("{status}");
                     if status.contains("another server owns") || status.contains("no session bus") {
@@ -11551,12 +14270,17 @@ fn print_help() {
          \x20 crabby-shell session-services [--once] [--dry-run] ...\n\
          \x20 crabby-shell session-services --status --status-file PATH\n\
          \x20 crabby-shell family-gate --child NAME [--publish] ...\n\
+         \x20 crabby-shell foreground-app --app NAME|--none|--show ...\n\
+         \x20 crabby-shell foreground-producer [--plan|--status] ...\n\
+         \x20 crabby-shell foreground-app-alias --list|--add PRODUCER --allowed NAME|--remove PRODUCER [--execute] ...\n\
+         \x20 crabby-shell voice-command [--confirm] <transcript...>  (ASR external)\n\
          \x20    session-services loop; WARNING: without --dry-run, idle\n\
          \x20    deadlines run real systemctl/loginctl/xset commands\n\
          Env: CRABBY_SHELL_VIEW, CRABBY_SHELL_THEME=light|dark|glass,\n\
          \x20    CRABBY_SHELL_LAYER_TASKBAR=1 (Wayland layer-shell taskbar,\n\
          \x20    opt-in, needs CRABBY_BACKEND=wayland),\n\
          \x20    CRABBY_NOTIFICATIONS_SERVER=0, CRABBY_NOTIFICATIONS_REPLACE=1,\n\
+         \x20    CRABBY_SHELL_SNI=0 (disable StatusNotifier tray),\n\
          \x20    CRABBY_SCREENSHOT_BACKEND=portal|x11|auto, CRABBY_SCREENSHOT_DIR"
     );
 }
@@ -11588,6 +14312,56 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("family-gate") {
         std::process::exit(family_gate_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("foreground-app") {
+        std::process::exit(foreground_app_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("foreground-producer") {
+        std::process::exit(crabby_shell::foreground_producer::foreground_producer_cli(
+            &args[1..],
+        ));
+    }
+    if args.first().map(String::as_str) == Some("foreground-app-alias") {
+        std::process::exit(foreground_app_alias_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("voice-command") {
+        // ASR is external; this is the dispatch surface a
+        // recognizer (or a test) feeds transcripts into.
+        // Destructive actions print needs-confirmation and
+        // exit 3 unless --confirm is present.
+        let confirm = args.iter().any(|a| a == "--confirm");
+        let text: Vec<&str> = args[1..]
+            .iter()
+            .map(String::as_str)
+            .filter(|a| *a != "--confirm")
+            .collect();
+        let config = settings::load_config_file();
+        let a11y = crabby_shell::settings_registry::build_accessibility(&config);
+        if !a11y.mobility.voice_control.enabled {
+            eprintln!("voice commands are off in accessibility settings");
+            std::process::exit(2);
+        }
+        match crabby_shell::a11y_input::parse_voice_command(&text.join(" "), &a11y) {
+            Ok(Some(intent))
+                if crabby_shell::a11y_input::voice_needs_confirmation(&intent, &a11y)
+                    && !confirm =>
+            {
+                println!("needs-confirmation: {intent:?}");
+                std::process::exit(3);
+            }
+            Ok(Some(intent)) => {
+                println!("action: {intent:?}");
+                return;
+            }
+            Ok(None) => {
+                eprintln!("no command recognized (wake phrase required)");
+                std::process::exit(2);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
@@ -11869,7 +14643,9 @@ fn main() {
     loop {
         let mut dirty = true;
         shell.viewport_w = w as f32;
-        match window.next_event(Duration::from_millis(500)) {
+        let raw_event = window.next_event(Duration::from_millis(500));
+        let event = a11y_transform_event(&mut shell, raw_event, w as f32, h as f32);
+        match event {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
@@ -12210,8 +14986,7 @@ fn main() {
                             shell.locale.t("back"),
                             shell.settings_nav.breadcrumb().unwrap_or_default()
                         );
-                        let link = crabby_shell::settings_core::deep_link(page);
-                        shell.open_settings_link(&link);
+                        shell.open_core_page_category(page);
                     }
                 }
                 Key::Right
@@ -12227,8 +15002,7 @@ fn main() {
                             shell.locale.t("forward"),
                             shell.settings_nav.breadcrumb().unwrap_or_default()
                         );
-                        let link = crabby_shell::settings_core::deep_link(page);
-                        shell.open_settings_link(&link);
+                        shell.open_core_page_category(page);
                     }
                 }
                 Key::Left
@@ -12404,6 +15178,25 @@ fn main() {
                     shell.settings_query.pop();
                     shell.settings_scroll = 0;
                 }
+                Key::Char('z' | 'Z')
+                    if shell.view == View::Control
+                        && shell.pending_confirm.is_none()
+                        && modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.meta =>
+                {
+                    shell.settings_journal_step(!modifiers.shift);
+                }
+                Key::Char('y' | 'Y')
+                    if shell.view == View::Control
+                        && shell.pending_confirm.is_none()
+                        && modifiers.ctrl
+                        && !modifiers.shift
+                        && !modifiers.alt
+                        && !modifiers.meta =>
+                {
+                    shell.settings_journal_step(false);
+                }
                 Key::Char('r' | 'R')
                     if shell.view == View::Control && shell.settings_query.is_empty() =>
                 {
@@ -12442,12 +15235,13 @@ fn main() {
                 }
                 Key::Backspace if shell.view == View::Calculator => shell.calc.press("⌫"),
                 Key::Enter if shell.view == View::Calculator => shell.calc.press("="),
+                Key::Char('p') | Key::Char('P')
+                    if shell.view == View::Launcher && modifiers.ctrl =>
+                {
+                    toggle_start_pin(&mut shell);
+                }
                 Key::Enter if shell.view == View::Launcher => {
-                    let apps: Vec<LauncherApp> =
-                        launcher_apps(&shell.apps, shell.filter, &shell.query)
-                            .into_iter()
-                            .cloned()
-                            .collect();
+                    let apps: Vec<LauncherApp> = start_apps(&shell);
                     if let Some(app) = apps.get(shell.selected).or_else(|| apps.first()) {
                         let app = app.clone();
                         shell.launch_app(&app);
@@ -12458,7 +15252,7 @@ fn main() {
                 {
                     let body = launcher_body(start_menu_rect(w as f32, h as f32, bar_h(&shell)));
                     let (cols, per_page) = (launcher_cols(body), launcher_per_page(body));
-                    let count = launcher_apps(&shell.apps, shell.filter, &shell.query).len();
+                    let count = start_apps(&shell).len();
                     if count > 0 {
                         let delta: i32 = match key {
                             Key::Down => cols as i32,
@@ -12503,6 +15297,47 @@ fn main() {
                     }
                     ServiceEvent::Status(status) => {
                         shell.status = status;
+                        dirty = true;
+                    }
+                    ServiceEvent::LauncherEntry {
+                        app_uri,
+                        count,
+                        count_visible,
+                        progress,
+                        progress_visible,
+                        urgent,
+                    } => {
+                        // application://firefox.desktop -> firefox
+                        let app_id = app_uri
+                            .strip_prefix("application://")
+                            .unwrap_or(&app_uri)
+                            .strip_suffix(".desktop")
+                            .unwrap_or(&app_uri)
+                            .to_string();
+                        if count_visible {
+                            shell.badges.set(&app_id, count.max(0) as u32);
+                        } else {
+                            shell.badges.clear(&app_id);
+                        }
+                        use crabby_shell::taskbar_progress_model::ProgressState;
+                        let state = if urgent {
+                            ProgressState::Error
+                        } else if progress_visible {
+                            ProgressState::Normal
+                        } else {
+                            ProgressState::None
+                        };
+                        let window_id = app_id
+                            .bytes()
+                            .fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(u64::from(b)));
+                        let _ = shell.progress.report(
+                            window_id,
+                            &app_id,
+                            state,
+                            progress as f32,
+                            None,
+                            unix_now(),
+                        );
                         dirty = true;
                     }
                 }
@@ -12601,6 +15436,49 @@ fn main() {
         if shell.view == View::Tasks && shell.last_refresh.elapsed() > Duration::from_secs(2) {
             shell.refresh_procs();
             dirty = true;
+        }
+        // Accessibility/input tick (filter keys, mouse keys,
+        // dwell, announcements). Synthetic keys go through the
+        // same transform as physical ones.
+        for key in a11y_tick(&mut shell, w as f32, h as f32) {
+            dispatch_synthetic_key(&mut shell, key);
+            dirty = true;
+        }
+        // SNI tray: start once in the run loop (never in
+        // tests/render), poll for registrations/signals.
+        if !shell.sni_started {
+            shell.sni_started = true;
+            if std::env::var("CRABBY_SHELL_SNI").as_deref() != Ok("0") {
+                match crabby_quicksettings::SniTransport::connect() {
+                    Ok(t) => {
+                        shell.status = format!("Tray: {}", t.role.label());
+                        shell.sni = Some(t);
+                    }
+                    Err(e) => {
+                        shell.status = format!("Tray unavailable: {e}");
+                    }
+                }
+            }
+        }
+        if let Some(t) = &mut shell.sni {
+            if t.poll(Duration::ZERO) {
+                dirty = true;
+            }
+        }
+        shell.progress.expire_stale(unix_now());
+        // DND schedule transitions reach the notification server.
+        {
+            let dnd = shell.effective_dnd();
+            if dnd != shell.last_dnd_sent {
+                shell.last_dnd_sent = dnd;
+                shell.service_send(ServiceCommand::SetDoNotDisturb(dnd));
+                shell.status = if dnd {
+                    "Do Not Disturb on (schedule)".into()
+                } else {
+                    "Do Not Disturb off".into()
+                };
+                dirty = true;
+            }
         }
         // External settings edits apply live (debounced,
         // deferred under a confirmation dialog).
@@ -13461,6 +16339,155 @@ mod layout_tests {
 }
 
 #[cfg(test)]
+mod chunk3_cli_tests {
+    use super::*;
+
+    fn v(args: &[&str]) -> Result<(Vec<String>, bool), String> {
+        let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        validate_settings_cli_args(&owned).map(|(cleaned, confirmed)| {
+            (cleaned.iter().map(|a| a.to_string()).collect(), confirmed)
+        })
+    }
+
+    #[test]
+    fn settings_cli_strict_arity_and_confirm() {
+        // Exact arity; extra positionals refused.
+        for bad in [
+            vec!["get"],
+            vec!["get", "a", "b"],
+            vec!["list", "a", "b"],
+            vec!["search"],
+            vec!["search", "a", "b"],
+            vec!["export", "a", "b"],
+            vec!["applets", "a", "b"],
+            vec!["applet-plan"],
+            vec!["applet-plan", "remote", "extra"],
+            vec!["pages", "--bogus"],
+            vec!["pages", "--ext", "extra"],
+            vec!["--json", "extra"],
+            vec!["shortcuts", "set", "a"],
+            vec!["shortcuts", "set", "a", "b", "c"],
+            vec!["shortcuts", "list", "extra"],
+            vec!["profile", "capture"],
+            vec!["profile", "capture", "a", "b"],
+            vec!["profile", "list", "extra"],
+            vec!["bogus"],
+            vec![],
+            // --confirm where meaningless / duplicated / not trailing.
+            vec!["list", "--confirm", "extra"],
+            vec!["get", "a", "--confirm"],
+            vec!["export", "path", "--confirm"],
+            vec!["set", "id", "value", "--confirm", "--confirm"],
+            vec!["set", "--confirm", "id", "value"],
+            vec!["import", "--confirm", "path"],
+            vec!["reset-all", "--confirm", "--confirm"],
+            vec!["reset", "a", "b", "--confirm"],
+            vec!["profile", "capture", "name", "--confirm"],
+            vec!["profile", "apply", "name", "--confirm", "--confirm"],
+            vec!["history", "abc"],
+            vec!["history", "-1"],
+            vec!["history", "+5"],
+            vec!["history", "5", "extra"],
+        ] {
+            assert!(v(&bad).is_err(), "{bad:?} must be a usage error");
+            let owned: Vec<String> = bad.iter().map(|a| a.to_string()).collect();
+            assert_eq!(settings_cli(&owned), 2, "{bad:?} exits 2");
+        }
+        // Meaningful trailing --confirm, at most once.
+        assert_eq!(
+            v(&["set", "id", "value", "--confirm"]).unwrap(),
+            (vec!["set".into(), "id".into(), "value".into()], true)
+        );
+        assert_eq!(v(&["reset-all", "--confirm"]).unwrap().1, true);
+        assert_eq!(v(&["reset", "--confirm"]).unwrap().1, true);
+        assert_eq!(
+            v(&["profile", "delete", "name", "--confirm"]).unwrap().1,
+            true
+        );
+        // Literal "--confirm" as a value stays a value.
+        assert_eq!(
+            v(&["set", "id", "--confirm"]).unwrap(),
+            (vec!["set".into(), "id".into(), "--confirm".into()], false)
+        );
+        assert_eq!(
+            v(&["set", "id", "--confirm", "--confirm"]).unwrap(),
+            (vec!["set".into(), "id".into(), "--confirm".into()], true)
+        );
+        assert_eq!(v(&["search", "--confirm"]).unwrap().1, false);
+        assert_eq!(v(&["profile", "capture", "--confirm"]).unwrap().1, false);
+        assert_eq!(v(&["history", "20"]).unwrap().1, false);
+        assert_eq!(v(&["history"]).unwrap().1, false);
+        assert_eq!(v(&["applet-plan", "remote"]).unwrap().1, false);
+    }
+
+    #[test]
+    fn applet_plan_report_not_probed_and_read_only() {
+        let dir = std::env::temp_dir().join(format!("crabby-applet-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = crabby_shell::settings_applet_backends::BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.clone(),
+        };
+        for module in [
+            "storage_spaces",
+            "optimize",
+            "color",
+            "phone_modem",
+            "speech",
+            "graphics_diag",
+        ] {
+            let lines = applet_plan_report(module, &roots).unwrap();
+            assert!(
+                lines.iter().any(|l| l.contains("not probed")),
+                "{module}: {lines:?}"
+            );
+            assert!(lines.iter().any(|l| l.contains("no helper")), "{module}");
+        }
+        let lines = applet_plan_report("remote", &roots).unwrap();
+        assert!(lines.iter().any(|l| l.starts_with("plan=ok")), "{lines:?}");
+        assert!(applet_plan_report("nope", &roots).is_err());
+        assert!(applet_plan_report("display", &roots).is_err());
+        // Read-only: no state files were created.
+        assert!(!roots.state_dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn family_gate_hour_canonical_and_child_validator() {
+        assert_eq!(parse_family_gate_hour("0"), Some(0));
+        assert_eq!(parse_family_gate_hour("7"), Some(7));
+        assert_eq!(parse_family_gate_hour("23"), Some(23));
+        for bad in ["07", "+7", "-1", "24", " 7", "7 ", "", "7.0"] {
+            assert_eq!(parse_family_gate_hour(bad), None, "{bad:?}");
+        }
+        // --family-child uses the family model validator.
+        for bad in ["", " kid", "kid ", "a=b", "a:b", &"x".repeat(65)] {
+            let args: Vec<String> = vec!["--family-child".into(), bad.to_string()];
+            assert!(
+                parse_session_services_args(&args).is_err(),
+                "child {bad:?} must be refused"
+            );
+        }
+        let args: Vec<String> = vec!["--family-child".into(), "Sam".into()];
+        assert!(parse_session_services_args(&args).is_ok());
+        // --status conflicts with --activity-input-dir.
+        let args: Vec<String> = [
+            "--status",
+            "--status-file",
+            "/tmp/status",
+            "--activity-input-dir",
+            "/dev/input",
+        ]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+        let err = parse_session_services_args(&args).err().unwrap();
+        assert_eq!(err, "--status conflicts with --activity-input-dir");
+    }
+}
+
+#[cfg(test)]
 mod session_services_cli_tests {
     use super::*;
 
@@ -13557,6 +16584,364 @@ mod session_services_cli_tests {
         .err()
         .expect("repeated --no-family-gate-publish is an error");
         assert_eq!(err, "--no-family-gate-publish given more than once");
+    }
+
+    #[test]
+    fn session_services_foreground_app_feed_parse() {
+        // Default: neither flag, so the loop reads the default
+        // applets/foreground-app.txt seam with no operator flag.
+        let parsed = parse_session_services_args(&ss_args(&["--once"])).expect("loop args parse");
+        assert!(parsed.foreground_app_file.is_none());
+        assert!(!parsed.no_foreground_app_feed);
+        let parsed = parse_session_services_args(&ss_args(&[
+            "--family-child",
+            "kid",
+            "--foreground-app-file",
+            "/tmp/fg.txt",
+        ]))
+        .expect("explicit seam parses");
+        assert_eq!(
+            parsed.foreground_app_file.as_deref(),
+            Some(std::path::Path::new("/tmp/fg.txt"))
+        );
+        let parsed = parse_session_services_args(&ss_args(&["--no-foreground-app-feed"]))
+            .expect("opt-out parses");
+        assert!(parsed.no_foreground_app_feed);
+        for (args, needle) in [
+            (
+                vec![
+                    "--foreground-app-file",
+                    "/tmp/a",
+                    "--no-foreground-app-feed",
+                ],
+                "conflicts with --no-foreground-app-feed",
+            ),
+            (
+                vec![
+                    "--foreground-app-file",
+                    "/tmp/a",
+                    "--foreground-app-file",
+                    "/tmp/b",
+                ],
+                "given more than once",
+            ),
+            (
+                vec!["--no-foreground-app-feed", "--no-foreground-app-feed"],
+                "given more than once",
+            ),
+            (
+                vec![
+                    "--status",
+                    "--status-file",
+                    "/tmp/s",
+                    "--foreground-app-file",
+                    "/tmp/a",
+                ],
+                "--status conflicts with --foreground-app-file",
+            ),
+            (
+                vec![
+                    "--status",
+                    "--status-file",
+                    "/tmp/s",
+                    "--no-foreground-app-feed",
+                ],
+                "--status conflicts with --no-foreground-app-feed",
+            ),
+            (
+                vec![
+                    "--touch-activity",
+                    "--activity-file",
+                    "/tmp/a",
+                    "--foreground-app-file",
+                    "/tmp/fg",
+                ],
+                "--touch-activity conflicts with --foreground-app-file",
+            ),
+            (
+                vec![
+                    "--touch-activity",
+                    "--activity-file",
+                    "/tmp/a",
+                    "--no-foreground-app-feed",
+                ],
+                "--touch-activity conflicts with --no-foreground-app-feed",
+            ),
+        ] {
+            let err = parse_session_services_args(&ss_args(&args))
+                .err()
+                .expect("strict parse error");
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn foreground_app_args_parse() {
+        let parsed = parse_foreground_app_args(&ss_args(&["--app", "Reader: Kids"]))
+            .expect("publish parses");
+        assert!(matches!(
+            parsed.mode,
+            ForegroundAppMode::Publish(Some(ref app)) if app == "Reader: Kids"
+        ));
+        assert!(parsed.file.is_none());
+        let parsed = parse_foreground_app_args(&ss_args(&["--none", "--file", "/tmp/fg.txt"]))
+            .expect("none parses");
+        assert!(matches!(parsed.mode, ForegroundAppMode::Publish(None)));
+        assert_eq!(
+            parsed.file.as_deref(),
+            Some(std::path::Path::new("/tmp/fg.txt"))
+        );
+        let parsed = parse_foreground_app_args(&ss_args(&["--show"])).expect("show parses");
+        assert!(matches!(parsed.mode, ForegroundAppMode::Show));
+        for args in [
+            vec![],
+            vec!["--app"],
+            vec!["--app", "Paint", "--none"],
+            vec!["--app", "Paint", "--show"],
+            vec!["--none", "--show"],
+            vec!["--app", "Paint", "--app", "Browser"],
+            vec!["--show", "--show"],
+            vec!["--file", "/tmp/fg.txt"],
+            vec!["--bogus"],
+            vec!["Paint"],
+        ] {
+            assert!(
+                parse_foreground_app_args(&ss_args(&args)).is_err(),
+                "{args:?} must be a usage error"
+            );
+        }
+    }
+
+    #[test]
+    fn foreground_app_alias_args_parse() {
+        let parsed = parse_foreground_app_alias_args(&ss_args(&["--list"])).expect("list parses");
+        assert!(matches!(parsed.mode, ForegroundAppAliasMode::List));
+        assert!(!parsed.execute);
+        assert!(parsed.file.is_none());
+        // Flags in any order; dry-run is the default.
+        let parsed = parse_foreground_app_alias_args(&ss_args(&[
+            "--allowed",
+            "Browser",
+            "--file",
+            "/tmp/aliases.txt",
+            "--add",
+            "org.mozilla.firefox",
+        ]))
+        .expect("add parses");
+        assert!(matches!(
+            parsed.mode,
+            ForegroundAppAliasMode::Add { ref producer, ref allowed }
+                if producer == "org.mozilla.firefox" && allowed == "Browser"
+        ));
+        assert!(!parsed.execute, "add is a dry run unless --execute");
+        assert_eq!(
+            parsed.file.as_deref(),
+            Some(std::path::Path::new("/tmp/aliases.txt"))
+        );
+        let parsed =
+            parse_foreground_app_alias_args(&ss_args(&["--remove", "Firefox", "--execute"]))
+                .expect("remove parses");
+        assert!(matches!(
+            parsed.mode,
+            ForegroundAppAliasMode::Remove { ref producer } if producer == "Firefox"
+        ));
+        assert!(parsed.execute);
+    }
+
+    #[test]
+    fn foreground_app_alias_args_strict_matrix() {
+        // Every one is a usage error (exit 2 in the CLI),
+        // decided before the alias file is read.
+        for args in [
+            vec![],
+            vec!["--bogus"],
+            vec!["Firefox"],
+            vec!["--help"],
+            vec!["--list", "--list"],
+            vec!["--list", "--add", "Firefox", "--allowed", "Browser"],
+            vec!["--list", "--remove", "Firefox"],
+            vec![
+                "--add",
+                "Firefox",
+                "--allowed",
+                "Browser",
+                "--remove",
+                "Paint",
+            ],
+            vec!["--add", "Firefox"],
+            vec!["--add", "Firefox", "--allowed"],
+            vec!["--add"],
+            vec!["--remove"],
+            vec!["--allowed", "Browser"],
+            vec!["--list", "--allowed", "Browser"],
+            vec!["--remove", "Firefox", "--allowed", "Browser"],
+            vec!["--list", "--execute"],
+            vec!["--execute"],
+            vec!["--add", "Firefox", "--add", "Paint", "--allowed", "Browser"],
+            vec![
+                "--add",
+                "Firefox",
+                "--allowed",
+                "Browser",
+                "--allowed",
+                "Web",
+            ],
+            vec!["--remove", "Firefox", "--remove", "Paint"],
+            vec!["--remove", "Firefox", "--execute", "--execute"],
+            vec!["--list", "--file", "/tmp/a.txt", "--file", "/tmp/b.txt"],
+            vec!["--list", "--file"],
+            vec!["--list", "--file", ""],
+            vec!["--list", "--file=/tmp/a.txt"],
+            vec!["--add", "--allowed", "Browser"],
+            // Identity validation is argument validation:
+            // reader-contract failures are usage errors too.
+            vec!["--add", "", "--allowed", "Browser"],
+            vec!["--add", "Firefox", "--allowed", ""],
+            vec!["--add", "none", "--allowed", "Browser"],
+            vec!["--add", "Firefox", "--allowed", "none"],
+            vec!["--add", "#Firefox", "--allowed", "Browser"],
+            vec!["--add", "Fire\tfox", "--allowed", "Browser"],
+            vec!["--add", "Firefox", "--allowed", "Brow\nser"],
+            vec!["--remove", "none"],
+            vec!["--remove", "#Firefox"],
+            vec!["--remove", ""],
+        ] {
+            assert!(
+                parse_foreground_app_alias_args(&ss_args(&args)).is_err(),
+                "{args:?} must be a usage error"
+            );
+        }
+        let oversize = "F".repeat(97);
+        assert!(parse_foreground_app_alias_args(&ss_args(&[
+            "--add",
+            &oversize,
+            "--allowed",
+            "Browser",
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn foreground_app_alias_cli_exit_codes_and_file_state() {
+        let dir = seam_dir("alias-cli");
+        let path = dir.join("foreground-app-aliases.txt");
+        let file = path.to_string_lossy().into_owned();
+        // List of an absent file: exit 0, creates nothing.
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&["--list", "--file", &file])),
+            0
+        );
+        assert!(!path.exists());
+        // Dry-run add: exit 0, writes nothing.
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--add",
+                "Firefox",
+                "--allowed",
+                "Browser",
+                "--file",
+                &file,
+            ])),
+            0
+        );
+        assert!(!path.exists(), "dry run must not create the file");
+        // Execute add, list, duplicate refusal (1), remove
+        // dry-run (still there), remove execute, remove again (1).
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--add",
+                "Firefox",
+                "--allowed",
+                "Browser",
+                "--execute",
+                "--file",
+                &file,
+            ])),
+            0
+        );
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&["--list", "--file", &file])),
+            0
+        );
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--add",
+                "Firefox",
+                "--allowed",
+                "Web",
+                "--execute",
+                "--file",
+                &file,
+            ])),
+            1
+        );
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&["--remove", "Firefox", "--file", &file])),
+            0
+        );
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("Firefox\tBrowser"));
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--remove",
+                "Firefox",
+                "--execute",
+                "--file",
+                &file,
+            ])),
+            0
+        );
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--remove",
+                "Firefox",
+                "--execute",
+                "--file",
+                &file,
+            ])),
+            1
+        );
+        // Corrupt file: list/add/remove all exit 1, victim intact.
+        std::fs::write(&path, "not a mapping\n").unwrap();
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&["--list", "--file", &file])),
+            1
+        );
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--add",
+                "Paint",
+                "--allowed",
+                "Drawing",
+                "--execute",
+                "--file",
+                &file,
+            ])),
+            1
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a mapping\n");
+        // Argument errors exit 2 before the file is read:
+        // even against the corrupt file, a bad identity or
+        // flag shape is a usage error, and the file is intact.
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--add",
+                "none",
+                "--allowed",
+                "Browser",
+                "--execute",
+                "--file",
+                &file,
+            ])),
+            2
+        );
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&["--bogus", "--file", &file])),
+            2
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a mapping\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14004,6 +17389,163 @@ mod session_services_cli_tests {
     }
 
     #[test]
+    fn session_services_status_reader_freshness_flags_parse_and_strict() {
+        // Both reader judgements parse beside --status, in
+        // either order; 0 is a canonical max age.
+        for args in [
+            ss_args(&[
+                "--status",
+                "--status-file",
+                "/tmp/status",
+                "--require-stamp",
+                "--max-age-secs",
+                "0",
+            ]),
+            ss_args(&[
+                "--max-age-secs",
+                "90",
+                "--require-stamp",
+                "--status-file",
+                "/tmp/status",
+                "--status",
+            ]),
+        ] {
+            let parsed = parse_session_services_args(&args).expect("reader flags parse");
+            assert!(parsed.status);
+            assert!(parsed.require_stamp);
+            assert!(parsed.max_age_secs.is_some());
+        }
+        let parsed = parse_session_services_args(&ss_args(&[
+            "--status",
+            "--status-file",
+            "/tmp/status",
+            "--max-age-secs",
+            "18446744073709551615",
+        ]))
+        .expect("u64::MAX max age parses");
+        assert_eq!(parsed.max_age_secs, Some(u64::MAX));
+        assert!(!parsed.require_stamp);
+        // Plain reader and loop modes carry no judgement.
+        let parsed =
+            parse_session_services_args(&ss_args(&["--status", "--status-file", "/tmp/status"]))
+                .expect("plain reader parses");
+        assert!(!parsed.require_stamp);
+        assert_eq!(parsed.max_age_secs, None);
+        // Repeated reader flags are usage errors.
+        for (args, flag) in [
+            (
+                ss_args(&[
+                    "--status",
+                    "--status-file",
+                    "/tmp/status",
+                    "--require-stamp",
+                    "--require-stamp",
+                ]),
+                "--require-stamp",
+            ),
+            (
+                ss_args(&[
+                    "--status",
+                    "--status-file",
+                    "/tmp/status",
+                    "--max-age-secs",
+                    "1",
+                    "--max-age-secs",
+                    "2",
+                ]),
+                "--max-age-secs",
+            ),
+        ] {
+            let err = parse_session_services_args(&args)
+                .err()
+                .expect("repeated reader flag is an error");
+            assert_eq!(err, format!("{flag} given more than once"));
+            assert_eq!(session_services_cli(&args), 2, "repeat exits 2");
+        }
+        // --max-age-secs takes canonical u64 decimal only:
+        // no sign, no leading zeros, no junk, no overflow,
+        // and a missing value is a usage error.
+        for value in [
+            "-1",
+            "+1",
+            "01",
+            "00",
+            "1.0",
+            "abc",
+            "",
+            "18446744073709551616",
+        ] {
+            let args = ss_args(&[
+                "--status",
+                "--status-file",
+                "/tmp/status",
+                "--max-age-secs",
+                value,
+            ]);
+            let err = parse_session_services_args(&args)
+                .err()
+                .unwrap_or_else(|| panic!("--max-age-secs {value:?} must be refused"));
+            assert!(
+                err.contains("--max-age-secs") && err.contains("canonical"),
+                "{value:?}: {err}"
+            );
+            assert_eq!(session_services_cli(&args), 2, "invalid max age exits 2");
+        }
+        for args in [
+            ss_args(&["--status", "--status-file", "/tmp/status", "--max-age-secs"]),
+            ss_args(&[
+                "--status",
+                "--status-file",
+                "/tmp/status",
+                "--max-age-secs",
+                "--require-stamp",
+            ]),
+        ] {
+            let err = parse_session_services_args(&args)
+                .err()
+                .expect("value-less --max-age-secs is an error");
+            assert!(err.contains("--max-age-secs needs a value"), "{err}");
+            assert_eq!(session_services_cli(&args), 2, "usage error exits 2");
+        }
+        // Reader-only: either flag without --status (loop
+        // mode, producer mode, or bare) is a usage error,
+        // never silently ignored.
+        for (args, flag) in [
+            (ss_args(&["--require-stamp"]), "--require-stamp"),
+            (
+                ss_args(&["--once", "--status-file", "/tmp/status", "--require-stamp"]),
+                "--require-stamp",
+            ),
+            (
+                ss_args(&[
+                    "--touch-activity",
+                    "--activity-file",
+                    "/tmp/seam",
+                    "--require-stamp",
+                ]),
+                "--require-stamp",
+            ),
+            (ss_args(&["--max-age-secs", "60"]), "--max-age-secs"),
+            (
+                ss_args(&[
+                    "--once",
+                    "--status-file",
+                    "/tmp/status",
+                    "--max-age-secs",
+                    "60",
+                ]),
+                "--max-age-secs",
+            ),
+        ] {
+            let err = parse_session_services_args(&args)
+                .err()
+                .unwrap_or_else(|| panic!("{flag} without --status must be refused"));
+            assert_eq!(err, format!("{flag} requires --status"));
+            assert_eq!(session_services_cli(&args), 2, "reader-only exits 2");
+        }
+    }
+
+    #[test]
     fn session_services_status_reader_missing_file_exits_1() {
         let dir = seam_dir("status-reader");
         let missing = dir.join("no-such-status");
@@ -14021,7 +17563,9 @@ mod session_services_cli_tests {
 
     #[test]
     fn session_services_status_line_format() {
-        use crabby_shell::session_services_status::{SessionServicesState, SessionServicesStatus};
+        use crabby_shell::session_services_status::{
+            SessionServicesState, SessionServicesStatus, StatusFreshness,
+        };
         let status = SessionServicesStatus {
             state: SessionServicesState::Running,
             started_epoch_secs: 1_700_000_000,
@@ -14038,15 +17582,17 @@ mod session_services_cli_tests {
             next_wake_delay_secs: Some(42),
             dry_run: true,
             family_child_configured: false,
+            writer_pid: Some(4242),
         };
         assert_eq!(
-            format_session_services_status(&status),
+            format_session_services_status(&status, &StatusFreshness::Live, 90),
             format!(
                 "session-services status state={} ticks=3 executed=2 \
                  refusals=1 failures=0 family-blocks=4 \
                  family-gate-publishes=5 family-gate-errors=6 \
                  audit-errors=7 status-errors=8 next-wake=42 \
-                 dry-run=1 family-child=0 updated=1700000060",
+                 dry-run=1 family-child=0 updated=1700000060 \
+                 writer-pid=4242 freshness=live age-secs=90",
                 SessionServicesState::Running.as_str()
             )
         );
@@ -14068,16 +17614,87 @@ mod session_services_cli_tests {
             next_wake_delay_secs: None,
             dry_run: false,
             family_child_configured: true,
+            writer_pid: None,
         };
-        let line = format_session_services_status(&status);
+        let line = format_session_services_status(&status, &StatusFreshness::Finished, 3_600);
         assert!(line.contains("next-wake=none"), "{line}");
         assert!(line.contains("dry-run=0 family-child=1"), "{line}");
+        assert!(
+            line.ends_with("writer-pid=none freshness=finished age-secs=3600"),
+            "{line}"
+        );
         assert!(
             line.starts_with(&format!(
                 "session-services status state={} ",
                 SessionServicesState::Finished.as_str()
             )),
             "{line}"
+        );
+        // The clock-judgement verdicts render as their
+        // freshness tokens on the same one-line shape.
+        let line = format_session_services_status(
+            &status,
+            &StatusFreshness::ClockSkew { ahead_secs: 3_600 },
+            -3_600,
+        );
+        assert!(
+            line.ends_with("freshness=clock-skew age-secs=-3600"),
+            "{line}"
+        );
+        let line = format_session_services_status(
+            &status,
+            &StatusFreshness::StaleAge { age_secs: 7_200 },
+            7_200,
+        );
+        assert!(
+            line.ends_with("freshness=stale-age age-secs=7200"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn session_services_status_exit_code_matrix() {
+        use crabby_shell::session_services_status::StatusFreshness;
+        // Writer-gone, clock-skew, and stale-age are loaded-
+        // seam failures under either --require-stamp
+        // setting; live and finished always succeed; legacy
+        // succeeds only without --require-stamp (the v1
+        // sunset switch).
+        for require_stamp in [false, true] {
+            assert_eq!(
+                session_services_status_exit_code(&StatusFreshness::WriterGone, require_stamp),
+                1
+            );
+            assert_eq!(
+                session_services_status_exit_code(
+                    &StatusFreshness::ClockSkew { ahead_secs: 3_600 },
+                    require_stamp
+                ),
+                1
+            );
+            assert_eq!(
+                session_services_status_exit_code(
+                    &StatusFreshness::StaleAge { age_secs: 7_200 },
+                    require_stamp
+                ),
+                1
+            );
+            assert_eq!(
+                session_services_status_exit_code(&StatusFreshness::Live, require_stamp),
+                0
+            );
+            assert_eq!(
+                session_services_status_exit_code(&StatusFreshness::Finished, require_stamp),
+                0
+            );
+        }
+        assert_eq!(
+            session_services_status_exit_code(&StatusFreshness::Legacy, false),
+            0
+        );
+        assert_eq!(
+            session_services_status_exit_code(&StatusFreshness::Legacy, true),
+            1
         );
     }
 }

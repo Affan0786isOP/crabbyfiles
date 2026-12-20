@@ -274,3 +274,200 @@ fn status_freshness_exit_codes() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn status_require_stamp_max_age_clock_skew_and_strict_args() {
+    use crabby_compat::guest_serve_status::{GuestServeStatus, ServeState, ServeStopped};
+
+    let dir = fixture_dir("freshness-flags");
+    let status = dir.join("status.txt");
+    let status_arg = status.to_str().unwrap().to_string();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let write = |snapshot: GuestServeStatus| {
+        std::fs::write(&status, snapshot.render()).unwrap();
+    };
+    // Live state, live writer (pid 1), socket identity
+    // unbound; only the stamp time varies.
+    let stamped_live = |updated_epoch_secs: u64| GuestServeStatus {
+        writer_pid: 1,
+        updated_epoch_secs,
+        ..GuestServeStatus::default()
+    };
+    let legacy = |state: &str, stopped: &str, started: u64, clean: u64| {
+        format!(
+            "crabby-guest-serve-status 1\n\
+             state={state}\n\
+             stopped={stopped}\n\
+             sessions-started={started}\n\
+             sessions-clean={clean}\n\
+             sessions-failed=0\n\
+             messages=0\n\
+             peak-windows=0\n\
+             files-received=0\n\
+             files-sent=0\n\
+             files-aborted=0\n\
+             files-retained-for-resume=0\n\
+             window-control-sent=0\n\
+             window-control-unsent=0\n"
+        )
+    };
+
+    // Legacy v1: accepted without the flag (migration
+    // window, sunset wording printed), refused rc1 with
+    // --require-stamp in a live and a terminal state alike.
+    std::fs::write(&status, legacy("listening", "none", 0, 0)).unwrap();
+    let out = run(&["guest-agent", "status", &status_arg]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(shown.contains("migration window"), "{shown}");
+    assert!(shown.contains("--require-stamp refuses"), "{shown}");
+    let out = run(&["guest-agent", "status", &status_arg, "--require-stamp"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("freshness: legacy"),
+        "{}",
+        stdout(&out)
+    );
+    std::fs::write(&status, legacy("ended", "max-sessions", 1, 1)).unwrap();
+    let out = run(&["guest-agent", "status", &status_arg, "--require-stamp"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    // An unstamped v2 snapshot is legacy too.
+    write(GuestServeStatus::default());
+    let out = run(&["guest-agent", "status", &status_arg, "--require-stamp"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+
+    // Stamped live snapshot passes --require-stamp; the
+    // age is advisory without --max-age-secs.
+    write(stamped_live(now));
+    let out = run(&["guest-agent", "status", &status_arg, "--require-stamp"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(shown.contains("freshness: live"), "{shown}");
+    assert!(shown.contains("age is advisory"), "{shown}");
+    // Both flags, either order.
+    for flags in [
+        vec!["--require-stamp", "--max-age-secs", "3600"],
+        vec!["--max-age-secs", "3600", "--require-stamp"],
+    ] {
+        let mut args = vec!["guest-agent", "status", &status_arg];
+        args.extend(flags);
+        let out = run(&args);
+        assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+        assert!(
+            !stdout(&out).contains("age is advisory"),
+            "{}",
+            stdout(&out)
+        );
+    }
+
+    // --max-age-secs: exceeded live snapshot is stale-age
+    // rc1, within the bound rc0, 0 is a valid bound.
+    write(stamped_live(now - 3600));
+    let out = run(&["guest-agent", "status", &status_arg, "--max-age-secs", "60"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(shown.contains("freshness: stale-age"), "{shown}");
+    assert!(shown.contains("exceeds --max-age-secs 60"), "{shown}");
+    write(stamped_live(now - 10));
+    let out = run(&["guest-agent", "status", &status_arg, "--max-age-secs", "0"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("freshness: stale-age"),
+        "{}",
+        stdout(&out)
+    );
+    // A terminal snapshot is supposed to be old: rc0 even
+    // past --max-age-secs.
+    write(GuestServeStatus {
+        state: ServeState::Ended,
+        stopped: ServeStopped::MaxSessions,
+        sessions_started: 1,
+        sessions_clean: 1,
+        writer_pid: 1,
+        updated_epoch_secs: now - 3600,
+        ..GuestServeStatus::default()
+    });
+    let out = run(&["guest-agent", "status", &status_arg, "--max-age-secs", "60"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    // A stamp far ahead of the reader clock is clock-skew,
+    // not proof of life: live state rc1, terminal rc0.
+    write(stamped_live(now + 100_000));
+    let out = run(&["guest-agent", "status", &status_arg]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(shown.contains("freshness: clock-skew"), "{shown}");
+    assert!(shown.contains("ahead of reader clock by"), "{shown}");
+    assert!(shown.contains("not proof of life"), "{shown}");
+    write(GuestServeStatus {
+        state: ServeState::Ended,
+        stopped: ServeStopped::MaxSessions,
+        sessions_started: 1,
+        sessions_clean: 1,
+        writer_pid: 1,
+        updated_epoch_secs: now + 100_000,
+        ..GuestServeStatus::default()
+    });
+    let out = run(&["guest-agent", "status", &status_arg]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("freshness: clock-skew"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Strict rc2: unknown/repeated flags, missing or
+    // non-canonical values, flags before the path.
+    write(stamped_live(now));
+    for args in [
+        vec!["guest-agent", "status", &status_arg, "--bogus"],
+        vec!["guest-agent", "status", &status_arg, "extra"],
+        vec![
+            "guest-agent",
+            "status",
+            &status_arg,
+            "--require-stamp",
+            "--require-stamp",
+        ],
+        vec!["guest-agent", "status", &status_arg, "--max-age-secs"],
+        vec![
+            "guest-agent",
+            "status",
+            &status_arg,
+            "--max-age-secs",
+            "60",
+            "--max-age-secs",
+            "61",
+        ],
+        vec!["guest-agent", "status", "--require-stamp", &status_arg],
+        vec!["guest-agent", "status", &status_arg, "--max-age-secs=60"],
+        vec![
+            "guest-agent",
+            "status",
+            &status_arg,
+            "--max-age-secs",
+            "--require-stamp",
+        ],
+    ] {
+        assert_eq!(code(&run(&args)), 2, "{args:?}");
+    }
+    for bad in [
+        "060",
+        "00",
+        "-1",
+        "+60",
+        "abc",
+        "",
+        "60s",
+        " 60",
+        "18446744073709551616",
+    ] {
+        let args = ["guest-agent", "status", &status_arg, "--max-age-secs", bad];
+        assert_eq!(code(&run(&args)), 2, "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

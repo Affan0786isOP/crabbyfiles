@@ -353,7 +353,13 @@ impl App {
     fn dialog_ready(&self) -> bool {
         match &self.dialog {
             None => false,
-            Some(d) => !d.descriptor.requires_typed_confirmation || d.typed == d.target_id,
+            Some(d) => {
+                if d.kind == ActionKind::ChangeLabel {
+                    !d.typed.trim().is_empty()
+                } else {
+                    !d.descriptor.requires_typed_confirmation || d.typed == d.target_id
+                }
+            }
         }
     }
 
@@ -366,6 +372,9 @@ impl App {
         req.confirmed = true;
         if d.descriptor.requires_typed_confirmation {
             req.typed_confirmation = Some(d.typed.clone());
+        }
+        if d.kind == ActionKind::ChangeLabel {
+            req.new_label = Some(d.typed.clone());
         }
         self.status = match self.mgr.execute(&req) {
             Ok(msg) => msg,
@@ -410,6 +419,8 @@ struct Layout {
     part_rows: Rect,
     volumes: Rect,
     mount_btn: Rect,
+    check_btn: Rect,
+    label_btn: Rect,
     format_btn: Rect,
     delete_btn: Rect,
     footer: Rect,
@@ -486,6 +497,18 @@ fn layout(w: f32, h: f32) -> Layout {
         138.0,
         38.0,
     );
+    let label_btn = Rect::new(
+        mount_btn.x() - 12.0 - 118.0,
+        footer.bottom() - 42.0,
+        118.0,
+        38.0,
+    );
+    let check_btn = Rect::new(
+        label_btn.x() - 12.0 - 118.0,
+        footer.bottom() - 42.0,
+        118.0,
+        38.0,
+    );
     Layout {
         theme_btns,
         refresh_btn,
@@ -496,6 +519,8 @@ fn layout(w: f32, h: f32) -> Layout {
         part_rows,
         volumes,
         mount_btn,
+        check_btn,
+        label_btn,
         format_btn,
         delete_btn,
         footer,
@@ -714,8 +739,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         .disks
         .iter()
         .filter(|d| !d.partitions.is_empty())
-        .map(|d| d.unallocated_bytes())
-        .sum();
+        .fold(0u64, |a, d| a.saturating_add(d.unallocated_bytes()));
     text.draw(
         p,
         &format!("{} unallocated on partitioned disks", human_bytes(unalloc)),
@@ -1439,7 +1463,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw(
         p,
-        &text.fit(&app.status, 13.0, l.mount_btn.x() - f.x() - 16.0),
+        &text.fit(&app.status, 13.0, l.check_btn.x() - f.x() - 16.0),
         f.x(),
         f.bottom() - 18.0,
         13.0,
@@ -1479,6 +1503,19 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         14.0,
         t.text,
     );
+    for (btn, label) in [(l.check_btn, "Check..."), (l.label_btn, "Label...")] {
+        p.rounded_rect(
+            btn,
+            10.0,
+            if btn.contains(app.hover) {
+                t.control_hover
+            } else {
+                t.control
+            },
+        );
+        p.border(btn, 10.0, 1.0, t.border);
+        text.draw_center(p, label, btn.center().x, btn.center().y + 5.0, 14.0, t.text);
+    }
     for (btn, label) in [
         (l.format_btn, "Format..."),
         (l.delete_btn, "Delete partition..."),
@@ -1597,11 +1634,15 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         y += 19.0;
     }
 
-    if d.descriptor.requires_typed_confirmation {
+    if d.descriptor.requires_typed_confirmation || d.kind == ActionKind::ChangeLabel {
         y += 10.0;
         text.draw(
             p,
-            &format!("Type {} exactly to enable the button:", d.target_id),
+            &if d.kind == ActionKind::ChangeLabel {
+                "New filesystem label:".to_string()
+            } else {
+                format!("Type {} exactly to enable the button:", d.target_id)
+            },
             x,
             y,
             14.0,
@@ -1613,7 +1654,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             input,
             10.0,
             1.5,
-            if d.typed == d.target_id {
+            if d.typed == d.target_id
+                || (d.kind == ActionKind::ChangeLabel && !d.typed.trim().is_empty())
+            {
                 Color::rgb(0x22, 0xc5, 0x5e)
             } else {
                 Color::rgb(0xdc, 0x26, 0x26).with_alpha(160)
@@ -1647,7 +1690,11 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         }
         for (i, line) in text
             .wrap(
-                "Execution is disabled in this build: confirming is refused and audited, nothing is erased.",
+                if d.kind == ActionKind::ChangeLabel {
+                    "Runs via UDisks2 SetLabel; polkit decides. Label limits are validated before anything runs."
+                } else {
+                    "Execution is disabled in this build: confirming is refused and audited, nothing is erased."
+                },
                 12.5,
                 r.width() - 56.0,
                 2,
@@ -1741,6 +1788,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         } else {
             ActionKind::Mount
         });
+        return;
+    }
+    if l.check_btn.contains(pt) {
+        app.request_action(ActionKind::CheckFilesystem);
+        return;
+    }
+    if l.label_btn.contains(pt) {
+        app.request_action(ActionKind::ChangeLabel);
         return;
     }
     if l.format_btn.contains(pt) {
@@ -1940,7 +1995,7 @@ fn print_once(snap: &DiskSnapshot) {
     );
     println!(
         "\nSafety: format/create/delete/resize are disabled and never execute; \
-         mount/unmount go through udisksctl and refuse system mounts."
+         mount/unmount/check/label go through udisks2 (polkit decides) and refuse system mounts where relevant."
     );
 }
 
@@ -2000,12 +2055,22 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
-    std::fs::write(path, png).expect("write screenshot png");
+    if let Err(e) = write_render_png(path, &png) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
     println!("rendered {path} ({w}x{h})");
 }
 
 fn main() {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let argv = match utf8_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-diskmgr: {e}");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-diskmgr: {e}");
@@ -2155,9 +2220,13 @@ fn main() {
             }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
             Some(Event::Text(s)) => {
                 if let Some(d) = &mut app.dialog {
-                    if d.descriptor.requires_typed_confirmation {
+                    if d.descriptor.requires_typed_confirmation
+                        || d.kind == ActionKind::ChangeLabel
+                    {
                         for c in s.chars().filter(|c| !c.is_control()) {
-                            d.typed.push(c);
+                            if d.typed.chars().count() < 256 {
+                                d.typed.push(c);
+                            }
                         }
                     }
                 } else {

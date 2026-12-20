@@ -33,13 +33,13 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use foundation::crypto::{
     chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, hkdf_sha256, Sha256,
 };
 
-use crate::{BackupError, Result};
+use crate::{create_unique_temp, rename_replace, BackupError, Result};
 
 pub const MAGIC: &[u8; 8] = b"CRABENC1";
 pub const DEFAULT_ITERATIONS: u32 = 600_000;
@@ -241,10 +241,9 @@ pub fn encrypt_file_with(
     let header_bytes = header.encode();
     let mut key = derive_key(password, &salt, iterations);
 
-    let tmp = temp_sibling(dst);
+    let (tmp, mut out) = create_unique_temp(dst_parent(dst), "crabby-enc")?;
     let result = (|| -> Result<u64> {
         let mut input = fs::File::open(src)?;
-        let mut out = fs::File::create(&tmp)?;
         out.write_all(&header_bytes)?;
         let mut counter: u64 = 0;
         let mut total: u64 = 0;
@@ -277,7 +276,7 @@ pub fn encrypt_file_with(
         }
         out.sync_all()?;
         drop(out);
-        fs::rename(&tmp, dst)?;
+        rename_replace(&tmp, dst)?;
         Ok(total)
     })();
     key.fill(0);
@@ -300,10 +299,10 @@ fn read_chunk(input: &mut impl Read, size: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn temp_sibling(dst: &Path) -> PathBuf {
-    let mut s = dst.as_os_str().to_os_string();
-    s.push(format!(".tmp-{}", std::process::id()));
-    PathBuf::from(s)
+fn dst_parent(dst: &Path) -> &Path {
+    dst.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 /// Decrypt `src` to `dst`. Wrong password, tampering, reordering or
@@ -320,9 +319,8 @@ pub fn decrypt_file(src: &Path, dst: &Path, password: &str) -> Result<u64> {
     let header = EncryptedHeader::decode(&header_bytes)?;
     let mut key = derive_key(password, &header.salt, header.iterations);
 
-    let tmp = temp_sibling(dst);
+    let (tmp, mut out) = create_unique_temp(dst_parent(dst), "crabby-enc")?;
     let result = (|| -> Result<u64> {
-        let mut out = fs::File::create(&tmp)?;
         let mut counter: u64 = 0;
         let mut total: u64 = 0;
         loop {
@@ -385,7 +383,7 @@ pub fn decrypt_file(src: &Path, dst: &Path, password: &str) -> Result<u64> {
         }
         out.sync_all()?;
         drop(out);
-        fs::rename(&tmp, dst)?;
+        rename_replace(&tmp, dst)?;
         Ok(total)
     })();
     key.fill(0);
@@ -398,6 +396,7 @@ pub fn decrypt_file(src: &Path, dst: &Path, password: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn dir(name: &str) -> PathBuf {
         let d =

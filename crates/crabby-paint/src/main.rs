@@ -53,10 +53,11 @@
 //! empty, brush/eraser paint beneath text objects and
 //! destructive adjustments do not affect them (an adjustment
 //! layer above text does adjust its glyphs in the composite;
-//! merge-down bakes text into pixels), blur/sharpen/emboss
-//! and histogram auto-levels are destructive-only
-//! (edge-detect/pixelate are agent/library-only for now), and an adjustment layer's blend mode is
-//! ignored (opacity/mask gate the effect), PNG/BMP
+//! merge-down bakes text into pixels), every Adjust kind
+//! (incl. blur/sharpen/emboss/edge/pixelate and histogram
+//! auto-levels, recomputed over the composite beneath)
+//! works as a non-destructive adjustment layer whose blend
+//! mode, opacity and mask gate the effect, PNG/BMP
 //! export flattens layers via the shared suite-ui encoder,
 //! mouse pressure is 1.0 (no stylus pressure from platform).
 //! Zoomed canvas pans with Space+drag, middle-drag, the
@@ -2584,7 +2585,7 @@ impl App {
             "adjust-as-layer" => {
                 self.adjust_as_layer = !self.adjust_as_layer;
                 self.status = if self.adjust_as_layer {
-                    "Adjust as layer: Invert/Gray/Sepia/Bright/Contrast/Saturate/Hue/Poster/Thresh add a non-destructive adjustment layer (or retune the active one). Blur/Sharpen/Emboss/AutoLv are destructive-only."
+                    "Adjust as layer: every Adjust button adds a non-destructive adjustment layer (or retunes the active one); blend mode, opacity and mask gate the effect."
                         .into()
                 } else {
                     "Adjust destructive: buttons rewrite the active layer's pixels (undoable)."
@@ -2597,9 +2598,11 @@ impl App {
             "gray" => self.adjust_or_layer(Adjustment::Grayscale, "Converted to grayscale", |c| {
                 c.grayscale()
             }),
-            "blur" => self.neighbourhood_filter("Blur", |c| c.blur()),
+            "blur" => self.adjust_or_layer(Adjustment::Blur, "Blur applied", |c| c.blur()),
             "sepia" => self.adjust_or_layer(Adjustment::Sepia, "Sepia applied", |c| c.sepia()),
-            "sharpen" => self.neighbourhood_filter("Sharpen", |c| c.sharpen()),
+            "sharpen" => {
+                self.adjust_or_layer(Adjustment::Sharpen, "Sharpen applied", |c| c.sharpen())
+            }
             "bright" => self.adjust_or_layer(
                 Adjustment::BrightnessContrast {
                     brightness: 0.08,
@@ -2640,7 +2643,15 @@ impl App {
                 "Thresholded at luma 128",
                 |c| c.threshold(128),
             ),
-            "emboss" => self.neighbourhood_filter("Emboss", |c| c.emboss()),
+            "emboss" => self.adjust_or_layer(Adjustment::Emboss, "Emboss applied", |c| c.emboss()),
+            "edge" => self.adjust_or_layer(Adjustment::EdgeDetect, "Edge detect applied", |c| {
+                c.edge_detect()
+            }),
+            "pixelate" => {
+                self.adjust_or_layer(Adjustment::Pixelate { block: 8 }, "Pixelate applied", |c| {
+                    c.pixelate(8)
+                })
+            }
             "auto-levels" => self.auto_levels(),
             "swap-colors" => {
                 std::mem::swap(&mut self.color, &mut self.color2);
@@ -2822,29 +2833,21 @@ impl App {
         }
     }
 
-    /// Blur/sharpen/emboss are neighbourhood filters, not per-pixel
-    /// adjustments, so they have no adjustment-layer form.
-    fn neighbourhood_filter(&mut self, name: &str, f: impl FnOnce(&mut Canvas)) {
-        if self.adjust_as_layer {
-            self.status = format!(
-                "{name} is destructive-only (no adjustment-layer form). Turn As layer off to apply it to the active layer."
-            );
-            return;
-        }
-        self.filter(&format!("{name} applied"), f);
-    }
-
-    /// Auto levels reads the active layer's whole histogram,
-    /// so it is destructive-only (no adjustment-layer form:
-    /// the stretch depends on the pixels beneath, which an
-    /// adjustment layer must not bake in). A flat, empty or
-    /// already-full-range layer is reported honestly and
-    /// pushes no undo step.
+    /// Auto levels: destructive mode reads the active layer's
+    /// histogram and honestly declines a flat, empty or
+    /// already-full-range layer (no undo step). As-layer mode
+    /// adds/retunes an Auto Levels adjustment layer whose
+    /// stretch is recomputed over the composite beneath at
+    /// every flatten, so nothing is baked in.
     fn auto_levels(&mut self) {
         if self.adjust_as_layer {
-            self.status =
-                "Auto levels is destructive-only (it reads the layer histogram). Turn As layer off to apply it to the active layer."
-                    .into();
+            self.adjust_or_layer(
+                Adjustment::AutoLevels { clip_fraction: 0.0 },
+                "Auto levels applied",
+                |c| {
+                    let _ = c.auto_levels(0.0);
+                },
+            );
             return;
         }
         if self.doc.active_layer().is_adjustment() {
@@ -2956,11 +2959,7 @@ impl App {
                 }
             }
             "blend" => {
-                if self.doc.active_layer().is_adjustment() {
-                    self.status =
-                        "Blend mode is ignored on adjustment layers; opacity and mask gate the effect."
-                            .into();
-                } else if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
+                if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
                     let snapshot = self.doc.clone();
                     self.dirty = true;
                     self.history.push(&snapshot);
@@ -6316,12 +6315,9 @@ fn draw_palette(
         .clamp(26.0, 28.0);
     let third = (w - 32.0 - 16.0) / 3.0;
     // Blend-mode names come from the document crate and
-    // stay English for now; the no-blend state is chrome.
-    let blend_label = if app.doc.active_layer().is_adjustment() {
-        crabby_paint::strings::tr(&app.lang, "no_blend")
-    } else {
-        app.doc.active_layer().blend.label()
-    };
+    // stay English for now. Adjustment layers blend too:
+    // the adjusted composite blends with the backdrop.
+    let blend_label = app.doc.active_layer().blend.label();
     let opacity_label = crabby_paint::strings::tr(&app.lang, "opacity");
     for (i, (label, id)) in [
         (
@@ -6441,7 +6437,7 @@ fn draw_palette(
 
     // Adjustments (active layer, or adjustment layers with
     // the As layer toggle) + whole-document transforms.
-    if cy + 128.0 < y + h {
+    if cy + 155.0 < y + h {
         chrome::heading(
             text,
             p,
@@ -6497,7 +6493,7 @@ fn draw_palette(
         );
         cy += 24.0;
         // Sepia is the same word in all four locales.
-        let actions: [(&str, &str); 16] = [
+        let actions: [(&str, &str); 18] = [
             (tr("invert"), "invert"),
             (tr("gray"), "gray"),
             ("Sepia", "sepia"),
@@ -6514,6 +6510,8 @@ fn draw_palette(
             (tr("threshold"), "threshold"),
             (tr("auto_levels"), "auto-levels"),
             (tr("emboss"), "emboss"),
+            (tr("edge"), "edge"),
+            (tr("pixelate"), "pixelate"),
         ];
         for (i, (label, id)) in actions.iter().enumerate() {
             let col = i % 4;
@@ -7201,9 +7199,9 @@ omitted from the picker,
 brush/eraser paint beneath text objects and destructive
 adjustments do not affect them (merge-down bakes text into
 pixels). Adjust panel As layer adds non-destructive
-adjustment layers over everything beneath (opacity/mask
-gate them; blend mode ignored; blur/sharpen stay
-destructive-only),
+adjustment layers over everything beneath (blend mode,
+opacity and mask gate them; blur/sharpen/emboss/edge/
+pixelate/auto-levels included),
 PNG/BMP export flattens layers (text included), mouse
 pressure is 1.0.
 ";
@@ -9050,10 +9048,12 @@ mod gui_wiring_tests {
         assert_eq!(app.doc.layers.len(), layers_before + 1);
         assert_eq!(app.doc.active_layer().name, "Sepia adjustment");
         assert!(app.status.contains("retuned"), "{}", app.status);
-        // Blur has no adjustment form and says so.
+        // Blur retunes in place as a neighbourhood adjustment.
         app.activate("blur");
-        assert!(app.status.contains("destructive-only"), "{}", app.status);
         assert_eq!(app.doc.layers.len(), layers_before + 1);
+        assert_eq!(app.doc.active_layer().name, "Blur adjustment");
+        assert!(app.status.contains("retuned"), "{}", app.status);
+        app.activate("sepia");
         // Destructive mode on an adjustment layer refuses
         // instead of rewriting its placeholder pixels.
         app.activate("adjust-as-layer");
@@ -9335,8 +9335,9 @@ mod gui_wiring_tests {
     #[test]
     fn tone_effects_panel_flow_and_refusals() {
         let mut app = App::new(ThemeKind::Light, true);
-        // Posterize/Threshold honour As layer like the older
-        // adjustments; Emboss/AutoLv refuse in that mode.
+        // Posterize/Threshold/Emboss/AutoLv/Edge/Pixel all
+        // honour As layer (neighbourhood + histogram kinds
+        // included).
         app.activate("adjust-as-layer");
         let layers_before = app.doc.layers.len();
         app.activate("posterize");
@@ -9346,9 +9347,13 @@ mod gui_wiring_tests {
         assert_eq!(app.doc.layers.len(), layers_before + 1);
         assert_eq!(app.doc.active_layer().name, "Threshold adjustment");
         app.activate("emboss");
-        assert!(app.status.contains("destructive-only"), "{}", app.status);
+        assert_eq!(app.doc.active_layer().name, "Emboss adjustment");
         app.activate("auto-levels");
-        assert!(app.status.contains("destructive-only"), "{}", app.status);
+        assert_eq!(app.doc.active_layer().name, "Auto Levels adjustment");
+        app.activate("edge");
+        assert_eq!(app.doc.active_layer().name, "Edge Detect adjustment");
+        app.activate("pixelate");
+        assert_eq!(app.doc.active_layer().name, "Pixelate adjustment");
         assert_eq!(app.doc.layers.len(), layers_before + 1);
         // Destructive mode on a pixel layer: emboss and
         // posterize rewrite pixels, auto-levels reports the

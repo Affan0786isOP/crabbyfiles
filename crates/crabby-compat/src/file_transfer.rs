@@ -329,6 +329,49 @@ fn same_file(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
     true
 }
 
+/// `(dev, ino)` identity of an open file / a non-symlink path,
+/// for proving a path still names the inode this receiver
+/// created before publishing or deleting by that path. A
+/// swapped-in symlink or foreign regular file has a different
+/// identity (or none) and is left exactly as found. Non-Unix
+/// has no stable identity in std, so it reports a sentinel
+/// and callers keep the pre-existing path-based behaviour.
+fn file_identity(file: &File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Some((0, 0))
+    }
+}
+
+fn path_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink())
+            .map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Some((0, 0))
+    }
+}
+
+/// Remove `path` only while it still names `identity`.
+fn remove_if_identity(path: &Path, identity: Option<(u64, u64)>) {
+    if identity.is_some() && path_identity(path) == identity {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Create a new file `O_EXCL` at mode 0600: a planted symlink
 /// or stale file at the name fails instead of being followed.
 fn create_new_0600(path: &Path) -> Result<File, String> {
@@ -390,7 +433,7 @@ fn read_meta(meta_path: &Path) -> Result<RetainedMeta, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc_o_nofollow());
+        options.custom_flags(libc_o_nofollow() | libc_o_nonblock());
     }
     let file = options
         .open(meta_path)
@@ -446,6 +489,65 @@ fn rewrite_meta(meta_path: &Path, meta_tmp_path: &Path, contents: &str) -> Resul
     })
 }
 
+/// The file operations a chunk write needs, abstracted so
+/// the partial-write rollback below is testable with a
+/// failing fake (a real file that writes partially, then
+/// errors, yet still truncates/seeks is not constructible
+/// portably — `/dev/full` fails the truncate too).
+trait RollbackFile: Write + Seek {
+    fn set_len(&mut self, len: u64) -> std::io::Result<()>;
+}
+
+impl RollbackFile for File {
+    fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        File::set_len(self, len)
+    }
+}
+
+/// Write all of `data` at the file's current position
+/// (which the caller keeps at `received`). On any write
+/// failure — including a partial write — roll back to
+/// exactly `received` (truncate stray bytes, seek back) so
+/// the chunk can be retried cleanly. `Err((write_err, None))`
+/// is a clean rollback; `Err((write_err, Some(rollback_err)))`
+/// means the on-disk bytes are unproven and the caller must
+/// poison the receiver.
+fn write_all_rolling_back<F: RollbackFile>(
+    file: &mut F,
+    received: u64,
+    data: &[u8],
+) -> Result<(), (std::io::Error, Option<std::io::Error>)> {
+    let mut written = 0usize;
+    let write_result = loop {
+        if written == data.len() {
+            break Ok(());
+        }
+        match file.write(&data[written..]) {
+            Ok(0) => {
+                break Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "wrote nothing",
+                ))
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => break Err(e),
+        }
+    };
+    match write_result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let rollback = file
+                .set_len(received)
+                .and_then(|()| file.seek(SeekFrom::Start(received)).map(|_| ()));
+            match rollback {
+                Ok(()) => Err((e, None)),
+                Err(rollback_err) => Err((e, Some(rollback_err))),
+            }
+        }
+    }
+}
+
 /// The receiving half of one transfer. See the module docs for
 /// the containment and resume rules; `Drop` removes an
 /// unfinished partial unless [`FileReceiver::suspend`] retained
@@ -466,9 +568,23 @@ pub struct FileReceiver {
     meta_path: PathBuf,
     meta_tmp_path: PathBuf,
     file: Option<File>,
+    /// Identities of the partial/sidecar inodes this receiver
+    /// owns, pinned at creation/resume (sidecar re-pinned on
+    /// every rewrite, which renames a fresh temp over it).
+    /// Publish and cleanup act by path, so both re-prove the
+    /// path still names our inode first.
+    temp_identity: Option<(u64, u64)>,
+    meta_identity: Option<(u64, u64)>,
     finished: bool,
     /// Suspended: retained state survives drop.
     retain: bool,
+    /// A chunk write failed and rolling the partial back to
+    /// `received` also failed, so the bytes on disk no longer
+    /// provably match `received`/the hasher. A poisoned
+    /// receiver refuses write/finish/suspend and cleans its
+    /// retained state up instead of ever publishing or
+    /// resuming from unproven bytes.
+    poisoned: bool,
 }
 
 impl FileReceiver {
@@ -559,9 +675,12 @@ impl FileReceiver {
                 temp_path: temp_path.clone(),
                 meta_path: meta_path.clone(),
                 meta_tmp_path: meta_tmp_path.clone(),
+                temp_identity: file_identity(&file),
+                meta_identity: path_identity(&meta_path),
                 file: Some(file),
                 finished: false,
                 retain: false,
+                poisoned: false,
             }
         };
         match (part_stat, meta_stat) {
@@ -640,7 +759,7 @@ impl FileReceiver {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
-                    options.custom_flags(libc_o_nofollow());
+                    options.custom_flags(libc_o_nofollow() | libc_o_nonblock());
                 }
                 let mut file = options.open(&temp_path).map_err(|e| {
                     format!("cannot open retained partial {}: {e}", temp_path.display())
@@ -705,7 +824,7 @@ impl FileReceiver {
 
     /// Rewrite the sidecar record for this receiver's current
     /// `received` count and active/suspended state.
-    fn rewrite_meta(&self, active: bool) -> Result<(), String> {
+    fn rewrite_meta(&mut self, active: bool) -> Result<(), String> {
         rewrite_meta(
             &self.meta_path,
             &self.meta_tmp_path,
@@ -716,7 +835,11 @@ impl FileReceiver {
                 active,
                 self.received,
             ),
-        )
+        )?;
+        // The rewrite renamed a fresh temp over the sidecar:
+        // re-pin to the inode now at the meta path.
+        self.meta_identity = path_identity(&self.meta_path);
+        Ok(())
     }
 
     /// Retain the partial for a later resume instead of
@@ -727,6 +850,16 @@ impl FileReceiver {
     /// clear as the module docs describe) — suspend never
     /// silently deletes received bytes.
     pub fn suspend(mut self) -> Result<(), String> {
+        if self.poisoned {
+            // Never retain unproven bytes for a later resume.
+            self.retain = false;
+            self.cleanup_temp();
+            return Err(format!(
+                "transfer {} is poisoned by an unrecoverable write failure; \
+                 partial removed instead of suspended",
+                self.transfer_id
+            ));
+        }
         self.retain = true;
         let flushed = match self.file.as_mut() {
             Some(file) => file
@@ -766,6 +899,13 @@ impl FileReceiver {
     /// oversize, and past-the-declared-size chunks are refused
     /// without writing.
     pub fn write_chunk(&mut self, offset: u64, data: &[u8]) -> Result<(), String> {
+        if self.poisoned {
+            return Err(format!(
+                "transfer {} is poisoned by an unrecoverable write failure; \
+                 refusing further chunks",
+                self.transfer_id
+            ));
+        }
         if self.finished {
             return Err(format!("transfer {} already finished", self.transfer_id));
         }
@@ -791,12 +931,27 @@ impl FileReceiver {
                     self.transfer_id, self.size
                 )
             })?;
+        let received = self.received;
         let file = self
             .file
             .as_mut()
             .ok_or_else(|| format!("transfer {} temp file closed", self.transfer_id))?;
-        file.write_all(data)
-            .map_err(|e| format!("cannot write {}: {e}", self.temp_path.display()))?;
+        if let Err((e, rollback_err)) = write_all_rolling_back(file, received, data) {
+            return match rollback_err {
+                None => Err(format!(
+                    "cannot write {}: {e}; rolled back to {received} bytes",
+                    self.temp_path.display()
+                )),
+                Some(rollback_err) => {
+                    self.poisoned = true;
+                    Err(format!(
+                        "cannot write {}: {e}; rollback to {received} bytes \
+                         also failed ({rollback_err}); transfer poisoned",
+                        self.temp_path.display()
+                    ))
+                }
+            };
+        }
         self.hasher.update(data);
         self.received = end;
         Ok(())
@@ -817,6 +972,13 @@ impl FileReceiver {
     }
 
     fn finish_inner(&mut self) -> Result<PathBuf, String> {
+        if self.poisoned {
+            return Err(format!(
+                "transfer {} is poisoned by an unrecoverable write failure; \
+                 refusing to publish, partial removed",
+                self.transfer_id
+            ));
+        }
         if self.received != self.size {
             return Err(format!(
                 "transfer {} incomplete: {} of {} bytes",
@@ -837,7 +999,20 @@ impl FileReceiver {
         file.flush()
             .and_then(|()| file.sync_all())
             .map_err(|e| format!("cannot flush {}: {e}", self.temp_path.display()))?;
+        let temp_identity = file_identity(&file);
         drop(file);
+        // The digest was proven over the open handle; publish
+        // acts by path. If the partial path no longer names
+        // that inode (swapped symlink/foreign file), publishing
+        // would store someone else's bytes under the offered
+        // name — refuse and retain, deleting nothing by path.
+        if temp_identity.is_none() || path_identity(&self.temp_path) != temp_identity {
+            self.retain = true;
+            return Err(format!(
+                "retained partial {} changed before publish; refusing, nothing stored",
+                self.temp_path.display()
+            ));
+        }
         // Publish without overwriting: hard-link fails if the
         // final name appeared since begin(), where rename
         // would silently replace it. Filesystems without hard
@@ -845,7 +1020,21 @@ impl FileReceiver {
         // residual race is documented, not hidden).
         match std::fs::hard_link(&self.temp_path, &self.final_path) {
             Ok(()) => {
-                let _ = std::fs::remove_file(&self.temp_path);
+                // A swap between the identity check and the
+                // link could still have linked a foreign inode:
+                // prove the final name is our partial before
+                // calling it stored. Removing a mismatched
+                // final name unlinks only that name; the
+                // foreign inode's other names are untouched.
+                if path_identity(&self.final_path) != temp_identity {
+                    let _ = std::fs::remove_file(&self.final_path);
+                    self.retain = true;
+                    return Err(format!(
+                        "retained partial {} changed during publish; refusing, nothing stored",
+                        self.temp_path.display()
+                    ));
+                }
+                remove_if_identity(&self.temp_path, temp_identity);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(format!(
@@ -862,6 +1051,14 @@ impl FileReceiver {
                 }
                 std::fs::rename(&self.temp_path, &self.final_path)
                     .map_err(|e| format!("cannot publish {}: {e}", self.final_path.display()))?;
+                if path_identity(&self.final_path) != temp_identity {
+                    let _ = std::fs::remove_file(&self.final_path);
+                    self.retain = true;
+                    return Err(format!(
+                        "retained partial {} changed during publish; refusing, nothing stored",
+                        self.temp_path.display()
+                    ));
+                }
             }
         }
         self.finished = true;
@@ -869,7 +1066,7 @@ impl FileReceiver {
         // failure leaves a lone sidecar that refuses later
         // same-digest begins until an operator clears it; the
         // stored file itself is already published.
-        let _ = std::fs::remove_file(&self.meta_path);
+        remove_if_identity(&self.meta_path, self.meta_identity);
         Ok(self.final_path.clone())
     }
 
@@ -883,8 +1080,10 @@ impl FileReceiver {
     fn cleanup_temp(&mut self) {
         self.file = None;
         if !self.finished && !self.retain {
-            let _ = std::fs::remove_file(&self.temp_path);
-            let _ = std::fs::remove_file(&self.meta_path);
+            // Only the inodes this receiver created: a path
+            // swapped for a foreign file is not ours to delete.
+            remove_if_identity(&self.temp_path, self.temp_identity);
+            remove_if_identity(&self.meta_path, self.meta_identity);
         }
     }
 }
@@ -942,7 +1141,7 @@ impl FileSender {
             use std::os::unix::fs::OpenOptionsExt;
             // O_NOFOLLOW: the symlink check above and the open
             // must agree even if the path is swapped between.
-            options.custom_flags(libc_o_nofollow());
+            options.custom_flags(libc_o_nofollow() | libc_o_nonblock());
         }
         let mut file = options
             .open(path)
@@ -950,7 +1149,7 @@ impl FileSender {
         let opened = file
             .metadata()
             .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-        if !opened.is_file() || opened.len() != size {
+        if !opened.is_file() || opened.len() != size || !same_file(&meta, &opened) {
             return Err(format!(
                 "{} changed between stat and open; refusing to send",
                 path.display()
@@ -1117,6 +1316,23 @@ fn libc_o_nofollow() -> i32 {
     }
 }
 
+/// `O_NONBLOCK` value per platform, ORed with `O_NOFOLLOW` at
+/// every guarded open above: a fifo swapped in after the
+/// pre-open stat must refuse, not block the open forever
+/// before the identity re-check can run. A no-op for the
+/// regular files these opens require.
+#[cfg(unix)]
+fn libc_o_nonblock() -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        0x0004
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1241,6 +1457,150 @@ mod tests {
         let _ = std::fs::remove_dir_all(&inbox);
     }
 
+    #[test]
+    fn partial_write_rolls_back_to_received() {
+        // Fake file: holds the 5-byte prefix, accepts 3 more
+        // bytes, then fails. The rollback must truncate the
+        // stray bytes and seek back to `received`, and a
+        // retry with the failure cleared lands exactly.
+        struct Flaky {
+            buf: Vec<u8>,
+            pos: usize,
+            fail_after: Option<usize>,
+        }
+        impl Write for Flaky {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let allowed = match self.fail_after {
+                    Some(limit) => limit.saturating_sub(self.pos),
+                    None => data.len(),
+                };
+                if allowed == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "simulated ENOSPC",
+                    ));
+                }
+                let n = allowed.min(data.len());
+                if self.pos + n > self.buf.len() {
+                    self.buf.resize(self.pos + n, 0);
+                }
+                self.buf[self.pos..self.pos + n].copy_from_slice(&data[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for Flaky {
+            fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+                self.pos = match from {
+                    SeekFrom::Start(n) => n as usize,
+                    _ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "only Start",
+                        ))
+                    }
+                };
+                Ok(self.pos as u64)
+            }
+        }
+        impl RollbackFile for Flaky {
+            fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+                self.buf.truncate(len as usize);
+                Ok(())
+            }
+        }
+        let mut file = Flaky {
+            buf: b"hello".to_vec(),
+            pos: 5,
+            fail_after: Some(8),
+        };
+        let (err, rollback_err) = write_all_rolling_back(&mut file, 5, b" transfer").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert!(rollback_err.is_none(), "rollback must succeed");
+        assert_eq!(file.buf, b"hello", "partial bytes truncated away");
+        assert_eq!(file.pos, 5, "seeked back to received");
+        file.fail_after = None;
+        write_all_rolling_back(&mut file, 5, b" transfer").unwrap();
+        assert_eq!(file.buf, b"hello transfer");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receiver_poison_refuses_write_finish_and_suspend() {
+        // Poison via /dev/full: writes fail (ENOSPC) and the
+        // rollback truncate fails too, so the receiver is
+        // poisoned; write/finish refuse and finish cleans up.
+        let data = b"hello transfer".to_vec();
+        let inbox = temp_dir("poison-finish");
+        let mut rx = FileReceiver::begin(
+            &inbox,
+            1,
+            "b.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        rx.write_chunk(0, &data[..5]).unwrap();
+        let _real = rx
+            .file
+            .replace(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            )
+            .unwrap();
+        let err = rx.write_chunk(5, &data[5..]).unwrap_err();
+        assert!(err.contains("poisoned"), "{err}");
+        assert!(rx.poisoned);
+        assert_eq!(rx.received(), 5, "received never advances on failure");
+        assert!(rx
+            .write_chunk(5, &data[5..])
+            .unwrap_err()
+            .contains("poisoned"));
+        assert!(rx.finish().unwrap_err().contains("poisoned"));
+        assert_eq!(
+            std::fs::read_dir(&inbox).unwrap().count(),
+            0,
+            "poisoned finish cleans up partial + sidecar"
+        );
+        let _ = std::fs::remove_dir_all(&inbox);
+
+        // Poisoned suspend likewise refuses and cleans up
+        // instead of retaining unproven bytes for resume
+        // (read-only handle: write and truncate both fail).
+        let inbox = temp_dir("poison-suspend");
+        let mut rx = FileReceiver::begin(
+            &inbox,
+            1,
+            "c.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        rx.write_chunk(0, &data[..5]).unwrap();
+        let _real = rx
+            .file
+            .replace(std::fs::File::open(&rx.temp_path).unwrap())
+            .unwrap();
+        assert!(rx
+            .write_chunk(5, &data[5..])
+            .unwrap_err()
+            .contains("poisoned"));
+        assert!(rx.suspend().unwrap_err().contains("poisoned"));
+        assert_eq!(
+            std::fs::read_dir(&inbox).unwrap().count(),
+            0,
+            "poisoned suspend cleans up instead of retaining"
+        );
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
     #[cfg(unix)]
     #[test]
     fn receiver_refuses_symlinked_inbox_and_planted_temp() {
@@ -1261,6 +1621,56 @@ mod tests {
         assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
         assert!(temp.symlink_metadata().unwrap().file_type().is_symlink());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receiver_publish_and_abort_never_act_on_swapped_partial() {
+        let inbox = temp_dir("swap");
+        let victim = inbox.join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        // Finish: partial path swapped for a symlink to the
+        // victim after the bytes were proven over the handle.
+        // Publishing by path would store the victim's inode
+        // under the offered name; it must refuse instead and
+        // leave link and victim exactly as found.
+        let data = b"payload".to_vec();
+        let mut rx = FileReceiver::begin(
+            &inbox,
+            1,
+            "a.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        rx.write_chunk(0, &data).unwrap();
+        let (part, _meta) = retained_paths(&inbox, &sha256(&data));
+        std::fs::remove_file(&part).unwrap();
+        std::os::unix::fs::symlink(&victim, &part).unwrap();
+        assert!(rx.finish().is_err());
+        assert!(!inbox.join("a.bin").exists(), "nothing stored");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(part.symlink_metadata().unwrap().file_type().is_symlink());
+        // Abort: partial path swapped for a foreign regular
+        // file; cleanup deletes only our inode, so the foreign
+        // file survives.
+        let data2 = b"second".to_vec();
+        let rx2 = FileReceiver::begin(
+            &inbox,
+            2,
+            "b.bin",
+            data2.len() as u64,
+            sha256(&data2),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        let (part2, _meta2) = retained_paths(&inbox, &sha256(&data2));
+        std::fs::remove_file(&part2).unwrap();
+        std::fs::write(&part2, b"foreign").unwrap();
+        rx2.abort();
+        assert_eq!(std::fs::read(&part2).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(&inbox);
     }
 
     #[test]

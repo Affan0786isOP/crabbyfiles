@@ -63,12 +63,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use foundation::crypto::Sha256;
 
 use crate::lock::JobLock;
-use crate::{hex, invalid, is_sha256_hex, BackupError, BackupJob, Result, SnapshotManifest};
+use crate::{
+    create_unique_temp, ensure_real_dir, hex, invalid, is_sha256_hex, BackupError, BackupJob,
+    Result, SnapshotManifest,
+};
 
 /// Smallest chunk the boundary search may emit (the final chunk of
 /// a file, and a whole small file, may be smaller; an empty file
@@ -217,8 +219,6 @@ pub struct IngestStats {
     pub reused_bytes: u64,
 }
 
-static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
-
 /// Store one chunk if absent. A present chunk must be a regular
 /// non-symlink file of exactly the chunk length; anything else is
 /// a corrupt store and is reported, never silently overwritten
@@ -241,14 +241,17 @@ fn store_chunk(store: &Path, chunk: &[u8], sha256_hex: &str) -> Result<bool> {
         Err(e) => return Err(e.into()),
     }
     let fanout = path.parent().expect("chunk path has a fanout parent");
-    fs::create_dir_all(fanout)?;
+    if let Some(store_parent) = fanout.parent() {
+        ensure_real_dir(store_parent)?;
+    }
+    ensure_real_dir(fanout)?;
     // Write-then-rename in the same directory: a crash leaves a
     // `.tmp-` file (reported by GC planning, never deleted by it),
-    // never a truncated chunk under its final hash name.
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
-    let temp = fanout.join(format!(".tmp-{sha256_hex}-{}-{seq}", std::process::id()));
+    // never a truncated chunk under its final hash name. The
+    // temp is create_new (see create_unique_temp): a planted
+    // symlink at a guessed name is never followed.
+    let (temp, mut f) = create_unique_temp(fanout, &format!("tmp-{sha256_hex}"))?;
     {
-        let mut f = fs::File::create(&temp)?;
         if chunk.iter().all(|&b| b == 0) {
             // Zero chunk as a hole (see crate docs): same length,
             // same bytes on read, no allocation where the
@@ -405,26 +408,44 @@ fn assemble_inner(
     let mut total = 0u64;
     let mut holes = 0u64;
     for r in refs {
-        let path = chunk_path(store, &r.sha256_hex).map_err(|_| ChunkFault::Corrupt)?;
-        if fs::symlink_metadata(&path)
-            .map(|md| md.file_type().is_symlink() || !md.is_file())
-            .unwrap_or(false)
-        {
+        // A reference over the format maximum is corrupt by
+        // construction, whatever is (or is not) on disk.
+        if r.len as usize > CHUNK_MAX_LEN {
             return Err(ChunkFault::Corrupt);
         }
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
+        let path = chunk_path(store, &r.sha256_hex).map_err(|_| ChunkFault::Corrupt)?;
+        match fs::symlink_metadata(&path) {
+            Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
+                return Err(ChunkFault::Corrupt)
+            }
+            // Size first: a chunk file replaced by a huge
+            // (sparse) file must be refused by metadata, not
+            // read whole into memory before the length check.
+            Ok(md) if md.len() != u64::from(r.len) => return Err(ChunkFault::Corrupt),
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ChunkFault::Missing),
             Err(_) => return Err(ChunkFault::Corrupt),
-        };
+        }
+        let mut bytes = Vec::new();
+        let read = fs::File::open(&path)
+            .and_then(|f| f.take(u64::from(r.len) + 1).read_to_end(&mut bytes));
+        match read {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ChunkFault::Missing),
+            Err(_) => return Err(ChunkFault::Corrupt),
+        }
         if bytes.len() != r.len as usize
             || hex(&foundation::crypto::sha256(&bytes)) != r.sha256_hex.to_ascii_lowercase()
         {
             return Err(ChunkFault::Corrupt);
         }
         file_hasher.update(&bytes);
-        total += bytes.len() as u64;
-        holes += sink(&bytes)?;
+        total = total
+            .checked_add(bytes.len() as u64)
+            .ok_or(ChunkFault::Corrupt)?;
+        holes = holes
+            .checked_add(sink(&bytes)?)
+            .ok_or(ChunkFault::Corrupt)?;
     }
     Ok((total, hex(&file_hasher.finalize()), holes))
 }
@@ -675,7 +696,7 @@ pub fn execute_gc(job: &BackupJob, plan: &GcPlan) -> Result<GcReport> {
 mod tests {
     use super::*;
     use crate::{run_backup, verify_snapshot};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -1009,6 +1030,37 @@ mod tests {
         let mut sink = fs::File::create(tmp.path().join("nope.img")).unwrap();
         assert_eq!(
             assemble_chunks_sparse(&store, &refs, &mut sink),
+            Err(ChunkFault::Corrupt)
+        );
+    }
+
+    #[test]
+    fn oversized_chunk_file_is_corrupt_without_reading_it_whole() {
+        let tmp = TempDir::new("oversized-chunk");
+        let store = tmp.path().join("chunks");
+        let hash = "ab".repeat(32);
+        let path = chunk_path(&store, &hash).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Sparse 64 MiB file under a 3-byte chunk reference.
+        let f = fs::File::create(&path).unwrap();
+        f.set_len(64 * 1024 * 1024).unwrap();
+        drop(f);
+        let refs = vec![ChunkRef {
+            sha256_hex: hash,
+            len: 3,
+        }];
+        assert_eq!(
+            assemble_chunks(&store, &refs, None),
+            Err(ChunkFault::Corrupt)
+        );
+        // A reference over the format maximum is corrupt even
+        // before touching disk contents.
+        let refs = vec![ChunkRef {
+            sha256_hex: "cd".repeat(32),
+            len: (CHUNK_MAX_LEN + 1) as u32,
+        }];
+        assert_eq!(
+            assemble_chunks(&store, &refs, None),
             Err(ChunkFault::Corrupt)
         );
     }

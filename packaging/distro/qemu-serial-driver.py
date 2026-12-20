@@ -83,7 +83,9 @@ def open_log(path):
     if not os.path.isdir(parent):
         raise ValueError(
             "serial log directory not found: %s" % parent)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK
+    # No O_TRUNC yet: truncating before the hard-link check
+    # would destroy the victim the check exists to protect.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
@@ -94,32 +96,96 @@ def open_log(path):
                 "refusing symlinked serial log: %s" % path)
         raise
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             raise ValueError(
                 "serial log exists and is not a regular file: %s"
                 % path)
+        if st.st_nlink > 1:
+            raise ValueError(
+                "refusing hard-linked serial log: %s" % path)
+        os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
     except BaseException:
         os.close(fd)
         raise
     return os.fdopen(fd, "wb")
 
 
+MAX_PASSPHRASE = 4096
+PASSPHRASE_READ_SECS = 30
+MAX_LOG_BYTES = 16 * 1024 * 1024
+MAX_TIMEOUT_SECS = 7200
+
+
 def read_passphrase(fd):
-    chunks = []
+    """Bounded passphrase read with a deadline.
+
+    At most MAX_PASSPHRASE bytes before the newline, and the
+    whole read must finish within PASSPHRASE_READ_SECS: a
+    trickling or endless fd must not hang the harness. Only the
+    line terminator (LF, optional preceding CR) is removed --
+    leading/trailing spaces are part of the passphrase and are
+    never stripped/mangled.
+    """
+    deadline = time.monotonic() + PASSPHRASE_READ_SECS
+    chunks, total = [], 0
     while True:
-        chunk = os.read(fd, 4096)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SystemExit(
+                "FAIL: passphrase read timed out on fd %d" % fd)
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(
+                "FAIL: passphrase fd %d unusable: %s" % (fd, exc))
+        if not ready:
+            raise SystemExit(
+                "FAIL: passphrase read timed out on fd %d" % fd)
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError as exc:
+            raise SystemExit(
+                "FAIL: passphrase fd %d unreadable: %s" % (fd, exc))
         if not chunk:
             break
         chunks.append(chunk)
+        total += len(chunk)
         if b"\n" in chunk:
             break
-    passphrase = b"".join(chunks).split(b"\n", 1)[0].strip()
-    if not passphrase:
-        raise SystemExit("FAIL: empty passphrase on fd %d" % fd)
+        if total > MAX_PASSPHRASE:
+            raise SystemExit(
+                "FAIL: passphrase over %d bytes on fd %d"
+                % (MAX_PASSPHRASE, fd))
+    passphrase = b"".join(chunks).split(b"\n", 1)[0]
+    if passphrase.endswith(b"\r"):
+        passphrase = passphrase[:-1]
+    if len(passphrase) > MAX_PASSPHRASE:
+        raise SystemExit(
+            "FAIL: passphrase over %d bytes on fd %d"
+            % (MAX_PASSPHRASE, fd))
+    if not passphrase or b"\x00" in passphrase:
+        raise SystemExit("FAIL: empty/invalid passphrase on fd %d" % fd)
     return passphrase
 
 
 def main(argv=None):
+    # Duplicate/conflicting flag refusal (rc2): argparse would
+    # silently take the last value, so a doubled --log/--expect
+    # could redirect the log or change the assertion unnoticed.
+    raw = list(sys.argv[1:] if argv is None else argv)
+    seen = {}
+    for arg in raw:
+        if arg == "--":
+            break
+        name = arg.split("=", 1)[0]
+        if name.startswith("--"):
+            if name in seen:
+                print("FAIL: duplicate flag %s" % name,
+                      file=sys.stderr)
+                return 2
+            seen[name] = True
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--log", required=True)
     parser.add_argument("--timeout", type=float, default=420)
@@ -137,15 +203,26 @@ def main(argv=None):
         command = command[1:]
     if not command:
         parser.error("no command after --")
+    if args.fail_closed and args.expect:
+        parser.error("--fail-closed conflicts with --expect")
     if args.fail_closed and not args.expect_absent:
         parser.error("--fail-closed needs --expect-absent")
     if not args.fail_closed and not args.expect:
         parser.error("--expect is required unless --fail-closed")
     if not (args.timeout > 0) or args.timeout != args.timeout \
-            or args.timeout in (float("inf"), float("-inf")):
-        parser.error("--timeout must be a positive finite number")
+            or args.timeout in (float("inf"), float("-inf")) \
+            or args.timeout > MAX_TIMEOUT_SECS:
+        parser.error("--timeout must be positive, finite and "
+                     "<= %d seconds" % MAX_TIMEOUT_SECS)
     if not 1 <= args.max_prompts <= 64:
         parser.error("--max-prompts must be between 1 and 64")
+    for marker in (args.expect, args.expect_absent):
+        if marker and (len(marker) > 256
+                       or any(ord(c) < 0x20 or ord(c) == 0x7f
+                              for c in marker)):
+            parser.error("markers must be <=256 chars, no controls")
+    if args.expect and args.expect == args.expect_absent:
+        parser.error("--expect and --expect-absent must differ")
     if not 3 <= args.passphrase_fd <= 1024:
         parser.error("--passphrase-fd must be an inherited fd "
                      "between 3 and 1024 (never stdin/stdout/stderr)")
@@ -174,6 +251,26 @@ def main(argv=None):
     # stay unlogged until more output (or EOF) disambiguates them.
     holdback = b""
     timed_out = False
+    log_bytes = 0
+    log_capped = False
+
+    def write_log(data):
+        # Guest output is untrusted volume: cap the serial log
+        # so a spewing guest cannot fill the host disk. Marker
+        # detection continues past the cap.
+        nonlocal log_bytes, log_capped
+        if not data or log_capped:
+            return
+        if log_bytes + len(data) > MAX_LOG_BYTES:
+            keep = MAX_LOG_BYTES - log_bytes
+            if keep > 0:
+                log.write(data[:keep])
+            log.write(b"\n[serial log capped at %d bytes]\n"
+                      % MAX_LOG_BYTES)
+            log_capped = True
+        else:
+            log.write(data)
+            log_bytes += len(data)
 
     def redact(data):
         return data.replace(passphrase, b"[redacted]")
@@ -215,7 +312,7 @@ def main(argv=None):
                 if not chunk:
                     break
                 ready, holdback = releasable(holdback + chunk)
-                log.write(redact(ready))
+                write_log(redact(ready))
                 log.flush()
                 probe = window + chunk
                 if args.expect and args.expect.encode() in probe:
@@ -227,19 +324,29 @@ def main(argv=None):
                 tail += chunk
                 # Answer at most one prompt per chunk; the prompt
                 # is the final, unterminated line of the output.
-                last_line = tail.rsplit(b"\n", 1)[-1]
-                if (prompts_answered < args.max_prompts
-                        and PROMPT_RE.search(
-                            last_line.decode("utf-8", "replace"))):
+                # Answer every complete prompt line in this
+                # chunk (a guest may re-prompt within one read),
+                # plus a final unterminated prompt line.
+                answered_now = False
+                while prompts_answered < args.max_prompts:
+                    lines = tail.split(b"\n")
+                    hit = None
+                    for idx, ln in enumerate(lines):
+                        if PROMPT_RE.search(ln.decode("utf-8", "replace")):
+                            hit = idx
+                            break
+                    if hit is None:
+                        break
                     try:
                         proc.stdin.write(passphrase + b"\n")
                         proc.stdin.flush()
                     except OSError:
-                        # Guest exited at the prompt; the marker
-                        # checks below report the failure.
                         break
                     prompts_answered += 1
-                    tail = b""
+                    answered_now = True
+                    tail = b"\n".join(lines[hit + 1:])
+                if answered_now:
+                    pass
                 elif b"\n" in tail:
                     tail = tail.rsplit(b"\n", 1)[-1]
                 # Bound the unterminated-line buffer: a guest
@@ -250,7 +357,7 @@ def main(argv=None):
                     tail = tail[-4096:]
         finally:
             if holdback:
-                log.write(redact(holdback))
+                write_log(redact(holdback))
                 log.flush()
             if proc.poll() is None:
                 proc.terminate()

@@ -2,7 +2,11 @@
 //!
 //! `settings_applet_consumers::family_decision` takes a
 //! backend-supplied `used_mins`; this module is that backend
-//! half. It persists one total per child per calendar date in
+//! half. `family_launch_decision_now` is the app-identity
+//! counterpart: it threads the exact app being launched into
+//! `family_launch_decision`, so a non-empty allowed-apps list
+//! is actually consulted (and corrupt family state stays
+//! distinguishable from bedtime). It persists one total per child per calendar date in
 //! `<settings dir>/applets/family-usage.txt` (beside the applet
 //! state files, guarded the same way: bounded regular-file
 //! read, symlinked parent/target refusal, atomic 0600 write)
@@ -51,7 +55,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::settings_applet_backends::{read_bounded_regular, write_atomic_0600, BackendRoots};
-use crate::settings_applet_consumers::{family_decision, FamilyDecision};
+use crate::settings_applet_consumers::{
+    family_decision, family_launch_decision, FamilyDecision, FamilyLaunchDecision,
+};
 use crate::settings_family;
 
 /// Days of history kept, counting the recorded date itself:
@@ -333,6 +339,49 @@ pub fn family_decision_now(
     family_decision(roots, child, hour, used, category)
 }
 
+/// `family_launch_decision` fed with the tracked usage for
+/// `date`, threading the exact `app` identity being launched
+/// so the profile's allowed-apps list is consulted: a
+/// non-empty list refuses any app not on it
+/// ([`FamilyLaunchDecision::AppNotAllowed`]), an empty list
+/// is documented unrestricted, and corrupt family state
+/// fails closed as [`FamilyLaunchDecision::CorruptState`].
+/// Corrupt usage accounting fails closed exactly as in
+/// [`family_decision_now`] (decided as `u32::MAX` used).
+pub fn family_launch_decision_now(
+    roots: &BackendRoots,
+    child: &str,
+    hour: u8,
+    date: &str,
+    category: Option<&str>,
+    app: &str,
+) -> FamilyLaunchDecision {
+    let used = used_minutes(roots, child, date).unwrap_or(u32::MAX);
+    family_launch_decision(roots, child, hour, used, category, app)
+}
+
+/// Lossy mapping of a launch decision onto the legacy
+/// [`FamilyDecision`] enum, mirroring
+/// `settings_applet_consumers::family_decision`: corrupt
+/// state reads as `Bedtime` (blocked) and an app refusal as
+/// `CategoryBlocked(app)`. For surfaces that still speak the
+/// legacy enum only; the launch decision is authoritative
+/// wherever it is available.
+pub fn legacy_decision(decision: &FamilyLaunchDecision) -> FamilyDecision {
+    match decision {
+        FamilyLaunchDecision::NoProfile => FamilyDecision::NoProfile,
+        FamilyLaunchDecision::Allowed { remaining_mins } => FamilyDecision::Allowed {
+            remaining_mins: *remaining_mins,
+        },
+        FamilyLaunchDecision::Bedtime | FamilyLaunchDecision::CorruptState(_) => {
+            FamilyDecision::Bedtime
+        }
+        FamilyLaunchDecision::ScreenTimeExhausted => FamilyDecision::ScreenTimeExhausted,
+        FamilyLaunchDecision::CategoryBlocked(cat) => FamilyDecision::CategoryBlocked(cat.clone()),
+        FamilyLaunchDecision::AppNotAllowed(app) => FamilyDecision::CategoryBlocked(app.clone()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,6 +622,70 @@ mod tests {
             FamilyDecision::Allowed {
                 remaining_mins: Some(60)
             }
+        );
+    }
+
+    #[test]
+    fn launch_decision_now_threads_app_identity_and_fails_closed() {
+        let r = roots("launch-decision");
+        // Kid with an exact-match allowlist: Paint only.
+        let mut s = settings_family::FamilySettings::default();
+        let mut kid =
+            settings_family::ChildProfile::new("Kid", settings_family::AgeBand::Under13).unwrap();
+        kid.screen_time_daily_limit_mins = Some(60);
+        kid.allowed_apps = vec!["Paint".into()];
+        s.add_child(kid).unwrap();
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&r, "family"),
+            s.to_text(),
+        )
+        .unwrap();
+        // Allowed app passes with tracked remaining time.
+        assert_eq!(
+            family_launch_decision_now(&r, "Kid", 12, "2026-12-18", None, "Paint"),
+            FamilyLaunchDecision::Allowed {
+                remaining_mins: Some(60)
+            }
+        );
+        // Disallowed app refused, exact-match only; the legacy
+        // decision (no identity) cannot see the refusal, which
+        // is exactly the unwired gap this closes.
+        assert_eq!(
+            family_launch_decision_now(&r, "Kid", 12, "2026-12-18", None, "Browser"),
+            FamilyLaunchDecision::AppNotAllowed("Browser".into())
+        );
+        assert_eq!(
+            family_launch_decision_now(&r, "Kid", 12, "2026-12-18", None, "paint"),
+            FamilyLaunchDecision::AppNotAllowed("paint".into())
+        );
+        assert_eq!(
+            family_decision_now(&r, "Kid", 12, "2026-12-18", None),
+            FamilyDecision::Allowed {
+                remaining_mins: Some(60)
+            }
+        );
+        // Corrupt family state fails closed with its own
+        // variant, never NoProfile/unrestricted, for any app.
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&r, "family"),
+            "family.child=garbage\n",
+        )
+        .unwrap();
+        for app in ["Paint", "Browser"] {
+            assert!(matches!(
+                family_launch_decision_now(&r, "Kid", 12, "2026-12-18", None, app),
+                FamilyLaunchDecision::CorruptState(_)
+            ));
+        }
+        // Legacy mapping stays blocked for both new variants.
+        assert_eq!(
+            legacy_decision(&FamilyLaunchDecision::AppNotAllowed("Browser".into())),
+            FamilyDecision::CategoryBlocked("Browser".into())
+        );
+        assert_eq!(
+            legacy_decision(&FamilyLaunchDecision::CorruptState("x".into())),
+            FamilyDecision::Bedtime
         );
     }
 

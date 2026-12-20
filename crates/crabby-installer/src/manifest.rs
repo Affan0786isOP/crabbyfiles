@@ -85,14 +85,17 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// plan that does not mean what the user picked.
 pub fn option_errors(state: &InstallerState) -> Vec<String> {
     let mut e = Vec::new();
-    if state.separate_home && state.mode != PartitionMode::EraseDisk {
+    if state.separate_home
+        && state.mode != PartitionMode::EraseDisk
+        && !(state.mode == PartitionMode::Manual && state.manual_home.is_some())
+    {
         e.push(
-            "separate /home is only honoured in erase-disk mode; \
-             turn it off or change the partition mode"
+            "separate /home is only honoured in erase-disk mode or by choosing a manual home partition; \
+             turn it off, choose one, or change the partition mode"
                 .into(),
         );
     }
-    if state.swap && state.mode == PartitionMode::Manual {
+    if state.swap && state.mode == PartitionMode::Manual && state.manual_swap.is_none() {
         e.push(
             "manual partitioning ignores the swap toggle; \
              choose a swap partition explicitly or turn swap off"
@@ -149,6 +152,85 @@ pub fn build_manifest(state: &InstallerState) -> Result<InstallManifest, Vec<Str
         .selected_disk()
         .expect("disk present when plan builds");
     let profile = LocaleProfile::from_state(state);
+
+    // Seal only what the helper's strict parser would accept:
+    // a manifest the helper is guaranteed to refuse (hostile
+    // device/model/serial spellings, undersized disk) must
+    // fail here, at Summary time, not after approval.
+    let serial = disk.serial.as_deref().unwrap_or_default();
+    let device_ok = disk.device.len() <= 128
+        && disk.device.strip_prefix("/dev/").is_some_and(|base| {
+            !base.is_empty()
+                && !base.starts_with('.')
+                && !base.ends_with('.')
+                && base
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        });
+    if !device_ok {
+        errors.push(format!(
+            "target device {:?} is not a plain /dev node",
+            disk.device
+        ));
+    }
+    if disk.model.is_empty()
+        || disk.model.chars().count() > 128
+        || disk.model.chars().any(|c| c.is_control())
+    {
+        errors.push("disk model is empty, over-long, or contains control characters".into());
+    }
+    if !serial.is_empty()
+        && (serial.len() > 64
+            || !serial.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            || serial.starts_with(' ')
+            || serial.ends_with(' ')
+            || serial.contains("  "))
+    {
+        errors.push("disk serial is not in probe-normalised form".into());
+    }
+    if disk.size_gib < 16 {
+        errors.push(format!(
+            "target disk is {} GiB, below the 16 GiB install floor",
+            disk.size_gib
+        ));
+    }
+    if bundle.partitions.len() > 64 || bundle.files.len() > 512 {
+        errors.push("plan exceeds the helper's partition/file caps".into());
+    }
+    {
+        let mut seen_paths: Vec<&str> = Vec::new();
+        for f in &bundle.files {
+            if seen_paths.contains(&f.path.as_str()) {
+                errors.push(format!("generated file {:?} appears twice", f.path));
+            }
+            seen_paths.push(&f.path);
+            if f.content.is_empty() || f.content.len() > 1_048_576 {
+                errors.push(format!(
+                    "generated file {:?} has an unsealable size ({} bytes)",
+                    f.path,
+                    f.content.len()
+                ));
+            }
+        }
+        for j in &plan.jobs {
+            if j.module.is_empty()
+                || !j
+                    .module
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                || j.title.chars().count() > 128
+                || j.title.chars().any(|c| c.is_control())
+            {
+                errors.push(format!(
+                    "job {:?} is not in the helper's job vocabulary",
+                    j.module
+                ));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
 
     let partitions = bundle
         .partitions
@@ -301,7 +383,13 @@ impl InstallManifest {
     }
 
     pub fn short_digest(&self) -> &str {
-        &self.digest_hex[..self.digest_hex.len().min(12)]
+        // Char-boundary safe: digest_hex is a pub field, a
+        // hostile multibyte value must not panic the slice.
+        let mut end = self.digest_hex.len().min(12);
+        while end > 0 && !self.digest_hex.is_char_boundary(end) {
+            end -= 1;
+        }
+        &self.digest_hex[..end]
     }
 
     pub fn render_json(&self) -> String {
@@ -346,16 +434,38 @@ impl InstallManifest {
 /// SHA-256 of everything before it. Any edit, truncation or
 /// extra line fails.
 pub fn verify_rendered(text: &str) -> bool {
-    let Some(pos) = text.rfind("digest_sha256=") else {
+    // Strict shape, not just a matching hash somewhere: the
+    // digest line is the final line, LF-terminated exactly
+    // once, at a line boundary, lowercase hex, and there is
+    // exactly one such line. Trimming here would let trailing
+    // blank lines/spaces (or a second digest) ride along on a
+    // "verified" rendering the strict parser then rejects —
+    // or worse, a lenient consumer accepts.
+    if !text.ends_with('\n') || text.ends_with("\n\n") || text.contains('\r') {
+        return false;
+    }
+    if text
+        .lines()
+        .filter(|l| l.starts_with("digest_sha256="))
+        .count()
+        != 1
+    {
+        return false;
+    }
+    let Some(pos) = text.rfind("\ndigest_sha256=") else {
         return false;
     };
-    let (body, digest_line) = text.split_at(pos);
-    let claimed = digest_line
-        .trim()
-        .strip_prefix("digest_sha256=")
-        .unwrap_or("");
+    let (body, digest_line) = text.split_at(pos + 1);
+    let Some(claimed) = digest_line
+        .strip_suffix('\n')
+        .and_then(|l| l.strip_prefix("digest_sha256="))
+    else {
+        return false;
+    };
     claimed.len() == 64
-        && claimed.chars().all(|c| c.is_ascii_hexdigit())
+        && claimed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && sha256_hex(body.as_bytes()) == claimed
 }
 
@@ -372,8 +482,7 @@ pub fn rendered_digest(text: &str) -> Option<String> {
     if !verify_rendered(text) {
         return None;
     }
-    let pos = text.rfind("digest_sha256=")?;
-    let claimed = text[pos..].trim().strip_prefix("digest_sha256=")?;
+    let claimed = text.lines().last()?.strip_prefix("digest_sha256=")?;
     Some(claimed.to_string())
 }
 
@@ -411,6 +520,96 @@ pub struct Refusal {
 pub fn evaluate_preflight(manifest: &InstallManifest, facts: &PreflightFacts) -> Vec<Refusal> {
     let mut r = Vec::new();
     let mut push = |code: &'static str, message: String| r.push(Refusal { code, message });
+    // Integrity first: every field is pub, so a manifest
+    // mutated after sealing (different disk, jobs, files)
+    // must not inherit the approved digest. Recompute the
+    // seal over the canonical body and cross-check the
+    // counts the body merely asserts.
+    if manifest.schema != MANIFEST_SCHEMA {
+        push(
+            "manifest-schema",
+            format!(
+                "manifest schema {} is not {MANIFEST_SCHEMA}",
+                manifest.schema
+            ),
+        );
+    }
+    if manifest.digest_hex.len() != 64
+        || !manifest
+            .digest_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || sha256_hex(manifest.canonical_body().as_bytes()) != manifest.digest_hex
+    {
+        push(
+            "manifest-integrity",
+            "manifest digest does not seal its current contents; the plan changed after sealing"
+                .into(),
+        );
+    }
+    let destructive = manifest
+        .jobs
+        .iter()
+        .filter(|j| j.contains(" destructive=true "))
+        .count();
+    if destructive != manifest.destructive_jobs {
+        push(
+            "manifest-integrity",
+            format!(
+                "manifest asserts destructive_jobs={} but lists {destructive} destructive jobs",
+                manifest.destructive_jobs
+            ),
+        );
+    }
+    for (label, lines) in [
+        ("partition", &manifest.partitions),
+        ("job", &manifest.jobs),
+        ("warning", &manifest.warnings),
+    ] {
+        let mut seen: Vec<&str> = Vec::new();
+        for line in lines {
+            if line.contains(['\n', '\r']) {
+                push(
+                    "manifest-integrity",
+                    format!("{label} line contains a newline; canonical form is ambiguous"),
+                );
+            }
+            if seen.contains(&line.as_str()) {
+                push("manifest-integrity", format!("{label} line appears twice"));
+            }
+            seen.push(line);
+        }
+    }
+    {
+        let mut seen: Vec<&str> = Vec::new();
+        for f in &manifest.files {
+            if seen.contains(&f.path.as_str()) {
+                push(
+                    "manifest-integrity",
+                    format!("generated file {:?} appears twice", f.path),
+                );
+            }
+            seen.push(&f.path);
+            if f.bytes == 0
+                || f.bytes > 1_048_576
+                || f.sha256_hex.len() != 64
+                || !f
+                    .sha256_hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || f.mode.len() != 4
+                || !f.mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
+            {
+                push(
+                    "manifest-integrity",
+                    format!(
+                        "generated file {:?} has an unsealable mode/size/hash",
+                        f.path
+                    ),
+                );
+            }
+        }
+    }
     match &facts.typed_device {
         None => push(
             "typed-confirmation-missing",
@@ -705,5 +904,84 @@ mod tests {
             err.contains("refused") && err.contains("prototype-build"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn verify_rendered_rejects_trailing_and_duplicate_digest_shapes() {
+        let m = build_manifest(&ready()).unwrap();
+        let rendered = m.render_text();
+        assert!(verify_rendered(&rendered));
+        // Trailing blank line / spaces / missing final LF:
+        // a lenient trim once called all of these verified.
+        assert!(!verify_rendered(&format!("{rendered}\n")));
+        assert!(!verify_rendered(&format!("{rendered}  \n")));
+        assert!(!verify_rendered(rendered.trim_end_matches('\n')));
+        assert!(!verify_rendered(&rendered.replace('\n', "\r\n")));
+        // A second digest line resealed into the body.
+        let body = format!("{}digest_sha256={}\n", m.canonical_body(), "0".repeat(64));
+        let resealed = format!("{body}digest_sha256={}\n", sha256_hex(body.as_bytes()));
+        assert!(!verify_rendered(&resealed));
+        assert_eq!(rendered_digest(&resealed), None);
+    }
+
+    #[test]
+    fn mutated_manifest_does_not_inherit_approved_digest() {
+        let mut m = build_manifest(&ready()).unwrap();
+        let facts = PreflightFacts {
+            typed_device: Some(m.disk_device.clone()),
+            approved_digest: Some(m.digest_hex.clone()),
+            target_is_boot_medium: Some(false),
+            target_mounted: false,
+            helper_available: true,
+            qemu_gate_passed: true,
+            hardware_gate_passed: true,
+        };
+        // Swap the target after approval, keep the digest:
+        // preflight must see the seal no longer matches.
+        m.disk_device = "/dev/sdz".into();
+        let mut facts = facts;
+        facts.typed_device = Some("/dev/sdz".into());
+        let codes: Vec<&str> = evaluate_preflight(&m, &facts)
+            .iter()
+            .map(|r| r.code)
+            .collect();
+        assert!(codes.contains(&"manifest-integrity"), "{codes:?}");
+        // Lying about the destructive count likewise.
+        let mut m = build_manifest(&ready()).unwrap();
+        m.destructive_jobs = 0;
+        m.digest_hex = sha256_hex(m.canonical_body().as_bytes());
+        let codes: Vec<&str> = evaluate_preflight(&m, &PreflightFacts::default())
+            .iter()
+            .map(|r| r.code)
+            .collect();
+        assert!(codes.contains(&"manifest-integrity"), "{codes:?}");
+    }
+
+    #[test]
+    fn hostile_disk_identity_refuses_at_build_time() {
+        let mut s = ready();
+        s.disks[0].model = "Evil\nmode=\"alongside\"".into();
+        assert!(build_manifest(&s).is_err());
+        let mut s = ready();
+        s.disks[0].device = "/dev/nvme0n1 --force".into();
+        assert!(build_manifest(&s).is_err());
+        let mut s = ready();
+        s.disks[0].serial = Some("WD  ABC\n123".into());
+        assert!(build_manifest(&s).is_err());
+    }
+
+    #[test]
+    fn short_digest_multibyte_hostile_value_does_not_panic() {
+        let mut s = InstallerState::demo();
+        s.erase_acknowledged = true;
+        let mut m = build_manifest(&s).unwrap();
+        m.digest_hex = "\u{1f600}".repeat(10);
+        // 12 bytes lands inside the 4th emoji; backs off to
+        // the previous boundary (3 emoji = 12 bytes exactly,
+        // so use a 3-byte char to force the backoff).
+        m.digest_hex = "\u{20ac}".repeat(10);
+        assert_eq!(m.short_digest(), "\u{20ac}\u{20ac}\u{20ac}\u{20ac}");
+        m.digest_hex = "a\u{20ac}".repeat(10);
+        assert!(m.short_digest().len() <= 12);
     }
 }

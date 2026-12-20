@@ -19,12 +19,12 @@
 //!   machine (when a lock may be claimed / unlock may be sent).
 //!   No protocol or credential code.
 //! - [`passkey`]: WebAuthn/passkey ceremony options,
-//!   authenticator-data and client-data parsing, credential
-//!   registry with clone detection, and a fail-closed backend
-//!   seam. No CTAP2/platform authenticator and no signature
-//!   verification yet; every ceremony returns
-//!   `BackendUnavailable` and verification returns
-//!   `NotImplemented`, never success.
+//!   authenticator-data and client-data parsing, COSE_Key
+//!   parsing, assertion signature verification (ES256/EdDSA/
+//!   RS256), credential registry with clone detection, and a
+//!   fail-closed backend seam. No CTAP2/platform authenticator
+//!   or attestation-statement verification yet; every ceremony
+//!   returns `BackendUnavailable`, never success.
 //! - `greetd` (default-off `greetd-ipc` feature, no shipped
 //!   binary enables it): greetd IPC framing/codec, the PAM
 //!   conversation state machine and a Unix-socket transport.
@@ -33,7 +33,7 @@
 //!   `docs/LOGIN_LOCK_INTEGRATION.md` for the review gates that
 //!   still stand before a greeter binary may enable it.
 //!
-//! Pure Rust, zero dependencies. All state machines take `now`
+//! Pure Rust; the only dependency is the workspace `foundation` crate (signature verification primitives). All state machines take `now`
 //! (Unix seconds) as a parameter so lockout timing is
 //! deterministic in tests.
 
@@ -52,7 +52,7 @@ pub mod time;
 /// Display-spoofing format characters (bidi overrides/isolates,
 /// zero-width, BOM) never belong in names, credentials or prompts
 /// shown on a login/lock surface.
-pub(crate) fn is_format_spoof(c: char) -> bool {
+pub fn is_format_spoof(c: char) -> bool {
     matches!(c,
         '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
@@ -247,14 +247,18 @@ impl LockoutPolicy {
     /// Lockout duration after `failures` consecutive failures
     /// (0 while within the free allowance).
     pub fn delay_after(&self, failures: u32) -> i64 {
-        if failures <= self.free_attempts {
+        // An absurd free allowance is a hostile/buggy policy
+        // too: clamp it (as base/max are clamped below) so it
+        // cannot disable lockout entirely.
+        let free_attempts = self.free_attempts.min(100);
+        if failures <= free_attempts {
             return 0;
         }
         // A hostile/buggy policy (non-positive or inverted bounds)
         // must fail closed with a real delay, never with zero or a
         // negative "lockout" that lets guessing continue.
         let cap = self.max_secs.clamp(1, 86_400);
-        let n = failures - self.free_attempts - 1;
+        let n = failures - free_attempts - 1;
         let mut delay = self.base_secs.clamp(1, cap);
         for _ in 0..n.min(30) {
             delay = delay.saturating_mul(2);
@@ -386,6 +390,13 @@ impl Authenticator for DemoAuthenticator {
     fn verify(&mut self, ctx: &AuthContext<'_>) -> AuthOutcome {
         if self.reject_all
             || ctx.user_id.trim().is_empty()
+            || ctx
+                .user_id
+                .chars()
+                .any(|c| c.is_control() || is_format_spoof(c))
+            || ctx.session_id.is_some_and(|s| {
+                s.trim().is_empty() || s.chars().any(|c| c.is_control() || is_format_spoof(c))
+            })
             || ctx.entry_len < ctx.kind.min_len()
             || ctx.entry_len > ctx.kind.max_len()
         {
@@ -545,6 +556,35 @@ mod tests {
             NotificationPrivacy::safe_default(),
             NotificationPrivacy::HideBody
         );
+    }
+
+    #[test]
+    fn hostile_free_attempts_and_demo_spoof_ids_fail_closed() {
+        // An absurd free allowance must not disable lockout.
+        let p = LockoutPolicy {
+            free_attempts: u32::MAX,
+            base_secs: 5,
+            max_secs: 300,
+        };
+        assert!(p.delay_after(1_000) > 0);
+        // Demo must not accept spoofing/control identity text.
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        for ctx in [
+            AuthContext {
+                user_id: "evil\u{202e}",
+                session_id: None,
+                kind: CredentialKind::Password,
+                entry_len: 8,
+            },
+            AuthContext {
+                user_id: "user",
+                session_id: Some("sess\u{1b}[2J"),
+                kind: CredentialKind::Password,
+                entry_len: 8,
+            },
+        ] {
+            assert_eq!(demo.verify(&ctx), AuthOutcome::Rejected);
+        }
     }
 
     #[test]

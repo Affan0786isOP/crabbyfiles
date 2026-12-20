@@ -105,11 +105,11 @@ pub const DBUS_INTERFACE: &str = "org.freedesktop.Notifications";
 pub const DBUS_OBJECT_PATH: &str = "/org/freedesktop/Notifications";
 pub const SERVER_NAME: &str = "Crabby Notifications";
 pub const SERVER_VENDOR: &str = "CrabbyFiles";
-pub const SERVER_VERSION: &str = "0.1.3";
+pub const SERVER_VERSION: &str = "0.2.0";
 /// Spec version we target (Desktop Notifications Specification).
 pub const SPEC_VERSION: &str = "1.2";
 
-/// Capabilities `GetCapabilities` will advertise once wired.
+/// Capabilities `GetCapabilities` advertises (wired server).
 /// Deliberately conservative: no `icon-static`, no sound, no
 /// markup beyond plain body text until those are real.
 pub fn dbus_capabilities() -> Vec<&'static str> {
@@ -135,7 +135,7 @@ pub struct DBusNotifyParams {
 }
 
 /// Convert freedesktop Notify parameters into the center model.
-/// Pure and tested; this is the code the future transport calls.
+/// Pure and tested; `dbus_server` calls this for each Notify.
 pub fn dbus_notify_to_new(params: &DBusNotifyParams) -> NewNotification {
     // Every sender-controlled string is bounded before cloning:
     // the model caps stored fields, but conversion must not
@@ -187,6 +187,7 @@ pub fn strip_markup(body: &str) -> String {
     // double-decoded `&amp;lt;` into `<`, resurrecting markup
     // the sender had escaped.
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut in_tag = false;
     let mut chars = body.chars().take(16_384).peekable();
     while let Some(ch) = chars.next() {
@@ -209,24 +210,44 @@ pub fn strip_markup(body: &str) -> String {
                     }
                 }
                 match (terminated, entity.as_str()) {
-                    (true, "amp") => out.push('&'),
-                    (true, "lt") => out.push('<'),
-                    (true, "gt") => out.push('>'),
-                    (true, "quot") => out.push('"'),
-                    (true, "apos") => out.push('\''),
+                    (true, "amp") => {
+                        out.push('&');
+                        out_chars += 1;
+                    }
+                    (true, "lt") => {
+                        out.push('<');
+                        out_chars += 1;
+                    }
+                    (true, "gt") => {
+                        out.push('>');
+                        out_chars += 1;
+                    }
+                    (true, "quot") => {
+                        out.push('"');
+                        out_chars += 1;
+                    }
+                    (true, "apos") => {
+                        out.push('\'');
+                        out_chars += 1;
+                    }
                     _ => {
                         out.push('&');
+                        out_chars += 1 + entity.chars().count();
                         out.push_str(&entity);
                         if terminated {
                             out.push(';');
+                            out_chars += 1;
                         }
                     }
                 }
             }
-            _ if !in_tag => out.push(ch),
+            _ if !in_tag => {
+                out.push(ch);
+                out_chars += 1;
+            }
             _ => {}
         }
-        if out.chars().count() >= 8192 {
+        if out_chars >= 8192 {
             break;
         }
     }
@@ -234,6 +255,14 @@ pub fn strip_markup(body: &str) -> String {
 }
 
 pub fn slugify_app_id(app_name: &str) -> String {
+    // Non-ASCII names would otherwise all collapse to the same
+    // slug (sharing one permission row); suffix a stable hash
+    // of the bounded name when any non-ASCII alphanumeric is
+    // present so distinct apps stay distinct.
+    let has_non_ascii = app_name
+        .chars()
+        .take(512)
+        .any(|c| c.is_alphanumeric() && !c.is_ascii());
     let mut slug = String::new();
     // Bounded scan and output (app ids cap at 128 chars).
     for ch in app_name.trim().chars().take(512) {
@@ -247,7 +276,26 @@ pub fn slugify_app_id(app_name: &str) -> String {
         }
     }
     let slug = slug.trim_matches('-').to_string();
-    if slug.is_empty() {
+    if has_non_ascii {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in app_name
+            .trim()
+            .chars()
+            .take(512)
+            .collect::<String>()
+            .bytes()
+        {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let base = if slug.is_empty() { "app" } else { &slug };
+        let base: String = base.chars().take(110).collect();
+        format!(
+            "{}-{:08x}",
+            base.trim_matches('-'),
+            (hash & 0xffff_ffff) as u32
+        )
+    } else if slug.is_empty() {
         "unknown-app".into()
     } else {
         slug
@@ -256,7 +304,7 @@ pub fn slugify_app_id(app_name: &str) -> String {
 
 /// Parse `DBUS_SESSION_BUS_ADDRESS` (`unix:path=/run/user/1000/bus`
 /// or `unix:abstract=...,guid=...`). Returns the socket path or
-/// abstract name the future transport would connect to.
+/// abstract name for the transport to connect to.
 pub fn parse_session_bus_address(addr: &str) -> Option<String> {
     if addr.len() > 4096 {
         return None;
@@ -266,10 +314,10 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
         if let Some(rest) = part.strip_prefix("unix:") {
             for kv in rest.split(',') {
                 if let Some(v) = kv.strip_prefix("path=") {
-                    return (v.len() <= 1024).then(|| v.to_string());
+                    return (!v.is_empty() && v.len() <= 1024).then(|| v.to_string());
                 }
                 if let Some(v) = kv.strip_prefix("abstract=") {
-                    return (v.len() <= 1024).then(|| format!("@{v}"));
+                    return (!v.is_empty() && v.len() <= 1024).then(|| format!("@{v}"));
                 }
             }
         }
@@ -519,6 +567,15 @@ mod tests {
         assert!(xml.contains("Body &amp; soul"));
         assert!(xml.contains("content=\"Open\""));
         assert!(xml.contains("crabby-notifications:1:open"));
+    }
+
+    #[test]
+    fn depth_non_ascii_app_identity_does_not_collide() {
+        assert_ne!(slugify_app_id("邮件"), slugify_app_id("银行"));
+        assert_ne!(slugify_app_id("Mail 邮件"), slugify_app_id("Mail 银行"));
+        assert_eq!(slugify_app_id("Firefox"), "firefox");
+        assert_eq!(parse_session_bus_address("unix:path="), None);
+        assert_eq!(parse_session_bus_address("unix:abstract="), None);
     }
 
     #[test]

@@ -489,9 +489,11 @@ pub fn parse_asound_cards(text: &str) -> Vec<(u32, String, String)> {
 // ---------- enumeration ----------
 
 fn read_trim(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().trim_matches('\0').trim().to_string())
+    // Bounded + sanitized: sysfs strings are untrusted (USB/DMI
+    // descriptors can carry control/bidi chars and be huge in a
+    // fixture/hostile tree); cap at 64KiB read, 512 chars kept.
+    read_bounded_text(path, 64 * 1024)
+        .map(|s| sanitize_untrusted(s.trim().trim_matches('\0').trim(), 512))
         .filter(|s| !s.is_empty())
 }
 
@@ -499,7 +501,8 @@ fn list_sorted(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .take(8192)
+                .map(|e| sanitize_untrusted(&e.file_name().to_string_lossy(), 256))
                 .collect()
         })
         .unwrap_or_default();
@@ -622,7 +625,7 @@ fn enumerate_bluetooth(sys: &Path, out: &mut Vec<Device>) {
     }
 }
 fn enumerate_cpus(proc_: &Path, out: &mut Vec<Device>) {
-    let Some(text) = std::fs::read_to_string(proc_.join("cpuinfo")).ok() else {
+    let Some(text) = read_bounded_text(&proc_.join("cpuinfo"), 4 * 1024 * 1024) else {
         return;
     };
     let cpus = parse_cpuinfo(&text);
@@ -643,10 +646,11 @@ fn enumerate_cpus(proc_: &Path, out: &mut Vec<Device>) {
         }
         out.push(Device {
             id: format!("cpu:{}", cpu.index),
-            name: cpu.model.clone(),
+            name: sanitize_untrusted(&cpu.model, 256),
             category: Category::Processors,
             status: Status::Working,
-            manufacturer: (!cpu.vendor.is_empty()).then_some(cpu.vendor.clone()),
+            manufacturer: (!cpu.vendor.is_empty())
+                .then(|| sanitize_untrusted(&cpu.vendor, 256)),
             driver: None,
             bus: "cpu".into(),
             location: format!("Processor {}", cpu.index),
@@ -945,17 +949,17 @@ fn enumerate_drm(sys: &Path, out: &mut Vec<Device>) {
 }
 
 fn enumerate_sound(sys: &Path, proc_: &Path, out: &mut Vec<Device>) {
-    if let Ok(text) = std::fs::read_to_string(proc_.join("asound/cards")) {
+    if let Some(text) = read_bounded_text(&proc_.join("asound/cards"), 256 * 1024) {
         let cards = parse_asound_cards(&text);
         if !cards.is_empty() {
             for (idx, name, driver) in cards {
                 out.push(Device {
                     id: format!("sound:card{idx}"),
-                    name,
+                    name: sanitize_untrusted(&name, 256),
                     category: Category::Audio,
                     status: Status::Working,
                     manufacturer: None,
-                    driver: (!driver.is_empty()).then_some(driver),
+                    driver: (!driver.is_empty()).then(|| sanitize_untrusted(&driver, 256)),
                     bus: "sound".into(),
                     location: format!("ALSA card {idx}"),
                     sysfs_path: Some(
@@ -1399,7 +1403,9 @@ struct UndoRecord {
 pub struct DeviceManager {
     devices: Vec<Device>,
     audit: Vec<AuditEntry>,
+    audit_dropped: u64,
     undo_stack: Vec<UndoRecord>,
+    undo_dropped: u64,
     executor: Box<dyn ActionExecutor>,
     seq: u64,
 }
@@ -1409,7 +1415,9 @@ impl DeviceManager {
         Self {
             devices: enumerate_devices(),
             audit: Vec::new(),
+            audit_dropped: 0,
             undo_stack: Vec::new(),
+            undo_dropped: 0,
             executor,
             seq: 0,
         }
@@ -1422,7 +1430,9 @@ impl DeviceManager {
         Self {
             devices,
             audit: Vec::new(),
+            audit_dropped: 0,
             undo_stack: Vec::new(),
+            undo_dropped: 0,
             executor,
             seq: 0,
         }
@@ -1453,6 +1463,22 @@ impl DeviceManager {
     pub fn audit_log(&self) -> &[AuditEntry] {
         &self.audit
     }
+    /// Older audit entries dropped by the retention cap.
+    pub fn audit_dropped(&self) -> u64 {
+        self.audit_dropped
+    }
+    /// Older undo records dropped by the retention cap.
+    pub fn undo_dropped(&self) -> u64 {
+        self.undo_dropped
+    }
+    fn push_undo(&mut self, rec: UndoRecord) {
+        self.undo_stack.push(rec);
+        if self.undo_stack.len() > AUDIT_CAP {
+            let excess = self.undo_stack.len() - AUDIT_CAP;
+            self.undo_stack.drain(..excess);
+            self.undo_dropped += excess as u64;
+        }
+    }
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
@@ -1468,13 +1494,21 @@ impl DeviceManager {
         self.seq += 1;
         self.audit.push(AuditEntry {
             seq: self.seq,
-            actor: actor.to_string(),
+            actor: cap_audit_field(actor),
             permission,
             action,
-            device_id: device.map(|d| d.id.clone()),
-            device_name: device.map(|d| d.name.clone()),
-            result: result.clone().map_err(|e| e.to_string()),
+            device_id: device.map(|d| cap_audit_field(&d.id)),
+            device_name: device.map(|d| cap_audit_field(&d.name)),
+            result: result
+                .clone()
+                .map(|m| cap_audit_field(&m))
+                .map_err(|e| cap_audit_field(&e.to_string())),
         });
+        if self.audit.len() > AUDIT_CAP {
+            let excess = self.audit.len() - AUDIT_CAP;
+            self.audit.drain(..excess);
+            self.audit_dropped += excess as u64;
+        }
     }
 
     /// Authorize + confirm + execute one action. Every attempt —
@@ -1536,17 +1570,17 @@ impl DeviceManager {
         if let Ok(outcome) = &result {
             if outcome.undoable {
                 if let Some(inverse) = action.inverse() {
-                    self.undo_stack.push(UndoRecord {
-                        device_id: device_id.map(str::to_string),
+                    self.push_undo(UndoRecord {
+                        device_id: device_id.map(|s| cap_audit_field(s)),
                         inverse,
-                        description: format!(
+                        description: cap_audit_field(&format!(
                             "undo {} {}",
                             action.label(),
                             device
                                 .as_ref()
                                 .map(|d| d.name.as_str())
                                 .unwrap_or("(global)")
-                        ),
+                        )),
                     });
                 }
             }
@@ -1683,6 +1717,401 @@ pub enum ThemeChoice {
     Glass,
 }
 
+
+// ---------- chunk3 hardening helpers (argv/render/audit/subprocess) ----------
+
+/// Collect argv as UTF-8 strings. `std::env::args()` panics on a
+/// non-UTF8 argument; a usage error is the honest refusal.
+pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
+}
+
+/// Refuse a render destination written through a symlink: the file
+/// itself and every existing parent component must be plain
+/// (macOS canonical /tmp, /var, /etc links exempt).
+pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+/// Write a render PNG through the destination guard; errors, never panics.
+pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
+/// In-memory audit retention cap (oldest dropped, counted).
+pub const AUDIT_CAP: usize = 512;
+/// Per-field audit string cap (chars).
+pub const AUDIT_FIELD_CAP: usize = 512;
+
+/// Strip control/bidi-override chars and cap length for untrusted
+/// strings (device names, audit fields, partition names, ...).
+#[allow(dead_code)]
+pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(max_chars)
+        .collect()
+}
+
+#[allow(dead_code)]
+pub(crate) fn cap_audit_field(text: &str) -> String {
+    sanitize_untrusted(text, AUDIT_FIELD_CAP)
+}
+
+/// Current Unix time in seconds (0 before epoch / on clock failure).
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Age of a snapshot in seconds; `None` when unstamped (0) or future.
+pub fn snapshot_age_secs(captured_at: i64, now: i64) -> Option<i64> {
+    if captured_at <= 0 || now < captured_at {
+        None
+    } else {
+        Some(now - captured_at)
+    }
+}
+
+pub fn snapshot_is_stale(captured_at: i64, now: i64, max_age_secs: i64) -> bool {
+    match snapshot_age_secs(captured_at, now) {
+        Some(age) => age > max_age_secs.max(0),
+        None => true,
+    }
+}
+
+/// Human freshness label, e.g. `captured 5s ago` / `stale (2m old)` /
+/// `capture time unknown`.
+pub fn freshness_label(captured_at: i64, now: i64, max_age_secs: i64) -> String {
+    match snapshot_age_secs(captured_at, now) {
+        None => "capture time unknown".to_string(),
+        Some(age) => {
+            let human = if age < 60 {
+                format!("{age}s")
+            } else if age < 3600 {
+                format!("{}m", age / 60)
+            } else {
+                format!("{}h", age / 3600)
+            };
+            if age > max_age_secs.max(0) {
+                format!("stale ({human} old)")
+            } else {
+                format!("captured {human} ago")
+            }
+        }
+    }
+}
+
+/// Bounded read of a regular file (sysfs/proc/config): opens
+/// nonblocking on unix so a FIFO swap cannot hang us, refuses
+/// non-regular files, retains at most `cap` bytes.
+pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    let mut f = opts.open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.by_ref().take(cap as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+pub fn read_bounded_text(path: &std::path::Path, cap: usize) -> Option<String> {
+    read_bounded_bytes(path, cap).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Output of a bounded subprocess run.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct BoundedOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub status: std::process::ExitStatus,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+#[allow(dead_code)]
+impl BoundedOutput {
+    pub fn success(&self) -> bool {
+        !self.timed_out && self.status.success()
+    }
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+#[allow(dead_code)]
+fn drain_capped<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(kept.len());
+                    if room > 0 {
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    if n > room {
+                        truncated = true;
+                    }
+                    // Keep draining past the cap: a spewing child
+                    // must never block on a full pipe (deadlock /
+                    // false timeout).
+                }
+                Err(_) => break,
+            }
+        }
+        (kept, truncated)
+    })
+}
+
+/// Run a tool with pinned PATH, cleared environment (small allowlist
+/// passthrough for session buses / display / Windows system vars),
+/// stdin closed, stdout+stderr drained on threads with byte caps,
+/// and a deadline kill. Never a shell.
+#[allow(dead_code)]
+pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
+    prog: &str,
+    args: &[S],
+    timeout: std::time::Duration,
+    cap: usize,
+) -> std::io::Result<BoundedOutput> {
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.env("PATH", r"C:\Windows\System32;C:\Windows");
+    #[cfg(not(windows))]
+    cmd.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+    cmd.env("LANG", "C");
+    for key in [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "HOME",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "SystemRoot",
+        "SystemDrive",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    let mut child = cmd.spawn()?;
+    let out_thread = child.stdout.take().map(|p| drain_capped(p, cap));
+    let err_thread = child.stderr.take().map(|p| drain_capped(p, cap));
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    };
+    let (stdout, t1) = out_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    let (stderr, t2) = err_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    Ok(BoundedOutput {
+        stdout,
+        stderr,
+        status,
+        timed_out,
+        truncated: t1 || t2,
+    })
+}
+
+#[cfg(test)]
+mod chunk3_guard_tests {
+    use super::*;
+    #[test]
+    fn non_utf8_arg_refused_not_panicked() {
+        assert!(utf8_args([std::ffi::OsString::from("--help")].into_iter()).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let bad = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            assert!(utf8_args([bad].into_iter()).is_err());
+        }
+    }
+    #[test]
+    fn symlinked_render_destination_and_parent_refused_victim_intact() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-chunk3-render-{}-{}",
+            std::process::id(),
+            module_path!().replace("::", "-")
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::write(base.join("real/victim.png"), b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
+                .unwrap();
+            std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
+            assert!(
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil")
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read(base.join("real/victim.png")).unwrap(),
+                b"keep"
+            );
+        }
+        assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), b"png").is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn freshness_labels() {
+        assert_eq!(freshness_label(0, 100, 30), "capture time unknown");
+        assert_eq!(freshness_label(95, 100, 30), "captured 5s ago");
+        assert!(freshness_label(0 + 10, 1000, 30).starts_with("stale"));
+        assert!(snapshot_is_stale(0, 100, 30));
+        assert!(!snapshot_is_stale(95, 100, 30));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_drains_stderr_spew_and_caps() {
+        // ~200KB to stderr: must not deadlock/false-timeout.
+        let out = run_bounded_cmd(
+            "sh",
+            &[
+                "-c",
+                "i=0; while [ $i -lt 3000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; i=$((i+1)); done; echo done",
+            ],
+            std::time::Duration::from_secs(20),
+            4096,
+        )
+        .unwrap();
+        assert!(!out.timed_out, "stderr spew false-timed-out");
+        assert!(out.success());
+        assert!(out.stderr.len() <= 4096 && out.truncated);
+        assert!(out.stdout_text().contains("done"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_deadline_kills() {
+        let out = run_bounded_cmd(
+            "sleep",
+            &["30"],
+            std::time::Duration::from_millis(200),
+            1024,
+        )
+        .unwrap();
+        assert!(out.timed_out && !out.success());
+    }
+}
+
+
+#[cfg(test)]
+mod chunk3_args_tests {
+    #[test]
+    fn duplicate_and_boolean_value_flags_refused() {
+        for bad in [vec!["--once","--once"], vec!["--once=x"], vec!["--render","a.png","--render=b.png"], vec!["--render","--once"], vec!["--render="], vec!["--help","-h"]] {
+            let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(super::parse_args(v.into_iter()).is_err(), "{bad:?}");
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
@@ -1706,48 +2135,87 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
     }
 }
 
-pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
+pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
+
+    fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
+        match inline {
+            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            None => Ok(()),
+        }
+    }
+    fn take_value<I: Iterator<Item = String>>(
+        inline: Option<String>,
+        it: &mut std::iter::Peekable<I>,
+        name: &str,
+    ) -> Result<String, String> {
+        let v = match inline {
+            Some(v) => v,
+            None => match it.peek() {
+                Some(n) if !n.starts_with("--") => it.next().unwrap(),
+                _ => return Err(format!("{name} needs a value")),
+            },
+        };
+        if v.is_empty() {
+            return Err(format!("{name} needs a non-empty value"));
+        }
+        Ok(v)
+    }
     let mut a = Args::default();
+    let mut seen: Vec<&'static str> = Vec::new();
+    let mut it = it.peekable();
     while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--once" => a.once = true,
-            "--json" => a.json = true,
-            "--problems" => a.problems_only = true,
+        if arg.len() > 8192 {
+            return Err("argument is oversized".into());
+        }
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        // Duplicate flags (any spelling) are refused.
+        let canon: &'static str = match key.as_str() {
+            "--help" | "-h" => "--help",
+            "--once" => "--once",
+            "--json" => "--json",
+            "--problems" => "--problems",
+            "--locale" => "--locale",
+            "--export" => "--export",
+            "--theme" => "--theme",
+            "--render" => "--render",
+            "--search" => "--search",
+            "--category" => "--category",
+            _ => "",
+        };
+        if !canon.is_empty() {
+            if seen.contains(&canon) {
+                return Err(format!("{canon} given more than once"));
+            }
+            seen.push(canon);
+        }
+        match key.as_str() {
+            "--help" | "-h" => { no_value(&inline, "--help")?; a.help = true; }
+            "--once" => { no_value(&inline, "--once")?; a.once = true; }
+            "--json" => { no_value(&inline, "--json")?; a.json = true; }
+            "--problems" => { no_value(&inline, "--problems")?; a.problems_only = true; }
             "--locale" => {
-                let v = it.next().ok_or("--locale needs en|fr|de|es")?;
+                let v = take_value(inline, &mut it, "--locale")?;
                 a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?);
             }
             "--export" => {
-                let v = it.next().ok_or("--export needs csv|text")?;
+                let v = take_value(inline, &mut it, "--export")?;
                 if v != "csv" && v != "text" {
                     return Err(format!("unknown export {v:?}"));
                 }
                 a.export = Some(v);
             }
             "--theme" => {
-                let v = it.next().ok_or("--theme needs light|dark|glass")?;
+                let v = take_value(inline, &mut it, "--theme")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
             }
-            "--render" => a.render = Some(it.next().ok_or("--render needs a .png path")?),
-            "--search" => a.search = it.next().ok_or("--search needs a query")?,
+            "--render" => a.render = Some(take_value(inline, &mut it, "--render")?),
+            "--search" => a.search = take_value(inline, &mut it, "--search")?,
             "--category" => {
-                let v = it.next().ok_or("--category needs a category name")?;
+                let v = take_value(inline, &mut it, "--category")?;
                 a.category = Some(Category::parse(&v).ok_or(format!("unknown category {v:?}"))?);
-            }
-            other if other.starts_with("--theme=") => {
-                let v = &other["--theme=".len()..];
-                a.theme = Some(parse_theme(v).ok_or(format!("unknown theme {v:?}"))?);
-            }
-            other if other.starts_with("--render=") => {
-                a.render = Some(other["--render=".len()..].to_string());
-            }
-            other if other.starts_with("--search=") => {
-                a.search = other["--search=".len()..].to_string();
-            }
-            other if other.starts_with("--category=") => {
-                let v = &other["--category=".len()..];
-                a.category = Some(Category::parse(v).ok_or(format!("unknown category {v:?}"))?);
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
@@ -2247,5 +2715,55 @@ mod tests {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         assert!(devices.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chunk3_audit_tests {
+    use super::*;
+    #[test]
+    fn audit_and_undo_caps_with_dropped_count() {
+        let mut mgr = DeviceManager::with_devices(vec![], Box::new(SystemExecutor));
+        let long = "x".repeat(5000);
+        for _ in 0..(AUDIT_CAP + 7) {
+            mgr.record(&long, Permission::Operator, Action::Rescan, None, &Ok(long.clone()));
+        }
+        assert_eq!(mgr.audit_log().len(), AUDIT_CAP);
+        assert_eq!(mgr.audit_dropped(), 7);
+        assert_eq!(mgr.audit_log()[0].seq, 8);
+        assert!(mgr.audit_log()[0].actor.chars().count() <= AUDIT_FIELD_CAP);
+        for _ in 0..(AUDIT_CAP + 3) {
+            mgr.push_undo(UndoRecord { device_id: None, inverse: Action::Rescan, description: long.clone() });
+        }
+        assert_eq!(mgr.undo_stack.len(), AUDIT_CAP);
+        assert_eq!(mgr.undo_dropped(), 3);
+    }
+}
+
+#[cfg(test)]
+mod chunk3_defect_tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn usb_dmi_strings_sanitized_and_reads_capped() {
+        let root = std::env::temp_dir().join(format!("crabby-devmgr-sanitize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let usb = root.join("sys/bus/usb/devices/1-1");
+        let dmi = root.join("sys/class/dmi/id");
+        std::fs::create_dir_all(&usb).unwrap();
+        std::fs::create_dir_all(&dmi).unwrap();
+        std::fs::create_dir_all(root.join("proc")).unwrap();
+        std::fs::write(usb.join("idVendor"), "1234\n").unwrap();
+        std::fs::write(usb.join("idProduct"), "5678\n").unwrap();
+        std::fs::write(usb.join("product"), format!("Evil\u{1b}[31m\u{202e}Name{}", "x".repeat(5000))).unwrap();
+        std::fs::write(dmi.join("sys_vendor"), "Vend\u{7}or\u{2066}\n").unwrap();
+        std::fs::write(dmi.join("product_name"), "Box\u{202e}evil\n").unwrap();
+        let devices = enumerate_from(&root.join("sys"), &root.join("proc"));
+        let _ = std::fs::remove_dir_all(&root);
+        let u = devices.iter().find(|d| d.id == "usb:1-1").unwrap();
+        assert!(!u.name.chars().any(|c| c.is_control() || c == '\u{202e}'), "{:?}", u.name);
+        assert!(u.name.chars().count() <= 512);
+        let d = devices.iter().find(|d| d.id == "system:dmi").unwrap();
+        assert!(!d.name.chars().any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{2066}')), "{:?}", d.name);
     }
 }

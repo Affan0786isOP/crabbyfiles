@@ -18,6 +18,14 @@ pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_VALUE_LEN: usize = 4096;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_EXPAND_DEPTH: usize = 8;
+/// Hard cap on expanded output bytes. Depth alone does not
+/// bound output: a chain of doubling variables (`A=$B$B`,
+/// `B=$C$C`, ...) expands exponentially within the depth cap.
+pub const MAX_EXPAND_OUTPUT_BYTES: usize = 64 * 1024;
+/// Hard cap on total input bytes processed across the whole
+/// expansion recursion (the work budget). Exhausting either
+/// budget truncates and flags [`Expansion::truncated`].
+pub const MAX_EXPAND_WORK_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
@@ -223,26 +231,60 @@ impl EnvSet {
     /// the cap and is reported as unresolved.
     pub fn expand(&self, value: &str) -> Expansion {
         let mut unresolved = Vec::new();
-        let text = self.expand_inner(value, 0, &mut unresolved);
+        let mut budget = ExpandBudget {
+            output_left: MAX_EXPAND_OUTPUT_BYTES,
+            work_left: MAX_EXPAND_WORK_BYTES,
+            truncated: false,
+        };
+        let text = self.expand_inner(value, 0, &mut unresolved, &mut budget);
         unresolved.sort();
         unresolved.dedup();
-        Expansion { text, unresolved }
+        Expansion {
+            text,
+            unresolved,
+            truncated: budget.truncated,
+        }
     }
 
-    fn expand_inner(&self, value: &str, depth: usize, unresolved: &mut Vec<String>) -> String {
-        let mut out = String::with_capacity(value.len());
+    fn expand_inner(
+        &self,
+        value: &str,
+        depth: usize,
+        unresolved: &mut Vec<String>,
+        budget: &mut ExpandBudget,
+    ) -> String {
+        // Charge this level's input against the work budget;
+        // an over-budget input is processed only up to the
+        // budget (on a char boundary) and flagged truncated.
+        let value = if value.len() > budget.work_left {
+            budget.truncated = true;
+            let mut end = budget.work_left.min(value.len());
+            while end > 0 && !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            budget.work_left = 0;
+            &value[..end]
+        } else {
+            budget.work_left -= value.len();
+            value
+        };
+        let mut out = String::new();
         let bytes = value.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
+            if budget.output_left == 0 {
+                budget.truncated = true;
+                break;
+            }
             if bytes[i] != b'$' {
                 // Copy one UTF-8 char verbatim.
-                let ch_len = utf8_len(bytes[i]);
-                out.push_str(&value[i..i + ch_len]);
+                let ch_len = utf8_len(bytes[i]).min(bytes.len() - i);
+                budget.push(&mut out, &value[i..i + ch_len]);
                 i += ch_len;
                 continue;
             }
             if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
-                out.push('$');
+                budget.push(&mut out, "$");
                 i += 2;
                 continue;
             }
@@ -250,7 +292,7 @@ impl EnvSet {
                 match value[i + 2..].find('}') {
                     Some(end) => (&value[i + 2..i + 2 + end], i + 2 + end + 1),
                     None => {
-                        out.push('$');
+                        budget.push(&mut out, "$");
                         i += 1;
                         continue;
                     }
@@ -264,7 +306,7 @@ impl EnvSet {
                     end += 1;
                 }
                 if end == start {
-                    out.push('$');
+                    budget.push(&mut out, "$");
                     i += 1;
                     continue;
                 }
@@ -276,7 +318,10 @@ impl EnvSet {
                 match self.get(name) {
                     Some(v) => {
                         let v = v.to_string();
-                        out.push_str(&self.expand_inner(&v, depth + 1, unresolved));
+                        let expanded = self.expand_inner(&v, depth + 1, unresolved, budget);
+                        // Already charged to the output budget
+                        // at the leaves that produced it.
+                        out.push_str(&expanded);
                     }
                     None => unresolved.push(name.to_string()),
                 }
@@ -391,6 +436,34 @@ impl EnvSet {
 pub struct Expansion {
     pub text: String,
     pub unresolved: Vec<String>,
+    /// True when the output/work budget cut the expansion
+    /// short; `text` is then a prefix, never silently whole.
+    pub truncated: bool,
+}
+
+/// Shared output/work budget threaded through expansion
+/// recursion so nested expansions cannot each spend the cap.
+struct ExpandBudget {
+    output_left: usize,
+    work_left: usize,
+    truncated: bool,
+}
+
+impl ExpandBudget {
+    fn push(&mut self, out: &mut String, s: &str) {
+        if s.len() <= self.output_left {
+            self.output_left -= s.len();
+            out.push_str(s);
+            return;
+        }
+        self.truncated = true;
+        let mut end = self.output_left.min(s.len());
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&s[..end]);
+        self.output_left = 0;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -442,6 +515,14 @@ pub struct EnvSettings {
     pub show_system: bool,
 }
 
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
 impl Default for EnvSettings {
     fn default() -> Self {
         EnvSettings {
@@ -465,20 +546,48 @@ impl EnvSettings {
         lines.join("\n")
     }
 
-    pub fn from_text(text: &str) -> EnvSettings {
+    /// Counted parse for the backend boundary: oversize text
+    /// is an error (never silently defaults), an invalid
+    /// boolean is skipped-and-counted (never silently false),
+    /// and corrupt variable lines add to the count.
+    pub fn from_text_counted(text: &str) -> Result<(EnvSettings, usize), String> {
+        // Wrapper allowance over the variable-text cap for the
+        // two preference lines.
+        if text.len() > MAX_TEXT_BYTES + 4096 {
+            return Err(format!(
+                "env settings text is {} bytes (max {})",
+                text.len(),
+                MAX_TEXT_BYTES + 4096
+            ));
+        }
         let mut s = EnvSettings::default();
+        let mut skipped = 0usize;
         let mut var_lines = Vec::new();
         for line in text.lines() {
             match line.trim().split_once('=') {
-                Some(("env.expand_preview", v)) => s.expand_preview = v.trim() == "true",
-                Some(("env.show_system", v)) => s.show_system = v.trim() == "true",
+                Some(("env.expand_preview", v)) => match parse_bool(v.trim()) {
+                    Some(b) => s.expand_preview = b,
+                    None => skipped += 1,
+                },
+                Some(("env.show_system", v)) => match parse_bool(v.trim()) {
+                    Some(b) => s.show_system = b,
+                    None => skipped += 1,
+                },
                 _ => var_lines.push(line),
             }
         }
-        if let Ok(parsed) = EnvSet::from_text(&var_lines.join("\n")) {
-            s.set = parsed.set;
-        }
-        s
+        let parsed = EnvSet::from_text(&var_lines.join("\n")).map_err(|e| e.to_string())?;
+        s.set = parsed.set;
+        skipped += parsed.skipped;
+        Ok((s, skipped))
+    }
+
+    /// Lossy convenience parse (defaults on oversize); the
+    /// backend boundary uses [`Self::from_text_counted`].
+    pub fn from_text(text: &str) -> EnvSettings {
+        Self::from_text_counted(text)
+            .map(|(s, _)| s)
+            .unwrap_or_default()
     }
 }
 
@@ -789,5 +898,49 @@ mod rows_tests {
         assert!(rows.iter().any(|r| r.id == "env.expand_preview"));
         assert!(rows.iter().any(|r| r.id == "env.show_system"));
         assert!(!format!("{rows:?}").contains("secret"));
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn counted_parse_garbage_bool_and_oversize() {
+        let (s, skipped) = EnvSettings::from_text_counted(
+            "env.expand_preview=banana\nenv.show_system=false\nuser.OK=1\n",
+        )
+        .unwrap();
+        assert_eq!(skipped, 1);
+        assert!(s.expand_preview, "garbage bool keeps default, not false");
+        assert!(!s.show_system);
+        assert_eq!(s.set.get("OK"), Some("1"));
+        assert!(EnvSettings::from_text_counted(&"x".repeat(MAX_TEXT_BYTES + 4097)).is_err());
+    }
+
+    #[test]
+    fn expansion_output_and_work_capped() {
+        // Doubling chain: depth cap alone allows 2^6 leaves
+        // of a 4 KiB value.
+        let mut s = EnvSet::default();
+        s.set(Scope::User, "L0", &"x".repeat(4096)).unwrap();
+        for i in 1..=6 {
+            s.set(
+                Scope::User,
+                &format!("L{i}"),
+                &format!("$L{} $L{}", i - 1, i - 1),
+            )
+            .unwrap();
+        }
+        let e = s.expand("$L6");
+        assert!(e.text.len() <= MAX_EXPAND_OUTPUT_BYTES, "{}", e.text.len());
+        assert!(e.truncated);
+        // Huge literal input is work-capped and flagged.
+        let e2 = s.expand(&"y".repeat(MAX_EXPAND_WORK_BYTES + 1000));
+        assert!(e2.truncated);
+        assert!(e2.text.len() <= MAX_EXPAND_OUTPUT_BYTES);
+        // Ordinary expansion is not truncated.
+        let e3 = s.expand("hi $L0");
+        assert!(!e3.truncated);
     }
 }

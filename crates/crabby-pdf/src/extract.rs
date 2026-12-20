@@ -218,7 +218,7 @@ impl Default for State {
 }
 
 #[derive(Clone)]
-enum Tok {
+pub(crate) enum Tok {
     Str(Vec<u8>),
     Num(f32),
     Name(String),
@@ -230,70 +230,231 @@ enum Tok {
     Dict(String),
 }
 
-fn tokenize(content: &[u8]) -> Vec<Tok> {
-    let mut toks: Vec<Tok> = Vec::new();
-    let mut i = 0;
-    while i < content.len() {
-        let b = content[i];
-        match b {
-            b'(' => {
-                let (bytes, used) = read_literal(content, i + 1);
-                toks.push(Tok::Str(bytes));
-                i += 1 + used;
+/// Streaming content-stream tokenizer: tokens are produced
+/// one at a time, never materialised as a whole vector. A
+/// 64 MiB stream of `1 1 1 ...` is tens of millions of tokens;
+/// collecting them first amplifies the input many times over
+/// before a single operator runs. Shared with the scan
+/// layer's flat-text extraction so both tokenize identically.
+///
+/// Inline images (`BI` dict `ID` binary `EI`) are consumed
+/// as a unit: the dictionary operands are suppressed and
+/// the binary data is skipped to the `EI` terminator, so
+/// image bytes that happen to spell `(text) Tj` can never
+/// fabricate extracted text (or swallow real text after an
+/// unbalanced parenthesis). Consumers see `BI` then a
+/// synthetic `EI` word, which clears operand state like
+/// any operator.
+pub(crate) struct Tokenizer<'a> {
+    content: &'a [u8],
+    i: usize,
+    in_inline_dict: bool,
+}
+
+impl<'a> Tokenizer<'a> {
+    pub(crate) fn new(content: &'a [u8]) -> Self {
+        Tokenizer {
+            content,
+            i: 0,
+            in_inline_dict: false,
+        }
+    }
+
+    /// Skip inline-image data: `self.i` is just past the
+    /// `ID` operator. One whitespace byte separates `ID`
+    /// from the data; the data ends at whitespace + `EI` +
+    /// a delimiter (or EOF, for a truncated image).
+    fn skip_inline_data(&mut self) {
+        let content = self.content;
+        let is_ws = |b: u8| matches!(b, 0 | 9 | 10 | 12 | 13 | 32);
+        let is_delim = |b: u8| {
+            is_ws(b)
+                || matches!(
+                    b,
+                    b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+                )
+        };
+        let mut pos = self.i;
+        if pos < content.len() && is_ws(content[pos]) {
+            pos += 1;
+            if content[pos - 1] == b'\r' && content.get(pos) == Some(&b'\n') {
+                pos += 1;
             }
-            b'<' if content.get(i + 1) == Some(&b'<') => {
-                let (text, used) = read_balanced_dict(content, i);
-                toks.push(Tok::Dict(text));
-                i += used;
+        }
+        let start = pos;
+        while pos + 1 < content.len() {
+            if &content[pos..pos + 2] == b"EI"
+                && (pos == start || is_ws(content[pos - 1]))
+                && content.get(pos + 2).is_none_or(|&b| is_delim(b))
+            {
+                self.i = pos + 2;
+                return;
             }
-            b'<' if content.get(i + 1) != Some(&b'<') => {
-                let end = content[i..]
-                    .iter()
-                    .position(|&c| c == b'>')
-                    .map(|e| i + e)
-                    .unwrap_or(content.len());
-                toks.push(Tok::Str(decode_hex_bytes(&content[i + 1..end])));
-                i = end + 1;
-            }
-            b'[' => {
-                toks.push(Tok::Open);
-                i += 1;
-            }
-            b']' => {
-                toks.push(Tok::Close);
-                i += 1;
-            }
-            b'%' => {
-                while i < content.len() && content[i] != b'\n' {
-                    i += 1;
+            pos += 1;
+        }
+        self.i = content.len();
+    }
+
+    fn next_raw(&mut self) -> Option<Tok> {
+        let content = self.content;
+        while self.i < content.len() {
+            let i = self.i;
+            match content[i] {
+                b'(' => {
+                    let (bytes, used) = read_literal(content, i + 1);
+                    self.i = i + 1 + used;
+                    return Some(Tok::Str(bytes));
                 }
-            }
-            b if b.is_ascii_whitespace() => i += 1,
-            _ => {
-                let start = i;
-                while i < content.len()
-                    && !content[i].is_ascii_whitespace()
-                    && !matches!(content[i], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'%')
-                {
-                    i += 1;
+                b'<' if content.get(i + 1) == Some(&b'<') => {
+                    let (text, used) = read_balanced_dict(content, i);
+                    self.i = i + used;
+                    return Some(Tok::Dict(text));
                 }
-                if start == i {
-                    i += 1; // stray delimiter; never spin
-                    continue;
+                b'<' => {
+                    let end = content[i..]
+                        .iter()
+                        .position(|&c| c == b'>')
+                        .map(|e| i + e)
+                        .unwrap_or(content.len());
+                    let bytes = decode_hex_bytes(&content[i + 1..end]);
+                    self.i = (end + 1).min(content.len());
+                    return Some(Tok::Str(bytes));
                 }
-                let word = String::from_utf8_lossy(&content[start..i]).into_owned();
-                if let Some(name) = word.strip_prefix('/') {
-                    toks.push(Tok::Name(unescape_name(name)));
-                } else if let Ok(n) = word.parse::<f32>() {
-                    toks.push(Tok::Num(n));
-                } else if !word.is_empty() {
-                    toks.push(Tok::Word(word));
+                b'[' => {
+                    self.i = i + 1;
+                    return Some(Tok::Open);
+                }
+                b']' => {
+                    self.i = i + 1;
+                    return Some(Tok::Close);
+                }
+                b'%' => {
+                    while self.i < content.len() && content[self.i] != b'\n' {
+                        self.i += 1;
+                    }
+                }
+                b if b.is_ascii_whitespace() => self.i = i + 1,
+                _ => {
+                    // '/' and '{'/'}' are PDF delimiters too:
+                    // `12/F1` is a number then a name, and a
+                    // name ends at the next delimiter.
+                    let start = i;
+                    let mut end = if content[i] == b'/' { i + 1 } else { i };
+                    while end < content.len()
+                        && !content[end].is_ascii_whitespace()
+                        && !matches!(
+                            content[end],
+                            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+                        )
+                    {
+                        end += 1;
+                    }
+                    if start == end {
+                        self.i = i + 1; // stray delimiter; never spin
+                        continue;
+                    }
+                    self.i = end;
+                    let word = String::from_utf8_lossy(&content[start..end]).into_owned();
+                    if let Some(name) = word.strip_prefix('/') {
+                        return Some(Tok::Name(unescape_name(name)));
+                    } else if let Some(n) = pdf_number(&word) {
+                        return Some(Tok::Num(n));
+                    } else if !word.is_empty() {
+                        return Some(Tok::Word(word));
+                    }
                 }
             }
         }
+        None
     }
-    toks
 }
+
+/// A PDF number: optional sign, digits with an optional
+/// fractional part (or a bare fraction). Rust's f32 parser
+/// also accepts `NaN`, `inf` and `1e999`, none of which are
+/// PDF numbers; accepting them poisons positions and font
+/// sizes with non-finite values.
+fn pdf_number(word: &str) -> Option<f32> {
+    let body = word.strip_prefix(['+', '-']).unwrap_or(word);
+    let (int, frac) = match body.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (body, None),
+    };
+    if int.is_empty() && frac.is_none_or(|f| f.is_empty()) {
+        return None;
+    }
+    if !int.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(frac) = frac {
+        if !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    word.parse::<f32>().ok().filter(|n| n.is_finite())
+}
+
+impl Iterator for Tokenizer<'_> {
+    type Item = Tok;
+    fn next(&mut self) -> Option<Tok> {
+        loop {
+            let tok = self.next_raw()?;
+            if self.in_inline_dict {
+                match &tok {
+                    Tok::Word(w) if w == "ID" => {
+                        self.in_inline_dict = false;
+                        self.skip_inline_data();
+                        return Some(Tok::Word("EI".to_string()));
+                    }
+                    // Dictionary values are names, numbers,
+                    // strings, arrays, dicts and booleans;
+                    // any other operator means the BI was
+                    // malformed and normal parsing resumes.
+                    Tok::Word(w) if !matches!(w.as_str(), "true" | "false" | "null") => {
+                        self.in_inline_dict = false;
+                        return Some(tok);
+                    }
+                    _ => continue,
+                }
+            }
+            if matches!(&tok, Tok::Word(w) if w == "BI") {
+                self.in_inline_dict = true;
+            }
+            return Some(tok);
+        }
+    }
+}
+
+/// Operand-stack caps shared by both extraction paths. No
+/// operator takes more than a handful of operands, so an
+/// unbounded stack is pure hostile amplification (`/A /A /A
+/// ...` with no operator retains every name). Names keep the
+/// first two (marked-content `/OC /Name`) and the last
+/// (`Tf`/`Do` read the last); numbers keep the last 64
+/// (`cm`/`Tm` read the last six).
+pub(crate) fn push_name_capped(names: &mut Vec<String>, name: String) {
+    if names.len() < 8 {
+        names.push(name);
+    } else if let Some(last) = names.last_mut() {
+        *last = name;
+    }
+}
+
+pub(crate) fn push_num_capped(nums: &mut Vec<f32>, num: f32) {
+    if nums.len() >= 64 {
+        nums.drain(..32);
+    }
+    nums.push(num);
+}
+
+/// Cap on items retained from one `[...]` array operand (a
+/// `TJ` array of millions of fragments is a flood, not text).
+pub(crate) const MAX_ARRAY_ITEMS: usize = 262_144;
+/// Cap on positioned runs retained per extraction: the scan
+/// layer's aggregate text budget would drop them anyway, and
+/// materialising millions of runs first is the allocation
+/// the budget exists to prevent.
+const MAX_RUNS: usize = 1_000_000;
 
 /// Balanced `<< … >>` at `start` as latin-1 text plus bytes
 /// consumed; literal/hex strings inside are skipped as units
@@ -344,7 +505,18 @@ pub(crate) fn read_balanced_dict(content: &[u8], start: usize) -> (String, usize
 /// inert here (no object map); use
 /// [`extract_runs_with_forms`] for page extraction.
 pub fn extract_runs(content: &[u8], fonts: &HashMap<String, ToUnicode>) -> Vec<TextRun> {
-    extract_runs_with_forms(content, fonts, &mut |_, _| None)
+    extract_runs_capped(content, fonts).0
+}
+
+/// [`extract_runs`] plus a truncation flag: `true` when a
+/// cap (decoded-text, run count, TJ array items, form
+/// expansion, state stacks) dropped visible text, so the
+/// runs must not be presented as the complete page text.
+pub fn extract_runs_capped(
+    content: &[u8],
+    fonts: &HashMap<String, ToUnicode>,
+) -> (Vec<TextRun>, bool) {
+    extract_runs_with_forms_capped(content, fonts, &mut |_, _| None)
 }
 
 /// Extract positioned runs from a page content stream,
@@ -359,7 +531,19 @@ pub fn extract_runs_with_forms(
     fonts: &HashMap<String, ToUnicode>,
     resolve: &mut FormResolver<'_>,
 ) -> Vec<TextRun> {
-    extract_runs_with_optional_content(content, fonts, &HashMap::new(), resolve, &mut |_| true)
+    extract_runs_with_forms_capped(content, fonts, resolve).0
+}
+
+/// [`extract_runs_with_forms`] plus the truncation flag
+/// described on [`extract_runs_capped`].
+pub fn extract_runs_with_forms_capped(
+    content: &[u8],
+    fonts: &HashMap<String, ToUnicode>,
+    resolve: &mut FormResolver<'_>,
+) -> (Vec<TextRun>, bool) {
+    extract_runs_with_optional_content_capped(content, fonts, &HashMap::new(), resolve, &mut |_| {
+        true
+    })
 }
 
 /// As [`extract_runs_with_forms`], evaluating optional-content
@@ -378,8 +562,28 @@ pub fn extract_runs_with_optional_content(
     resolve: &mut FormResolver<'_>,
     resolve_property_dict: &mut PropertyDictResolver<'_>,
 ) -> Vec<TextRun> {
+    extract_runs_with_optional_content_capped(
+        content,
+        fonts,
+        properties,
+        resolve,
+        resolve_property_dict,
+    )
+    .0
+}
+
+/// [`extract_runs_with_optional_content`] plus the
+/// truncation flag described on [`extract_runs_capped`].
+pub fn extract_runs_with_optional_content_capped(
+    content: &[u8],
+    fonts: &HashMap<String, ToUnicode>,
+    properties: &HashMap<String, bool>,
+    resolve: &mut FormResolver<'_>,
+    resolve_property_dict: &mut PropertyDictResolver<'_>,
+) -> (Vec<TextRun>, bool) {
     let mut runs = Vec::new();
     let mut budget = MAX_FORM_EXPANSION_BYTES;
+    let mut truncated = false;
     extract_into(
         content,
         fonts,
@@ -392,8 +596,9 @@ pub fn extract_runs_with_optional_content(
         resolve,
         resolve_property_dict,
         &mut runs,
+        &mut truncated,
     );
-    runs
+    (runs, truncated)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -409,14 +614,19 @@ fn extract_into(
     resolve: &mut FormResolver<'_>,
     resolve_property_dict: &mut PropertyDictResolver<'_>,
     runs: &mut Vec<TextRun>,
+    truncated: &mut bool,
 ) {
-    let decode = |bytes: &[u8], font: &Option<String>| -> String {
+    let decode = |bytes: &[u8], font: &Option<String>| -> (String, bool) {
         match font.as_ref().and_then(|name| fonts.get(name)) {
-            Some(cmap) => cmap.decode(bytes),
-            None => decode_pdf_string(bytes),
+            Some(cmap) => cmap.decode_capped(bytes),
+            None => (decode_pdf_string(bytes), false),
         }
     };
-    let show = |runs: &mut Vec<TextRun>, text: String, state: &mut State, visible: bool| {
+    let show = |runs: &mut Vec<TextRun>,
+                text: String,
+                state: &mut State,
+                visible: bool,
+                truncated: &mut bool| {
         if text.is_empty() {
             return;
         }
@@ -433,7 +643,9 @@ fn extract_into(
         // from a 12pt Tf).
         let x_scale = (state.ctm[0] * state.ctm[0] + state.ctm[1] * state.ctm[1]).sqrt();
         let y_scale = (state.ctm[2] * state.ctm[2] + state.ctm[3] * state.ctm[3]).sqrt();
-        if visible {
+        if visible && runs.len() >= MAX_RUNS {
+            *truncated = true;
+        } else if visible {
             runs.push(TextRun {
                 text,
                 x: px,
@@ -459,26 +671,40 @@ fn extract_into(
     // never enters the form.
     let mut marked: Vec<bool> = Vec::new();
 
-    for tok in tokenize(content) {
+    for tok in Tokenizer::new(content) {
         match tok {
             Tok::Open => {
                 in_array = true;
                 array.clear();
             }
             Tok::Close => in_array = false,
-            Tok::Str(s) if in_array => array.push(Tok::Str(s)),
-            Tok::Num(n) if in_array => array.push(Tok::Num(n)),
+            Tok::Str(s) if in_array => {
+                if array.len() < MAX_ARRAY_ITEMS {
+                    array.push(Tok::Str(s));
+                } else {
+                    *truncated = true;
+                }
+            }
+            Tok::Num(n) if in_array => {
+                if array.len() < MAX_ARRAY_ITEMS {
+                    array.push(Tok::Num(n));
+                } else {
+                    *truncated = true;
+                }
+            }
             Tok::Str(s) => last_str = Some(s),
-            Tok::Name(n) if !in_array => names.push(n),
+            Tok::Name(n) if !in_array => push_name_capped(&mut names, n),
             Tok::Name(_) => {}
             Tok::Dict(d) if !in_array => last_dict = Some(d),
             Tok::Dict(_) => {}
-            Tok::Num(n) => nums.push(n),
+            Tok::Num(n) => push_num_capped(&mut nums, n),
             Tok::Word(w) => {
                 match w.as_str() {
                     "q" => {
                         if saved.len() < MAX_GSTATE_STACK {
                             saved.push(state.clone());
+                        } else {
+                            *truncated = true;
                         }
                     }
                     "Q" => {
@@ -508,6 +734,7 @@ fn extract_into(
                                     resolve,
                                     resolve_property_dict,
                                     runs,
+                                    truncated,
                                 );
                             }
                         }
@@ -529,12 +756,16 @@ fn extract_into(
                         };
                         if marked.len() < MAX_GSTATE_STACK {
                             marked.push(parent && own);
+                        } else {
+                            *truncated = true;
                         }
                     }
                     "BMC" => {
                         let parent = marked.last().copied().unwrap_or(true);
                         if marked.len() < MAX_GSTATE_STACK {
                             marked.push(parent);
+                        } else {
+                            *truncated = true;
                         }
                     }
                     "EMC" => {
@@ -588,26 +819,24 @@ fn extract_into(
                     }
                     "Tj" => {
                         if let Some(s) = last_str.take() {
-                            let text = decode(&s, &state.current_font);
-                            show(
-                                runs,
-                                text,
-                                &mut state,
-                                marked.last().copied().unwrap_or(true),
-                            );
+                            let visible = marked.last().copied().unwrap_or(true);
+                            let (text, capped) = decode(&s, &state.current_font);
+                            if visible && capped {
+                                *truncated = true;
+                            }
+                            show(runs, text, &mut state, visible, truncated);
                         }
                     }
                     "TJ" => {
                         for item in array.drain(..) {
                             match item {
                                 Tok::Str(s) => {
-                                    let text = decode(&s, &state.current_font);
-                                    show(
-                                        runs,
-                                        text,
-                                        &mut state,
-                                        marked.last().copied().unwrap_or(true),
-                                    );
+                                    let visible = marked.last().copied().unwrap_or(true);
+                                    let (text, capped) = decode(&s, &state.current_font);
+                                    if visible && capped {
+                                        *truncated = true;
+                                    }
+                                    show(runs, text, &mut state, visible, truncated);
                                 }
                                 // Kern adjustment in thousandths of em;
                                 // negative moves right.
@@ -627,20 +856,26 @@ fn extract_into(
                         state.x = state.line_x;
                         state.y = state.line_y;
                         if let Some(s) = last_str.take() {
-                            let text = decode(&s, &state.current_font);
-                            show(
-                                runs,
-                                text,
-                                &mut state,
-                                marked.last().copied().unwrap_or(true),
-                            );
+                            let visible = marked.last().copied().unwrap_or(true);
+                            let (text, capped) = decode(&s, &state.current_font);
+                            if visible && capped {
+                                *truncated = true;
+                            }
+                            show(runs, text, &mut state, visible, truncated);
                         }
                     }
                     _ => {}
                 }
+                // Every operator consumes its operands: a
+                // string/array left over from before an
+                // intervening operator must not be shown by
+                // a later Tj/TJ that has no operand.
                 nums.clear();
                 names.clear();
                 last_dict = None;
+                last_str = None;
+                array.clear();
+                in_array = false;
             }
         }
     }
@@ -665,17 +900,24 @@ fn enter_form(
     resolve: &mut FormResolver<'_>,
     resolve_property_dict: &mut PropertyDictResolver<'_>,
     runs: &mut Vec<TextRun>,
+    truncated: &mut bool,
 ) {
     if depth >= MAX_FORM_DEPTH || *budget == 0 {
+        *truncated = true;
         return;
     }
     let Some(form) = resolve(enclosing, name) else {
         return;
     };
-    if form.hidden || stack.contains(&form.id) || form.content.len() > *budget {
+    if form.hidden {
+        return;
+    }
+    if stack.contains(&form.id) || form.content.len() > *budget {
+        *truncated = true;
         return;
     }
     if !form.matrix.iter().all(|v| v.is_finite()) {
+        *truncated = true;
         return;
     }
     *budget -= form.content.len();
@@ -694,6 +936,7 @@ fn enter_form(
         resolve,
         resolve_property_dict,
         runs,
+        truncated,
     );
     stack.pop();
 }
@@ -981,5 +1224,112 @@ mod tests {
         // Tail starts after the hidden prefix's advance.
         assert!(runs[3].x > 72.0, "{runs:?}");
         assert_eq!(layout_text(&runs), "Always\n\nShown\n\nBack\n\nTail");
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    #[test]
+    fn proof3_runs_decode_cap_is_signalled() {
+        let mut fonts = HashMap::new();
+        fonts.insert(
+            "F1".to_string(),
+            ToUnicode::from_single_byte(&[(65, "x".repeat(32))]),
+        );
+        let mut content = b"BT /F1 12 Tf (".to_vec();
+        content.extend(std::iter::repeat(b'A').take(600_000));
+        content.extend_from_slice(b") Tj ET");
+        let (runs, truncated) = extract_runs_capped(&content, &fonts);
+        assert!(truncated, "capped run decode must be signalled");
+        assert_eq!(runs.len(), 1);
+        let (runs, truncated) = extract_runs_capped(b"BT /F1 12 Tf (AA) Tj ET", &fonts);
+        assert!(!truncated && runs[0].text.len() == 64);
+    }
+
+    #[test]
+    fn proof3_tj_array_cap_is_signalled() {
+        // More TJ fragments than MAX_ARRAY_ITEMS: the excess
+        // must be signalled, not silently dropped.
+        let mut content = b"BT /F1 12 Tf [".to_vec();
+        for _ in 0..(MAX_ARRAY_ITEMS + 10) {
+            content.extend_from_slice(b"(a) ");
+        }
+        content.extend_from_slice(b"] TJ ET");
+        let (runs, truncated) = extract_runs_capped(&content, &HashMap::new());
+        assert!(truncated);
+        assert_eq!(runs.len(), MAX_ARRAY_ITEMS);
+    }
+}
+
+#[cfg(test)]
+mod proof8_tests {
+    use super::*;
+
+    fn texts(content: &[u8]) -> Vec<String> {
+        extract_runs(content, &HashMap::new())
+            .into_iter()
+            .map(|r| r.text)
+            .collect()
+    }
+
+    #[test]
+    fn proof8_inline_image_binary_cannot_fabricate_text() {
+        // BI/ID/EI inline image data is binary, not content
+        // operators: a "(Fake) Tj" byte pattern inside it
+        // must not extract, and text after EI must survive.
+        let content = b"BT /F1 12 Tf (Real) Tj ET \
+                        BI /W 2 /H 1 /CS /RGB /BPC 8 ID\n\
+                        \x00\xff(Fake) Tj /Fm1 Do (\nEI\n\
+                        BT /F1 12 Tf (After) Tj ET";
+        assert_eq!(texts(content), ["Real", "After"]);
+    }
+
+    #[test]
+    fn proof8_stale_operands_do_not_fabricate_text() {
+        // A string/array operand belongs to the next
+        // operator only; Tj/TJ after an intervening operator
+        // has no operand and must show nothing.
+        let content = b"BT /F1 12 Tf (Stale) ET Tj [(StaleArray)] ET TJ \
+                        BT /F1 12 Tf (Fresh) Tj ET";
+        assert_eq!(texts(content), ["Fresh"]);
+    }
+
+    #[test]
+    fn proof8_strict_numbers_and_slash_delimiter() {
+        // '/' is a PDF delimiter: 12/F1 is number + name.
+        let mut fonts = HashMap::new();
+        fonts.insert(
+            "F1".to_string(),
+            ToUnicode::from_single_byte(&[(65, "Z".to_string())]),
+        );
+        let runs = extract_runs(b"BT 12/F1 Tf (A) Tj ET", &fonts);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "Z", "font name after slash not tokenized");
+        // NaN/inf/1e999 are not PDF numbers and must not
+        // poison font size or position.
+        let runs = extract_runs(b"BT /F1 NaN Tf 1e999 720 Td (A) Tj ET", &HashMap::new());
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].font_size.is_finite(), "{runs:?}");
+        assert!(runs[0].x.is_finite() && runs[0].y.is_finite(), "{runs:?}");
+    }
+
+    #[test]
+    fn proof8_nonfinite_form_matrix_is_signalled() {
+        let mut resolve = |_: Option<u32>, _: &str| {
+            Some(ResolvedForm {
+                id: 7,
+                content: b"BT /F1 12 Tf (Hidden) Tj ET".to_vec(),
+                fonts: HashMap::new(),
+                matrix: [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0],
+                properties: HashMap::new(),
+                hidden: false,
+            })
+        };
+        let (runs, truncated) =
+            extract_runs_with_forms_capped(b"/Fm1 Do", &HashMap::new(), &mut resolve);
+        assert!(runs.is_empty());
+        assert!(truncated, "dropped form must be signalled, not silent");
     }
 }

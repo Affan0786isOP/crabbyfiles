@@ -182,7 +182,7 @@ impl Track {
         if crate::matroska::looks_like_ebml(head) {
             if let Ok(info) = crate::matroska::parse_matroska(head) {
                 if let Some(title) = info.title.filter(|t| !t.is_empty()) {
-                    self.title = title;
+                    self.title = cap_tag_field(&title);
                 }
             }
             return;
@@ -193,7 +193,7 @@ impl Track {
                     for key in keys {
                         if let Some(v) = info.tag(key) {
                             if !v.is_empty() {
-                                *slot = v.to_string();
+                                *slot = cap_tag_field(v);
                                 return;
                             }
                         }
@@ -225,16 +225,16 @@ impl Track {
         };
         let Some(meta) = meta else { return };
         if let Some(v) = meta.get("Title") {
-            self.title = v.to_string();
+            self.title = cap_tag_field(v);
         }
         if let Some(v) = meta.get("Artist") {
-            self.artist = v.to_string();
+            self.artist = cap_tag_field(v);
         }
         if let Some(v) = meta.get("Album") {
-            self.album = v.to_string();
+            self.album = cap_tag_field(v);
         }
         if let Some(v) = meta.get("Genre") {
-            self.genre = v.to_string();
+            self.genre = cap_tag_field(v);
         }
         if let Some(v) = meta.get("Year") {
             self.year = v.get(..4).and_then(|y| y.parse().ok()).or(self.year);
@@ -254,7 +254,7 @@ impl Track {
     pub fn apply_mp4_info(&mut self, info: &crate::mp4::Mp4Info) {
         let meta = &info.metadata;
         if let Some(title) = meta.title.as_deref().filter(|t| !t.is_empty()) {
-            self.title = title.to_string();
+            self.title = cap_tag_field(title);
         }
         if let Some(artist) = meta
             .artist
@@ -262,13 +262,13 @@ impl Track {
             .or(meta.album_artist.as_deref())
             .filter(|a| !a.is_empty())
         {
-            self.artist = artist.to_string();
+            self.artist = cap_tag_field(artist);
         }
         if let Some(album) = meta.album.as_deref().filter(|a| !a.is_empty()) {
-            self.album = album.to_string();
+            self.album = cap_tag_field(album);
         }
         if let Some(genre) = meta.genre.as_deref().filter(|g| !g.is_empty()) {
-            self.genre = genre.to_string();
+            self.genre = cap_tag_field(genre);
         }
         if let Some(year) = meta.year() {
             self.year = Some(year);
@@ -306,6 +306,21 @@ impl Track {
 
 const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
 
+/// Tag text is display metadata; a multi-MB title from a
+/// hostile tag must not ride into the library model.
+const MAX_TAG_FIELD_CHARS: usize = 512;
+
+fn cap_tag_field(value: &str) -> String {
+    value.chars().take(MAX_TAG_FIELD_CHARS).collect()
+}
+
+/// Durations past a week from container claims are forged.
+const MAX_PLAUSIBLE_DURATION_SECS: f64 = 7.0 * 24.0 * 3600.0;
+
+fn plausible_duration(secs: f64) -> Option<f64> {
+    (secs.is_finite() && secs > 0.0 && secs <= MAX_PLAUSIBLE_DURATION_SECS).then_some(secs)
+}
+
 /// Image format from magic bytes (JPEG/PNG/GIF/WebP/BMP),
 /// or `None` for anything else.
 fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -324,9 +339,104 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Declared pixel dimensions from the image header, when
+/// parseable. The byte cap alone does not bound decode
+/// memory: a tiny PNG/JPEG header can claim 100000x100000
+/// and drive a multi-gigabyte allocation in the decoder.
+fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    let be32 = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let le16 = |at: usize| -> Option<u32> {
+        Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as u32)
+    };
+    let le32 = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    match mime {
+        "image/png" => {
+            // IHDR is the first chunk: width/height BE.
+            if bytes.get(12..16) != Some(b"IHDR".as_slice()) {
+                return None;
+            }
+            Some((be32(16)?, be32(20)?))
+        }
+        "image/gif" => Some((le16(6)?, le16(8)?)),
+        "image/bmp" => {
+            let dib = le32(14)?;
+            if dib >= 40 {
+                let w = le32(18)? as i32;
+                let h = le32(22)? as i32;
+                Some((w.unsigned_abs(), h.unsigned_abs()))
+            } else {
+                Some((le16(18)?, le16(20)?))
+            }
+        }
+        "image/webp" => match bytes.get(12..16)? {
+            b"VP8X" => {
+                let w = 1
+                    + (bytes.get(24).copied()? as u32
+                        | (bytes.get(25).copied()? as u32) << 8
+                        | (bytes.get(26).copied()? as u32) << 16);
+                let h = 1
+                    + (bytes.get(27).copied()? as u32
+                        | (bytes.get(28).copied()? as u32) << 8
+                        | (bytes.get(29).copied()? as u32) << 16);
+                Some((w, h))
+            }
+            b"VP8L" => {
+                let bits = le32(21)?;
+                Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+            }
+            b"VP8 " => Some((le16(26)? & 0x3FFF, le16(28)? & 0x3FFF)),
+            _ => None,
+        },
+        "image/jpeg" => {
+            // Walk segments to a Start-Of-Frame marker.
+            let mut at = 2usize;
+            loop {
+                if bytes.get(at) != Some(&0xFF) {
+                    return None;
+                }
+                let marker = *bytes.get(at + 1)?;
+                if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                    at += 2;
+                    continue;
+                }
+                let len = u16::from_be_bytes(bytes.get(at + 2..at + 4)?.try_into().ok()?) as usize;
+                if len < 2 {
+                    return None;
+                }
+                if matches!(
+                    marker,
+                    0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+                ) {
+                    let h = u16::from_be_bytes(bytes.get(at + 5..at + 7)?.try_into().ok()?) as u32;
+                    let w = u16::from_be_bytes(bytes.get(at + 7..at + 9)?.try_into().ok()?) as u32;
+                    return Some((w, h));
+                }
+                if marker == 0xDA {
+                    return None; // scan data before any SOF
+                }
+                at = at.checked_add(2 + len)?;
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Cover-art pixel caps: real covers are at most a few
+/// thousand pixels square; past this the decoder allocation
+/// is the attack, whatever the encoded byte count.
+const MAX_COVER_DIMENSION: u32 = 8192;
+const MAX_COVER_PIXELS: u64 = 32 * 1024 * 1024;
+
 fn cover_from(mime: &str, bytes: &[u8]) -> Option<CoverArt> {
     if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
         return None;
+    }
+    if mime.len() > 128 {
+        return None; // claimed type is a short token, not a blob
     }
     let mime = mime.trim().to_ascii_lowercase();
     // ID3 sometimes stores "-->" (linked image) or a bare
@@ -342,6 +452,16 @@ fn cover_from(mime: &str, bytes: &[u8]) -> Option<CoverArt> {
     // whose magic matches a real image format, and report
     // the sniffed type, never the claimed one.
     let sniffed = sniff_image_mime(bytes)?;
+    if let Some((w, h)) = image_dimensions(sniffed, bytes) {
+        if w == 0
+            || h == 0
+            || w > MAX_COVER_DIMENSION
+            || h > MAX_COVER_DIMENSION
+            || w as u64 * h as u64 > MAX_COVER_PIXELS
+        {
+            return None;
+        }
+    }
     let mime = sniffed.to_string();
     Some(CoverArt {
         mime,
@@ -363,7 +483,7 @@ fn parse_flac_picture(data: &[u8]) -> Option<(u32, CoverArt)> {
     let mime = std::str::from_utf8(data.get(at..at + mime_len)?).ok()?;
     at += mime_len;
     let desc_len = u32be(data, &mut at)? as usize;
-    at += desc_len;
+    at = at.checked_add(desc_len).filter(|end| *end <= data.len())?;
     at += 16; // width, height, depth, colors
     let data_len = u32be(data, &mut at)? as usize;
     let bytes = data.get(at..at + data_len)?;
@@ -397,7 +517,9 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
             } else {
                 u32::from_be_bytes(tag[at + 4..at + 8].try_into().ok()?) as usize
             };
-            let body = tag.get(at + 10..at + 10 + size)?;
+            let Some(body) = tag.get(at + 10..at + 10 + size) else {
+                break;
+            };
             if id == b"APIC" && body.len() > 4 {
                 let encoding = body[0];
                 if let Some(mime_end) = body[1..].iter().position(|b| *b == 0) {
@@ -405,15 +527,19 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
                     let pic_type = body.get(2 + mime_end).copied().unwrap_or(0);
                     let desc_start = 3 + mime_end;
                     // Description is NUL-terminated (double NUL
-                    // for UTF-16 encodings 1/2).
+                    // for UTF-16 encodings 1/2). The mime NUL
+                    // can be the last byte: desc_start may be
+                    // past the body (slicing there panicked).
+                    let Some(desc) = body.get(desc_start..) else {
+                        at += 10 + size;
+                        continue;
+                    };
                     let data_start = if encoding == 1 || encoding == 2 {
-                        body[desc_start..]
-                            .windows(2)
+                        desc.windows(2)
                             .position(|w| w == [0, 0])
                             .map(|i| desc_start + i + 2)
                     } else {
-                        body[desc_start..]
-                            .iter()
+                        desc.iter()
                             .position(|b| *b == 0)
                             .map(|i| desc_start + i + 1)
                     };
@@ -440,7 +566,9 @@ pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
             let len = ((head[at + 1] as usize) << 16)
                 | ((head[at + 2] as usize) << 8)
                 | head[at + 3] as usize;
-            let body = head.get(at + 4..at + 4 + len)?;
+            let Some(body) = head.get(at + 4..at + 4 + len) else {
+                break;
+            };
             if block_type == 6 {
                 if let Some((pic_type, art)) = parse_flac_picture(body) {
                     if pic_type == 3 {
@@ -655,8 +783,8 @@ pub fn flac_duration(data: &[u8]) -> Option<f64> {
                 | ((body[15] as u64) << 16)
                 | ((body[16] as u64) << 8)
                 | (body[17] as u64);
-            if rate > 0 && total > 0 {
-                return Some(total as f64 / rate as f64);
+            if (1_000..=768_000).contains(&rate) && total > 0 {
+                return plausible_duration(total as f64 / rate as f64);
             }
             return None;
         }
@@ -705,9 +833,7 @@ pub fn id3_tlen_duration(data: &[u8]) -> Option<f64> {
                 .map(|b| *b as char)
                 .collect();
             if let Ok(ms) = text.parse::<f64>() {
-                if ms > 0.0 {
-                    return Some(ms / 1000.0);
-                }
+                return plausible_duration(ms / 1000.0);
             }
             return None;
         }
@@ -716,7 +842,10 @@ pub fn id3_tlen_duration(data: &[u8]) -> Option<f64> {
     None
 }
 
-/// WAV: walk RIFF chunks for `fmt ` byte rate and `data` size.
+/// WAV: walk RIFF chunks for `fmt ` rate/channels/block
+/// align and `data` size. The claimed byte_rate is
+/// redundant and forgeable (byte_rate=1 claims days of
+/// audio); duration derives from rate x block_align.
 pub fn wav_duration(data: &[u8]) -> Option<f64> {
     if data.len() < 12 || !data.starts_with(b"RIFF") {
         return None;
@@ -725,17 +854,36 @@ pub fn wav_duration(data: &[u8]) -> Option<f64> {
         let b = data.get(off..off + 4)?;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
-    let mut byte_rate: Option<u32> = None;
+    let le16 = |off: usize| -> Option<u16> {
+        let b = data.get(off..off + 2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    };
+    let mut format: Option<(u32, u32)> = None; // rate, block_align
     let mut data_len: Option<u32> = None;
     let mut pos = 12usize;
+    let mut chunks = 0usize;
     while pos + 8 <= data.len() {
+        chunks += 1;
+        if chunks > 100_000 {
+            return None;
+        }
         let id = &data[pos..pos + 4];
         let size = le32(pos + 4)? as usize;
         let body_start = pos + 8;
         match id {
-            b"fmt " => {
-                // byte rate is fmt body offset 8
-                byte_rate = le32(body_start + 8);
+            b"fmt " if size >= 16 => {
+                let channels = le16(body_start + 2)? as u32;
+                let rate = le32(body_start + 4)?;
+                let block_align = le16(body_start + 12)? as u32;
+                if channels == 0
+                    || channels > 64
+                    || !(1_000..=768_000).contains(&rate)
+                    || block_align < channels
+                    || block_align > 65_535
+                {
+                    return None;
+                }
+                format = Some((rate, block_align));
             }
             b"data" => {
                 data_len = Some(size as u32);
@@ -746,8 +894,10 @@ pub fn wav_duration(data: &[u8]) -> Option<f64> {
         // Chunks are word-aligned.
         pos = body_start + size + (size % 2);
     }
-    match (byte_rate, data_len) {
-        (Some(rate), Some(len)) if rate > 0 => Some(len as f64 / rate as f64),
+    match (format, data_len) {
+        (Some((rate, block_align)), Some(len)) => {
+            plausible_duration(len as f64 / (rate as f64 * block_align as f64))
+        }
         _ => None,
     }
 }
@@ -765,7 +915,7 @@ pub fn avi_duration(data: &[u8]) -> Option<f64> {
     let usec_per_frame = le32(0) as f64;
     let total_frames = le32(16) as f64;
     if usec_per_frame > 0.0 && total_frames > 0.0 {
-        Some(usec_per_frame * total_frames / 1_000_000.0)
+        plausible_duration(usec_per_frame * total_frames / 1_000_000.0)
     } else {
         None
     }
@@ -795,7 +945,7 @@ pub fn mp4_duration(data: &[u8]) -> Option<f64> {
     if timescale == 0 || duration == 0 {
         return None;
     }
-    Some(duration as f64 / timescale as f64)
+    plausible_duration(duration as f64 / timescale as f64)
 }
 
 #[cfg(test)]
@@ -995,7 +1145,12 @@ mod tests {
         wav.extend_from_slice(b"fmt ");
         wav.extend_from_slice(&16u32.to_le_bytes());
         let mut fmt = vec![0u8; 16];
+        fmt[0..2].copy_from_slice(&1u16.to_le_bytes()); // PCM
+        fmt[2..4].copy_from_slice(&2u16.to_le_bytes()); // channels
+        fmt[4..8].copy_from_slice(&44100u32.to_le_bytes());
         fmt[8..12].copy_from_slice(&176400u32.to_le_bytes());
+        fmt[12..14].copy_from_slice(&4u16.to_le_bytes()); // block align
+        fmt[14..16].copy_from_slice(&16u16.to_le_bytes()); // bits
         wav.extend_from_slice(&fmt);
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&(1764000u32).to_le_bytes());
