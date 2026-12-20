@@ -45,6 +45,15 @@
 //! (provider quirks, OAuth consent, rate limits) as
 //! unverified, however green the unit tests are.
 
+/// Current unix time (seconds). Queue timestamps only;
+/// never used for ordering server state.
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 pub mod protocol;
 pub mod sasl;
 pub use protocol::{
@@ -69,7 +78,8 @@ pub mod oauth;
 pub mod productivity;
 pub use productivity::{
     snooze_until, PendingSend, RenderedTemplate, ReplyTemplate, SavedSearch, Signature,
-    SnoozePreset, SnoozeQueue, SnoozedMessage, UndoSendQueue, UNDO_SEND_WINDOW_SECS,
+    SnoozePreset, SnoozeQueue, SnoozedMessage, UndoSendQueue, MAX_SAVED_SEARCHES,
+    UNDO_SEND_WINDOW_SECS,
 };
 
 pub mod wiring;
@@ -81,14 +91,26 @@ pub use wiring::{
     account_is_configured, append_sent_with_client, apply_oauth_account,
     attachment_refetch_error_label, attempt_pending_appends, complete_oauth_sign_in,
     complete_oauth_sign_in_for_scopes, enqueue_pending_appends, idle_round, is_valid_host,
-    message_id_of_raw, perform_cycle_auth_with_clients, perform_cycle_with_clients,
-    perform_live_attachment_refetch, perform_live_cycle, perform_live_cycle_auth, run_idle_session,
-    upload_drafts_with_client, AccountSetupForm, CredentialSourceKind, CycleOutcome, IdleAction,
-    IdleSessionOutcome, IdleState, IdleWatch, QueueStatus, SessionVault, SyncPhase, SyncSession,
-    IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV, POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
+    jmap_auth_for, message_id_of_raw, perform_cycle_auth_with_clients, perform_cycle_with_clients,
+    perform_live_attachment_refetch, perform_live_cycle, perform_live_cycle_auth,
+    perform_live_cycle_auth_with_progress, perform_live_cycle_with_progress,
+    perform_live_vacation_refresh, run_idle_session, upload_drafts_with_client,
+    validate_jmap_session_url, AccountProtocol, AccountSetupForm, CredentialSourceKind,
+    CycleOutcome, IdleAction, IdleSessionOutcome, IdleState, IdleWatch, QueueStatus, SessionVault,
+    SyncPhase, SyncSession, IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV, POLL_FALLBACK_SECS,
+    SYNC_LIMIT_PER_FOLDER,
 };
 
 pub mod agent;
+pub mod autodiscovery;
+pub mod srv;
+pub use autodiscovery::{
+    autodiscover_request_body, discover_account_settings, discover_account_settings_with_srv,
+    discover_via_srv, parse_autoconfig, parse_autodiscover, plan_discovery, AutodiscoverRedirect,
+    DiscoveredAuth, DiscoveredKind, DiscoveredServer, DiscoveryCandidate, DiscoveryPlan,
+    DiscoveryResult, DiscoverySource, MAX_DISCOVERED_SERVERS, MAX_DISCOVERY_BYTES,
+    MAX_DISCOVERY_REDIRECTS,
+};
 pub mod authentication;
 pub use authentication::{
     display_name_mismatch, domains_aligned, evaluate_sender_authentication, organizational_domain,
@@ -121,6 +143,69 @@ pub use sieve::{
     VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
+pub mod thread_view;
+pub use thread_view::{
+    build_thread_view, build_thread_view_from_plan, ConversationViewState, ThreadRow, ThreadView,
+};
+pub mod duplicates;
+pub use duplicates::{
+    detect_duplicates, normalized_body_hash, DuplicateGroup as DuplicateMessageGroup,
+    DuplicateKind, DuplicateMember, DuplicateReport, DuplicateReviewState, DuplicateTrashPlan,
+    MAX_DUPLICATE_GROUPS, MAX_DUPLICATE_SCAN,
+};
+pub mod leap30;
+pub use leap30::{
+    assess_autocrypt_readiness, assess_mailing_list, collect_gossip_summaries,
+    compose_crypto_inputs, draft_crypto_state_for, list_action_plans, mailto_draft_for,
+    peer_freshness, plan_compose_crypto, plan_one_click_unsubscribe, summarize_autocrypt_header,
+    AutocryptReadiness, AutocryptRecipientRow, AutocryptSummary, ComposeCryptoDecision,
+    ComposeCryptoInput, ComposeCryptoPlan, DraftCryptoState, KeyReadiness, ListActionKind,
+    ListActionPlan, ListTarget, MailingListInfo, OneClickPlan, PeerFreshness, MAX_LIST_TARGETS,
+};
+pub mod leap31;
+pub use leap31::{
+    apply_template_to_draft, assess_reminders, b64_decode, b64_encode, build_cms_signed_data,
+    build_multipart_signed, build_opaque_signed, demo_certificate_der, import_certificates,
+    parse_public_cert, plan_smime_signing, plan_snooze, render_template, unknown_placeholders,
+    CannedTemplate, CertPurpose, CertStore, CmsSignatureAlg, CmsSignedPlan, CmsSigner,
+    ReminderAssessment, ReminderKind, ReminderRow, ReminderState, RenderedCanned, StoredCert,
+    TemplateLibrary, TemplateValues, MAX_CERTS, MAX_TEMPLATES, TEMPLATE_PLACEHOLDERS,
+};
+pub mod leap32;
+pub use leap32::{
+    account_diagnostics, apply_contact_merge, apply_mailbox_import, builtin_smart_folders,
+    connection_test_plan, contact_date_records, expand_compose_recipients, explain_error,
+    fnv1a_hex, group_summaries, plan_contact_merge, plan_mailbox_export, plan_mailbox_import,
+    redact_email, rename_group, set_group_membership, split_mbox_content_length, thread_messages,
+    validate_group_name, AccountDiagnostics, ComposeExpansion, ConnectionTestStep,
+    ContactDateRecord, DiagnosticError, ExportManifest, ExportManifestEntry, GroupSummary,
+    ImportPlan, ImportRow, MergeChoice, MergeFieldPlan, MergePlan, SmartFolder, SmartFolderBook,
+    MAX_DIAGNOSTIC_ERRORS, MAX_SMART_FOLDERS,
+};
+pub mod leap33;
+pub use leap33::{
+    bind_import_dry_run, diagnostics_copy_summary, export_manifest_path, html_escape,
+    inspect_message_source, plan_file_write, plan_mailbox_export_write, print_preview,
+    validate_smart_query, verify_import_binding, CryptoDefault, FileWritePlan, FolderPolicy,
+    FolderPolicyBook, HeaderLine, IdentityBook, ImportBinding, MailIdentity, PrintPreview,
+    RetentionDryRun, RetentionOutcome, RetentionRow, SourceInspection, LEGAL_HOLD_LABEL,
+    MAX_FOLDER_POLICIES, MAX_IDENTITIES, SMART_QUERY_OPERATORS,
+};
+pub mod leap34;
+pub use leap34::{
+    apply_focus_action, attachment_audit, attachment_verdict, focus_queue, focus_score,
+    folder_forecasts, waiting_on, AttachmentAudit, AttachmentRow, FocusAction, FocusRow,
+    FolderForecast, WaitingOn, LARGE_ATTACHMENT_BYTES, MAX_FOCUS_ROWS,
+};
+pub mod managesieve_client;
+pub use managesieve_client::{
+    check_script_local, classify_managesieve_response, extract_literal,
+    login_challenge_is_username, managesieve_authenticate_login_command,
+    managesieve_havespace_command, managesieve_login_response, parse_literal_header,
+    plan_managesieve_auth, AuthPlan, AuthStep, ChannelSecurity, LiteralHeader,
+    ManageSieveErrorKind, ScriptCheck, ScriptInventory, ServerScriptsConnection,
+    ServerScriptsState, MAX_MANAGESIEVE_LITERAL_BYTES, MAX_SERVER_SCRIPTS,
+};
 pub mod trust_reporting;
 pub use trust_reporting::{
     mta_sts_mx_matches, mta_sts_policy_url, parse_bimi_record, parse_mta_sts_policy,
@@ -130,7 +215,27 @@ pub use trust_reporting::{
     MAX_MTA_STS_MX_PATTERNS, MAX_TLS_RPT_ENDPOINTS, MAX_TRUST_RECORD_BYTES,
 };
 pub mod arc;
+pub mod arc_verify;
+pub mod dkim_verify;
+pub use dkim_verify::{
+    dkim_key_names, verify_dkim, DkimReport, DkimSignatureResult, DkimVerdict,
+    MAX_DKIM_SIGNATURES_CHECKED,
+};
+pub mod smime;
+pub use smime::{
+    assess_smime, is_smime_content_type, CertSummary, RecipientSummary, SignerResult, SmimeKind,
+    SmimeReport, MAX_SMIME_BYTES,
+};
+pub mod tnef;
+pub use arc_verify::{
+    arc_key_names, verify_arc_chain, verify_dkim_signature, ArcCryptoReport, ArcCryptoVerdict,
+    ArcInstanceResult, MAX_ARC_TXT_RECORDS, MAX_ARC_VERIFY_MESSAGE_BYTES,
+};
+pub use tnef::{
+    decode_tnef, decompress_rtf, is_tnef, rtf_to_text, TnefAttachment, TnefMessage, MAX_TNEF_BYTES,
+};
 pub mod jmap;
+pub mod jmap_sync;
 pub use arc::{
     arc_summary, parse_arc_header_block, parse_arc_headers, plan_arc_seal, plan_arc_trust,
     validate_arc_chain, ArcAuthResults, ArcChain, ArcError, ArcIssue, ArcMessageSignature,
@@ -140,16 +245,26 @@ pub use arc::{
 pub use jmap::{
     build_request, expand_download_url, expand_event_source_url, expand_upload_url,
     flags_from_keywords, keywords_from_flags, local_folder_for_role, negotiate, parse_changes,
-    parse_email_summary, parse_identity, parse_mailbox, parse_response, parse_search_snippet,
-    parse_session, parse_set_result, parse_state_change, parse_thread, plan_changes,
-    plan_email_patch, plan_email_query, plan_get, plan_push_subscription, plan_search_snippets,
-    plan_set, plan_submission, plan_sync_round, plan_upload, plan_vacation, result_reference,
-    validate_creation_id, validate_email_filter, validate_id, validate_keyword, Changes,
-    CoreLimits, JmapAccount, JmapEmailSummary, JmapError, JmapIdentity, JmapMailbox, JmapResult,
-    JmapThread, MethodCall, MethodResponse, Negotiation, Response, SearchSnippet, Session,
-    SetResult, StateChange, SyncStep, UploadPlan, CAP_CORE, CAP_MAIL, CAP_SUBMISSION, CAP_VACATION,
+    parse_email_summary, parse_identity, parse_mailbox, parse_quota, parse_response,
+    parse_search_snippet, parse_session, parse_set_result, parse_state_change, parse_thread,
+    parse_vacation, plan_changes, plan_email_patch, plan_email_query, plan_get,
+    plan_push_subscription, plan_search_snippets, plan_set, plan_submission, plan_sync_round,
+    plan_upload, plan_vacation, plan_vacation_update, result_reference, validate_creation_id,
+    validate_email_filter, validate_id, validate_keyword, Changes, CoreLimits, JmapAccount,
+    JmapEmailSummary, JmapError, JmapIdentity, JmapMailbox, JmapQuota, JmapResult, JmapThread,
+    MethodCall, MethodResponse, Negotiation, Response, SearchSnippet, Session, SetResult,
+    StateChange, SyncStep, UploadPlan, CAP_CORE, CAP_MAIL, CAP_QUOTA, CAP_SUBMISSION, CAP_VACATION,
     MAX_JMAP_BYTES,
 };
+pub use jmap_sync::{
+    fetch_jmap_attachment, parse_https_url, parse_jmap_date, parse_sse_chunk,
+    refresh_jmap_vacation, run_jmap_event_watch, submit_jmap_queued, sync_jmap_account,
+    sync_jmap_account_with_progress, HttpsJmapEventTransport, HttpsJmapTransport, HttpsUrl,
+    JmapAuth, JmapClient, JmapEventTransport, JmapHttpRequest, JmapHttpResponse, JmapSyncProgress,
+    JmapTransport, JmapWatchOutcome, SseEvent, JMAP_SYNC_LIMIT_PER_MAILBOX,
+    JMAP_SYNC_MAX_PER_MAILBOX, MAX_JMAP_RESPONSE_BYTES,
+};
+pub mod delivery;
 pub mod dsn;
 pub use dsn::{
     parse_delivery_status, parse_disposition_notification, plan_dsn_follow_up, DeliveryStatus,
@@ -158,15 +273,16 @@ pub use dsn::{
     MAX_DSN_FIELD_BYTES, MAX_DSN_RECIPIENTS,
 };
 pub mod carddav;
+pub mod carddav_sync;
 pub use carddav::{
     addressbook_home_request, apply_remote_cards, card_content_hash, collection_list_request,
-    contact_content_hash, delete_request, href_for_uid, href_in_collection, multiget_request,
-    parse_card_listing, parse_discovery, plan_carddav_sync, principal_discovery_request,
-    put_new_request, put_update_request, query_request, sync_collection_request,
-    ApplyReport as CardDavApplyReport, CardDavAction, CardDavActionKind, CardDavError, CardDavPlan,
-    CardDavPlanOptions, CardDavResult, CardDavState, CardListing, CollectionInfo, DavRequest,
-    Discovery as CardDavDiscovery, RemoteCard, SyncEntry as CardDavSyncEntry, MAX_CARDDAV_BYTES,
-    MAX_CARDDAV_RESOURCES,
+    collection_props_request, contact_content_hash, delete_request, href_for_uid,
+    href_in_collection, multiget_request, parse_card_listing, parse_discovery, plan_carddav_sync,
+    principal_discovery_request, put_new_request, put_update_request, query_request,
+    sync_collection_request, ApplyReport as CardDavApplyReport, CardDavAction, CardDavActionKind,
+    CardDavError, CardDavPlan, CardDavPlanOptions, CardDavResult, CardDavState, CardListing,
+    CollectionInfo, DavRequest, Discovery as CardDavDiscovery, RemoteCard,
+    SyncEntry as CardDavSyncEntry, MAX_CARDDAV_BYTES, MAX_CARDDAV_RESOURCES,
 };
 pub mod carddav_transport;
 pub use carddav_transport::{
@@ -177,9 +293,9 @@ pub mod contacts;
 pub use contacts::{
     autocomplete, history_counts, import_contacts, normalize_email, parse_contacts_csv,
     parse_vcards, plausible_email, suggest_contacts, write_contacts_csv, write_vcards, AddressBook,
-    AutocompleteHit, Contact, ContactEmail, ContactError, ContactGroup, ContactImportReport,
-    ContactPhone, ContactSuggestion, EmailKind, MAX_AUTOCOMPLETE, MAX_CONTACTS,
-    MAX_EMAILS_PER_CONTACT, MAX_GROUPS, MAX_PHONES_PER_CONTACT, MAX_SUGGESTIONS,
+    AutocompleteHit, Contact, ContactDate, ContactEmail, ContactError, ContactGroup,
+    ContactImportReport, ContactPhone, ContactSuggestion, EmailKind, MAX_AUTOCOMPLETE,
+    MAX_CONTACTS, MAX_EMAILS_PER_CONTACT, MAX_GROUPS, MAX_PHONES_PER_CONTACT, MAX_SUGGESTIONS,
 };
 pub mod conversation;
 pub mod deferral;
@@ -297,7 +413,7 @@ pub use interop::{
 pub use agent::{
     AccountView, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
     AuditEntry as AgentAuditEntry, FolderView, MailHealth, MessageSummary, MessageView,
-    SievePreview,
+    SievePreview, VacationResponseView,
 };
 
 use std::collections::HashMap;
@@ -549,6 +665,127 @@ pub struct ServerConfig {
     pub username: String,
 }
 
+/// How a JMAP account authenticates (RFC 8620 section 2):
+/// a Bearer token (provider API token, or an OAuth access
+/// token when the vault holds one) or HTTP Basic with an app
+/// password. Configuration only: the secret itself lives in
+/// the session vault / OS keychain, never in the JSON store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JmapAuthMode {
+    #[default]
+    Bearer,
+    Basic,
+}
+
+impl JmapAuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JmapAuthMode::Bearer => "bearer",
+            JmapAuthMode::Basic => "basic",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<JmapAuthMode> {
+        match s {
+            "bearer" => Some(JmapAuthMode::Bearer),
+            "basic" => Some(JmapAuthMode::Basic),
+            _ => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            JmapAuthMode::Bearer => "Bearer token",
+            JmapAuthMode::Basic => "Basic (app password)",
+        }
+    }
+}
+
+/// JMAP account configuration (Leap-23). `session_url` is the
+/// discovery endpoint the user configured (usually
+/// `https://<domain>/.well-known/jmap`); the API/upload/
+/// download endpoints are taken from the session object at
+/// sync time and requests stay pinned to them. The remote
+/// account id and Email/Mailbox state strings are recorded
+/// after a successful sync so the next round can use
+/// `Email/changes`; they are server state tokens, not
+/// credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JmapAccountConfig {
+    pub session_url: String,
+    pub username: String,
+    pub auth_mode: JmapAuthMode,
+    /// API endpoint from the last fetched session object
+    /// (display/diagnostics; re-fetched every sync).
+    pub api_url: Option<String>,
+    /// Primary mail account id from the session object.
+    pub remote_account_id: Option<String>,
+    pub email_state: Option<String>,
+    pub mailbox_state: Option<String>,
+    /// Leap-24: VacationResponse state string from the last
+    /// fetch/push, used as `ifInState` so a concurrent change
+    /// on another client is a named conflict, never silently
+    /// overwritten.
+    pub vacation_state: Option<String>,
+    /// Leap-24: last server-reported VacationResponse
+    /// singleton (cached for the dialog/agent verb; `None`
+    /// means never fetched, never assumed disabled).
+    pub vacation: Option<JmapVacation>,
+    /// When `vacation` was last fetched from the server.
+    pub vacation_fetched_unix: Option<i64>,
+}
+
+impl JmapAccountConfig {
+    pub fn new(session_url: &str, username: &str, auth_mode: JmapAuthMode) -> Self {
+        JmapAccountConfig {
+            session_url: session_url.to_string(),
+            username: username.to_string(),
+            auth_mode,
+            api_url: None,
+            remote_account_id: None,
+            email_state: None,
+            mailbox_state: None,
+            vacation_state: None,
+            vacation: None,
+            vacation_fetched_unix: None,
+        }
+    }
+}
+
+/// Leap-24: the JMAP VacationResponse singleton (RFC 8621
+/// section 8) as last reported by the server, or as queued
+/// for the next sync cycle. Dates are UTCDate strings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JmapVacation {
+    pub enabled: bool,
+    pub from_date: Option<String>,
+    pub to_date: Option<String>,
+    pub subject: Option<String>,
+    pub text_body: Option<String>,
+    pub html_body: Option<String>,
+}
+
+impl JmapVacation {
+    /// One-line honest summary (never includes the body).
+    pub fn summary(&self) -> String {
+        let mut parts = vec![if self.enabled {
+            "vacation reply on".to_string()
+        } else {
+            "vacation reply off".to_string()
+        }];
+        if let Some(from) = &self.from_date {
+            parts.push(format!("from {}", &from[..from.len().min(10)]));
+        }
+        if let Some(to) = &self.to_date {
+            parts.push(format!("until {}", &to[..to.len().min(10)]));
+        }
+        if let Some(subject) = &self.subject {
+            if !subject.is_empty() {
+                parts.push(format!("subject {subject:?}"));
+            }
+        }
+        parts.join(", ")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncState {
     /// No server configured at all.
@@ -642,6 +879,12 @@ pub struct Account {
     pub email: String,
     pub imap: Option<ServerConfig>,
     pub smtp: Option<ServerConfig>,
+    /// JMAP configuration when this is a JMAP account
+    /// (Leap-23). Mutually exclusive with IMAP/SMTP in the
+    /// account dialog: applying one account type clears the
+    /// other, so sync never guesses which transport owns
+    /// the account.
+    pub jmap: Option<JmapAccountConfig>,
     pub sync_state: SyncState,
     pub auth_method: AuthMethod,
 }
@@ -771,6 +1014,10 @@ pub struct Folder {
     /// number. A sync whose listing carries no counts clears
     /// this rather than leaving a stale badge behind.
     pub remote_status: Option<FolderStatus>,
+    /// Server-side folder identity when the sync transport
+    /// has one (JMAP mailbox id, Leap-23). `None` for
+    /// IMAP/local folders, which are matched by name/kind.
+    pub remote_id: Option<String>,
 }
 
 // ---------- messages ----------
@@ -873,6 +1120,136 @@ pub struct PendingExpunge {
     pub remote_folder: String,
     pub uid_validity: Option<u64>,
     pub uid: u64,
+}
+
+/// Leap-24: a local edit on JMAP server mail that has not
+/// reached the server yet (flag/keyword change, move to
+/// another mailbox, or permanent deletion). Persisted and
+/// coalesced per remote email id, mirroring the IMAP
+/// pending flag/expunge queues: toggling a flag back before
+/// sync cancels the pending keyword delta, the latest move
+/// wins, and a destroy supersedes every other pending edit
+/// for that email. The remote email id is captured at edit
+/// time so a deletion still pushes after the local copy is
+/// gone. Pushed by `jmap_sync` via `Email/set` with
+/// `ifInState`; failures and conflicts stay queued with
+/// `last_error` named, never reported as applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingJmapEdit {
+    pub account_id: AccountId,
+    /// Remote JMAP Email id (the `jmap:` sync label value).
+    pub email_id: String,
+    /// Local message id when the copy still exists locally.
+    pub message_id: Option<MessageId>,
+    pub add_keywords: Vec<String>,
+    pub remove_keywords: Vec<String>,
+    /// Local folder id the message was filed into; resolved
+    /// to the remote mailbox id at push time (a folder the
+    /// server does not know yet keeps the edit queued).
+    pub move_to_folder_id: Option<FolderId>,
+    /// Local folder id the message was filed out of at the
+    /// first pending move; the push conflict check compares
+    /// the server mailbox set against source and destination.
+    pub move_from_folder_id: Option<FolderId>,
+    /// Permanent deletion (`Email/set` destroy). Supersedes
+    /// keyword/move edits for the same email.
+    pub destroy: bool,
+    pub queued_unix: i64,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+impl PendingJmapEdit {
+    pub fn new(account_id: &str, email_id: &str, message_id: Option<&str>, now_unix: i64) -> Self {
+        PendingJmapEdit {
+            account_id: account_id.to_string(),
+            email_id: email_id.to_string(),
+            message_id: message_id.map(str::to_string),
+            add_keywords: Vec::new(),
+            remove_keywords: Vec::new(),
+            move_to_folder_id: None,
+            move_from_folder_id: None,
+            destroy: false,
+            queued_unix: now_unix,
+            attempts: 0,
+            last_error: None,
+        }
+    }
+
+    /// Nothing left to push (deltas cancelled out).
+    pub fn is_empty(&self) -> bool {
+        !self.destroy
+            && self.add_keywords.is_empty()
+            && self.remove_keywords.is_empty()
+            && self.move_to_folder_id.is_none()
+    }
+
+    /// Compose a keyword delta into this edit. Adding a
+    /// keyword whose removal is pending (or the reverse)
+    /// cancels both, like [`PendingFlagChange::absorb`].
+    pub fn absorb_keywords(&mut self, add: &[String], remove: &[String]) {
+        // Same algebra as PendingFlagChange::absorb:
+        // toggling back cancels the pending delta instead
+        // of flipping it into the opposite delta.
+        let old_add = std::mem::take(&mut self.add_keywords);
+        let old_remove = std::mem::take(&mut self.remove_keywords);
+        let mut new_add: Vec<String> = Vec::new();
+        for kw in old_add.iter().chain(add.iter()) {
+            if !remove.contains(kw) && !old_remove.contains(kw) && !new_add.contains(kw) {
+                new_add.push(kw.clone());
+            }
+        }
+        let mut new_remove: Vec<String> = Vec::new();
+        for kw in old_remove.iter().chain(remove.iter()) {
+            if !add.contains(kw) && !old_add.contains(kw) && !new_remove.contains(kw) {
+                new_remove.push(kw.clone());
+            }
+        }
+        self.add_keywords = new_add;
+        self.remove_keywords = new_remove;
+    }
+
+    /// Short honest description for status/agent surfaces.
+    pub fn summary(&self) -> String {
+        if self.destroy {
+            return format!("delete {} on the server", self.email_id);
+        }
+        let mut parts = Vec::new();
+        if !self.add_keywords.is_empty() {
+            parts.push(format!("add {}", self.add_keywords.join(" ")));
+        }
+        if !self.remove_keywords.is_empty() {
+            parts.push(format!("remove {}", self.remove_keywords.join(" ")));
+        }
+        if let Some(dest) = &self.move_to_folder_id {
+            parts.push(format!("move to folder {dest}"));
+        }
+        format!("{}: {}", self.email_id, parts.join(", "))
+    }
+}
+
+/// Leap-24: a VacationResponse update queued for the next
+/// JMAP sync cycle (GUI dialog or agent verb while offline,
+/// or before the cycle runs). Coalesced per account: the
+/// latest queued value wins. It is only ever reported
+/// applied after the server accepts `VacationResponse/set`;
+/// until then the cached server value stays authoritative.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingVacation {
+    pub account_id: AccountId,
+    pub vacation: JmapVacation,
+    pub queued_unix: i64,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+/// Remote JMAP Email id from a message's `jmap:` sync
+/// label, when present and well-formed.
+pub fn jmap_email_id_from_labels(labels: &[String]) -> Option<&str> {
+    labels.iter().find_map(|l| {
+        l.strip_prefix("jmap:")
+            .filter(|id| !id.is_empty() && id.len() <= 255 && !id.chars().any(|c| c.is_control()))
+    })
 }
 
 /// Parse an `imap:` sync label into (remote folder, UIDVALIDITY,
@@ -1285,6 +1662,31 @@ pub struct Message {
     /// Raw `Autocrypt-Gossip:` header values (bounded count),
     /// for Cc'd peers' keys on encrypted mail.
     pub autocrypt_gossip: Vec<String>,
+    /// Leap-26: raw ARC header lines (`ARC-Seal: ...` etc.),
+    /// bounded, kept so the reading pane can validate the
+    /// chain structure later. Presence is not trust: no
+    /// cryptographic verification is claimed.
+    pub arc_headers: Vec<String>,
+    /// Leap-26: machine-readable report part
+    /// (`message/delivery-status` or
+    /// `message/disposition-notification`), bounded, when
+    /// the message carried one.
+    pub report_body: Option<String>,
+    /// Leap-28: one-line TNEF (winmail.dat) decode summary
+    /// when the message carried an `application/ms-tnef`
+    /// part that was expanded into real attachments/body.
+    pub tnef_summary: Option<String>,
+    /// Leap-28: one-line S/MIME assessment summary when the
+    /// message carried a CMS part. Signature verification
+    /// only; chain trust is never claimed.
+    pub smime_summary: Option<String>,
+    /// Leap-30: raw RFC 2369 `List-Post` / `List-Help` /
+    /// `List-Subscribe` header values, bounded. Targets are
+    /// parsed and assessed in `leap30`; nothing is ever
+    /// fetched or followed automatically.
+    pub list_post: Option<String>,
+    pub list_help: Option<String>,
+    pub list_subscribe: Option<String>,
 }
 
 impl Message {
@@ -1553,6 +1955,12 @@ pub struct MailStore {
     pub pending_flag_changes: Vec<PendingFlagChange>,
     /// Permanent local deletions awaiting `UID EXPUNGE`.
     pub pending_expunges: Vec<PendingExpunge>,
+    /// Leap-24: local flag/move/delete edits on JMAP mail
+    /// awaiting `Email/set` push.
+    pub pending_jmap_edits: Vec<PendingJmapEdit>,
+    /// Leap-24: VacationResponse updates awaiting the next
+    /// JMAP sync cycle, one per account.
+    pub pending_vacation: Vec<PendingVacation>,
     /// Locally snoozed messages (hidden until their deadline).
     pub snoozed: SnoozeQueue,
     /// Leap-3: drafts scheduled for later send (still drafts
@@ -1577,6 +1985,30 @@ pub struct MailStore {
     /// `None` in older stores: the GUI falls back to the first
     /// configured account, then the first account.
     pub active_account_id: Option<AccountId>,
+    /// Leap-25 user-saved searches (smart folders beyond
+    /// the builtins). Absent in older stores: none saved.
+    pub saved_searches: Vec<SavedSearch>,
+    /// Leap-26 contacts (persisted as vCard text) and the
+    /// CardDAV account config/state (never the password).
+    pub address_book: AddressBook,
+    pub carddav: Option<crate::carddav_sync::CardDavConfig>,
+    /// Leap-29 conversation-view preference (enabled +
+    /// collapsed thread roots), serialized by
+    /// [`ConversationViewState`]. Absent in older stores:
+    /// flat list.
+    pub conversation_view: ConversationViewState,
+    /// Leap-31 S/MIME public-certificate store (private keys
+    /// are never imported or stored; keychain handles only).
+    pub cert_store: CertStore,
+    /// Leap-31 canned-response template library.
+    pub template_library: TemplateLibrary,
+    /// Leap-32 smart-folder book (pinned/editable/JSON over
+    /// operator queries; Leap-25 saved searches remain).
+    pub smart_folders: SmartFolderBook,
+    /// Leap-33 per-folder retention policies + legal holds.
+    pub folder_policies: FolderPolicyBook,
+    /// Leap-33 identities/signatures (no private keys).
+    pub identities: IdentityBook,
     next_id: u64,
 }
 
@@ -1599,6 +2031,7 @@ impl MailStore {
             email: email.to_string(),
             imap: None,
             smtp: None,
+            jmap: None,
             sync_state: SyncState::NotConfigured,
             auth_method: AuthMethod::Password,
         });
@@ -1613,6 +2046,7 @@ impl MailStore {
                 kind,
                 parent_id: None,
                 remote_status: None,
+                remote_id: None,
             });
         }
         id
@@ -1690,6 +2124,7 @@ impl MailStore {
             kind: FolderKind::Custom,
             parent_id: parent_id.map(str::to_string),
             remote_status: None,
+            remote_id: None,
         });
         Ok(id)
     }
@@ -1765,6 +2200,9 @@ impl MailStore {
             .iter()
             .any(|l| parse_imap_label_identity(l).is_some())
         {
+            // Leap-24: JMAP mail queues a keyword delta for
+            // the next Email/set push instead.
+            self.enqueue_jmap_keyword_delta(id, add, remove);
             return;
         }
         let account_id = msg.account_id.clone();
@@ -1856,17 +2294,171 @@ impl MailStore {
         }
     }
 
-    pub fn move_message(&mut self, id: &str, folder_id: &str) -> bool {
-        if self.folder(folder_id).is_none() {
-            return false;
+    /// Leap-24: queue a keyword delta for JMAP mail.
+    /// `\\Deleted` never travels here (permanent deletion is
+    /// a destroy edit). Local/demo mail is never queued.
+    fn enqueue_jmap_keyword_delta(&mut self, id: &str, add: Flags, remove: Flags) {
+        let Some(msg) = self.message(id) else { return };
+        let Some(email_id) = jmap_email_id_from_labels(&msg.labels).map(str::to_string) else {
+            return;
+        };
+        let account_id = msg.account_id.clone();
+        let add_kw = crate::jmap::keywords_from_flags(Flags {
+            deleted: false,
+            ..add
+        });
+        let remove_kw = crate::jmap::keywords_from_flags(Flags {
+            deleted: false,
+            ..remove
+        });
+        if add_kw.is_empty() && remove_kw.is_empty() {
+            return;
         }
-        match self.message_mut(id) {
-            Some(m) => {
-                m.folder_id = folder_id.to_string();
-                true
+        let now = crate::now_unix();
+        match self
+            .pending_jmap_edits
+            .iter_mut()
+            .find(|e| e.account_id == account_id && e.email_id == email_id)
+        {
+            Some(existing) => {
+                if existing.destroy {
+                    return;
+                }
+                existing.message_id = Some(id.to_string());
+                existing.absorb_keywords(&add_kw, &remove_kw);
             }
-            None => false,
+            None => {
+                let mut edit = PendingJmapEdit::new(&account_id, &email_id, Some(id), now);
+                edit.absorb_keywords(&add_kw, &remove_kw);
+                self.pending_jmap_edits.push(edit);
+            }
         }
+        self.pending_jmap_edits.retain(|e| !e.is_empty());
+    }
+
+    /// Leap-24: pending JMAP edits for one account, in
+    /// queue order.
+    pub fn pending_jmap_edits_for(&self, account_id: &str) -> Vec<&PendingJmapEdit> {
+        self.pending_jmap_edits
+            .iter()
+            .filter(|e| e.account_id == account_id)
+            .collect()
+    }
+
+    /// Leap-24: re-apply still-pending JMAP edits on top of
+    /// the server state a sync pull just wrote, so an
+    /// unpushed flag/move stays visible (and queued) instead
+    /// of appearing reverted. Destroy edits have no local
+    /// copy to re-apply; the pull guard in `jmap_sync`
+    /// keeps a pending-destroy email from resurrecting.
+    pub fn reapply_pending_jmap_edits(&mut self) {
+        for edit in self.pending_jmap_edits.clone() {
+            if edit.destroy {
+                continue;
+            }
+            let Some(msg) = self.messages.iter_mut().find(|m| {
+                m.account_id == edit.account_id
+                    && jmap_email_id_from_labels(&m.labels) == Some(edit.email_id.as_str())
+            }) else {
+                continue;
+            };
+            let (add, _) = crate::jmap::flags_from_keywords(&edit.add_keywords);
+            let (remove, _) = crate::jmap::flags_from_keywords(&edit.remove_keywords);
+            msg.flags.apply_delta(add, remove);
+            if let Some(dest) = &edit.move_to_folder_id {
+                msg.folder_id = dest.clone();
+            }
+        }
+    }
+
+    /// Leap-24: queue a VacationResponse update for the
+    /// next JMAP sync cycle (latest wins per account).
+    /// Returns the replaced queued value, if any, so an
+    /// agent undo can restore it.
+    pub fn queue_vacation_response(
+        &mut self,
+        account_id: &str,
+        vacation: JmapVacation,
+        now_unix: i64,
+    ) -> Option<PendingVacation> {
+        let pending = PendingVacation {
+            account_id: account_id.to_string(),
+            vacation,
+            queued_unix: now_unix,
+            attempts: 0,
+            last_error: None,
+        };
+        match self
+            .pending_vacation
+            .iter_mut()
+            .find(|p| p.account_id == account_id)
+        {
+            Some(existing) => Some(std::mem::replace(existing, pending)),
+            None => {
+                self.pending_vacation.push(pending);
+                None
+            }
+        }
+    }
+
+    /// Leap-24: drop a queued VacationResponse update
+    /// (agent undo / user cancel). Returns what was dropped.
+    pub fn cancel_pending_vacation(&mut self, account_id: &str) -> Option<PendingVacation> {
+        let index = self
+            .pending_vacation
+            .iter()
+            .position(|p| p.account_id == account_id)?;
+        Some(self.pending_vacation.remove(index))
+    }
+
+    pub fn move_message(&mut self, id: &str, folder_id: &str) -> bool {
+        let Some(dest) = self.folder(folder_id).cloned() else {
+            return false;
+        };
+        let Some(msg) = self.message(id).cloned() else {
+            return false;
+        };
+        if msg.folder_id == folder_id {
+            return true;
+        }
+        let source_folder_id = msg.folder_id.clone();
+        match self.message_mut(id) {
+            Some(m) => m.folder_id = folder_id.to_string(),
+            None => return false,
+        }
+        // Leap-24: filing JMAP mail queues a mailbox move
+        // for the next Email/set push. The local-only Outbox
+        // is never pushed (like IMAP pending moves), and a
+        // cross-account filing is a local copy move, not a
+        // server move.
+        if dest.kind != FolderKind::Outbox && dest.account_id == msg.account_id {
+            if let Some(email_id) = jmap_email_id_from_labels(&msg.labels).map(str::to_string) {
+                let now = crate::now_unix();
+                match self
+                    .pending_jmap_edits
+                    .iter_mut()
+                    .find(|e| e.account_id == msg.account_id && e.email_id == email_id)
+                {
+                    Some(existing) => {
+                        if !existing.destroy {
+                            if existing.move_to_folder_id.is_none() {
+                                existing.move_from_folder_id = Some(source_folder_id);
+                            }
+                            existing.move_to_folder_id = Some(folder_id.to_string());
+                            existing.message_id = Some(id.to_string());
+                        }
+                    }
+                    None => {
+                        let mut edit =
+                            PendingJmapEdit::new(&msg.account_id, &email_id, Some(id), now);
+                        edit.move_from_folder_id = Some(source_folder_id);
+                        edit.move_to_folder_id = Some(folder_id.to_string());
+                        self.pending_jmap_edits.push(edit);
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Move to the owning account's Trash. Already in Trash means
@@ -1908,6 +2500,17 @@ impl MailStore {
             if !self.pending_expunges.contains(&pending) {
                 self.pending_expunges.push(pending);
             }
+        }
+        // Leap-24: JMAP mail queues a destroy edit capturing
+        // the remote id before the local copy goes; it
+        // supersedes any pending flag/move edit.
+        if let Some(email_id) = jmap_email_id_from_labels(&msg.labels).map(str::to_string) {
+            self.pending_jmap_edits
+                .retain(|e| !(e.account_id == msg.account_id && e.email_id == email_id));
+            let mut edit =
+                PendingJmapEdit::new(&msg.account_id, &email_id, None, crate::now_unix());
+            edit.destroy = true;
+            self.pending_jmap_edits.push(edit);
         }
         self.pending_flag_changes.retain(|c| c.message_id != id);
         let before = self.messages.len();
@@ -3161,6 +3764,27 @@ pub struct ParsedMessage {
     pub authentication: Option<SenderAuthentication>,
     pub autocrypt: Option<String>,
     pub autocrypt_gossip: Vec<String>,
+    /// Leap-26: raw ARC header lines (`ARC-Seal: ...` etc.),
+    /// bounded, kept so the reading pane can validate the
+    /// chain structure later. Presence is not trust: no
+    /// cryptographic verification is claimed.
+    pub arc_headers: Vec<String>,
+    /// Leap-26: machine-readable report part
+    /// (`message/delivery-status` or
+    /// `message/disposition-notification`), bounded, when
+    /// the message carried one.
+    pub report_body: Option<String>,
+    /// Leap-28: one-line TNEF (winmail.dat) decode summary
+    /// when the message carried an `application/ms-tnef`
+    /// part that was expanded into real attachments/body.
+    pub tnef_summary: Option<String>,
+    /// Leap-28: one-line S/MIME assessment summary when the
+    /// message carried a CMS part. Signature verification
+    /// only; chain trust is never claimed.
+    pub smime_summary: Option<String>,
+    pub list_post: Option<String>,
+    pub list_help: Option<String>,
+    pub list_subscribe: Option<String>,
 }
 
 fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
@@ -3229,6 +3853,13 @@ pub fn decode_transfer_bytes(body: &[u8], encoding: Option<&str>) -> Result<Vec<
 struct MimeBudget {
     parts: usize,
     stored_attachment_bytes: usize,
+    /// Leap-28 summaries collected during the walk (TNEF
+    /// expansion / S/MIME assessment), surfaced on
+    /// `ParsedMessage`.
+    tnef_summary: Option<String>,
+    tnef_body_text: Option<String>,
+    smime_summary: Option<String>,
+    smime_body_text: Option<String>,
 }
 
 /// `section` is this part's IMAP section (`""` for a multipart
@@ -3243,6 +3874,7 @@ fn collect_parts(
     body: &str,
     text: &mut Option<String>,
     html: &mut Option<String>,
+    report: &mut Option<String>,
     attachments: &mut Vec<Attachment>,
     depth: usize,
     section: &str,
@@ -3289,6 +3921,7 @@ fn collect_parts(
                     pbody,
                     text,
                     html,
+                    report,
                     attachments,
                     depth + 1,
                     &child,
@@ -3319,6 +3952,7 @@ fn collect_parts(
             pbody.to_string(),
             text,
             html,
+            report,
             attachments,
             depth + 1,
             section,
@@ -3327,6 +3961,97 @@ fn collect_parts(
         return;
     }
 
+    // Leap-26: delivery/disposition report parts are kept
+    // verbatim (bounded) for the delivery center instead of
+    // being flattened into body text or an attachment.
+    if (ctype == "message/delivery-status" || ctype == "message/disposition-notification")
+        && report.is_none()
+    {
+        let (bytes, _) = decode_transfer_capped(body, encoding, crate::dsn::MAX_DSN_BYTES);
+        *report = Some(String::from_utf8_lossy(&bytes).trim().to_string());
+        return;
+    }
+    // Leap-28: TNEF (winmail.dat) expands into the real
+    // attachments and body Outlook hid inside it. On decode
+    // failure the part falls through as a plain attachment
+    // with the failure named in the summary, never silently.
+    let is_tnef_part = ctype == "application/ms-tnef"
+        || filename
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case("winmail.dat"));
+    if is_tnef_part {
+        let (bytes, total) = decode_transfer_capped(body, encoding, crate::tnef::MAX_TNEF_BYTES);
+        if total <= crate::tnef::MAX_TNEF_BYTES as u64 {
+            match crate::tnef::decode_tnef(&bytes) {
+                Ok(decoded) => {
+                    if budget.tnef_body_text.is_none() {
+                        budget.tnef_body_text = decoded.body_text.clone();
+                    }
+                    if html.is_none() {
+                        *html = decoded.body_html.clone();
+                    }
+                    let tnef_summary = decoded.summary();
+                    for att in decoded.attachments {
+                        if attachments.len() >= MAX_MIME_ATTACHMENTS {
+                            break;
+                        }
+                        let name = sanitize_attachment_filename(&att.filename);
+                        let remaining = MAX_TOTAL_STORED_ATTACHMENT_BYTES
+                            .saturating_sub(budget.stored_attachment_bytes);
+                        let stored = if att.data.len() <= remaining
+                            && att.data.len() <= MAX_STORED_ATTACHMENT_BYTES
+                        {
+                            budget.stored_attachment_bytes += att.data.len();
+                            Attachment::with_data(&name, &att.content_type, att.data)
+                        } else {
+                            Attachment::metadata(
+                                &name,
+                                &att.content_type,
+                                att.declared_size.max(att.data.len() as u64),
+                            )
+                        };
+                        attachments.push(stored);
+                    }
+                    budget.tnef_summary = Some(tnef_summary);
+                    return;
+                }
+                Err(e) => {
+                    budget.tnef_summary = Some(format!("Outlook TNEF part not decoded: {e}"));
+                }
+            }
+        } else {
+            budget.tnef_summary = Some("Outlook TNEF part exceeds the decode size cap".into());
+        }
+    }
+    // Leap-28: S/MIME CMS parts are assessed (and opaque
+    // signed content recovered as the body when no text part
+    // exists); the part itself stays as an attachment so the
+    // original bytes are never lost. Chain trust is never
+    // claimed in the summary.
+    if crate::smime::is_smime_content_type(&ctype) {
+        let (bytes, total) = decode_transfer_capped(body, encoding, crate::smime::MAX_SMIME_BYTES);
+        if total <= crate::smime::MAX_SMIME_BYTES as u64 {
+            match crate::smime::assess_smime(&bytes, None, 0) {
+                Ok(report) => {
+                    if budget.smime_body_text.is_none() {
+                        if let Some(content) = &report.encapsulated_content {
+                            let text = String::from_utf8_lossy(content)
+                                .replace("\r\n", "\n")
+                                .trim()
+                                .to_string();
+                            if !text.is_empty() {
+                                budget.smime_body_text = Some(text);
+                            }
+                        }
+                    }
+                    budget.smime_summary = Some(report.summary.clone());
+                }
+                Err(e) => {
+                    budget.smime_summary = Some(format!("S/MIME part not assessed: {e}"));
+                }
+            }
+        }
+    }
     // Calendar invites keep their bytes as an attachment so
     // the reading pane can parse the VEVENT and build an RSVP
     // reply; as plain text the invite would be flattened and
@@ -3388,6 +4113,7 @@ fn collect_parts_owned(
     body: String,
     text: &mut Option<String>,
     html: &mut Option<String>,
+    report: &mut Option<String>,
     attachments: &mut Vec<Attachment>,
     depth: usize,
     section: &str,
@@ -3398,6 +4124,7 @@ fn collect_parts_owned(
         &body,
         text,
         html,
+        report,
         attachments,
         depth,
         section,
@@ -3414,6 +4141,7 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         parse_content_type(get_header(&headers, "content-type").unwrap_or("text/plain"));
     let mut text = None;
     let mut html = None;
+    let mut report = None;
     let mut attachments = Vec::new();
     let mut budget = MimeBudget::default();
     collect_parts(
@@ -3421,6 +4149,7 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         body,
         &mut text,
         &mut html,
+        &mut report,
         &mut attachments,
         0,
         "",
@@ -3460,7 +4189,10 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
             .map(parse_id_list)
             .unwrap_or_default(),
         content_type,
-        body_text: text.unwrap_or_default(),
+        body_text: text
+            .or_else(|| budget.tnef_body_text.clone())
+            .or_else(|| budget.smime_body_text.clone())
+            .unwrap_or_default(),
         body_html: html,
         attachments,
         list_unsubscribe: get_header(&headers, "list-unsubscribe")
@@ -3468,6 +4200,10 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         list_unsubscribe_post: get_header(&headers, "list-unsubscribe-post")
             .is_some_and(|v| v.to_ascii_lowercase().contains("one-click")),
         list_id: get_header(&headers, "list-id").map(|v| v.trim().chars().take(1024).collect()),
+        list_post: get_header(&headers, "list-post").map(|v| v.trim().chars().take(4096).collect()),
+        list_help: get_header(&headers, "list-help").map(|v| v.trim().chars().take(4096).collect()),
+        list_subscribe: get_header(&headers, "list-subscribe")
+            .map(|v| v.trim().chars().take(4096).collect()),
         auto_submitted: get_header(&headers, "auto-submitted").and_then(AutoSubmitted::parse),
         authentication,
         // Leap-16: keep the raw Autocrypt header (bounded:
@@ -3482,6 +4218,28 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
             .filter(|v| !v.is_empty() && v.len() <= 16_384)
             .take(8)
             .collect(),
+        arc_headers: headers
+            .iter()
+            .filter(|h| {
+                matches!(
+                    h.name.as_str(),
+                    "arc-seal" | "arc-message-signature" | "arc-authentication-results"
+                )
+            })
+            .take(crate::arc::MAX_ARC_HEADERS)
+            .map(|h| {
+                let name = match h.name.as_str() {
+                    "arc-seal" => "ARC-Seal",
+                    "arc-message-signature" => "ARC-Message-Signature",
+                    _ => "ARC-Authentication-Results",
+                };
+                format!("{name}: {}", h.value.trim())
+            })
+            .filter(|line| line.len() <= crate::arc::MAX_ARC_HEADER_BYTES)
+            .collect(),
+        report_body: report,
+        tnef_summary: budget.tnef_summary.clone(),
+        smime_summary: budget.smime_summary.clone(),
         headers,
     }
 }
@@ -3522,6 +4280,13 @@ impl ParsedMessage {
             authentication: self.authentication,
             autocrypt: self.autocrypt,
             autocrypt_gossip: self.autocrypt_gossip,
+            arc_headers: self.arc_headers,
+            report_body: self.report_body,
+            tnef_summary: self.tnef_summary,
+            smime_summary: self.smime_summary,
+            list_post: self.list_post,
+            list_help: self.list_help,
+            list_subscribe: self.list_subscribe,
         }
     }
 }
@@ -3571,6 +4336,12 @@ pub struct ComposeDraft {
     /// (possibly encrypted) inner part; the outgoing builder
     /// must not wrap it again. `None` for ordinary drafts.
     pub pgp_mime_content_type: Option<String>,
+    /// Leap-30 compose crypto state (serialized
+    /// `leap30::DraftCryptoState`): mode, subject-protection
+    /// choice and the recipients the user explicitly
+    /// confirmed a plaintext downgrade for. No key material,
+    /// no passphrase, ever.
+    pub crypto_state: Option<String>,
 }
 
 impl ComposeDraft {
@@ -3597,6 +4368,7 @@ impl ComposeDraft {
             remote_uid_validity: None,
             uploaded_revision: None,
             pgp_mime_content_type: None,
+            crypto_state: None,
         }
     }
 
@@ -3790,6 +4562,13 @@ impl ComposeDraft {
             authentication: None,
             autocrypt: None,
             autocrypt_gossip: Vec::new(),
+            arc_headers: Vec::new(),
+            report_body: None,
+            tnef_summary: None,
+            smime_summary: None,
+            list_post: None,
+            list_help: None,
+            list_subscribe: None,
         }
     }
 
@@ -4170,6 +4949,13 @@ fn demo_msg(
         authentication: None,
         autocrypt: None,
         autocrypt_gossip: Vec::new(),
+        arc_headers: Vec::new(),
+        report_body: None,
+        tnef_summary: None,
+        smime_summary: None,
+        list_post: None,
+        list_help: None,
+        list_subscribe: None,
     }
 }
 
@@ -4309,6 +5095,13 @@ pub fn demo_mailbox(now_unix: i64) -> MailStore {
             .into(),
     );
     news.list_unsubscribe_post = true;
+    news.list_post = Some("<mailto:rust-ui-weekly@lists.example.com>".into());
+    news.list_help =
+        Some("<https://lists.example.com/help>, <mailto:help@lists.example.com>".into());
+    news.list_subscribe = Some(
+        "<https://lists.example.com/subscribe>, <mailto:join@lists.example.com?subject=subscribe>"
+            .into(),
+    );
     store.add_message(news);
 
     // Calendar invite with a real text/calendar part so the
@@ -4951,6 +5744,141 @@ fn server_from_json(j: Option<&Json>) -> Option<ServerConfig> {
     })
 }
 
+fn vacation_json(v: &Option<JmapVacation>) -> Json {
+    match v {
+        None => Json::Null,
+        Some(v) => Json::Obj(vec![
+            ("enabled".into(), Json::Bool(v.enabled)),
+            (
+                "from_date".into(),
+                v.from_date.clone().map(Json::Str).unwrap_or(Json::Null),
+            ),
+            (
+                "to_date".into(),
+                v.to_date.clone().map(Json::Str).unwrap_or(Json::Null),
+            ),
+            (
+                "subject".into(),
+                v.subject.clone().map(Json::Str).unwrap_or(Json::Null),
+            ),
+            (
+                "text_body".into(),
+                v.text_body.clone().map(Json::Str).unwrap_or(Json::Null),
+            ),
+            (
+                "html_body".into(),
+                v.html_body.clone().map(Json::Str).unwrap_or(Json::Null),
+            ),
+        ]),
+    }
+}
+
+fn vacation_from_json(j: Option<&Json>) -> Option<JmapVacation> {
+    let j = j?;
+    if matches!(j, Json::Null) {
+        return None;
+    }
+    let bounded = |key: &str, max: usize| -> Option<String> {
+        j.get(key)
+            .and_then(Json::as_str)
+            .filter(|v| {
+                v.len() <= max && !v.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+            })
+            .map(str::to_string)
+    };
+    Some(JmapVacation {
+        enabled: j.get("enabled").and_then(Json::as_bool).unwrap_or(false),
+        from_date: bounded("from_date", 64),
+        to_date: bounded("to_date", 64),
+        subject: bounded("subject", 998),
+        text_body: bounded("text_body", 65_536),
+        html_body: bounded("html_body", 65_536),
+    })
+}
+
+fn jmap_json(j: &Option<JmapAccountConfig>) -> Json {
+    match j {
+        None => Json::Null,
+        Some(j) => Json::Obj(vec![
+            ("session_url".into(), Json::Str(j.session_url.clone())),
+            ("username".into(), Json::Str(j.username.clone())),
+            ("auth_mode".into(), Json::Str(j.auth_mode.as_str().into())),
+            (
+                "api_url".into(),
+                j.api_url.clone().map(Json::Str).unwrap_or(Json::Null),
+            ),
+            (
+                "remote_account_id".into(),
+                j.remote_account_id
+                    .clone()
+                    .map(Json::Str)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "email_state".into(),
+                j.email_state.clone().map(Json::Str).unwrap_or(Json::Null),
+            ),
+            (
+                "mailbox_state".into(),
+                j.mailbox_state.clone().map(Json::Str).unwrap_or(Json::Null),
+            ),
+            (
+                "vacation_state".into(),
+                j.vacation_state
+                    .clone()
+                    .map(Json::Str)
+                    .unwrap_or(Json::Null),
+            ),
+            ("vacation".into(), vacation_json(&j.vacation)),
+            (
+                "vacation_fetched_unix".into(),
+                j.vacation_fetched_unix
+                    .map(|v| Json::Num(v as f64))
+                    .unwrap_or(Json::Null),
+            ),
+        ]),
+    }
+}
+
+fn jmap_from_json(j: Option<&Json>) -> Option<JmapAccountConfig> {
+    let j = j?;
+    if matches!(j, Json::Null) {
+        return None;
+    }
+    let session_url = j.str_or("session_url", "");
+    if session_url.is_empty() {
+        return None;
+    }
+    Some(JmapAccountConfig {
+        session_url,
+        username: j.str_or("username", ""),
+        auth_mode: j
+            .get("auth_mode")
+            .and_then(Json::as_str)
+            .and_then(JmapAuthMode::from_str)
+            .unwrap_or_default(),
+        api_url: j.get("api_url").and_then(Json::as_str).map(str::to_string),
+        remote_account_id: j
+            .get("remote_account_id")
+            .and_then(Json::as_str)
+            .map(str::to_string),
+        email_state: j
+            .get("email_state")
+            .and_then(Json::as_str)
+            .map(str::to_string),
+        mailbox_state: j
+            .get("mailbox_state")
+            .and_then(Json::as_str)
+            .map(str::to_string),
+        vacation_state: j
+            .get("vacation_state")
+            .and_then(Json::as_str)
+            .map(str::to_string),
+        vacation: vacation_from_json(j.get("vacation")),
+        vacation_fetched_unix: j.get("vacation_fetched_unix").and_then(Json::as_i64),
+    })
+}
+
 fn condition_json(c: &Condition) -> Json {
     let (kind, value) = match c {
         Condition::FromContains(v) => ("from-contains", Some(v.clone())),
@@ -5058,6 +5986,7 @@ impl MailStore {
                                 ("email".into(), Json::Str(a.email.clone())),
                                 ("imap".into(), server_json(&a.imap)),
                                 ("smtp".into(), server_json(&a.smtp)),
+                                ("jmap".into(), jmap_json(&a.jmap)),
                                 ("sync_state".into(), Json::Str(a.sync_state.as_str().into())),
                                 ("auth_method".into(), Json::Str(a.auth_method.as_str())),
                             ])
@@ -5085,6 +6014,10 @@ impl MailStore {
                                     f.remote_status
                                         .map(folder_status_json)
                                         .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "remote_id".into(),
+                                    f.remote_id.clone().map(Json::Str).unwrap_or(Json::Null),
                                 ),
                             ])
                         })
@@ -5174,6 +6107,34 @@ impl MailStore {
                                     m.autocrypt.clone().map(Json::Str).unwrap_or(Json::Null),
                                 ),
                                 ("autocrypt_gossip".into(), strings_json(&m.autocrypt_gossip)),
+                                ("arc_headers".into(), strings_json(&m.arc_headers)),
+                                (
+                                    "report_body".into(),
+                                    m.report_body.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "tnef_summary".into(),
+                                    m.tnef_summary.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "smime_summary".into(),
+                                    m.smime_summary.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "list_post".into(),
+                                    m.list_post.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "list_help".into(),
+                                    m.list_help.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "list_subscribe".into(),
+                                    m.list_subscribe
+                                        .clone()
+                                        .map(Json::Str)
+                                        .unwrap_or(Json::Null),
+                                ),
                             ])
                         })
                         .collect(),
@@ -5249,6 +6210,10 @@ impl MailStore {
                                         .map(Json::Str)
                                         .unwrap_or(Json::Null),
                                 ),
+                                (
+                                    "crypto_state".into(),
+                                    d.crypto_state.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
                             ])
                         })
                         .collect(),
@@ -5260,6 +6225,23 @@ impl MailStore {
                 Json::Str(self.scheduled_sends.serialize()),
             ),
             ("follow_ups".into(), Json::Str(self.follow_ups.serialize())),
+            ("cert_store".into(), Json::Str(self.cert_store.serialize())),
+            (
+                "template_library".into(),
+                Json::Str(self.template_library.export_json()),
+            ),
+            (
+                "smart_folders".into(),
+                Json::Str(self.smart_folders.export_json()),
+            ),
+            (
+                "folder_policies".into(),
+                Json::Str(self.folder_policies.export_json()),
+            ),
+            (
+                "identities".into(),
+                Json::Str(self.identities.export_json()),
+            ),
             (
                 "sender_list".into(),
                 Json::Str(self.sender_list.serialize()),
@@ -5270,6 +6252,46 @@ impl MailStore {
             ),
             ("vacation".into(), Json::Str(self.vacation.serialize())),
             ("quota".into(), Json::Str(self.quota.serialize())),
+            (
+                "saved_searches".into(),
+                Json::Str(SavedSearch::list_to_text(&self.saved_searches)),
+            ),
+            (
+                "conversation_view".into(),
+                Json::Str(self.conversation_view.serialize()),
+            ),
+            (
+                "address_book".into(),
+                Json::Str(write_vcards(&self.address_book.contacts)),
+            ),
+            (
+                "carddav".into(),
+                self.carddav
+                    .as_ref()
+                    .map(|c| {
+                        Json::Obj(vec![
+                            ("server_url".into(), Json::Str(c.server_url.clone())),
+                            ("username".into(), Json::Str(c.username.clone())),
+                            (
+                                "collection_href".into(),
+                                Json::Str(c.collection_href.clone()),
+                            ),
+                            (
+                                "collection_name".into(),
+                                Json::Str(c.collection_name.clone()),
+                            ),
+                            (
+                                "last_sync_unix".into(),
+                                c.last_sync_unix
+                                    .map(|t| Json::Num(t as f64))
+                                    .unwrap_or(Json::Null),
+                            ),
+                            ("last_error".into(), Json::Str(c.last_error.clone())),
+                            ("state".into(), Json::Str(c.state.clone())),
+                        ])
+                    })
+                    .unwrap_or(Json::Null),
+            ),
             (
                 "rules".into(),
                 Json::Arr(
@@ -5327,6 +6349,10 @@ impl MailStore {
                                 (
                                     "last_error".into(),
                                     q.last_error.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "jmap_email_id".into(),
+                                    q.jmap_email_id.clone().map(Json::Str).unwrap_or(Json::Null),
                                 ),
                             ])
                         })
@@ -5430,6 +6456,67 @@ impl MailStore {
                         .collect(),
                 ),
             ),
+            (
+                "pending_jmap_edits".into(),
+                Json::Arr(
+                    self.pending_jmap_edits
+                        .iter()
+                        .map(|e| {
+                            Json::Obj(vec![
+                                ("account_id".into(), Json::Str(e.account_id.clone())),
+                                ("email_id".into(), Json::Str(e.email_id.clone())),
+                                (
+                                    "message_id".into(),
+                                    e.message_id.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                ("add_keywords".into(), strings_json(&e.add_keywords)),
+                                ("remove_keywords".into(), strings_json(&e.remove_keywords)),
+                                (
+                                    "move_to_folder_id".into(),
+                                    e.move_to_folder_id
+                                        .clone()
+                                        .map(Json::Str)
+                                        .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "move_from_folder_id".into(),
+                                    e.move_from_folder_id
+                                        .clone()
+                                        .map(Json::Str)
+                                        .unwrap_or(Json::Null),
+                                ),
+                                ("destroy".into(), Json::Bool(e.destroy)),
+                                ("queued_unix".into(), Json::Num(e.queued_unix as f64)),
+                                ("attempts".into(), Json::Num(e.attempts as f64)),
+                                (
+                                    "last_error".into(),
+                                    e.last_error.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "pending_vacation".into(),
+                Json::Arr(
+                    self.pending_vacation
+                        .iter()
+                        .map(|p| {
+                            Json::Obj(vec![
+                                ("account_id".into(), Json::Str(p.account_id.clone())),
+                                ("vacation".into(), vacation_json(&Some(p.vacation.clone()))),
+                                ("queued_unix".into(), Json::Num(p.queued_unix as f64)),
+                                ("attempts".into(), Json::Num(p.attempts as f64)),
+                                (
+                                    "last_error".into(),
+                                    p.last_error.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
         ])
     }
 
@@ -5456,6 +6543,8 @@ impl MailStore {
                 email: a.str_or("email", ""),
                 imap: server_from_json(a.get("imap")),
                 smtp: server_from_json(a.get("smtp")),
+                // Absent in older stores: not a JMAP account.
+                jmap: jmap_from_json(a.get("jmap")),
                 sync_state: a
                     .get("sync_state")
                     .and_then(Json::as_str)
@@ -5485,6 +6574,10 @@ impl MailStore {
                     .map(str::to_string),
                 // Absent in older stores: no server counts known.
                 remote_status: f.get("remote_status").and_then(folder_status_from_json),
+                remote_id: f
+                    .get("remote_id")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
             });
         }
         for m in j.get("messages").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -5567,6 +6660,38 @@ impl MailStore {
                     .filter(|v| v.len() <= 16_384)
                     .take(8)
                     .collect(),
+                arc_headers: strings_from_json(m.get("arc_headers"))
+                    .into_iter()
+                    .filter(|v| v.len() <= crate::arc::MAX_ARC_HEADER_BYTES)
+                    .take(crate::arc::MAX_ARC_HEADERS)
+                    .collect(),
+                report_body: m
+                    .get("report_body")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .filter(|v| v.len() <= crate::dsn::MAX_DSN_BYTES),
+                tnef_summary: m
+                    .get("tnef_summary")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .filter(|v| v.len() <= 1024),
+                smime_summary: m
+                    .get("smime_summary")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .filter(|v| v.len() <= 1024),
+                list_post: m
+                    .get("list_post")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                list_help: m
+                    .get("list_help")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                list_subscribe: m
+                    .get("list_subscribe")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
             });
         }
         for d in j.get("drafts").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -5613,6 +6738,11 @@ impl MailStore {
                     .get("pgp_mime_content_type")
                     .and_then(Json::as_str)
                     .map(str::to_string),
+                crypto_state: d
+                    .get("crypto_state")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .filter(|v| v.len() <= 8192),
             });
         }
         if let Some(text) = j.get("snoozed").and_then(Json::as_str) {
@@ -5623,6 +6753,23 @@ impl MailStore {
         }
         if let Some(text) = j.get("follow_ups").and_then(Json::as_str) {
             store.follow_ups = FollowUpQueue::deserialize(text);
+        }
+        if let Some(text) = j.get("cert_store").and_then(Json::as_str) {
+            // Re-validated on load (re-parsed from DER).
+            store.cert_store = CertStore::deserialize(text).0;
+        }
+        if let Some(text) = j.get("template_library").and_then(Json::as_str) {
+            store.template_library = TemplateLibrary::deserialize(text).0;
+        }
+        if let Some(text) = j.get("smart_folders").and_then(Json::as_str) {
+            // Re-validated on load; invalid rows are dropped.
+            store.smart_folders = SmartFolderBook::deserialize(text).0;
+        }
+        if let Some(text) = j.get("folder_policies").and_then(Json::as_str) {
+            store.folder_policies = FolderPolicyBook::deserialize(text).0;
+        }
+        if let Some(text) = j.get("identities").and_then(Json::as_str) {
+            store.identities = IdentityBook::deserialize(text).0;
         }
         if let Some(text) = j.get("sender_list").and_then(Json::as_str) {
             store.sender_list = SenderList::deserialize(text);
@@ -5635,6 +6782,36 @@ impl MailStore {
         }
         if let Some(text) = j.get("quota").and_then(Json::as_str) {
             store.quota = crate::quota::QuotaBook::deserialize(text);
+        }
+        if let Some(text) = j.get("saved_searches").and_then(Json::as_str) {
+            // Strict parse; a corrupt record keeps no saved
+            // searches rather than inventing some (the rest
+            // of the mailbox still loads).
+            store.saved_searches = SavedSearch::list_from_text(text).unwrap_or_default();
+        }
+        if let Some(text) = j.get("conversation_view").and_then(Json::as_str) {
+            store.conversation_view = ConversationViewState::deserialize(text);
+        }
+        if let Some(text) = j.get("address_book").and_then(Json::as_str) {
+            let (contacts, _report) = parse_vcards(text);
+            for contact in contacts {
+                // Duplicate-email cards in a hand-edited store
+                // are skipped, never merged silently.
+                let _ = store.address_book.add(contact, 0);
+            }
+        }
+        if let Some(c) = j.get("carddav") {
+            if c.get("server_url").is_some() {
+                store.carddav = Some(crate::carddav_sync::CardDavConfig {
+                    server_url: c.str_or("server_url", ""),
+                    username: c.str_or("username", ""),
+                    collection_href: c.str_or("collection_href", ""),
+                    collection_name: c.str_or("collection_name", ""),
+                    last_sync_unix: c.get("last_sync_unix").and_then(Json::as_i64),
+                    last_error: c.str_or("last_error", ""),
+                    state: c.str_or("state", ""),
+                });
+            }
         }
         for r in j.get("rules").and_then(Json::as_arr).unwrap_or(&[]) {
             store.rules.push(Rule {
@@ -5689,6 +6866,11 @@ impl MailStore {
                 last_error: q
                     .get("last_error")
                     .and_then(Json::as_str)
+                    .map(str::to_string),
+                jmap_email_id: q
+                    .get("jmap_email_id")
+                    .and_then(Json::as_str)
+                    .filter(|v| !v.is_empty() && v.len() <= 255)
                     .map(str::to_string),
             });
         }
@@ -5803,6 +6985,123 @@ impl MailStore {
             if !store.pending_expunges.contains(&pending) {
                 store.pending_expunges.push(pending);
             }
+        }
+        // Leap-24: pending JMAP edits. Absent in older
+        // stores. Malformed entries are dropped, never
+        // trusted: empty/control ids, invalid keywords,
+        // empty edits, duplicates coalesced.
+        for e in j
+            .get("pending_jmap_edits")
+            .and_then(Json::as_arr)
+            .unwrap_or(&[])
+            .iter()
+            .take(10_000)
+        {
+            let account_id = e.str_or("account_id", "");
+            let email_id = e.str_or("email_id", "");
+            if account_id.is_empty()
+                || email_id.is_empty()
+                || email_id.len() > 255
+                || email_id.chars().any(|c| c.is_control())
+            {
+                continue;
+            }
+            let keywords = |key: &str| -> Vec<String> {
+                e.get(key)
+                    .and_then(Json::as_arr)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .filter(|kw| crate::jmap::validate_keyword(kw).is_ok())
+                    .take(64)
+                    .map(str::to_string)
+                    .collect()
+            };
+            let mut edit = PendingJmapEdit {
+                account_id: account_id.clone(),
+                email_id: email_id.clone(),
+                message_id: e
+                    .get("message_id")
+                    .and_then(Json::as_str)
+                    .filter(|v| !v.is_empty() && v.len() <= 512)
+                    .map(str::to_string),
+                add_keywords: Vec::new(),
+                remove_keywords: Vec::new(),
+                move_to_folder_id: e
+                    .get("move_to_folder_id")
+                    .and_then(Json::as_str)
+                    .filter(|v| !v.is_empty() && v.len() <= 512)
+                    .map(str::to_string),
+                move_from_folder_id: e
+                    .get("move_from_folder_id")
+                    .and_then(Json::as_str)
+                    .filter(|v| !v.is_empty() && v.len() <= 512)
+                    .map(str::to_string),
+                destroy: e.get("destroy").and_then(Json::as_bool).unwrap_or(false),
+                queued_unix: e.get("queued_unix").and_then(Json::as_i64).unwrap_or(0),
+                attempts: e.get("attempts").and_then(Json::as_u64).unwrap_or(0) as u32,
+                last_error: e
+                    .get("last_error")
+                    .and_then(Json::as_str)
+                    .filter(|v| v.len() <= 1024)
+                    .map(str::to_string),
+            };
+            edit.absorb_keywords(&keywords("add_keywords"), &keywords("remove_keywords"));
+            if edit.is_empty() {
+                continue;
+            }
+            match store
+                .pending_jmap_edits
+                .iter_mut()
+                .find(|x| x.account_id == account_id && x.email_id == email_id)
+            {
+                Some(existing) => {
+                    if edit.destroy {
+                        *existing = edit;
+                    } else if !existing.destroy {
+                        existing.absorb_keywords(&edit.add_keywords, &edit.remove_keywords);
+                        if edit.move_to_folder_id.is_some() {
+                            if existing.move_to_folder_id.is_none() {
+                                existing.move_from_folder_id = edit.move_from_folder_id;
+                            }
+                            existing.move_to_folder_id = edit.move_to_folder_id;
+                        }
+                    }
+                }
+                None => store.pending_jmap_edits.push(edit),
+            }
+        }
+        store.pending_jmap_edits.retain(|e| !e.is_empty());
+        for p in j
+            .get("pending_vacation")
+            .and_then(Json::as_arr)
+            .unwrap_or(&[])
+            .iter()
+            .take(256)
+        {
+            let account_id = p.str_or("account_id", "");
+            let Some(vacation) = vacation_from_json(p.get("vacation")) else {
+                continue;
+            };
+            if account_id.is_empty()
+                || store
+                    .pending_vacation
+                    .iter()
+                    .any(|x| x.account_id == account_id)
+            {
+                continue;
+            }
+            store.pending_vacation.push(PendingVacation {
+                account_id,
+                vacation,
+                queued_unix: p.get("queued_unix").and_then(Json::as_i64).unwrap_or(0),
+                attempts: p.get("attempts").and_then(Json::as_u64).unwrap_or(0) as u32,
+                last_error: p
+                    .get("last_error")
+                    .and_then(Json::as_str)
+                    .filter(|v| v.len() <= 1024)
+                    .map(str::to_string),
+            });
         }
         Ok(store)
     }
@@ -6036,6 +7335,78 @@ pub enum ViewChoice {
     /// inbox; render/demo seeds pending handoffs in memory,
     /// nothing contacted or queued).
     Handoff,
+    /// Account dialog in JMAP mode (Leap-23; render/demo
+    /// seeds fake JMAP values, nothing contacted).
+    Jmap,
+    /// Reading pane on a message with a safety banner
+    /// (Leap-23; render/demo seeds a risky demo message,
+    /// nothing contacted).
+    Safety,
+    /// Vacation reply dialog (Leap-24 JMAP
+    /// VacationResponse; render/demo seeds a cached server
+    /// value, nothing contacted).
+    Vacation,
+    /// Account dialog after autodiscovery filled the
+    /// servers (Leap-25; render/demo seeds the found
+    /// settings, nothing contacted).
+    Autodiscover,
+    /// Rules manager dialog (Leap-25; render/demo shows
+    /// the demo rules, nothing contacted).
+    Rules,
+    /// Contacts dialog (Leap-26; render/demo seeds demo
+    /// contacts, nothing contacted).
+    Contacts,
+    /// Delivery center dialog (Leap-26; render/demo seeds
+    /// a DSN/MDN, nothing contacted).
+    Delivery,
+    /// Reading pane on a message with TNEF + S/MIME banners
+    /// (Leap-28; render/demo seeds summaries, nothing
+    /// contacted).
+    Trust,
+    /// Server Scripts (ManageSieve) dialog (Leap-29;
+    /// render/demo seeds demo scripts, not connected).
+    Scripts,
+    /// Duplicate review dialog (Leap-29; render/demo seeds
+    /// duplicate copies in memory).
+    Duplicates,
+    /// Conversation (threaded) message list (Leap-29).
+    Threads,
+    /// Mailing-list banner + actions dialog (Leap-30).
+    ListActions,
+    /// Autocrypt peer readiness dialog (Leap-30).
+    Autocrypt,
+    /// Compose crypto readiness matrix (Leap-30).
+    ComposeCrypto,
+    /// S/MIME certificate manager (Leap-31).
+    Certs,
+    /// Canned-response template picker/editor (Leap-31).
+    Templates,
+    /// Snooze + follow-up reminder list (Leap-31).
+    Reminders,
+    /// Contacts/groups/birthdays completion (Leap-32).
+    Contacts32,
+    /// Mailbox import/export (Leap-32).
+    ImportExport,
+    /// Smart-folder manager (Leap-32).
+    Smart32,
+    /// Account diagnostics (Leap-32).
+    Diagnostics,
+    /// Smart-query editor + import/export apply (Leap-33).
+    SmartEdit,
+    /// Retention policies + legal hold (Leap-33).
+    Retention,
+    /// Source inspector + print preview (Leap-33).
+    SourcePrint,
+    /// Identities and signatures (Leap-33).
+    Identities,
+    /// Focused-inbox triage queue (Leap-34).
+    Focus,
+    /// Waiting-on follow-up tracker (Leap-34).
+    Waiting,
+    /// Attachment audit (Leap-34).
+    AttachAudit,
+    /// Folder growth/quota forecast (Leap-34).
+    Forecast,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6111,9 +7482,38 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "pgp" => ViewChoice::Pgp,
                     "keys" => ViewChoice::Keys,
                     "handoff" => ViewChoice::Handoff,
+                    "jmap" => ViewChoice::Jmap,
+                    "safety" => ViewChoice::Safety,
+                    "vacation" => ViewChoice::Vacation,
+                    "autodiscover" => ViewChoice::Autodiscover,
+                    "rules" => ViewChoice::Rules,
+                    "contacts" => ViewChoice::Contacts,
+                    "delivery" => ViewChoice::Delivery,
+                    "trust" => ViewChoice::Trust,
+                    "scripts" => ViewChoice::Scripts,
+                    "duplicates" => ViewChoice::Duplicates,
+                    "threads" => ViewChoice::Threads,
+                    "listactions" => ViewChoice::ListActions,
+                    "autocrypt" => ViewChoice::Autocrypt,
+                    "composecrypto" => ViewChoice::ComposeCrypto,
+                    "certs" => ViewChoice::Certs,
+                    "templates" => ViewChoice::Templates,
+                    "reminders" => ViewChoice::Reminders,
+                    "contacts32" => ViewChoice::Contacts32,
+                    "importexport" => ViewChoice::ImportExport,
+                    "smart32" => ViewChoice::Smart32,
+                    "diagnostics" => ViewChoice::Diagnostics,
+                    "smartedit" => ViewChoice::SmartEdit,
+                    "retention" => ViewChoice::Retention,
+                    "sourceprint" => ViewChoice::SourcePrint,
+                    "identities" => ViewChoice::Identities,
+                    "focus" => ViewChoice::Focus,
+                    "waiting" => ViewChoice::Waiting,
+                    "attachaudit" => ViewChoice::AttachAudit,
+                    "forecast" => ViewChoice::Forecast,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities|focus|waiting|attachaudit|forecast)"
                     ))
                     }
                 };
@@ -6146,9 +7546,38 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "pgp" => ViewChoice::Pgp,
                     "keys" => ViewChoice::Keys,
                     "handoff" => ViewChoice::Handoff,
+                    "jmap" => ViewChoice::Jmap,
+                    "safety" => ViewChoice::Safety,
+                    "vacation" => ViewChoice::Vacation,
+                    "autodiscover" => ViewChoice::Autodiscover,
+                    "rules" => ViewChoice::Rules,
+                    "contacts" => ViewChoice::Contacts,
+                    "delivery" => ViewChoice::Delivery,
+                    "trust" => ViewChoice::Trust,
+                    "scripts" => ViewChoice::Scripts,
+                    "duplicates" => ViewChoice::Duplicates,
+                    "threads" => ViewChoice::Threads,
+                    "listactions" => ViewChoice::ListActions,
+                    "autocrypt" => ViewChoice::Autocrypt,
+                    "composecrypto" => ViewChoice::ComposeCrypto,
+                    "certs" => ViewChoice::Certs,
+                    "templates" => ViewChoice::Templates,
+                    "reminders" => ViewChoice::Reminders,
+                    "contacts32" => ViewChoice::Contacts32,
+                    "importexport" => ViewChoice::ImportExport,
+                    "smart32" => ViewChoice::Smart32,
+                    "diagnostics" => ViewChoice::Diagnostics,
+                    "smartedit" => ViewChoice::SmartEdit,
+                    "retention" => ViewChoice::Retention,
+                    "sourceprint" => ViewChoice::SourcePrint,
+                    "identities" => ViewChoice::Identities,
+                    "focus" => ViewChoice::Focus,
+                    "waiting" => ViewChoice::Waiting,
+                    "attachaudit" => ViewChoice::AttachAudit,
+                    "forecast" => ViewChoice::Forecast,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities|focus|waiting|attachaudit|forecast)"
                     ))
                     }
                 };
@@ -6163,7 +7592,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
-                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities|focus|waiting|attachaudit|forecast]
                    [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -6188,9 +7617,12 @@ Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
 
 The mailbox is stored as JSON under the app data dir
 (CRABBY_MAIL_DATA_DIR overrides it). Open Account in the window
-to configure IMAP/SMTP servers (STARTTLS or implicit TLS only)
-or sign in with OAuth. Sync now runs incremental IMAP sync,
-the SMTP Outbox drain, sent-mail APPEND and draft upload.
+to configure IMAP/SMTP servers (STARTTLS or implicit TLS only),
+a JMAP session (HTTPS only, Bearer token or Basic app
+password), or sign in with OAuth. Sync now runs incremental
+IMAP sync + SMTP Outbox drain + sent-mail APPEND + draft
+upload, or the JMAP Mailbox/Email sync + EmailSubmission
+drain for JMAP accounts.
 Credentials live in the session vault, CRABBY_MAIL_PASSWORD,
 or the OS keychain on opt-in; never in the mailbox file.
 Until an account is configured the window shows labeled demo
@@ -7081,6 +8513,51 @@ mod tests {
         assert_eq!(back.accounts[0].auth_method, AuthMethod::Password);
         assert!(back.folder_sync.is_empty());
         assert!(back.pending_appends.is_empty());
+    }
+
+    #[test]
+    fn pending_jmap_edits_and_vacation_round_trip() {
+        let mut store = demo_mailbox(NOW);
+        let acc = store.accounts[0].id.clone();
+        let mut config = JmapAccountConfig::new(
+            "https://example.com/.well-known/jmap",
+            "demo@example.com",
+            JmapAuthMode::Bearer,
+        );
+        config.vacation = Some(JmapVacation {
+            enabled: true,
+            text_body: Some("Away.".into()),
+            ..Default::default()
+        });
+        config.vacation_fetched_unix = Some(NOW);
+        store.accounts[0].jmap = Some(config);
+        // Queue a flag edit + vacation update + destroy.
+        let id = store.messages[0].id.clone();
+        store.messages[0].labels.push("jmap:e1".into());
+        let was_read = store.message(&id).unwrap().flags.read;
+        assert!(store.mark_read(&id, !was_read));
+        store.queue_vacation_response(
+            &acc,
+            JmapVacation {
+                enabled: false,
+                ..Default::default()
+            },
+            NOW,
+        );
+        let back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert_eq!(back.pending_jmap_edits, store.pending_jmap_edits);
+        assert_eq!(back.pending_vacation, store.pending_vacation);
+        assert_eq!(
+            back.accounts[0].jmap.as_ref().unwrap().vacation,
+            store.accounts[0].jmap.as_ref().unwrap().vacation
+        );
+        // Permanent delete supersedes the flag edit with a
+        // destroy, and that survives serialization too.
+        assert!(store.delete_permanently(&id));
+        assert_eq!(store.pending_jmap_edits.len(), 1);
+        assert!(store.pending_jmap_edits[0].destroy);
+        let back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert_eq!(back.pending_jmap_edits, store.pending_jmap_edits);
     }
 
     #[test]

@@ -128,9 +128,22 @@ pub fn classify(
 }
 
 pub fn parse_mode(s: &str) -> Option<(u32, u32)> {
-    let first = s.lines().next()?.trim();
+    // DRM modes are canonical "WxH" lines: no sign, leading
+    // zeros, spaces, zero or implausible dimensions.
+    let first = s.lines().next()?;
     let (w, h) = first.split_once('x')?;
-    Some((w.parse().ok()?, h.parse().ok()?))
+    let dim = |v: &str| -> Option<u32> {
+        if v.is_empty()
+            || v.len() > 5
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        let n: u32 = v.parse().ok()?;
+        (1..=32768).contains(&n).then_some(n)
+    };
+    Some((dim(w)?, dim(h)?))
 }
 
 const COMPOSITORS: &[&str] = &[
@@ -293,5 +306,22 @@ mod tests {
                 || probe.control_path().contains("not wired yet")
         );
         assert!(!probe.summary().is_empty());
+    }
+    #[test]
+    fn proof62_mode_canonical_plausible_only() {
+        for bad in [
+            "0x1080",
+            "1920x0",
+            "+1920x1080",
+            "01920x1080",
+            "1920x01080",
+            "99999x99999",
+            "1920x1080junk",
+            " 1920x1080",
+            "1920 x1080",
+        ] {
+            assert_eq!(parse_mode(bad), None, "{bad}");
+        }
+        assert_eq!(parse_mode("1920x1080\n"), Some((1920, 1080)));
     }
 }

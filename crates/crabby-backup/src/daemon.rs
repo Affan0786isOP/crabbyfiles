@@ -365,7 +365,7 @@ fn classify(
 /// Run one due candidate: `run_backup` (which takes the
 /// per-job lock) plus backoff bookkeeping. A lock held by
 /// another run is not a failure and records no backoff.
-fn run_candidate(job: &BackupJob, now_unix: u64, state: &DaemonJobState) -> JobOutcome {
+pub(crate) fn run_candidate(job: &BackupJob, now_unix: u64, state: &DaemonJobState) -> JobOutcome {
     match run_backup(job, now_unix) {
         Ok(report) => {
             clear_daemon_state(job);
@@ -990,10 +990,18 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
             return Err(err(&format!("duplicate key {key:?}")));
         }
         match key {
-            "name" => job.name = value.to_string(),
+            "name" => {
+                if value.is_empty() || crate::has_invisible_format(value) {
+                    return Err(err("name is empty or holds format characters"));
+                }
+                job.name = value.to_string()
+            }
             "source" => {
                 if value.is_empty() {
                     return Err(err("source needs a path"));
+                }
+                if job.sources.iter().any(|s| s.as_os_str() == value) {
+                    return Err(err("duplicate source path"));
                 }
                 job.sources.push(PathBuf::from(value));
             }
@@ -1016,10 +1024,13 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 let mut parts = value.split_whitespace();
                 let keep_last: usize = parts
                     .next()
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| err("retention needs keep_last"))?;
+                    .and_then(crate::parse_canonical_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| err("retention needs canonical keep_last"))?;
                 let keep_days = match parts.next() {
-                    Some(s) => Some(s.parse().map_err(|_| err("bad keep_days"))?),
+                    Some(s) => {
+                        Some(crate::parse_canonical_u64(s).ok_or_else(|| err("bad keep_days"))?)
+                    }
                     None => None,
                 };
                 if parts.next().is_some() {
@@ -1034,6 +1045,9 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 if value.is_empty() {
                     return Err(err("exclude needs a pattern"));
                 }
+                if job.excludes.iter().any(|e| e == value) {
+                    return Err(err("duplicate exclude pattern"));
+                }
                 job.excludes.push(value.to_string());
             }
             "signing-key-file" => {
@@ -1046,11 +1060,15 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 };
             }
             "priority" => {
-                job.orchestration.priority = value.parse().map_err(|_| err("bad priority"))?;
+                job.orchestration.priority =
+                    parse_canonical_i32(value).ok_or_else(|| err("bad priority"))?;
             }
             "depends" => {
                 if value.is_empty() || value.contains(char::is_whitespace) {
                     return Err(err("depends needs one job id"));
+                }
+                if job.orchestration.depends_on.iter().any(|d| d == value) {
+                    return Err(err("duplicate depends entry"));
                 }
                 job.orchestration.depends_on.push(value.to_string());
             }
@@ -1064,16 +1082,22 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 };
             }
             "cpu-units" => {
-                job.orchestration.cpu_units = value.parse().map_err(|_| err("bad cpu-units"))?;
+                job.orchestration.cpu_units = crate::parse_canonical_u64(value)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| err("bad cpu-units"))?;
             }
             "io-units" => {
-                job.orchestration.io_units = value.parse().map_err(|_| err("bad io-units"))?;
+                job.orchestration.io_units = crate::parse_canonical_u64(value)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| err("bad io-units"))?;
             }
             "est-bytes" => {
-                job.orchestration.est_bytes = value.parse().map_err(|_| err("bad est-bytes"))?;
+                job.orchestration.est_bytes =
+                    crate::parse_canonical_u64(value).ok_or_else(|| err("bad est-bytes"))?;
             }
             "est-secs" => {
-                job.orchestration.est_secs = value.parse().map_err(|_| err("bad est-secs"))?;
+                job.orchestration.est_secs =
+                    crate::parse_canonical_u64(value).ok_or_else(|| err("bad est-secs"))?;
             }
             other => return Err(err(&format!("unknown key {other:?}"))),
         }
@@ -1092,10 +1116,39 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
     Ok(jobs)
 }
 
+/// Canonical signed decimal: optional `-`, digits, no `+`,
+/// no leading zero, `-0` refused.
+fn parse_canonical_i32(s: &str) -> Option<i32> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
+    // Canonical HH:MM and canonical day numbers only: `1:5`,
+    // `+01:05` and `weekly 01` are second spellings of a
+    // schedule the writer never emits.
     let hm = |s: &str| -> std::result::Result<(u8, u8), ()> {
         let (h, m) = s.split_once(':').ok_or(())?;
+        if h.len() != 2
+            || m.len() != 2
+            || !h.bytes().all(|b| b.is_ascii_digit())
+            || !m.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(());
+        }
         Ok((h.parse().map_err(|_| ())?, m.parse().map_err(|_| ())?))
+    };
+    let day = |s: &str| -> std::result::Result<u8, ()> {
+        crate::parse_canonical_u64(s)
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or(())
     };
     let parts: Vec<&str> = value.split_whitespace().collect();
     let schedule = match parts.as_slice() {
@@ -1108,7 +1161,7 @@ fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
         ["weekly", d, t] => {
             let (hour, minute) = hm(t)?;
             Schedule::Weekly {
-                weekday: d.parse().map_err(|_| ())?,
+                weekday: day(d)?,
                 hour,
                 minute,
             }
@@ -1116,7 +1169,7 @@ fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
         ["monthly", d, t] => {
             let (hour, minute) = hm(t)?;
             Schedule::Monthly {
-                day: d.parse().map_err(|_| ())?,
+                day: day(d)?,
                 hour,
                 minute,
             }
@@ -2036,5 +2089,32 @@ enabled false
         fs::write(daemon_state_path(&job), vec![b'x'; 64 * 1024 + 1]).unwrap();
         assert!(load_daemon_state(&job).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof54_jobs_canonical_numbers_schedule_and_duplicates() {
+        let ok = "job a\nsource /x\ndestination /y\n";
+        for bad in [
+            format!("{ok}retention 07\n"),
+            format!("{ok}retention +7\n"),
+            format!("{ok}priority +1\n"),
+            format!("{ok}priority 01\n"),
+            format!("{ok}cpu-units 01\n"),
+            format!("{ok}est-bytes +9\n"),
+            format!("{ok}schedule daily 1:5\n"),
+            format!("{ok}schedule daily +01:05\n"),
+            format!("{ok}schedule weekly 01 01:05\n"),
+            format!("{ok}schedule monthly +1 01:05\n"),
+            "job a\nsource /x\nsource /x\ndestination /y\n".to_string(),
+            "job a\nsource /x\ndestination /y\nexclude *.tmp\nexclude *.tmp\n".to_string(),
+            "job a\nsource /x\ndestination /y\ndepends a\ndepends a\n".to_string(),
+            format!("{ok}name bad\u{202e}name\n"),
+        ] {
+            assert!(parse_jobs_file(&bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_jobs_file(&format!(
+            "{ok}schedule daily 01:05\nretention 7 30\npriority -1\n"
+        ))
+        .is_ok());
     }
 }

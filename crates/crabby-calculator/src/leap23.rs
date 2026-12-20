@@ -252,12 +252,25 @@ pub fn section_polygon(vertices: &[(f64, f64)]) -> Option<SectionProps> {
     if pts.len() < 3 || pts.len() > MAX_SECTION_POLYGON_VERTICES {
         return None;
     }
+    // Translate to the first vertex before accumulating:
+    // raw line-integral moments cancel catastrophically
+    // for a small section far from the origin (a unit
+    // square at 1e6 reported i_x = 21.08, not 1/12). The
+    // centroid is shifted back at the end; centroidal
+    // moments are translation-invariant.
+    let (ox, oy) = pts[0];
+    if !sf_bounded(ox, 1.0e7) || !sf_bounded(oy, 1.0e7) {
+        return None;
+    }
     let (mut cross_sum, mut cx_sum, mut cy_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
     let (mut ix_sum, mut iy_sum, mut ixy_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
     for i in 0..pts.len() {
-        let (x1, y1) = pts[i];
-        let (x2, y2) = pts[(i + 1) % pts.len()];
-        if !sf_bounded(x1, 1.0e7) || !sf_bounded(y1, 1.0e7) {
+        let (x1, y1) = (pts[i].0 - ox, pts[i].1 - oy);
+        let (x2, y2) = (
+            pts[(i + 1) % pts.len()].0 - ox,
+            pts[(i + 1) % pts.len()].1 - oy,
+        );
+        if !sf_bounded(pts[i].0, 1.0e7) || !sf_bounded(pts[i].1, 1.0e7) {
             return None;
         }
         let cross = x1 * y2 - x2 * y1;
@@ -274,6 +287,9 @@ pub fn section_polygon(vertices: &[(f64, f64)]) -> Option<SectionProps> {
     }
     let cx = cx_sum / (6.0 * signed_area);
     let cy = cy_sum / (6.0 * signed_area);
+    // Centroid in the original frame (moments below use the
+    // translated cx/cy, as the parallel-axis shift requires).
+    let (centroid_x, centroid_y) = (cx + ox, cy + oy);
     // Raw moments carry the winding sign; normalise after the axis shift.
     let sign = signed_area.signum();
     let i_x = sign * (ix_sum / 12.0 - signed_area * cy * cy);
@@ -282,7 +298,7 @@ pub fn section_polygon(vertices: &[(f64, f64)]) -> Option<SectionProps> {
     if i_x < 0.0 || i_y < 0.0 {
         return None;
     }
-    SectionProps::sf_new(signed_area.abs(), cx, cy, i_x, i_y, i_xy)
+    SectionProps::sf_new(signed_area.abs(), centroid_x, centroid_y, i_x, i_y, i_xy)
 }
 
 // ---- Structural mechanics: stress state, buckling, torsion, axial ----

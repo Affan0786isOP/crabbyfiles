@@ -32,26 +32,51 @@ impl Prefs {
         }
         // A BOM (Windows-edited prefs) must not eat the first key.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // A duplicated key with conflicting (or valid-then-
+        // invalid) values is ambiguous evidence: that key
+        // falls back to its default instead of last-wins.
+        // Identical duplicates are not a conflict.
+        fn fold<T: PartialEq + Copy>(
+            slot: &mut T,
+            seen: &mut Option<Option<T>>,
+            parsed: Option<T>,
+            default: T,
+        ) {
+            match seen {
+                None => {
+                    *seen = Some(parsed);
+                    if let Some(v) = parsed {
+                        *slot = v;
+                    }
+                }
+                Some(first) if *first == parsed => {}
+                Some(_) => *slot = default,
+            }
+        }
+        let (mut theme_seen, mut section_seen, mut locale_seen) = (None, None, None);
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
             match (k.trim(), v.trim()) {
-                ("theme", v) => {
-                    if let Some(t) = crate::parse_theme(v) {
-                        p.theme = t;
-                    }
-                }
-                ("section", v) => {
-                    if let Some(s) = Section::parse(v) {
-                        p.section = s;
-                    }
-                }
-                ("locale", v) => {
-                    if let Some(l) = Locale::parse(v) {
-                        p.locale = l;
-                    }
-                }
+                ("theme", v) => fold(
+                    &mut p.theme,
+                    &mut theme_seen,
+                    crate::parse_theme(v),
+                    ThemeChoice::Glass,
+                ),
+                ("section", v) => fold(
+                    &mut p.section,
+                    &mut section_seen,
+                    Section::parse(v),
+                    Section::Points,
+                ),
+                ("locale", v) => fold(
+                    &mut p.locale,
+                    &mut locale_seen,
+                    Locale::parse(v),
+                    Locale::En,
+                ),
                 _ => {}
             }
         }
@@ -94,18 +119,29 @@ impl Prefs {
         xdg_state: Option<std::ffi::OsString>,
         home: Option<std::ffi::OsString>,
     ) -> Option<PathBuf> {
+        // Absolute and traversal-free: a '..' component would
+        // let the resolved prefs land outside the named tree
+        // (and alias past the symlink-component check).
+        let usable = |p: &PathBuf| {
+            p.is_absolute()
+                && !p.components().any(|c| c == std::path::Component::ParentDir)
+                && !p
+                    .to_string_lossy()
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
+        };
         if let Some(p) = env_prefs.map(PathBuf::from) {
             // An explicit override that is relative refuses
             // outright instead of silently writing the default
             // location the caller did not name.
-            return if p.is_absolute() { Some(p) } else { None };
+            return if usable(&p) { Some(p) } else { None };
         }
         let base = xdg_state
             .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
+            .filter(|p| usable(p))
             .or_else(|| {
                 home.map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
+                    .filter(|p| usable(p))
                     .map(|h| h.join(".local/state"))
             })?;
         Some(base.join("crabby-recovery").join("prefs.txt"))
@@ -120,9 +156,13 @@ impl Prefs {
 
     fn load_from(path: &std::path::Path) -> Prefs {
         use std::io::Read;
-        // Parity with save: a relative path or a symlinked
-        // parent component is never read through either.
-        if !path.is_absolute() {
+        // Parity with save: a relative/traversing path or a
+        // symlinked parent component is never read through.
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
             return Prefs::default();
         }
         if let Some(parent) = path.parent() {
@@ -179,7 +219,11 @@ impl Prefs {
 
     fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
         use std::io::Write;
-        if !path.is_absolute() {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
             return Err("prefs path is not absolute".to_string());
         }
         let parent = path.parent().ok_or("prefs path has no parent")?;
@@ -300,6 +344,10 @@ mod tests {
     #[test]
     fn resolve_path_absolute_only() {
         let os = |s: &str| Some(std::ffi::OsString::from(s));
+        #[cfg(not(windows))]
+        let (abs, home) = ("/abs/prefs.txt", "/home/u");
+        #[cfg(windows)]
+        let (abs, home) = (r"C:\abs\prefs.txt", r"C:\home\u");
         // Relative override and relative HOME are ignored, never
         // resolved under the session cwd.
         assert_eq!(
@@ -307,14 +355,18 @@ mod tests {
             None
         );
         assert_eq!(
-            Prefs::resolve_path(os("/abs/prefs.txt"), None, None),
-            Some(PathBuf::from("/abs/prefs.txt"))
+            Prefs::resolve_path(os(abs), None, None),
+            Some(PathBuf::from(abs))
         );
         assert_eq!(
-            Prefs::resolve_path(None, os("relstate"), os("/home/u")),
-            Some(PathBuf::from(
-                "/home/u/.local/state/crabby-recovery/prefs.txt"
-            ))
+            Prefs::resolve_path(None, os("relstate"), os(home)),
+            Some(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("state")
+                    .join("crabby-recovery")
+                    .join("prefs.txt")
+            )
         );
     }
 
@@ -397,5 +449,59 @@ mod tests {
             Prefs::default()
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_duplicate_conflicting_keys_fall_back_to_default() {
+        // Last-wins on a duplicated key is ambiguous evidence:
+        // the conflicting key falls back to its default, other
+        // keys still apply, identical duplicates are fine.
+        let p = Prefs::parse("theme=dark\ntheme=light\nsection=drive\nlocale=fr\nlocale=de\n");
+        assert_eq!(p.theme, ThemeChoice::Glass);
+        assert_eq!(p.section, Section::Drive);
+        assert_eq!(p.locale, Locale::En);
+        // Valid then invalid (or the reverse) is still a conflict.
+        assert_eq!(
+            Prefs::parse("theme=dark\ntheme=bogus\n").theme,
+            ThemeChoice::Glass
+        );
+        assert_eq!(
+            Prefs::parse("section=bogus\nsection=reset\n").section,
+            Section::Points
+        );
+        // Identical duplicates and case-variant spellings of the
+        // same value are not conflicts.
+        let p = Prefs::parse("theme=dark\ntheme=DARK\nlocale=fr\nlocale=fr_FR.UTF-8\n");
+        assert_eq!(p.theme, ThemeChoice::Dark);
+        assert_eq!(p.locale, Locale::Fr);
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_prefs_parent_traversal_refused() {
+        #[cfg(not(windows))]
+        {
+            let os = |s: &str| Some(std::ffi::OsString::from(s));
+            assert_eq!(
+                Prefs::resolve_path(os("/tmp/../etc/prefs.txt"), None, None),
+                None
+            );
+            assert_eq!(Prefs::resolve_path(None, os("/tmp/../etc"), None), None);
+            assert!(Prefs::default()
+                .save_to(std::path::Path::new("/tmp/../etc/prefs.txt"))
+                .is_err());
+            assert_eq!(
+                Prefs::load_from(std::path::Path::new("/tmp/../etc/prefs.txt")),
+                Prefs::default()
+            );
+        }
     }
 }

@@ -14,7 +14,7 @@
 //! 2 successes" is the whole reasoning, shown to the user.
 
 use crate::detection::{RuntimeInstall, RuntimeKind};
-use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc};
+use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc_strict};
 
 pub const MAX_RECORDS: usize = 512;
 /// Caps on the other store collections, mirroring
@@ -673,7 +673,7 @@ impl FailureStore {
     //
     // Every free-text field (program, runtime, exclusion,
     // signature) is escaped with `textfmt::esc` on write and
-    // `textfmt::unesc` on read, so a newline/tab/backslash in a
+    // `textfmt::unesc_strict` on read, so a newline/tab/backslash in a
     // program name or runtime id can never forge a consent (`C`),
     // exclusion (`X`), or record (`F`/`S`) line. The remaining
     // fields are fixed tokens/numbers from enums and integers and
@@ -742,7 +742,7 @@ impl FailureStore {
                     }
                 }
                 ["X", program] => {
-                    let program = unesc(program);
+                    let program = unesc_strict(program).unwrap_or_default();
                     if program_key_ok(&program)
                         && !store.excluded.contains(&program)
                         && store.excluded.len() < MAX_EXCLUDED_PROGRAMS
@@ -753,9 +753,14 @@ impl FailureStore {
                     }
                 }
                 ["F", program, runtime, kind, at, signature] => {
-                    let program = unesc(program);
-                    let runtime = unesc(runtime);
-                    let signature = unesc(signature);
+                    let (Some(program), Some(runtime), Some(signature)) = (
+                        unesc_strict(program),
+                        unesc_strict(runtime),
+                        unesc_strict(signature),
+                    ) else {
+                        skipped += 1;
+                        continue;
+                    };
                     match (FailureKind::from_str(kind), at.parse::<i64>()) {
                         (Some(kind), Ok(at_unix))
                             if program_key_ok(&program)
@@ -781,8 +786,12 @@ impl FailureStore {
                     }
                 }
                 ["S", program, runtime, count] => {
-                    let program = unesc(program);
-                    let runtime = unesc(runtime);
+                    let (Some(program), Some(runtime)) =
+                        (unesc_strict(program), unesc_strict(runtime))
+                    else {
+                        skipped += 1;
+                        continue;
+                    };
                     match count.parse::<u32>() {
                         // Duplicate pairs: the first entry is
                         // the one successes_for/record_success
@@ -1314,6 +1323,22 @@ mod tests {
             );
             assert!(!store.record_success(prog, bad), "{bad:?}");
         }
+        assert!(store.records().is_empty());
+        assert_eq!(store.success_entries(), 0);
+    }
+    #[test]
+    fn proof31_unknown_escapes_skip_not_rewrite_identity() {
+        // `\q` is not an escape esc() can emit: loose decoding
+        // rewrote bad\qprog.exe -> badqprog.exe, a different
+        // program identity. Every line kind must skip+count.
+        let text = "X\tbad\\qprog.exe\n\
+                    F\tbad\\qprog.exe\twine:wine\tcrash\t7\tsig\n\
+                    S\tbad\\qprog.exe\twine:wine\t3\n\
+                    X\ttrail\\\n\
+                    X\tgood.exe\n";
+        let (store, skipped) = FailureStore::parse(text);
+        assert_eq!(skipped, 4, "{store:?}");
+        assert_eq!(store.excluded_programs(), &["good.exe".to_string()]);
         assert!(store.records().is_empty());
         assert_eq!(store.success_entries(), 0);
     }

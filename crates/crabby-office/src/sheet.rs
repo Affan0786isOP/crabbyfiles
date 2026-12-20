@@ -22,8 +22,19 @@ impl CellAddr {
     }
     /// Parse `B12` / `$B$12` (case-insensitive).
     pub fn parse(s: &str) -> Option<Self> {
-        let s = s.trim().replace('$', "");
-        let split = s.find(|c: char| c.is_ascii_digit())?;
+        // `$` only as the column/row absolute markers
+        // (`$B$12`, `B$12`, `$B12`): `$$B12`/`B$1$2`/`B12$`
+        // are not addresses, and rows have no leading zero.
+        let s = s.trim();
+        let s = s.strip_prefix('$').unwrap_or(s);
+        let split = s.find(|c: char| c.is_ascii_digit() || c == '$')?;
+        let (letters, rest) = s.split_at(split);
+        let digits = rest.strip_prefix('$').unwrap_or(rest);
+        if digits.len() > 1 && digits.starts_with('0') {
+            return None;
+        }
+        let s = format!("{letters}{digits}");
+        let split = letters.len();
         let (letters, digits) = s.split_at(split);
         if letters.is_empty()
             || digits.is_empty()
@@ -86,7 +97,12 @@ impl CellValue {
             Self::Empty => Ok(0.0),
             Self::Number(n) => Ok(*n),
             Self::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-            Self::Text(s) => s.trim().parse::<f64>().map_err(|_| "#VALUE!".to_string()),
+            Self::Text(s) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| "#VALUE!".to_string()),
             Self::Error(e) => Err(e.clone()),
         }
     }
@@ -15954,6 +15970,14 @@ mod tests {
         assert_eq!(num(&s, "E1"), 21.0);
         assert_eq!(num(&s, "D2"), 12.0);
         assert_eq!(num(&s, "E2"), 22.0);
+        // Mismatched broadcast pads #N/A, as in Excel and as
+        // range broadcast already does (Leap-26): the anchor
+        // shows the first sum, the padded cell is #N/A, not a
+        // whole-formula #VALUE!.
+        s.set(CellAddr::parse("A12").unwrap(), "={1,2}+{1,2,3}");
+        assert_eq!(num(&s, "A12"), 2.0);
+        assert_eq!(num(&s, "B12"), 4.0);
+        assert_eq!(val(&s, "C12"), CellValue::Error("#N/A".into()));
         // Elementwise function and comparison spill.
         s.set(CellAddr::parse("A4").unwrap(), "=ABS({-1,2})");
         assert_eq!(num(&s, "A4"), 1.0);
@@ -16036,8 +16060,7 @@ mod tests {
             ("A7", "=SUM({1,2)"),        // unclosed
             ("A8", "=SUM({1,2,})"),      // trailing separator
             ("A9", "=ROW({1,2})"),       // no host row for a constant
-            ("A10", "={1,2}+{1,2,3}"),   // broadcast mismatch
-            ("A11", "=SUM({Totals,2})"), // name element
+            ("A10", "=SUM({Totals,2})"), // name element
         ] {
             s.set(CellAddr::parse(addr).unwrap(), formula);
             assert_eq!(
@@ -16112,5 +16135,18 @@ mod tests {
         // One undo step back.
         assert!(sheet.undo());
         assert_eq!(sheet.input(CellAddr::parse("A1").unwrap()), "");
+    }
+
+    #[test]
+    fn proof54_cell_addr_and_text_number_strict() {
+        for bad in ["B01", "$$B12", "B$1$2", "$B12$", "B12$", " B12x"] {
+            assert_eq!(CellAddr::parse(bad), None, "{bad:?}");
+        }
+        assert!(CellAddr::parse("$B$12").is_some());
+        assert!(CellAddr::parse("b12").is_some());
+        for bad in ["NaN", "inf", "-inf", "1e999"] {
+            assert!(CellValue::Text(bad.into()).as_number().is_err(), "{bad}");
+        }
+        assert_eq!(CellValue::Text("1.5".into()).as_number().unwrap(), 1.5);
     }
 }

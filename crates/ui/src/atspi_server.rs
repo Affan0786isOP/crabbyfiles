@@ -90,6 +90,15 @@ pub struct AtspiConfig {
     pub debug: bool,
 }
 
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 impl AtspiConfig {
     pub fn from_env(app_name: impl Into<String>) -> AtspiConfig {
         AtspiConfig {
@@ -98,11 +107,14 @@ impl AtspiConfig {
             version: env!("CARGO_PKG_VERSION").to_string(),
             a11y_address: std::env::var("AT_SPI_BUS_ADDRESS")
                 .ok()
+                .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             session_address: None,
-            force: std::env::var_os("CRABBY_A11Y_FORCE").is_some(),
+            // Explicitly-off values (`=0`, `=false`, empty) must
+            // not enable force/debug by mere presence.
+            force: env_flag("CRABBY_A11Y_FORCE"),
             reconnect: true,
-            debug: std::env::var_os("CRABBY_A11Y_DEBUG").is_some(),
+            debug: env_flag("CRABBY_A11Y_DEBUG"),
         }
     }
 }
@@ -496,11 +508,15 @@ fn resolve<'a>(tree: Option<&'a A11yNode>, path: &str) -> Option<Target<'a>> {
     if path == ROOT_OBJECT_PATH {
         return Some(Target::Root);
     }
-    let id: u64 = path
-        .strip_prefix(OBJECT_PATH_PREFIX)?
-        .strip_prefix('/')?
-        .parse()
-        .ok()?;
+    let id_text = path.strip_prefix(OBJECT_PATH_PREFIX)?.strip_prefix('/')?;
+    // Canonical decimal only: `+1` / `001` must not alias node 1.
+    if id_text.is_empty()
+        || !id_text.bytes().all(|b| b.is_ascii_digit())
+        || (id_text.len() > 1 && id_text.starts_with('0'))
+    {
+        return None;
+    }
+    let id: u64 = id_text.parse().ok()?;
     find_node(tree?, None, 0, id)
 }
 
@@ -518,11 +534,35 @@ fn served_interfaces(target: &Target) -> Vec<&'static str> {
 }
 
 fn locale() -> String {
-    std::env::var("LANG")
-        .ok()
-        .map(|lang| lang.split('.').next().unwrap_or("en_US").replace('@', "_"))
-        .filter(|lang| !lang.is_empty() && lang != "C" && lang != "POSIX")
-        .unwrap_or_else(|| "en_US".to_string())
+    locale_from(std::env::var("LANG").ok().as_deref())
+}
+
+/// Validate a `LANG` value before reporting it to AT: a hostile
+/// or malformed locale (format chars, slashes, controls) falls
+/// back to `en_US` instead of being echoed verbatim.
+fn locale_from(lang: Option<&str>) -> String {
+    let Some(lang) = lang else {
+        return "en_US".to_string();
+    };
+    let base = lang.split('.').next().unwrap_or_default();
+    if base.is_empty()
+        || base.len() > 35
+        || base == "C"
+        || base == "POSIX"
+        || !base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@')
+        || base.starts_with(['_', '@'])
+        || base.ends_with(['_', '@'])
+        || base.contains("__")
+        || base.matches('@').count() > 1
+        || !base.split(['_', '@']).next().is_some_and(|first| {
+            (2..=8).contains(&first.len()) && first.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+    {
+        return "en_US".to_string();
+    }
+    base.replace('@', "_")
 }
 
 /// Answer one method call from a tree snapshot. Pure apart from
@@ -584,8 +624,19 @@ fn dispatch(
 
 fn machine_id() -> String {
     std::fs::read_to_string("/etc/machine-id")
-        .map(|s| s.trim().to_string())
+        .map(|s| parse_machine_id(&s))
         .unwrap_or_default()
+}
+
+/// `/etc/machine-id` is 32 hex chars; anything else (extra
+/// lines, format chars) is not echoed to AT peers.
+fn parse_machine_id(text: &str) -> String {
+    let id = text.trim();
+    if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        id.to_string()
+    } else {
+        String::new()
+    }
 }
 
 struct Ctx<'a> {
@@ -1315,15 +1366,15 @@ impl Ctx<'_> {
             (IFACE_VALUE, "MinimumValue") => self
                 .node_of(target)
                 .and_then(|node| node.range)
-                .map(|range| Value::Double(range.min)),
+                .map(|range| Value::Double(range.sanitized().min)),
             (IFACE_VALUE, "MaximumValue") => self
                 .node_of(target)
                 .and_then(|node| node.range)
-                .map(|range| Value::Double(range.max)),
+                .map(|range| Value::Double(range.sanitized().max)),
             (IFACE_VALUE, "MinimumIncrement") => self
                 .node_of(target)
                 .and_then(|node| node.range)
-                .map(|range| Value::Double(range.step)),
+                .map(|range| Value::Double(range.sanitized().step)),
             (IFACE_VALUE, "Text") => self
                 .node_of(target)
                 .and_then(|node| node.range.map(|range| (node, range)))
@@ -2294,5 +2345,41 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn proof43_canonical_object_path_env_flags_and_locale() {
+        let tree = sample_tree();
+        let item_id = tree.children[0].children[0].id;
+        // Non-canonical ids must not alias a node.
+        for alias in [
+            format!("{OBJECT_PATH_PREFIX}/+{item_id}"),
+            format!("{OBJECT_PATH_PREFIX}/0{item_id}"),
+            format!("{OBJECT_PATH_PREFIX}/{item_id}/"),
+            format!("{OBJECT_PATH_PREFIX}/ {item_id}"),
+        ] {
+            assert!(resolve(Some(&tree), &alias).is_none(), "{alias}");
+        }
+        assert!(resolve(Some(&tree), &atspi::object_path(item_id)).is_some());
+        // Explicitly-off env flags do not force/debug.
+        std::env::set_var("CRABBY_A11Y_FORCE", "0");
+        std::env::set_var("CRABBY_A11Y_DEBUG", "false");
+        std::env::set_var("AT_SPI_BUS_ADDRESS", "   ");
+        let config = AtspiConfig::from_env("CrabbyFiles");
+        std::env::remove_var("CRABBY_A11Y_FORCE");
+        std::env::remove_var("CRABBY_A11Y_DEBUG");
+        std::env::remove_var("AT_SPI_BUS_ADDRESS");
+        assert!(!config.force);
+        assert!(!config.debug);
+        assert_eq!(config.a11y_address, None);
+        // Hostile LANG never reaches AT as a locale string.
+        let old = std::env::var("LANG").ok();
+        std::env::set_var("LANG", "en_US\u{202e}evil.UTF-8");
+        let got = locale();
+        match old {
+            Some(v) => std::env::set_var("LANG", v),
+            None => std::env::remove_var("LANG"),
+        }
+        assert_eq!(got, "en_US");
     }
 }

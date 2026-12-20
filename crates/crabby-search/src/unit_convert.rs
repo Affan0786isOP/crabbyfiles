@@ -306,7 +306,8 @@ const ALIASES: &[(&str, &str)] = &[
 
 fn normalize_unit(raw: &str) -> String {
     raw.trim()
-        .trim_start_matches('°')
+        .strip_prefix('°')
+        .unwrap_or(raw.trim())
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
@@ -350,7 +351,13 @@ pub fn convert(value: f64, from: &Unit, to: &Unit) -> Option<f64> {
         return None;
     }
     let out = if from.dimension == Dimension::Temperature {
-        from_celsius(to_celsius(value, from), to)
+        let celsius = to_celsius(value, from);
+        // Below absolute zero is not a temperature, however
+        // cleanly the affine arithmetic comes out.
+        if celsius < -273.15 - 1e-9 {
+            return None;
+        }
+        from_celsius(celsius, to)
     } else {
         value * from.to_base / to.to_base
     };
@@ -402,8 +409,35 @@ impl Conversion {
 /// (`1/2`, `3/4`), or scientific (`1.5e3`, `2E-2`). Finite only;
 /// a zero denominator or malformed exponent is `None`, never a
 /// guessed value.
+fn valid_grouped(text: &str) -> bool {
+    // Thousands separators must group by thousands in the
+    // integer part only: '1,2' is not silently 12 (calc parity).
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (int_part, frac) = match unsigned.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (unsigned, None),
+    };
+    if frac.is_some_and(|f| f.contains(',')) {
+        return false;
+    }
+    if !int_part.contains(',') {
+        return !text.ends_with(',');
+    }
+    let mut groups = int_part.split(',');
+    let first = groups.next().unwrap_or("");
+    !first.is_empty()
+        && first.len() <= 3
+        && first.bytes().all(|b| b.is_ascii_digit())
+        && groups.all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub fn parse_number(raw: &str) -> Option<f64> {
-    let text = raw.trim().replace(',', "");
+    let raw = raw.trim();
+    // Each side of a fraction is grouped independently.
+    if raw.split('/').any(|side| !valid_grouped(side.trim())) {
+        return None;
+    }
+    let text = raw.replace(',', "");
     if text.is_empty() || text.chars().count() > 40 {
         return None;
     }
@@ -575,13 +609,18 @@ pub fn parse_conversion(raw: &str) -> Option<Conversion> {
     if raw.chars().any(|c| c.is_control() && c != '\t') {
         return None;
     }
-    let mut text = raw.trim().trim_start_matches('=').trim();
+    let mut text = raw.trim().strip_prefix('=').unwrap_or(raw.trim()).trim();
+    if text.starts_with('=') {
+        return None;
+    }
     if let Some(rest) = strip_word_prefix(text, "convert") {
         text = rest.trim();
     }
     // Split on the connector word. The left side must end with
     // a unit, the right side must be exactly a unit.
-    let lower = text.to_lowercase();
+    // ASCII-only lowering keeps byte indices aligned with
+    // `text` (Unicode lowering can change byte length).
+    let lower = text.to_ascii_lowercase();
     let (left, right) = [" in ", " to ", " as ", "->", "=>"]
         .iter()
         .find_map(|conn| {
@@ -826,5 +865,32 @@ mod tests {
         assert!(t.factor_line().contains("Celsius"));
         approx(t.inverse().unwrap().result, 100.0);
         assert_eq!(conv("1 GiB in MB").copy_text(), "1,073.74 MB");
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_unit_grouping_absolute_zero_and_unicode_connector() {
+        for q in [
+            "1,2 km in m",
+            ",5 km in m",
+            "5, km in m",
+            "1,,000 km in m",
+            "1,000.5,0 km in m",
+        ] {
+            assert!(parse_conversion(q).is_none(), "{q}");
+        }
+        assert_eq!(parse_number("1,2"), None);
+        assert_eq!(parse_number("1,000.5"), Some(1000.5));
+        for q in ["-500 c in f", "-1 k in c", "-459.68 f in c", "==5 km in m"] {
+            assert!(parse_conversion(q).is_none(), "{q}");
+        }
+        assert!(parse_conversion("-273.15 c in k").is_some());
+        // Lowercasing İ changes byte length; connector indices
+        // must stay aligned with the original text (no panic).
+        assert!(parse_conversion("İ 5 km in mi").is_none());
+        assert!(lookup_unit("°°F").is_none());
     }
 }

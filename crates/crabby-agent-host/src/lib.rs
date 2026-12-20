@@ -42,13 +42,21 @@ pub fn sanitize_display(text: &str) -> String {
 /// lines), bidi embeddings/overrides/isolates and marks (reorder
 /// what the human reads), zero-width and word-joiner formats
 /// (hide text), interlinear annotation anchors, soft hyphen,
-/// Hangul/Khmer fillers (invisible padding), and the object
-/// replacement character.
+/// Hangul/Khmer fillers (invisible padding), Ogham space mark
+/// (blank), Egyptian hieroglyph format controls, unassigned
+/// specials, noncharacters (including every plane's
+/// `*FFFE`/`*FFFF`), and the object replacement character.
 fn is_display_forgery(c: char) -> bool {
     c.is_control()
+        || (c as u32 & 0xffff) >= 0xfffe
         || matches!(
             c,
-            '\u{00ad}'
+            '\u{00a0}'
+                | '\u{1680}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{fdd0}'..='\u{fdef}'
+                | '\u{fff0}'..='\u{fff8}'
+                | '\u{00ad}'
                 | '\u{034f}'
                 | '\u{061c}'
                 | '\u{115f}'..='\u{1160}'
@@ -56,7 +64,18 @@ fn is_display_forgery(c: char) -> bool {
                 | '\u{180e}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{2000}'..='\u{200a}'
+                | '\u{202f}'
+                | '\u{205f}'
                 | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3000}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
                 | '\u{3164}'
                 | '\u{feff}'
                 | '\u{ffa0}'
@@ -265,8 +284,15 @@ pub const FIELD_DISPLAY_LIMIT: usize = 2_048;
 /// human cannot eyeball a binding that is not the real digest.
 pub const PLAN_HASH_HEX_LEN: usize = 64;
 
+fn is_lower_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn plan_hash_well_formed(hash: &str) -> bool {
-    hash.len() == PLAN_HASH_HEX_LEN && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    // Canonical form only: `sha256::to_hex` emits lowercase, so
+    // an uppercase digest is not the binding the host issued.
+    hash.len() == PLAN_HASH_HEX_LEN && is_lower_hex(hash)
 }
 
 /// One pending request flattened for rendering. `Debug` is
@@ -342,6 +368,45 @@ impl RequestView {
         }
         if now_unix > i64::MIN / 2 && self.expires_at > now_unix.saturating_add(600) {
             blockers.push("request expiry beyond confirmation TTL");
+        }
+        if self.token.trim().is_empty() {
+            blockers.push("request token empty");
+        } else if self.token.len() > 128
+            || self
+                .token
+                .chars()
+                .any(|c| c.is_whitespace() || is_display_forgery(c))
+        {
+            blockers.push("request token malformed");
+        }
+        // The short hash is drawn raw: `plan_hash_valid` must not
+        // vouch for a forged display string, and an invalid hash
+        // must carry exactly the placeholder `from_request` sets.
+        let short_ok = if self.plan_hash_valid {
+            self.plan_hash_short.len() == 16 && is_lower_hex(&self.plan_hash_short)
+        } else {
+            self.plan_hash_short == "<invalid plan hash>"
+        };
+        if !short_ok {
+            blockers.push("plan hash display malformed");
+        }
+        if self.arguments.trim().is_empty() {
+            blockers.push("request arguments empty");
+        }
+        // Fields are sanitized by from_request; a manually built
+        // view carrying raw controls/format chars must not be
+        // offered for approval as if it were the sanitized view.
+        if [
+            &self.actor,
+            &self.action_id,
+            &self.description,
+            &self.plan,
+            &self.arguments,
+        ]
+        .iter()
+        .any(|text| text.chars().any(is_display_forgery))
+        {
+            blockers.push("request text not sanitized");
         }
         if self.actor.trim().is_empty()
             || self.action_id.trim().is_empty()
@@ -531,7 +596,10 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     // Total-pixel cap too: 16384x16384 would otherwise try to
     // allocate ~1 GiB of raw scanlines for one screenshot.
     const MAX_PIXELS: u64 = 33_554_432; // 8192 x 4096
-    if width == 0
+                                        // Exact pixel count only: a short buffer padded with
+                                        // transparent black is a false screenshot, not evidence.
+    if pixels.len() as u64 != u64::from(width) * u64::from(height)
+        || width == 0
         || height == 0
         || width > MAX_DIM
         || height > MAX_DIM
@@ -710,6 +778,27 @@ mod tests {
         // Hostile timestamps saturate.
         view.expires_at = i64::MIN;
         assert_eq!(view.seconds_left(i64::MAX), 0);
+    }
+
+    #[test]
+    fn proof47_display_and_approval_false_ready() {
+        for c in ['\u{2800}', '\u{00a0}', '\u{2007}', '\u{202f}', '\u{3000}'] {
+            let shown = sanitize_display(&format!("a{c}b"));
+            assert!(!shown.contains(c), "{c:?} -> {shown:?}");
+        }
+        let mut view = demo_requests(1_000).remove(0);
+        assert!(view.approvable_at(1_000));
+        view.token = "  ".into();
+        assert!(!view.approvable_at(1_000), "empty token approvable");
+        view.token = "tok".into();
+        view.description = "ok\nforged".into();
+        assert!(!view.approvable_at(1_000), "raw control approvable");
+        view.description = "ok".into();
+        view.arguments = String::new();
+        assert!(!view.approvable_at(1_000), "empty arguments approvable");
+        // Short pixel buffer is no screenshot, not a padded one.
+        assert!(encode_png_argb(&[0xff112233], 2, 1).is_empty());
+        assert!(encode_png_argb(&[0xff112233, 0xff445566, 0], 2, 1).is_empty());
     }
 
     #[test]
@@ -998,12 +1087,17 @@ impl AuditRow {
             action_id,
             outcome: entry.outcome,
             detail: sanitize_display_bounded(&entry.detail, AUDIT_DETAIL_DISPLAY_LIMIT).0,
-            undo_id: entry
-                .undo_id
-                .as_ref()
-                .map(|u| sanitize_display_bounded(u, 128).0),
+            undo_id: entry.undo_id.as_ref().map(|u| {
+                if u.trim().is_empty() {
+                    "<invalid>".into()
+                } else {
+                    sanitize_display_bounded(u, 128).0
+                }
+            }),
             hash_short: entry.hash.as_ref().map(|h| {
-                if h.len() <= 128 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                // Only a full canonical SHA-256 digest earns a
+                // prefix; empty/short/uppercase is not a hash.
+                if plan_hash_well_formed(h) {
                     h.chars().take(12).collect()
                 } else {
                     "<invalid>".into()
@@ -1080,7 +1174,7 @@ fn demo_entry(
 /// connected to any host; exporting it exports demo data and
 /// the window says so.
 pub fn demo_audit_entries(now_unix: i64) -> Vec<AuditEntry> {
-    let t = now_unix - 3 * 3600;
+    let t = now_unix.saturating_sub(3 * 3600);
     vec![
         demo_entry(
             41,
@@ -1459,5 +1553,83 @@ mod audit_view_tests {
         assert!(descs.iter().any(|d| d.host_confirmation_only));
         assert!(descs.iter().any(|d| !d.available));
         assert!(descs.iter().any(|d| d.mutates && d.requires_confirmation));
+    }
+}
+
+#[cfg(test)]
+mod proof66_tests {
+    use super::*;
+
+    #[test]
+    fn proof66_sanitize_covers_blank_format_and_noncharacters() {
+        for c in [
+            '\u{1680}',
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            let shown = sanitize_display(&format!("a{c}b"));
+            assert!(!shown.contains(c), "{c:?} -> {shown:?}");
+            assert!(shown.contains("\\u{"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn proof66_hashes_must_be_canonical_lowercase_sha256() {
+        // plan_hash is sha256 to_hex: lowercase only.
+        assert!(!plan_hash_well_formed(&"A".repeat(64)));
+        assert!(!plan_hash_well_formed(&format!("{}A", "a".repeat(63))));
+        assert!(plan_hash_well_formed(&"a".repeat(64)));
+        // Audit hash_short: only a full canonical digest earns a
+        // prefix; empty/short/uppercase is invalid, not a hash.
+        for bad in ["", "ab", &"a".repeat(63), &"A".repeat(64), &"a".repeat(65)] {
+            let mut entry = demo_audit_entries(1_700_100_000).remove(0);
+            entry.hash = Some(bad.to_string());
+            let row = AuditRow::from_entry(&entry);
+            assert_eq!(row.hash_short.as_deref(), Some("<invalid>"), "hash {bad:?}");
+        }
+        let mut entry = demo_audit_entries(1_700_100_000).remove(0);
+        entry.undo_id = Some(String::new());
+        assert_eq!(
+            AuditRow::from_entry(&entry).undo_id.as_deref(),
+            Some("<invalid>")
+        );
+    }
+
+    #[test]
+    fn proof66_approval_rejects_malformed_hash_display_and_token() {
+        let mut view = demo_requests(1_000).remove(0);
+        assert!(view.approvable_at(1_000));
+        // plan_hash_valid alone must not vouch for a forged short
+        // display string (it is drawn raw in the detail panel).
+        for bad_short in [
+            "",
+            "abc",
+            "9f2c41aa07b3d5e",
+            "9F2C41AA07B3D5E1",
+            "ok\nforged line!",
+        ] {
+            view.plan_hash_short = bad_short.into();
+            assert!(!view.approvable_at(1_000), "short {bad_short:?} approvable");
+        }
+        view.plan_hash_short = "9f2c41aa07b3d5e1".into();
+        assert!(view.approvable_at(1_000));
+        for bad_token in ["tok en", "tok\n", "tok\u{202e}", &"x".repeat(129)] {
+            view.token = bad_token.to_string();
+            assert!(!view.approvable_at(1_000), "token {bad_token:?} approvable");
+        }
+    }
+
+    #[test]
+    fn proof66_demo_audit_entries_saturate_hostile_now() {
+        assert_eq!(demo_audit_entries(i64::MIN).len(), 16);
+        assert_eq!(demo_audit_entries(i64::MAX).len(), 16);
     }
 }

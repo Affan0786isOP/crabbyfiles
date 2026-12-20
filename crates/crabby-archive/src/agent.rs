@@ -15,8 +15,10 @@
 //!   arbitrary paths or archive files from outside the grant
 //!   into it. Credential-named components (`.env`, `.ssh/…`)
 //!   are refused in destinations, entry names, and source trees:
-//!  archiving must not launder a secret under a benign name,
-//!  and extracting must not plant one (e.g. `.ssh/authorized_keys`).
+//!   archiving must not launder a secret under a benign name,
+//!   extracting must not plant one (e.g. `.ssh/authorized_keys`),
+//!   and reading one out of an archive is refused the same way
+//!   (a plain content grant must not expose credential entries).
 //! - `Overwrite::Replace` additionally needs the separate
 //!   `can_overwrite` grant. The default extract mode is `Skip`.
 //! - Underneath, `ArchiveDoc::extract` preflights everything
@@ -217,14 +219,7 @@ impl AgentApi {
         // Audit detail carries archive-controlled entry names:
         // strip control characters (log-line injection) and cap
         // length, marking truncation instead of hiding it.
-        let mut clean: String = detail
-            .chars()
-            .map(|c| if c.is_control() { '?' } else { c })
-            .take(512)
-            .collect();
-        if detail.chars().count() > 512 {
-            clean.push_str("...[truncated]");
-        }
+        let clean = crate::sanitize_metadata_line(&detail);
         if self.audit.len() >= MAX_AUDIT_ENTRIES {
             self.audit.remove(0);
             self.audit_dropped += 1;
@@ -260,10 +255,11 @@ impl AgentApi {
         if query.len() > 4096 {
             return Err("query too long (4096 byte cap)".into());
         }
+        let prepared = crate::PreparedQuery::new(query);
         let mut entries = Vec::new();
         let mut total_matched = 0usize;
         for entry in &self.doc.entries {
-            if crate::entry_matches_query(entry, query) {
+            if prepared.matches(entry) {
                 total_matched += 1;
                 if entries.len() < MAX_AGENT_LIST_ENTRIES {
                     entries.push(entry.clone());
@@ -352,6 +348,22 @@ impl AgentApi {
                 "entry is {size} bytes; agent read cap is {MAX_AGENT_ENTRY_BYTES}"
             ));
         }
+        // Credential-named entries are refused here exactly
+        // as in extract/convert/edit: a content grant must
+        // not become a secret-read verb for `.env`/`id_rsa`
+        // entries inside an otherwise benign archive.
+        if let Some(sensitive) = sensitive_component(&PathBuf::from(name.replace('\\', "/"))) {
+            self.log(
+                now,
+                "read_entry",
+                format!("refused: entry {name:?} contains sensitive name {sensitive:?}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "entry {name:?} contains sensitive name {sensitive:?}; denied by default"
+            ));
+        }
         match self.doc.read_entry(index) {
             Ok(bytes) => {
                 self.log(
@@ -411,6 +423,22 @@ impl AgentApi {
                 );
                 return Err(format!(
                     "entry is {size} bytes; agent preview cap is {MAX_AGENT_ENTRY_BYTES}"
+                ));
+            }
+        }
+        if let Some(entry_name) = self.doc.entries.get(index).map(|e| e.name.clone()) {
+            if let Some(sensitive) =
+                sensitive_component(&PathBuf::from(entry_name.replace('\\', "/")))
+            {
+                self.log(
+                    now,
+                    "preview",
+                    format!("refused: entry {entry_name:?} contains sensitive name {sensitive:?}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "entry {entry_name:?} contains sensitive name {sensitive:?}; denied by default"
                 ));
             }
         }
@@ -721,10 +749,39 @@ impl AgentApi {
                     }
                 }
             }
+            // A hardlink inside the root to a file outside it
+            // canonicalizes inside the root; its content is
+            // nevertheless outside the grant. Multiply-linked
+            // regular files are refused as sources.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if meta.is_file() && meta.nlink() > 1 {
+                        return Err(refuse(
+                            self,
+                            format!(
+                                "source {} is hardlinked ({} links); content may live outside the granted root",
+                                path.display(),
+                                meta.nlink()
+                            ),
+                        ));
+                    }
+                }
+            }
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_dir() => match std::fs::read_dir(&path) {
                     Ok(items) => {
                         for item in items {
+                            // Bound the stack itself: one huge
+                            // directory must hit the entry cap
+                            // before it is materialized.
+                            if seen + stack.len() > MAX_SOURCE_ENTRIES {
+                                return Err(refuse(
+                                    self,
+                                    format!("source tree exceeds {MAX_SOURCE_ENTRIES} entries"),
+                                ));
+                            }
                             match item {
                                 Ok(item) => stack.push(item.path()),
                                 Err(e) => {
@@ -783,6 +840,16 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("too many entry indices".into());
+        }
+        if indices.is_some_and(|idxs| idxs.is_empty()) {
+            self.log(
+                now,
+                action,
+                "refused: empty selection".into(),
+                false,
+                "no state changed",
+            );
+            return Err("empty extract selection".into());
         }
         // Entry names are agent/archive-controlled: extracting
         // `.ssh/authorized_keys` or `.env` under a benign dest
@@ -1053,13 +1120,13 @@ impl AgentApi {
                 if let Some(entry) = self.doc.entries.get(*index) {
                     deleted.insert(*index);
                     if entry.is_dir {
-                        let prefix = if entry.name.ends_with('/') {
-                            entry.name.clone()
-                        } else {
-                            format!("{}/", entry.name)
-                        };
+                        // Same destination-fold subtree the
+                        // model edit deletes (`./docs/` and
+                        // `Docs/` both own `docs/a.txt`), so
+                        // the kept-entry refusals judge the
+                        // same set.
                         for other in &self.doc.entries {
-                            if other.name.starts_with(&prefix) {
+                            if crate::analysis::subtree_suffix(&entry.name, &other.name).is_some() {
                                 deleted.insert(other.index);
                             }
                         }

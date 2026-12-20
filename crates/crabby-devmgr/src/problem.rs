@@ -1037,6 +1037,9 @@ pub fn assess_devices(devices: &[Device]) -> Vec<ProblemAssessment> {
 #[derive(Clone, Debug)]
 pub struct DriverVersion {
     parts: Vec<u32>,
+    /// Lowercased letter suffix on the last component ("" if none).
+    /// Material for ordering: 1.2.3 < 1.2.3a < 1.2.3b.
+    suffix: String,
     original: String,
 }
 
@@ -1055,7 +1058,29 @@ impl DriverVersion {
             .strip_prefix('v')
             .or_else(|| original.strip_prefix('V'))
             .unwrap_or(original);
-        let body = body.split('+').next().unwrap_or(body).trim();
+        // No internal whitespace anywhere ("1 . 2", "v 1.2" are not
+        // versions), and +build metadata, when present, is a single
+        // non-empty [0-9A-Za-z.-] tail.
+        if original.chars().any(|c| c.is_whitespace()) {
+            return None;
+        }
+        let body = match body.split_once('+') {
+            Some((head, build)) => {
+                // Build metadata: dot-separated non-empty
+                // [0-9A-Za-z-] identifiers ("+..", "+-" are junk).
+                if build.is_empty()
+                    || build.split('.').any(|id| {
+                        id.is_empty()
+                            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            || id.bytes().all(|b| b == b'-')
+                    })
+                {
+                    return None;
+                }
+                head
+            }
+            None => body,
+        };
         if body.is_empty() {
             return None;
         }
@@ -1064,8 +1089,9 @@ impl DriverVersion {
             return None;
         }
         let mut parts = Vec::with_capacity(components.len());
+        let mut version_suffix = String::new();
         for (idx, comp) in components.iter().enumerate() {
-            let comp = comp.trim();
+            let comp = *comp;
             if comp.is_empty() {
                 return None;
             }
@@ -1081,10 +1107,15 @@ impl DriverVersion {
             {
                 return None;
             }
+            let comp_suffix = &comp[digits.len()..];
+            if idx + 1 == components.len() {
+                version_suffix = comp_suffix.to_ascii_lowercase();
+            }
             parts.push(digits.parse::<u32>().ok()?);
         }
         Some(DriverVersion {
             parts,
+            suffix: version_suffix,
             original: original.to_string(),
         })
     }
@@ -1130,7 +1161,7 @@ impl Ord for DriverVersion {
                 ord => return ord,
             }
         }
-        Ordering::Equal
+        self.suffix.cmp(&other.suffix)
     }
 }
 impl std::fmt::Display for DriverVersion {
@@ -1181,10 +1212,17 @@ impl DriverDate {
     /// Ambiguous or invalid dates are `None`.
     pub fn parse(raw: &str) -> Option<DriverDate> {
         let t = raw.trim();
-        if t.is_empty() {
+        if t.is_empty() || t.chars().any(|c| c.is_control()) {
             return None;
         }
-        // Numeric forms.
+        // Numeric forms with canonical zero-padded fields and
+        // range-checked casts (257 must not wrap to month 1).
+        fn num(s: &str, widths: &[usize]) -> Option<u32> {
+            if !widths.contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse().ok()
+        }
         let sep = if t.contains('-') {
             Some('-')
         } else if t.contains('/') {
@@ -1194,29 +1232,40 @@ impl DriverDate {
         };
         if let Some(sep) = sep {
             let fields: Vec<&str> = t.split(sep).collect();
-            if fields.len() == 3
-                && fields
-                    .iter()
-                    .all(|f| f.trim().chars().all(|c| c.is_ascii_digit()) && !f.trim().is_empty())
-            {
-                let n: Vec<u32> = fields
-                    .iter()
-                    .map(|f| f.trim().parse().ok())
-                    .collect::<Option<Vec<_>>>()?;
-                return if fields[0].trim().len() == 4 {
-                    DriverDate::new(n[0] as u16, n[1] as u8, n[2] as u8)
-                } else if fields[2].trim().len() == 4 {
-                    // MM/DD/YYYY (documented assumption; Windows
-                    // driver dates use this order).
-                    DriverDate::new(n[2] as u16, n[0] as u8, n[1] as u8)
-                } else {
-                    None
-                };
+            if fields.len() == 3 {
+                // YYYY-MM-DD (also YYYY/MM/DD) or MM/DD/YYYY.
+                if fields[0].len() == 4 {
+                    return DriverDate::new(
+                        u16::try_from(num(fields[0], &[4])?).ok()?,
+                        u8::try_from(num(fields[1], &[2])?).ok()?,
+                        u8::try_from(num(fields[2], &[2])?).ok()?,
+                    );
+                }
+                if fields[2].len() == 4 && sep == '/' {
+                    return DriverDate::new(
+                        u16::try_from(num(fields[2], &[4])?).ok()?,
+                        u8::try_from(num(fields[0], &[2])?).ok()?,
+                        u8::try_from(num(fields[1], &[2])?).ok()?,
+                    );
+                }
+                return None;
             }
         }
-        // "12 Jan 2024" / "Jan 12, 2024".
+        // "12 Jan 2024" / "Jan 12, 2024": full month name or its
+        // exact 3-letter abbreviation, never a prefix of a word.
         let months = [
-            "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+            ("jan", "january"),
+            ("feb", "february"),
+            ("mar", "march"),
+            ("apr", "april"),
+            ("may", "may"),
+            ("jun", "june"),
+            ("jul", "july"),
+            ("aug", "august"),
+            ("sep", "september"),
+            ("oct", "october"),
+            ("nov", "november"),
+            ("dec", "december"),
         ];
         let cleaned = t.replace(',', " ");
         let toks: Vec<&str> = cleaned.split_whitespace().collect();
@@ -1225,21 +1274,19 @@ impl DriverDate {
                 let s = s.to_ascii_lowercase();
                 months
                     .iter()
-                    .position(|m| s.starts_with(m))
+                    .position(|(abbr, full)| s == *abbr || s == *full)
                     .map(|i| (i + 1) as u8)
             };
-            if let (Some(m), Ok(day), Ok(year)) = (
-                month_of(toks[1]),
-                toks[0].parse::<u8>(),
-                toks[2].parse::<u16>(),
-            ) {
+            let day = |s: &str| num(s, &[1, 2]).and_then(|v| u8::try_from(v).ok());
+            let year = |s: &str| num(s, &[4]).and_then(|v| u16::try_from(v).ok());
+            if let (Some(m), Some(day), Some(year)) =
+                (month_of(toks[1]), day(toks[0]), year(toks[2]))
+            {
                 return DriverDate::new(year, m, day);
             }
-            if let (Some(m), Ok(day), Ok(year)) = (
-                month_of(toks[0]),
-                toks[1].parse::<u8>(),
-                toks[2].parse::<u16>(),
-            ) {
+            if let (Some(m), Some(day), Some(year)) =
+                (month_of(toks[0]), day(toks[1]), year(toks[2]))
+            {
                 return DriverDate::new(year, m, day);
             }
         }
@@ -2292,7 +2339,8 @@ mod tests {
         assert!(v("1.2") < v("1.2.1"));
         assert!(v("2.0") > v("1.9.9.9"));
         assert!(v("10.0") > v("9.9"));
-        assert_eq!(v("1.2.3a"), v("1.2.3"));
+        // Proof55: letter suffix is material, not ignored.
+        assert!(v("1.2.3a") > v("1.2.3"));
         assert_eq!(v("2024.01.15").cmp(&v("2023.12.31")), Ordering::Greater);
     }
 
@@ -2597,5 +2645,53 @@ mod tests {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kind, RemediationKind::EnableDevice);
         assert_eq!(plan.steps[0].source, AssessmentSource::Reported);
+    }
+    #[test]
+    fn proof38_driver_version_strict_shape() {
+        for bad in [
+            "1 . 2",
+            "1.2+",
+            "1.2+a+b",
+            "1.2+bad build",
+            "1.2 +build",
+            "v 1.2",
+            "1.2-3",
+        ] {
+            assert_eq!(DriverVersion::parse(bad), None, "{bad:?}");
+        }
+        assert!(DriverVersion::parse("1.2.3a+build.5").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof55_tests {
+    use super::*;
+    #[test]
+    fn proof55_driver_date_no_wrap_or_month_prefix() {
+        for bad in [
+            "2024-257-01",
+            "2024-01-257",
+            "257/01/2024",
+            "Marathon 5, 2024",
+            "5 Janu 2024",
+            "2024 - 01 - 01",
+            "+5 Jan 2024",
+        ] {
+            assert_eq!(DriverDate::parse(bad), None, "{bad}");
+        }
+        assert!(DriverDate::parse("5 January 2024").is_some());
+        assert!(DriverDate::parse("January 5, 2024").is_some());
+    }
+    #[test]
+    fn proof55_version_suffix_and_build_strict() {
+        assert!(DriverVersion::parse("1.2.3+..").is_none());
+        assert!(DriverVersion::parse("1.2.3+-").is_none());
+        assert!(DriverVersion::parse("1.2.3+build..1").is_none());
+        // Letter suffix is material: 3a != 3b, and both differ from bare 3.
+        let a = DriverVersion::parse("1.2.3a").unwrap();
+        let b = DriverVersion::parse("1.2.3b").unwrap();
+        let bare = DriverVersion::parse("1.2.3").unwrap();
+        assert!(a < b);
+        assert_ne!(a, bare);
     }
 }

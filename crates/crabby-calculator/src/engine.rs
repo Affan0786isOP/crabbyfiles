@@ -37,11 +37,17 @@
 //! Inside a multi-argument call a comma is the argument separator, so thousands grouping is not recognised
 //! there (`min(1,234)` is the smaller of 1 and 234; write
 //! `min(1234, 5)` for a grouped value). Everywhere else commas
-//! keep grouping thousands (`1,234+1`, `sqrt(1,234)`).
+//! group thousands only in proper groups of three
+//! (`1,234+1`, `sqrt(1,234)`); a decimal comma or mistyped
+//! group (`1,5`, `12,34`) is refused rather than silently
+//! concatenating digits into a different number.
 //!
 //! `%` is percent when it is not followed by an operand start
 //! (`50%` = 0.5, `200+10%` = 200.1) and modulo when it is
-//! (`10%3` = 1). The `mod` keyword is always modulo. Implicit
+//! (`10%3` = 1). The `mod` keyword is always modulo. All
+//! modulo spellings (`mod`, `%`, `mod(a, b)`) share the
+//! floored convention (sign of the divisor); `rem(a, b)` is
+//! the truncating remainder. Implicit
 //! multiplication works before `(` and constants/functions
 //! (`2pi`, `3(1+2)`, `2sin(30)`).
 //!
@@ -162,7 +168,13 @@ fn tokenize(input: &str, allow_x: bool) -> Result<Vec<Tok>, CalcError> {
     while i < chars.len() {
         let c = chars[i];
         match c {
-            ' ' | '\t' | '\n' => i += 1,
+            // Paste-shaped whitespace: CRLF, tab, form feed,
+            // vertical tab, non-breaking/thin spaces and a
+            // leading BOM are whitespace, not syntax errors.
+            // Zero-width space and bidi controls are not
+            // `is_whitespace`, so they stay typed errors
+            // rather than invisible syntax.
+            _ if c.is_whitespace() || c == '\u{feff}' => i += 1,
             ',' => {
                 toks.push(Tok::Comma);
                 i += 1;
@@ -230,15 +242,34 @@ fn tokenize(input: &str, allow_x: bool) -> Result<Vec<Tok>, CalcError> {
             _ if c.is_ascii_digit() || c == '.' => {
                 let start = i;
                 let mut seen_dot = false;
+                // Thousands grouping must actually group: a
+                // first group of 1-3 digits, then groups of
+                // exactly three. A comma that does not group
+                // is not consumed into the number, so it
+                // surfaces as a separator/syntax error instead
+                // of erasing itself (`1,5` must not become 15).
+                let mut seen_comma = false;
+                let mut group_digits = 0usize;
                 while i < chars.len() {
                     let d = chars[i];
                     if d.is_ascii_digit() {
+                        group_digits += 1;
                         i += 1;
                     } else if d == ','
                         && paren_multi.last() != Some(&true)
-                        && matches!(chars.get(i + 1), Some(n) if n.is_ascii_digit())
                         && !seen_dot
+                        && if seen_comma {
+                            group_digits == 3
+                        } else {
+                            (1..=3).contains(&group_digits)
+                        }
+                        && matches!(chars.get(i + 1), Some(n) if n.is_ascii_digit())
+                        && matches!(chars.get(i + 2), Some(n) if n.is_ascii_digit())
+                        && matches!(chars.get(i + 3), Some(n) if n.is_ascii_digit())
+                        && !matches!(chars.get(i + 4), Some(n) if n.is_ascii_digit())
                     {
+                        seen_comma = true;
+                        group_digits = 0;
                         i += 1; // thousands separator inside the number
                     } else if d == '.' && !seen_dot {
                         seen_dot = true;
@@ -366,7 +397,7 @@ impl Parser {
                     if d == 0.0 {
                         return Err(CalcError::DivideByZero);
                     }
-                    v = checked(v % d)?;
+                    v = checked(floored_mod(v, d))?;
                 }
                 Some(Tok::Percent) if starts_operand(self.peek2()) => {
                     // Binary modulo: 10 % 3.
@@ -375,7 +406,7 @@ impl Parser {
                     if d == 0.0 {
                         return Err(CalcError::DivideByZero);
                     }
-                    v = checked(v % d)?;
+                    v = checked(floored_mod(v, d))?;
                 }
                 Some(Tok::LParen) | Some(Tok::Ident(_)) => {
                     // Implicit multiplication: 2(3+1), 2pi, 3sin(30).
@@ -405,7 +436,7 @@ impl Parser {
         if matches!(self.peek(), Some(Tok::Caret)) {
             self.bump();
             let exp = self.unary()?; // right-associative, allows 2^-3
-            let v = base.powf(exp);
+            let v = pow_value(base, exp);
             if v.is_nan() {
                 return Err(CalcError::Domain(format!(
                     "{base} raised to {exp} is not a real number"
@@ -703,6 +734,54 @@ fn applied_fn(name: &str, x: f64, value: Option<f64>) -> Result<f64, CalcError> 
     }
 }
 
+/// Floored modulo: the result takes the sign of the divisor
+/// (`-3 mod 2 = 1`, `3 mod -2 = -1`), matching Python-style
+/// `%` and the `mod(a, b)` function. Rust's `rem_euclid`
+/// always returns a non-negative value, which disagrees for
+/// negative divisors, and `%` truncates (that is `rem`).
+fn floored_mod(a: f64, b: f64) -> f64 {
+    let r = a % b;
+    if r != 0.0 && ((r < 0.0) != (b < 0.0)) {
+        r + b
+    } else {
+        r
+    }
+}
+
+/// Power with exact special cases, shared by `^` and `pow`:
+/// integer exponents go through repeated squaring
+/// (`1.1^2` is exactly `1.1 * 1.1`, where `powf` can land an
+/// ulp away), exponent 1/2 is `sqrt`, -1 is the reciprocal,
+/// and 0 is 1 even for a zero base. Everything else is
+/// `powf`, whose NaN/inf the callers map to typed errors —
+/// in particular `(-8)^(1/3)` stays a domain error; the real
+/// odd root is `nthroot`'s job.
+fn pow_value(base: f64, exp: f64) -> f64 {
+    if exp == 0.0 {
+        1.0
+    } else if exp == 1.0 {
+        base
+    } else if exp == -1.0 {
+        1.0 / base
+    } else if exp == 0.5 {
+        base.sqrt()
+    } else if exp == -0.5 {
+        1.0 / base.sqrt()
+    } else if exp.fract() == 0.0 && exp.abs() <= 1024.0 {
+        base.powi(exp as i32)
+    } else if base == -1.0 && exp.fract() == 0.0 {
+        // Parity is exact for every integer-valued f64
+        // (past 2^53 every value is even).
+        if exp % 2.0 == 0.0 {
+            1.0
+        } else {
+            -1.0
+        }
+    } else {
+        base.powf(exp)
+    }
+}
+
 /// Exact trig pole in degree mode: `tan(90)`, `csc(180)` and
 /// friends are undefined by convention even though the f64
 /// radian conversion lands a hair off the pole. Near-pole
@@ -713,16 +792,60 @@ fn deg_pole(mode: AngleMode, x: f64, poles: &[f64]) -> bool {
     mode == AngleMode::Deg && poles.contains(&x.rem_euclid(360.0))
 }
 
+/// `(sin, cos)` of an angle in the current mode. In degree
+/// mode the angle is reduced mod 360 *before* converting to
+/// radians: converting first destroys huge exact angles
+/// (at 1e15 degrees the f64 spacing of the radian value is
+/// ~0.002 rad, although the residue mod 360 is exact).
+/// Exact quadrant angles give exact values, so
+/// `sin(3600000000000000)` is 0 and `cos(...)` is 1 at any
+/// magnitude, not a radian-conversion residue.
+fn trig_sin_cos(mode: AngleMode, x: f64) -> (f64, f64) {
+    match mode {
+        AngleMode::Rad => x.sin_cos(),
+        AngleMode::Deg => {
+            let r = x.rem_euclid(360.0);
+            if r == 0.0 {
+                (0.0, 1.0)
+            } else if r == 90.0 {
+                (1.0, 0.0)
+            } else if r == 180.0 {
+                (0.0, -1.0)
+            } else if r == 270.0 {
+                (-1.0, 0.0)
+            } else {
+                mode.to_rad(r).sin_cos()
+            }
+        }
+    }
+}
+
 fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError> {
     let v = match name {
-        "sin" => mode.to_rad(x).sin(),
-        "cos" => mode.to_rad(x).cos(),
+        "sin" => trig_sin_cos(mode, x).0,
+        "cos" => trig_sin_cos(mode, x).1,
         "tan" => {
-            let r = mode.to_rad(x);
-            if deg_pole(mode, x, &[90.0, 270.0]) || r.cos() == 0.0 {
+            if deg_pole(mode, x, &[90.0, 270.0]) {
                 return Err(CalcError::Domain("tan is undefined there".into()));
             }
-            r.tan()
+            match mode {
+                // Reduced angle first (see trig_sin_cos);
+                // sin/cos of the same reduced angle also
+                // makes tan(45) exactly 1.
+                AngleMode::Deg => {
+                    let (sin, cos) = trig_sin_cos(mode, x);
+                    if cos == 0.0 {
+                        return Err(CalcError::Domain("tan is undefined there".into()));
+                    }
+                    sin / cos
+                }
+                AngleMode::Rad => {
+                    if x.cos() == 0.0 {
+                        return Err(CalcError::Domain("tan is undefined there".into()));
+                    }
+                    x.tan()
+                }
+            }
         }
         "asin" => {
             if !(-1.0..=1.0).contains(&x) {
@@ -798,25 +921,25 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
             x.atanh()
         }
         "sec" => {
-            let c = mode.to_rad(x).cos();
+            let c = trig_sin_cos(mode, x).1;
             if deg_pole(mode, x, &[90.0, 270.0]) || c == 0.0 {
                 return Err(CalcError::Domain("sec is undefined there".into()));
             }
             1.0 / c
         }
         "csc" => {
-            let s = mode.to_rad(x).sin();
+            let s = trig_sin_cos(mode, x).0;
             if deg_pole(mode, x, &[0.0, 180.0]) || s == 0.0 {
                 return Err(CalcError::Domain("csc is undefined there".into()));
             }
             1.0 / s
         }
         "cot" => {
-            let r = mode.to_rad(x);
-            if deg_pole(mode, x, &[0.0, 180.0]) || r.sin() == 0.0 {
+            let (sin, cos) = trig_sin_cos(mode, x);
+            if deg_pole(mode, x, &[0.0, 180.0]) || sin == 0.0 {
                 return Err(CalcError::Domain("cot is undefined there".into()));
             }
-            r.cos() / r.sin()
+            cos / sin
         }
         "asec" => {
             if x.abs() < 1.0 {
@@ -969,10 +1092,101 @@ fn gcd2(mut a: i128, mut b: i128) -> i128 {
     a
 }
 
-/// Combinations/permutations by the multiplicative formula with
-/// the division interleaved, so intermediate values stay near
-/// the result instead of overflowing through n! first. A result
-/// past the finite f64 range is Overflow, not infinity.
+/// Minimal exact unsigned big integer (little-endian limbs),
+/// just enough to evaluate factorials and combinatorics
+/// exactly and round once to f64. Sequential f64
+/// multiplication rounds at every step, landing ulps away
+/// from the correctly rounded integer (`25!`, `C(60,30)`).
+struct BigUint {
+    limbs: Vec<u64>,
+}
+
+impl BigUint {
+    fn one() -> Self {
+        BigUint { limbs: vec![1] }
+    }
+
+    fn mul_u64(&mut self, m: u64) {
+        let mut carry: u128 = 0;
+        for limb in &mut self.limbs {
+            let total = *limb as u128 * m as u128 + carry;
+            *limb = total as u64;
+            carry = total >> 64;
+        }
+        while carry != 0 {
+            self.limbs.push(carry as u64);
+            carry >>= 64;
+        }
+    }
+
+    /// Divide in place by a small divisor, returning the
+    /// remainder (zero for the exact divisions in `choose`).
+    fn div_u64(&mut self, d: u64) -> u64 {
+        let mut rem: u128 = 0;
+        for limb in self.limbs.iter_mut().rev() {
+            let cur = (rem << 64) | *limb as u128;
+            *limb = (cur / d as u128) as u64;
+            rem = cur % d as u128;
+        }
+        while self.limbs.len() > 1 && *self.limbs.last().unwrap() == 0 {
+            self.limbs.pop();
+        }
+        rem as u64
+    }
+
+    /// Correctly rounded f64 nearest to this integer
+    /// (round-to-nearest, ties to even); infinity past the
+    /// finite range, which callers report as Overflow.
+    fn to_f64(&self) -> f64 {
+        if self.limbs.iter().all(|l| *l == 0) {
+            return 0.0;
+        }
+        let top_limb = self.limbs.len() - 1;
+        let top = top_limb * 64 + (63 - self.limbs[top_limb].leading_zeros() as usize);
+        if top < 52 {
+            // Fits in one limb and is exactly representable
+            // after shifting the mantissa into place below.
+            let kept = self.limbs[0] << (52 - top);
+            let exp_field = (top as u64 + 1023) << 52;
+            return f64::from_bits(exp_field | (kept & ((1u64 << 52) - 1)));
+        }
+        // Keep the top 53 bits, rounding on the remainder.
+        let shift = top - 52;
+        let word = shift / 64;
+        let bit = shift % 64;
+        let mut kept = self.limbs[word] >> bit;
+        if bit != 0 && word + 1 < self.limbs.len() {
+            kept |= self.limbs[word + 1] << (64 - bit);
+        }
+        kept &= (1u64 << 53) - 1;
+        let mut exponent = top as i64;
+        if shift > 0 {
+            let half_word = (shift - 1) / 64;
+            let half_bit = (shift - 1) % 64;
+            let half_set = self.limbs[half_word] >> half_bit & 1 == 1;
+            let below_set = self.limbs[..half_word].iter().any(|l| *l != 0)
+                || (half_bit > 0 && self.limbs[half_word] & ((1u64 << half_bit) - 1) != 0);
+            if half_set && (below_set || kept & 1 == 1) {
+                kept += 1;
+                if kept >> 53 != 0 {
+                    kept >>= 1;
+                    exponent += 1;
+                }
+            }
+        }
+        if exponent > 1023 {
+            return f64::INFINITY;
+        }
+        let exp_field = ((exponent + 1023) as u64) << 52;
+        f64::from_bits(exp_field | (kept & ((1u64 << 52) - 1)))
+    }
+}
+
+/// Combinations/permutations, evaluated as an exact integer
+/// (multiplicative formula with the division interleaved, so
+/// every partial value is itself an integer no larger than
+/// the result) and rounded once to f64. A result past the
+/// finite f64 range is Overflow, not infinity.
 fn choose(name: &str, n: i64, r: i64, permute: bool) -> Result<f64, CalcError> {
     if n < 0 {
         return Err(CalcError::Domain(format!("{name} needs a non-negative n")));
@@ -986,6 +1200,46 @@ fn choose(name: &str, n: i64, r: i64, permute: bool) -> Result<f64, CalcError> {
     if terms > 1_000_000 {
         return Err(CalcError::Overflow);
     }
+    if terms <= 4096 {
+        // Estimate the magnitude first so a clearly
+        // out-of-range result refuses without building a
+        // huge integer; near the boundary the exact integer
+        // (at most ~1025 bits when the estimate is in range)
+        // decides. The estimate only gates the route, never
+        // the value.
+        let ln_result: f64 = (1..=terms)
+            .map(|i| {
+                let numerator = (n - terms + i) as f64;
+                if permute {
+                    numerator.ln()
+                } else {
+                    numerator.ln() - (i as f64).ln()
+                }
+            })
+            .sum();
+        if ln_result > 711.0 {
+            return Err(CalcError::Overflow);
+        }
+        let mut acc = BigUint::one();
+        for i in 1..=terms {
+            acc.mul_u64((n - terms + i) as u64);
+            if !permute {
+                let rem = acc.div_u64(i as u64);
+                debug_assert_eq!(rem, 0, "partial combination is an integer");
+            }
+        }
+        let value = acc.to_f64();
+        if value.is_finite() {
+            return Ok(value);
+        }
+        return Err(CalcError::Overflow);
+    }
+    // More terms than the exact route takes: every finite
+    // result has far fewer terms than this (a finite npr has
+    // at most 170 factors, a finite ncr at most ~515), so
+    // this f64 loop only ever runs into Overflow, and does
+    // so within a few hundred steps because the partial
+    // values grow monotonically.
     let mut acc = 1.0f64;
     for i in 1..=terms {
         let numerator = n - terms + i;
@@ -1172,6 +1426,23 @@ fn frexp(v: f64) -> (f64, i32) {
     (mantissa, exp_field - 1023)
 }
 
+/// Snap an approximate nth root to an exact integer root
+/// when one exists: `nthroot(27, 3)` routed through
+/// `powf(27, 1/3)` lands an ulp off 3. Only a candidate
+/// that reproduces `x` exactly under `pow_value` is used.
+fn exact_root(approx: f64, x: f64, n: f64) -> f64 {
+    let candidate = approx.round();
+    if candidate != 0.0
+        && candidate.is_finite()
+        && (candidate - approx).abs() <= approx.abs() * 1e-12
+        && pow_value(candidate, n) == x
+    {
+        candidate
+    } else {
+        approx
+    }
+}
+
 fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64, CalcError> {
     let two = |name: &str| -> Result<(f64, f64), CalcError> {
         match args {
@@ -1202,7 +1473,16 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             }
             let mut acc: i128 = if name == "gcd" { 0 } else { 1 };
             for &a in args {
-                let v = i128::from(int_arg(name, a)?.unsigned_abs());
+                let arg = int_arg(name, a)?;
+                // gcd/lcm arguments are bounded to the i32
+                // range (the result may still grow past it,
+                // up to the exact-integer limit below);
+                // larger arguments are Overflow, not a
+                // silently widened computation.
+                if !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&arg) {
+                    return Err(CalcError::Overflow);
+                }
+                let v = i128::from(arg.unsigned_abs());
                 acc = if name == "gcd" {
                     gcd2(acc, v)
                 } else if acc == 0 || v == 0 {
@@ -1237,29 +1517,71 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
                     "logb needs x > 0 and a base > 0 other than 1".into(),
                 ));
             }
-            x.ln() / base.ln()
+            let ratio = if base == 2.0 {
+                x.log2()
+            } else if base == 10.0 {
+                x.log10()
+            } else if base == std::f64::consts::E {
+                x.ln()
+            } else {
+                x.ln() / base.ln()
+            };
+            // Exact powers come back exact: ln(8)/ln(2) and
+            // ln(1000)/ln(10) land an ulp off 3, although 3
+            // is the answer the user typed the question for.
+            // Only a candidate that reproduces x exactly
+            // under pow is snapped to.
+            let candidate = ratio.round();
+            if candidate.abs() <= 10_000.0 && pow_value(base, candidate) == x {
+                candidate
+            } else {
+                ratio
+            }
         }
         "nthroot" => {
             let (x, n) = two(name)?;
             if n == 0.0 {
                 return Err(CalcError::Domain("nthroot needs a non-zero index".into()));
             }
-            if x < 0.0 {
+            if x == 0.0 {
+                // nthroot(0, negative) is undefined (a domain
+                // error), not merely out of range.
+                if n < 0.0 {
+                    return Err(CalcError::Domain(
+                        "nthroot of zero needs a positive index".into(),
+                    ));
+                }
+                0.0
+            } else if n == 1.0 {
+                x
+            } else if n == -1.0 {
+                1.0 / x
+            } else if x < 0.0 {
                 // Real only for odd integer indices.
                 if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0 && (n as i64) % 2 != 0 {
-                    -((-x).powf(1.0 / n))
+                    if n == 3.0 {
+                        exact_root(x.cbrt(), x, n)
+                    } else {
+                        exact_root(-((-x).powf(1.0 / n)), x, n)
+                    }
                 } else {
                     return Err(CalcError::Domain(
                         "nthroot of a negative number needs an odd integer index".into(),
                     ));
                 }
+            } else if n == 2.0 {
+                exact_root(x.sqrt(), x, n)
+            } else if n == -2.0 {
+                1.0 / x.sqrt()
+            } else if n == 3.0 {
+                exact_root(x.cbrt(), x, n)
             } else {
-                x.powf(1.0 / n)
+                exact_root(x.powf(1.0 / n), x, n)
             }
         }
         "pow" => {
             let (base, exp) = two(name)?;
-            let v = base.powf(exp);
+            let v = pow_value(base, exp);
             if v.is_nan() {
                 return Err(CalcError::Domain(format!(
                     "{base} raised to {exp} is not a real number"
@@ -1366,10 +1688,11 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             if b == 0.0 {
                 return Err(CalcError::DivideByZero);
             }
-            // mod: Euclidean (sign of divisor); rem: truncated
-            // (sign of dividend), matching Rust f64 semantics.
+            // mod: floored (sign of divisor), agreeing with
+            // the `mod` keyword and binary `%`; rem:
+            // truncated (sign of dividend).
             if name == "mod" {
-                a.rem_euclid(b)
+                floored_mod(a, b)
             } else {
                 a % b
             }
@@ -1458,7 +1781,21 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             if old == 0.0 {
                 return Err(CalcError::Domain("pctchange from zero is undefined".into()));
             }
-            (new - old) / old.abs() * 100.0
+            let diff = new - old;
+            if diff.is_finite() {
+                // Direct difference first: a 1-ulp change at
+                // 1e16 stays visible (dividing first would
+                // cancel it away).
+                diff / old.abs() * 100.0
+            } else {
+                // Opposite-signed extremes: the difference
+                // overflows although the percentage is small
+                // (pctchange(1e308, -1e308) is -200). Divide
+                // first only here, where the two terms add
+                // in magnitude instead of cancelling:
+                // (new - old)/|old| = new/|old| - sign(old).
+                (new / old.abs() - old.signum()) * 100.0
+            }
         }
         "lerp" => match args {
             // Equal endpoints interpolate to themselves for
@@ -2132,27 +2469,110 @@ fn number_theory_function(name: &str, x: f64) -> Result<f64, CalcError> {
     }
 }
 
-/// Abramowitz-Stegun 7.1.26 kernel: `erfc(x)` for x >= 0
-/// directly (|error| <= 1.5e-7 absolute, and the relative
-/// error stays sane far into the tail where `1 - erf(x)`
-/// cancels to exactly 0 — erfc(6) is 2.15e-17, not 0).
+/// Error function at full f64 accuracy (the old
+/// Abramowitz-Stegun 7.1.26 kernel had 1.5e-7 absolute
+/// error, visible in the 12-digit display).
+///
+/// For `|x| <= 1.5` the Taylor series
+/// `erf(x) = 2/sqrt(pi) * sum (-1)^n x^(2n+1)/(n!(2n+1))`
+/// with Neumaier compensation; past that, `erfc` comes from
+/// the continued fraction for the regularized upper
+/// incomplete gamma `Q(1/2, x^2)` (modified Lentz), which
+/// keeps full relative accuracy far into the tail where
+/// `1 - erf(x)` cancels to exactly 0 (erfc(6) is
+/// 2.15e-17, not 0), and `erf` is `1 - erfc` there.
+fn erf_series(x: f64) -> f64 {
+    // x in [0, 1.5]; terms peak near n ~ x^2 and then decay
+    // factorially, so a few dozen iterations reach f64
+    // precision. Compensation keeps the alternating sum
+    // honest where terms partially cancel.
+    let mut term = x;
+    let mut sum = x;
+    let mut compensation = 0.0f64;
+    for n in 1..=100u32 {
+        term *= -x * x / n as f64;
+        let add = term / (2 * n + 1) as f64;
+        let total = sum + add;
+        if sum.abs() >= add.abs() {
+            compensation += (sum - total) + add;
+        } else {
+            compensation += (add - total) + sum;
+        }
+        sum = total;
+        if add.abs() <= sum.abs() * 1e-18 {
+            break;
+        }
+    }
+    (2.0 / std::f64::consts::PI.sqrt()) * (sum + compensation)
+}
+
+/// `erfc(x)` for x >= 0, directly (never by cancelling
+/// `1 - erf(x)` in the tail).
 fn erfc_nonneg(x: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t
-        + 0.254_829_592)
-        * t
-        * (-x * x).exp()
+    if x <= 1.5 {
+        return 1.0 - erf_series(x);
+    }
+    if x > 30.0 {
+        // True value is below half the smallest subnormal
+        // (and x*x would overflow for huge x).
+        return 0.0;
+    }
+    // Continued fraction for Q(a, X) at a = 1/2, X = x^2:
+    // erfc(x) = exp(-x^2) * x/sqrt(pi) * h.
+    let big_x = x * x;
+    const TINY: f64 = 1e-300;
+    let mut b = big_x + 0.5;
+    let mut c = 1.0 / TINY;
+    let mut d = 1.0 / b;
+    let mut h = d;
+    for i in 1..=1000u32 {
+        let i = i as f64;
+        let an = -i * (i - 0.5);
+        b += 2.0;
+        d = an * d + b;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = b + an / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() < 1e-16 {
+            break;
+        }
+    }
+    // exp(-x^2) with the rounding residual of x^2 folded
+    // back in (FMA): at x ~ 8 the residual alone is ~1e-14
+    // relative in the result. Past X = 600 the exponential
+    // is split so subnormal results round once instead of
+    // through a subnormal intermediate.
+    let residual = x.mul_add(x, -big_x);
+    let coeff = x / std::f64::consts::PI.sqrt() * h * (1.0 - residual);
+    if big_x > 600.0 {
+        (-big_x + 700.0).exp() * coeff * (-700.0f64).exp()
+    } else {
+        (-big_x).exp() * coeff
+    }
 }
 
-/// Error function, Abramowitz-Stegun 7.1.26, odd extension
-/// for negatives, clamped to its mathematical range.
+/// Error function, odd extension for negatives, clamped to
+/// its mathematical range.
 fn erf(x: f64) -> f64 {
+    let ax = x.abs();
+    let magnitude = if ax <= 1.5 {
+        erf_series(ax)
+    } else {
+        1.0 - erfc_nonneg(ax)
+    };
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    (sign * (1.0 - erfc_nonneg(x.abs()))).clamp(-1.0, 1.0)
+    (sign * magnitude).clamp(-1.0, 1.0)
 }
 
-/// Complementary error function in [0, 2], computed from the
-/// tail formula rather than by cancelling `1 - erf(x)`.
+/// Complementary error function in [0, 2], computed from
+/// the tail formula rather than by cancelling `1 - erf(x)`.
 fn erfc(x: f64) -> f64 {
     if x >= 0.0 {
         erfc_nonneg(x).clamp(0.0, 2.0)
@@ -2239,7 +2659,8 @@ pub fn gamma(x: f64) -> Result<f64, CalcError> {
     }
 }
 
-/// Factorial: exact product for non-negative integers up to 170,
+/// Factorial: exact integer product (rounded once to f64)
+/// for non-negative integers up to 170,
 /// gamma(v + 1) for other values (so 0.5! = sqrt(pi) / 2).
 /// Negative integers are poles and a domain error.
 pub fn factorial(v: f64) -> Result<f64, CalcError> {
@@ -2249,13 +2670,16 @@ pub fn factorial(v: f64) -> Result<f64, CalcError> {
         ));
     }
     if v >= 0.0 && v.fract() == 0.0 && v <= 170.0 {
-        let mut acc = 1.0f64;
-        let mut n = 2.0;
-        while n <= v {
-            acc *= n;
-            n += 1.0;
+        // Exact integer arithmetic, rounded once: sequential
+        // f64 multiplication rounds at every step and lands
+        // ulps away from the correctly rounded factorial.
+        let mut acc = BigUint::one();
+        let mut n = 2u64;
+        while n <= v as u64 {
+            acc.mul_u64(n);
+            n += 1;
         }
-        Ok(acc)
+        Ok(acc.to_f64())
     } else {
         gamma(v + 1.0)
     }
@@ -2433,10 +2857,18 @@ pub fn format_number(v: f64) -> String {
     if v.fract() == 0.0 {
         return group_integer(&format!("{}", v as i64));
     }
-    // ~12 significant digits: hides binary float noise
-    // (0.1+0.2 -> 0.3) without 15-digit history entries.
-    let int_digits = a.log10().floor().max(0.0) as usize + 1;
-    let decimals = 12usize.saturating_sub(int_digits);
+    // 12 significant digits, below 1 as well as above it:
+    // hides binary float noise (0.1+0.2 -> 0.3) without
+    // 15-digit history entries, and keeps the digits the
+    // policy promises for small values (1.2345e-9 displays
+    // as 0.0000000012345, not 0.00000000123). The decimal
+    // exponent comes from the scientific form so powers of
+    // ten cannot be mis-floored by log10 rounding.
+    let exponent: i32 = format!("{a:e}")
+        .split_once('e')
+        .and_then(|(_, e)| e.parse().ok())
+        .unwrap_or(0);
+    let decimals = (11 - exponent).max(0) as usize;
     let s = format!("{v:.decimals$}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     let (sign, rest) = match s.strip_prefix('-') {
@@ -2637,7 +3069,7 @@ mod tests {
         assert_eq!(format_number(1234567.0), "1,234,567");
         assert_eq!(format_number(-1234.5), "-1,234.5");
         assert_eq!(format_number(0.1 + 0.2), "0.3");
-        assert_eq!(format_number(1.0 / 3.0), "0.33333333333");
+        assert_eq!(format_number(1.0 / 3.0), "0.333333333333");
         assert_eq!(format_number(1414.213_562_373_095), "1,414.21356237");
         assert_eq!(format_number(1.5e16), "1.5e16");
         assert_eq!(format_number(2.5e-10), "2.5e-10");
@@ -2729,9 +3161,12 @@ mod tests {
         close(ev("min(1,234)"), 1.0);
         close(ev("max(1234,567)"), 1234.0);
         close(ev("min(2,300)"), 2.0);
-        // Grouping outside multi-arg calls is the pre-existing
-        // behaviour, even with a short final group.
-        close(ev("2,3"), 23.0);
+        // Grouping outside multi-arg calls must group by
+        // three: a short final group (or a decimal comma)
+        // refuses instead of concatenating digits.
+        for bad in ["2,3", "1,5", "12,34", "1234,567", "1,2345", "1,,234"] {
+            assert!(evaluate(bad, AngleMode::Deg).is_err(), "{bad}");
+        }
         // A comma that neither groups nor separates is an
         // error, not silently skipped.
         assert!(evaluate("2,+3", AngleMode::Deg).is_err());
@@ -3327,9 +3762,9 @@ mod tests {
         assert_eq!(ev("12,345,678"), 12345678.0);
         rel_close(ev("sqrt(1,234)"), 1234.0f64.sqrt(), 1e-12);
         assert_eq!(ev("min(1,234)"), 1.0);
-        // Short-final-group thousands grouping is documented
-        // pre-existing behaviour (see comma_separator test).
-        assert_eq!(ev("2,3"), 23.0);
+        // Short-final-group grouping refuses (see the
+        // comma_separator test).
+        assert!(evaluate("2,3", AngleMode::Deg).is_err());
         for bad in ["0x10", "0Xff", "1.2.3", "1..2", "2 3"] {
             assert!(evaluate(bad, AngleMode::Deg).is_err(), "{bad}");
         }
@@ -3456,13 +3891,13 @@ mod tests {
         assert_eq!(evaluate("erfc(-6)", AngleMode::Rad).unwrap(), 2.0);
         rel_close(
             evaluate("erfc(6)", AngleMode::Rad).unwrap(),
-            2.1519736742493393e-17,
-            0.05,
+            2.1519736712498913e-17,
+            1e-12,
         );
         rel_close(
             evaluate("erfc(3)", AngleMode::Rad).unwrap(),
             2.209049699858544e-5,
-            0.02,
+            1e-12,
         );
         let mut rng = Lcg(0xFEED);
         for _ in 0..200 {

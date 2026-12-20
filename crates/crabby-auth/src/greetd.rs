@@ -1562,6 +1562,7 @@ mod tests {
         assert!(c.create_session("roshan").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn unix_socketpair_round_trip() {
         use std::os::unix::net::UnixStream;

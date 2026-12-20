@@ -1368,6 +1368,57 @@ impl Downloads {
         Some(plan)
     }
 
+    pub fn get(&self, id: u64) -> Option<&Download> {
+        self.items.iter().find(|d| d.id == id)
+    }
+
+    /// Queued (retry planned) -> Active: the GUI ranged
+    /// fetch is about to run (Leap-19).
+    pub fn activate(&mut self, id: u64) -> bool {
+        match self.get_mut(id) {
+            Some(d) if d.state == DownloadState::Queued => {
+                d.state = DownloadState::Active;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Record the exact held `.part` size from disk and
+    /// hold the row Paused (Leap-19 pause wiring): resume
+    /// planning trusts `received_bytes`, so it must be the
+    /// on-disk truth, never a stale progress report. Held
+    /// bytes clamp to a known total; finished rows refuse.
+    pub fn hold_paused(&mut self, id: u64, held: u64) -> bool {
+        match self.get_mut(id) {
+            Some(d) if !d.state.is_finished() => {
+                d.received_bytes = match d.total_bytes {
+                    Some(total) => held.min(total),
+                    None => held,
+                };
+                d.state = DownloadState::Paused;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sync held bytes after a ranged append/restart
+    /// without completing the row (verification/publish
+    /// decides completion, not progress).
+    pub fn note_held(&mut self, id: u64, held: u64) -> bool {
+        match self.get_mut(id) {
+            Some(d) if !d.state.is_finished() => {
+                d.received_bytes = match d.total_bytes {
+                    Some(total) => held.min(total),
+                    None => held,
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn resume_plan(&self, id: u64) -> Option<ResumePlan> {
         self.items
             .iter()
@@ -1871,5 +1922,28 @@ mod tests {
         assert_eq!(b3.items()[0].title, "&lt;ok&gt;");
         assert_eq!(b3.items()[0].added, 42);
         assert_eq!(html_unescape("&#0;&#xD800;&bogus;"), "&#0;&#xD800;&bogus;");
+    }
+    #[test]
+    fn leap19_hold_activate_and_note_held() {
+        let mut d = Downloads::new();
+        let id = d.start_named("https://example.com/f.bin", "f.bin", Some(100), 1);
+        d.note_response(id, Some(100), Some("\"v1\""), None);
+        // Pause records on-disk truth (clamped to total).
+        assert!(d.hold_paused(id, 40));
+        assert_eq!(d.get(id).unwrap().received_bytes, 40);
+        assert_eq!(d.get(id).unwrap().state, DownloadState::Paused);
+        assert!(matches!(
+            d.resume_plan(id),
+            Some(ResumePlan::Range { from: 40, .. })
+        ));
+        let plan = d.retry(id).unwrap();
+        assert!(matches!(plan, ResumePlan::Range { from: 40, .. }));
+        assert!(d.activate(id));
+        assert!(!d.activate(id));
+        assert!(d.note_held(id, 100));
+        // Progress alone never completes: publish verifies.
+        assert_eq!(d.get(id).unwrap().state, DownloadState::Active);
+        assert!(d.hold_paused(id, 10_000));
+        assert_eq!(d.get(id).unwrap().received_bytes, 100);
     }
 }

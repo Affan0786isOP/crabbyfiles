@@ -84,12 +84,36 @@ impl FocusSchedule {
         if self.name.trim().is_empty() {
             return Err("schedule needs a name".into());
         }
+        // Padded names are look-alike duplicates of the trimmed
+        // name in every by-name operation; new() trims, so a
+        // padded name here was hand-built to shadow one.
+        if self.name.trim() != self.name {
+            return Err("schedule name has leading/trailing whitespace".into());
+        }
         if self.name.chars().any(|c| {
             c.is_control()
                 || matches!(
                     c,
-                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}' | '\u{00ad}' | '\u{2060}'..='\u{2064}'
+                    '\u{00ad}'
+                        | '\u{034f}'
+                        | '\u{061c}'
+                        | '\u{115f}'..='\u{1160}'
+                        | '\u{17b4}'..='\u{17b5}'
+                        | '\u{180b}'..='\u{180f}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{2800}'
+                        | '\u{3164}'
+                        | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{feff}'
+                        | '\u{ffa0}'
+                        | '\u{fff9}'..='\u{fffb}'
+                        | '\u{fffc}'
+                        | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{1d173}'..='\u{1d17a}'
+                        | '\u{e0000}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}'
                 )
         }) {
             return Err("schedule name contains control/format characters".into());
@@ -150,13 +174,23 @@ impl FocusSchedule {
     /// Is this window active at `weekday` (0=Mon) / `minute`?
     /// Overnight windows are attributed to their start day.
     pub fn is_active(&self, weekday: u8, minute: u16) -> bool {
-        let start_min = self.start_min % MINUTES_PER_DAY;
-        let end_min = self.end_min % MINUTES_PER_DAY;
-        if !self.enabled || start_min == end_min {
+        // Out-of-range inputs/hand-built fields fail closed:
+        // weekday 7 is not Monday and minute 2040 is not
+        // 10:00, so modulo coercion would silently activate
+        // a window nobody configured.
+        if !self.enabled
+            || self.mode == FocusMode::Off
+            || self.days == 0
+            || self.days & !DAYS_EVERY_DAY != 0
+            || weekday >= 7
+            || minute >= MINUTES_PER_DAY
+            || self.start_min >= MINUTES_PER_DAY
+            || self.end_min >= MINUTES_PER_DAY
+            || self.start_min == self.end_min
+        {
             return false;
         }
-        let weekday = weekday % 7;
-        let minute = minute % MINUTES_PER_DAY;
+        let (start_min, end_min) = (self.start_min, self.end_min);
         let starts_today = self.days & (1 << weekday) != 0;
         if start_min < end_min {
             starts_today && minute >= start_min && minute < end_min
@@ -230,7 +264,13 @@ pub fn parse_days(spec: &str) -> Option<u8> {
         "weekend" | "weekends" => return Some(DAYS_WEEKEND),
         _ => {}
     }
-    if let Ok(mask) = s.parse::<u8>() {
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        // Canonical mask only: `+31` / `031` are foreign
+        // spellings of a hand-edited store, not the writer's.
+        if s.len() > 1 && s.starts_with('0') {
+            return None;
+        }
+        let mask: u8 = s.parse().ok()?;
         return (mask != 0 && mask & !DAYS_EVERY_DAY == 0).then_some(mask);
     }
     let day_index = |token: &str| -> Option<u8> {
@@ -248,18 +288,25 @@ pub fn parse_days(spec: &str) -> Option<u8> {
     let mut mask = 0u8;
     for part in s.split(',') {
         let part = part.trim();
+        // A day named twice (directly or via a range) is a
+        // contradictory spec, not a union to guess at.
+        let mut part_mask = 0u8;
         if let Some((from, to)) = part.split_once('-') {
             let (mut d, end) = (day_index(from)?, day_index(to)?);
             loop {
-                mask |= 1 << d;
+                part_mask |= 1 << d;
                 if d == end {
                     break;
                 }
                 d = (d + 1) % 7;
             }
         } else {
-            mask |= 1 << day_index(part)?;
+            part_mask |= 1 << day_index(part)?;
         }
+        if mask & part_mask != 0 {
+            return None;
+        }
+        mask |= part_mask;
     }
     (mask != 0).then_some(mask)
 }
@@ -280,9 +327,12 @@ pub fn weekday_minute_from_unix(unix_secs: i64, offset_min: i32) -> (u8, u16) {
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape).
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
     let s = s.trim();
+    // Sign is required (`date +%z` always emits one); an
+    // unsigned value is a foreign/truncated spelling, and
+    // guessing + could shift quiet hours by hours.
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1, r),
-        None => (1, s.strip_prefix('+').unwrap_or(s)),
+        None => (1, s.strip_prefix('+')?),
     };
     if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -440,8 +490,11 @@ impl ScheduleSet {
     /// changes within a week (no enabled windows, or windows
     /// covering every minute at the same strictness).
     pub fn next_transition(&self, weekday: u8, minute: u16) -> Option<(u32, FocusMode)> {
+        if weekday >= 7 || minute >= MINUTES_PER_DAY {
+            return None;
+        }
         let current = self.active_mode(weekday, minute);
-        let start = u32::from(weekday % 7) * 1440 + u32::from(minute % MINUTES_PER_DAY);
+        let start = u32::from(weekday) * 1440 + u32::from(minute);
         for delta in 1..=7 * 1440u32 {
             let t = start + delta;
             let wd = ((t / 1440) % 7) as u8;
@@ -669,5 +722,72 @@ mod tests {
             weekday_minute_from_unix(0, 840)
         );
         assert_eq!(weekday_minute_from_unix(i64::MAX, i32::MIN).0 <= 6, true);
+    }
+
+    #[test]
+    fn proof25_schedule_name_invisible_and_padded_rejected() {
+        for name in [
+            "Work\u{200b}",
+            "Work\u{2066}",
+            "Work\u{00ad}",
+            "Work\u{e0062}",
+        ] {
+            assert!(
+                FocusSchedule::new(name, FocusMode::Focus, DAYS_WEEKDAYS, 540, 1020).is_err(),
+                "{name:?}"
+            );
+        }
+        // Hand-built (public fields) padded names must not enter
+        // a set as a look-alike duplicate of the trimmed name.
+        let mut padded = FocusSchedule::work_focus();
+        padded.name = " Work".into();
+        assert!(padded.validate().is_err());
+        let mut set = ScheduleSet::new();
+        set.add(FocusSchedule::work_focus()).unwrap();
+        assert!(set.add(padded).is_err());
+    }
+
+    #[test]
+    fn proof35_offset_requires_sign_and_schedule_name_fillers() {
+        assert_eq!(parse_offset_hhmm("+0530"), Some(330));
+        assert_eq!(parse_offset_hhmm("-0500\n"), Some(-300));
+        assert_eq!(parse_offset_hhmm("0530"), None);
+        assert_eq!(parse_offset_hhmm("++0530"), None);
+        for c in ['\u{034f}', '\u{115f}', '\u{3164}', '\u{ffa0}', '\u{2800}'] {
+            assert!(
+                FocusSchedule::new(format!("Ni{c}ght"), FocusMode::Focus, 1, 60, 120).is_err(),
+                "{c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof53_parse_days_canonical_mask() {
+        assert_eq!(parse_days("31"), Some(31));
+        assert_eq!(parse_days("+31"), None);
+        assert_eq!(parse_days("031"), None);
+        assert_eq!(parse_days("mon,mon"), None);
+        assert_eq!(parse_days("mon-fri,wed"), None);
+    }
+    #[test]
+    fn proof63_out_of_range_never_active() {
+        let work = FocusSchedule::work_focus(); // Mon-Fri 09:00-17:00
+        assert!(work.is_active(0, 600));
+        assert!(!work.is_active(7, 600), "weekday 7 is not Monday");
+        assert!(!work.is_active(0, 1440 + 600), "minute wraps");
+        let mut bad = work.clone();
+        bad.start_min = 1440 + 540;
+        assert!(!bad.is_active(0, 600), "hand-built start wraps");
+        bad = work.clone();
+        bad.days = 0x80 | 0x01;
+        assert!(!bad.is_active(0, 600), "invalid day bits");
+        bad = work.clone();
+        bad.mode = FocusMode::Off;
+        assert!(!bad.is_active(0, 600), "off mode window");
+        let mut set = ScheduleSet::new();
+        set.add(work).unwrap();
+        assert_eq!(set.next_transition(7, 600), None);
+        assert_eq!(set.next_transition(0, 1440), None);
+        assert!(set.next_transition(0, 600).is_some());
     }
 }
