@@ -327,9 +327,9 @@ pub use restore_compare::{
     RestoreComparePoint,
 };
 pub use restore_remap::{
-    load_restore_remap, restore_remap_path, save_restore_remap,
-    ConflictStrategy as RemapConflictStrategy, RemapRule, RestoreFile, RestoreRemapBook,
-    RestoreRemapPlan,
+    load_restore_remap, normalise_path as restore_remap_normalise_path, restore_remap_path,
+    save_restore_remap, ConflictStrategy as RemapConflictStrategy, RemapRule, RestoreFile,
+    RestoreRemapBook, RestoreRemapPlan,
 };
 pub use restore_tags::{
     load_restore_tags, restore_tags_path, save_restore_tags, RestorePoint, RestoreTagsBook,

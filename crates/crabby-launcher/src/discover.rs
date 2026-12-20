@@ -107,10 +107,11 @@ fn exec_argv_checked(exec: &str) -> Option<Vec<String>> {
 fn spoofy(s: &str) -> bool {
     s.chars().any(|c| {
         c.is_control()
-            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}'
-                | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}'
-                | '\u{fff9}'..='\u{fffc}' | '\u{feff}')
+            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{17b4}' | '\u{17b5}'
+                | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffc}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
     })
 }
 
@@ -156,6 +157,22 @@ fn try_exec_available(try_exec: &str) -> bool {
 /// and the reason, never flagged ready. `Path=` becomes the
 /// working directory.
 pub fn parse_desktop_entry(text: &str, id_stem: &str) -> Option<AppEntry> {
+    parse_desktop_entry_in(
+        text,
+        id_stem,
+        std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+    )
+}
+
+/// [`parse_desktop_entry`] with the current desktop named
+/// explicitly (colon-separated `XDG_CURRENT_DESKTOP` value).
+/// `OnlyShowIn`/`NotShowIn` are honoured only when the desktop
+/// is known; unknown is not guessed either way.
+fn parse_desktop_entry_in(
+    text: &str,
+    id_stem: &str,
+    current_desktop: Option<&str>,
+) -> Option<AppEntry> {
     let mut in_entry = false;
     let (mut name, mut exec, mut icon, mut comment, mut cats, mut keywords) = (
         String::new(),
@@ -167,6 +184,7 @@ pub fn parse_desktop_entry(text: &str, id_stem: &str) -> Option<AppEntry> {
     );
     let (mut typ, mut try_exec, mut path) = (String::new(), String::new(), String::new());
     let (mut nodisplay, mut hidden, mut terminal) = (false, false, false);
+    let (mut only_show_in, mut not_show_in): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let mut seen: Vec<String> = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
@@ -202,6 +220,8 @@ pub fn parse_desktop_entry(text: &str, id_stem: &str) -> Option<AppEntry> {
             "Terminal",
             "TryExec",
             "Path",
+            "OnlyShowIn",
+            "NotShowIn",
         ];
         if KNOWN.contains(&k) {
             if seen.iter().any(|s| s == k) {
@@ -229,11 +249,35 @@ pub fn parse_desktop_entry(text: &str, id_stem: &str) -> Option<AppEntry> {
             "NoDisplay" => nodisplay = parse_bool(v)?,
             "Hidden" => hidden = parse_bool(v)?,
             "Terminal" => terminal = parse_bool(v)?,
+            "OnlyShowIn" => {
+                only_show_in = v
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            }
+            "NotShowIn" => {
+                not_show_in = v
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            }
             _ => {}
         }
     }
     if name.is_empty() || exec.is_empty() || nodisplay || hidden || spoofy(&name) {
         return None;
+    }
+    if let Some(desktop) = current_desktop.filter(|d| !d.trim().is_empty()) {
+        let current: Vec<&str> = desktop.split(':').map(str::trim).collect();
+        if (!only_show_in.is_empty() && !only_show_in.iter().any(|d| current.contains(&d.as_str())))
+            || not_show_in.iter().any(|d| current.contains(&d.as_str()))
+        {
+            return None;
+        }
     }
     if !typ.is_empty() && typ != "Application" {
         return None;
@@ -1547,5 +1591,39 @@ mod proof61_tests {
         let found = discover_desktop_in_dirs(std::slice::from_ref(&base));
         assert!(found.is_empty(), "{found:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof73_tests {
+    use super::*;
+
+    #[test]
+    fn proof73_desktop_name_extended_spoof_set() {
+        for name in [
+            "Fire\u{e0046}fox",
+            "Fire\u{3164}fox",
+            "Fire\u{206a}fox",
+            "Fire\u{17b4}fox",
+            "Fire\u{ffa0}fox",
+            "Fire\u{2800}fox",
+        ] {
+            let text = format!("[Desktop Entry]\nName={name}\nExec=firefox\n");
+            assert!(parse_desktop_entry(&text, "firefox").is_none(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn proof73_desktop_only_show_in_honoured_when_desktop_known() {
+        let only = "[Desktop Entry]\nName=X\nExec=x\nOnlyShowIn=KDE;\n";
+        assert!(parse_desktop_entry_in(only, "x", Some("GNOME")).is_none());
+        assert!(parse_desktop_entry_in(only, "x", Some("KDE")).is_some());
+        // Unknown desktop: not guessed either way (search parity).
+        assert!(parse_desktop_entry_in(only, "x", None).is_some());
+        let not = "[Desktop Entry]\nName=X\nExec=x\nNotShowIn=GNOME;\n";
+        assert!(parse_desktop_entry_in(not, "x", Some("GNOME")).is_none());
+        assert!(parse_desktop_entry_in(not, "x", Some("KDE")).is_some());
+        // Colon-separated XDG_CURRENT_DESKTOP matches any member.
+        assert!(parse_desktop_entry_in(only, "x", Some("GNOME:KDE")).is_some());
     }
 }
