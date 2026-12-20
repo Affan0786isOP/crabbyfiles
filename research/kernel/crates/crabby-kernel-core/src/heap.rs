@@ -155,6 +155,12 @@ impl<'a> Heap<'a> {
             // and overflow stats in validate().
             || requested > total - HEADER
             || (state == STATE_FREE && requested != 0)
+            // A free block's delta word is zeroed by
+            // write_header; a stale delta is corruption.
+            || (state == STATE_FREE && self.read_u64(block + 24) != 0)
+            // alloc refuses size 0: a used block requesting
+            // nothing was forged, not allocated.
+            || (state == STATE_USED && requested == 0)
             // A used block's delta word must name a payload that
             // fits: requested alone can overstate live bytes when
             // alignment padding eats into the block.
@@ -162,6 +168,12 @@ impl<'a> Heap<'a> {
                 let delta =
                     usize::try_from(self.read_u64(block + 24)).unwrap_or(usize::MAX);
                 delta < HEADER
+                    // Padding of 1..=7 is impossible: alloc
+                    // steps past it so the delta word cannot
+                    // straddle the header. Padding past one
+                    // max-alignment period is likewise forged.
+                    || (HEADER + 1..HEADER + 8).contains(&delta)
+                    || delta > HEADER + MAX_ALIGN + 7
                     || delta
                         .checked_add(requested)
                         .is_none_or(|e| e > total)
@@ -364,6 +376,16 @@ impl<'a> Heap<'a> {
             return Err(HeapError::Corrupt {
                 block_offset: block,
             });
+        }
+        // Cross-check the walk against the allocator's own
+        // accounting: a forged header (shrunk requested, a
+        // free block flipped used) passes shape checks but
+        // disagrees with allocations/frees/live_payload.
+        let live_blocks = self.allocations.checked_sub(self.frees);
+        if stats.live_payload_bytes != self.live_payload
+            || live_blocks.is_none_or(|n| n != stats.used_blocks as u64)
+        {
+            return Err(HeapError::Corrupt { block_offset: 0 });
         }
         Ok(stats)
     }
@@ -656,5 +678,36 @@ mod proof3_tests {
         heap.validate().unwrap();
         heap.free(p).unwrap();
         assert_eq!(heap.free(p), Err(HeapError::InvalidFree));
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_validate_cross_checks_counters_and_header_shape() {
+        // Forged requested size smaller than the live payload:
+        // header shape passes, but validate must notice the
+        // accounting no longer agrees with the counters.
+        let mut arena = [0u8; 4096];
+        let mut heap = Heap::new(&mut arena).unwrap();
+        let a = heap.alloc(128, 16).unwrap().unwrap();
+        heap.write_u64(16, 64); // requested field of block 0
+        assert!(matches!(heap.validate(), Err(HeapError::Corrupt { .. })));
+        let _ = a;
+        // Used block with requested == 0 (alloc refuses size 0).
+        let mut arena = [0u8; 4096];
+        let mut heap = Heap::new(&mut arena).unwrap();
+        let _a = heap.alloc(128, 16).unwrap().unwrap();
+        heap.write_u64(16, 0);
+        assert!(matches!(heap.validate(), Err(HeapError::Corrupt { .. })));
+        // Free block carrying a stale delta word.
+        let mut arena = [0u8; 4096];
+        let mut heap = Heap::new(&mut arena).unwrap();
+        heap.write_u64(24, 32);
+        assert!(matches!(heap.validate(), Err(HeapError::Corrupt { .. })));
+        // Delta in the impossible 33..40 window (alloc steps
+        // past it so the delta word cannot straddle the header).
+        let mut arena = [0u8; 4096];
+        let mut heap = Heap::new(&mut arena).unwrap();
+        let _a = heap.alloc(128, 16).unwrap().unwrap();
+        heap.write_u64(24, 36);
+        assert!(matches!(heap.validate(), Err(HeapError::Corrupt { .. })));
     }
 }

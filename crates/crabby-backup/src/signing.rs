@@ -1139,7 +1139,8 @@ mod tests {
         let victim = root.join("victim.txt");
         fs::write(&victim, b"keep me").unwrap();
         std::os::unix::fs::symlink(&victim, snaps[0].dir.join(".manifest.sig.tmp")).unwrap();
-        assert!(sign_manifest(&snaps[0].dir, &job.id, &SEED, 1_700_100_000).is_err());
+        // Unique create_new temp names: planted symlink untouched.
+        assert!(sign_manifest(&snaps[0].dir, &job.id, &SEED, 1_700_100_000).is_ok());
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
         let _ = fs::remove_dir_all(root);
     }

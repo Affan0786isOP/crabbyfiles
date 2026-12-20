@@ -362,34 +362,60 @@ fn parse_obj_header(data: &[u8], at: usize) -> Option<(u32, usize)> {
 }
 
 fn find_endobj(data: &[u8], from: usize) -> Option<usize> {
-    // If a stream starts before the first endobj, the real
-    // endobj follows endstream (stream bytes may contain the
-    // literal text "endobj").
-    let stream_at = find_subslice(&data[from..], b"stream").map(|p| from + p);
-    let endobj_at = find_subslice(&data[from..], b"endobj").map(|p| from + p);
-    match (stream_at, endobj_at) {
-        (Some(s), Some(e)) if s < e => {
-            // `stream` must be the keyword after the dict, not
-            // part of `endstream`, a name, or string content:
-            // the preceding non-whitespace byte is the dict's
-            // closing `>`.
-            let after = s + 6;
-            let mut before = s;
-            while before > from && matches!(data[before - 1], b' ' | b'\t' | b'\r' | b'\n') {
-                before -= 1;
+    // Token-aware scan: literal/hex strings and comments are
+    // data, so a title mentioning `stream`/`endobj` cannot
+    // truncate the object (or fabricate a stream), and each
+    // body is scanned once instead of searching for `stream`
+    // to EOF per object (quadratic on streamless files).
+    let mut i = from;
+    let mut seen_stream = false;
+    while i < data.len() {
+        match data[i] {
+            b'(' => i = skip_literal_string(data, i),
+            b'%' => {
+                while i < data.len() && data[i] != b'\n' && data[i] != b'\r' {
+                    i += 1;
+                }
             }
-            if before > from
-                && data[before - 1] == b'>'
-                && data.get(after).is_some_and(|b| matches!(b, b'\n' | b'\r'))
+            b'<' if data.get(i + 1) == Some(&b'<') => i += 2,
+            b'<' => {
+                // Hex string.
+                while i < data.len() && data[i] != b'>' {
+                    i += 1;
+                }
+                i = (i + 1).min(data.len());
+            }
+            b's' if !seen_stream
+                && data[i..].starts_with(b"stream")
+                && i > from
+                && matches!(data[i - 1], b' ' | b'\t' | b'\r' | b'\n')
+                && data.get(i + 6).is_some_and(|b| matches!(b, b'\n' | b'\r')) =>
             {
-                let endstream = find_subslice(&data[after..], b"endstream")? + after;
-                let e2 = find_subslice(&data[endstream..], b"endobj")? + endstream;
-                return Some(e2);
+                // `stream` must be the keyword after the dict:
+                // the preceding non-whitespace byte is `>>`.
+                let mut before = i;
+                while before > from && matches!(data[before - 1], b' ' | b'\t' | b'\r' | b'\n') {
+                    before -= 1;
+                }
+                if before > from && data[before - 1] == b'>' {
+                    seen_stream = true;
+                    let after = i + 6;
+                    let endstream = find_subslice(&data[after..], b"endstream")? + after;
+                    i = endstream + 9;
+                    continue;
+                }
+                i += 6;
             }
-            Some(e)
+            b'e' if data[i..].starts_with(b"endobj")
+                && (i == from || (is_delimiter(data[i - 1]) && data[i - 1] != b'/'))
+                && data.get(i + 6).is_none_or(|b| is_delimiter(*b)) =>
+            {
+                return Some(i);
+            }
+            _ => i += 1,
         }
-        (_, e) => e,
     }
+    None
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -863,5 +889,30 @@ mod proof5_tests {
         );
         // A legitimate full split at the cap still parses.
         assert!(parse_page_groups("1-5000,5001-10000", 10_000).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_raw_objects_string_keywords_do_not_truncate() {
+        // A literal string mentioning the stream/endobj
+        // keywords is data, not structure: the object body
+        // must be copied whole, not cut at the string's fake
+        // endstream/endobj.
+        let data = b"%PDF-1.7\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            3 0 obj\n<< /Title (x >> stream\nfake\nendstream\nendobj) /Next 1 0 R >>\nendobj\n\
+            4 0 obj\n<< /Length 3 >>\nstream\nabc\nendstream\nendobj\n";
+        let raw = raw_objects(data);
+        let body = String::from_utf8_lossy(&raw[&3]).into_owned();
+        assert!(body.contains("/Next 1 0 R"), "body truncated: {body}");
+        assert!(raw.contains_key(&4), "following object lost: {raw:?}");
+        // A comment mentioning endobj likewise.
+        let data = b"%PDF-1.7\n5 0 obj\n<< /A 1 >> % endobj stream\nendobj\n";
+        let raw = raw_objects(data);
+        assert!(String::from_utf8_lossy(&raw[&5]).contains("/A 1"));
     }
 }

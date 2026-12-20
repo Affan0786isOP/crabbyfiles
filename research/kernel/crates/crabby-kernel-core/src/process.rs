@@ -392,9 +392,14 @@ pub fn image_conflicts_with_reserved(image: &ElfImage, reserved: &[(u64, u64)]) 
         .any(|s| {
             let (start, end) = (s.page_start(), s.page_end());
             (start < USER_STACK_TOP && guard_start < end)
-                || reserved
-                    .iter()
-                    .any(|&(rstart, rend)| rstart < rend && start < rend && rstart < end)
+                || reserved.iter().any(|&(rstart, rend)| {
+                    // An empty/inverted reserved range is a
+                    // caller bug, not a range that protects
+                    // nothing: fail closed and refuse the
+                    // image rather than silently dropping the
+                    // protection it meant to declare.
+                    rstart >= rend || (start < rend && rstart < end)
+                })
         })
 }
 
@@ -493,11 +498,21 @@ impl UserContext {
     /// check, instead of returning to ring 0 with user selectors
     /// or to a kernel RIP with ring-3 selectors.
     pub fn validate(&self) -> bool {
+        // This model's only executable user window is the image
+        // below the stack guard (stack/brk are NX), and its only
+        // stack is the fixed window under USER_STACK_TOP. A RIP
+        // in the stack/guard or an RSP outside the stack window
+        // is unmapped-or-NX: iretq there is a fault loop, not a
+        // validated context. RSP == USER_STACK_TOP (empty stack)
+        // stays legal.
+        let stack_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+        let guard_start = stack_start - PAGE_SIZE;
         self.cs == SEL_USER_CODE as u64
             && self.ss == SEL_USER_DATA as u64
-            && (USER_VA_MIN..USER_VA_MAX).contains(&self.rip)
-            && self.rsp >= USER_VA_MIN
-            && self.rsp < USER_VA_MAX
+            && self.rip >= USER_VA_MIN
+            && self.rip < guard_start
+            && self.rsp >= stack_start
+            && self.rsp <= USER_STACK_TOP
             // Exactly the sanitized form: IF on, IOPL 0, VM/RF
             // clear, reserved bit set.
             && self.rflags == sanitize_user_rflags(self.rflags)
@@ -577,7 +592,16 @@ pub fn dispatch(number: u64, a0: u64, a1: u64, a2: u64, ctx: &mut SyscallContext
         sys::YIELD => SyscallAction::Yield,
         // Saturate: a forged pid/tick count above i64::MAX must
         // not wrap into a negative errno-looking result.
-        sys::GETPID => SyscallAction::Return(ctx.pid.min(i64::MAX as u64) as i64),
+        sys::GETPID => {
+            // pid 0 is the kernel/idle sentinel, never a user
+            // process: returning it as success would hand the
+            // caller a pid no waiter/scheduler entry owns.
+            if ctx.pid == 0 {
+                SyscallAction::Return(errno::EINVAL)
+            } else {
+                SyscallAction::Return(ctx.pid.min(i64::MAX as u64) as i64)
+            }
+        }
         sys::UPTIME => SyscallAction::Return(ctx.ticks.min(i64::MAX as u64) as i64),
         sys::BRK => {
             if ctx.space.brk_invariants_ok() {
@@ -1084,5 +1108,108 @@ mod proof3_tests {
         assert!(AddressSpace::from_image_checked(&img).is_none());
         let mixed = image_with(&[(0x401000, 0x1000, pf::R | pf::X), (hi, 0x1000, pf::R)]);
         assert!(AddressSpace::from_image_checked(&mixed).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_context_rip_rsp_must_be_in_mapped_windows() {
+        let ctx = UserContext::for_entry(0x400078, USER_STACK_TOP - 64);
+        assert!(ctx.validate());
+        // RIP in the stack / guard / above the stack is NX or
+        // unmapped in this model: iretq there is a fault loop,
+        // not a validated context.
+        for rip in [USER_STACK_TOP - 64, USER_STACK_TOP, USER_STACK_TOP + 0x1000] {
+            let mut bad = ctx;
+            bad.rip = rip;
+            assert!(!bad.validate(), "rip {rip:#x}");
+        }
+        // RSP in the guard page, in text, or above the stack top.
+        let stack_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+        for rsp in [stack_start - 8, 0x401000, USER_STACK_TOP + 0x1000] {
+            let mut bad = ctx;
+            bad.rsp = rsp;
+            assert!(!bad.validate(), "rsp {rsp:#x}");
+        }
+        // Exactly the stack top (empty stack) stays legal.
+        let mut ok = ctx;
+        ok.rsp = USER_STACK_TOP;
+        assert!(ok.validate());
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+    use crate::elf;
+
+    #[test]
+    fn proof12_inverted_reserved_range_fails_closed() {
+        // A reserved range with start >= end (caller typo) was
+        // silently ignored, so an image over the MMIO page it
+        // meant to protect reported no conflict.
+        let mut segments = [None; elf::MAX_LOAD_SEGMENTS];
+        segments[0] = Some(elf::LoadSegment {
+            vaddr: 0xFEE0_0000,
+            memsz: 0x1000,
+            file_offset: 0,
+            filesz: 0x1000,
+            flags: pf::R | pf::W,
+        });
+        let img = elf::ElfImage {
+            entry: 0xFEE0_0000,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 1,
+            map_start: 0xFEE0_0000,
+            map_end: 0xFEE0_1000,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 1,
+        };
+        assert!(image_conflicts_with_reserved(
+            &img,
+            &[(0xFEE0_1000, 0xFEE0_0000)]
+        ));
+        assert!(!image_conflicts_with_reserved(&img, &[]));
+    }
+
+    #[test]
+    fn proof12_getpid_zero_is_not_a_pid() {
+        // pid 0 is the kernel/idle sentinel everywhere else in
+        // the model; dispatch returned it as a successful pid.
+        let mut segments = [None; elf::MAX_LOAD_SEGMENTS];
+        segments[0] = Some(elf::LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x1000,
+            file_offset: 0,
+            filesz: 0x1000,
+            flags: pf::R | pf::X,
+        });
+        let img = elf::ElfImage {
+            entry: 0x400000,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 1,
+            map_start: 0x400000,
+            map_end: 0x401000,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: 1,
+        };
+        let mut space = AddressSpace::from_image(&img);
+        let mut ctx = SyscallContext {
+            pid: 0,
+            ticks: 0,
+            space: &mut space,
+        };
+        assert_eq!(
+            dispatch(sys::GETPID, 0, 0, 0, &mut ctx),
+            SyscallAction::Return(errno::EINVAL)
+        );
     }
 }

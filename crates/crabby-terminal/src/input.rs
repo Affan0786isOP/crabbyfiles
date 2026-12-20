@@ -567,6 +567,12 @@ fn decode_code_checked(
     {
         return None;
     }
+    // Wheel release is the other report `encode_mouse`
+    // refuses to emit; refuse it on decode too so the two
+    // directions accept exactly the same reports.
+    if released && matches!(code & (64 | 3), 64 | 65) {
+        return None;
+    }
     Some(decode_code(code, col, row, released, encoding))
 }
 

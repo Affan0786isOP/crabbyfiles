@@ -201,6 +201,19 @@ class FixtureTests(unittest.TestCase):
         self.assert_fails("duplicate")
 
 
+    def test_backslash_escaped_and_unbalanced_quotes(self):
+        # Inno doubles quotes inside a value; \" aborted ISCC
+        # ("Mismatched or misplaced quotes") and broke the
+        # Packaging workflow on main while validation passed.
+        self.mutate('""Open with""', '\\"Open with\\"')
+        self.assert_fails("backslash-escaped quote")
+        self.mutate('GroupDescription: "Shell integration:"; '
+                    'Flags: unchecked\n\n[Files]',
+                    'GroupDescription: "Shell integration:; '
+                    'Flags: unchecked\n\n[Files]')
+        self.assert_fails("unbalanced double quotes")
+
+
 class WingetDraftTests(unittest.TestCase):
     def test_draft_is_clearly_unsigned_unpublished_placeholder(self):
         draft = ROOT / "packaging/windows/winget/draft-0.2.0"

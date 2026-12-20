@@ -1199,10 +1199,18 @@ pub fn decode_virtio_cap(dwords: &[u32]) -> Option<VirtioCap> {
     if cfg_type != virtio_cfg::ISR && dwords[2] % 4 != 0 {
         return None;
     }
+    // Notify (multiplier dword) and pci-cfg (cap_data) caps
+    // are 20-byte structures: a 16-byte claim truncates the
+    // tail a consumer reads. Longer claims stay accepted --
+    // cap_len is how a device pads/extends a capability, and
+    // the trailing dwords are simply not this structure's.
+    if matches!(cfg_type, virtio_cfg::NOTIFY | virtio_cfg::PCI) && cap_len < 20 {
+        return None;
+    }
     if cfg_type == virtio_cfg::NOTIFY {
         // Multiplier dword is mandatory and must be non-zero:
         // queue notify offsets are multiplier-scaled.
-        if cap_len < 20 || dwords.len() < 5 || dwords[4] == 0 {
+        if dwords.len() < 5 || dwords[4] == 0 {
             return None;
         }
     }
@@ -2818,5 +2826,28 @@ mod proof3_cap_tests {
         d[0x80 / 4] = hdr(cap_id::PCIE, 0, 0);
         let (_, incomplete) = walk_capabilities(&mut Cfg(d), addr, 0x40, &mut caps);
         assert!(incomplete, "duplicate PCIe cap");
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn virtio_pci_cfg_cap_needs_its_cap_data_tail() {
+        // The pci-cfg cap is a 20-byte structure (16-byte cap
+        // plus cap_data): a 16-byte claim truncates the tail,
+        // the same truncation the notify multiplier check
+        // already refuses. Longer claims stay accepted.
+        let cap = |cfg_type: u8, cap_len: u8| {
+            let d0 = 0x09u32 | ((cap_len as u32) << 16) | ((cfg_type as u32) << 24);
+            decode_virtio_cap(&[d0, 4, 0, 0x1000, 4, 0, 0, 0])
+        };
+        assert!(cap(virtio_cfg::PCI, 20).is_some());
+        assert!(cap(virtio_cfg::PCI, 24).is_some());
+        assert_eq!(cap(virtio_cfg::PCI, 16), None);
+        assert!(cap(virtio_cfg::COMMON, 16).is_some());
+        assert!(cap(virtio_cfg::NOTIFY, 20).is_some());
+        assert_eq!(cap(virtio_cfg::NOTIFY, 16), None);
     }
 }

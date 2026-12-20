@@ -321,15 +321,21 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
     // The session command must be an absolute path: a relative
     // name would be resolved against a PATH the greeter does not
     // control at login time.
-    if !cmd[0].starts_with('/') {
+    if !cmd[0].starts_with('/')
+        || cmd[0]
+            .split('/')
+            .skip(1)
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
         return Err(GreetdError::Invalid(
-            "start_session command must be an absolute path".into(),
+            "start_session command must be a clean absolute path".into(),
         ));
     }
-    if cmd
-        .iter()
-        .any(|a| a.len() > 4096 || a.chars().any(|c| c.is_control()))
-        || env.len() > MAX_ENV
+    if cmd.iter().any(|a| {
+        a.len() > 4096
+            || a.chars()
+                .any(|c| c.is_control() || crate::is_format_spoof(c))
+    }) || env.len() > MAX_ENV
     {
         return Err(GreetdError::Invalid("bad start_session arguments".into()));
     }
@@ -360,13 +366,38 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
         // Loader-injection variables must never be settable
         // through the greeter session environment.
+        // Identity/session variables belong to greetd/PAM, not
+        // the greeter: setting PATH/HOME/USER/SHELL or the
+        // session-bus/display addresses would let the greeter
+        // redirect the authenticated session it starts.
         let loader_var = key.starts_with("LD_")
             || key.starts_with("DYLD_")
-            || matches!(key, "IFS" | "ENV" | "BASH_ENV" | "ZDOTDIR");
+            || key.starts_with("PAM_")
+            || matches!(
+                key,
+                "IFS"
+                    | "ENV"
+                    | "BASH_ENV"
+                    | "ZDOTDIR"
+                    | "PATH"
+                    | "HOME"
+                    | "USER"
+                    | "LOGNAME"
+                    | "SHELL"
+                    | "GREETD_SOCK"
+                    | "DISPLAY"
+                    | "WAYLAND_DISPLAY"
+                    | "DBUS_SESSION_BUS_ADDRESS"
+                    | "XDG_RUNTIME_DIR"
+                    | "SSH_AUTH_SOCK"
+                    | "SESSION_MANAGER"
+            );
         if !key_ok
             || loader_var
             || entry.len() > 8192
-            || entry.chars().any(|c| c.is_control())
+            || entry
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_spoof(c))
             || seen_keys.contains(&key)
         {
             return Err(GreetdError::Invalid(
@@ -1035,7 +1066,13 @@ impl<S: Read + Write> GreetdClient<S> {
     pub fn post_answer(&mut self, answer: AuthAnswer) -> Result<ConversationEvent> {
         // On mismatch the answer (incl. any secret) is dropped
         // and wiped; state is unchanged so the user can retype.
-        self.conversation.check_answer(&answer)?;
+        if let Err(e) = self.conversation.check_answer(&answer) {
+            let mut answer = answer;
+            if let AuthAnswer::Visible(s) = &mut answer {
+                wipe_string(s);
+            }
+            return Err(e);
+        }
         self.conversation.mark_answer_sent();
         self.roundtrip(GreetdRequest::PostAnswer(answer))
     }
@@ -1547,5 +1584,34 @@ mod tests {
             ConversationEvent::Authenticated
         );
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn proof5_start_session_rejects_parent_cmd_and_identity_env() {
+        let mut conv = GreetdConversation::new();
+        conv.begin("roshan").unwrap();
+        conv.on_response(GreetdResponse::Success).unwrap();
+        assert!(conv
+            .check_start(&["/usr/bin/../bin/sh".into()], &[])
+            .is_err());
+        for env in [
+            "PATH=/tmp/evil",
+            "HOME=/tmp/evil",
+            "USER=root",
+            "SHELL=/tmp/sh",
+            "GREETD_SOCK=/tmp/x",
+        ] {
+            assert!(
+                conv.check_start(&["/usr/bin/crabby-shell".into()], &[env.into()])
+                    .is_err(),
+                "identity/loader env {env} refused"
+            );
+        }
+        assert!(conv
+            .check_start(
+                &["/usr/bin/crabby-shell".into()],
+                &["LANG=en_US.UTF-8".into(), "XDG_SESSION_TYPE=wayland".into()]
+            )
+            .is_ok());
     }
 }
