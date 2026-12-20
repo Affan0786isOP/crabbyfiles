@@ -1928,9 +1928,14 @@ pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
             !c.is_control()
                 && !matches!(
                     c,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-                        | '\u{feff}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{00ad}'
-                        | '\u{180e}' | '\u{061c}'
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                        | '\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}'
                 )
         })
         .take(max_chars)
@@ -2935,5 +2940,78 @@ mod proof55_tests {
         let line = "{\"MESSAGE\":[104,999,105],\"PRIORITY\":\"6\"}";
         let ev = parse_journal_json(line, "j");
         assert_ne!(ev[0].message, "hi");
+    }
+}
+
+#[cfg(test)]
+mod proof90_tests {
+    use super::*;
+    #[test]
+    fn proof90_sanitize_and_iso_offset_strict() {
+        assert_eq!(
+            sanitize_untrusted(
+                "a\u{034f}b\u{17b4}c\u{2061}d\u{2800}e\u{fe0f}f\u{e0100}g",
+                99
+            ),
+            "abcdefg"
+        );
+        assert!(winmac::parse_iso8601_epoch("2026-12-15T21:33:33+14:00").is_some());
+        assert!(winmac::parse_iso8601_epoch("2026-12-15T21:33:33-12:00").is_some());
+        assert_eq!(
+            winmac::parse_iso8601_epoch("2026-12-15T21:33:33-12:01"),
+            None
+        );
+        assert_eq!(
+            winmac::parse_iso8601_epoch("2026-12-15T21:33:33-12:59"),
+            None
+        );
+    }
+    #[test]
+    fn proof90_saved_view_no_silent_repair() {
+        use saved_views::{parse_views, SavedView, MAX_FIELD};
+        assert!(SavedView::new(
+            "Ok",
+            Some("s".repeat(MAX_FIELD + 1)),
+            Filter::default(),
+            analytics::EventSort::Newest
+        )
+        .is_err());
+        assert!(SavedView::new(
+            "bad\u{034f}name",
+            None,
+            Filter::default(),
+            analytics::EventSort::Newest
+        )
+        .is_err());
+        assert!(SavedView::new(
+            "Ok",
+            None,
+            Filter {
+                from_key: Some(10),
+                to_key: Some(9),
+                ..Default::default()
+            },
+            analytics::EventSort::Newest
+        )
+        .is_err());
+        assert!(SavedView::new(
+            "Ok",
+            None,
+            Filter {
+                levels: LevelSet(32),
+                ..Default::default()
+            },
+            analytics::EventSort::Newest
+        )
+        .is_err());
+        let (views, skipped) = parse_views("[view]\nname=Ok\nlevels=99\n");
+        assert!(views.is_empty() && skipped == 1, "{views:?} {skipped}");
+    }
+    #[test]
+    fn proof90_csv_import_bounds() {
+        let hdr = "time,level,source,provider,pid,message\n";
+        let big = format!("{hdr}t,Info,s,p,5,{}\n", "x".repeat(70_000));
+        assert!(retention::import_events_csv(&big).is_err());
+        assert!(retention::import_events_csv(&format!("{hdr}t,Info,s,p,5,ok\n")).is_ok());
     }
 }

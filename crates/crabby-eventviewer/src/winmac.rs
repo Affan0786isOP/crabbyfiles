@@ -118,7 +118,10 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     let oh: i64 = oh.parse().ok()?;
     let om: i64 = om.parse().ok()?;
     // Real UTC offsets run -12:00..=+14:00.
-    if om > 59 || (sign == "+" && (oh > 14 || (oh == 14 && om > 0))) || (sign == "-" && oh > 12) {
+    if om > 59
+        || (sign == "+" && (oh > 14 || (oh == 14 && om > 0)))
+        || (sign == "-" && (oh > 12 || (oh == 12 && om > 0)))
+    {
         return None;
     }
     let delta = oh * 3600 + om * 60;

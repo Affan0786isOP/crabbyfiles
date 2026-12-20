@@ -743,7 +743,12 @@ pub fn parse_proc_mounts(text: &str) -> Vec<Volume> {
         let source = unescape_mount_field(f[0]);
         let mount_point = unescape_mount_field(f[1]);
         if source.is_empty()
+            || source.len() > 4096
+            || mount_point.len() > 4096
             || !mount_point.starts_with('/')
+            || mount_point.contains("//")
+            || (mount_point.len() > 1 && mount_point.ends_with('/'))
+            || mount_point.split('/').any(|c| c == "." || c == "..")
             || sanitize_untrusted(&source, 4097) != source
             || sanitize_untrusted(&mount_point, 4097) != mount_point
         {
@@ -757,6 +762,10 @@ pub fn parse_proc_mounts(text: &str) -> Vec<Volume> {
             .filter(|o| matches!(*o, "ro" | "rw"))
             .last()
             == Some("ro");
+        // Stacked mounts: the last mount on a point is the visible
+        // one; an earlier shadowed mount must not be reported as
+        // the live volume.
+        out.retain(|v: &Volume| v.mount_point != mount_point);
         out.push(Volume {
             source,
             mount_point,
@@ -776,9 +785,11 @@ pub fn parse_sysfs_sectors(text: &str) -> Option<u64> {
 }
 
 pub fn parse_sysfs_bool(text: &str) -> Option<bool> {
-    match text.trim() {
-        "1" => Some(true),
-        "0" => Some(false),
+    // sysfs writes exactly "1\n"/"0\n"; Unicode padding, spaces
+    // or signs are a different writer, not a boolean.
+    match text {
+        "1" | "1\n" | "1\r\n" => Some(true),
+        "0" | "0\n" | "0\r\n" => Some(false),
         _ => None,
     }
 }
@@ -3745,5 +3756,34 @@ mod proof39_tests {
             sanitize_untrusted("a\u{200b}b\u{2060}c\u{00ad}d\u{061c}e", 99),
             "abcde"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof90_tests {
+    use super::*;
+    #[test]
+    fn proof90_sysfs_bool_and_diskutil_size_strict() {
+        assert_eq!(parse_sysfs_bool("1\n"), Some(true));
+        assert_eq!(parse_sysfs_bool("0"), Some(false));
+        for bad in ["\u{a0}1", "1 ", " 1\n", "1\n\n", "+1", "01"] {
+            assert_eq!(parse_sysfs_bool(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_diskutil_size("500.3", "GB"), Some(500_300_000_000));
+        assert_eq!(parse_diskutil_size("\u{a0}500.3", "GB"), None);
+        assert_eq!(parse_diskutil_size("500.3", "\u{a0}GB"), None);
+        assert_eq!(parse_diskutil_size("18446.744074", "PB"), None);
+    }
+    #[test]
+    fn proof90_fstab_and_mounts_strict() {
+        assert!(table::parse_fstab("UUID=x / ext4;rm defaults 0 1\n").is_empty());
+        assert!(table::parse_fstab("UUID=x / ext4 defaults,defaults 0 1\n").is_empty());
+        assert!(table::parse_fstab("UUID=x /mnt/../etc ext4 defaults 0 1\n").is_empty());
+        assert!(table::parse_fstab("UUID=x // ext4 defaults 0 1\n").is_empty());
+        assert_eq!(table::parse_fstab("UUID=x / ext4 defaults 0 1\n").len(), 1);
+        let m = parse_proc_mounts("/dev/sda1 / ext4 ro 0 1\n/dev/sdb1 / ext4 rw 0 1\n");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].source, "/dev/sdb1");
+        assert!(!m[0].read_only);
     }
 }

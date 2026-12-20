@@ -806,20 +806,46 @@ fn truthy(s: &str) -> Option<bool> {
 /// `None` when absent or unparseable — never a guessed code.
 pub fn reported_problem_code(d: &Device) -> Option<u32> {
     let raw = property_ci(d, &["Problem code", "ProblemCode", "CM_PROB", "Error code"])?;
-    let t = raw.trim();
+    // ASCII padding only: NBSP/format padding is not enumeration's
+    // spelling, and format chars anywhere refuse the value.
+    if raw.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fffc}')
+    }) {
+        return None;
+    }
+    let t = raw.trim_matches(|c| c == ' ' || c == '\t');
     let t = t
         .strip_prefix("Code ")
         .or_else(|| t.strip_prefix("code "))
-        .unwrap_or(t)
-        .trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return u32::from_str_radix(hex.trim(), 16).ok();
-    }
-    // A bare number only; "28 (drivers not installed)" keeps its
-    // leading number, anything else is not a code we can trust.
-    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() || digits.len() != t.len() && !t[digits.len()..].starts_with([' ', '(']) {
+        .unwrap_or(t);
+    if t.starts_with(' ') || t.starts_with('\t') {
         return None;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        // Hex digits only: from_str_radix would accept a leading
+        // '+', and inner padding is not a code.
+        if hex.is_empty()
+            || hex.len() > 8
+            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || (hex.len() > 1 && hex.starts_with('0'))
+        {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    // Canonical decimal, optionally followed by one balanced
+    // parenthetical: "28 (drivers not installed)".
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) || digits.len() > 10 {
+        return None;
+    }
+    let rest = &t[digits.len()..];
+    if !rest.is_empty() {
+        let inner = rest.strip_prefix(" (").and_then(|r| r.strip_suffix(')'))?;
+        if inner.is_empty() || inner.contains(['(', ')']) {
+            return None;
+        }
     }
     digits.parse().ok()
 }
@@ -1051,7 +1077,7 @@ impl DriverVersion {
     /// words — is `None`, never a guessed version.
     pub fn parse(raw: &str) -> Option<DriverVersion> {
         let original = raw.trim();
-        if original.is_empty() {
+        if original.is_empty() || original.len() > 128 {
             return None;
         }
         let body = original
@@ -1069,6 +1095,7 @@ impl DriverVersion {
                 // Build metadata: dot-separated non-empty
                 // [0-9A-Za-z-] identifiers ("+..", "+-" are junk).
                 if build.is_empty()
+                    || build.len() > 64
                     || build.split('.').any(|id| {
                         id.is_empty()
                             || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -1102,8 +1129,11 @@ impl DriverVersion {
             let suffix = &comp[digits.len()..];
             // Only the last component may carry a letter suffix, and
             // it must be letters only ("3a", not "3-4" or "3 rc1").
-            if !suffix.is_empty()
-                && (idx + 1 != components.len() || !suffix.chars().all(|c| c.is_ascii_alphabetic()))
+            if digits.len() > 10
+                || suffix.len() > 16
+                || (!suffix.is_empty()
+                    && (idx + 1 != components.len()
+                        || !suffix.chars().all(|c| c.is_ascii_alphabetic())))
             {
                 return None;
             }
@@ -1135,7 +1165,9 @@ impl DriverVersion {
             .join(".")
     }
     pub fn is_zero(&self) -> bool {
-        self.parts.iter().all(|p| *p == 0)
+        // A suffixed build (0.0a) is a distinct driver build, not
+        // the zero version.
+        self.suffix.is_empty() && self.parts.iter().all(|p| *p == 0)
     }
 }
 

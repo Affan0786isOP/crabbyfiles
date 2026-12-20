@@ -529,7 +529,32 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
         }) {
             continue;
         }
-        if f[2] != "swap" && !mount_point.starts_with('/') {
+        // Filesystem type is a kernel name (ext4, nfs4, fuse.sshfs,
+        // ntfs-3g), never shell-shaped junk; paths are clean
+        // absolute paths with no traversal/dot components.
+        let fs_ok = !f[2].is_empty()
+            && f[2].len() <= 64
+            && f[2]
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && f[2].bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'.' | b'_' | b'+' | b'-')
+            });
+        let mount_ok = mount_point == "none"
+            || (mount_point.starts_with('/')
+                && !mount_point.contains("//")
+                && (mount_point.len() == 1 || !mount_point.ends_with('/'))
+                && !mount_point.split('/').any(|c| c == "." || c == ".."));
+        if !fs_ok
+            || spec.is_empty()
+            || spec.len() > 4096
+            || mount_point.len() > 4096
+            || !mount_ok
+            || (f[2] != "swap" && mount_point == "none" && spec != "tmpfs")
+        {
             continue;
         }
         let options: Vec<String> = match f.get(3) {
@@ -538,7 +563,10 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
                 let opts: Vec<&str> = s.split(',').collect();
                 // Never silently truncate: a dropped trailing
                 // ro/nofail changes mount semantics.
-                if opts.len() > 64 || opts.iter().any(|o| o.is_empty() || o.len() > 256) {
+                if opts.len() > 64
+                    || opts.iter().any(|o| o.is_empty() || o.len() > 256)
+                    || opts.iter().enumerate().any(|(i, o)| opts[..i].contains(o))
+                {
                     continue;
                 }
                 opts.iter().map(|o| o.to_string()).collect()
