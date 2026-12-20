@@ -1225,6 +1225,12 @@ pub enum UndoAction {
     ChmodBatch {
         changes: Vec<crate::permissions::ChmodChange>,
     },
+    /// A batch of in-place renames applied as one step (name-audit
+    /// fix-all): undo renames every item back in reverse order,
+    /// redo reapplies in order; partial failures keep the record.
+    RenameBatch {
+        renames: Vec<(PathBuf, PathBuf)>,
+    },
 }
 
 impl UndoAction {
@@ -1250,6 +1256,9 @@ impl UndoAction {
             ),
             UndoAction::ChmodBatch { changes } => {
                 format!("Permissions {} items", changes.len())
+            }
+            UndoAction::RenameBatch { renames } => {
+                format!("Rename {} items", renames.len())
             }
         }
     }
@@ -1278,6 +1287,15 @@ impl UndoAction {
                     .map(|c| (c.path.clone(), c.from))
                     .collect();
                 chmod_batch_or_error(&requests)?;
+            }
+            UndoAction::RenameBatch { renames } => {
+                rename_batch_or_error(
+                    &renames
+                        .iter()
+                        .rev()
+                        .map(|(from, to)| (to.clone(), from.clone()))
+                        .collect::<Vec<_>>(),
+                )?;
             }
             UndoAction::Trash { original, trashed } => {
                 if let Some(parent) = original.parent() {
@@ -1312,6 +1330,9 @@ impl UndoAction {
                 let requests: Vec<(PathBuf, u32)> =
                     changes.iter().map(|c| (c.path.clone(), c.to)).collect();
                 chmod_batch_or_error(&requests)?;
+            }
+            UndoAction::RenameBatch { renames } => {
+                rename_batch_or_error(renames)?;
             }
             UndoAction::Trash { original, trashed } => {
                 move_path(
@@ -1354,6 +1375,32 @@ fn chmod_batch_or_error(requests: &[(PathBuf, u32)]) -> OpResult<()> {
         report.failed(),
         report.items.len()
     )))
+}
+
+/// Apply a batch rename for undo/redo: every item attempted
+/// (one failure must not strand the rest), never overwriting an
+/// existing destination; failures collapse into one error naming
+/// the count and first failure, succeeded items stay applied.
+fn rename_batch_or_error(renames: &[(PathBuf, PathBuf)]) -> OpResult<()> {
+    let cancel = AtomicBool::new(false);
+    let mut failed = 0usize;
+    let mut first = String::new();
+    for (from, to) in renames {
+        if let Err(e) = move_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {}) {
+            failed += 1;
+            if first.is_empty() {
+                first = format!("{}: {e}", from.display());
+            }
+        }
+    }
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(OpError::InvalidInput(format!(
+            "rename batch: {failed} of {} items failed (first: {first})",
+            renames.len()
+        )))
+    }
 }
 
 /// Cap on retained undo actions (see [`UndoStack::push`]).
@@ -2181,5 +2228,32 @@ mod tests {
             Err(OpError::Cancelled)
         ));
         assert!(dir.path().join("tree/a.txt").exists());
+    }
+
+    #[test]
+    fn rename_batch_undo_redo_one_step_partial_keeps_record() {
+        let dir = TempDir::new("renamebatch");
+        dir.write("a.txt", b"a");
+        dir.write("b.txt", b"b");
+        let renames = vec![
+            (dir.path().join("a.txt"), dir.path().join("a2.txt")),
+            (dir.path().join("b.txt"), dir.path().join("b2.txt")),
+        ];
+        for (from, to) in &renames {
+            fs::rename(from, to).unwrap();
+        }
+        let mut stack = UndoStack::new();
+        stack.push(UndoAction::RenameBatch { renames });
+        stack.undo().unwrap();
+        assert!(dir.path().join("a.txt").exists());
+        assert!(dir.path().join("b.txt").exists());
+        stack.redo().unwrap();
+        assert!(dir.path().join("a2.txt").exists());
+        // A destination recreated meanwhile blocks that item but
+        // the other still undoes, and the record is kept.
+        dir.write("a.txt", b"blocker");
+        assert!(stack.undo().is_err());
+        assert!(dir.path().join("b.txt").exists());
+        assert_eq!(stack.undo_depth(), 1);
     }
 }

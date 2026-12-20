@@ -379,7 +379,7 @@ fn session_readonly_excludes_sensitive_and_unavailable_never_grantable() {
             }
         }
     }
-    assert_eq!(descriptors.len(), 761); // measured 2026-12-19 integrator recount (739 fold-in + 22)
+    assert_eq!(descriptors.len(), 772); // PROVISIONAL union pin: 761 measured 2026-12-19 (739 fold-in + 22) + 11 Explorer reads; integrator recount measured
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -773,7 +773,7 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
         Some(120)
     );
     let counts = view.get("counts").unwrap();
-    assert_eq!(counts.get("total").and_then(Json::as_u64), Some(761));
+    assert_eq!(counts.get("total").and_then(Json::as_u64), Some(772));
     assert_eq!(
         counts.get("allowed_mutating").and_then(Json::as_u64),
         Some(0)
@@ -828,7 +828,7 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
             .unwrap()
             .get("total")
             .and_then(Json::as_u64),
-        Some(761)
+        Some(772)
     );
 
     // Pending counts are per-session and carry no token.

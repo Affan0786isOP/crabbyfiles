@@ -1921,3 +1921,108 @@ the worker; cancel discards the result, and the
 single-entry/solid-7z limits are stated in the dialog.
 Remaining Explorer debt is real-hardware / real-server
 proof only (see TESTING_BACKLOG).
+
+## Closed 2026-12-18 (Explorer index/cache + saved-search managers, chief lane 1)
+
+Indexing and thumbnail caching gained their management
+surface: a dialog over core `FileIndex::status` /
+`ThumbCache::snapshot` with roots/exclusions/file/counts/
+content/size/built/stale/truncated honesty, update,
+confirmation-gated rebuild and delete, and a real cooperative
+cancel that restores the previous index (startup, watch, and
+dialog runs share the cancel flag); thumbnail occupancy,
+counters, clear-with-exact-report, and a persisted budget
+cycle. Saved searches gained a manager (open/rename/edit
+query/duplicate/confirm-delete/reorder/export `.search-ms` +
+`.savedSearch` with unexpressible-clause reporting, live
+result counts). Global search gained PageUp/PageDown,
+Ctrl+Home/End, Ctrl+Enter containing-folder, Ctrl+Shift+C
+copy-path. Agent `files.index_status` /
+`files.saved_searches` landed read-only (catalog 691 -> 693).
+Network delete/rename/mkdir/upload hints no longer claim a
+completed server change is discarded. Remaining Explorer debt
+is real-hardware / real-server proof only (TESTING_BACKLOG).
+
+## Closed 2026-12-19 (Explorer depth bundle, chief lane next9)
+
+Properties gained a Metadata tab wiring the core embedded-tag
+model (edit/batch/remove/strip/copy-as-text, edited-fields-only
+semantics); preview pane/quick look surface handler identity,
+line count and truncation with copy-text; the transfer queue
+shows planner preflight, opens empty, and is fully keyboard
+driven with finished copy/move retry; trash gained filter,
+sort, stats, restore-here, health/orphan purge, and
+fingerprint-bound retention prune; clipboard state became
+inspectable (effect/paths/existence/formats, paste/copy/clear)
+and drag-and-drop gained a keyboard/AT destination picker over
+the same drop planner; the a11y/keyboard audit fixed modal
+text leaking into type-ahead and added tree nodes/actions for
+trash/queue/clipboard/keyboard-drag/properties/preview. Agent
+`files.properties` / `files.preview` / `files.trash_status` /
+`files.drop_plan` landed read-only (catalog measured 724; 693 pin stale by 27 pre-existing, +4 new).
+Remaining Explorer debt is real-hardware / real-OS proof only
+(TESTING_BACKLOG).
+
+## Closed 2026-12-19 (Explorer compare/sync + name audit, chief lane next10)
+
+Compare/Sync rewired from the synchronous library diff onto the
+core `folder_compare` model: worker compare/apply with cancel
+and progress, five sync modes, hash modes, hidden/identical/
+verify toggles, type conflicts, case collisions, failure and
+truncation honesty, plan bytes, dry-run, copyable report, apply
+report; mirror deletes two-step confirmed and refused from a
+partial scan. Filename portability became a dialog (worker
+scan, localized issue rows, suggestions, fixable filter,
+rename selected / fix-all with live re-validation, one
+`RenameBatch` undo step, rescan, copyable report).
+`.iso`/`.cpio`/`.deb`/`.a` now open through the Explorer
+archive gate. Agent `files.compare_folders` / `files.sync_plan`
+/ `files.name_audit` landed read-only (catalog measured 727;
+credential-named entries excluded and counted, never named).
+Remaining Explorer debt is real-hardware / real-OS proof only
+(TESTING_BACKLOG).
+
+## Closed 2026-12-19 (Explorer storage/links/organize/duplicates, chief lane next11)
+
+Audit of unwired core Explorer models found `storage`,
+`links`, `organize_plan`, and `dup_detect` with no GUI surface
+(`grouping`, `permissions`/`ntfs_acl`, `detail_columns`,
+`xattr`, `file_tools` were already wired; ACL editing is
+Windows-gated by design, sample preview elsewhere). Storage
+analyzer dialog (worker scan, categories/folders/extensions/
+largest/stale/age/growth-vs-snapshot), links dialog (create/
+inspect/broken-scan/repair/repoint), organize rewired onto
+the rules planner (collision policies, diagnostics, token-
+bound two-step execution, undo), duplicate finder on a worker
+with the detection plan (keeper/name-grouping/gates) shown.
+Agent `files.link_scan` read-only (catalog measured 728;
+credential-named links/targets excluded and counted).
+Remaining Explorer debt is real-hardware / real-OS proof only
+(TESTING_BACKLOG), plus `opjournal` recovery UI (journal is
+written by batch operations; no journal browser surface yet).
+
+## Closed 2026-12-19 (Explorer operation journal, chief lane next12)
+
+The `opjournal` model is wired end to end: persistent journal
+loaded at startup with recovery decode (torn tail counted,
+unreadable file disables recording, never overwritten), pruned
+to 200 (interrupted transactions exempt), saved atomically.
+All undoable GUI actions journal through one `push_undo`
+funnel (ops-queue copy/move/trash, renames, organize and
+name-audit batches); duplicate-cleanup trash and new-folder
+creation journal directly. Batch rename executes through the
+explicit-mapping planner with a write-ahead transaction
+(persisted before the first rename; failed write-ahead aborts
+untouched), step states, and one undo step. Journal
+browser/recovery dialog (filters, step detail with live
+verdicts, two-step rollback/roll-forward with manual-review
+ambiguity, journal undo/redo, prune, reload, copy report);
+startup status surfaces interrupted transactions, recovery
+never automatic; Ctrl+Z/Y fall through to the journal after
+restart and in-memory undo/redo keep journal state in step.
+Agent `files.journal_status` read-only (catalog measured 729;
+paths/labels never disclosed, credential-named transactions
+excluded and counted). Honest non-coverage: chmod (no journal
+step kind), OS Recycle Bin/Trash deletes, and sync-apply
+(counts-only report) are not journaled. Remaining Explorer
+debt is real-hardware / real-OS proof only (TESTING_BACKLOG).

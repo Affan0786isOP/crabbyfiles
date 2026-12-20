@@ -69,6 +69,17 @@ fn desc_sensitive(
 
 // ---------------------------------------------------------------- files
 
+fn parse_hash_mode(args: &Json) -> Result<crabby_core::folder_compare::FolderHashMode, BusError> {
+    match opt_str(args, "hash").unwrap_or("when_size_matches") {
+        "never" => Ok(crabby_core::folder_compare::FolderHashMode::Never),
+        "when_size_matches" => Ok(crabby_core::folder_compare::FolderHashMode::WhenSizeMatches),
+        "always" => Ok(crabby_core::folder_compare::FolderHashMode::Always),
+        other => Err(BusError::InvalidInput {
+            reason: format!("unknown hash mode {other:?} (never|when_size_matches|always)"),
+        }),
+    }
+}
+
 /// CrabbyFiles file actions over `crabby_core::agent`. The
 /// core policy (granted roots, trash/content grants, caps) is
 /// enforced inside the core agent on every call; bus grants
@@ -126,6 +137,100 @@ impl FilesApp {
             "usage" => AgentRequest::Usage {
                 path: path("path")?,
                 include_hidden: opt_bool(args, "include_hidden", false)?,
+            },
+            "index_status" => AgentRequest::IndexStatus {
+                path: path("path")?,
+            },
+            "saved_searches" => AgentRequest::SavedSearches {
+                path: path("path")?,
+            },
+            "properties" => AgentRequest::Properties {
+                path: path("path")?,
+            },
+            "preview" => AgentRequest::Preview {
+                path: path("path")?,
+                max_lines: opt_u64(args, "max_lines").map(|n| n as usize),
+            },
+            "trash_status" => AgentRequest::TrashStatus {
+                path: path("path")?,
+                max_age_days: args.get("max_age_days").and_then(Json::as_i64),
+            },
+            "drop_plan" => AgentRequest::DropPlan {
+                sources: match args.get("sources") {
+                    Some(Json::Arr(rows)) => rows
+                        .iter()
+                        .map(|row| {
+                            row.as_str()
+                                .map(PathBuf::from)
+                                .ok_or_else(|| BusError::InvalidInput {
+                                    reason: "each sources entry must be a string path".into(),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason: "missing array argument \"sources\"".into(),
+                        })
+                    }
+                },
+                dest: path("dest")?,
+                effect: match opt_str(args, "effect").unwrap_or("move") {
+                    "copy" => crabby_core::drag_drop::DropEffect::Copy,
+                    "move" => crabby_core::drag_drop::DropEffect::Move,
+                    "link" => crabby_core::drag_drop::DropEffect::Link,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown drop effect {other:?} (copy|move|link)"),
+                        })
+                    }
+                },
+            },
+
+            "compare_folders" => AgentRequest::CompareFolders {
+                left: path("left")?,
+                right: path("right")?,
+                hash: parse_hash_mode(args)?,
+                include_hidden: opt_bool(args, "include_hidden", true),
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
+            "sync_plan" => AgentRequest::SyncPlan {
+                left: path("left")?,
+                right: path("right")?,
+                mode: match opt_str(args, "mode").unwrap_or("update_left_to_right") {
+                    "mirror_left_to_right" => {
+                        crabby_core::folder_compare::FolderSyncMode::MirrorLeftToRight
+                    }
+                    "mirror_right_to_left" => {
+                        crabby_core::folder_compare::FolderSyncMode::MirrorRightToLeft
+                    }
+                    "update_left_to_right" => {
+                        crabby_core::folder_compare::FolderSyncMode::UpdateLeftToRight
+                    }
+                    "update_right_to_left" => {
+                        crabby_core::folder_compare::FolderSyncMode::UpdateRightToLeft
+                    }
+                    "two_way_newest" => crabby_core::folder_compare::FolderSyncMode::TwoWayNewest,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown sync mode {other:?}"),
+                        })
+                    }
+                },
+                hash: parse_hash_mode(args)?,
+                include_hidden: opt_bool(args, "include_hidden", true),
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
+            "name_audit" => AgentRequest::NameAudit {
+                path: path("path")?,
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
+            "link_scan" => AgentRequest::LinkScan {
+                path: path("path")?,
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
+            "journal_status" => AgentRequest::JournalStatus {
+                path: path("path")?,
+                limit: opt_u64(args, "limit").map(|n| n as usize),
             },
             "copy" => AgentRequest::Copy {
                 src: path("src")?,
@@ -1482,6 +1587,529 @@ fn response_json(r: &AgentResponse) -> Json {
                 ),
             ),
         ]),
+        AgentResponse::IndexStatus {
+            path,
+            file_bytes,
+            status,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("file_bytes", Json::Num(*file_bytes as f64)),
+            ("root_count", Json::Num(status.root_count() as f64)),
+            ("entries", Json::Num(status.entries as f64)),
+            ("files", Json::Num(status.files as f64)),
+            ("folders", Json::Num(status.folders as f64)),
+            ("symlinks", Json::Num(status.symlinks as f64)),
+            ("hidden", Json::Num(status.hidden as f64)),
+            ("total_bytes", Json::Num(status.total_bytes as f64)),
+            ("content_docs", Json::Num(status.content_docs as f64)),
+            ("content_terms", Json::Num(status.content_terms as f64)),
+            ("built_unix", Json::Num(status.built_unix as f64)),
+            ("truncated", Json::Bool(status.truncated)),
+            (
+                "estimated_memory_bytes",
+                Json::Num(status.estimated_memory_bytes as f64),
+            ),
+        ]),
+        AgentResponse::SavedSearches { path, collections } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            (
+                "collections",
+                Json::Arr(
+                    collections
+                        .iter()
+                        .map(|c| {
+                            Json::obj(vec![
+                                ("name", Json::s(&c.name)),
+                                ("query", Json::s(&c.query)),
+                                ("root_count", Json::Num(c.root_count as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]),
+        AgentResponse::Properties {
+            path,
+            properties,
+            tag_format,
+            tags,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("name", Json::s(&properties.name)),
+            ("extension", Json::s(&properties.extension)),
+            ("kind", Json::s(&properties.kind_label)),
+            ("is_dir", Json::Bool(properties.is_dir)),
+            ("is_symlink", Json::Bool(properties.is_symlink)),
+            ("link_broken", Json::Bool(properties.link_broken)),
+            (
+                "link_target",
+                properties
+                    .link_target
+                    .as_ref()
+                    .map(|t| Json::s(t.to_string_lossy()))
+                    .unwrap_or(Json::Null),
+            ),
+            ("size", Json::Num(properties.size as f64)),
+            (
+                "size_on_disk",
+                properties
+                    .size_on_disk
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "created_unix",
+                properties
+                    .created_unix
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "modified_unix",
+                properties
+                    .modified_unix
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "accessed_unix",
+                properties
+                    .accessed_unix
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            ("readonly", Json::Bool(properties.readonly)),
+            ("hidden", Json::Bool(properties.hidden)),
+            (
+                "unix_mode",
+                properties
+                    .unix_mode
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "unix_mode_symbolic",
+                properties
+                    .unix_mode_symbolic
+                    .as_ref()
+                    .map(Json::s)
+                    .unwrap_or(Json::Null),
+            ),
+            ("tag_format", Json::s(tag_format)),
+            (
+                "tags",
+                Json::Arr(
+                    tags.iter()
+                        .map(|(k, v)| {
+                            Json::obj(vec![("field", Json::s(k)), ("value", Json::s(v))])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]),
+        AgentResponse::Preview {
+            path,
+            handler,
+            handler_label,
+            lines,
+            fields,
+            truncated,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("handler", Json::s(handler)),
+            ("handler_label", Json::s(handler_label)),
+            ("lines", Json::Arr(lines.iter().map(Json::s).collect())),
+            (
+                "fields",
+                Json::Arr(
+                    fields
+                        .iter()
+                        .map(|(k, v)| {
+                            Json::obj(vec![("label", Json::s(k)), ("value", Json::s(v))])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("truncated", Json::Bool(*truncated)),
+        ]),
+        AgentResponse::TrashStatus {
+            path,
+            stats,
+            healthy_items,
+            orphan_files,
+            orphan_infos,
+            malformed_infos,
+            prune_candidates,
+            prune_bytes,
+            max_age_days,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("items", Json::Num(stats.items as f64)),
+            ("dirs", Json::Num(stats.dirs as f64)),
+            ("total_bytes", Json::Num(stats.total_bytes as f64)),
+            ("total_files", Json::Num(stats.total_files as f64)),
+            (
+                "oldest_unix",
+                stats
+                    .oldest_unix
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "newest_unix",
+                stats
+                    .newest_unix
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            ("truncated", Json::Bool(stats.truncated)),
+            ("healthy_items", Json::Num(*healthy_items as f64)),
+            ("orphan_files", Json::Num(*orphan_files as f64)),
+            ("orphan_infos", Json::Num(*orphan_infos as f64)),
+            ("malformed_infos", Json::Num(*malformed_infos as f64)),
+            ("prune_candidates", Json::Num(*prune_candidates as f64)),
+            ("prune_bytes", Json::Num(*prune_bytes as f64)),
+            ("max_age_days", Json::Num(*max_age_days as f64)),
+            (
+                "note",
+                Json::s("counts only; original names/paths never disclosed, nothing deleted"),
+            ),
+        ]),
+        AgentResponse::DropPlan {
+            dest,
+            effect,
+            accepted,
+            rejected,
+            legal,
+            description,
+        } => Json::obj(vec![
+            ("dest", Json::s(dest.to_string_lossy())),
+            (
+                "effect",
+                Json::s(match effect {
+                    crabby_core::drag_drop::DropEffect::Copy => "copy",
+                    crabby_core::drag_drop::DropEffect::Move => "move",
+                    crabby_core::drag_drop::DropEffect::Link => "link",
+                    crabby_core::drag_drop::DropEffect::None => "none",
+                }),
+            ),
+            ("legal", Json::Bool(*legal)),
+            ("description", Json::s(description)),
+            (
+                "accepted",
+                Json::Arr(
+                    accepted
+                        .iter()
+                        .map(|p| Json::s(p.to_string_lossy()))
+                        .collect(),
+                ),
+            ),
+            (
+                "rejected",
+                Json::Arr(
+                    rejected
+                        .iter()
+                        .map(|(p, reason)| {
+                            Json::obj(vec![
+                                ("path", Json::s(p.to_string_lossy())),
+                                ("reason", Json::s(reason)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Json::s("read-only drop validation; nothing copied, moved, or linked"),
+            ),
+        ]),
+
+        AgentResponse::CompareFolders {
+            left,
+            right,
+            summary,
+            entries,
+            total_differences,
+            excluded_entries,
+            failures,
+            truncated,
+            case_collisions,
+        } => Json::obj(vec![
+            ("left", Json::s(left.to_string_lossy())),
+            ("right", Json::s(right.to_string_lossy())),
+            ("only_left", Json::Num(summary.only_left as f64)),
+            ("only_right", Json::Num(summary.only_right as f64)),
+            ("identical", Json::Num(summary.identical as f64)),
+            ("different", Json::Num(summary.different as f64)),
+            ("type_conflicts", Json::Num(summary.type_conflicts as f64)),
+            ("left_bytes", Json::Num(summary.left_bytes as f64)),
+            ("right_bytes", Json::Num(summary.right_bytes as f64)),
+            ("differing_bytes", Json::Num(summary.differing_bytes as f64)),
+            ("total_differences", Json::Num(*total_differences as f64)),
+            ("excluded_entries", Json::Num(*excluded_entries as f64)),
+            ("failures", Json::Num(*failures as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            ("case_collisions", Json::Num(*case_collisions as f64)),
+            (
+                "entries",
+                Json::Arr(
+                    entries
+                        .iter()
+                        .map(|e| {
+                            Json::obj(vec![
+                                ("rel", Json::s(&e.rel)),
+                                ("status", Json::s(e.status.label())),
+                                (
+                                    "left_size",
+                                    e.left.as_ref().map(|i| Json::Num(i.size as f64)).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "right_size",
+                                    e.right.as_ref().map(|i| Json::Num(i.size as f64)).unwrap_or(Json::Null),
+                                ),
+                                ("reason", Json::s(&e.reason)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Json::s("read-only comparison; credential-named entries excluded and counted, never named"),
+            ),
+        ]),
+        AgentResponse::SyncPlan {
+            left,
+            right,
+            mode,
+            summary,
+            actions,
+            total_actions,
+            excluded_entries,
+            from_partial_scan,
+        } => Json::obj(vec![
+            ("left", Json::s(left.to_string_lossy())),
+            ("right", Json::s(right.to_string_lossy())),
+            ("mode", Json::s(mode.label())),
+            ("copies", Json::Num(summary.copies as f64)),
+            ("deletes", Json::Num(summary.deletes as f64)),
+            ("conflicts", Json::Num(summary.conflicts as f64)),
+            ("skips", Json::Num(summary.skips as f64)),
+            ("copy_bytes", Json::Num(summary.copy_bytes as f64)),
+            ("delete_bytes", Json::Num(summary.delete_bytes as f64)),
+            ("total_actions", Json::Num(*total_actions as f64)),
+            ("excluded_entries", Json::Num(*excluded_entries as f64)),
+            ("from_partial_scan", Json::Bool(*from_partial_scan)),
+            (
+                "actions",
+                Json::Arr(
+                    actions
+                        .iter()
+                        .map(|a| {
+                            Json::obj(vec![
+                                ("rel", Json::s(&a.rel)),
+                                ("kind", Json::s(a.kind.label())),
+                                ("entry_kind", Json::s(a.entry_kind.label())),
+                                ("bytes", Json::Num(a.bytes as f64)),
+                                ("reason", Json::s(&a.reason)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Json::s("read-only dry run; nothing copied or deleted, execution needs host/GUI confirmation"),
+            ),
+        ]),
+        AgentResponse::NameAudit {
+            path,
+            scanned,
+            truncated,
+            issues,
+            total_issues,
+            excluded_entries,
+            counts_by_tag,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("scanned", Json::Num(*scanned as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            ("total_issues", Json::Num(*total_issues as f64)),
+            ("excluded_entries", Json::Num(*excluded_entries as f64)),
+            (
+                "counts_by_tag",
+                Json::Arr(
+                    counts_by_tag
+                        .iter()
+                        .map(|(tag, count)| {
+                            Json::obj(vec![
+                                ("tag", Json::s(*tag)),
+                                ("count", Json::Num(*count as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "issues",
+                Json::Arr(
+                    issues
+                        .iter()
+                        .map(|i| {
+                            Json::obj(vec![
+                                ("path", Json::s(i.path.to_string_lossy())),
+                                ("name", Json::s(&i.name)),
+                                ("tag", Json::s(i.kind.tag())),
+                                ("label", Json::s(i.kind.label())),
+                                (
+                                    "suggestion",
+                                    i.suggestion.as_ref().map(|s| Json::s(s)).unwrap_or(Json::Null),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Json::s("read-only audit; nothing renamed, credential-named entries excluded and counted"),
+            ),
+        ]),
+        AgentResponse::LinkScan {
+            path,
+            entries_seen,
+            links_seen,
+            ok_links,
+            problems,
+            total_problems,
+            excluded_entries,
+            truncated,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("entries_seen", Json::Num(*entries_seen as f64)),
+            ("links_seen", Json::Num(*links_seen as f64)),
+            ("ok_links", Json::Num(*ok_links as f64)),
+            ("total_problems", Json::Num(*total_problems as f64)),
+            ("excluded_entries", Json::Num(*excluded_entries as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            (
+                "problems",
+                Json::Arr(
+                    problems
+                        .iter()
+                        .map(|info| {
+                            Json::obj(vec![
+                                ("path", Json::s(info.path.to_string_lossy())),
+                                (
+                                    "state",
+                                    Json::s(match info.state {
+                                        crabby_core::links::LinkState::Broken => "broken",
+                                        crabby_core::links::LinkState::Loop => "loop",
+                                        crabby_core::links::LinkState::Ok => "ok",
+                                        crabby_core::links::LinkState::NotALink => "not_a_link",
+                                    }),
+                                ),
+                                (
+                                    "stored_target",
+                                    info.stored_target
+                                        .as_ref()
+                                        .map(|t| Json::s(t.to_string_lossy()))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "final_target",
+                                    info.final_target
+                                        .as_ref()
+                                        .map(|t| Json::s(t.to_string_lossy()))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                ("chain_hops", Json::Num(info.chain.len() as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Json::s("read-only scan; nothing repointed or removed, credential-named links and targets excluded and counted, never named"),
+            ),
+        ]),
+        AgentResponse::JournalStatus {
+            path,
+            file_bytes,
+            dropped_lines,
+            summary,
+            recent,
+            excluded_transactions,
+            truncated,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("file_bytes", Json::Num(*file_bytes as f64)),
+            ("dropped_lines", Json::Num(*dropped_lines as f64)),
+            (
+                "summary",
+                Json::obj(vec![
+                    ("transactions", Json::Num(summary.transactions as f64)),
+                    ("steps", Json::Num(summary.steps as f64)),
+                    ("planned", Json::Num(summary.planned as f64)),
+                    ("in_progress", Json::Num(summary.in_progress as f64)),
+                    ("committed", Json::Num(summary.committed as f64)),
+                    (
+                        "partially_applied",
+                        Json::Num(summary.partially_applied as f64),
+                    ),
+                    ("undone", Json::Num(summary.undone as f64)),
+                    ("redone", Json::Num(summary.redone as f64)),
+                    ("aborted", Json::Num(summary.aborted as f64)),
+                    ("needs_recovery", Json::Num(summary.needs_recovery as f64)),
+                    ("failed_steps", Json::Num(summary.failed_steps as f64)),
+                    ("undoable", Json::Bool(summary.undoable)),
+                    ("redoable", Json::Bool(summary.redoable)),
+                    ("latest_id", Json::Num(summary.latest_id as f64)),
+                ]),
+            ),
+            (
+                "recent",
+                Json::Arr(
+                    recent
+                        .iter()
+                        .map(|txn| {
+                            Json::obj(vec![
+                                ("id", Json::Num(txn.id as f64)),
+                                ("created_unix", Json::Num(txn.created_unix as f64)),
+                                ("state", Json::s(txn.state.label())),
+                                ("steps", Json::Num(txn.steps as f64)),
+                                ("done_steps", Json::Num(txn.done_steps as f64)),
+                                ("failed_steps", Json::Num(txn.failed_steps as f64)),
+                                (
+                                    "kinds",
+                                    Json::Arr(
+                                        txn.kinds
+                                            .iter()
+                                            .map(|(kind, count)| {
+                                                Json::obj(vec![
+                                                    ("kind", Json::s(*kind)),
+                                                    ("count", Json::Num(*count as f64)),
+                                                ])
+                                            })
+                                            .collect(),
+                                    ),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "excluded_transactions",
+                Json::Num(*excluded_transactions as f64),
+            ),
+            ("truncated", Json::Bool(*truncated)),
+            (
+                "note",
+                Json::s("read-only journal status; recorded paths and labels never disclosed, credential-named transactions excluded and counted, recovery/undo execution stays with the host/GUI"),
+            ),
+        ]),
         AgentResponse::Trashed { original, trashed } => Json::obj(vec![
             ("original", Json::s(original.to_string_lossy())),
             ("trashed", Json::s(trashed.to_string_lossy())),
@@ -1681,6 +2309,111 @@ impl SemanticApp for FilesApp {
                 false,
                 false,
                 p(&[]),
+            ),
+            desc(
+                "files",
+                "index_status",
+                "Status of a persisted search-index file inside a granted root (counts only, indexed root paths never disclosed); read-only",
+                false,
+                false,
+                p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "saved_searches",
+                "List saved searches/collections in a library sidecar inside a granted root (name, query, root count; root paths never disclosed); read-only",
+                false,
+                false,
+                p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "properties",
+                "Property snapshot for one path inside a granted root (kind, size, dates, mode, link state, embedded-tag format/fields); read-only, credential-named paths refused",
+                false,
+                false,
+                p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "preview",
+                "Preview-handler document for one file (handler identity, capped lines/fields; private-key material redacted by core handlers); read-only, credential-named paths refused",
+                false,
+                false,
+                p(&[("path", "string", true), ("max_lines", "integer", false)]),
+            ),
+            desc(
+                "files",
+                "trash_status",
+                "Status of a trash root inside a granted root (item/size stats, health counts, retention-prune candidate count); read-only, counts only, original names/paths never disclosed",
+                false,
+                false,
+                p(&[("path", "string", true), ("max_age_days", "integer", false)]),
+            ),
+            desc(
+                "files",
+                "drop_plan",
+                "Validate a drag/drop (sources, dest, effect copy|move|link): accepted sources and per-source rejection reasons; read-only, nothing copied/moved/linked",
+                false,
+                false,
+                p(&[
+                    ("sources", "array", true),
+                    ("dest", "string", true),
+                    ("effect", "string", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "compare_folders",
+                "Compare two folders inside a granted root (only-left/only-right/different/type-conflict/identical, hash never|when_size_matches|always); read-only, credential-named entries excluded and counted, never named",
+                false,
+                false,
+                p(&[
+                    ("left", "string", true),
+                    ("right", "string", true),
+                    ("hash", "string", false),
+                    ("include_hidden", "boolean", false),
+                    ("limit", "integer", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "sync_plan",
+                "Dry-run sync plan between two folders (mode mirror_left_to_right|mirror_right_to_left|update_left_to_right|update_right_to_left|two_way_newest): copy/delete/conflict/skip actions with bytes; read-only, nothing copied or deleted",
+                false,
+                false,
+                p(&[
+                    ("left", "string", true),
+                    ("right", "string", true),
+                    ("mode", "string", false),
+                    ("hash", "string", false),
+                    ("include_hidden", "boolean", false),
+                    ("limit", "integer", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "name_audit",
+                "Audit filename portability under a folder (Windows reserved/invalid/trailing/collision issues with safe-rename suggestions); read-only, nothing renamed, credential-named entries excluded and counted",
+                false,
+                false,
+                p(&[("path", "string", true), ("limit", "integer", false)]),
+            ),
+            desc(
+                "files",
+                "link_scan",
+                "Scan a folder tree for broken or looping symbolic links (stored/final targets, chain hops); read-only, nothing repointed or removed, credential-named links and targets excluded and counted, never named",
+                false,
+                false,
+                p(&[("path", "string", true), ("limit", "integer", false)]),
+            ),
+            desc(
+                "files",
+                "journal_status",
+                "Report operation-journal status (transaction/state counts, recovery need, recent transaction metadata); read-only, recorded paths and labels never disclosed, credential-named transactions excluded and counted",
+                false,
+                false,
+                p(&[("path", "string", true), ("limit", "integer", false)]),
             ),
             desc(
                 "files",
@@ -5521,7 +6254,7 @@ mod catalog_pin_tests {
             // Paint Leap-6 pro-tools reads (663 + 4 = 667)
             // + Text Editor Leap-5/6 body reads (667 + 7
             // = 674 bundle; + list_redacted + 16 main verbs
-            // since bundle base = 691 union pin below),
+            // since bundle base = 693 union pin below),
             // facade verbs wired with real dispatch/schema.
             "paint.seam_score",
             "paint.measure",
@@ -5594,7 +6327,7 @@ mod catalog_pin_tests {
             "image_viewer.strip_metadata_copy",
             // Integrator landing 2026-12-19 (chief chunks 1-5 +
             // Remy Leap-13): office x6 + process_report +
-            // write_metadata_copy wired here; measured 761.
+            // write_metadata_copy wired here; measured 761 pre-Explorer-union (see CATALOG_PIN).
             "office.writer_toc",
             "office.writer_stats",
             "office.writer_insert_toc",
@@ -5609,7 +6342,7 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 761; // measured recount 2026-12-19 integrator landing: 739 (2026-12-18 fold-in) + 6 office verbs newly advertised (writer_toc/stats/insert_toc, slides_find/replace_all/timing) + task_manager.process_report + image_viewer.write_metadata_copy (facade actions, now wired available) + 14 facade-action descriptors auto-counted from main/Remy Leap-12/13 since the chunk base = 761
+    const CATALOG_PIN: usize = 772; // PROVISIONAL union pin 772 = 761 (main+Browser measured) + 11 Explorer reads; integrator must recount measured after full merge (Explorer reads: index_status/saved_searches/properties/preview/trash_status/drop_plan/compare_folders/sync_plan/name_audit/link_scan/journal_status; explorer branch pin was 729 incl. those 11, excl. files.cleanup_plan; update apps/bus/host/ttev pins together)
 }
 
 #[cfg(test)]

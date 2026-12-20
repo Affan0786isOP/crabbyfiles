@@ -99,11 +99,51 @@ app, the testing still owed before the app can be called done.
 - [ ] Honest remaining limits written in the PR body and mirrored
       as unchecked boxes below
 
+## Explorer operation journal/recovery (2026-12-19, chief lane next12)
+- [ ] Real-crash proof: kill/power-loss mid batch-rename and
+      mid transfer on real Windows/macOS/Linux volumes, then
+      rollback and roll-forward from the journal dialog
+      (headless/unit evidence only so far)
+- [ ] Real-Windows/macOS proof: journal undo of trash/copy
+      against OS Recycle Bin/Trash locations, case-only and
+      cycle batch renames on case-insensitive volumes,
+      non-UTF8 names in journal paths on Windows (lossy by
+      design, manual-review surface)
+- [ ] Screen-reader proof: journal dialog rows, buttons, and
+      actions under AT-SPI/UIA/NSAccessibility (headless tree
+      only so far)
+- [ ] Large-journal proof: 200-transaction prune, 10k-step
+      batch write-ahead save latency, recovery probing over
+      network/unmounted paths (Unknown verdicts)
+
 ## Chief lane
 
 ### Explorer (chief)
 
+- [ ] Explorer compare/name-audit (next10): real-volume sync
+      (FAT/exFAT mtime granularity, network share), mirror
+      delete + verify-copies on a real failing volume,
+      screen-reader pass (NVDA/VoiceOver/Orca) over both
+      dialogs, name-audit fix-all opened in real Windows
+      Explorer/Finder, ISO/cpio/deb extraction against
+      third-party-produced images (VM/headless + unit evidence
+      only so far)
+
 - [ ] Standard end gate for the completed app
+- [ ] Explorer depth (next9): real Windows/macOS clipboard and
+      drag interop with Explorer/Finder (inspector formats,
+      keyboard-drag drop), real Recycle Bin / Finder Trash
+      behavior vs the freedesktop trash browser, screen-reader
+      pass (NVDA/VoiceOver/Orca) over properties Metadata tab,
+      trash, transfer queue, clipboard inspector and keyboard
+      drag, tag edits opened in real media players/photo apps,
+      transfer-queue retry against a real failing volume
+      (VM/headless + unit evidence only so far)
+- [ ] Index/cache + saved-search managers (next8): real-profile
+      cancel/rebuild timing on Roshan's large tree, screen-reader
+      pass over both dialogs, `.search-ms`/`.savedSearch` exports
+      opened by real Windows Explorer / macOS Finder (VM/unit
+      evidence only so far)
 - [ ] Real-Windows proof: OLE drag-out, NTFS ACL read/apply incl.
       special-permissions editor (landed, windows-gnu
       compile-checked, model/UI unit-tested, Linux-VM
@@ -1398,9 +1438,9 @@ app, the testing still owed before the app can be called done.
 ## Chief Leap-11 bundles + integration catalog wiring (2026-12-18, catalog 574 -> 612)
 - [ ] Explorer Leap-11 batch rename: batch-rename dialog
       Light/Dark/Glass screenshots (chain/cycle/collision rows,
-      blocked/unchanged states, staged temp steps) plus the
-      operation-journal recovery prompt (interrupted batch,
-      undo/redo states); real-input batch rename on a real
+      blocked/unchanged states, staged temp steps); operation-
+      journal dialog Light/Dark/Glass landed next12 (interrupted
+      batch + verdicts); real-input batch rename on a real
       folder incl. case-only rename on real Windows and macOS
       (case-insensitive volumes) and journal recovery with
       non-Unicode paths on real Windows/macOS
@@ -2477,3 +2517,17 @@ app, the testing still owed before the app can be called done.
       proof, screenshot verification Light/Dark/Glass
 - [ ] Full workspace test suite + CI re-enable only at
       completion for GitHub-only checks (Roshan 2026-12-18)
+
+## Explorer storage/links/organize/duplicates (2026-12-19, chief lane next11)
+- [ ] Real-volume proof: storage analyzer on a large real tree
+      (progress/cancel latency, hard-link/sparse accounting vs
+      `du`), snapshot growth across days, stale thresholds
+- [ ] Real-Windows/macOS proof: link creation (file/dir
+      symlink kinds, Developer Mode), hard links across
+      volumes, repoint replace semantics, organize moves
+      across volumes, duplicate trash via OS Recycle Bin/Trash
+- [ ] Screen-reader proof: storage/links dialog rows, buttons,
+      and actions under AT-SPI/UIA/NSAccessibility (headless
+      tree only so far)
+- [ ] Organize cycle/swap execution and undo on real folders
+      with open files; duplicate scan cancel on a slow disk

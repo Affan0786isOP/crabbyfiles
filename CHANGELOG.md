@@ -227,6 +227,188 @@ version (currently 0.2.0, pre-release; packaging prep on
   2,154 claims in README/architecture/checklist/draft notes
   fixed and duplicated count lines from merges removed.
 
+### Explorer depth: operation journal + recovery (2026-12-19)
+- **Persistent operation journal**: the core `opjournal`
+  model is now wired end to end. The journal loads at startup
+  (recovery decode: torn tail dropped and counted, unreadable
+  file disables recording and is left untouched), is pruned to
+  the newest 200 transactions (interrupted ones never pruned),
+  and is saved atomically on every change. Every undoable GUI
+  action journals as a committed transaction through one
+  funnel: ops-queue copy/move/trash, inline/properties
+  renames, organize and name-audit rename batches;
+  duplicate-cleanup trash (per-file outcomes) and new-folder
+  creation journal directly. Chmod (no journal step kind), OS
+  Recycle Bin/Trash deletes, and sync-apply (counts-only
+  report) are not journaled rather than journaled dishonestly.
+- **Batch rename on the journal planner**: execution now runs
+  the explicit-mapping planner (chains/cycles ordered, temp
+  staging, no-overwrite) with a write-ahead transaction
+  persisted before the first rename, then Committed /
+  PartiallyApplied / Aborted with step states and the failure
+  recorded; a failed write-ahead aborts before touching disk.
+  The batch is one undo step.
+- **Journal browser/recovery dialog** (menu/palette):
+  All / Needs-recovery / Undoable filters, transaction rows
+  with state/date/step tallies, step detail with live
+  applied/not-applied/manual-review verdicts for interrupted
+  transactions, two-step-confirmed rollback and roll-forward
+  (ambiguous steps never guessed, copy/create undo goes to
+  trash), journal undo/redo, prune, reload, copyable report,
+  Enter opens the step location. Startup surfaces interrupted
+  transactions in the status bar; recovery is never automatic.
+  Ctrl+Z/Ctrl+Y fall through to the journal when the in-memory
+  stack is empty, so undo survives restart, and in-memory
+  undo/redo keep the matching journal transaction in step.
+- **Agent**: read-only `files.journal_status` (catalog
+  728 -> 729, measured pin); counts and recent transaction
+  metadata only, recorded paths/labels never disclosed,
+  credential-named transactions excluded and counted. 59 new
+  i18n keys x 7 languages; a11y rows/buttons/actions for the
+  journal dialog.
+
+### Explorer depth: storage/links/organize/duplicates (2026-12-19)
+- **Storage analyzer dialog** (menu/palette): worker
+  `scan_storage_with` with cancel/progress replacing the
+  synchronous treemap-only view; categories, folder rollups
+  with share, extensions, largest, stale (30/90/365/1095-day
+  threshold), age buckets, include-hidden, logical-vs-unique
+  byte honesty, partial-scan note, copyable report, and growth
+  comparison against a per-root snapshot persisted in the
+  config dir. Enter opens the selected folder/file location.
+- **Links and shortcuts dialog**: create symbolic/hard links
+  for the selection (target style, conflict policy,
+  allow-broken; a real file is never replaced), inspect link
+  state/stored/final target/chain/hard-link count, and scan
+  the folder for broken/looping links with repair candidates
+  and two-step-confirmed repoint.
+- **Organize on the rules planner**: preview runs on a worker
+  over a bounded candidate/existing snapshot; collision policy
+  (block/skip/plan-time rename-suffix previewed, never silent
+  at execute time), per-rule matched/ready/shadowed/unused
+  diagnostics, blocked rows with reasons, folders-to-create,
+  optional date+sequence rename template, confirmation token
+  binding execution to the preview, two-step confirmation,
+  live re-validation with no-overwrite guard, temp staging for
+  cycles, one `RenameBatch` undo step. Blocked/truncated
+  plans never execute.
+- **Duplicate finder depth**: hashing moved to a worker with
+  cancel/progress (Esc cancels, partial results discarded);
+  the core detection plan over confirmed groups shows keeper
+  policy, name grouping (N cycles size+affinity/size+name/
+  size-only), safety gates, and confirmed reclaim; C copies
+  the detection report. Trash execution unchanged (two-step,
+  re-hash validated).
+- **Agent**: read-only `files.link_scan` (catalog 727 -> 728,
+  measured pin); credential-named links and credential-named
+  targets are excluded and counted, never named. Storage,
+  organize-plan, and duplicate-detect agent reads already
+  existed and are now matched by GUI surfaces. 87 new i18n
+  keys x 7 languages; a11y rows/buttons/actions for the
+  storage and links dialogs.
+
+### Explorer depth: compare/sync + name audit dialogs (2026-12-19)
+- **Compare/Sync on the core model**: the dialog no longer runs
+  the older library diff synchronously on the UI thread. Compare
+  and apply run on worker threads with cooperative cancel and
+  progress; all five core sync modes (mirror/update both ways,
+  two-way newest), hash modes (size+date / SHA-256 if same size /
+  always), include-hidden, show-identical, verify-copies,
+  type conflicts, case-collision groups, unreadable-item and
+  truncated/cancelled-scan honesty, per-row planned-action
+  badges, plan bytes, dry-run report, copyable report, and a
+  full apply report with diff refresh. Mirror deletes keep the
+  two-step red confirmation and are refused from a partial scan.
+- **Filename portability dialog**: the status-line name audit is
+  now a full dialog (worker scan, per-path rows with localized
+  issue kinds and safe-rename suggestions, fixable/unfixable
+  filter, rename selected, fix-all behind two-step confirmation,
+  rescan, copyable report). Fixes re-validate against the live
+  folder and never overwrite; a fix-all is one `RenameBatch`
+  undo step (new core undo action, partial failures keep the
+  record).
+- **Container archives open in Explorer**: `.iso`, `.cpio`,
+  `.deb`, and `.a` names now pass the archive gate (core already
+  listed/extracted ar/cpio/ISO 9660; magic bytes still verify).
+- **Agent**: read-only `files.compare_folders`,
+  `files.sync_plan`, and `files.name_audit` (catalog 724 -> 727,
+  measured pin); credential-named entries are excluded and
+  counted, never named, and sync-plan summaries are recomputed
+  over disclosed actions only. 62 new i18n keys x 7 languages;
+  a11y rows/buttons/actions for both dialogs.
+
+### Explorer depth: properties/preview/queue/trash/drag-clipboard/a11y (2026-12-19)
+- **Properties Metadata tab** (fifth tab): embedded-tag editing
+  (Title/Artist/Album/Year/Track/Genre/Composer/Comment) over
+  the core ID3v2/FLAC/PNG/JPEG model, batch edits with counted
+  failures, only user-edited fields apply (edited-empty removes,
+  untouched blank never mass-removes), preserve-modified-time
+  toggle, confirmation-gated Remove personal info, and
+  Copy properties as text. Tab/Ctrl+1..5/Enter/Esc keyboard.
+- **Preview handlers**: pane and quick look name the handler
+  that claimed the file (magic-first), shown line count, and
+  truncation; Copy Preview Text command; accessibility value
+  carries the capped preview text.
+- **Transfer queue depth**: copy/move preflight line from the
+  transfer planner (bytes, conflicts that will prompt,
+  identical skips, capped-scan honesty), openable empty from
+  the palette, full keyboard (select/pause/cancel/retry
+  finished copy-move/clear finished), retry buttons.
+- **Trash depth**: filter field (`/` focuses), sort cycle
+  (newest/oldest/name/size/original path), aggregate stats,
+  restore into the current folder, health check, orphan purge
+  and 30-day retention prune (reviewed plan bound to its core
+  fingerprint), all destructive actions confirmation-gated.
+- **Clipboard inspector + keyboard drag** (command palette):
+  session clipboard effect/count/size/missing, offered wire
+  formats for the platform, paste here / copy paths / copy
+  file URIs / two-step clear; keyboard/AT drag destination
+  picker over the same drop planner as pointer drag
+  (Move/Copy/Link, rejected count before drop).
+- **Accessibility/keyboard audit**: modal text no longer leaks
+  into type-ahead behind saved-search/trash/clipboard/
+  keyboard-drag/index/open-with/volumes dialogs; a11y tree +
+  actions for trash, transfer queue, clipboard inspector,
+  keyboard drag, properties tabs/tag fields/buttons, and
+  preview copy.
+- **Agent verbs** `files.properties`, `files.preview`,
+  `files.trash_status`, `files.drop_plan` (read-only,
+  granted-root only, credential-named refused, trash counts
+  only); bus catalog measured 724 (693 pin was stale by 27 pre-existing verbs; +4 new here).
+
+### Explorer index/cache + saved-search managers (2026-12-18)
+- **Search index & thumbnail cache dialog** (command palette):
+  index state, roots, exclusions, index file/size, entry/file/
+  folder/hidden counts, content docs/terms, indexed bytes,
+  in-memory estimate, built date/staleness, truncation honesty;
+  Update now, confirmation-gated Rebuild, real cooperative
+  Cancel build (previous index restored on cancel/failure,
+  including watch-triggered runs), confirmation-gated Delete
+  index; thumbnail occupancy vs budget with usage bar,
+  hit/miss/eviction counters, Clear cache reporting exactly
+  what was freed, persisted 4/8/16/32 MiB budget cycle applied
+  live. Keyboard + mouse + accessibility tree/buttons.
+- **Saved searches & collections manager** (command palette;
+  the collections command now opens it): name/query/scope with
+  live result counts against the current index (honestly
+  unknown until ready), open, rename, edit query, duplicate,
+  confirmation-gated delete, Alt+Up/Down reorder, and export
+  to the current folder as Windows `.search-ms` or macOS
+  `.savedSearch` with collision naming and unexpressible
+  clauses counted/reported. Empty/duplicate names and empty
+  queries refuse without changing anything.
+- **Global search keyboard depth**: PageUp/PageDown,
+  Ctrl+Home/End, Ctrl+Enter opens the containing folder with
+  the result selected, Ctrl+Shift+C copies the result path.
+- **Agent verbs** `files.index_status` and
+  `files.saved_searches` (read-only, granted-root files only,
+  counts/names/queries with root paths never disclosed);
+  bus catalog 691 -> 693.
+- **Network hint honesty**: delete/rename/new-folder/upload
+  progress dialogs now say a change already sent to the server
+  finishes and is reported done, not discarded (only
+  listings/downloads discard on cancel).
+
 ### Explorer network + archive-open worker jobs (2026-12-18)
 - **Network locations no longer block the window**: connect,
   browse, download (single + recursive), paste-upload, delete,
