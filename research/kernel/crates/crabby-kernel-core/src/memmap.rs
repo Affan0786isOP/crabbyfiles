@@ -261,11 +261,30 @@ pub fn usable_bytes(regions: &[MemoryRegion]) -> u64 {
 }
 
 pub fn largest_usable_region(regions: &[MemoryRegion]) -> Option<MemoryRegion> {
+    // Rank by the effective span a frame allocator could carve:
+    // page-aligned, above the low-memory reserve, and not
+    // shadowed by an overlapping non-usable region. Raw `len`
+    // let a mostly-reserved or MMIO-shadowed region win.
+    let effective = |r: &MemoryRegion| -> u64 {
+        if r.kind != MemoryKind::Usable || r.start.checked_add(r.len).is_none() {
+            return 0;
+        }
+        if regions.iter().any(|o| {
+            o.kind != MemoryKind::Usable
+                && o.len > 0
+                && o.start.checked_add(o.len).is_some()
+                && o.start < r.end()
+                && r.start < o.end()
+        }) {
+            return 0;
+        }
+        let start = align_up(r.start.max(LOW_MEMORY_RESERVE_END), PAGE_SIZE);
+        r.end().saturating_sub(start) / PAGE_SIZE * PAGE_SIZE
+    };
     regions
         .iter()
-        // A wrapping region is not a region at all.
-        .filter(|r| r.kind == MemoryKind::Usable && r.start.checked_add(r.len).is_some())
-        .max_by_key(|r| r.len)
+        .filter(|r| effective(r) > 0)
+        .max_by_key(|r| effective(r))
         .copied()
 }
 
@@ -848,5 +867,37 @@ mod proof23_tests {
         let bytes = desc_attr(0x8 | (1u64 << 63));
         assert_eq!(decode_uefi_memory_map(&bytes, 40, &mut out), Ok(1));
         assert_eq!(out[0].kind, MemoryKind::ReservedRuntime);
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    fn region(start: u64, len: u64, kind: MemoryKind) -> MemoryRegion {
+        MemoryRegion { start, len, kind }
+    }
+    #[test]
+    fn proof30_largest_usable_is_effective_and_unshadowed() {
+        // Seeded: largest_usable_region picked by raw len, so a
+        // huge region mostly below the 1 MiB reserve (or shadowed
+        // by an overlapping reserved/MMIO region) beat a smaller
+        // fully usable region a span could actually be carved from.
+        let regions = [
+            region(0, 0x20_0000, MemoryKind::Usable), // only 1 MiB above reserve
+            region(0x40_0000, 0x18_0000, MemoryKind::Usable), // 1.5 MiB effective
+        ];
+        assert_eq!(largest_usable_region(&regions).unwrap().start, 0x40_0000);
+        let shadowed = [
+            region(0x10_0000, 0x40_0000, MemoryKind::Usable),
+            region(0x20_0000, 0x10_0000, MemoryKind::Mmio),
+            region(0x80_0000, 0x20_0000, MemoryKind::Usable),
+        ];
+        assert_eq!(largest_usable_region(&shadowed).unwrap().start, 0x80_0000);
+        // Unaligned start: effective span starts at next page.
+        let unaligned = [
+            region(0x10_0800, 0x10_0000, MemoryKind::Usable),
+            region(0x40_0000, 0x10_0000, MemoryKind::Usable),
+        ];
+        assert_eq!(largest_usable_region(&unaligned).unwrap().start, 0x40_0000);
     }
 }

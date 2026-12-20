@@ -25,7 +25,9 @@
 use crate::exec::{
     execute, CommandPlan, ExecError, ExecMode, ExecOutcome, PlanKind, DEFAULT_CAPTURE_CAP,
 };
-use crate::textfmt::{esc, esc_display, open_store_file, refuse_symlinked_store_parent, unesc};
+use crate::textfmt::{
+    esc, esc_display, open_store_file, refuse_symlinked_store_parent, unesc_strict,
+};
 use crate::vm::{GuestOs, VmState};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -3136,7 +3138,38 @@ pub fn valid_snapshot_name(name: &str) -> bool {
 /// (a child of `-` would reload as a root). Controls would
 /// forge store/log lines; the cap matches other registry ids.
 pub fn valid_snapshot_id(id: &str) -> bool {
-    !id.is_empty() && id != "-" && id.len() <= 128 && !id.chars().any(char::is_control)
+    !id.is_empty()
+        && id != "-"
+        && id.len() <= 128
+        && id.trim() == id
+        && !id.chars().any(|c| c.is_control() || is_format_spoof(c))
+}
+
+/// Bidi/format controls that make stored text display as
+/// something other than what it is (the `esc_display` set).
+fn is_format_spoof(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2028}'
+            | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2060}'
+            | '\u{feff}'
+    )
+}
+
+/// Registry display text (image name, notes, snapshot
+/// description): no controls beyond the tab/newline/carriage
+/// the store escaper round-trips, and no format spoofing.
+/// Names are single-line and capped; notes/descriptions may
+/// be multi-line.
+fn valid_registry_text(text: &str, single_line: bool) -> bool {
+    (!single_line || (text.len() <= 256 && !text.contains(['\t', '\n', '\r'])))
+        && !text
+            .chars()
+            .any(|c| is_format_spoof(c) || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')))
 }
 
 /// Creation times are Unix seconds a real registration or
@@ -3154,7 +3187,25 @@ fn valid_created_unix(created_unix: i64) -> bool {
 /// lines. Registration stores absolute paths; the registry
 /// gate now refuses anything else however it arrived.
 fn valid_registered_path(path: &Path) -> bool {
-    path.is_absolute() && !path.to_string_lossy().chars().any(char::is_control)
+    path.is_absolute()
+        && path.file_name().is_some()
+        && !path
+            .to_string_lossy()
+            .chars()
+            .any(|c| c.is_control() || is_format_spoof(c))
+}
+
+/// Canonical Unix-seconds text as `to_text` writes it: digits
+/// only, no sign, no leading zeros (except "0" itself). A
+/// hand-edited `+1700000000`/`01700000000` is forged text.
+fn parse_created_canonical(text: &str) -> Option<i64> {
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// Registry entry caps: `add_*` duplicate checks and
@@ -3259,8 +3310,14 @@ impl VmImageRegistry {
                 image.id
             ));
         }
-        if image.name.trim().is_empty() || image.name.chars().any(char::is_control) {
-            return Err("image name must be non-empty without control characters".into());
+        if image.name.trim().is_empty() || !valid_registry_text(&image.name, true) {
+            return Err(
+                "image name must be non-empty, single-line, max 256 chars,                  without control/format characters"
+                    .into(),
+            );
+        }
+        if !valid_registry_text(&image.notes, false) {
+            return Err("image notes carry control/format characters".into());
         }
         if !valid_registered_path(&image.path) {
             return Err(format!(
@@ -3324,11 +3381,17 @@ impl VmImageRegistry {
                 snapshot.name
             ));
         }
+        if !valid_registry_text(&snapshot.description, false) {
+            return Err("snapshot description carries control/format characters".into());
+        }
         if self.snapshot(&snapshot.id).is_some() {
             return Err(format!("snapshot id {:?} already exists", snapshot.id));
         }
-        if self.image(&snapshot.image_id).is_none() {
+        let Some(image) = self.image(&snapshot.image_id) else {
             return Err(format!("image {:?} is not registered", snapshot.image_id));
+        };
+        if snapshot.created_unix < image.created_unix {
+            return Err("snapshot predates its image".into());
         }
         if self
             .snapshots_for(&snapshot.image_id)
@@ -3342,7 +3405,11 @@ impl VmImageRegistry {
         }
         if let Some(parent) = &snapshot.parent {
             match self.snapshot(parent) {
-                Some(p) if p.image_id == snapshot.image_id => {}
+                Some(p) if p.image_id == snapshot.image_id => {
+                    if snapshot.created_unix < p.created_unix {
+                        return Err("snapshot predates its parent".into());
+                    }
+                }
                 Some(_) => return Err("parent snapshot belongs to a different image".into()),
                 None => return Err(format!("parent snapshot {parent:?} not found")),
             }
@@ -3491,14 +3558,28 @@ impl VmImageRegistry {
                             "linux" => Some(GuestOs::Linux),
                             _ => None,
                         };
-                        let parsed = match (guest, created.parse::<i64>()) {
-                            (Some(guest), Ok(created_unix)) => Some(VmImage {
-                                id: unesc(id),
-                                name: unesc(name),
-                                path: PathBuf::from(unesc(path)),
+                        let parsed = match (
+                            guest,
+                            parse_created_canonical(created),
+                            unesc_strict(id),
+                            unesc_strict(name),
+                            unesc_strict(path),
+                            unesc_strict(notes),
+                        ) {
+                            (
+                                Some(guest),
+                                Some(created_unix),
+                                Some(id),
+                                Some(name),
+                                Some(path),
+                                Some(notes),
+                            ) => Some(VmImage {
+                                id,
+                                name,
+                                path: PathBuf::from(path),
                                 guest,
                                 created_unix,
-                                notes: unesc(notes),
+                                notes,
                             }),
                             _ => None,
                         };
@@ -3512,22 +3593,40 @@ impl VmImageRegistry {
                         }
                     }
                     (1, ["S", id, image_id, name, parent, kind, overlay, created, desc]) => {
-                        let parsed = match (SnapshotKind::from_str(kind), created.parse::<i64>()) {
-                            (Some(kind), Ok(created_unix)) => Some(Snapshot {
-                                id: unesc(id),
-                                image_id: unesc(image_id),
-                                name: unesc(name),
-                                parent: match unesc(parent).as_str() {
+                        let parsed = match (
+                            SnapshotKind::from_str(kind),
+                            parse_created_canonical(created),
+                            unesc_strict(id),
+                            unesc_strict(image_id),
+                            unesc_strict(name),
+                            unesc_strict(parent),
+                            unesc_strict(overlay),
+                            unesc_strict(desc),
+                        ) {
+                            (
+                                Some(kind),
+                                Some(created_unix),
+                                Some(id),
+                                Some(image_id),
+                                Some(name),
+                                Some(parent),
+                                Some(overlay),
+                                Some(description),
+                            ) => Some(Snapshot {
+                                id,
+                                image_id,
+                                name,
+                                parent: match parent.as_str() {
                                     "-" => None,
                                     other => Some(other.to_string()),
                                 },
                                 kind,
-                                overlay_path: match unesc(overlay).as_str() {
+                                overlay_path: match overlay.as_str() {
                                     "-" => None,
                                     other => Some(PathBuf::from(other)),
                                 },
                                 created_unix,
-                                description: unesc(desc),
+                                description,
                             }),
                             _ => None,
                         };
@@ -3581,7 +3680,9 @@ impl VmImageRegistry {
     pub fn orphaned_entries(&self) -> Vec<String> {
         let mut out = Vec::new();
         for image in &self.images {
-            if !image.path.is_file() {
+            if !image.path.is_file()
+                || std::fs::symlink_metadata(&image.path).is_ok_and(|m| m.file_type().is_symlink())
+            {
                 out.push(format!(
                     "image {:?} ({}) is missing",
                     image.id,
@@ -3591,7 +3692,9 @@ impl VmImageRegistry {
         }
         for snap in &self.snapshots {
             if let Some(overlay) = &snap.overlay_path {
-                if !overlay.is_file() {
+                if !overlay.is_file()
+                    || std::fs::symlink_metadata(overlay).is_ok_and(|m| m.file_type().is_symlink())
+                {
                     out.push(format!(
                         "snapshot {:?} overlay {} is missing",
                         snap.id,
@@ -10451,6 +10554,141 @@ mod proof28_tests {
         assert!(reg.images().is_empty());
         assert!(
             register_image_path(&mut reg, &dir.join("disk.raw"), "Disk", GuestOs::Linux, 1).is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+
+    fn image(id: &str, path: PathBuf) -> VmImage {
+        VmImage {
+            id: id.into(),
+            name: "Windows".into(),
+            path,
+            guest: GuestOs::Windows,
+            created_unix: 1_700_000_000,
+            notes: String::new(),
+        }
+    }
+    fn snap(id: &str) -> Snapshot {
+        Snapshot {
+            id: id.into(),
+            image_id: "win".into(),
+            name: "clean".into(),
+            parent: None,
+            kind: SnapshotKind::Internal,
+            overlay_path: None,
+            created_unix: 1_700_000_100,
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof30_snapshot_id_and_text_fields_refused() {
+        let dir = fixture_dir("proof30-fields");
+        for id in [" s1", "s1 ", "s\u{202e}1", "s\u{200b}1", "s\u{feff}1"] {
+            assert!(!valid_snapshot_id(id), "hostile id accepted: {id:?}");
+            let mut reg = VmImageRegistry::new();
+            reg.add_image(image("win", dir.join("win.qcow2"))).unwrap();
+            assert!(reg.add_snapshot(snap(id)).is_err(), "id {id:?} registered");
+        }
+        // Image name/notes and snapshot description: format-spoof
+        // and raw ESC must not load as clean registry text.
+        for (name, notes) in [
+            ("Win\u{202e}dows".to_string(), String::new()),
+            ("x".repeat(257), String::new()),
+            ("Windows".to_string(), "note\u{1b}[2J".to_string()),
+            ("Windows".to_string(), "note\u{202e}spoof".to_string()),
+        ] {
+            let mut reg = VmImageRegistry::new();
+            let mut img = image("win", dir.join("win.qcow2"));
+            img.name = name;
+            img.notes = notes;
+            assert!(reg.add_image(img).is_err(), "hostile image text registered");
+        }
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(image("win", dir.join("win.qcow2"))).unwrap();
+        let mut s = snap("s1");
+        s.description = "desc\u{1b}[2J".into();
+        assert!(
+            reg.add_snapshot(s).is_err(),
+            "hostile description registered"
+        );
+        // Root / parent-only paths name no image file.
+        for path in [PathBuf::from("/"), dir.join("..")] {
+            let mut reg = VmImageRegistry::new();
+            assert!(
+                reg.add_image(image("win", path)).is_err(),
+                "pathless image registered"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof30_parse_strict_escapes_and_created() {
+        // Unknown escapes were silently dropped by unesc (\q -> q,
+        // trailing \ kept), rewriting ids/names/paths; non-canonical
+        // created values (+n, leading zeros) loaded as clean.
+        for text in [
+            "I\twin\tWin\\qdows\t/abs/win.qcow2\twindows\t1700000000\t\n",
+            "I\twin\tWindows\t/abs/win.qcow2\\\twindows\t1700000000\t\n",
+            "I\twin\tWindows\t/abs/win.qcow2\twindows\t+1700000000\t\n",
+            "I\twin\tWindows\t/abs/win.qcow2\twindows\t01700000000\t\n",
+        ] {
+            let (reg, skipped) = VmImageRegistry::parse(text);
+            assert!(
+                reg.images().is_empty() && skipped == 1,
+                "forged line loaded: {text:?} skipped={skipped}"
+            );
+        }
+        let (reg, skipped) = VmImageRegistry::parse(
+            "I\twin\tWindows\t/abs/win.qcow2\twindows\t1700000000\tnote\\nline\n",
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(reg.images()[0].notes, "note\nline");
+    }
+
+    #[test]
+    fn proof30_snapshot_chronology_refused() {
+        let dir = fixture_dir("proof30-chronology");
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(image("win", dir.join("win.qcow2"))).unwrap();
+        let mut early = snap("s1");
+        early.created_unix = 1_699_999_999; // before its image
+        assert!(
+            reg.add_snapshot(early).is_err(),
+            "snapshot predating image registered"
+        );
+        reg.add_snapshot(snap("s1")).unwrap();
+        let mut child = snap("s2");
+        child.name = "child".into();
+        child.parent = Some("s1".into());
+        child.created_unix = 1_700_000_050; // before parent s1
+        assert!(
+            reg.add_snapshot(child).is_err(),
+            "child predating parent registered"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof30_orphaned_symlink_flagged() {
+        let dir = fixture_dir("proof30-orphan-link");
+        std::fs::write(dir.join("real.raw"), vec![0u8; 512]).unwrap();
+        std::os::unix::fs::symlink(dir.join("real.raw"), dir.join("link.raw")).unwrap();
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(image("win", dir.join("link.raw"))).unwrap();
+        let orphans = reg.orphaned_entries();
+        assert_eq!(
+            orphans.len(),
+            1,
+            "symlinked image reported present: {orphans:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
