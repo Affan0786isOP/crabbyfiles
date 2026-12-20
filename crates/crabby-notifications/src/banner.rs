@@ -178,6 +178,34 @@ impl BannerQueue {
             return BannerOutcome::Dropped;
         }
         let policy = self.policy;
+        // Same live notification re-offered (replace/edit): update
+        // its banner in place instead of stacking a second banner
+        // with the same id dismiss-by-id cannot address singly.
+        for banner in self.visible.iter_mut() {
+            if banner.notification_id == n.id {
+                banner.app_id = app_id;
+                banner.title = title;
+                banner.urgency = n.urgency;
+                let ttl = policy.ttl(n.urgency);
+                banner.expires_at = (ttl > 0).then(|| now.saturating_add(ttl));
+                return BannerOutcome::Coalesced;
+            }
+        }
+        if let Some(pos) = self
+            .queue
+            .iter()
+            .position(|q| q.banner.notification_id == n.id)
+        {
+            let queued = &mut self.queue[pos];
+            queued.banner.app_id = app_id;
+            queued.banner.title = title;
+            queued.banner.urgency = n.urgency;
+            if n.urgency == Urgency::Critical && queued.ready_at > now {
+                queued.ready_at = now;
+            }
+            self.sort_queue();
+            return BannerOutcome::Coalesced;
+        }
         for banner in self.visible.iter_mut() {
             if banner.app_id == app_id && banner.title == title {
                 banner.count = banner.count.saturating_add(1);
@@ -428,6 +456,26 @@ mod tests {
             q.offer(&notif(3, "chat", "Other", Urgency::Normal), 102),
             BannerOutcome::Shown
         );
+    }
+
+    #[test]
+    fn proof75_same_id_offer_updates_not_duplicates() {
+        let mut q = BannerQueue::default();
+        assert_eq!(
+            q.offer(&notif(1, "mail", "One", Urgency::Normal), 100),
+            BannerOutcome::Shown
+        );
+        // Same live notification re-offered with new title (replace):
+        // one banner, updated in place, dismissible by that id once.
+        assert_eq!(
+            q.offer(&notif(1, "mail", "One (edited)", Urgency::Critical), 101),
+            BannerOutcome::Coalesced
+        );
+        assert_eq!(q.visible().len(), 1);
+        assert_eq!(q.visible()[0].title, "One (edited)");
+        assert_eq!(q.visible()[0].urgency, Urgency::Critical);
+        assert!(q.dismiss(1, 102));
+        assert!(q.visible().is_empty() && q.queued_count() == 0);
     }
 
     #[test]

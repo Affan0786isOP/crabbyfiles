@@ -336,7 +336,20 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
             }
         }
         let s = String::from_utf8(out).ok()?;
-        if s.chars().any(|c| c.is_control()) {
+        // Decoded values get the same format-spoof refusal as
+        // the raw address: %E2%80%AE must not smuggle a bidi
+        // override into a socket path past the raw check.
+        if s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+        }) {
             return None;
         }
         Some(s)
@@ -373,8 +386,17 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
                     if decoded.is_empty() || decoded.len() > 1024 {
                         return None;
                     }
+                    // Clean shape only: `//`, `.`/`..` components
+                    // and a trailing slash are not the socket
+                    // path the address claims to name.
+                    let clean = !decoded.contains("//")
+                        && !decoded.ends_with('/')
+                        && decoded.split('/').all(|c| c != "." && c != "..");
+                    if !clean {
+                        return None;
+                    }
                     socket = Some(if key == "path" {
-                        if !decoded.starts_with('/') {
+                        if !decoded.starts_with('/') || decoded.len() <= 1 {
                             return None;
                         }
                         decoded
@@ -648,6 +670,26 @@ mod tests {
         assert_eq!(slugify_app_id("Firefox"), "firefox");
         assert_eq!(parse_session_bus_address("unix:path="), None);
         assert_eq!(parse_session_bus_address("unix:abstract="), None);
+    }
+
+    #[test]
+    fn proof75_bus_address_decoded_format_and_shape() {
+        for bad in [
+            "unix:path=/run/%E2%80%AEbus",
+            "unix:path=/run/%E2%80%8Bbus",
+            "unix:path=//run/bus",
+            "unix:path=/run/../bus",
+            "unix:path=/run/./bus",
+            "unix:path=/run/bus/",
+            "unix:abstract=foo/../bar",
+            "unix:path=/run/bus,guid=%E2%80%AE",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_session_bus_address("unix:path=/run/user/1000/bus"),
+            Some("/run/user/1000/bus".into())
+        );
     }
 
     #[test]
