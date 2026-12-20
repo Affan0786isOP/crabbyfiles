@@ -201,6 +201,15 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // forms would let a second spelling of an identity
         // (or a duplicate uid) into the greeter list.
         let username = f[0];
+        // First row wins name resolution (getpwnam) even when
+        // that row is filtered out here (nologin shell, uid out
+        // of range): claiming the name only for accepted rows
+        // let a later row present a different shell/uid under
+        // an identity authentication resolves to the first row.
+        if seen_names.contains(username) {
+            continue;
+        }
+        seen_names.insert(username.to_string());
         // Canonical uid AND gid decimal spellings, mirroring
         // lock: sign/leading-zero/whitespace forms are not
         // the identity other passwd readers resolve.
@@ -217,6 +226,12 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         let (Some(uid), Some(_gid)) = (canonical_id(f[2]), canonical_id(f[3])) else {
             continue;
         };
+        // Same for uid resolution (getpwuid): the first row
+        // with a uid shadows later rows even if filtered.
+        if seen_uids.contains(&uid) {
+            continue;
+        }
+        seen_uids.insert(uid);
         let shell = f[6];
         if !is_valid_username(username)
             || !(UID_MIN..UID_MAX).contains(&uid)
@@ -224,11 +239,6 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         {
             continue;
         }
-        if seen_names.contains(username) || seen_uids.contains(&uid) {
-            continue;
-        }
-        seen_names.insert(username.to_string());
-        seen_uids.insert(uid);
         // GECOS is display text other people can influence:
         // sanitise and cap it before it reaches the window.
         let gecos_name = sanitize_display_text(f[4].split(',').next().unwrap_or(""), 64);
@@ -970,5 +980,30 @@ mod proof5_tests {
             discover_sessions_in(&[(hi, SessionKind::Wayland), (lo, SessionKind::Wayland)]);
         assert!(sessions.is_empty(), "padded Hidden must mask: {sessions:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_filtered_first_passwd_row_shadows_later_identity() {
+        // NSS resolves the FIRST alice (nologin); the greeter must
+        // not offer the second row's shell/uid as that identity.
+        let content = "alice:x:1000:1000:Alice:/home/alice:/usr/sbin/nologin\n\
+                       alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+                       bob:x:1001:1001:Bob:/home/bob:/bin/bash\n\
+                       mallory:x:1001:1001:M:/home/m:/bin/bash\n\
+                       carol:x:1002:1002:Carol:/home/carol:/usr/sbin/nologin\n\
+                       dave:x:1002:1002:Dave:/home/dave:/bin/bash\n";
+        let users = parse_passwd(content);
+        assert!(users.iter().all(|u| u.username != "alice"), "{users:?}");
+        // bob (first uid 1001, valid) is offered; mallory shadowed.
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].username, "bob");
+        assert!(
+            users.iter().all(|u| u.username != "dave"),
+            "uid shadowed by filtered row: {users:?}"
+        );
     }
 }

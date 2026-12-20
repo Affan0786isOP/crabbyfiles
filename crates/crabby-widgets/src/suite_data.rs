@@ -611,7 +611,12 @@ pub fn parse_calendar_ics(
                 if recurring {
                     recurring_series += 1;
                 } else if let Some((start_unix, all_day)) = start {
-                    if start_unix >= now_unix.saturating_sub(3600) {
+                    // All-day events start at local midnight and
+                    // stay upcoming through their day; the
+                    // one-hour in-progress grace hid them by
+                    // mid-morning.
+                    let grace = if all_day { 86_400 } else { 3600 };
+                    if start_unix >= now_unix.saturating_sub(grace) {
                         upcoming.push(UpcomingEvent {
                             title: if title.is_empty() {
                                 "Untitled event".into()
@@ -838,5 +843,19 @@ mod tests {
         drop(f);
         assert!(read_capped(&big).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_all_day_event_visible_through_its_day() {
+        let text = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:All day\r\nDTSTART;VALUE=DATE:20261216\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        // 2026-12-16 12:00 UTC.
+        let noon = 1_797_422_400i64;
+        let s = parse_calendar_ics(text, noon, 0).unwrap();
+        assert_eq!(s.upcoming.len(), 1, "all-day event vanished at noon");
+        assert!(s.upcoming[0].all_day);
     }
 }

@@ -387,6 +387,10 @@ pub struct ResolvedPlacement {
     pub rect: Option<Geo>,
     /// Names of rules that matched, in application order.
     pub matched_rules: Vec<String>,
+    /// Indices (into `RuleSet::rules`) of rules that matched,
+    /// parallel to `matched_rules`. Names are not unique, so
+    /// once-rule firing is tracked by index, not name.
+    pub matched_rule_indices: Vec<usize>,
     /// Human-readable per-field provenance, e.g.
     /// "workspace <- rule 'Chat to 3'".
     pub trace: Vec<String>,
@@ -404,6 +408,7 @@ impl ResolvedPlacement {
 pub struct RuleSet {
     pub rules: Vec<WindowRule>,
     fired_once: Vec<String>,
+    fired_once_indices: Vec<usize>,
 }
 
 impl RuleSet {
@@ -413,6 +418,7 @@ impl RuleSet {
         RuleSet {
             rules,
             fired_once: Vec::new(),
+            fired_once_indices: Vec::new(),
         }
     }
 
@@ -430,18 +436,20 @@ impl RuleSet {
     /// with the result after actually placing the window, so
     /// a preview resolution cannot consume a once-rule.
     pub fn resolve(&self, app: &str, title: &str) -> ResolvedPlacement {
-        let mut matching: Vec<&WindowRule> = self
+        let mut matching: Vec<(usize, &WindowRule)> = self
             .rules
             .iter()
-            .filter(|r| r.matches(app, title))
-            .filter(|r| !(r.once && self.fired_once.contains(&r.name)))
+            .enumerate()
+            .filter(|(_, r)| r.matches(app, title))
+            .filter(|(i, r)| !(r.once && self.fired_once_indices.contains(i)))
             .collect();
         // Stable sort by priority: equal priorities keep list
         // order, and later application wins per-field.
-        matching.sort_by_key(|r| r.priority);
+        matching.sort_by_key(|(_, r)| r.priority);
         let mut out = ResolvedPlacement::default();
-        for rule in matching {
+        for (index, rule) in matching {
             out.matched_rules.push(rule.name.clone());
+            out.matched_rule_indices.push(index);
             merge_rule(&mut out, rule);
         }
         out
@@ -449,11 +457,16 @@ impl RuleSet {
 
     /// Record that the once-rules in a resolution have fired.
     pub fn mark_fired(&mut self, resolved: &ResolvedPlacement) {
-        for name in &resolved.matched_rules {
-            if self.rules.iter().any(|r| &r.name == name && r.once)
-                && !self.fired_once.contains(name)
-            {
-                self.fired_once.push(name.clone());
+        // By index: a non-once rule must not consume a
+        // same-named once rule it never matched.
+        for &index in &resolved.matched_rule_indices {
+            if let Some(rule) = self.rules.get(index) {
+                if rule.once && !self.fired_once_indices.contains(&index) {
+                    self.fired_once_indices.push(index);
+                    if !self.fired_once.contains(&rule.name) {
+                        self.fired_once.push(rule.name.clone());
+                    }
+                }
             }
         }
     }
@@ -461,6 +474,7 @@ impl RuleSet {
     /// Re-arm every once-rule (e.g. at session start).
     pub fn rearm_once(&mut self) {
         self.fired_once.clear();
+        self.fired_once_indices.clear();
     }
 
     pub fn fired_once(&self) -> &[String] {
@@ -890,5 +904,28 @@ mod tests {
             wm.window(id).unwrap().placement,
             Placement::Snapped(SnapZone::LeftHalf)
         );
+    }
+}
+
+#[cfg(test)]
+mod proof7b_tests {
+    use super::*;
+    #[test]
+    fn proof7_non_once_rule_cannot_consume_same_named_once_rule() {
+        let a = WindowRule::new("X").app(Pattern::contains("aaa"));
+        let b = WindowRule::new("X")
+            .app(Pattern::contains("bbb"))
+            .once(true);
+        let mut set = RuleSet::new(vec![a, b]);
+        let r = set.resolve("aaa", "t");
+        set.mark_fired(&r);
+        let r2 = set.resolve("bbb", "t");
+        assert_eq!(
+            r2.matched_rules,
+            vec!["X".to_string()],
+            "once rule consumed by namesake"
+        );
+        set.mark_fired(&r2);
+        assert!(set.resolve("bbb", "t").is_empty());
     }
 }

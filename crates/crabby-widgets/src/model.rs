@@ -254,6 +254,13 @@ impl WidgetConfig {
     }
 }
 
+/// Sanitise a (possibly forged pub-field) title for display
+/// or agent/screen-reader labels: same cleaning and cap the
+/// store/agent paths apply via `WidgetConfig::sanitised`.
+pub fn sanitise_title(title: &str) -> String {
+    cap(&clean_line(title.trim()), MAX_TITLE_CHARS)
+}
+
 fn cap(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -271,7 +278,9 @@ fn is_forbidden_text_char(c: char) -> bool {
     matches!(c,
         '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}'
         | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{061c}' | '\u{00ad}'
+        | '\u{034f}' | '\u{180e}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
 
 fn clean_line(s: &str) -> String {
@@ -536,12 +545,20 @@ impl Board {
         Ok(())
     }
 
-    /// Append a to-do to a notes widget (sanitised, capped).
-    /// Returns the new list length.
-    pub fn add_todo(&mut self, id: u64, text: &str) -> Result<usize, String> {
+    fn notes_mut(&mut self, id: u64) -> Result<&mut WidgetInstance, String> {
         let w = self
             .get_mut(id)
             .ok_or_else(|| format!("no widget with id {id}"))?;
+        if w.kind != WidgetKind::Notes {
+            return Err(format!("widget {id} is not a notes widget"));
+        }
+        Ok(w)
+    }
+
+    /// Append a to-do to a notes widget (sanitised, capped).
+    /// Returns the new list length.
+    pub fn add_todo(&mut self, id: u64, text: &str) -> Result<usize, String> {
+        let w = self.notes_mut(id)?;
         if w.config.todos.len() >= MAX_TODOS {
             return Err(format!("to-do list is full ({MAX_TODOS} items)"));
         }
@@ -555,9 +572,7 @@ impl Board {
 
     /// Flip one to-do's done flag; returns the new flag.
     pub fn toggle_todo(&mut self, id: u64, index: usize) -> Result<bool, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let w = self.notes_mut(id)?;
         let item = w
             .config
             .todos
@@ -569,9 +584,7 @@ impl Board {
 
     /// Remove one to-do; returns the removed item.
     pub fn remove_todo(&mut self, id: u64, index: usize) -> Result<TodoItem, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let w = self.notes_mut(id)?;
         if index >= w.config.todos.len() {
             return Err(format!("widget {id} has no to-do {index}"));
         }
@@ -580,9 +593,7 @@ impl Board {
 
     /// Drop completed to-dos; returns how many were removed.
     pub fn clear_done_todos(&mut self, id: u64) -> Result<usize, String> {
-        let w = self
-            .get_mut(id)
-            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let w = self.notes_mut(id)?;
         let before = w.config.todos.len();
         w.config.todos.retain(|t| !t.done);
         Ok(before - w.config.todos.len())
@@ -787,7 +798,13 @@ impl RefreshState {
         match (self.interval_secs, self.last_refresh_unix) {
             (None, _) => false,
             (Some(_), None) => true,
-            (Some(interval), Some(last)) => now_unix.saturating_sub(last) >= interval as i64,
+            // Future-dated refresh (clock step/forged): age is
+            // unknowable, so it is due — never "live" until
+            // wall time catches up.
+            (Some(_), Some(last)) if now_unix >= 0 && last.saturating_sub(now_unix) > 300 => true,
+            (Some(interval), Some(last)) => {
+                now_unix.saturating_sub(last) >= i64::try_from(interval).unwrap_or(i64::MAX)
+            }
         }
     }
 
@@ -795,9 +812,10 @@ impl RefreshState {
     /// `None` for provider-less widgets. Saturating, so clock
     /// skew and extreme timestamps cannot overflow.
     pub fn next_due_in(&self, now_unix: i64) -> Option<i64> {
-        let interval = self.interval_secs? as i64;
+        let interval = i64::try_from(self.interval_secs?).unwrap_or(i64::MAX);
         match self.last_refresh_unix {
             None => Some(0),
+            Some(last) if now_unix >= 0 && last.saturating_sub(now_unix) > 300 => Some(0),
             Some(last) => Some(
                 last.saturating_add(interval)
                     .saturating_sub(now_unix)
@@ -812,8 +830,12 @@ impl RefreshState {
     /// honest labels.
     pub fn is_stale(&self, now_unix: i64) -> bool {
         match (self.interval_secs, self.last_refresh_unix) {
+            (Some(_), Some(last)) if now_unix >= 0 && last.saturating_sub(now_unix) > 300 => true,
             (Some(interval), Some(last)) => {
-                now_unix.saturating_sub(last) > (interval as i64).saturating_mul(2)
+                now_unix.saturating_sub(last)
+                    > i64::try_from(interval)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(2)
             }
             _ => false,
         }
@@ -824,6 +846,9 @@ impl RefreshState {
         match (self.interval_secs, self.last_refresh_unix) {
             (None, _) => "No provider connected".to_string(),
             (Some(_), None) => "Not read yet".to_string(),
+            (Some(_), Some(last)) if now_unix >= 0 && last.saturating_sub(now_unix) > 300 => {
+                "Stale (clock changed)".to_string()
+            }
             (Some(_), Some(last)) => {
                 let age = now_unix.saturating_sub(last).max(0);
                 if age <= 1 {
@@ -1035,5 +1060,49 @@ mod proof3_tests {
         }
         assert!(board.widgets.len() > MAX_WIDGETS);
         assert_eq!(board.layout(4).len(), MAX_WIDGETS);
+    }
+}
+
+#[cfg(test)]
+mod proof7_tests {
+    use super::*;
+    #[test]
+    fn proof7_future_refresh_does_not_claim_live_forever() {
+        let mut s = RefreshState {
+            interval_secs: Some(60),
+            last_refresh_unix: None,
+        };
+        s.mark_refreshed(1_000_000);
+        // Clock corrected to 2000: data is not "Live", it is due/stale.
+        assert!(s.is_due(2_000));
+        assert!(s.is_stale(2_000));
+        assert_ne!(s.staleness_label(2_000), "Live");
+        assert_eq!(s.next_due_in(2_000), Some(0));
+    }
+    #[test]
+    fn proof7_todos_only_on_notes_widgets() {
+        let mut b = Board::new();
+        let clock = b.add(WidgetKind::Clock).unwrap();
+        assert!(
+            b.add_todo(clock, "task").is_err(),
+            "todo planted on clock widget"
+        );
+        let notes = b.add(WidgetKind::Notes).unwrap();
+        assert!(b.add_todo(notes, "task").is_ok());
+    }
+    #[test]
+    fn proof7_sanitised_strips_remaining_spoof_chars() {
+        let cfg = WidgetConfig {
+            title: "a\u{206a}b\u{61c}c\u{fe0f}d\u{e0065}e".into(),
+            ..WidgetConfig::default()
+        }
+        .sanitised();
+        assert!(
+            !cfg.title
+                .chars()
+                .any(|c| matches!(c, '\u{206a}' | '\u{61c}' | '\u{fe0f}' | '\u{e0065}')),
+            "spoof chars survived: {:?}",
+            cfg.title
+        );
     }
 }
