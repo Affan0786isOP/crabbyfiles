@@ -2428,7 +2428,7 @@ mod proof_kc_tests {
             guest_to_host: true,
             name: "a.bin".into(),
             size: 0,
-            sha256: [1u8; 32],
+            sha256: crate::file_transfer::sha256(b""),
         };
         s.check_outbound(&offer).unwrap();
         s.accept_inbound(&AgentMessage::FileAccept { transfer_id: 1 })
@@ -2447,7 +2447,7 @@ mod proof_kc_tests {
             guest_to_host: false,
             name: "b.bin".into(),
             size: 0,
-            sha256: [2u8; 32],
+            sha256: crate::file_transfer::sha256(b""),
         })
         .unwrap();
         s.check_outbound(&AgentMessage::FileAccept { transfer_id: 2 })

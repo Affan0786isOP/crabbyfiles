@@ -2083,9 +2083,13 @@ pub fn parse_clamscan_output(stdout: &str, exit_code: Option<i32>) -> ScanVerdic
         }
     }
     match exit_code {
-        Some(0) if ok_line && detected.is_none() => ScanVerdict::NoDetection {
-            engine: "ClamAV".into(),
-        },
+        // An ERROR line alongside OK disagrees with a clean
+        // exit (part of the scan did not run): never NoDetection.
+        Some(0) if ok_line && detected.is_none() && error_line.is_none() => {
+            ScanVerdict::NoDetection {
+                engine: "ClamAV".into(),
+            }
+        }
         Some(1) => match detected {
             Some(signature) if !signature.is_empty() => ScanVerdict::Detected {
                 engine: "ClamAV".into(),
@@ -5624,6 +5628,12 @@ mod hostile_tests {
         ));
         assert!(matches!(
             parse_clamscan_output("garbage\n", Some(0)),
+            ScanVerdict::Error { .. }
+        ));
+        // Mixed OK + ERROR lines disagree with a clean exit:
+        // never claim NoDetection when part of the scan errored.
+        assert!(matches!(
+            parse_clamscan_output("/tmp/x: OK\n/tmp/y: Can't open file ERROR\n", Some(0)),
             ScanVerdict::Error { .. }
         ));
     }
