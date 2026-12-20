@@ -788,3 +788,5 @@ detail dialogs, CLI and agent verbs, 0600
 sidecars. Local models only: nothing is
 downloaded, deleted or submitted, and no store
 server verifies anyone.
+
+Leap-47: ratings histogram recorded model (one-to-five star buckets, average, low-sample/skew audit, display plan), detail dialog, CLI and agent verbs, 0600 sidecar. Local model only: no rating is fetched.

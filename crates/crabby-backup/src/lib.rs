@@ -260,6 +260,7 @@ pub use signing::{
     SIGNATURE_NAME,
 };
 pub mod backup_set;
+pub mod catalog_search;
 pub mod encryption_audit;
 pub mod hooks;
 pub mod job_deps;
@@ -282,6 +283,9 @@ pub mod zone_tick;
 pub use backup_set::{
     backup_sets_path, load_backup_sets, save_backup_sets, BackupSet, BackupSets, ConflictStrategy,
     SetJob,
+};
+pub use catalog_search::{
+    catalog_search_path, load_catalog_search, save_catalog_search, CatalogQuery, CatalogSearchBook,
 };
 pub use encryption_audit::{
     encryption_audit_path, load_encryption_audit, save_encryption_audit, Algorithm, AuditEntry,
@@ -5699,6 +5703,8 @@ pub struct Args {
     /// nothing is sent.
     pub notification_rules: Option<String>,
     pub notification_add: Option<String>,
+    pub catalog_search: Option<String>,
+    pub catalog_add: Option<String>,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -6412,7 +6418,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--restore-compare"
             | "--compare-add"
             | "--notification-rules"
-            | "--notification-add" => {
+            | "--notification-add"
+            | "--catalog-search"
+            | "--catalog-add" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6477,6 +6485,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--compare-add" => a.compare_add = Some(v),
                     "--notification-rules" => a.notification_rules = Some(v),
                     "--notification-add" => a.notification_add = Some(v),
+                    "--catalog-search" => a.catalog_search = Some(v),
+                    "--catalog-add" => a.catalog_add = Some(v),
                     "--window-bytes" => {
                         a.window_bytes = Some(v.parse().map_err(|_| {
                             BackupError::Invalid(format!(
@@ -6780,6 +6790,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if a.notification_rules.is_none() && a.notification_add.is_some() {
         return invalid("--notification-add needs --notification-rules <dir>");
     }
+    if a.catalog_search.is_none() && a.catalog_add.is_some() {
+        return invalid("--catalog-add needs --catalog-search <dir>");
+    }
     if let Some(day) = &a.health_as_of {
         day.parse::<u64>().map_err(|_| {
             BackupError::Invalid(format!("--health-as-of wants a day number, got {day:?}"))
@@ -6890,7 +6903,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation|encryption-audit|restore-tags|job-priority|job-health|restore-compare|notification-rules picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation|encryption-audit|restore-tags|job-priority|job-health|restore-compare|notification-rules|catalog-search picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -7113,6 +7126,12 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    enable:/disable:/throttle:
                    steps. Recorded rules only:
                    nothing is sent
+  --catalog-search <dir> [--catalog-add <spec>]
+                   Recorded catalog search queries
+                   (Leap-47). Spec: name|scope|
+                   pattern|matches|snapshot|state
+                   or state: step. Recorded only:
+                   no catalog is searched
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]

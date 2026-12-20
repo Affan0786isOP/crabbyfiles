@@ -248,6 +248,22 @@ struct Args {
     sparklines_header: Option<String>,
     sparklines_entries: Option<String>,
     add_sparklines: Option<String>,
+    array_formulas: Option<String>,
+    array_formulas_header: Option<String>,
+    array_formulas_entries: Option<String>,
+    add_array_formulas: Option<String>,
+    equations: Option<String>,
+    equations_header: Option<String>,
+    equations_entries: Option<String>,
+    add_equations: Option<String>,
+    text_boxes: Option<String>,
+    text_boxes_header: Option<String>,
+    text_boxes_entries: Option<String>,
+    add_text_boxes: Option<String>,
+    solver: Option<String>,
+    solver_header: Option<String>,
+    solver_entries: Option<String>,
+    add_solver: Option<String>,
     confirm: bool,
     revised: Option<String>,
     author: Option<String>,
@@ -401,6 +417,22 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         sparklines_header: None,
         sparklines_entries: None,
         add_sparklines: None,
+        array_formulas: None,
+        array_formulas_header: None,
+        array_formulas_entries: None,
+        add_array_formulas: None,
+        equations: None,
+        equations_header: None,
+        equations_entries: None,
+        add_equations: None,
+        text_boxes: None,
+        text_boxes_header: None,
+        text_boxes_entries: None,
+        add_text_boxes: None,
+        solver: None,
+        solver_header: None,
+        solver_entries: None,
+        add_solver: None,
         confirm: false,
         revised: None,
         author: None,
@@ -656,6 +688,42 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--add-sparkline" => {
                 a.add_sparklines = Some(value("--add-sparkline", inline, &mut it)?)
             }
+            "--solver" => a.solver = Some(value("--solver", inline, &mut it)?),
+            "--solver-header" => a.solver_header = Some(value("--solver-header", inline, &mut it)?),
+            "--solver-entries" => {
+                a.solver_entries = Some(value("--solver-entries", inline, &mut it)?)
+            }
+            "--add-solver" => a.add_solver = Some(value("--add-solver", inline, &mut it)?),
+            "--text-boxes" => a.text_boxes = Some(value("--text-boxes", inline, &mut it)?),
+            "--text-boxes-header" => {
+                a.text_boxes_header = Some(value("--text-boxes-header", inline, &mut it)?)
+            }
+            "--text-boxes-entries" => {
+                a.text_boxes_entries = Some(value("--text-boxes-entries", inline, &mut it)?)
+            }
+            "--add-text-boxes" => {
+                a.add_text_boxes = Some(value("--add-text-boxes", inline, &mut it)?)
+            }
+            "--equations" => a.equations = Some(value("--equations", inline, &mut it)?),
+            "--equations-header" => {
+                a.equations_header = Some(value("--equations-header", inline, &mut it)?)
+            }
+            "--equations-entries" => {
+                a.equations_entries = Some(value("--equations-entries", inline, &mut it)?)
+            }
+            "--add-equations" => a.add_equations = Some(value("--add-equations", inline, &mut it)?),
+            "--array-formulas" => {
+                a.array_formulas = Some(value("--array-formulas", inline, &mut it)?)
+            }
+            "--array-formulas-header" => {
+                a.array_formulas_header = Some(value("--array-formulas-header", inline, &mut it)?)
+            }
+            "--array-formulas-entries" => {
+                a.array_formulas_entries = Some(value("--array-formulas-entries", inline, &mut it)?)
+            }
+            "--add-array-formulas" => {
+                a.add_array_formulas = Some(value("--add-array-formulas", inline, &mut it)?)
+            }
             "--confirm" => a.confirm = true,
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
@@ -717,6 +785,10 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.master_document.is_none()
         && a.custom_shows.is_none()
         && a.sparklines.is_none()
+        && a.array_formulas.is_none()
+        && a.equations.is_none()
+        && a.text_boxes.is_none()
+        && a.solver.is_none()
         && a.save_sidecar.is_some()
     {
         return Err(
@@ -990,6 +1062,56 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
     if a.sparklines.is_some() && a.sparklines_entries.is_none() {
         return Err("--sparklines needs --sparkline-entries cell|kind|range|values(dot-separated)|markers yes/no|state;...".into());
     }
+    if a.solver.is_none()
+        && (a.solver_header.is_some() || a.solver_entries.is_some() || a.add_solver.is_some())
+    {
+        return Err("--solver-header/--solver-entries/--add-solver need --solver <owner>".into());
+    }
+    if a.solver.is_some() && a.solver_entries.is_none() {
+        return Err("--solver needs --solver-entries name|objective|target|variable|low|high|method|state;...".into());
+    }
+    if a.text_boxes.is_none()
+        && (a.text_boxes_header.is_some()
+            || a.text_boxes_entries.is_some()
+            || a.add_text_boxes.is_some())
+    {
+        return Err(
+            "--text-boxes-header/--text-boxes-entries/--add-text-boxes need --text-boxes <owner>"
+                .into(),
+        );
+    }
+    if a.text_boxes.is_some() && a.text_boxes_entries.is_none() {
+        return Err(
+            "--text-boxes needs --text-boxes-entries name|page|anchor|width|height|wrap|state;..."
+                .into(),
+        );
+    }
+    if a.equations.is_none()
+        && (a.equations_header.is_some()
+            || a.equations_entries.is_some()
+            || a.add_equations.is_some())
+    {
+        return Err(
+            "--equations-header/--equations-entries/--add-equations need --equations <owner>"
+                .into(),
+        );
+    }
+    if a.equations.is_some() && a.equations_entries.is_none() {
+        return Err(
+            "--equations needs --equations-entries name|kind|source|numbered|alignment|state;..."
+                .into(),
+        );
+    }
+    if a.array_formulas.is_none()
+        && (a.array_formulas_header.is_some()
+            || a.array_formulas_entries.is_some()
+            || a.add_array_formulas.is_some())
+    {
+        return Err("--array-formulas-header/--array-formulas-entries/--add-array-formulas need --array-formulas <owner>".into());
+    }
+    if a.array_formulas.is_some() && a.array_formulas_entries.is_none() {
+        return Err("--array-formulas needs --array-formulas-entries cell|formula|rows|cols|spill|state;...".into());
+    }
     if a.bibliography.is_none() && (a.sources.is_some() || a.style.is_some() || a.cite.is_some()) {
         return Err("--sources/--style/--cite need --bibliography <document>".into());
     }
@@ -1052,6 +1174,10 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.add_master_document.is_none()
         && a.add_custom_shows.is_none()
         && a.add_sparklines.is_none()
+        && a.add_array_formulas.is_none()
+        && a.add_equations.is_none()
+        && a.add_text_boxes.is_none()
+        && a.add_solver.is_none()
     {
         return Err(
             "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot, --add-outline, --add-name, --delete-name, --add-source-row, --add-slide, --add-layout, --add-print-setup, --add-variant, --add-cf-rule, --add-xref, --add-animation, --add-transition, --add-section, --add-note, --add-property, --add-dv-rule, --add-connection, --add-presenter-slide, --add-subdocument, --add-custom-show or --add-sparkline"
@@ -1472,6 +1598,26 @@ Usage: crabby-office [--app writer|sheets|slides]
                   records with --confirm.
                   --save-sidecar <dir> records the
                   model (0600). No cell is read or drawn
+  --solver <owner>
+                  Recorded model (Leap-47): --solver-entries name|objective|target|variable|low|high|method|state;...
+                  with --solver-header <max iterations> lists audit and plan;
+                  --add-solver <spec|state:> only records with --confirm.
+                  --save-sidecar <dir> records the model (0600).
+  --text-boxes <owner>
+                  Recorded model (Leap-47): --text-boxes-entries name|page|anchor|width|height|wrap|state;...
+                  with --text-boxes-header <page width> lists audit and plan;
+                  --add-text-boxes <spec|state:> only records with --confirm.
+                  --save-sidecar <dir> records the model (0600).
+  --equations <owner>
+                  Recorded model (Leap-47): --equations-entries name|kind|source|numbered|alignment|state;...
+                  with --equations-header <expected count> lists audit and plan;
+                  --add-equations <spec|state:> only records with --confirm.
+                  --save-sidecar <dir> records the model (0600).
+  --array-formulas <owner>
+                  Recorded model (Leap-47): --array-formulas-entries cell|formula|rows|cols|spill|state;...
+                  with --array-formulas-header <max cells> lists audit and plan;
+                  --add-array-formulas <spec|state:> only records with --confirm.
+                  --save-sidecar <dir> records the model (0600).
   --help          This text
   --version       Print version and exit
 
@@ -3092,6 +3238,158 @@ fn run_sparklines(args: &Args) -> i32 {
     }
 }
 
+fn run_solver(args: &Args) -> i32 {
+    let Some(owner) = &args.solver else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::solver::SolverBook::parse_spec(
+            owner,
+            args.solver_header.as_deref().unwrap_or_default(),
+            args.solver_entries.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_solver {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Solver plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::solver::save(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded solver at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: solver refused: {e}");
+            2
+        }
+    }
+}
+fn run_text_boxes(args: &Args) -> i32 {
+    let Some(owner) = &args.text_boxes else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::text_boxes::TextBoxesBook::parse_spec(
+            owner,
+            args.text_boxes_header.as_deref().unwrap_or_default(),
+            args.text_boxes_entries.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_text_boxes {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Text boxes plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::text_boxes::save(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded text-boxes at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: text-boxes refused: {e}");
+            2
+        }
+    }
+}
+fn run_equations(args: &Args) -> i32 {
+    let Some(owner) = &args.equations else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::equations::EquationsBook::parse_spec(
+            owner,
+            args.equations_header.as_deref().unwrap_or_default(),
+            args.equations_entries.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_equations {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Equations plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::equations::save(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded equations at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: equations refused: {e}");
+            2
+        }
+    }
+}
+fn run_array_formulas(args: &Args) -> i32 {
+    let Some(owner) = &args.array_formulas else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::array_formulas::ArrayFormulasBook::parse_spec(
+            owner,
+            args.array_formulas_header.as_deref().unwrap_or_default(),
+            args.array_formulas_entries.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_array_formulas {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Array formulas plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::array_formulas::save(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded array-formulas at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: array-formulas refused: {e}");
+            2
+        }
+    }
+}
 /// Leap-44: headless `--writer-sections` over the shared
 /// recorded model. Exit 0, 2 refused. Recording only
 /// with --confirm.
@@ -3336,6 +3634,18 @@ fn main() {
     }
     if args.sparklines.is_some() {
         std::process::exit(run_sparklines(&args));
+    }
+    if args.solver.is_some() {
+        std::process::exit(run_solver(&args));
+    }
+    if args.text_boxes.is_some() {
+        std::process::exit(run_text_boxes(&args));
+    }
+    if args.equations.is_some() {
+        std::process::exit(run_equations(&args));
+    }
+    if args.array_formulas.is_some() {
+        std::process::exit(run_array_formulas(&args));
     }
     if args.doc_properties.is_some() {
         std::process::exit(run_doc_properties(&args));
@@ -3872,6 +4182,22 @@ fn main() {
         // labelled demo model.
         app.mode = AppMode::Sheets;
         app.begin_sparklines();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("solver") {
+        app.mode = AppMode::Sheets;
+        app.begin_solver();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("text-boxes") {
+        app.mode = AppMode::Writer;
+        app.begin_text_boxes();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("equations") {
+        app.mode = AppMode::Writer;
+        app.begin_equations();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("array-formulas") {
+        app.mode = AppMode::Sheets;
+        app.begin_array_formulas();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

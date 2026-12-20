@@ -2340,6 +2340,37 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-47 solver/text-boxes/equations/array-formulas/catalog-search/ratings-histogram (2026-12-19, chief/bos-next32)
+
+- [x] Substitution audit of Leap-46 partial-base rows:
+      six built as missing manager layer only; writer
+      TOC manager remains sole partial-base row.
+- [x] Scoped offline tests: crabby-office 363 lib + 3
+      bins, crabby-backup 329 lib + 32 bins,
+      crabby-store 277 lib + 47 bins, all passing.
+      Catalog pin test passing at 934 (922 + 12).
+      Full crabby-agent lib: 58 passed, 2 failed
+      pre-existing/unrelated (calculator programmer
+      64-bit expected-string typo at base, live undo
+      tokens needing nmcli/rfkill absent on VM).
+- [x] CLI smoke isolated HOME: office solver
+      record+confirm+sidecar 0600, text-boxes/
+      equations/array-formulas list, infeasible solver
+      refusal exit 2; backup catalog-search record
+      0600; store ratings-histogram record 0600.
+- [x] Screenshots: 18 new (6 surfaces x
+      Light/Dark/Glass), solver-light, ratings-glass
+      and catalog-dark visually read, clean, Glass
+      opaque. Gallery recount header == refs == disk
+      == 2442 (2424 + 18), no duplicate refs.
+- [ ] Owed proof: real solver/text-box/equation/array
+      interop and execution, catalog search over real
+      manifests, store server ratings derivation,
+      live-host bus grants for 12 new verbs,
+      Windows/macOS/high-DPI/screen-reader proof,
+      native-speaker review of es/fr/de strings,
+      writer TOC manager substitution audit.
+
 ## Backup + Office + Store Leap-46 master-document/custom-shows/sparklines/notification-rules/download-history/developer-verification (2026-12-19, chief/bos-next31)
 
 - [x] Fresh audit first: 24 candidates checked

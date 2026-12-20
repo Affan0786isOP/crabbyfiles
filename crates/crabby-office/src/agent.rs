@@ -683,6 +683,50 @@ pub enum OfficeAction {
         sparklines: String,
         sparkline: String,
     },
+    ArrayFormulasList {
+        sheet: String,
+        header: String,
+        formulas: String,
+    },
+    ArrayFormulasRecord {
+        sheet: String,
+        header: String,
+        formulas: String,
+        formula: String,
+    },
+    EquationsList {
+        document: String,
+        header: String,
+        equations: String,
+    },
+    EquationsRecord {
+        document: String,
+        header: String,
+        equations: String,
+        equation: String,
+    },
+    TextBoxesList {
+        document: String,
+        header: String,
+        boxes: String,
+    },
+    TextBoxesRecord {
+        document: String,
+        header: String,
+        boxes: String,
+        box_: String,
+    },
+    SolverList {
+        sheet: String,
+        header: String,
+        models: String,
+    },
+    SolverRecord {
+        sheet: String,
+        header: String,
+        models: String,
+        model: String,
+    },
 }
 
 impl OfficeAction {
@@ -732,6 +776,10 @@ impl OfficeAction {
                 | Self::MasterDocumentRecord { .. }
                 | Self::CustomShowsRecord { .. }
                 | Self::SparklinesRecord { .. }
+                | Self::ArrayFormulasRecord { .. }
+                | Self::EquationsRecord { .. }
+                | Self::TextBoxesRecord { .. }
+                | Self::SolverRecord { .. }
         )
     }
 
@@ -830,6 +878,14 @@ impl OfficeAction {
             Self::CustomShowsRecord { .. } => "slides.custom_shows_record",
             Self::SparklinesList { .. } => "sheets.sparklines",
             Self::SparklinesRecord { .. } => "sheets.sparklines_record",
+            Self::ArrayFormulasList { .. } => "sheets.array_formulas",
+            Self::ArrayFormulasRecord { .. } => "sheets.array_formulas_record",
+            Self::EquationsList { .. } => "writer.equations",
+            Self::EquationsRecord { .. } => "writer.equations_record",
+            Self::TextBoxesList { .. } => "writer.text_boxes",
+            Self::TextBoxesRecord { .. } => "writer.text_boxes_record",
+            Self::SolverList { .. } => "sheets.solver",
+            Self::SolverRecord { .. } => "sheets.solver_record",
         }
     }
 }
@@ -2163,6 +2219,107 @@ impl OfficeAgent {
                     crate::sparklines::SparklinesBook::parse_spec(sheet, header, sparklines)?;
                 let lines = book.apply_record(sparkline)?;
                 Ok(lines.join("\n"))
+            }
+            OfficeAction::SolverList {
+                sheet,
+                header,
+                models,
+            } => {
+                bounded(sheet)?;
+                bounded(header)?;
+                bounded(models)?;
+                let book = crate::solver::SolverBook::parse_spec(sheet, header, models)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::SolverRecord {
+                sheet,
+                header,
+                models,
+                model,
+            } => {
+                bounded(sheet)?;
+                bounded(header)?;
+                bounded(models)?;
+                bounded(model)?;
+                let mut book = crate::solver::SolverBook::parse_spec(sheet, header, models)?;
+                Ok(book.apply_record(model)?.join("\n"))
+            }
+            OfficeAction::TextBoxesList {
+                document,
+                header,
+                boxes,
+            } => {
+                bounded(document)?;
+                bounded(header)?;
+                bounded(boxes)?;
+                let book = crate::text_boxes::TextBoxesBook::parse_spec(document, header, boxes)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::TextBoxesRecord {
+                document,
+                header,
+                boxes,
+                box_,
+            } => {
+                bounded(document)?;
+                bounded(header)?;
+                bounded(boxes)?;
+                bounded(box_)?;
+                let mut book =
+                    crate::text_boxes::TextBoxesBook::parse_spec(document, header, boxes)?;
+                Ok(book.apply_record(box_)?.join("\n"))
+            }
+            OfficeAction::EquationsList {
+                document,
+                header,
+                equations,
+            } => {
+                bounded(document)?;
+                bounded(header)?;
+                bounded(equations)?;
+                let book =
+                    crate::equations::EquationsBook::parse_spec(document, header, equations)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::EquationsRecord {
+                document,
+                header,
+                equations,
+                equation,
+            } => {
+                bounded(document)?;
+                bounded(header)?;
+                bounded(equations)?;
+                bounded(equation)?;
+                let mut book =
+                    crate::equations::EquationsBook::parse_spec(document, header, equations)?;
+                Ok(book.apply_record(equation)?.join("\n"))
+            }
+            OfficeAction::ArrayFormulasList {
+                sheet,
+                header,
+                formulas,
+            } => {
+                bounded(sheet)?;
+                bounded(header)?;
+                bounded(formulas)?;
+                let book =
+                    crate::array_formulas::ArrayFormulasBook::parse_spec(sheet, header, formulas)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::ArrayFormulasRecord {
+                sheet,
+                header,
+                formulas,
+                formula,
+            } => {
+                bounded(sheet)?;
+                bounded(header)?;
+                bounded(formulas)?;
+                bounded(formula)?;
+                let mut book =
+                    crate::array_formulas::ArrayFormulasBook::parse_spec(sheet, header, formulas)?;
+                Ok(book.apply_record(formula)?.join("\n"))
             }
             OfficeAction::MailMergePreview {
                 template,

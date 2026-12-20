@@ -2867,6 +2867,8 @@ impl AgentApi {
                 self.permissions.require_confirmation,
                 control_reason.clone(),
             ),
+            mk("catalog_search_plan", "Recorded catalog search queries (scope, pattern, matches, snapshot) with truncation/stale audit and search plan for a job directory; recorded only, no catalog searched or restored", self.permissions.can_read, false, read_reason.clone()),
+            mk("catalog_search_record", "Record one catalog query (name|scope|pattern|matches|snapshot|state) or state step in the job directory; duplicates refuse, nothing searched or restored", self.permissions.can_control, self.permissions.require_confirmation, control_reason.clone()),
             mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
@@ -4151,6 +4153,42 @@ impl AgentApi {
         Ok(lines)
     }
 
+    pub fn catalog_search_plan(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("catalog_search_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_catalog_search(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines(50);
+        self.log(
+            now,
+            "catalog_search_plan",
+            format!("read catalog search for job {job_id}"),
+            true,
+            "recorded only; no catalog searched",
+        );
+        Ok(lines)
+    }
+    pub fn catalog_search_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("catalog_search_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_catalog_search(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_record(entry_spec)?;
+        crate::save_catalog_search(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save catalog search: {e}"))?;
+        self.log(
+            now,
+            "catalog_search_record",
+            format!("recorded catalog search for job {job_id}"),
+            true,
+            "recorded only; nothing searched or restored",
+        );
+        Ok(lines)
+    }
     fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {
         if !self.permissions.can_control {
             self.log(

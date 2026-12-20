@@ -213,9 +213,14 @@ pub use price_history::{
     PriceHistory, PriceObservation, SaleAlert,
 };
 pub mod download_history;
+pub mod ratings_histogram;
 pub use download_history::{
     download_history_path, load_download_history, save_download_history, DownloadHistoryBook,
     DownloadRecord,
+};
+pub use ratings_histogram::{
+    load_ratings_histogram, ratings_histogram_path, save_ratings_histogram, RatingsHistogram,
+    RatingsHistogramBook,
 };
 pub mod developer_verification;
 pub use developer_verification::{

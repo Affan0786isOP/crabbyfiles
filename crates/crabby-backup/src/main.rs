@@ -642,6 +642,8 @@ struct App {
     /// dialog: two-step rule record; demo refuses.
     notification_rules_pending: bool,
     notification_rules_note: String,
+    catalog_search_pending: bool,
+    catalog_search_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -789,6 +791,8 @@ impl App {
             restore_compare_note: String::new(),
             notification_rules_pending: false,
             notification_rules_note: String::new(),
+            catalog_search_pending: false,
+            catalog_search_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1963,6 +1967,11 @@ impl App {
                 HitMeta::button(tr(&self.locale, "health.notification_rules_record", &[])),
             );
             self.hits.push_semantic(
+                health_catalog_search_rect(d),
+                "health-catalog-search-record",
+                HitMeta::button(tr(&self.locale, "health.catalog_search_record", &[])),
+            );
+            self.hits.push_semantic(
                 health_close_rect(d),
                 "health-close",
                 HitMeta::button(tr(&self.locale, "a11y.close_health", &[])).shortcut("Esc"),
@@ -2380,6 +2389,7 @@ impl App {
                 self.job_health_pending = false;
                 self.restore_compare_pending = false;
                 self.notification_rules_pending = false;
+                self.catalog_search_pending = false;
                 self.pending_focus = Some("health-open".into());
             }
             "health-target-check" => self.target_check_action(),
@@ -2395,6 +2405,7 @@ impl App {
             "health-job-health-record" => self.job_health_record_action(),
             "health-restore-compare-record" => self.restore_compare_record_action(),
             "health-notification-rules-record" => self.notification_rules_record_action(),
+            "health-catalog-search-record" => self.catalog_search_record_action(),
             "bundle-open" => self.open_bundle(),
             "bundle-close" => {
                 self.bundle_dialog = false;
@@ -5383,6 +5394,72 @@ impl App {
         }
     }
 
+    fn catalog_search_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.catalog_search_title", &[])];
+        if !self.real {
+            let book = CatalogSearchBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.catalog_search_demo", &[]),
+                book.summary()
+            ));
+            if let Some(f) = book
+                .findings()
+                .into_iter()
+                .find(|l| l.starts_with("truncated:"))
+            {
+                lines.push(f);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_catalog_search(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!("No catalog queries recorded for job {} yet; recording stores query labels only and searches nothing.", job.id)),
+                Err(e) => lines.push(format!("Catalog-search file refused ({e}); not overwriting it.")),
+            }
+        }
+        if !self.catalog_search_note.is_empty() {
+            lines.push(self.catalog_search_note.clone());
+        }
+        lines
+    }
+    fn catalog_search_record_action(&mut self) {
+        if !self.real {
+            self.catalog_search_note = "Demo catalog-search preview (in-memory only): recording is disabled and nothing persists or is searched.".into();
+            self.status = self.catalog_search_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_catalog_search(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.catalog_search_note =
+                    format!("Catalog-search file refused ({e}); not overwriting it.");
+                self.status = self.catalog_search_note.clone();
+                return;
+            }
+        };
+        if !self.catalog_search_pending {
+            self.catalog_search_pending = true;
+            self.catalog_search_note = format!("Review: record the invoices catalog query for job {:?} (recorded only). Then confirm.", job.name);
+            self.status = self.catalog_search_note.clone();
+            return;
+        }
+        self.catalog_search_pending = false;
+        match book
+            .apply_record("Invoices|files|invoice-2026|42|latest|saved")
+            .and_then(|lines| save_catalog_search(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.catalog_search_note = lines.first().cloned().unwrap_or_default();
+                self.status = self.catalog_search_note.clone();
+            }
+            Err(e) => {
+                self.catalog_search_note = format!("Catalog search refused: {e}");
+                self.status = self.catalog_search_note.clone();
+            }
+        }
+    }
     fn orch_run_action(&mut self) {
         if !self.real {
             self.orch_note =
@@ -5800,6 +5877,7 @@ impl App {
             lines.extend(self.job_health_lines());
             lines.extend(self.restore_compare_lines());
             lines.extend(self.notification_rules_lines());
+            lines.extend(self.catalog_search_lines());
             return lines;
         }
         let mut lines = vec![tr(
@@ -5892,6 +5970,7 @@ impl App {
         lines.extend(self.job_health_lines());
         lines.extend(self.restore_compare_lines());
         lines.extend(self.notification_rules_lines());
+        lines.extend(self.catalog_search_lines());
         lines
     }
 
@@ -6179,6 +6258,9 @@ fn health_notification_rules_rect(d: Rect) -> Rect {
     // Leap-46 fills the free fourth-row slot beside
     // restore-compare; Close stays at the right edge.
     Rect::new(d.x() + 196.0, d.bottom() - 56.0, 160.0, 36.0)
+}
+fn health_catalog_search_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 368.0, d.bottom() - 56.0, 160.0, 36.0)
 }
 fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.timeline_lines().len().min(12);
@@ -8479,6 +8561,18 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app,
         text,
         p,
+        health_catalog_search_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.catalog_search_record", &[]),
+            13.5,
+            health_catalog_search_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
         health_close_rect(d),
         &tr(&app.locale, "action.close", &[]),
         false,
@@ -8930,6 +9024,7 @@ enum RenderState {
     JobHealth,
     RestoreCompare,
     NotificationRules,
+    CatalogSearch,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -8969,6 +9064,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "job-health" => Some(RenderState::JobHealth),
         "restore-compare" => Some(RenderState::RestoreCompare),
         "notification-rules" => Some(RenderState::NotificationRules),
+        "catalog-search" => Some(RenderState::CatalogSearch),
         _ => None,
     }
 }
@@ -9231,7 +9327,8 @@ fn apply_render_state(app: &mut App, state: RenderState) {
         | RenderState::JobPriority
         | RenderState::JobHealth
         | RenderState::RestoreCompare
-        | RenderState::NotificationRules => {
+        | RenderState::NotificationRules
+        | RenderState::CatalogSearch => {
             // Health dialog: demo fixture alternate-location
             // + dependency sections (labelled) or the
             // recorded books.
@@ -9255,6 +9352,7 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                     | RenderState::JobHealth
                     | RenderState::RestoreCompare
                     | RenderState::NotificationRules
+                    | RenderState::CatalogSearch
             ) {
                 // Leap-40 sections sit below the fold;
                 // scroll to them (clamped in draw).
@@ -11179,6 +11277,40 @@ fn main() {
         return;
     }
 
+    if let Some(dir) = &args.catalog_search {
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_catalog_search(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.catalog_add {
+            match book.apply_record(spec) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_catalog_search(dir, &book) {
+                Ok(path) => println!("recorded catalog search at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
     if let Some(dir) = &args.backup_set {
         // Leap-38: recorded backup sets list / add /
         // portable JSON export / strict import with a
@@ -12984,6 +13116,28 @@ mod gui_wiring_tests {
         );
     }
 
+    #[test]
+    fn leap47_catalog_search_section_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Catalog search")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("truncated:")), "{lines:?}");
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-catalog-search-record"), "{ids:?}");
+        app.activate("health-catalog-search-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert_eq!(
+            parse_render_state("catalog-search"),
+            Some(RenderState::CatalogSearch)
+        );
+    }
     #[test]
     fn leap45_restore_compare_section_demo_refuses() {
         let mut app = App::with_jobs_path(ThemeKind::Glass, None);

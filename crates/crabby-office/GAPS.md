@@ -912,3 +912,5 @@ absent) with GUI panels, CLI, agent verbs and 0600
 sidecars. Real OOXML/ODF interop remains open: no
 subdocument is read/merged/expanded, nothing is
 played, and no cell is read or sparkline drawn.
+
+Leap-47 closed: sheets solver, writer text boxes, equations and sheets array formulas as recorded editor models (GUI panels, CLI, agent verbs, 0600 sidecars). Real interop remains open: nothing is solved, placed, typeset or evaluated.

@@ -464,3 +464,5 @@ agent verbs, 0600 sidecar). Channels are labels
 only; daemon dispatch/enforcement and real
 desktop/email/webhook delivery remain open and
 nothing is sent.
+
+Leap-47 closed: catalog search as a recorded per-job query model (health-dialog section, CLI, agent verbs, 0600 sidecar). No catalog is searched and nothing is restored; deriving match counts from real manifests remains open.

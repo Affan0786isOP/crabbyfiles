@@ -7,6 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-47 (2026-12-19)
+- Substitution audit of Leap-46 partial-base rows: sheets
+  solver, writer text boxes, equations, array formulas,
+  backup catalog search and store ratings histogram had
+  bases but no manager layer; all six built as recorded
+  models (GUI + CLI + agent verbs + en/es/fr/de i18n +
+  tests + Light/Dark/Glass screenshots, strict atomic
+  0600 sidecars, bounds/duplicates refuse, demo refuses).
+  Writer TOC manager remains the one partial-base row.
+- Office: `office.sheets_solver{,_record}`,
+  `office.writer_text_boxes{,_record}`,
+  `office.writer_equations{,_record}`,
+  `office.sheets_array_formulas{,_record}` with
+  feasibility/overflow/numbering/spill audits and plans.
+  No cell/document is read and nothing is solved,
+  placed, typeset or evaluated.
+- Backup: `backup.catalog_search_plan` +
+  `backup.catalog_search_record` with stale/truncated/
+  wildcard audit; no catalog is searched or restored.
+- Store: `store.ratings_histogram_list` +
+  `store.ratings_histogram_record` with average,
+  low-sample and skew audit; no rating is fetched.
+- Agent catalog +12 verbs, pin 922 -> 934.
+
 ### Backup + Office + Store Leap-46 (2026-12-19)
 - Fresh substitution audit first (candidate table in
   `docs/CORE_SUITE_GAPS.md`): of 24 audited candidates,

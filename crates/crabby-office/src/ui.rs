@@ -10,6 +10,7 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
+use crate::array_formulas::ArrayFormulasBook;
 use crate::autocorrect::{AutocorrectBook, AutocorrectEntry};
 use crate::bibliography::Bibliography;
 use crate::cf_manager::CfManagerBook;
@@ -21,6 +22,7 @@ use crate::data_connections::DataConnectionsBook;
 use crate::defined_names::DefinedNamesBook;
 use crate::doc_properties::DocPropertiesBook;
 use crate::dv_manager::DvManagerBook;
+use crate::equations::EquationsBook;
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::external_links::ExternalLinks;
 use crate::figures_index::FiguresIndex;
@@ -45,8 +47,10 @@ use crate::slide_animation::SlideAnimationBook;
 use crate::slide_master::SlideMasterBook;
 use crate::slide_transitions::SlideTransitionsBook;
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
+use crate::solver::SolverBook;
 use crate::sparklines::SparklinesBook;
 use crate::subtotals::SubtotalsBook;
+use crate::text_boxes::TextBoxesBook;
 use crate::theme_variants::ThemeVariantsBook;
 use crate::tracked_changes::TrackedChanges;
 use crate::what_if::WhatIfModel;
@@ -321,6 +325,14 @@ pub struct OfficeApp {
     /// Leap-46 sparklines panel: recorded model + two-step record.
     pub sparklines_panel: Option<SparklinesBook>,
     pub sparklines_pending_record: bool,
+    pub array_formulas_panel: Option<ArrayFormulasBook>,
+    pub array_formulas_pending_record: bool,
+    pub equations_panel: Option<EquationsBook>,
+    pub equations_pending_record: bool,
+    pub text_boxes_panel: Option<TextBoxesBook>,
+    pub text_boxes_pending_record: bool,
+    pub solver_panel: Option<SolverBook>,
+    pub solver_pending_record: bool,
 }
 
 /// State behind the mail-merge modal.
@@ -469,6 +481,14 @@ impl OfficeApp {
             custom_shows_pending_record: false,
             sparklines_panel: None,
             sparklines_pending_record: false,
+            array_formulas_panel: None,
+            array_formulas_pending_record: false,
+            equations_panel: None,
+            equations_pending_record: false,
+            text_boxes_panel: None,
+            text_boxes_pending_record: false,
+            solver_panel: None,
+            solver_pending_record: false,
         }
     }
 
@@ -926,6 +946,14 @@ impl OfficeApp {
             self.master_document_pending_record = false;
         } else if self.custom_shows_panel.take().is_some() {
             self.custom_shows_pending_record = false;
+        } else if self.solver_panel.take().is_some() {
+            self.solver_pending_record = false;
+        } else if self.text_boxes_panel.take().is_some() {
+            self.text_boxes_pending_record = false;
+        } else if self.equations_panel.take().is_some() {
+            self.equations_pending_record = false;
+        } else if self.array_formulas_panel.take().is_some() {
+            self.array_formulas_pending_record = false;
         } else if self.sparklines_panel.take().is_some() {
             self.sparklines_pending_record = false;
         } else if self.doc_properties_panel.take().is_some() {
@@ -3282,6 +3310,154 @@ impl OfficeApp {
         }
     }
 
+    pub fn begin_solver(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("solver.none").into();
+            return;
+        }
+        self.solver_panel = Some(SolverBook::demo());
+        self.solver_pending_record = false;
+        self.status = format!(
+            "{} (demo solver; CLI/agent for real data) (Esc closes).",
+            self.locale.t("solver.title")
+        );
+    }
+    pub fn solver_lines(&self) -> Vec<String> {
+        match &self.solver_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+    pub fn apply_solver_record(&mut self) {
+        if self.demo {
+            self.status = "Demo solver preview (in-memory only): recording is disabled and nothing persists or is executed".into();
+            return;
+        }
+        let Some(book) = &mut self.solver_panel else {
+            return;
+        };
+        if !self.solver_pending_record {
+            self.solver_pending_record = true;
+            self.status = format!("Review: record in {}. Then confirm.", book.summary());
+            return;
+        }
+        self.solver_pending_record = false;
+        match book.apply_record("Profit2|max|0|Units|0|100|simplex|ready") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Solver refused: {e}"),
+        }
+    }
+    pub fn begin_text_boxes(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("text_boxes.none").into();
+            return;
+        }
+        self.text_boxes_panel = Some(TextBoxesBook::demo());
+        self.text_boxes_pending_record = false;
+        self.status = format!(
+            "{} (demo text-boxes; CLI/agent for real data) (Esc closes).",
+            self.locale.t("text_boxes.title")
+        );
+    }
+    pub fn text_boxes_lines(&self) -> Vec<String> {
+        match &self.text_boxes_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+    pub fn apply_text_boxes_record(&mut self) {
+        if self.demo {
+            self.status = "Demo text-boxes preview (in-memory only): recording is disabled and nothing persists or is executed".into();
+            return;
+        }
+        let Some(book) = &mut self.text_boxes_panel else {
+            return;
+        };
+        if !self.text_boxes_pending_record {
+            self.text_boxes_pending_record = true;
+            self.status = format!("Review: record in {}. Then confirm.", book.summary());
+            return;
+        }
+        self.text_boxes_pending_record = false;
+        match book.apply_record("Caption|2|figure|240|60|square|placed") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Text boxes refused: {e}"),
+        }
+    }
+    pub fn begin_equations(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("equations.none").into();
+            return;
+        }
+        self.equations_panel = Some(EquationsBook::demo());
+        self.equations_pending_record = false;
+        self.status = format!(
+            "{} (demo equations; CLI/agent for real data) (Esc closes).",
+            self.locale.t("equations.title")
+        );
+    }
+    pub fn equations_lines(&self) -> Vec<String> {
+        match &self.equations_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+    pub fn apply_equations_record(&mut self) {
+        if self.demo {
+            self.status = "Demo equations preview (in-memory only): recording is disabled and nothing persists or is executed".into();
+            return;
+        }
+        let Some(book) = &mut self.equations_panel else {
+            return;
+        };
+        if !self.equations_pending_record {
+            self.equations_pending_record = true;
+            self.status = format!("Review: record in {}. Then confirm.", book.summary());
+            return;
+        }
+        self.equations_pending_record = false;
+        match book.apply_record("Limit|display|lim_{x}|yes|center|ready") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Equations refused: {e}"),
+        }
+    }
+    pub fn begin_array_formulas(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("array_formulas.none").into();
+            return;
+        }
+        self.array_formulas_panel = Some(ArrayFormulasBook::demo());
+        self.array_formulas_pending_record = false;
+        self.status = format!(
+            "{} (demo array-formulas; CLI/agent for real data) (Esc closes).",
+            self.locale.t("array_formulas.title")
+        );
+    }
+    pub fn array_formulas_lines(&self) -> Vec<String> {
+        match &self.array_formulas_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+    pub fn apply_array_formulas_record(&mut self) {
+        if self.demo {
+            self.status = "Demo array-formulas preview (in-memory only): recording is disabled and nothing persists or is executed".into();
+            return;
+        }
+        let Some(book) = &mut self.array_formulas_panel else {
+            return;
+        };
+        if !self.array_formulas_pending_record {
+            self.array_formulas_pending_record = true;
+            self.status = format!("Review: record in {}. Then confirm.", book.summary());
+            return;
+        }
+        self.array_formulas_pending_record = false;
+        match book.apply_record("H2|=SORT(A1:A9)|9|1|yes|active") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Array formulas refused: {e}"),
+        }
+    }
     /// Leap-44 writer_sections panel over the shared model.
     pub fn begin_writer_sections(&mut self) {
         if self.mode != AppMode::Writer {
@@ -4375,6 +4551,24 @@ impl OfficeApp {
         {
             return;
         }
+        if self.solver_panel.is_some() && !matches!(id, "act:solver-close" | "act:solver-record") {
+            return;
+        }
+        if self.text_boxes_panel.is_some()
+            && !matches!(id, "act:text-boxes-close" | "act:text-boxes-record")
+        {
+            return;
+        }
+        if self.equations_panel.is_some()
+            && !matches!(id, "act:equations-close" | "act:equations-record")
+        {
+            return;
+        }
+        if self.array_formulas_panel.is_some()
+            && !matches!(id, "act:array-formulas-close" | "act:array-formulas-record")
+        {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -4980,6 +5174,18 @@ impl OfficeApp {
             (AppMode::Sheets, "sparklines") => self.begin_sparklines(),
             (_, "sparklines-close") => self.escape(),
             (_, "sparklines-record") => self.apply_sparklines_record(),
+            (AppMode::Sheets, "solver") => self.begin_solver(),
+            (_, "solver-close") => self.escape(),
+            (_, "solver-record") => self.apply_solver_record(),
+            (AppMode::Writer, "text-boxes") => self.begin_text_boxes(),
+            (_, "text-boxes-close") => self.escape(),
+            (_, "text-boxes-record") => self.apply_text_boxes_record(),
+            (AppMode::Writer, "equations") => self.begin_equations(),
+            (_, "equations-close") => self.escape(),
+            (_, "equations-record") => self.apply_equations_record(),
+            (AppMode::Sheets, "array-formulas") => self.begin_array_formulas(),
+            (_, "array-formulas-close") => self.escape(),
+            (_, "array-formulas-record") => self.apply_array_formulas_record(),
             (AppMode::Sheets, "what-if") => self.begin_what_if(),
             (_, "whatif-close") => self.escape(),
             (_, "whatif-cycle") => self.cycle_what_if(),
@@ -5227,6 +5433,10 @@ impl OfficeApp {
             || self.master_document_panel.is_some()
             || self.custom_shows_panel.is_some()
             || self.sparklines_panel.is_some()
+            || self.array_formulas_panel.is_some()
+            || self.equations_panel.is_some()
+            || self.text_boxes_panel.is_some()
+            || self.solver_panel.is_some()
         {
             return;
         }
@@ -5347,6 +5557,10 @@ impl OfficeApp {
             || self.master_document_panel.is_some()
             || self.custom_shows_panel.is_some()
             || self.sparklines_panel.is_some()
+            || self.array_formulas_panel.is_some()
+            || self.equations_panel.is_some()
+            || self.text_boxes_panel.is_some()
+            || self.solver_panel.is_some()
         {
             return;
         }
@@ -5797,6 +6011,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:footnote-manager", "Notes", "contents"),
                     b("act:doc-properties", "Props", "contents"),
                     b("act:master-document", "Master doc", "contents"),
+                    b("act:text-boxes", "Text boxes", "contents"),
+                    b("act:equations", "Equations", "sum"),
                 ],
             },
             RibbonGroup {
@@ -5885,6 +6101,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:dv-manager", "DV mgr", "validate"),
                     b("act:data-connections", "Data conn", "merge"),
                     b("act:sparklines", "Sparklines", "chart"),
+                    b("act:solver", "Solver", "chart"),
+                    b("act:array-formulas", "Array fx", "sum"),
                 ],
             },
             RibbonGroup {
@@ -11326,6 +11544,134 @@ fn draw_sparklines_overlay(
     );
 }
 
+fn draw_solver_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.solver_panel.is_none() {
+        return;
+    }
+    let lines = app.solver_lines();
+    let record = app.locale.t("solver.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "solver.title",
+        "solver.note",
+        &lines,
+        "solver-summary",
+        &[
+            ("act:solver-record", &record),
+            ("act:solver-close", "Close"),
+        ],
+    );
+}
+fn draw_text_boxes_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.text_boxes_panel.is_none() {
+        return;
+    }
+    let lines = app.text_boxes_lines();
+    let record = app.locale.t("text_boxes.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "text_boxes.title",
+        "text_boxes.note",
+        &lines,
+        "text-boxes-summary",
+        &[
+            ("act:text-boxes-record", &record),
+            ("act:text-boxes-close", "Close"),
+        ],
+    );
+}
+fn draw_equations_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.equations_panel.is_none() {
+        return;
+    }
+    let lines = app.equations_lines();
+    let record = app.locale.t("equations.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "equations.title",
+        "equations.note",
+        &lines,
+        "equations-summary",
+        &[
+            ("act:equations-record", &record),
+            ("act:equations-close", "Close"),
+        ],
+    );
+}
+fn draw_array_formulas_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.array_formulas_panel.is_none() {
+        return;
+    }
+    let lines = app.array_formulas_lines();
+    let record = app.locale.t("array_formulas.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "array_formulas.title",
+        "array_formulas.note",
+        &lines,
+        "array-formulas-summary",
+        &[
+            ("act:array-formulas-record", &record),
+            ("act:array-formulas-close", "Close"),
+        ],
+    );
+}
 fn draw_writer_sections_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -11652,6 +11998,10 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_master_document_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_custom_shows_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_sparklines_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_array_formulas_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_equations_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_text_boxes_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_solver_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -12068,6 +12418,65 @@ mod tests {
         assert_eq!(sheets.sparklines_panel.as_ref().unwrap().entries.len(), 4);
     }
 
+    #[test]
+    fn leap47_solver_textbox_equation_array_panels_demo_refuse_real_apply() {
+        for (mode, action, needle) in [
+            (AppMode::Sheets, "act:solver", "unreachable: solver Revenue"),
+            (
+                AppMode::Writer,
+                "act:text-boxes",
+                "too-wide: text box Sidebar",
+            ),
+            (
+                AppMode::Writer,
+                "act:equations",
+                "broken: equation Integral",
+            ),
+            (
+                AppMode::Sheets,
+                "act:array-formulas",
+                "blocked: array formula F2",
+            ),
+        ] {
+            let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+            app.activate(action);
+            let lines = match action {
+                "act:solver" => app.solver_lines(),
+                "act:text-boxes" => app.text_boxes_lines(),
+                "act:equations" => app.equations_lines(),
+                _ => app.array_formulas_lines(),
+            };
+            assert!(lines.join("\n").contains(needle), "{action}: {lines:?}");
+            app.activate(&format!("{action}-record"));
+            assert!(
+                app.status.contains("in-memory only"),
+                "{action}: {}",
+                app.status
+            );
+            app.activate(&format!("{action}-close"));
+        }
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        sheets.begin_solver();
+        sheets.apply_solver_record();
+        sheets.apply_solver_record();
+        assert_eq!(sheets.solver_panel.as_ref().unwrap().entries.len(), 4);
+        sheets.begin_array_formulas();
+        sheets.apply_array_formulas_record();
+        sheets.apply_array_formulas_record();
+        assert_eq!(
+            sheets.array_formulas_panel.as_ref().unwrap().entries.len(),
+            4
+        );
+        let mut writer = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        writer.begin_text_boxes();
+        writer.apply_text_boxes_record();
+        writer.apply_text_boxes_record();
+        assert_eq!(writer.text_boxes_panel.as_ref().unwrap().entries.len(), 4);
+        writer.begin_equations();
+        writer.apply_equations_record();
+        writer.apply_equations_record();
+        assert_eq!(writer.equations_panel.as_ref().unwrap().entries.len(), 4);
+    }
     #[test]
     fn leap46_ribbon_hits_do_not_overlap_at_1280_and_760() {
         for (mode, tab, want) in [

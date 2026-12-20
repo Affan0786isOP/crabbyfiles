@@ -8,6 +8,28 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-47, chief/bos-next32)
+
+Substitution audit of the seven Leap-46 partial-base
+rows against bfdf9949: six had a real base but a
+genuinely missing manager layer and were built as
+that layer only (sheets solver over regress/what-if,
+writer text boxes over slides shapes/import, equations
+over chart labels, array formulas over import/spill,
+backup catalog search over snapshot compare/timeline,
+store ratings histogram over reviews aggregate).
+Writer TOC manager remains partial-base (contents
+actions + export TOC, no recorded manager) and is the
+sole remaining unaudited-depth row. Built six whole
+recorded-model surfaces: Office solver, text boxes,
+equations, array formulas; Backup catalog search;
+Store ratings histogram. Each: shared model + GUI +
+CLI + agent verbs (+12, catalog pin 934) + en/es/fr/de
+i18n + tests + Light/Dark/Glass screenshots. Strict
+atomic 0600 sidecars, bounds/duplicates refuse never
+clamp, secret-shaped refused, demo refuses and
+persists nothing, recorded-model-only labelling.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-46, chief/bos-next31)
 
 Fresh audit of 24 candidates against base 52be348a

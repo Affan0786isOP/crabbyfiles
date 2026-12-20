@@ -1680,6 +1680,46 @@ impl AgentApi {
         Ok(lines)
     }
 
+    pub fn ratings_histogram_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("ratings_histogram_list", now)?;
+        let book = crate::ratings_histogram::load_ratings_histogram(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "ratings_histogram_list",
+            book.summary(),
+            true,
+            "read-only; recorded model only",
+        );
+        Ok(book.lines(50))
+    }
+    pub fn ratings_histogram_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("ratings_histogram_record", confirmed, now)?;
+        let (home, _) = self.library_state("ratings_histogram_record", now)?;
+        let mut book = crate::ratings_histogram::load_ratings_histogram(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::ratings_histogram::save_ratings_histogram(&home, &book)
+            .map_err(|e| format!("could not save ratings_histogram book: {e}"))?;
+        self.log(
+            now,
+            "ratings_histogram_record",
+            book.summary(),
+            true,
+            "recorded model only",
+        );
+        Ok(lines)
+    }
     /// developer_verification (Leap-46). Read-only.
     pub fn developer_verification_list(&mut self, now: i64) -> Result<Vec<String>, String> {
         if !self.permissions.can_read {
@@ -3703,6 +3743,8 @@ impl AgentApi {
                 self.permissions.require_confirmation,
                 disk_reason.clone(),
             ),
+            mk("ratings_histogram_list", "Recorded ratings histograms (one-to-five star buckets, average) with low-sample/skew audit and display plan; local model only, no rating fetched (needs store home)", self.permissions.can_read && self.store_home.is_some(), false, if self.store_home.is_none() { "refused: no store home configured by host".into() } else { read_reason.clone() }),
+            mk("ratings_histogram_record", "Record one histogram (app|one|two|three|four|five|state) or state step locally; duplicates refuse, nothing fetched (needs store home)", self.permissions.can_control && self.store_home.is_some(), self.permissions.require_confirmation, disk_reason.clone()),
             mk(
                 "developer_verification_list",
                 "Recorded developer verification checklist with evidence labels, states, expiry and reviewer roles plus expiry audit and submit plan; local model only, nothing submitted (needs store home)",

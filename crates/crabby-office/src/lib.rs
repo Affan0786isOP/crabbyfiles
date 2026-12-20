@@ -37,6 +37,7 @@
 //! Honest limits live in `GAPS.md` in this crate.
 
 pub mod agent;
+pub mod array_formulas;
 pub mod autocorrect;
 pub mod bibliography;
 pub mod cf_manager;
@@ -49,6 +50,7 @@ pub mod data_connections;
 pub mod defined_names;
 pub mod doc_properties;
 pub mod dv_manager;
+pub mod equations;
 pub mod export;
 pub mod external_links;
 pub mod figures_index;
@@ -73,9 +75,11 @@ pub mod slide_animation;
 pub mod slide_master;
 pub mod slide_transitions;
 pub mod slides;
+pub mod solver;
 pub mod sparklines;
 pub mod spill;
 pub mod subtotals;
+pub mod text_boxes;
 pub mod theme_variants;
 pub mod tracked_changes;
 pub mod ui;

@@ -397,6 +397,11 @@ struct App {
     download_history_blocked: Option<String>,
     download_history_demo: bool,
     download_history_plan_armed: bool,
+    ratings_histogram_dialog: bool,
+    ratings_histogram_book: RatingsHistogramBook,
+    ratings_histogram_blocked: Option<String>,
+    ratings_histogram_demo: bool,
+    ratings_histogram_plan_armed: bool,
     /// Leap-46 developer_verification dialog: recorded local model only.
     developer_verification_dialog: bool,
     developer_verification_book: DeveloperVerificationBook,
@@ -735,6 +740,11 @@ impl App {
             Ok(b) => (b.unwrap_or_default(), None),
             Err(e) => (DownloadHistoryBook::default(), Some(e)),
         };
+        let (ratings_histogram_book, ratings_histogram_blocked) =
+            match load_ratings_histogram(&home) {
+                Ok(b) => (b.unwrap_or_default(), None),
+                Err(e) => (RatingsHistogramBook::default(), Some(e)),
+            };
         let (developer_verification_book, developer_verification_blocked) =
             match load_developer_verification(&home) {
                 Ok(b) => (b.unwrap_or_default(), None),
@@ -912,6 +922,11 @@ impl App {
             download_history_blocked,
             download_history_demo: false,
             download_history_plan_armed: false,
+            ratings_histogram_dialog: false,
+            ratings_histogram_book,
+            ratings_histogram_blocked,
+            ratings_histogram_demo: false,
+            ratings_histogram_plan_armed: false,
             developer_verification_dialog: false,
             developer_verification_book,
             developer_verification_blocked,
@@ -2221,6 +2236,44 @@ impl App {
             );
             return;
         }
+        if self.ratings_histogram_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "ratings-hist-dialog",
+                HitMeta::button(self.t("ratings_hist_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "ratings-hist-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("ratings_hist_title"),
+                    self.ratings_histogram_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "ratings-hist-record",
+                HitMeta::button(self.t("ratings_hist_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "ratings-hist-plan",
+                HitMeta::button(self.t("ratings_hist_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "ratings-hist-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.developer_verification_dialog {
             let d = lines_dialog_rect(w, h);
             self.hits.push_semantic(
@@ -2838,6 +2891,13 @@ impl App {
                             HitMeta::button(self.t("dl_hist_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_ratings_histogram {
+                        self.hits.push_semantic(
+                            btn,
+                            "ratings-hist-open",
+                            HitMeta::button(self.t("ratings_hist_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_developer_verification {
                         self.hits.push_semantic(
                             btn,
@@ -3352,6 +3412,14 @@ impl App {
             }
             "dl-hist-record" => self.download_history_record_gui(),
             "dl-hist-plan" => self.download_history_plan_gui(),
+            "ratings-hist-open" => self.open_ratings_histogram_dialog(),
+            "ratings-hist-close" => {
+                self.ratings_histogram_dialog = false;
+                self.ratings_histogram_plan_armed = false;
+                self.pending_focus = Some("ratings-hist-open".into());
+            }
+            "ratings-hist-record" => self.ratings_histogram_record_gui(),
+            "ratings-hist-plan" => self.ratings_histogram_plan_gui(),
             "dev-verif-open" => self.open_developer_verification_dialog(),
             "dev-verif-close" => {
                 self.developer_verification_dialog = false;
@@ -3501,6 +3569,8 @@ impl App {
                     self.activate("upd-sched-close");
                 } else if self.download_history_dialog {
                     self.activate("dl-hist-close");
+                } else if self.ratings_histogram_dialog {
+                    self.activate("ratings-hist-close");
                 } else if self.developer_verification_dialog {
                     self.activate("dev-verif-close");
                 } else if self.family_approvals_dialog {
@@ -6593,6 +6663,71 @@ impl App {
         self.status = "Demo download-history preview (in-memory only): recording is disabled and nothing persists, is downloaded or deleted".into();
     }
 
+    fn open_ratings_histogram_dialog(&mut self) {
+        self.ratings_histogram_dialog = true;
+        self.ratings_histogram_plan_armed = false;
+        self.status = self.t("ratings_hist_status").to_string();
+        self.pending_focus = Some("ratings-hist-record".into());
+    }
+    fn ratings_histogram_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("ratings_hist_note").to_string()];
+        if let Some(blocked) = &self.ratings_histogram_blocked {
+            lines.push(format!(
+                "Ratings histogram file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.ratings_histogram_book.lines(8));
+        lines
+    }
+    fn ratings_histogram_record_gui(&mut self) {
+        if self.ratings_histogram_demo {
+            self.status = "Demo ratings-histogram preview (in-memory only): recording is disabled and nothing persists or is fetched".into();
+            return;
+        }
+        if let Some(blocked) = &self.ratings_histogram_blocked {
+            self.status =
+                format!("Ratings histogram file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("{}|1|2|5|20|60|current", self.selected);
+        let result = self
+            .ratings_histogram_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_ratings_histogram(&self.home, &self.ratings_histogram_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Ratings histogram refused: {e}"),
+        }
+    }
+    fn ratings_histogram_plan_gui(&mut self) {
+        if self.ratings_histogram_demo {
+            self.status = "Demo ratings-histogram preview (in-memory only): recording is disabled and nothing persists or is fetched".into();
+            return;
+        }
+        if !self.ratings_histogram_plan_armed {
+            self.ratings_histogram_plan_armed = true;
+            self.status = "Review the recorded ratings histogram, then confirm to show the histogram audit. Local model only; no rating is fetched.".into();
+            return;
+        }
+        self.ratings_histogram_plan_armed = false;
+        self.status = self
+            .ratings_histogram_book
+            .findings()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.ratings_histogram_book.summary());
+    }
+    fn seed_ratings_histogram_demo(&mut self) {
+        self.persisted = false;
+        self.ratings_histogram_demo = true;
+        self.ratings_histogram_book = RatingsHistogramBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_ratings_histogram_dialog();
+        self.status = "Demo ratings-histogram preview (in-memory only): recording is disabled and nothing persists or is fetched".into();
+    }
     fn open_developer_verification_dialog(&mut self) {
         self.developer_verification_dialog = true;
         self.developer_verification_plan_armed = false;
@@ -8761,6 +8896,7 @@ struct Layout {
     detail_update_scheduling: Option<Rect>,
     detail_download_history: Option<Rect>,
     detail_developer_verification: Option<Rect>,
+    detail_ratings_histogram: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -8834,6 +8970,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_update_scheduling = None;
     let mut detail_download_history = None;
     let mut detail_developer_verification = None;
+    let mut detail_ratings_histogram = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -8889,6 +9026,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         // an eighth row; the About body shifts down 46px.
         detail_download_history = Some(Rect::new(cx + 632.0, top_h() + 434.0, 160.0, 38.0));
         detail_developer_verification = Some(Rect::new(cx + 128.0, top_h() + 480.0, 160.0, 38.0));
+        detail_ratings_histogram = Some(Rect::new(cx + 296.0, top_h() + 480.0, 160.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -8988,6 +9126,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_update_scheduling,
         detail_download_history,
         detail_developer_verification,
+        detail_ratings_histogram,
         check_updates,
         updates_btn,
         channel_btn,
@@ -9339,6 +9478,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.download_history_dialog {
         draw_download_history_dialog(app, text, &mut p, w, h);
+    }
+    if app.ratings_histogram_dialog {
+        draw_ratings_histogram_dialog(app, text, &mut p, w, h);
     }
     if app.developer_verification_dialog {
         draw_developer_verification_dialog(app, text, &mut p, w, h);
@@ -10159,6 +10301,23 @@ fn draw_download_history_dialog(app: &App, text: &Text, p: &mut Painter, w: f32,
     );
 }
 
+fn draw_ratings_histogram_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "ratings_hist_title",
+        "ratings_hist_note",
+        &app.ratings_histogram_lines(),
+        [
+            (app.t("ratings_hist_record"), false),
+            (app.t("ratings_hist_plan"), app.ratings_histogram_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
 fn draw_developer_verification_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     draw_lines_dialog(
         app,
@@ -11246,6 +11405,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_download_history {
         draw_button(p, text, app, btn, app.t("dl_hist_open"), false);
     }
+    if let Some(btn) = lay.detail_ratings_histogram {
+        draw_button(p, text, app, btn, app.t("ratings_hist_open"), false);
+    }
     if let Some(btn) = lay.detail_developer_verification {
         draw_button(p, text, app, btn, app.t("dev_verif_open"), false);
     }
@@ -11473,7 +11635,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants|responses|facets|bundle-depth|region-pricing|subscriptions|update-scheduling|family-approvals|download-history|developer-verification]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants|responses|facets|bundle-depth|region-pricing|subscriptions|update-scheduling|family-approvals|download-history|developer-verification|ratings-histogram]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -11767,6 +11929,11 @@ Usage:
                (Leap-46 recorded developer verification;
                spec check|evidence-label|state|expiry-day|reviewer-role
                or step; local model only)
+  crabby-store --ratings-histogram [--home <dir>]
+               [--ratings-hist-record <spec>]
+               (Leap-47 recorded ratings histogram;
+               spec app|one|two|three|four|five|state
+               or state: step; local model only)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -14056,6 +14223,26 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--ratings-histogram") || has("--ratings-hist-record") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_ratings_histogram(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--ratings-hist-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_ratings_histogram(&home, &book)?;
+                println!(
+                    "recorded ratings_histogram at {}",
+                    ratings_histogram_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -14685,6 +14872,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--dl-hist-record",
         "--developer-verification",
         "--dev-verif-record",
+        "--ratings-histogram",
+        "--ratings-hist-record",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -14788,6 +14977,7 @@ fn main() {
                     Some("update-scheduling") => View::Detail,
                     Some("download-history") => View::Detail,
                     Some("developer-verification") => View::Detail,
+                    Some("ratings-histogram") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -15061,6 +15251,9 @@ fn main() {
         // Labeled demo fixture with the developer_verification
         // dialog up; recording refuses, nothing persists.
         app.seed_developer_verification_demo();
+    }
+    if args.iter().any(|a| a == "ratings-histogram") {
+        app.seed_ratings_histogram_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -17037,6 +17230,33 @@ mod gui_wiring_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    #[test]
+    fn leap47_ratings_histogram_dialog_demo_refuses() {
+        let (mut app, dir) = a11y_app("leap47-store");
+        app.seed_ratings_histogram_demo();
+        assert!(app.ratings_histogram_dialog);
+        assert_eq!(app.ratings_histogram_book.entries.len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"ratings-hist-dialog"), "{ids:?}");
+        app.activate("ratings-hist-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!ratings_histogram_path(&dir).exists());
+        app.activate("ratings-hist-close");
+        assert!(!app.ratings_histogram_dialog);
+        app.ratings_histogram_demo = false;
+        app.ratings_histogram_book = RatingsHistogramBook::demo();
+        app.ratings_histogram_plan_gui();
+        app.ratings_histogram_plan_gui();
+        assert!(
+            app.status.contains("skewed:")
+                || app.status.contains("low-sample:")
+                || app.status.contains("stale:"),
+            "{}",
+            app.status
+        );
+    }
     #[test]
     fn leap46_download_history_and_developer_dialogs_demo_refuse() {
         let (mut app, dir) = a11y_app("leap46-store");

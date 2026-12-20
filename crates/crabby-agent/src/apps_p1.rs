@@ -457,7 +457,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "restore_compare_plan"
                 // Leap-46: notification plan names rules,
                 // channels and quiet windows.
-                | "notification_rules_plan"
+                | "notification_rules_plan" | "catalog_search_plan"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -509,7 +509,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "update_scheduling_list" | "family_approvals_list"
                 // Leap-46: history names apps/downloads;
                 // verification names developer checks.
-                | "download_history_list" | "developer_verification_list"
+                | "download_history_list" | "developer_verification_list" | "ratings_histogram_list"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10595,6 +10595,11 @@ impl SemanticApp for BackupApp {
                     "notification_rules_record",
                     &[("job_id", "string", true), ("entry", "string", true)],
                 ),
+                verb("catalog_search_plan", false, &[("job_id", "string", true)]),
+                destructive(
+                    "catalog_search_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
                 verb(
                     "orchestration_plan",
                     false,
@@ -13062,6 +13067,33 @@ impl SemanticApp for BackupApp {
                     "recorded rules only; nothing is sent",
                 )
             }
+            "catalog_search_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .catalog_search_plan(&job_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("recorded only; no catalog searched")),
+                ]))
+            }
+            "catalog_search_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let lines = self
+                    .api
+                    .catalog_search_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "recorded only; nothing searched or restored",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -14339,6 +14371,8 @@ impl SemanticApp for StoreApp {
                 // verification (local records only).
                 verb("download_history_list", false, &[]),
                 destructive("download_history_record", &[("spec", "string", true)]),
+                verb("ratings_histogram_list", false, &[]),
+                destructive("ratings_histogram_record", &[("spec", "string", true)]),
                 verb("developer_verification_list", false, &[]),
                 destructive("developer_verification_record", &[("spec", "string", true)]),
                 // Leap-32 batch bus registration: the six
@@ -16422,6 +16456,24 @@ impl SemanticApp for StoreApp {
                 ok_mutated(
                     Json::obj(vec![("lines", strs_json(&lines))]),
                     "local model only; nothing downloaded or deleted",
+                )
+            }
+            "ratings_histogram_list" => {
+                let lines = self.api.ratings_histogram_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("local model only; no rating fetched")),
+                ]))
+            }
+            "ratings_histogram_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .ratings_histogram_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; no rating fetched",
                 )
             }
             "developer_verification_list" => {
