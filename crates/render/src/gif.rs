@@ -128,6 +128,7 @@ fn lzw_decode(data: &[u8], min_code_size: u8, expected: usize) -> Result<Vec<u8>
     reset(&mut table);
     let mut code_size = min_code_size as u32 + 1;
     let mut prev: Option<Vec<u8>> = None;
+    let mut saw_eoi = false;
     let mut out: Vec<u8> = Vec::with_capacity(expected);
     let mut bit_pos = 0usize;
     let total_bits = data.len() * 8;
@@ -153,7 +154,11 @@ fn lzw_decode(data: &[u8], min_code_size: u8, expected: usize) -> Result<Vec<u8>
             continue;
         }
         if code == eoi {
+            saw_eoi = true;
             break;
+        }
+        if out.len() == expected {
+            return Err(corrupt("GIF LZW data after complete image"));
         }
         let entry: Vec<u8> = if (code as usize) < table.len() && !table[code as usize].is_empty() {
             table[code as usize].clone()
@@ -188,12 +193,21 @@ fn lzw_decode(data: &[u8], min_code_size: u8, expected: usize) -> Result<Vec<u8>
             }
         }
         prev = Some(entry);
-        if out.len() == expected {
-            break;
-        }
     }
-    if out.len() != expected {
+    if !saw_eoi || out.len() != expected {
         return Err(corrupt("GIF LZW output size mismatch"));
+    }
+    // Only zero padding bits to the byte boundary may follow
+    // EOI; extra bytes are a second, hidden payload.
+    let remaining = total_bits - bit_pos;
+    if remaining >= 8 {
+        return Err(corrupt("GIF LZW bytes after end code"));
+    }
+    for i in 0..remaining {
+        let p = bit_pos + i;
+        if data[p / 8] >> (p % 8) & 1 != 0 {
+            return Err(corrupt("GIF LZW nonzero padding after end code"));
+        }
     }
     Ok(out)
 }
@@ -212,6 +226,7 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
     if header != b"GIF87a" && header != b"GIF89a" {
         return Err(ImageError::Unsupported("not a GIF"));
     }
+    let is89 = header == b"GIF89a";
     let width = r.u16le()? as u32;
     let height = r.u16le()? as u32;
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
@@ -229,10 +244,16 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
     } else {
         None
     };
-    if let Some(table) = &global_table {
-        if bg_index as usize >= table.len() {
+    match &global_table {
+        Some(table) if bg_index as usize >= table.len() => {
             return Err(corrupt("GIF background index out of range"));
         }
+        // Without a global table the background index names
+        // nothing; a nonzero value is a forged header.
+        None if bg_index != 0 => {
+            return Err(corrupt("GIF background index without global table"));
+        }
+        _ => {}
     }
 
     let mut canvas = vec![0u32; canvas_pixels as usize];
@@ -251,9 +272,18 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
         // stream, not a complete animation.
         let introducer = r.u8()?;
         match introducer {
-            0x3B => break, // trailer
+            0x3B => {
+                if gce_pending {
+                    return Err(corrupt("GIF graphic control with no image"));
+                }
+                break; // trailer
+            }
             0x21 => {
-                // Extension.
+                // Extensions were introduced by GIF89a; an 87a
+                // stream carrying one is mislabelled/forged.
+                if !is89 {
+                    return Err(corrupt("GIF87a extension block"));
+                }
                 let label = r.u8()?;
                 match label {
                     0xF9 => {
@@ -289,7 +319,8 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
                             return Err(corrupt("GIF bad application extension"));
                         }
                         if &blocks[0][..] == b"NETSCAPE2.0" {
-                            if loop_count.is_some()
+                            if !frames.is_empty()
+                                || loop_count.is_some()
                                 || blocks.len() != 2
                                 || blocks[1].len() != 3
                                 || blocks[1][0] != 1
@@ -299,7 +330,16 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
                             loop_count = Some(u16::from_le_bytes([blocks[1][1], blocks[1][2]]));
                         }
                     }
-                    _ => r.skip_sub_blocks()?,
+                    0xFE => r.skip_sub_blocks()?, // comment
+                    0x01 => {
+                        // Plain text: first block is the exact
+                        // 12-byte text-grid header, then text.
+                        let blocks = r.sub_block_list()?;
+                        if blocks.is_empty() || blocks[0].len() != 12 {
+                            return Err(corrupt("GIF bad plain text extension"));
+                        }
+                    }
+                    _ => return Err(corrupt("GIF unknown extension label")),
                 }
             }
             0x2C => {
@@ -338,6 +378,12 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
                 }
                 let interlaced = ipacked & 0x40 != 0;
                 let min_code = r.u8()?;
+                // Literal codes 0..2^min_code must be able to
+                // name every color-table index.
+                let depth = table.len().trailing_zeros() as u8;
+                if min_code < depth.max(2) {
+                    return Err(corrupt("GIF LZW minimum code below table depth"));
+                }
                 let compressed = r.sub_blocks()?;
                 let indices = lzw_decode(&compressed, min_code, (w * h) as usize)?;
 
@@ -551,7 +597,24 @@ mod tests {
             d.extend_from_slice(mid);
             // Image descriptor 1x1 at 0,0, min code 2, one pixel idx 0:
             // LZW codes clear(4),0,eoi(5) at 3 bits = 0b101_000_100.
-            d.extend_from_slice(&[0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0b0100_0100, 0, 0x3b]);
+            d.extend_from_slice(&[
+                0x2c,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0,
+                1,
+                0,
+                0,
+                2,
+                2,
+                0b0100_0100,
+                0b0000_0001,
+                0,
+                0x3b,
+            ]);
             d
         };
         assert!(decode_gif(&base(&[])).is_ok(), "minimal");
@@ -586,5 +649,170 @@ mod tests {
             decode_gif_animation(&base(&dup)).unwrap().loop_count,
             Some(0)
         );
+    }
+    #[test]
+    fn proof63_gif_extension_and_lzw_strict() {
+        let base = |header: &[u8; 6], mid: &[u8], img: &[u8]| -> Vec<u8> {
+            let mut d = header.to_vec();
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&[0x80, 0, 0]);
+            d.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+            d.extend_from_slice(mid);
+            d.extend_from_slice(img);
+            d.extend_from_slice(&[0x3b]);
+            d
+        };
+        let img: &[u8] = &[
+            0x2c,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            2,
+            2,
+            0b0100_0100,
+            0b0000_0001,
+            0,
+        ];
+        assert!(decode_gif(&base(b"GIF89a", &[], img)).is_ok());
+        assert!(decode_gif(&base(b"GIF87a", &[], img)).is_ok(), "87a plain");
+        // Extensions are GIF89a-only.
+        assert!(
+            decode_gif(&base(b"GIF87a", &[0x21, 0xf9, 4, 0, 0, 0, 0, 0], img)).is_err(),
+            "87a gce"
+        );
+        assert!(
+            decode_gif(&base(b"GIF87a", &[0x21, 0xfe, 1, b'x', 0], img)).is_err(),
+            "87a comment"
+        );
+        // Unknown extension label and malformed plain-text header refuse.
+        assert!(
+            decode_gif(&base(b"GIF89a", &[0x21, 0x99, 1, b'x', 0], img)).is_err(),
+            "unknown ext"
+        );
+        assert!(
+            decode_gif(&base(b"GIF89a", &[0x21, 0x01, 5, 0, 0, 0, 0, 0, 0], img)).is_err(),
+            "plain text hdr"
+        );
+        assert!(
+            decode_gif(&base(
+                b"GIF89a",
+                &[0x21, 0x01, 12, 0, 0, 0, 0, 1, 0, 1, 0, 8, 8, 0, 0, 1, b'x', 0],
+                img
+            ))
+            .is_ok(),
+            "plain text ok"
+        );
+        // Dangling GCE at trailer (no image follows it) refuses.
+        let mut dangling = base(b"GIF89a", &[], img);
+        dangling.truncate(dangling.len() - 1);
+        dangling.extend_from_slice(&[0x21, 0xf9, 4, 0, 0, 0, 0, 0, 0x3b]);
+        assert!(decode_gif(&dangling).is_err(), "dangling gce");
+        // Looping extension after the first frame refuses.
+        let mut late = base(b"GIF89a", &[], img);
+        late.truncate(late.len() - 1);
+        late.extend_from_slice(&[0x21, 0xff, 11]);
+        late.extend_from_slice(b"NETSCAPE2.0");
+        late.extend_from_slice(&[3, 1, 0, 0, 0, 0x3b]);
+        assert!(decode_gif(&late).is_err(), "late loop ext");
+        // LZW: pixels complete but no EOI code refuses
+        // (codes clear,0 at 3 bits = 0b000_100, padded).
+        let no_eoi: &[u8] = &[0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0b0000_0100, 0];
+        assert!(
+            decode_gif(&base(b"GIF89a", &[], no_eoi)).is_err(),
+            "missing eoi"
+        );
+        // Extra sub-block bytes after EOI refuse.
+        let extra: &[u8] = &[
+            0x2c,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            2,
+            3,
+            0b0100_0100,
+            0b0000_0001,
+            0,
+            0,
+        ];
+        assert!(
+            decode_gif(&base(b"GIF89a", &[], extra)).is_err(),
+            "bytes after eoi"
+        );
+        // Nonzero padding bits after EOI in the final byte refuse:
+        // clear,0,eoi = 9 bits; set a padding bit in byte 1.
+        let pad: &[u8] = &[
+            0x2c,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            2,
+            2,
+            0b0100_0100,
+            0b0000_0011,
+            0,
+        ];
+        assert!(
+            decode_gif(&base(b"GIF89a", &[], pad)).is_err(),
+            "nonzero pad"
+        );
+        // Minimum code size must cover the color table: 16-entry
+        // global table with min code 2 cannot name indices 4..15.
+        let mut d = b"GIF89a".to_vec();
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&[0x83, 0, 0]);
+        d.extend_from_slice(&[0u8; 48]);
+        d.extend_from_slice(img);
+        d.push(0x3b);
+        assert!(decode_gif(&d).is_err(), "min code below table depth");
+        // Background index nonzero with no global table refuses.
+        let mut d = b"GIF89a".to_vec();
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&[0x00, 7, 0]);
+        // local table 2 entries on the image
+        d.extend_from_slice(&[
+            0x2c,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0x80,
+            0,
+            0,
+            0,
+            255,
+            255,
+            255,
+            2,
+            1,
+            0b0100_0100,
+            0,
+            0x3b,
+        ]);
+        assert!(decode_gif(&d).is_err(), "bg index without gct");
     }
 }

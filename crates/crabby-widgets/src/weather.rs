@@ -45,16 +45,37 @@ pub fn sanitize_weather_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut last_space = true; // also trims leading space
     for c in text.chars() {
-        let bidi = matches!(
+        let invisible = matches!(
             c,
-            '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{200e}'
-                | '\u{200f}'
+            '\u{00ad}'
+                | '\u{034f}'
                 | '\u{061c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{fffc}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
         );
-        if c.is_control() || bidi || c.is_whitespace() {
+        // Directional/line-separator controls separate words
+        // ("Evil\u{202e}Town" -> "Evil Town"); other invisible
+        // format characters join ("Os\u{200b}lo" -> "Oslo").
+        let separator = matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if invisible && !separator {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() || separator {
             if !last_space {
                 out.push(' ');
                 last_space = true;
@@ -90,13 +111,16 @@ pub struct WeatherReading {
 
 impl WeatherReading {
     pub fn validate(&self) -> Result<(), String> {
-        if self.location.trim().is_empty() {
+        // Invisible/format-only text is no text: a location
+        // of zero-width joiners would render as a blank card
+        // that still claims a place and a source.
+        if sanitize_weather_text(&self.location, MAX_PLACE_CHARS).is_empty() {
             return Err("weather reading has no location".into());
         }
-        if self.source.trim().is_empty() {
+        if sanitize_weather_text(&self.source, MAX_PLACE_CHARS).is_empty() {
             return Err("weather reading has no source attribution".into());
         }
-        if self.condition.trim().is_empty() {
+        if sanitize_weather_text(&self.condition, MAX_PLACE_CHARS).is_empty() {
             return Err("weather reading has no condition".into());
         }
         if !self.temp_c.is_finite() || !(-90.0..=60.0).contains(&self.temp_c) {
@@ -123,7 +147,10 @@ impl WeatherReading {
     /// Readings older than an hour are stale and must be
     /// labelled as such.
     pub fn is_stale(&self, now_unix: i64) -> bool {
-        now_unix.saturating_sub(self.fetched_unix) > 3600
+        // A timestamp far in the future (clock skew beyond a
+        // few minutes, or a forged cache) is not fresh data.
+        self.fetched_unix > now_unix.saturating_add(300)
+            || now_unix.saturating_sub(self.fetched_unix) > 3600
     }
 
     pub fn age_secs(&self, now_unix: i64) -> i64 {
@@ -132,6 +159,9 @@ impl WeatherReading {
 
     /// "Updated 12m ago" / "Stale · updated 3h ago".
     pub fn freshness_label(&self, now_unix: i64) -> String {
+        if self.fetched_unix > now_unix.saturating_add(300) {
+            return "Stale \u{b7} timestamp in future".into();
+        }
         let age = self.age_secs(now_unix);
         let ago = if age < 60 {
             format!("{age}s ago")
@@ -155,7 +185,7 @@ impl WeatherReading {
 }
 
 pub fn format_temp(temp_c: f32, celsius: bool) -> String {
-    if !temp_c.is_finite() {
+    if !temp_c.is_finite() || !(-90.0..=60.0).contains(&temp_c) {
         return if celsius {
             "--°C".into()
         } else {
@@ -1752,7 +1782,7 @@ mod tests {
         r.fetched_unix = i64::MIN;
         assert!(r.is_stale(i64::MAX));
         r.fetched_unix = i64::MAX;
-        assert!(!r.is_stale(i64::MIN));
+        assert!(r.is_stale(i64::MIN), "far-future fetch is not fresh");
         assert_eq!(r.age_secs(i64::MIN), 0);
     }
 
@@ -1785,5 +1815,39 @@ mod tests {
         ] {
             assert!(redirect_path(FORECAST_HOST, bad).is_err(), "{bad:?}");
         }
+    }
+    #[test]
+    fn proof63_weather_invisible_future_and_implausible() {
+        assert_eq!(
+            sanitize_weather_text("Os\u{200b}lo\u{2060} \u{2800}Norway\u{fe0f}", 80),
+            "Oslo Norway"
+        );
+        assert_eq!(sanitize_weather_text("\u{115f}\u{3164}\u{00ad}", 80), "");
+        let mut r = WeatherReading {
+            location: "\u{200b}\u{2060}".into(),
+            temp_c: 10.0,
+            condition: "Clear".into(),
+            weather_code: Some(0),
+            humidity_percent: None,
+            wind_kmh: None,
+            source: "Open-Meteo".into(),
+            fetched_unix: 1_000,
+        };
+        assert!(r.validate().is_err(), "invisible-only location");
+        r.location = "Oslo".into();
+        r.condition = "\u{2800}".into();
+        assert!(r.validate().is_err(), "invisible-only condition");
+        r.condition = "Clear".into();
+        assert!(r.validate().is_ok());
+        // A reading timestamped far in the future is not fresh.
+        assert!(r.is_stale(0), "future fetched");
+        assert!(!r.is_stale(1_000));
+        assert!(
+            r.freshness_label(0).starts_with("Stale"),
+            "{}",
+            r.freshness_label(0)
+        );
+        assert_eq!(format_temp(1.0e30, true), "--\u{b0}C");
+        assert_eq!(format_temp(-500.0, false), "--\u{b0}F");
     }
 }

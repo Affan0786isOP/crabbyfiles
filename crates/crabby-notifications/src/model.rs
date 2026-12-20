@@ -330,13 +330,17 @@ impl Default for QuietHours {
 impl QuietHours {
     pub fn is_active(&self, minute_of_day: u16) -> bool {
         // Public fields may hold out-of-range minutes from a
-        // hand-built/restored value; normalize before comparing.
-        let start = self.start_min % 1440;
-        let end = self.end_min % 1440;
-        if !self.enabled || start == end {
+        // hand-built/restored value; fail closed instead of
+        // modulo-coercing them into a real window.
+        if !self.enabled
+            || self.start_min >= 1440
+            || self.end_min >= 1440
+            || minute_of_day >= 1440
+            || self.start_min == self.end_min
+        {
             return false;
         }
-        let m = minute_of_day % 1440;
+        let (start, end, m) = (self.start_min, self.end_min, minute_of_day);
         if start < end {
             m >= start && m < end
         } else {
@@ -2107,5 +2111,27 @@ mod tests {
                 "{c:?}"
             );
         }
+    }
+    #[test]
+    fn proof63_quiet_hours_out_of_range_never_active() {
+        let q = QuietHours {
+            start_min: 22 * 60,
+            end_min: 7 * 60,
+            enabled: true,
+        };
+        assert!(q.is_active(23 * 60));
+        assert!(!q.is_active(1440 + 23 * 60), "minute wraps into window");
+        let bad = QuietHours {
+            start_min: 1440 + 22 * 60,
+            end_min: 7 * 60,
+            enabled: true,
+        };
+        assert!(!bad.is_active(23 * 60), "hand-built start wraps");
+        let bad = QuietHours {
+            start_min: 22 * 60,
+            end_min: 1440 + 7 * 60,
+            enabled: true,
+        };
+        assert!(!bad.is_active(3 * 60), "hand-built end wraps");
     }
 }

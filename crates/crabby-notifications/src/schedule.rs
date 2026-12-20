@@ -174,13 +174,23 @@ impl FocusSchedule {
     /// Is this window active at `weekday` (0=Mon) / `minute`?
     /// Overnight windows are attributed to their start day.
     pub fn is_active(&self, weekday: u8, minute: u16) -> bool {
-        let start_min = self.start_min % MINUTES_PER_DAY;
-        let end_min = self.end_min % MINUTES_PER_DAY;
-        if !self.enabled || start_min == end_min {
+        // Out-of-range inputs/hand-built fields fail closed:
+        // weekday 7 is not Monday and minute 2040 is not
+        // 10:00, so modulo coercion would silently activate
+        // a window nobody configured.
+        if !self.enabled
+            || self.mode == FocusMode::Off
+            || self.days == 0
+            || self.days & !DAYS_EVERY_DAY != 0
+            || weekday >= 7
+            || minute >= MINUTES_PER_DAY
+            || self.start_min >= MINUTES_PER_DAY
+            || self.end_min >= MINUTES_PER_DAY
+            || self.start_min == self.end_min
+        {
             return false;
         }
-        let weekday = weekday % 7;
-        let minute = minute % MINUTES_PER_DAY;
+        let (start_min, end_min) = (self.start_min, self.end_min);
         let starts_today = self.days & (1 << weekday) != 0;
         if start_min < end_min {
             starts_today && minute >= start_min && minute < end_min
@@ -480,8 +490,11 @@ impl ScheduleSet {
     /// changes within a week (no enabled windows, or windows
     /// covering every minute at the same strictness).
     pub fn next_transition(&self, weekday: u8, minute: u16) -> Option<(u32, FocusMode)> {
+        if weekday >= 7 || minute >= MINUTES_PER_DAY {
+            return None;
+        }
         let current = self.active_mode(weekday, minute);
-        let start = u32::from(weekday % 7) * 1440 + u32::from(minute % MINUTES_PER_DAY);
+        let start = u32::from(weekday) * 1440 + u32::from(minute);
         for delta in 1..=7 * 1440u32 {
             let t = start + delta;
             let wd = ((t / 1440) % 7) as u8;
@@ -755,5 +768,26 @@ mod tests {
         assert_eq!(parse_days("031"), None);
         assert_eq!(parse_days("mon,mon"), None);
         assert_eq!(parse_days("mon-fri,wed"), None);
+    }
+    #[test]
+    fn proof63_out_of_range_never_active() {
+        let work = FocusSchedule::work_focus(); // Mon-Fri 09:00-17:00
+        assert!(work.is_active(0, 600));
+        assert!(!work.is_active(7, 600), "weekday 7 is not Monday");
+        assert!(!work.is_active(0, 1440 + 600), "minute wraps");
+        let mut bad = work.clone();
+        bad.start_min = 1440 + 540;
+        assert!(!bad.is_active(0, 600), "hand-built start wraps");
+        bad = work.clone();
+        bad.days = 0x80 | 0x01;
+        assert!(!bad.is_active(0, 600), "invalid day bits");
+        bad = work.clone();
+        bad.mode = FocusMode::Off;
+        assert!(!bad.is_active(0, 600), "off mode window");
+        let mut set = ScheduleSet::new();
+        set.add(work).unwrap();
+        assert_eq!(set.next_transition(7, 600), None);
+        assert_eq!(set.next_transition(0, 1440), None);
+        assert!(set.next_transition(0, 600).is_some());
     }
 }
