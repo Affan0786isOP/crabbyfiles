@@ -115,10 +115,17 @@ fn read_bounded(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // A world-writable prefs file can preselect the
-        // user/session (login) or weaken lock policy (lock);
-        // treat it as absent and load safe defaults.
-        if meta.mode() & 0o022 != 0 {
+        // A group/world-writable or foreign-owned prefs file
+        // can preselect the user/session/locale/keyboard in
+        // the greeter; treat it as absent and load safe
+        // defaults, mirroring lock prefs. Save writes 0600
+        // owner-only, so anything looser was not written by us.
+        extern "C" {
+            fn getuid() -> u32;
+        }
+        // SAFETY: getuid takes no arguments and cannot fail.
+        let euid = unsafe { getuid() };
+        if meta.mode() & 0o022 != 0 || meta.uid() != euid {
             return None;
         }
     }
@@ -415,6 +422,14 @@ impl GreeterPrefs {
     }
 
     pub fn load_from(path: &Path) -> GreeterPrefs {
+        // Same parent discipline as save: a symlinked parent
+        // component means the file read is not where the
+        // spelled path says, so defaults win.
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if check_parent_components(parent).is_err() {
+                return GreeterPrefs::default();
+            }
+        }
         read_bounded(path)
             .map(|t| GreeterPrefs::deserialize(&t))
             .unwrap_or_default()
@@ -619,8 +634,8 @@ mod hostile_tests {
         assert_eq!(GreeterPrefs::load_from(&big), GreeterPrefs::default());
         text.truncate(MAX_PREFS_BYTES as usize);
         std::fs::write(&big, &text).unwrap();
-        // Writer shape is 0600; a group-writable prefs file
-        // loads as defaults (proof70), so pin the fixture mode.
+        // Owner-only like save writes (0600): a group-writable
+        // prefs file loads as defaults, so pin the fixture mode.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -805,5 +820,39 @@ mod proof70_tests {
             assert_eq!(GreeterPrefs::load_from(&path), GreeterPrefs::default());
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn load_refuses_group_writable_and_symlinked_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("crabby-login-proof4-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut marked = GreeterPrefs::default();
+        marked.last_user = Some("victim-user".into());
+        // Group-writable prefs preselecting a user load as
+        // defaults, mirroring lock prefs.
+        let path = base.join("prefs.txt");
+        marked.save_to(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(GreeterPrefs::load_from(&path), GreeterPrefs::default());
+        // Prefs beneath a symlinked parent component too.
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        marked.save_to(&real.join("prefs.txt")).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            GreeterPrefs::load_from(&link.join("prefs.txt")),
+            GreeterPrefs::default()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
