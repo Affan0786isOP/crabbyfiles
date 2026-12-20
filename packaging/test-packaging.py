@@ -165,6 +165,23 @@ def test_checker(rows, tmp):
     check(proc.returncode == 1 and "assigned more than once" in proc.stdout,
           "AUR check fails on duplicate pkgver assignment "
           "(bash last-wins, parser first-match)")
+    pkgbuild_original = pkgbuild.read_text().replace(
+        "\npkgver=9.9.9\n", "\n")
+    for label, mutation in (
+            ("element assignment", "sha256sums[0]='deadbeef'\n"),
+            ("separator mutation", "true; depends+=('evil')\n")):
+        pkgbuild.write_text(pkgbuild_original + mutation)
+        proc = aur_on_fixture()
+        check(proc.returncode == 1 and "mutated" in proc.stdout,
+              f"AUR check fails on {label}")
+    pkgbuild.write_text(pkgbuild_original)
+    srcinfo.write_text(srcinfo.read_text().replace(
+        "pkgbase = crabbyfiles", "pkgbase = other"))
+    proc = aur_on_fixture()
+    check(proc.returncode == 1 and "pkgbase desync" in proc.stdout,
+          "AUR check fails on pkgbase desync")
+    srcinfo.write_text(srcinfo.read_text().replace(
+        "pkgbase = other", "pkgbase = crabbyfiles"))
     for script in ("packaging/aur/check-aur.py",
                    "packaging/check-suite-catalog.py"):
         for bad in (["--root", ".", "--root", "."],
@@ -311,6 +328,21 @@ def test_checker(rows, tmp):
     proc = winget_on_fixture()
     check(proc.returncode == 1 and "duplicate YAML key" in proc.stdout,
           "winget check fails on quoted duplicate PackageVersion")
+    draft.write_text(draft_original.replace(
+        "InstallModes:\n- interactive\n- silent\n"
+        "- silentWithProgress",
+        "InstallModes: [interactive] # silent silentWithProgress"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "InstallModes" in proc.stdout,
+          "winget check fails when a comment names the "
+          "missing InstallModes")
+    draft.write_text(draft_original.replace(
+        "ManifestType: installer",
+        "InstallerSwitches:\n  Custom: /TASKS=fileassoc\n"
+        "ManifestType: installer"))
+    proc = winget_on_fixture()
+    check(proc.returncode == 1 and "fileassoc" in proc.stdout,
+          "winget check fails on forced fileassoc task")
     draft.write_text(draft_original)
     proc = run([sys.executable, "packaging/nix/check-nix.py"])
     check(proc.returncode == 0,
@@ -603,6 +635,43 @@ def test_checker(rows, tmp):
     proc = dep_on_fixture()
     check(proc.returncode == 1 and "Traceback" not in proc.stderr,
           "dependency parity lists lockfile type confusion cleanly")
+    # A commented-out allowlist entry is not in the CI python
+    # set, however exactly it is spelled: counting it would
+    # report parity while CI rejects the crate. Junk tokens
+    # inside the block and a duplicated audit headline (a
+    # correct example masking a wrong real headline) likewise.
+    for rel in ("Cargo.lock", "crates/tls-rustls/Cargo.lock",
+                ".github/workflows/ci.yml", "docs/DEPENDENCY_AUDIT.md"):
+        dest = dep_fixture / rel
+        shutil.copy(ROOT / rel, dest)
+    ci_yml.write_text(ci_yml.read_text().replace(
+        '              ("aead", "0.6.1"),\n',
+        '              # ("aead", "0.6.1"),\n', 1))
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "aead" in proc.stdout,
+          "dependency parity fails on commented-out allowlist entry")
+    shutil.copy(ROOT / ".github/workflows/ci.yml", ci_yml)
+    ci_yml.write_text(ci_yml.read_text().replace(
+        '              ("aead", "0.6.1"),\n',
+        '              ("aead", "0.6.1"), GARBAGE\n', 1))
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "malformed" in proc.stdout
+          and "Traceback" not in proc.stderr,
+          "dependency parity fails on junk token in allow block")
+    shutil.copy(ROOT / ".github/workflows/ci.yml", ci_yml)
+    audit_doc = dep_fixture / "docs/DEPENDENCY_AUDIT.md"
+    audit_lines = audit_doc.read_text().splitlines()
+    headline_at = next(
+        i for i, line in enumerate(audit_lines)
+        if "external crates** in `Cargo.lock`" in line)
+    # The headline wraps two lines; append it whole so the
+    # duplicate really is a second headline match.
+    audit_doc.write_text(audit_doc.read_text() + "\n"
+                         + audit_lines[headline_at] + " "
+                         + audit_lines[headline_at + 1].strip() + "\n")
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "headline" in proc.stdout,
+          "dependency parity fails on duplicated audit headline")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
     # Distro validator reads are bounded regular-file reads: a fifo
@@ -734,6 +803,31 @@ def test_checker(rows, tmp):
               "checker refuses fifo .desktop without hanging")
     except subprocess.TimeoutExpired:
         check(False, "checker refuses fifo .desktop without hanging")
+
+
+    # Header/slug/field strictness: renamed or second header,
+    # leading-hyphen id, junk categories/keywords all passed.
+    lines = original.splitlines()
+    hdr = next(i for i, l in enumerate(lines)
+               if l.startswith("id\t"))
+    for label, text in (
+            ("renamed header", "\n".join(
+                lines[:hdr] + [lines[hdr].replace(
+                    "display", "WRONG")] + lines[hdr + 1:]) + "\n"),
+            ("second header", "\n".join(
+                lines[:hdr + 1] + [lines[hdr]] +
+                lines[hdr + 1:]) + "\n"),
+            ("leading-hyphen id",
+             original.replace("\nwidgets\t", "\n-widgets\t")),
+            ("junk categories",
+             original.replace("Utility;", "Foo Bar;;", 1)),
+            ("control keywords",
+             original.replace("\tterminal;", "\tterm\x01inal;", 1))):
+        tsv.write_text(text)
+        proc = checker_on_fixture()
+        check(proc.returncode == 1,
+              f"checker fails on catalog {label}")
+    tsv.write_text(original)
 
 
 def test_linux(rows, tmp):
@@ -934,6 +1028,20 @@ def test_linux(rows, tmp):
           and not (dest_prefix / "bin/crabbyfiles").exists(),
           "linux: refuses symlinked desktop destination, "
           "victim intact, nothing installed")
+    # Hardlinked generated-desktop destination: the redirect
+    # would truncate the victim link outside the prefix.
+    (dest_prefix / "share/applications/"
+     "crabby-terminal.desktop").unlink()
+    os.link(dest_victim, dest_prefix / "share/applications/"
+            "crabby-terminal.desktop")
+    proc = run(install + ["--apps=terminal", f"--bin-dir={bins}",
+                          str(bins / "crabbyfiles")],
+               env=dict(os.environ, CRABBY_PREFIX=str(dest_prefix)))
+    check(proc.returncode != 0 and "hardlinked" in proc.stderr
+          and dest_victim.read_text() == "precious\n"
+          and not (dest_prefix / "bin/crabbyfiles").exists(),
+          "linux: refuses hardlinked desktop destination, "
+          "victim intact, nothing installed")
     (dest_prefix / "share/applications/"
      "crabby-terminal.desktop").unlink()
     (dest_prefix / "bin").mkdir()
@@ -1028,7 +1136,7 @@ def test_linux(rows, tmp):
               "nodisplay\tgeneric\tmimetype\tkeywords\texecargs\t"
               "package\tterminal\n")
     row = ("{id}\t{binary}\tX\t{group}\tUtility;\tc\tfalse\tG\t\t"
-           "k\t\tpkg\tfalse\n")
+           "k;\t\tpkg\tfalse\n")
     for label, text in (
             ("traversal binary",
              header + row.format(id="evil", binary="../../evil",
@@ -1042,7 +1150,17 @@ def test_linux(rows, tmp):
              + row.format(id="dup", binary="crabby-b", group="apps")),
             ("unknown group",
              header + row.format(id="odd", binary="crabby-odd",
-                                 group="root"))):
+                                 group="root")),
+            ("renamed header",
+             header.replace("display", "WRONG")
+             + row.format(id="ok", binary="crabby-ok", group="apps")),
+            ("bad execargs",
+             header + row.format(id="ok", binary="crabby-ok",
+                                 group="apps").replace(
+                                     "\tk;\t\tpkg", "\tk;\t;rm\tpkg")),
+            ("no core row",
+             header + row.format(id="ok", binary="crabby-ok",
+                                 group="apps"))):
         (cat_fix / "packaging/suite-apps.tsv").write_text(text)
         proc = run(cat_install + ["--list-apps"], env=env2, timeout=10)
         check(proc.returncode != 0 and "catalog" in proc.stderr,

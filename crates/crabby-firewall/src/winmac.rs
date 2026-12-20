@@ -17,7 +17,7 @@
 
 use crate::{
     parse_netsh_rule, parse_pf_rules, Action, Backend, Direction, FirewallStatus, Profile,
-    Protocol, Rule, Snapshot,
+    Protocol, Rule, Snapshot, MAX_BACKEND_LINE_BYTES, MAX_BACKEND_TEXT_BYTES, MAX_PARSE_RULES,
 };
 
 // ---------- netsh parsers ----------
@@ -55,8 +55,14 @@ fn policy_action(word: &str) -> Option<Action> {
 /// State                                 OFF
 /// ```
 pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
+    if text.len() > MAX_BACKEND_TEXT_BYTES {
+        return Vec::new();
+    }
     let mut out: Vec<NetshProfile> = Vec::new();
     for line in text.lines() {
+        if line.len() > MAX_BACKEND_LINE_BYTES {
+            continue;
+        }
         let line = line.trim();
         let lower = line.to_ascii_lowercase();
         if lower.ends_with("profile settings:") {
@@ -68,6 +74,9 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
             } else {
                 Profile::All
             };
+            if out.len() >= 64 {
+                continue;
+            }
             out.push(NetshProfile {
                 profile,
                 state_on: None,
@@ -78,6 +87,11 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
         }
         let Some(cur) = out.last_mut() else { continue };
         if let Some(rest) = line.strip_prefix("State") {
+            // First State wins: a duplicated section tail must not
+            // flip OFF to ON after the real line.
+            if cur.state_on.is_some() {
+                continue;
+            }
             let v = rest.trim();
             if v.eq_ignore_ascii_case("ON") {
                 cur.state_on = Some(true);
@@ -85,6 +99,9 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
                 cur.state_on = Some(false);
             }
         } else if let Some(rest) = line.strip_prefix("Firewall Policy") {
+            if cur.default_inbound.is_some() || cur.default_outbound.is_some() {
+                continue;
+            }
             // "BlockInbound,AllowOutbound"
             for part in rest.trim().split(',') {
                 let part = part.trim();
@@ -105,6 +122,9 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
 /// blocks separated by dashed lines). Duplicate rule names are common
 /// on Windows, so ids get a `#n` suffix to stay unique in a snapshot.
 pub fn parse_netsh_rules(text: &str) -> Vec<Rule> {
+    if text.len() > MAX_BACKEND_TEXT_BYTES {
+        return Vec::new();
+    }
     let mut rules: Vec<Rule> = Vec::new();
     let mut block = String::new();
     // Name counts in a map: counting by scanning all prior rules per
@@ -112,6 +132,9 @@ pub fn parse_netsh_rules(text: &str) -> Vec<Rule> {
     let mut name_counts: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     let mut flush = |block: &str, rules: &mut Vec<Rule>| {
+        if rules.len() >= MAX_PARSE_RULES {
+            return;
+        }
         if block.contains("Rule Name:") {
             if let Some(mut rule) = parse_netsh_rule(block) {
                 let dup = name_counts.get(&rule.name).copied().unwrap_or(0);
@@ -130,8 +153,12 @@ pub fn parse_netsh_rules(text: &str) -> Vec<Rule> {
             flush(&block, &mut rules);
             block.clear();
         }
-        block.push_str(line);
-        block.push('\n');
+        // One record block is small; an unbounded block (no Rule
+        // Name separator) must not clone the whole input.
+        if block.len() + line.len() <= 64 * 1024 {
+            block.push_str(line);
+            block.push('\n');
+        }
     }
     flush(&block, &mut rules);
     rules
@@ -213,12 +240,26 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
 /// "Firewall is enabled. (State = 1)" / "Firewall is disabled. (State = 0)"
 /// State 2 = block all incoming.
 pub fn parse_socketfilterfw_state(text: &str) -> Option<bool> {
+    if text.len() > MAX_BACKEND_LINE_BYTES {
+        return None;
+    }
     let lower = text.to_ascii_lowercase();
-    if lower.contains("state = 1") || lower.contains("state = 2") {
-        Some(true)
-    } else if lower.contains("state = 0") {
-        Some(false)
-    } else if lower.contains("firewall is enabled") {
+    // Exact state token: substring matching reads "State = 10" as
+    // state 1 (enabled). An unrecognised state is unknown, never
+    // guessed from the prose around it.
+    if let Some(rest) = lower.split("state =").nth(1) {
+        let token: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        return match token.as_str() {
+            "1" | "2" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+    }
+    if lower.contains("firewall is enabled") {
         Some(true)
     } else if lower.contains("firewall is disabled") {
         Some(false)
@@ -238,11 +279,17 @@ pub fn parse_socketfilterfw_state(text: &str) -> Option<bool> {
 ///      ( Block incoming connections )
 /// ```
 pub fn parse_socketfilterfw_apps(text: &str) -> Vec<Rule> {
+    if text.len() > MAX_BACKEND_TEXT_BYTES {
+        return Vec::new();
+    }
     let mut rules = Vec::new();
     let mut app_counts: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     let mut pending_app: Option<String> = None;
     for line in text.lines() {
+        if line.len() > MAX_BACKEND_LINE_BYTES || rules.len() >= MAX_PARSE_RULES {
+            continue;
+        }
         let line = line.trim();
         if let Some((num, rest)) = line.split_once(':') {
             if num.trim().parse::<u32>().is_ok() && rest.trim().starts_with('/') {
@@ -293,9 +340,17 @@ pub fn parse_socketfilterfw_apps(text: &str) -> Vec<Rule> {
 /// `pfctl -s info` first line: "Status: Enabled for 3 days 04:12:33"
 /// or "Status: Disabled".
 pub fn parse_pfctl_info(text: &str) -> Option<bool> {
+    if text.len() > MAX_BACKEND_TEXT_BYTES {
+        return None;
+    }
     for line in text.lines() {
+        if line.len() > MAX_BACKEND_LINE_BYTES {
+            continue;
+        }
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("Status:") {
+            // First Status line decides; a later spoofed line must
+            // not override a disabled/garbage first verdict.
             let rest = rest.trim().to_ascii_lowercase();
             if rest.starts_with("enabled") {
                 return Some(true);
@@ -303,6 +358,7 @@ pub fn parse_pfctl_info(text: &str) -> Option<bool> {
             if rest.starts_with("disabled") {
                 return Some(false);
             }
+            return None;
         }
     }
     None
@@ -376,6 +432,11 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
     .map_err(|e| format!("could not run {prog}: {e}"))?;
     if out.timed_out {
         return Err(format!("{prog} timed out after 15s"));
+    }
+    if out.truncated {
+        return Err(format!(
+            "{prog} output exceeded the capture cap; refusing a partial ruleset"
+        ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     if out.status.success() {
@@ -669,8 +730,28 @@ ALF: total number of apps = 2
     fn hostile_socketfilterfw_unknown_action_and_duplicates() {
         let apps = "1 :  /Applications/A.app\n     ( Frobnicate incoming connections )\n2 :  /Applications/B.app\n     ( Allow incoming connections )\n3 :  /Applications/B.app\n     ( Block incoming connections )\n";
         let rules = parse_socketfilterfw_apps(apps);
-        assert_eq!(rules.len(), 2, "unknown action must not default to Allow: {rules:?}");
+        assert_eq!(
+            rules.len(),
+            2,
+            "unknown action must not default to Allow: {rules:?}"
+        );
         assert_ne!(rules[0].id, rules[1].id, "duplicate app ids");
         assert!(!snapshot_from_netsh("garbage", None).status.available);
+    }
+
+    #[test]
+    fn proof5_socketfilterfw_state_exact_token() {
+        assert_eq!(
+            parse_socketfilterfw_state("Firewall is enabled. (State = 1)"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_socketfilterfw_state("Firewall is disabled. (State = 0)"),
+            Some(false)
+        );
+        // State = 10/20/01 are not states 1/2/0.
+        assert_eq!(parse_socketfilterfw_state("(State = 10)"), None);
+        assert_eq!(parse_socketfilterfw_state("(State = 20)"), None);
+        assert_eq!(parse_socketfilterfw_state("(State = 01)"), None);
     }
 }

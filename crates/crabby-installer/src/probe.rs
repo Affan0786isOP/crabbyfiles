@@ -80,6 +80,37 @@ fn valid_fstype(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
 }
 
+/// Fail-closed caps for mount evidence. The live caller
+/// already reads at most 4 MiB; the pure parser enforces the
+/// same bound itself so no caller can feed it an unbounded
+/// table. Exceeding any cap appends
+/// [`MOUNT_EVIDENCE_OVERFLOW_SOURCE`] instead of silently
+/// truncating: dropped mount evidence could launder a
+/// mounted/root disk into an offerable target, while the
+/// sentinel's `/dev/<dir>/...` shape is an unresolved device
+/// source the classifier refuses every disk for.
+const MAX_MOUNT_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MOUNT_LINES: usize = 16_384;
+const MAX_MOUNTS: usize = 8_192;
+const MAX_MOUNT_FIELD_BYTES: usize = 4096;
+const MOUNT_EVIDENCE_OVERFLOW_SOURCE: &str = "/dev/crabby/mount-table-overflow";
+
+fn mount_evidence_overflow() -> Mount {
+    Mount {
+        source: MOUNT_EVIDENCE_OVERFLOW_SOURCE.into(),
+        target: String::new(),
+        fstype: "unknown".into(),
+    }
+}
+
+/// Decoded control characters other than the space/tab/
+/// newline the kernel legitimately escapes in paths (NUL
+/// above all) are never a real source/target.
+fn has_forbidden_control(s: &str) -> bool {
+    s.chars()
+        .any(|c| (c.is_control() && !matches!(c, ' ' | '\t' | '\n')) || c == '\u{7f}')
+}
+
 /// Parse `/proc/mounts` text. Duplicate lines collapse.
 /// A truncated line is *kept* with the missing fields
 /// unknown rather than skipped: dropping a malformed
@@ -89,27 +120,73 @@ fn valid_fstype(s: &str) -> bool {
 /// token is reported as `unknown`, never echoed as fact,
 /// but the mount itself is preserved for the same reason.
 pub fn parse_mounts(text: &str) -> Vec<Mount> {
+    if text.len() > MAX_MOUNT_TEXT_BYTES {
+        return vec![mount_evidence_overflow()];
+    }
     let mut mounts: Vec<Mount> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut overflow = false;
+    let mut lines = 0usize;
     for line in text.lines() {
         let mut fields = line.split_whitespace();
         let Some(source) = fields.next() else {
             continue;
         };
+        lines += 1;
+        if lines > MAX_MOUNT_LINES || mounts.len() >= MAX_MOUNTS {
+            overflow = true;
+            break;
+        }
         let target = fields.next().unwrap_or("");
         let fstype = fields.next().unwrap_or("unknown");
+        if source.len() > MAX_MOUNT_FIELD_BYTES
+            || target.len() > MAX_MOUNT_FIELD_BYTES
+            || fstype.len() > MAX_MOUNT_FIELD_BYTES
+        {
+            // Never truncate an overlong field into a clean
+            // identity; the evidence is unusable, fail closed.
+            overflow = true;
+            continue;
+        }
+        // Unescape every field: an escaped fstype spelling
+        // (`over\\154ay`) must decode to `overlay`, or the
+        // classifier's overlay-root refusal would miss it.
         let m = Mount {
             source: unescape_mount_field(source),
             target: unescape_mount_field(target),
-            fstype: if valid_fstype(fstype) {
-                fstype.to_string()
-            } else {
-                "unknown".into()
+            fstype: {
+                let decoded = unescape_mount_field(fstype);
+                if valid_fstype(&decoded) {
+                    decoded
+                } else {
+                    "unknown".into()
+                }
             },
         };
+        if has_forbidden_control(&m.source) || has_forbidden_control(&m.target) {
+            overflow = true;
+        }
+        // Malformed overlay evidence on a critical target
+        // (missing/garbled fstype) would otherwise be ignored
+        // by the classifier and launder the lower store's
+        // disk into an offerable target.
+        let critical_target = m.target == "/"
+            || m.target == "/boot"
+            || m.target == "/boot/efi"
+            || LIVE_MEDIUM_TARGETS.contains(&m.target.as_str());
+        if critical_target && m.source == "overlay" && m.fstype != "overlay" {
+            overflow = true;
+        }
         if seen.insert((m.source.clone(), m.target.clone(), m.fstype.clone())) {
             mounts.push(m);
         }
+    }
+    if overflow
+        && !mounts
+            .iter()
+            .any(|m| m.source == MOUNT_EVIDENCE_OVERFLOW_SOURCE)
+    {
+        mounts.push(mount_evidence_overflow());
     }
     mounts
 }
@@ -1311,6 +1388,93 @@ mod tests {
         // evidence, not silently dropped (see parse_mounts).
         assert_eq!(mounts.len(), 4);
         assert_eq!(mounts[1].target, "/media/My USB");
+    }
+
+    const OVERFLOW_SOURCE: &str = "/dev/crabby/mount-table-overflow";
+
+    #[test]
+    fn mounts_caps_fail_closed_with_sentinel() {
+        let f = vec![facts("sda", 256, false, &["sda1"])];
+        // Distinct-mount cap: truncation must not silently
+        // drop later evidence; a sentinel refuses every disk.
+        let mut text = String::new();
+        for i in 0..9000 {
+            text.push_str(&format!("tmpfs /mnt/m{i} tmpfs rw 0 0\n"));
+        }
+        let mounts = parse_mounts(&text);
+        assert!(mounts.len() <= 8193, "len {}", mounts.len());
+        assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Line cap even when lines are duplicates.
+        let mut text = "tmpfs /run tmpfs rw 0 0\n".repeat(20_000);
+        text.push_str("/dev/sda1 / ext4 rw 0 0\n");
+        let mounts = parse_mounts(&text);
+        assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Overlong source/target fields are bounded and
+        // fail closed, never truncated into a clean identity.
+        for text in [
+            format!("/dev/{} / ext4 rw 0 0\n", "a".repeat(5000)),
+            format!("tmpfs /{} tmpfs rw 0 0\n", "a".repeat(5000)),
+        ] {
+            let mounts = parse_mounts(&text);
+            assert!(mounts
+                .iter()
+                .all(|m| m.source.len() <= 4096 && m.target.len() <= 4096));
+            assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+            assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        }
+        // Oversize table text: sentinel only, no huge alloc.
+        let text = "tmpfs /run tmpfs rw 0 0\n".repeat(200_000);
+        assert!(text.len() > 4 * 1024 * 1024);
+        let mounts = parse_mounts(&text);
+        assert!(mounts.len() <= 8193, "len {}", mounts.len());
+        assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+    }
+
+    #[test]
+    fn mounts_escaped_or_malformed_overlay_fails_closed() {
+        let f = vec![facts("sda", 256, false, &["sda1"])];
+        // Escaped fstype spelling must decode to overlay so
+        // the classifier's overlay-root refusal applies.
+        let mounts = parse_mounts("overlay / over\\154ay rw 0 0\n");
+        assert_eq!(mounts[0].fstype, "overlay");
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Malformed/truncated overlay evidence on a critical
+        // target must not be laundered into an offerable disk.
+        for text in [
+            "overlay / garbage! rw 0 0\n",
+            "overlay /\n",
+            "overlay / overlay\\001 rw 0 0\n",
+        ] {
+            let mounts = parse_mounts(text);
+            assert!(
+                mounts.iter().any(|m| m.source == OVERFLOW_SOURCE),
+                "{text:?} -> {mounts:?}"
+            );
+            assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        }
+        // NUL/control escapes are never legitimate paths.
+        let mounts = parse_mounts("tmpfs /mnt/\\000x tmpfs rw 0 0\n");
+        assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+    }
+
+    #[test]
+    fn mounts_duplicate_and_truncated_evidence_stays_refused() {
+        let f = vec![facts("sda", 256, false, &["sda1"])];
+        // Duplicate mountpoint shadowing does not clear the
+        // device mount underneath.
+        let mounts = parse_mounts("/dev/sda1 / ext4 rw 0 0\ntmpfs / tmpfs rw 0 0\n");
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Truncated final line without newline is kept.
+        let mounts = parse_mounts("/dev/sda1 /");
+        assert_eq!(mounts.len(), 1);
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Escaped-spelling duplicates collapse after decoding.
+        let mounts = parse_mounts("/dev/sda\\061 / ext4 rw 0 0\n/dev/sda1 / ext4 rw 0 0\n");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].source, "/dev/sda1");
     }
 
     #[test]
