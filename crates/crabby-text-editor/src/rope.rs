@@ -274,23 +274,7 @@ impl Rope {
                 "slice of {want} bytes exceeds cap {MAX_SLICE_BYTES}"
             ));
         }
-        let mut out = String::with_capacity(want);
-        let mut acc = 0usize;
-        for c in &self.chunks {
-            let c_start = acc;
-            let c_end = acc + c.bytes();
-            acc = c_end;
-            if c_end <= start {
-                continue;
-            }
-            if c_start >= end {
-                break;
-            }
-            let lo = start.saturating_sub(c_start);
-            let hi = (end - c_start).min(c.bytes());
-            out.push_str(&c.text[lo..hi]);
-        }
-        Ok(out)
+        Ok(self.materialise(start, end))
     }
 
     /// Iterate chunk texts in order (no copying).
@@ -347,21 +331,63 @@ impl Rope {
     pub fn line(&self, line: usize) -> Option<String> {
         let start = self.offset_of_line(line)?;
         let end = self
-            .offset_of_line(line + 1)
+            .offset_of_line(line.saturating_add(1))
             .map(|o| o.saturating_sub(1))
             .unwrap_or(self.bytes);
-        self.slice(start, end).ok()
+        // Materialise directly from chunks, not via `slice`:
+        // a line longer than MAX_SLICE_BYTES exists and must
+        // not report as absent (false-ready `None`).
+        Some(self.materialise(start, end))
+    }
+
+    /// Copy `start..end` (already snapped, `start <= end`)
+    /// out of the chunks with no slice-size cap. Callers
+    /// bound the range by construction.
+    fn materialise(&self, start: usize, end: usize) -> String {
+        let mut out = String::with_capacity(end - start);
+        let mut acc = 0usize;
+        for c in &self.chunks {
+            let c_start = acc;
+            let c_end = acc + c.bytes();
+            acc = c_end;
+            if c_end <= start {
+                continue;
+            }
+            if c_start >= end {
+                break;
+            }
+            let lo = start.saturating_sub(c_start);
+            let hi = (end - c_start).min(c.bytes());
+            out.push_str(&c.text[lo..hi]);
+        }
+        out
     }
 
     /// Column (in chars) of `offset` within its line.
+    /// Counts chars chunk-wise so a column past
+    /// [`MAX_SLICE_BYTES`] on one huge line is exact, never
+    /// a false-ready 0 from a refused slice.
     pub fn column_of_offset(&self, offset: usize) -> usize {
         let offset = self.snap(offset);
         let line = self.line_of_offset(offset);
         let start = self.offset_of_line(line).unwrap_or(0);
-        match self.slice(start, offset) {
-            Ok(s) => s.chars().count(),
-            Err(_) => 0,
+        let mut col = 0usize;
+        let mut acc = 0usize;
+        for c in &self.chunks {
+            let c_start = acc;
+            let c_end = acc + c.bytes();
+            acc = c_end;
+            if c_end <= start {
+                continue;
+            }
+            if c_start >= offset {
+                break;
+            }
+            let lo = start.saturating_sub(c_start);
+            let hi = (offset - c_start).min(c.bytes());
+            col += c.text[lo..hi].chars().count();
         }
+        col
     }
 
     /// Insert `text` at `offset` (clamped/snapped). Refuses

@@ -338,6 +338,7 @@ mod tests {
             can_next: true,
             can_previous: true,
             can_play_pause: true,
+            can_control: true,
         };
         let battery = BatteryStatus::new(82, BatteryState::Discharging, Some(215));
         let network = NetworkStatus {
