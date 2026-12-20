@@ -367,7 +367,7 @@ fn is_secret_value_char(c: char) -> bool {
 /// Consume one secret value at `chars[*i..]`, appending
 /// `[REDACTED]` (preserving surrounding quotes) to `out`.
 fn redact_value(chars: &[char], i: &mut usize, out: &mut String) {
-    while *i < chars.len() && matches!(chars[*i], ' ' | '\t') {
+    while *i < chars.len() && matches!(chars[*i], ' ' | '\t' | '\n' | '\r') {
         out.push(chars[*i]);
         *i += 1;
     }
@@ -474,7 +474,7 @@ pub fn redact_secrets(text: &str) -> String {
                 && chars[start - 1] == '-'
                 && chars[start - 2] == '-'
                 && i < chars.len()
-                && matches!(chars[i], ' ' | '\t')
+                && matches!(chars[i], ' ' | '\t' | '\n' | '\r')
             {
                 out.push_str(&token);
                 redact_value(&chars, &mut i, &mut out);
@@ -523,17 +523,35 @@ pub fn redact_secrets(text: &str) -> String {
             while sep_at < chars.len() && matches!(chars[sep_at], ' ' | '\t') {
                 sep_at += 1;
             }
-            let sep = if sep_at < chars.len() && (chars[sep_at] == '=' || chars[sep_at] == ':') {
-                Some(chars[sep_at])
+            // Percent-encoded separator (`password%3Dvalue` in a
+            // logged URL/form body) is the same assignment.
+            let pct_sep = if sep_at + 2 < chars.len() && chars[sep_at] == '%' {
+                let hex: String = chars[sep_at + 1..sep_at + 3]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                match hex.as_str() {
+                    "3d" => Some('='),
+                    "3a" => Some(':'),
+                    _ => None,
+                }
             } else {
                 None
             };
+            let (sep, sep_len) =
+                if sep_at < chars.len() && (chars[sep_at] == '=' || chars[sep_at] == ':') {
+                    (Some(chars[sep_at]), 1)
+                } else if let Some(c) = pct_sep {
+                    (Some(c), 3)
+                } else {
+                    (None, 0)
+                };
             if is_secret_key(&token) && sep.is_some() {
                 out.push_str(&token);
                 // Preserve a JSON closing quote, then the separator.
                 out.extend(&chars[i..sep_at]);
-                out.push(sep.unwrap());
-                i = sep_at + 1;
+                out.extend(&chars[sep_at..sep_at + sep_len]);
+                i = sep_at + sep_len;
                 // `Authorization: Bearer <credential>`: the scheme
                 // word is not the secret; keep it visible and
                 // redact the credential after it.
@@ -546,11 +564,17 @@ pub fn redact_secrets(text: &str) -> String {
                     .take_while(|c| c.is_ascii_alphabetic())
                     .collect::<String>()
                     .to_ascii_lowercase();
+                // Compound header names (`Proxy-Authorization`,
+                // `my_cookie`) carry the same whole-line secret;
+                // exact-key checks redacted only the scheme word
+                // and leaked the credential after it.
+                let header_segment =
+                    |want: &str| key.split(['-', '_', '.']).any(|segment| segment == want);
                 if key == "authorization" && (scheme == "bearer" || scheme == "basic") {
                     out.extend(&chars[i..probe + scheme.len()]);
                     i = probe + scheme.len();
                     redact_value(&chars, &mut i, &mut out);
-                } else if matches!(key.as_str(), "authorization" | "cookie" | "set-cookie") {
+                } else if header_segment("authorization") || header_segment("cookie") {
                     // Whole header value: Digest response=,
                     // sessionid= after ';', Token/ApiKey schemes
                     // all leak under first-token redaction.
@@ -573,7 +597,7 @@ pub fn redact_secrets(text: &str) -> String {
             }
             if (key == "bearer" || key == "basic")
                 && i < chars.len()
-                && matches!(chars[i], ' ' | '\t' | ':')
+                && matches!(chars[i], ' ' | '\t' | '\n' | '\r' | ':')
                 && chars[i..]
                     .iter()
                     .skip_while(|c| c.is_whitespace())
@@ -966,10 +990,9 @@ impl Plan {
             });
         }
         if self.paths.iter().any(|p| {
-            p.to_string_lossy().chars().any(|c| {
-                c.is_control()
-                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-            })
+            p.to_string_lossy()
+                .chars()
+                .any(|c| c.is_control() || is_invisible_format_char(c))
         }) {
             // A path shown to an approver must not forge extra
             // prompt lines or reorder its own spelling.
@@ -2112,6 +2135,33 @@ mod tests {
         // Idempotent for hash-chain re-serialization.
         assert_eq!(r.redacted().detail, r.detail);
         assert_eq!(r.to_json(), r.redacted().to_json());
+    }
+
+    #[test]
+    fn proof47_redaction_compound_headers_and_encoded_separator() {
+        for (input, secret) in [
+            ("Proxy-Authorization: Bearer hunter2x", "hunter2x"),
+            ("X-Authorization: Token hunter2x", "hunter2x"),
+            ("my_cookie: theme=light; sessionid=hunter2x", "hunter2x"),
+            ("password%3Dhunter2x", "hunter2x"),
+            ("api_key%3Ahunter2x", "hunter2x"),
+            ("Bearer\nhunter2x", "hunter2x"),
+            ("--password\nhunter2x", "hunter2x"),
+        ] {
+            let shown = redact_secrets(input);
+            assert!(!shown.contains(secret), "{input:?} -> {shown:?}");
+        }
+        // Plan paths use the canonical invisible-format set.
+        for c in ['\u{2800}', '\u{00ad}', '\u{ffa0}', '\u{fff9}', '\u{e0001}'] {
+            let plan = Plan {
+                action: "files.copy".into(),
+                description: "copy".into(),
+                mutates: true,
+                requires_confirmation: true,
+                paths: vec![PathBuf::from(format!("a{c}b"))],
+            };
+            assert!(plan.validate().is_err(), "{c:?}");
+        }
     }
 
     #[test]

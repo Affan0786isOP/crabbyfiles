@@ -48,7 +48,8 @@ fn is_display_forgery(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{00ad}'
+            '\u{00a0}'
+                | '\u{00ad}'
                 | '\u{034f}'
                 | '\u{061c}'
                 | '\u{115f}'..='\u{1160}'
@@ -57,7 +58,12 @@ fn is_display_forgery(c: char) -> bool {
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
                 | '\u{180b}'..='\u{180f}'
+                | '\u{2000}'..='\u{200a}'
+                | '\u{202f}'
+                | '\u{205f}'
                 | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3000}'
                 | '\u{fe00}'..='\u{fe0f}'
                 | '\u{1bca0}'..='\u{1bca3}'
                 | '\u{1d173}'..='\u{1d17a}'
@@ -349,6 +355,27 @@ impl RequestView {
         if now_unix > i64::MIN / 2 && self.expires_at > now_unix.saturating_add(600) {
             blockers.push("request expiry beyond confirmation TTL");
         }
+        if self.token.trim().is_empty() {
+            blockers.push("request token empty");
+        }
+        if self.arguments.trim().is_empty() {
+            blockers.push("request arguments empty");
+        }
+        // Fields are sanitized by from_request; a manually built
+        // view carrying raw controls/format chars must not be
+        // offered for approval as if it were the sanitized view.
+        if [
+            &self.actor,
+            &self.action_id,
+            &self.description,
+            &self.plan,
+            &self.arguments,
+        ]
+        .iter()
+        .any(|text| text.chars().any(is_display_forgery))
+        {
+            blockers.push("request text not sanitized");
+        }
         if self.actor.trim().is_empty()
             || self.action_id.trim().is_empty()
             || self.description.trim().is_empty()
@@ -537,7 +564,10 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     // Total-pixel cap too: 16384x16384 would otherwise try to
     // allocate ~1 GiB of raw scanlines for one screenshot.
     const MAX_PIXELS: u64 = 33_554_432; // 8192 x 4096
-    if width == 0
+                                        // Exact pixel count only: a short buffer padded with
+                                        // transparent black is a false screenshot, not evidence.
+    if pixels.len() as u64 != u64::from(width) * u64::from(height)
+        || width == 0
         || height == 0
         || width > MAX_DIM
         || height > MAX_DIM
@@ -716,6 +746,27 @@ mod tests {
         // Hostile timestamps saturate.
         view.expires_at = i64::MIN;
         assert_eq!(view.seconds_left(i64::MAX), 0);
+    }
+
+    #[test]
+    fn proof47_display_and_approval_false_ready() {
+        for c in ['\u{2800}', '\u{00a0}', '\u{2007}', '\u{202f}', '\u{3000}'] {
+            let shown = sanitize_display(&format!("a{c}b"));
+            assert!(!shown.contains(c), "{c:?} -> {shown:?}");
+        }
+        let mut view = demo_requests(1_000).remove(0);
+        assert!(view.approvable_at(1_000));
+        view.token = "  ".into();
+        assert!(!view.approvable_at(1_000), "empty token approvable");
+        view.token = "tok".into();
+        view.description = "ok\nforged".into();
+        assert!(!view.approvable_at(1_000), "raw control approvable");
+        view.description = "ok".into();
+        view.arguments = String::new();
+        assert!(!view.approvable_at(1_000), "empty arguments approvable");
+        // Short pixel buffer is no screenshot, not a padded one.
+        assert!(encode_png_argb(&[0xff112233], 2, 1).is_empty());
+        assert!(encode_png_argb(&[0xff112233, 0xff445566, 0], 2, 1).is_empty());
     }
 
     #[test]

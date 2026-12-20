@@ -694,14 +694,33 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
     // the check.
     let base = name.split(':').next().unwrap_or(name);
     let base = base.trim_start_matches(' ').trim_end_matches(['.', ' ']);
+    // Emacs autosave/lock spellings carry the same secrets:
+    // `#.env#`, `.#id_rsa`.
+    let base = base
+        .strip_prefix(".#")
+        .or_else(|| base.strip_prefix('#'))
+        .unwrap_or(base);
+    let base = base.strip_suffix('#').unwrap_or(base);
     let mut lower = base.to_ascii_lowercase();
     // Backup copies carry the same secrets as the original:
     // `server.pem.bak`, `.npmrc.old`, `.envrc~` must judge as
     // the file they copy, not slip past the suffix/exact lists.
     loop {
-        let stripped = [".bak", ".old", ".orig", ".save", ".swp", ".backup", "~"]
-            .iter()
-            .find_map(|suffix| lower.strip_suffix(suffix));
+        // Archive containers and numbered rotations copy the
+        // secret too: `id_rsa.tar.gz`, `server.pem.1`.
+        let numbered = lower
+            .rsplit_once('.')
+            .filter(|(stem, digits)| {
+                !stem.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+            .map(|(stem, _)| stem);
+        let stripped = [
+            ".bak", ".old", ".orig", ".save", ".swp", ".backup", "~", ".zip", ".tar", ".gz",
+            ".tgz", ".bz2", ".xz", ".7z", ".rar", ".zst",
+        ]
+        .iter()
+        .find_map(|suffix| lower.strip_suffix(suffix))
+        .or(numbered);
         match stripped {
             Some(stem) if !stem.is_empty() => lower = stem.to_string(),
             _ => break,
@@ -1073,6 +1092,25 @@ mod tests {
         assert!(SessionQuota::unlimited()
             .check(u64::MAX, u64::MAX, true, i64::MAX)
             .is_ok());
+    }
+
+    #[test]
+    fn proof47_sensitive_archive_and_numbered_copies() {
+        for n in [
+            "credentials.json.zip",
+            "id_rsa.tar.gz",
+            ".env.7z",
+            "server.pem.1",
+            "credentials.json.2",
+            "#.env#",
+            ".#id_rsa",
+            ".env#",
+        ] {
+            assert!(is_sensitive_file_name(n), "{n}");
+        }
+        assert!(!is_sensitive_file_name("id_rsa.pub.zip"));
+        assert!(!is_sensitive_file_name("notes.zip"));
+        assert!(!is_sensitive_file_name("report.1"));
     }
 
     #[test]
