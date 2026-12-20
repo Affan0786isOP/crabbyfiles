@@ -687,6 +687,10 @@ fn qcow2_ranges_overlap(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
 ///   metadata. Sharing an L2 table between L1 tables is
 ///   legitimate snapshot sharing; referencing it twice from
 ///   one L1 table is not.
+/// - Allocated L1 entries name only guest bytes inside the
+///   view's size (virtual size; snapshot disk + VM state),
+///   and allocated L2 entries likewise against the widest
+///   referencing view -- L1 growth headroom must stay zero.
 /// - Every L2 entry parses per spec (reserved bits, copied /
 ///   compressed / zero-flag rules, alignment, file bounds).
 ///   Standard data clusters overlap no metadata or L2 table
@@ -835,13 +839,20 @@ fn validate_qcow2_structure(
     // Non-L2 metadata ranges, and every L1 view to audit:
     // (offset, entry count, is the active table).
     let mut ranges: Vec<(u64, u64)> = vec![(0, cluster)];
-    let mut l1_tables: Vec<(u64, u32, bool)> = Vec::new();
+    // (offset, entries, active, guest bytes this view may name:
+    // virtual size, or snapshot disk_size + VM state).
+    let mut l1_tables: Vec<(u64, u32, bool, u128)> = Vec::new();
     if header.l1_size > 0 {
         match range_in_file(header.l1_table_offset, header.l1_size as u64 * 8) {
             Some(r) => ranges.push(r),
             None => return None,
         }
-        l1_tables.push((header.l1_table_offset, header.l1_size, true));
+        l1_tables.push((
+            header.l1_table_offset,
+            header.l1_size,
+            true,
+            header.virtual_size_bytes as u128,
+        ));
     }
     let refcount_table_bytes = header.refcount_table_clusters as u64 * cluster;
     match range_in_file(header.refcount_table_offset, refcount_table_bytes) {
@@ -1153,7 +1164,12 @@ fn validate_qcow2_structure(
                         Some(range) => ranges.push(range),
                         None => return None,
                     }
-                    l1_tables.push((offset, size, false));
+                    l1_tables.push((
+                        offset,
+                        size,
+                        false,
+                        disk_bytes as u128 + vm_state_bytes as u128,
+                    ));
                 }
                 _ => return None,
             }
@@ -1434,16 +1450,27 @@ fn validate_qcow2_structure(
     // offset itself is under 2^56); copied flags in snapshot
     // L1 tables are stale by spec and ignored.
     let mut l2_refs: Vec<u64> = Vec::new();
+    // Guest bytes reachable through each referenced L2 table
+    // (max over referencing views): allocated L2 entries past
+    // every referencing view's guest size name no guest byte.
+    let mut l2_limits: Vec<(u64, u128)> = Vec::new();
     let mut copied_clusters: Vec<u64> = Vec::new();
-    for &(l1_offset, l1_size, active) in &l1_tables {
+    let l1_coverage = (cluster / 8) as u128 * cluster as u128;
+    for &(l1_offset, l1_size, active, guest_limit) in &l1_tables {
         if l1_size as u64 > budget {
             return None;
         }
         budget -= l1_size as u64;
         let mut this_view: Vec<u64> = Vec::new();
-        let scanned = scan_entries(file, l1_offset, l1_size as u64, &mut |_, entry| {
+        let scanned = scan_entries(file, l1_offset, l1_size as u64, &mut |index, entry| {
             if entry == 0 {
                 return true;
+            }
+            // L1 headroom past the guest size must stay zero:
+            // an allocated entry there maps guest bytes that do
+            // not exist (hidden data / shrink residue).
+            if index as u128 * l1_coverage >= guest_limit {
+                return false;
             }
             // Bit 63 copied; bits 62..56 and 8..0 reserved.
             match entry_range(entry, 0x7f00_0000_0000_01ff) {
@@ -1459,6 +1486,7 @@ fn validate_qcow2_structure(
                         }
                     }
                     this_view.push(packed);
+                    l2_limits.push((range.0, guest_limit - index as u128 * l1_coverage));
                     true
                 }
                 None => false,
@@ -1577,67 +1605,79 @@ fn validate_qcow2_structure(
     let entries_per_l2 = cluster / 8;
     let mut standard_clusters: Vec<u64> = Vec::new();
     let mut compressed_spans: Vec<(u64, u64)> = Vec::new();
+    l2_limits.sort_unstable();
+    let mut l2_limit_of: Vec<(u64, u128)> = Vec::new();
+    for (offset, remaining) in l2_limits {
+        match l2_limit_of.last_mut() {
+            Some((last, max)) if *last == offset => *max = (*max).max(remaining),
+            _ => l2_limit_of.push((offset, remaining)),
+        }
+    }
     for &(l2_offset, weight, active) in &distinct_l2 {
         if entries_per_l2 > budget {
             return None;
         }
         budget -= entries_per_l2;
         let weight = weight as usize;
-        let scanned =
-            scan_entries(
-                file,
-                l2_offset,
-                entries_per_l2,
-                &mut |_, entry| match parse_qcow2_l2_entry(
-                    entry,
-                    header.version,
-                    header.cluster_bits,
-                    cluster,
-                    file_len,
-                ) {
-                    Some(Qcow2L2Ref::Unallocated) => true,
-                    Some(Qcow2L2Ref::Standard { offset, copied }) => {
-                        if qcow2_ranges_overlap(&metadata_ranges, offset, offset + cluster)
-                            || refs.len() + weight > MAX_QCOW2_AUDIT_REFERENCES
-                            || standard_clusters.len() >= MAX_QCOW2_AUDIT_REFERENCES
-                        {
+        let guest_remaining = l2_limit_of
+            .binary_search_by_key(&l2_offset, |&(o, _)| o)
+            .map(|i| l2_limit_of[i].1)
+            .unwrap_or(0);
+        let scanned = scan_entries(file, l2_offset, entries_per_l2, &mut |index, entry| {
+            match parse_qcow2_l2_entry(
+                entry,
+                header.version,
+                header.cluster_bits,
+                cluster,
+                file_len,
+            ) {
+                Some(Qcow2L2Ref::Unallocated) => true,
+                Some(Qcow2L2Ref::Standard { offset, copied }) => {
+                    // Allocated past every referencing view's
+                    // guest size: no guest byte names it.
+                    if index as u128 * cluster as u128 >= guest_remaining
+                        || qcow2_ranges_overlap(&metadata_ranges, offset, offset + cluster)
+                        || refs.len() + weight > MAX_QCOW2_AUDIT_REFERENCES
+                        || standard_clusters.len() >= MAX_QCOW2_AUDIT_REFERENCES
+                    {
+                        return false;
+                    }
+                    for _ in 0..weight {
+                        refs.push(offset / cluster);
+                    }
+                    standard_clusters.push(offset / cluster);
+                    if active && copied {
+                        if copied_clusters.len() >= MAX_QCOW2_AUDIT_REFERENCES {
                             return false;
                         }
+                        copied_clusters.push(offset / cluster);
+                    }
+                    true
+                }
+                Some(Qcow2L2Ref::Compressed { start, sector_end }) => {
+                    if index as u128 * cluster as u128 >= guest_remaining
+                        || qcow2_ranges_overlap(&metadata_ranges, start, sector_end)
+                        || compressed_spans.len() >= MAX_QCOW2_AUDIT_REFERENCES
+                    {
+                        return false;
+                    }
+                    let first = start / cluster;
+                    let last = (sector_end - 1) / cluster;
+                    let host_clusters = (last - first + 1) as usize;
+                    if refs.len() + host_clusters * weight > MAX_QCOW2_AUDIT_REFERENCES {
+                        return false;
+                    }
+                    for host in first..=last {
                         for _ in 0..weight {
-                            refs.push(offset / cluster);
+                            refs.push(host);
                         }
-                        standard_clusters.push(offset / cluster);
-                        if active && copied {
-                            if copied_clusters.len() >= MAX_QCOW2_AUDIT_REFERENCES {
-                                return false;
-                            }
-                            copied_clusters.push(offset / cluster);
-                        }
-                        true
                     }
-                    Some(Qcow2L2Ref::Compressed { start, sector_end }) => {
-                        if qcow2_ranges_overlap(&metadata_ranges, start, sector_end)
-                            || compressed_spans.len() >= MAX_QCOW2_AUDIT_REFERENCES
-                        {
-                            return false;
-                        }
-                        let first = start / cluster;
-                        let last = (sector_end - 1) / cluster;
-                        let host_clusters = (last - first + 1) as usize;
-                        if refs.len() + host_clusters * weight > MAX_QCOW2_AUDIT_REFERENCES {
-                            return false;
-                        }
-                        for host in first..=last {
-                            for _ in 0..weight {
-                                refs.push(host);
-                            }
-                        }
-                        compressed_spans.push((start, sector_end));
-                        true
-                    }
-                    None => false,
-                },
-            );
+                    compressed_spans.push((start, sector_end));
+                    true
+                }
+                None => false,
+            }
+        });
         if !scanned {
             return None;
         }
@@ -1651,7 +1691,7 @@ fn validate_qcow2_structure(
     // parseable above) collecting its standard clusters and
     // compressed spans. Identical references across views
     // are snapshot sharing and pass.
-    for &(l1_offset, l1_size, _) in &l1_tables {
+    for &(l1_offset, l1_size, _, _) in &l1_tables {
         if l1_size as u64 > budget {
             return None;
         }
@@ -2414,6 +2454,19 @@ fn foreign_magic(head: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// The image format a qcow2 backing-format name claims, for
+/// the formats this reader can verify. Anything else (vpc,
+/// parallels, qcow, a forged token) is unverifiable here.
+fn backing_format_kind(fmt: &str) -> Option<ImageFormat> {
+    match fmt {
+        "qcow2" => Some(ImageFormat::Qcow2),
+        "raw" => Some(ImageFormat::Raw),
+        "vdi" => Some(ImageFormat::Vdi),
+        "vmdk" => Some(ImageFormat::Vmdk),
+        _ => None,
+    }
+}
+
 pub fn inspect_image(path: &Path) -> ImageInspection {
     let mut warnings = Vec::new();
     let ext_format = ImageFormat::from_extension(path);
@@ -2610,12 +2663,35 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
         if h.encrypted {
             warnings.push("image is encrypted; QEMU will need the key at launch".into());
         }
+        if h.bitmap_directory.is_some() && !h.autoclear_bitmaps {
+            warnings.push(
+                "bitmaps autoclear bit is clear: bitmap data is \
+                 inconsistent and must not be trusted for backup, \
+                 even with no in-use bitmap"
+                    .into(),
+            );
+        }
         if h.backing_file.is_some() {
             warnings.push(
                 "image has a backing file; moving or deleting the base \
                  breaks this image"
                     .into(),
             );
+            match h.backing_format.as_deref() {
+                None => warnings.push(
+                    "image has a backing file but no backing format \
+                     extension: QEMU must probe the backing format, \
+                     which modern QEMU refuses or warns on; set the \
+                     backing format explicitly"
+                        .into(),
+                ),
+                Some(fmt) if backing_format_kind(fmt).is_none() => warnings.push(format!(
+                    "backing format {fmt:?} is not a format this reader \
+                     can verify (qcow2/raw/vdi/vmdk); the backing chain \
+                     cannot be validated"
+                )),
+                Some(_) => {}
+            }
         }
     }
     ImageInspection {
@@ -2637,6 +2713,8 @@ pub fn validate_backing_chain(path: &Path) -> Result<Vec<PathBuf>, String> {
     const MAX_DEPTH: usize = 16;
     let mut chain: Vec<PathBuf> = Vec::new();
     let mut current = path.to_path_buf();
+    // Format the previous image's header declares for this one.
+    let mut expected: Option<String> = None;
     loop {
         let canonical = std::fs::canonicalize(&current).unwrap_or_else(|_| current.clone());
         if chain.contains(&canonical) {
@@ -2699,7 +2777,35 @@ pub fn validate_backing_chain(path: &Path) -> Result<Vec<PathBuf>, String> {
                 claimed.label()
             ));
         }
+        if let Some(fmt) = &expected {
+            // The declared backing format is what QEMU opens
+            // the backing file as: a mismatch (or a driver this
+            // reader cannot verify) breaks the chain however
+            // well the file parses as something else.
+            let matches = match backing_format_kind(fmt) {
+                Some(ImageFormat::Raw) => {
+                    !inspection.format_verified
+                        && !inspection
+                            .warnings
+                            .iter()
+                            .any(|w| w.contains("does not parse"))
+                }
+                Some(kind) => inspection.format_verified && inspection.format == kind,
+                None => false,
+            };
+            if !matches {
+                return Err(format!(
+                    "backing image {} does not verify as its declared \
+                     backing format {fmt:?}",
+                    current.display()
+                ));
+            }
+        }
         chain.push(canonical);
+        expected = inspection
+            .qcow2
+            .as_ref()
+            .and_then(|h| h.backing_format.clone());
         match inspection.qcow2.and_then(|h| h.backing_file) {
             Some(backing) => {
                 let backing = PathBuf::from(backing);
@@ -2804,6 +2910,52 @@ pub struct VmImageRegistry {
     snapshots: Vec<Snapshot>,
 }
 
+/// Lexically normalized path for alias comparison: `.` and
+/// resolvable `..` components folded, so `dir/sub/../a.qcow2`
+/// and `dir/a.qcow2` compare equal without touching the disk.
+fn normalized_path_key(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Do two paths name the same file? Lexical normalization,
+/// canonicalization (symlinked directories), and -- on Unix --
+/// device/inode identity (hard links) all count: registering
+/// one disk under two names, or an overlay aliasing its base,
+/// makes delete/revert plans destroy the wrong file.
+fn paths_alias(a: &Path, b: &Path) -> bool {
+    if normalized_path_key(a) == normalized_path_key(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if (ma.dev(), ma.ino()) == (mb.dev(), mb.ino()) {
+                return true;
+            }
+        }
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 impl VmImageRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -2845,9 +2997,19 @@ impl VmImageRegistry {
         if self.image(&image.id).is_some() {
             return Err(format!("image id {:?} already exists", image.id));
         }
-        if self.images.iter().any(|i| i.path == image.path) {
+        if self
+            .images
+            .iter()
+            .any(|i| paths_alias(&i.path, &image.path))
+            || self
+                .snapshots
+                .iter()
+                .filter_map(|s| s.overlay_path.as_ref())
+                .any(|o| paths_alias(o, &image.path))
+        {
             return Err(format!(
-                "path {} is already registered",
+                "path {} is already registered (or aliases a registered \
+                 image/overlay)",
                 image.path.display()
             ));
         }
@@ -2890,8 +3052,34 @@ impl VmImageRegistry {
                 None => return Err(format!("parent snapshot {parent:?} not found")),
             }
         }
-        if snapshot.kind == SnapshotKind::ExternalOverlay && snapshot.overlay_path.is_none() {
-            return Err("external overlay snapshot needs an overlay path".into());
+        match (snapshot.kind, &snapshot.overlay_path) {
+            (SnapshotKind::ExternalOverlay, None) => {
+                return Err("external overlay snapshot needs an overlay path".into());
+            }
+            (SnapshotKind::ExternalOverlay, Some(overlay)) if overlay.as_os_str().is_empty() => {
+                return Err("external overlay snapshot needs an overlay path".into());
+            }
+            (SnapshotKind::Internal, Some(_)) => {
+                return Err("internal snapshot must not carry an overlay path".into());
+            }
+            _ => {}
+        }
+        if let Some(overlay) = &snapshot.overlay_path {
+            // An overlay aliasing its base, another image, or
+            // another snapshot's overlay: revert/delete of one
+            // destroys the other.
+            if self.images.iter().any(|i| paths_alias(&i.path, overlay))
+                || self
+                    .snapshots
+                    .iter()
+                    .filter_map(|s| s.overlay_path.as_ref())
+                    .any(|o| paths_alias(o, overlay))
+            {
+                return Err(format!(
+                    "overlay path {} aliases a registered image or overlay",
+                    overlay.display()
+                ));
+            }
         }
         self.snapshots.push(snapshot);
         // Cycle guard: a fresh node cannot cycle by construction
@@ -3192,7 +3380,7 @@ fn validate_image_registry_for_save(registry: &VmImageRegistry) -> std::io::Resu
         }
         if registry.images[..i]
             .iter()
-            .any(|other| other.id == image.id || other.path == image.path)
+            .any(|other| other.id == image.id || paths_alias(&other.path, &image.path))
         {
             return Err(invalid(format!(
                 "image {:?} duplicates an earlier id or path; refusing to save",
@@ -3227,6 +3415,29 @@ fn validate_image_registry_for_save(registry: &VmImageRegistry) -> std::io::Resu
                 "external overlay snapshot {:?} has no overlay path; refusing to save",
                 snap.id
             )));
+        }
+        if snap.kind == SnapshotKind::Internal && snap.overlay_path.is_some() {
+            return Err(invalid(format!(
+                "internal snapshot {:?} carries an overlay path; refusing to save",
+                snap.id
+            )));
+        }
+        if let Some(overlay) = &snap.overlay_path {
+            if registry
+                .images
+                .iter()
+                .any(|img| paths_alias(&img.path, overlay))
+                || registry.snapshots[..i]
+                    .iter()
+                    .filter_map(|s| s.overlay_path.as_ref())
+                    .any(|o| paths_alias(o, overlay))
+            {
+                return Err(invalid(format!(
+                    "snapshot {:?} overlay aliases a registered image or \
+                     overlay; refusing to save",
+                    snap.id
+                )));
+            }
         }
         if let Some(overlay) = &snap.overlay_path {
             if overlay.to_str().is_none() {
@@ -3481,6 +3692,11 @@ pub fn plan_snapshot_create(
     if !valid_snapshot_name(&snapshot.name) {
         return Err(vec![format!("invalid snapshot name {:?}", snapshot.name)]);
     }
+    if snapshot.kind == SnapshotKind::Internal && snapshot.overlay_path.is_some() {
+        return Err(vec![
+            "internal snapshot must not carry an overlay path".into()
+        ]);
+    }
     match snapshot.kind {
         SnapshotKind::Internal => Ok(ImagePlan {
             argv: Some(vec![
@@ -3501,11 +3717,22 @@ pub fn plan_snapshot_create(
                 .overlay_path
                 .clone()
                 .ok_or_else(|| vec!["overlay snapshot has no overlay path".to_string()])?;
-            if overlay.exists() {
+            if paths_alias(&overlay, &image.path) {
+                return Err(vec![format!(
+                    "overlay {} aliases its base image; refusing",
+                    overlay.display()
+                )]);
+            }
+            // symlink_metadata, not exists(): a dangling-symlink
+            // overlay would be written through by qemu-img create.
+            if std::fs::symlink_metadata(&overlay).is_ok() {
                 return Err(vec![format!(
                     "overlay {} already exists; refusing to overwrite",
                     overlay.display()
                 )]);
+            }
+            if overlay.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+                refuse_symlinked_dest_parent(&overlay).map_err(|e| vec![e])?;
             }
             Ok(ImagePlan {
                 argv: Some(vec![
@@ -4037,6 +4264,11 @@ pub fn image_command_plan(plan: &ImagePlan) -> Result<CommandPlan, ExecError> {
             {
                 return Err(bad_shape("create -f qcow2 -b <backing> -F qcow2 <overlay>"));
             }
+            if paths_alias(Path::new(&argv[5]), Path::new(&argv[8])) {
+                return Err(ExecError::InvalidPlan(
+                    "overlay destination aliases its backing image; refusing".into(),
+                ));
+            }
             require_image(&argv[5])?;
             require_fresh_dest(&argv[8])?;
         }
@@ -4132,37 +4364,71 @@ pub struct ParsedSnapshot {
     pub vm_clock: String,
 }
 
-/// Parse `qemu-img snapshot -l` output. Columns are whitespace
-/// separated with a two-word date (`2026-12-16 04:00:00`); the
-/// header and `Snapshot list:` lines are skipped.
+/// Parse `qemu-img snapshot -l` output. Strict row shape:
+/// `ID TAG <size> <unit> YYYY-MM-DD HH:MM:SS HH:MM:SS.mmm
+/// [ICOUNT|--]`, with a real calendar date (qcow2 snapshot
+/// dates cannot predate 1970), a qemu-printed size/unit, and
+/// no trailing fields. A forged or truncated row is skipped,
+/// never half-parsed into a snapshot the registry then trusts;
+/// the header and `Snapshot list:` lines are skipped. Tag
+/// validity is reconcile's call, so an odd-but-real tag still
+/// reaches it and is reported there.
 pub fn parse_qemu_snapshot_list(text: &str) -> Vec<ParsedSnapshot> {
     let mut out = Vec::new();
     for line in text.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 6 || fields[0] == "ID" || fields[0] == "Snapshot" {
+        if fields.is_empty()
+            || fields == ["Snapshot", "list:"]
+            || fields == ["ID", "TAG", "VM_SIZE", "DATE", "VM_CLOCK"]
+            || fields == ["ID", "TAG", "VM_SIZE", "DATE", "VM_CLOCK", "ICOUNT"]
+        {
             continue;
         }
-        // ID TAG VM_SIZE DATE TIME VM_CLOCK [ICOUNT]
-        // VM_SIZE itself contains a space ("1.2 GiB"), so anchor on
-        // the date field instead of fixed column indexes.
-        let is_date = |f: &str| {
-            f.len() == 10
-                && f.as_bytes()[4] == b'-'
-                && f.as_bytes()[7] == b'-'
-                && f.chars().filter(|c| c.is_ascii_digit()).count() == 8
-        };
-        let Some(date_idx) = fields.iter().position(|f| is_date(f)) else {
+        if !(7..=8).contains(&fields.len()) {
             continue;
+        }
+        // VM_SIZE is exactly "<number> <unit>" as qemu prints it.
+        let size_ok = {
+            let n = fields[2];
+            let (int, frac) = match n.split_once('.') {
+                Some((i, f)) => (i, Some(f)),
+                None => (n, None),
+            };
+            !int.is_empty()
+                && int.bytes().all(|c| c.is_ascii_digit())
+                && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|c| c.is_ascii_digit()))
+                && matches!(
+                    fields[3],
+                    "B" | "KiB" | "MiB" | "GiB" | "TiB" | "PiB" | "EiB"
+                )
         };
-        if date_idx < 3 || fields.len() < date_idx + 3 {
+        let date = format!("{} {}", fields[4], fields[5]);
+        // VM_CLOCK: hours (at least two digits, may exceed 24)
+        // :MM:SS.mmm with real minute/second ranges.
+        let clock_ok = {
+            let parts: Vec<&str> = fields[6].split(':').collect();
+            parts.len() == 3
+                && parts[0].len() >= 2
+                && parts[0].bytes().all(|c| c.is_ascii_digit())
+                && parts[1].len() == 2
+                && parts[1].parse::<u32>().is_ok_and(|m| m < 60)
+                && parts[2].len() == 6
+                && parts[2].as_bytes()[2] == b'.'
+                && parts[2][..2].parse::<u32>().is_ok_and(|s| s < 60)
+                && parts[2][3..].bytes().all(|c| c.is_ascii_digit())
+        };
+        let icount_ok = fields
+            .get(7)
+            .is_none_or(|f| *f == "--" || f.bytes().all(|c| c.is_ascii_digit()));
+        if !size_ok || !clock_ok || !icount_ok || listing_date_unix(&date).is_none() {
             continue;
         }
         out.push(ParsedSnapshot {
             id: fields[0].to_string(),
             tag: fields[1].to_string(),
-            vm_size: fields[2..date_idx].join(" "),
-            date: format!("{} {}", fields[date_idx], fields[date_idx + 1]),
-            vm_clock: fields[date_idx + 2].to_string(),
+            vm_size: format!("{} {}", fields[2], fields[3]),
+            date,
+            vm_clock: fields[6].to_string(),
         });
     }
     out
@@ -4208,22 +4474,45 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 /// Out-of-range fields are rejected rather than normalized.
 fn listing_date_unix(date: &str) -> Option<i64> {
     let (d, t) = date.split_once(' ')?;
-    let mut dp = d.split('-');
-    let (y, m, day) = (
-        dp.next()?.parse::<i64>().ok()?,
-        dp.next()?.parse::<u32>().ok()?,
-        dp.next()?.parse::<u32>().ok()?,
-    );
-    if dp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+    let dp: Vec<&str> = d.split('-').collect();
+    let tp: Vec<&str> = t.split(':').collect();
+    if dp.len() != 3 || tp.len() != 3 {
         return None;
     }
-    let mut tp = t.split(':');
-    let (hh, mm, ss) = (
-        tp.next()?.parse::<i64>().ok()?,
-        tp.next()?.parse::<i64>().ok()?,
-        tp.next()?.parse::<i64>().ok()?,
+    // Exact qemu field widths; a snapshot date_sec is a u32
+    // epoch, so pre-1970 (or five-digit) years are forged.
+    if dp[0].len() != 4
+        || dp[1].len() != 2
+        || dp[2].len() != 2
+        || tp.iter().any(|f| f.len() != 2)
+        || !dp
+            .iter()
+            .chain(tp.iter())
+            .all(|f| f.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let (y, m, day) = (
+        dp[0].parse::<i64>().ok()?,
+        dp[1].parse::<u32>().ok()?,
+        dp[2].parse::<u32>().ok()?,
     );
-    if tp.next().is_some()
+    let (hh, mm, ss) = (
+        tp[0].parse::<i64>().ok()?,
+        tp[1].parse::<i64>().ok()?,
+        tp[2].parse::<i64>().ok()?,
+    );
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days_in_month = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1970..=9999).contains(&y)
+        || day == 0
+        || day > days_in_month
         || !(0..24).contains(&hh)
         || !(0..60).contains(&mm)
         || !(0..60).contains(&ss)
@@ -7937,5 +8226,363 @@ mod proof11_tests {
             assert!(!verified(&dir, name, bytes), "{name} verified");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+    const C: u64 = 65536;
+    fn p32(b: &mut [u8], o: usize, v: u32) {
+        b[o..o + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    fn p64(b: &mut [u8], o: usize, v: u64) {
+        b[o..o + 8].copy_from_slice(&v.to_be_bytes());
+    }
+    fn p16(b: &mut [u8], o: usize, v: u16) {
+        b[o..o + 2].copy_from_slice(&v.to_be_bytes());
+    }
+    /// clusters: 0 hdr 1 rc-table 2 rc-block 3 L1 4 snap-table 5 snap-L1 6.. data
+    fn img(
+        virtual_bytes: u64,
+        l1_size: u32,
+        snaps: u32,
+        backing: Option<(&str, Option<&str>)>,
+    ) -> Vec<u8> {
+        let total = 10u64;
+        let mut b = vec![0u8; (total * C) as usize];
+        b[0..4].copy_from_slice(b"QFI\xfb");
+        p32(&mut b, 4, 3);
+        p32(&mut b, 20, 16);
+        p64(&mut b, 24, virtual_bytes);
+        p32(&mut b, 36, l1_size);
+        p64(&mut b, 40, 3 * C);
+        p64(&mut b, 48, C);
+        p32(&mut b, 56, 1);
+        p32(&mut b, 60, snaps);
+        p64(&mut b, 64, if snaps > 0 { 4 * C } else { 0 });
+        p32(&mut b, 96, 4);
+        p32(&mut b, 100, 104);
+        p64(&mut b, C as usize, 2 * C);
+        for i in 0..total as usize {
+            p16(&mut b, 2 * C as usize + i * 2, 1);
+        }
+        if snaps > 0 {
+            let e = 4 * C as usize;
+            p64(&mut b, e, 5 * C);
+            p32(&mut b, e + 8, l1_size);
+            p16(&mut b, e + 12, 2);
+            p16(&mut b, e + 14, 4);
+            p32(&mut b, e + 16, 1_700_000_000);
+            b[e + 40..e + 42].copy_from_slice(b"s0");
+            b[e + 42..e + 46].copy_from_slice(b"sn00");
+        }
+        if let Some((name, fmt)) = backing {
+            p64(&mut b, 8, 512);
+            p32(&mut b, 16, name.len() as u32);
+            b[512..512 + name.len()].copy_from_slice(name.as_bytes());
+            if let Some(fmt) = fmt {
+                p32(&mut b, 104, 0xe279_2aca);
+                p32(&mut b, 108, fmt.len() as u32);
+                b[112..112 + fmt.len()].copy_from_slice(fmt.as_bytes());
+                let next = 112 + fmt.len().div_ceil(8) * 8;
+                p32(&mut b, next, 0);
+                p32(&mut b, next + 4, 0);
+            }
+        }
+        b
+    }
+    fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    #[test]
+    fn proof13_backing_format_enforced() {
+        let dir = fixture_dir("proof13-backing");
+        write(&dir, "base.qcow2", &img(1 << 28, 1, 0, None));
+        // Declared format contradicts the actual backing image:
+        // QEMU would open the qcow2 base as raw/vmdk or refuse
+        // the unknown driver; the chain must not verify.
+        for fmt in ["raw", "vmdk", "vdi", "parallels", "nonsense"] {
+            let p = write(
+                &dir,
+                "ov.qcow2",
+                &img(1 << 28, 1, 0, Some(("base.qcow2", Some(fmt)))),
+            );
+            assert!(
+                validate_backing_chain(&p).is_err(),
+                "backing_format={fmt} chain verified"
+            );
+        }
+        let p = write(
+            &dir,
+            "ov.qcow2",
+            &img(1 << 28, 1, 0, Some(("base.qcow2", Some("qcow2")))),
+        );
+        assert_eq!(
+            validate_backing_chain(&p).unwrap().len(),
+            2,
+            "matching format"
+        );
+        // No backing_format: probing is a security-relevant
+        // fallback QEMU warns/refuses on; inspect must say so.
+        let p = write(
+            &dir,
+            "ov.qcow2",
+            &img(1 << 28, 1, 0, Some(("base.qcow2", None))),
+        );
+        let got = inspect_image(&p);
+        assert!(got.format_verified);
+        assert!(
+            got.warnings.iter().any(|w| w.contains("backing format")),
+            "missing backing format silent: {:?}",
+            got.warnings
+        );
+        // Unknown driver name warns at inspect time too.
+        let p = write(
+            &dir,
+            "ov.qcow2",
+            &img(1 << 28, 1, 0, Some(("base.qcow2", Some("nonsense")))),
+        );
+        let got = inspect_image(&p);
+        assert!(
+            got.warnings.iter().any(|w| w.contains("backing format")),
+            "unknown backing format silent: {:?}",
+            got.warnings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof13_l1_l2_past_virtual_size_refused() {
+        let dir = fixture_dir("proof13-l1l2");
+        // Virtual size = one guest cluster. L1 has headroom
+        // (size 2) but entry 1 names an L2 past the guest disk.
+        let mut b = img(C, 2, 0, None);
+        p64(&mut b, 3 * C as usize + 8, (1 << 63) | 6 * C);
+        let p = write(&dir, "a.qcow2", &b);
+        assert!(
+            !inspect_image(&p).format_verified,
+            "active L1 past virtual verified"
+        );
+        // Headroom with zero entries is legitimate.
+        let p = write(&dir, "a.qcow2", &img(C, 2, 0, None));
+        assert!(inspect_image(&p).format_verified, "zero headroom refused");
+        // L2 entry 1 = guest offset C, past the virtual size.
+        let mut b = img(C, 1, 0, None);
+        p64(&mut b, 3 * C as usize, (1 << 63) | 6 * C);
+        p64(&mut b, 6 * C as usize + 8, (1 << 63) | 7 * C);
+        let p = write(&dir, "a.qcow2", &b);
+        assert!(
+            !inspect_image(&p).format_verified,
+            "active L2 past virtual verified"
+        );
+        // Entry 0 (inside) allocated verifies.
+        let mut b = img(C, 1, 0, None);
+        p64(&mut b, 3 * C as usize, (1 << 63) | 6 * C);
+        p64(&mut b, 6 * C as usize, (1 << 63) | 7 * C);
+        let p = write(&dir, "a.qcow2", &b);
+        assert!(inspect_image(&p).format_verified, "in-range L2 refused");
+        // Snapshot L1/L2 past disk+vmstate (vmstate 0 here).
+        let mut b = img(C, 2, 1, None);
+        p64(&mut b, 5 * C as usize + 8, 6 * C);
+        let p = write(&dir, "a.qcow2", &b);
+        assert!(
+            !inspect_image(&p).format_verified,
+            "snapshot L1 past virtual verified"
+        );
+        let mut b = img(C, 1, 1, None);
+        p64(&mut b, 5 * C as usize, 6 * C);
+        p64(&mut b, 6 * C as usize + 8, 7 * C);
+        let p = write(&dir, "a.qcow2", &b);
+        assert!(
+            !inspect_image(&p).format_verified,
+            "snapshot L2 past virtual verified"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof13_bitmap_autoclear_clear_warns() {
+        let dir = fixture_dir("proof13-bitmap");
+        // Bitmap directory present, autoclear clear, no in-use
+        // flag: dirty bits are still inconsistent by spec.
+        let mut b = img(C, 1, 0, None);
+        let d = 6 * C as usize; // directory
+        p32(&mut b, d, 1);
+        p32(&mut b, d + 4, 0);
+        p64(&mut b, d + 8, 7 * C);
+        p64(&mut b, d + 16, 65536);
+        p16(&mut b, d + 24, 3);
+        p16(&mut b, d + 26, 0);
+        p32(&mut b, d + 28, 2);
+        b[d + 32..d + 35].copy_from_slice(b"bm0");
+        p64(&mut b, 7 * C as usize, 1); // all-zeroes entry
+        p32(&mut b, 104, 0x2385_2875);
+        p32(&mut b, 108, 24);
+        p32(&mut b, 112, 1);
+        p32(&mut b, 116, 0);
+        p64(&mut b, 120, 40);
+        p64(&mut b, 128, 6 * C);
+        let got = inspect_image(&write(&dir, "a.qcow2", &b));
+        assert!(got.format_verified, "bitmap image: {:?}", got.warnings);
+        assert!(
+            got.warnings.iter().any(|w| w.contains("autoclear")),
+            "autoclear-clear silent: {:?}",
+            got.warnings
+        );
+        // Autoclear set: no such warning.
+        p64(&mut b, 88, 1);
+        let got = inspect_image(&write(&dir, "a.qcow2", &b));
+        assert!(got.format_verified);
+        assert!(
+            !got.warnings.iter().any(|w| w.contains("autoclear")),
+            "{:?}",
+            got.warnings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof13_registry_overlay_aliasing_refused() {
+        let dir = fixture_dir("proof13-alias");
+        let image = |id: &str, path: PathBuf| VmImage {
+            id: id.into(),
+            name: id.into(),
+            path,
+            guest: GuestOs::Linux,
+            created_unix: 1,
+            notes: String::new(),
+        };
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(image("a", dir.join("a.qcow2"))).unwrap();
+        // Same file under a different spelling / second name.
+        assert!(
+            reg.add_image(image("b", dir.join("./a.qcow2"))).is_err(),
+            "./ alias"
+        );
+        assert!(
+            reg.add_image(image("b", dir.join("sub/../a.qcow2")))
+                .is_err(),
+            "../ alias"
+        );
+        reg.add_image(image("b", dir.join("b.qcow2"))).unwrap();
+        let snap = |id: &str, kind: SnapshotKind, overlay: Option<PathBuf>| Snapshot {
+            id: id.into(),
+            image_id: "a".into(),
+            name: id.into(),
+            parent: None,
+            kind,
+            overlay_path: overlay,
+            created_unix: 1,
+            description: String::new(),
+        };
+        // Overlay pointing at its own base / another image.
+        assert!(
+            reg.add_snapshot(snap(
+                "s1",
+                SnapshotKind::ExternalOverlay,
+                Some(dir.join("./a.qcow2"))
+            ))
+            .is_err(),
+            "overlay == own base"
+        );
+        assert!(
+            reg.add_snapshot(snap(
+                "s1",
+                SnapshotKind::ExternalOverlay,
+                Some(dir.join("b.qcow2"))
+            ))
+            .is_err(),
+            "overlay == other image"
+        );
+        // Internal snapshot carrying an overlay path.
+        assert!(
+            reg.add_snapshot(snap(
+                "s1",
+                SnapshotKind::Internal,
+                Some(dir.join("ov.qcow2"))
+            ))
+            .is_err(),
+            "internal with overlay"
+        );
+        reg.add_snapshot(snap(
+            "s1",
+            SnapshotKind::ExternalOverlay,
+            Some(dir.join("ov.qcow2")),
+        ))
+        .unwrap();
+        // Second snapshot sharing the same overlay file.
+        assert!(
+            reg.add_snapshot(snap(
+                "s2",
+                SnapshotKind::ExternalOverlay,
+                Some(dir.join("./ov.qcow2"))
+            ))
+            .is_err(),
+            "shared overlay"
+        );
+        // Image registration aliasing an existing overlay.
+        assert!(
+            reg.add_image(image("c", dir.join("ov.qcow2"))).is_err(),
+            "image == overlay"
+        );
+        // Overlay create plan: dangling symlink dest and
+        // overlay == (missing) base must refuse.
+        let base = image("x", dir.join("missing.qcow2"));
+        let self_ov = snap(
+            "s9",
+            SnapshotKind::ExternalOverlay,
+            Some(dir.join("./missing.qcow2")),
+        );
+        assert!(
+            plan_snapshot_create(&base, &self_ov, VmState::Stopped, "qemu-img").is_err(),
+            "overlay plan onto own base"
+        );
+        #[cfg(unix)]
+        {
+            let dangling = dir.join("dangling.qcow2");
+            std::os::unix::fs::symlink(dir.join("target.qcow2"), &dangling).unwrap();
+            let ov = snap("s9", SnapshotKind::ExternalOverlay, Some(dangling));
+            assert!(
+                plan_snapshot_create(&base, &ov, VmState::Stopped, "qemu-img").is_err(),
+                "overlay plan through dangling symlink"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof13_snapshot_list_strict() {
+        let good = "Snapshot list:\nID TAG VM_SIZE DATE VM_CLOCK ICOUNT\n\
+            1 clean 0 B 2026-12-16 04:00:00 00:00:00.000 --\n\
+            2 big 1.2 GiB 2024-02-29 23:59:59 100:12:34.000 12345\n";
+        assert_eq!(parse_qemu_snapshot_list(good).len(), 2, "real listing");
+        for bad in [
+            "1 clean 0 B 2026-02-30 04:00:00 00:00:00.000 --", // no such day
+            "1 clean 0 B 2023-02-29 04:00:00 00:00:00.000 --", // not a leap year
+            "1 clean 0 B 2026-13-01 04:00:00 00:00:00.000 --",
+            "1 clean 0 B 2026-12-16 24:00:00 00:00:00.000 --",
+            "1 clean 0 B 2026-12-16 04:00:60 00:00:00.000 --",
+            "1 clean lots of bytes 2026-12-16 04:00:00 00:00:00.000 --",
+            "1 clean -1 GiB 2026-12-16 04:00:00 00:00:00.000 --",
+            "1 clean 1.2 XB 2026-12-16 04:00:00 00:00:00.000 --",
+            "1 clean 0 B 2026-12-16 04:00:00 not-a-clock --",
+            "1 clean 0 B 2026-12-16 04:00:00 00:99:00.000 --",
+            "1 clean 0 B 2026-12-16 04:00:00 00:00:00.000 -- extra",
+            "1 clean 0 B 2026-12-16 04:00:00 00:00:00.000 -5",
+            "garbage line with a 2026-12-16 date in it somewhere ok",
+        ] {
+            assert!(
+                parse_qemu_snapshot_list(bad).is_empty(),
+                "forged row parsed: {bad}"
+            );
+        }
+        assert_eq!(listing_date_unix("2026-02-30 00:00:00"), None);
+        assert_eq!(listing_date_unix("2023-02-29 00:00:00"), None);
+        assert!(listing_date_unix("2024-02-29 00:00:00").is_some());
     }
 }
