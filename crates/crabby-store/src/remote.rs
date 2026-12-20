@@ -398,7 +398,12 @@ impl Validators {
     }
     fn sanitized(value: Option<&str>) -> Option<String> {
         let value = value?.trim();
-        if value.is_empty() || value.len() > 512 || value.chars().any(|c| c.is_control()) {
+        if value.is_empty()
+            || value.len() > 512
+            || value
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_char(c))
+        {
             return None;
         }
         Some(value.to_string())
@@ -907,6 +912,10 @@ pub fn pending_staged(
     app_id: &str,
     version: &Version,
 ) -> Result<Option<StagedInstall>> {
+    // Same symlink discipline as stage/install/discard: a
+    // symlinked stage dir must not redirect the read outside
+    // the stage root.
+    ensure_no_symlink_components(stage_root, app_id, version)?;
     let dir = stage_dir_for(stage_root, app_id, version)?;
     let marker_path = dir.join("staged.txt");
     if !marker_path.is_file() {
@@ -981,8 +990,17 @@ pub fn install_staged(
             .saturating_add(existing_len(&dest)),
     )?;
     let bytes = fs::read(&staged.staged_path)?;
-    // Re-verify the exact bytes being installed (TOCTOU guard).
-    verify_file(&staged.staged_path, &staged.sha256_hex, staged.size_bytes)?;
+    // Verify the exact in-memory bytes being installed, not
+    // the path again: a swap between read and path-verify
+    // must not clobber the destination with unverified bytes.
+    if bytes.len() as u64 != staged.size_bytes
+        || hex_encode(&foundation::crypto::sha256(&bytes)) != staged.sha256_hex
+    {
+        return Err(RemoteError::HashMismatch {
+            expected: staged.sha256_hex.clone(),
+            actual: hex_encode(&foundation::crypto::sha256(&bytes)),
+        });
+    }
     write_atomic(&dest, &bytes)?;
     verify_file(&dest, &staged.sha256_hex, staged.size_bytes)?;
     write_atomic(
@@ -1298,6 +1316,29 @@ pub fn save_cached_validators(cache_dir: &Path, url: &str, validators: &Validato
             Err(e) => return Err(e.into()),
         }
     }
+    // Sidecar fields are single-line records: a newline in
+    // the URL or a validator would inject records bound to
+    // another URL. Refuse rather than write them.
+    let clean = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 2048
+            && value.trim() == value
+            && !value
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_char(c))
+    };
+    if !clean(url)
+        || validators
+            .etag
+            .as_deref()
+            .is_some_and(|v| Validators::sanitized(Some(v)).as_deref() != Some(v))
+        || validators
+            .last_modified
+            .as_deref()
+            .is_some_and(|v| Validators::sanitized(Some(v)).as_deref() != Some(v))
+    {
+        return invalid("validators carry control/format characters; refusing to persist");
+    }
     fs::create_dir_all(cache_dir)?;
     let mut text = format!("crabby-store-validators v1\nurl {url}\n");
     if let Some(etag) = &validators.etag {
@@ -1320,12 +1361,24 @@ pub fn save_cached_validators(cache_dir: &Path, url: &str, validators: &Validato
 /// unconditional fetch), never an error: validators are an
 /// optimisation, and the signature/gates decide trust.
 pub fn load_cached_validators(cache_dir: &Path, url: &str) -> Validators {
-    let Ok(text) = fs::read_to_string(cache_dir.join(VALIDATORS_FILE)) else {
+    let path = cache_dir.join(VALIDATORS_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Validators::default()
+        }
+        Ok(_) => {}
+        Err(_) => return Validators::default(),
+    }
+    let Ok(file) = fs::File::open(&path) else {
         return Validators::default();
     };
-    if text.len() > 16 * 1024 {
+    let mut buf = Vec::new();
+    if file.take(16 * 1024 + 1).read_to_end(&mut buf).is_err() || buf.len() > 16 * 1024 {
         return Validators::default();
     }
+    let Ok(text) = String::from_utf8(buf) else {
+        return Validators::default();
+    };
     let mut lines = text.lines();
     if lines.next() != Some("crabby-store-validators v1") {
         return Validators::default();
@@ -1336,10 +1389,15 @@ pub fn load_cached_validators(cache_dir: &Path, url: &str) -> Validators {
         let Some((key, value)) = line.split_once(' ') else {
             return Validators::default();
         };
+        // Duplicate keys refuse (empty), never last-wins.
         match key {
-            "url" => stored_url = Some(value.to_string()),
-            "etag" => validators.etag = Validators::sanitized(Some(value)),
-            "last-modified" => validators.last_modified = Validators::sanitized(Some(value)),
+            "url" if stored_url.is_none() => stored_url = Some(value.to_string()),
+            "etag" if validators.etag.is_none() => {
+                validators.etag = Validators::sanitized(Some(value))
+            }
+            "last-modified" if validators.last_modified.is_none() => {
+                validators.last_modified = Validators::sanitized(Some(value))
+            }
             _ => return Validators::default(),
         }
     }
@@ -2492,6 +2550,46 @@ mod tests {
         save_cached_validators(&dir, &url, &Validators::default()).unwrap();
         assert!(load_cached_validators(&dir, &url).is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof51_validators_injection_and_pending_staged_symlink_refuse() {
+        let dir = temp_dir("validators51");
+        let url = "https://example.invalid/manifest.txt";
+        // A newline in a validator must not inject sidecar
+        // records bound to another URL.
+        let evil = Validators {
+            etag: Some("x\nurl https://other.invalid/m\netag \"evil\"".into()),
+            last_modified: None,
+        };
+        assert!(save_cached_validators(&dir, url, &evil).is_err());
+        assert!(load_cached_validators(&dir, "https://other.invalid/m").is_empty());
+        // Duplicate keys in a hand-written sidecar refuse
+        // (empty validators), never last-wins.
+        fs::write(
+            dir.join(VALIDATORS_FILE),
+            format!("crabby-store-validators v1\nurl {url}\netag \"a\"\netag \"b\"\n"),
+        )
+        .unwrap();
+        assert!(load_cached_validators(&dir, url).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+
+        // pending_staged must not follow a symlinked stage dir.
+        #[cfg(unix)]
+        {
+            let root = temp_dir("pending51");
+            let stage = root.join("stage");
+            let entry = entry_for("artifacts/a.bin".into(), b"artifact");
+            let staged = stage_artifact_bytes(&entry, b"artifact", &stage, "test").unwrap();
+            assert!(pending_staged(&stage, &entry.app_id, &entry.version)
+                .unwrap()
+                .is_some());
+            let outside = root.join("outside");
+            fs::rename(&staged.stage_dir, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &staged.stage_dir).unwrap();
+            assert!(pending_staged(&stage, &entry.app_id, &entry.version).is_err());
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
