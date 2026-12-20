@@ -356,7 +356,7 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
             let end = start.checked_add(size as usize)?;
             let raw = bytes.get(start..end)?;
             let name = std::str::from_utf8(raw).ok()?;
-            if name.is_empty() || name.chars().any(|c| c.is_control()) {
+            if name.is_empty() || name.chars().any(|c| c.is_control() || is_format_spoof(c)) {
                 return None;
             }
             Some(name.to_string())
@@ -936,7 +936,7 @@ fn validate_qcow2_structure(
             let mut name = vec![0u8; name_size as usize];
             if !read_at(file, cursor + 32 + extra_size, &mut name)
                 || name.iter().any(|&c| c < 0x20 || c == 0x7f)
-                || std::str::from_utf8(&name).is_err()
+                || !utf8_no_spoof(&name)
             {
                 return None;
             }
@@ -1145,8 +1145,8 @@ fn validate_qcow2_structure(
             let mut text = vec![0u8; text_len];
             if !read_at(file, text_start, &mut text)
                 || text.iter().any(|&c| c < 0x20 || c == 0x7f)
-                || std::str::from_utf8(&text[..id_size as usize]).is_err()
-                || std::str::from_utf8(&text[id_size as usize..]).is_err()
+                || !utf8_no_spoof(&text[..id_size as usize])
+                || !utf8_no_spoof(&text[id_size as usize..])
             {
                 return None;
             }
@@ -2122,7 +2122,7 @@ fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) 
     let description_ok = description[..desc_end]
         .iter()
         .all(|&c| c >= 0x20 && c != 0x7f)
-        && std::str::from_utf8(&description[..desc_end]).is_ok()
+        && utf8_no_spoof(&description[..desc_end])
         && description[desc_end..].iter().all(|&c| c == 0);
     let parent_uuid_zero = head[0x1A8..0x1C8].iter().all(|&x| x == 0);
     // Comment field (0x00..0x40): NUL-terminated printable text
@@ -2137,7 +2137,7 @@ fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) 
     let comment_ok = comment[..comment_end]
         .iter()
         .all(|&c| (c >= 0x20 && c != 0x7f) || c == b'\n')
-        && std::str::from_utf8(&comment[..comment_end]).is_ok()
+        && utf8_no_spoof(&comment[..comment_end])
         && comment[comment_end..].iter().all(|&c| c == 0);
     let geometry_ok = (version >> 16) == 1
         && (version & 0xFFFF) <= 1
@@ -2700,13 +2700,27 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
     // a header-only fake never reports as a usable image.
     let mut head: Vec<u8> = Vec::new();
     let mut bitmap_in_use = false;
-    let mut opened_len = 0u64;
+    let mut opened_len: Option<u64> = None;
     let mut opened_file: Option<std::fs::File> = None;
-    let qcow2 = crate::textfmt::open_store_file(path, "disk image")
-        .ok()
-        .and_then(|mut f| {
+    // An open/read failure is not an empty head that happens
+    // to carry no foreign magic: without this, an unreadable
+    // raw file inspected as plain unverified raw and plans
+    // pinned a format for contents nobody read.
+    let mut read_failed = false;
+    let qcow2 = match crate::textfmt::open_store_file(path, "disk image") {
+        Err(_) => {
+            read_failed = true;
+            None
+        }
+        Ok(mut f) => {
             use std::io::Read;
-            let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let file_len = match f.metadata() {
+                Ok(m) => m.len(),
+                Err(_) => {
+                    read_failed = true;
+                    0
+                }
+            };
             let mut buf = vec![0u8; 64 * 1024];
             let mut filled = 0usize;
             let mut target = buf.len();
@@ -2716,8 +2730,14 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
                         Ok(0) => break,
                         Ok(n) => filled += n,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => return None,
+                        Err(_) => {
+                            read_failed = true;
+                            break;
+                        }
                     }
+                }
+                if read_failed {
+                    break;
                 }
                 // Grow once to the claimed header cluster (at
                 // most 2 MiB) so a backing name past 64 KiB in
@@ -2738,18 +2758,24 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
                 buf.resize(want, 0);
                 target = want;
             }
-            buf.truncate(filled);
-            head = buf.clone();
-            opened_len = file_len;
-            let header = parse_qcow2_header(&buf);
-            let validated = header.and_then(|header| {
-                let in_use = validate_qcow2_structure(&mut f, &header, file_len)?;
-                bitmap_in_use = in_use;
-                Some(header)
-            });
-            opened_file = Some(f);
-            validated
-        });
+            opened_len = Some(file_len);
+            if read_failed {
+                // Partial head: no format verdict from it.
+                None
+            } else {
+                buf.truncate(filled);
+                head = buf.clone();
+                let header = parse_qcow2_header(&buf);
+                let validated = header.and_then(|header| {
+                    let in_use = validate_qcow2_structure(&mut f, &header, file_len)?;
+                    bitmap_in_use = in_use;
+                    Some(header)
+                });
+                opened_file = Some(f);
+                validated
+            }
+        }
+    };
     // Non-qcow2 formats: VDI/VMDK headers and their block /
     // grain tables are walked against this same open file
     // (contents not read, stated in the warning); a
@@ -2757,11 +2783,10 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
     // carrying foreign magic, or a non-sector-multiple raw
     // file does not parse as what its name claims. Raw with no
     // foreign magic stays honestly unverified.
-    let file_len = if opened_len > 0 {
-        opened_len
-    } else {
-        meta.len()
-    };
+    // Size of the file actually opened/validated, not the
+    // earlier probe: a swapped-in file must not report the
+    // previous file's size to a readiness verdict.
+    let file_len = opened_len.unwrap_or_else(|| meta.len());
     let (format, format_verified) = if qcow2.is_some() {
         (ImageFormat::Qcow2, true)
     } else if opened_file
@@ -2847,6 +2872,13 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
         }
         (ext_format, false)
     };
+    if read_failed {
+        warnings.push(format!(
+            "image {} does not parse: it could not be read, so no \
+             header or contents were checked",
+            path.display()
+        ));
+    }
     if format_verified && ext_format != ImageFormat::Unknown && format != ext_format {
         warnings.push(format!(
             "named {} but the header does not parse as {}: it verifies as {} \
@@ -2910,7 +2942,7 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
         exists: true,
         format,
         format_verified,
-        size_on_disk_bytes: meta.len(),
+        size_on_disk_bytes: file_len,
         qcow2,
         warnings,
     }
@@ -3178,6 +3210,13 @@ pub fn valid_snapshot_id(id: &str) -> bool {
 
 /// Bidi/format controls that make stored text display as
 /// something other than what it is (the `esc_display` set).
+/// Strict UTF-8 with no bidi/format-spoof characters: header
+/// text fields (bitmap/snapshot names, VDI comment/description)
+/// display as what they are, or the image does not verify.
+fn utf8_no_spoof(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|s| !s.chars().any(is_format_spoof))
+}
+
 fn is_format_spoof(c: char) -> bool {
     matches!(
         c,
@@ -3197,7 +3236,10 @@ fn is_format_spoof(c: char) -> bool {
 /// Names are single-line and capped; notes/descriptions may
 /// be multi-line.
 fn valid_registry_text(text: &str, single_line: bool) -> bool {
-    (!single_line || (text.len() <= 256 && !text.contains(['\t', '\n', '\r'])))
+    // Multi-line notes/descriptions are capped too: an uncapped
+    // add could strand the registry past its own save/load cap.
+    text.len() <= if single_line { 256 } else { 4096 }
+        && (!single_line || !text.contains(['\t', '\n', '\r']))
         && !text
             .chars()
             .any(|c| is_format_spoof(c) || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')))
@@ -3224,6 +3266,16 @@ fn valid_registered_path(path: &Path) -> bool {
             .to_string_lossy()
             .chars()
             .any(|c| c.is_control() || is_format_spoof(c))
+}
+
+/// Control or bidi/format-spoof characters in a path a plan
+/// names: it displays as a different file than it creates or
+/// opens, and the registry would refuse to register the
+/// result, so plans and the spawn gate refuse it up front.
+fn path_has_spoof(path: &Path) -> bool {
+    path.to_string_lossy()
+        .chars()
+        .any(|c| c.is_control() || is_format_spoof(c))
 }
 
 /// Canonical Unix-seconds text as `to_text` writes it: digits
@@ -3804,7 +3856,8 @@ fn validate_image_registry_for_save(registry: &VmImageRegistry) -> std::io::Resu
         if !valid_snapshot_id(&image.id)
             || image.id.trim() != image.id
             || image.name.trim().is_empty()
-            || image.name.chars().any(char::is_control)
+            || !valid_registry_text(&image.name, true)
+            || !valid_registry_text(&image.notes, false)
             || !valid_registered_path(&image.path)
             || !valid_created_unix(image.created_unix)
         {
@@ -3850,16 +3903,37 @@ fn validate_image_registry_for_save(registry: &VmImageRegistry) -> std::io::Resu
                 snap.id
             )));
         }
-        if !valid_snapshot_name(&snap.name) {
+        if !valid_snapshot_name(&snap.name) || !valid_registry_text(&snap.description, false) {
             return Err(invalid(format!(
-                "snapshot {:?} has invalid name {:?}; refusing to save",
+                "snapshot {:?} has invalid name {:?} or description; refusing to save",
                 snap.id, snap.name
             )));
         }
-        if registry.image(&snap.image_id).is_none() {
+        // Same chronology/tree rules add_snapshot enforces: a
+        // mutated registry must not save a snapshot predating
+        // its image/parent, a duplicate name on one image, or
+        // a parent belonging to another image.
+        let Some(image) = registry.image(&snap.image_id) else {
             return Err(invalid(format!(
                 "snapshot {:?} references unregistered image {:?}; refusing to save",
                 snap.id, snap.image_id
+            )));
+        };
+        if snap.created_unix < image.created_unix
+            || registry.snapshots[..i]
+                .iter()
+                .any(|other| other.image_id == snap.image_id && other.name == snap.name)
+            || snap.parent.as_ref().is_some_and(|parent| {
+                registry.snapshot(parent).is_none_or(|p| {
+                    p.image_id != snap.image_id || snap.created_unix < p.created_unix
+                })
+            })
+        {
+            return Err(invalid(format!(
+                "snapshot {:?} predates its image/parent, duplicates a \
+                 snapshot name on its image, or has a parent on another \
+                 image; refusing to save",
+                snap.id
             )));
         }
         if registry.snapshots[..i]
@@ -4151,7 +4225,9 @@ fn require_qemu_img(qemu_img: &str) -> Result<(), Vec<String>> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if qemu_img.chars().any(|c| c.is_control())
+    if qemu_img
+        .chars()
+        .any(|c| c.is_control() || is_format_spoof(c))
         || (basename != "qemu-img" && basename != "qemu-img.exe")
     {
         return Err(vec![format!(
@@ -4188,9 +4264,9 @@ fn qemu_format_name(format: ImageFormat) -> &'static str {
 fn pinned_source_format(
     path: &Path,
 ) -> Result<(ImageFormat, Vec<String>, Option<Qcow2Header>), String> {
-    if !path.is_absolute() || path.to_string_lossy().chars().any(|c| c.is_control()) {
+    if !path.is_absolute() || path_has_spoof(path) {
         return Err(format!(
-            "image path {} is not an absolute, control-free path; refusing to plan qemu-img against it",
+            "image path {} is not an absolute, control/spoof-free path; refusing to plan qemu-img against it",
             path.display()
         ));
     }
@@ -4266,9 +4342,9 @@ fn pinned_source_format(
 /// another format's extension, relative, or control-bearing:
 /// the next plan would pin a format from that name.
 fn refuse_mislabelled_qcow2_dest(dest: &Path) -> Result<(), String> {
-    if !dest.is_absolute() || dest.to_string_lossy().chars().any(|c| c.is_control()) {
+    if !dest.is_absolute() || path_has_spoof(dest) {
         return Err(format!(
-            "destination {} is not an absolute, control-free path; refusing",
+            "destination {} is not an absolute, control/spoof-free path; refusing",
             dest.display()
         ));
     }
@@ -4810,8 +4886,8 @@ pub fn plan_create_image(
             dest.display()
         ));
     }
-    if dest.to_string_lossy().chars().any(|c| c.is_control()) {
-        errors.push("image path contains control characters".into());
+    if path_has_spoof(dest) {
+        errors.push("image path contains control or format-spoof characters".into());
     }
     if let Err(e) = refuse_symlinked_dest_parent(dest) {
         errors.push(e);
@@ -4893,12 +4969,35 @@ pub fn plan_create_image(
 /// Overlay revert/delete plans carry no argv (they are file
 /// operations); they are refused here rather than approximated.
 pub fn image_command_plan(plan: &ImagePlan) -> Result<CommandPlan, ExecError> {
+    // Steps/warnings become user-visible command notes: a
+    // hand-built plan must not smuggle control/spoof text (or
+    // an unbounded note) past the spawn gate into the log.
+    if plan
+        .steps
+        .iter()
+        .chain(plan.warnings.iter())
+        .any(|n| n.len() > 4096 || n.chars().any(|c| c.is_control() || is_format_spoof(c)))
+    {
+        return Err(ExecError::InvalidPlan(
+            "image plan notes (steps/warnings) contain control or \
+             format-spoof characters, or exceed the note cap"
+                .into(),
+        ));
+    }
     let argv = plan.argv.clone().ok_or_else(|| {
         ExecError::InvalidPlan(
             "plan is a file operation (overlay revert/delete), not a qemu-img              command; it is not executed by this backend"
                 .into(),
         )
     })?;
+    if argv
+        .first()
+        .is_some_and(|p| p.chars().any(|c| c.is_control() || is_format_spoof(c)))
+    {
+        return Err(ExecError::InvalidPlan(
+            "image plan program path contains control or format-spoof characters".into(),
+        ));
+    }
     let program = PathBuf::from(argv.first().cloned().unwrap_or_default());
     let basename = program
         .file_name()
@@ -4920,9 +5019,9 @@ pub fn image_command_plan(plan: &ImagePlan) -> Result<CommandPlan, ExecError> {
     // symlinked or empty image is refused, never followed into
     // an unrelated file.
     let require_image = |path: &str| -> Result<(), ExecError> {
-        if path.is_empty() || path.chars().any(|c| c.is_control()) {
+        if path.is_empty() || path.chars().any(|c| c.is_control() || is_format_spoof(c)) {
             return Err(ExecError::InvalidPlan(format!(
-                "image path {path:?} is empty or contains control characters"
+                "image path {path:?} is empty or contains control/spoof characters"
             )));
         }
         match Path::new(path).symlink_metadata() {
@@ -4984,9 +5083,9 @@ pub fn image_command_plan(plan: &ImagePlan) -> Result<CommandPlan, ExecError> {
                 return Err(bad_shape("create -f qcow2|raw <dest> <size-bytes>"));
             }
             let dest = Path::new(&argv[4]);
-            if !dest.is_absolute() || argv[4].chars().any(|c| c.is_control()) {
+            if !dest.is_absolute() || path_has_spoof(dest) {
                 return Err(ExecError::InvalidPlan(format!(
-                    "image path {:?} is not an absolute, control-free path",
+                    "image path {:?} is not an absolute, control/spoof-free path",
                     argv[4]
                 )));
             }
@@ -6466,7 +6565,8 @@ mod tests {
             assert!(save_image_registry_file(&dir.join("reg.txt"), &bad).is_err());
             assert!(!dir.join("reg.txt").exists());
         }
-        // Serialized size over the load cap refuses.
+        // Serialized size over the load cap refuses (notes are
+        // mutated past the add cap to reach the save gate).
         let mut huge = VmImageRegistry::new();
         huge.add_image(VmImage {
             id: "huge".into(),
@@ -6474,9 +6574,10 @@ mod tests {
             path: dir.join("huge.qcow2"),
             guest: GuestOs::Linux,
             created_unix: 1,
-            notes: "x".repeat(MAX_IMAGE_REGISTRY_BYTES as usize),
+            notes: String::new(),
         })
         .unwrap();
+        huge.images[0].notes = "x".repeat(MAX_IMAGE_REGISTRY_BYTES as usize);
         assert!(save_image_registry_file(&dir.join("reg.txt"), &huge).is_err());
 
         // A pre-existing temp path is not removed by a failed save.
@@ -10994,6 +11095,369 @@ mod proof30b_tests {
             "/usr/bin/qemu-img"
         )
         .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+
+    const C: u64 = 65536;
+    fn p32be(b: &mut [u8], o: usize, v: u32) {
+        b[o..o + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    fn p64be(b: &mut [u8], o: usize, v: u64) {
+        b[o..o + 8].copy_from_slice(&v.to_be_bytes());
+    }
+    fn p32le(b: &mut [u8], o: usize, v: u32) {
+        b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn p64le(b: &mut [u8], o: usize, v: u64) {
+        b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Valid qcow2 with one internal snapshot (6 clusters).
+    fn qcow2_snap() -> Vec<u8> {
+        let mut b = vec![0u8; (6 * C) as usize];
+        b[0..4].copy_from_slice(b"QFI\xfb");
+        p32be(&mut b, 4, 3);
+        p32be(&mut b, 20, 16);
+        p64be(&mut b, 24, 1 << 28);
+        p32be(&mut b, 36, 1);
+        p64be(&mut b, 40, 3 * C);
+        p64be(&mut b, 48, C);
+        p32be(&mut b, 56, 1);
+        p32be(&mut b, 60, 1);
+        p64be(&mut b, 64, 4 * C);
+        p32be(&mut b, 96, 4);
+        p32be(&mut b, 100, 104);
+        p64be(&mut b, C as usize, 2 * C);
+        for i in 0..6 {
+            b[2 * C as usize + i * 2 + 1] = 1;
+        }
+        let e = (4 * C) as usize;
+        p64be(&mut b, e, 5 * C);
+        p32be(&mut b, e + 8, 1);
+        b[e + 12..e + 14].copy_from_slice(&2u16.to_be_bytes());
+        b[e + 14..e + 16].copy_from_slice(&4u16.to_be_bytes());
+        p32be(&mut b, e + 16, 1_700_000_000);
+        b[e + 40..e + 42].copy_from_slice(b"s0");
+        b[e + 42..e + 46].copy_from_slice(b"sn00");
+        b
+    }
+
+    fn image(path: PathBuf) -> VmImage {
+        VmImage {
+            id: "win".into(),
+            name: "Windows".into(),
+            path,
+            guest: GuestOs::Windows,
+            created_unix: 1_700_000_000,
+            notes: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof34_backing_and_snapshot_name_spoof_refused() {
+        // Bidi/format-spoof chars in a backing-file name or a
+        // snapshot-table name display as a different name than
+        // the bytes name; registry paths/ids already refuse
+        // them, the qcow2 walks only refused C0 controls.
+        let dir = fixture_dir("proof34-spoof-names");
+        let mut b = qcow2_snap();
+        let backing = "base\u{202e}.qcow2";
+        p64be(&mut b, 8, 512);
+        p32be(&mut b, 16, backing.len() as u32);
+        b[512..512 + backing.len()].copy_from_slice(backing.as_bytes());
+        p32be(&mut b, 104, 0xe279_2aca);
+        p32be(&mut b, 108, 5);
+        b[112..117].copy_from_slice(b"qcow2");
+        assert!(
+            parse_qcow2_header(&b[..C as usize]).is_none(),
+            "spoof backing name parsed"
+        );
+        // Snapshot name "s<RL0>" (4 bytes) in the table.
+        let mut b = qcow2_snap();
+        std::fs::write(dir.join("ok.qcow2"), &b).unwrap();
+        assert!(inspect_image(&dir.join("ok.qcow2")).format_verified);
+        let e = (4 * C) as usize;
+        b[e + 42..e + 46].copy_from_slice("s\u{202e}".as_bytes());
+        std::fs::write(dir.join("bad.qcow2"), &b).unwrap();
+        assert!(
+            !inspect_image(&dir.join("bad.qcow2")).format_verified,
+            "spoof snapshot name verified"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof34_vdi_text_spoof_refused() {
+        let dir = fixture_dir("proof34-vdi-spoof");
+        let mut b = vec![0u8; 8192 + 2 * 4096];
+        p32le(&mut b, 0x40, 0xBEDA_107F);
+        p32le(&mut b, 0x44, 0x0001_0001);
+        p32le(&mut b, 0x48, 0x190);
+        p32le(&mut b, 0x4C, 1);
+        p32le(&mut b, 0x154, 1024);
+        p32le(&mut b, 0x158, 8192);
+        p32le(&mut b, 0x168, 512);
+        p64le(&mut b, 0x170, 16 * 4096);
+        p32le(&mut b, 0x178, 4096);
+        p32le(&mut b, 0x180, 16);
+        p32le(&mut b, 0x184, 2);
+        b[0x188] = 0x42;
+        for i in 0..16 {
+            p32le(&mut b, 1024 + i * 4, 0xFFFF_FFFF);
+        }
+        p32le(&mut b, 1024, 1);
+        p32le(&mut b, 1028, 0xFFFF_FFFE);
+        p32le(&mut b, 1032, 0);
+        std::fs::write(dir.join("ok.vdi"), &b).unwrap();
+        assert!(inspect_image(&dir.join("ok.vdi")).format_verified);
+        // Description field (0x54) carrying a bidi override.
+        let mut bad = b.clone();
+        bad[0x54..0x54 + 5].copy_from_slice("ok\u{202e}".as_bytes());
+        std::fs::write(dir.join("bad.vdi"), &bad).unwrap();
+        assert!(
+            !inspect_image(&dir.join("bad.vdi")).format_verified,
+            "spoof VDI description verified"
+        );
+        // Comment field (0x00) likewise.
+        let mut bad = b;
+        bad[0..5].copy_from_slice("ok\u{202e}".as_bytes());
+        std::fs::write(dir.join("bad2.vdi"), &bad).unwrap();
+        assert!(
+            !inspect_image(&dir.join("bad2.vdi")).format_verified,
+            "spoof VDI comment verified"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof34_dest_path_spoof_refused() {
+        // A destination path with bidi spoof chars displays as
+        // a different file than it creates, and the registry
+        // (valid_registered_path) would refuse to register the
+        // result: create/clone/overlay plans must refuse it up
+        // front, as must the spawn gate for hand-built plans.
+        let dir = fixture_dir("proof34-dest-spoof");
+        std::fs::write(dir.join("win.qcow2"), qcow2_snap()).unwrap();
+        let img = image(dir.join("win.qcow2"));
+        let spoof = dir.join("win\u{202e}.qcow2");
+        assert!(
+            plan_create_image(&spoof, ImageFormat::Qcow2, 20 << 30, "qemu-img").is_err(),
+            "create planned to spoof dest"
+        );
+        assert!(
+            plan_clone_image(&img, &spoof, VmState::Stopped, "qemu-img").is_err(),
+            "clone planned to spoof dest"
+        );
+        let snap = Snapshot {
+            id: "s1".into(),
+            image_id: "win".into(),
+            name: "clean".into(),
+            parent: None,
+            kind: SnapshotKind::ExternalOverlay,
+            overlay_path: Some(spoof.clone()),
+            created_unix: 1_700_000_100,
+            description: String::new(),
+        };
+        assert!(
+            plan_snapshot_create(&img, &snap, VmState::Stopped, "qemu-img").is_err(),
+            "overlay planned to spoof dest"
+        );
+        let hostile = ImagePlan {
+            argv: Some(vec![
+                dir.join("qemu-img").to_string_lossy().into_owned(),
+                "create".into(),
+                "-f".into(),
+                "qcow2".into(),
+                spoof.to_string_lossy().into_owned(),
+                (20u64 << 30).to_string(),
+            ]),
+            steps: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let err = image_command_plan(&hostile).unwrap_err();
+        assert!(
+            err.to_string().contains("spoof"),
+            "spawn gate did not refuse spoof dest as spoof: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof34_registry_text_caps() {
+        // Notes/description had no length cap: one add could
+        // strand the registry past its own 1 MiB save/load cap.
+        let dir = fixture_dir("proof34-text-caps");
+        let mut reg = VmImageRegistry::new();
+        let mut img = image(dir.join("win.qcow2"));
+        img.notes = "n".repeat(4097);
+        assert!(reg.add_image(img).is_err(), "oversized notes registered");
+        let mut img = image(dir.join("win.qcow2"));
+        img.notes = "n".repeat(4096);
+        reg.add_image(img).unwrap();
+        let snap = |desc: String| Snapshot {
+            id: "s1".into(),
+            image_id: "win".into(),
+            name: "clean".into(),
+            parent: None,
+            kind: SnapshotKind::Internal,
+            overlay_path: None,
+            created_unix: 1_700_000_100,
+            description: desc,
+        };
+        assert!(
+            reg.add_snapshot(snap("d".repeat(4097))).is_err(),
+            "oversized description registered"
+        );
+        reg.add_snapshot(snap("d".repeat(4096))).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof34_save_gate_aligns_with_add() {
+        // Save is the last gate for a mutated/hand-built
+        // registry; it must refuse what add_* refuses: spoof
+        // notes, duplicate snapshot names on one image, a
+        // parent on another image, a snapshot predating its
+        // image. None may create the file.
+        let dir = fixture_dir("proof34-save-gate");
+        let base = || {
+            let mut reg = VmImageRegistry::new();
+            reg.add_image(image(dir.join("win.qcow2"))).unwrap();
+            let mut other = image(dir.join("other.qcow2"));
+            other.id = "other".into();
+            reg.add_image(other).unwrap();
+            for (id, image_id, name) in [
+                ("s1", "win", "clean"),
+                ("s2", "win", "later"),
+                ("s3", "other", "clean"),
+            ] {
+                reg.add_snapshot(Snapshot {
+                    id: id.into(),
+                    image_id: image_id.into(),
+                    name: name.into(),
+                    parent: None,
+                    kind: SnapshotKind::Internal,
+                    overlay_path: None,
+                    created_unix: 1_700_000_100,
+                    description: String::new(),
+                })
+                .unwrap();
+            }
+            reg
+        };
+        let cases: Vec<(&str, Box<dyn Fn(&mut VmImageRegistry)>)> = vec![
+            (
+                "notes-spoof",
+                Box::new(|r| r.images[0].notes = "x\u{202e}y".into()),
+            ),
+            (
+                "name-spoof",
+                Box::new(|r| r.images[0].name = "Win\u{202e}dows".into()),
+            ),
+            (
+                "dup-name",
+                Box::new(|r| r.snapshots[1].name = "clean".into()),
+            ),
+            (
+                "parent-other",
+                Box::new(|r| r.snapshots[0].parent = Some("s3".into())),
+            ),
+            (
+                "predates",
+                Box::new(|r| r.snapshots[0].created_unix = 1_699_999_999),
+            ),
+            (
+                "desc-spoof",
+                Box::new(|r| r.snapshots[0].description = "x\u{1b}[2J".into()),
+            ),
+        ];
+        for (tag, mutate) in cases {
+            let mut reg = base();
+            mutate(&mut reg);
+            let path = dir.join(format!("{tag}.txt"));
+            assert!(
+                save_image_registry_file(&path, &reg).is_err(),
+                "save accepted {tag}"
+            );
+            assert!(!path.exists(), "save created file for {tag}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof34_unreadable_raw_not_ready() {
+        // A raw file the process cannot open: head stays empty,
+        // so foreign-magic/sector checks never ran, yet inspect
+        // reported plain unverified raw and register/clone
+        // planned against contents nobody read.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture_dir("proof34-unreadable-raw");
+        let path = dir.join("disk.raw");
+        std::fs::write(&path, vec![0u8; 512]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&path).is_ok() {
+            // Running as root: permission bits do not block the
+            // open, so this environment cannot reproduce it.
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let got = inspect_image(&path);
+        assert!(
+            got.warnings.iter().any(|w| w.contains("does not parse")),
+            "unreadable raw inspected as plain raw: {:?}",
+            got.warnings
+        );
+        let mut reg = VmImageRegistry::new();
+        assert!(
+            register_image_path(&mut reg, &path, "Disk", GuestOs::Linux, 1_700_000_000).is_err(),
+            "unreadable raw registered"
+        );
+        assert!(
+            plan_clone_image(
+                &image(path.clone()),
+                &dir.join("clone.qcow2"),
+                VmState::Stopped,
+                "qemu-img"
+            )
+            .is_err(),
+            "clone planned from unreadable raw"
+        );
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof34_command_plan_notes_spoof_refused() {
+        // Hand-built plan steps/warnings become command notes
+        // shown to the user: control/spoof text there is log
+        // injection past the spawn gate.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture_dir("proof34-plan-notes");
+        let fake = dir.join("qemu-img");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake = fake.to_string_lossy().into_owned();
+        let mut plan =
+            plan_create_image(&dir.join("x.qcow2"), ImageFormat::Qcow2, 20 << 30, &fake).unwrap();
+        plan.steps = vec!["safe\u{202e} spoof".into()];
+        let err = image_command_plan(&plan).unwrap_err();
+        assert!(
+            err.to_string().contains("notes"),
+            "spoof steps accepted: {err}"
+        );
+        let mut plan =
+            plan_create_image(&dir.join("x.qcow2"), ImageFormat::Qcow2, 20 << 30, &fake).unwrap();
+        plan.warnings = vec!["warn\u{1b}[2J".into()];
+        assert!(image_command_plan(&plan).is_err(), "ESC warning accepted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
