@@ -314,7 +314,12 @@ impl StoreState {
                 }
                 seen_channel = true;
                 state.channel = Channel::parse(v);
-                if v.is_empty() || v.len() > 64 || state.channel.name() != v {
+                if v.is_empty()
+                    || v.len() > 64
+                    || state.channel.name() != v
+                    || v.chars()
+                        .any(|c| c.is_control() || crate::is_format_char(c))
+                {
                     return Err(bad("channel name is not canonical"));
                 }
             } else if let Some(v) = line.strip_prefix("last-seen-manifest-epoch: ") {

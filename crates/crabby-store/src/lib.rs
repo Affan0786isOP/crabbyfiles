@@ -279,6 +279,8 @@ pub use uninstall_exec::{
 #[cfg(test)]
 mod proof100;
 #[cfg(test)]
+mod proof102;
+#[cfg(test)]
 mod proof76;
 pub mod update_plan;
 pub mod version_range;
@@ -1675,7 +1677,7 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, ManifestError> {
 /// Unicode format/bidi characters that spoof displayed
 /// identity or verdict text (zero-width, bidi controls and
 /// isolates, BOM, soft hyphen, Arabic letter mark).
-pub(crate) fn is_format_char(c: char) -> bool {
+pub fn is_format_char(c: char) -> bool {
     // Canonical extended set (proof93-98 parity, proof100):
     // soft hyphen, combining grapheme joiner, Arabic letter
     // mark, Hangul fillers, Khmer inherent, Mongolian
@@ -1699,13 +1701,13 @@ pub(crate) fn is_format_char(c: char) -> bool {
 /// Canonical unsigned decimal: the only spelling `encode`/
 /// spec writers emit. Refuses "+1", "001" and padded forms,
 /// which are second spellings of one recorded value.
-pub(crate) fn parse_canonical_u64(text: &str) -> Option<u64> {
+pub fn parse_canonical_u64(text: &str) -> Option<u64> {
     let value: u64 = text.parse().ok()?;
     (value.to_string() == text).then_some(value)
 }
 
 /// Canonical signed decimal, same rule as above.
-pub(crate) fn parse_canonical_i64(text: &str) -> Option<i64> {
+pub fn parse_canonical_i64(text: &str) -> Option<i64> {
     let value: i64 = text.parse().ok()?;
     (value.to_string() == text).then_some(value)
 }

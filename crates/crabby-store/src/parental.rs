@@ -70,11 +70,11 @@ fn valid_app_id(text: &str) -> Result<(), String> {
 }
 
 fn parse_age(text: &str, what: &str) -> Result<u64, String> {
-    let age: u64 = text
-        .trim()
-        .parse()
-        .map_err(|_| format!("parental {what} {text:?} is not an age"))?;
-    if age.to_string() != text.trim() {
+    // No trim: a padded field is a spelling encode() never
+    // emits (proof102).
+    let age: u64 = crate::parse_canonical_u64(text)
+        .ok_or_else(|| format!("parental {what} {text:?} is not an age"))?;
+    if age.to_string() != text {
         return Err(format!("parental {what} {text:?} is not a canonical age"));
     }
     if age > MAX_AGE {
@@ -86,7 +86,7 @@ fn parse_age(text: &str, what: &str) -> Result<u64, String> {
 }
 
 fn parse_yes_no(text: &str, what: &str) -> Result<bool, String> {
-    match text.trim() {
+    match text {
         "yes" => Ok(true),
         "no" => Ok(false),
         other => Err(format!("parental {what} wants yes or no, got {other:?}")),
