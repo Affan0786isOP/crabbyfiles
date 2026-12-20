@@ -217,7 +217,11 @@ pub fn max_flow(nodes: usize, edges: &[FlowEdge], source: usize, sink: usize) ->
             edge: usize::MAX,
         });
     }
-    let eps = 1e-12;
+    // Relative to the largest capacity: an absolute 1e-12
+    // erased tiny-capacity arcs entirely and the reachable
+    // set then falsely certified a minimum cut.
+    let max_cap = edges.iter().map(|e| e.capacity).fold(0.0f64, f64::max);
+    let eps = max_cap * f64::EPSILON * 4.0;
     let mut value = 0.0f64;
     // Edmonds-Karp needs at most O(VE) augmentations.
     let max_augmentations = nodes.saturating_mul(edges.len().max(1)).min(4_000_000);
@@ -498,7 +502,10 @@ fn directed_adjacency(nodes: usize, edges: &[(usize, usize)]) -> Option<Vec<Vec<
 /// L1 change is below 1e-13 (bounded budget; refusal instead
 /// of an unconverged vector).
 pub fn pagerank(nodes: usize, edges: &[(usize, usize)], damping: f64) -> Option<Vec<f64>> {
-    if nodes == 0 {
+    // Cap before allocating the teleport vector: a hostile
+    // node count must be refused, not allocated (usize::MAX
+    // panicked on capacity overflow).
+    if nodes == 0 || nodes > MAX_FLOW_NODES {
         return None;
     }
     let teleport = vec![1.0 / nodes as f64; nodes];
@@ -1959,15 +1966,18 @@ impl QuadraticIrrational {
     }
 }
 
-fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
-    a = a.abs();
-    b = b.abs();
+fn gcd_i128(a: i128, b: i128) -> i128 {
+    // unsigned_abs: i128::MIN has no positive i128 absolute
+    // value. The gcd itself only reaches 2^127 when both
+    // inputs are i128::MIN/0, where saturating is the honest
+    // i128 answer and callers' checked divisions refuse.
+    let (mut a, mut b) = (a.unsigned_abs(), b.unsigned_abs());
     while b != 0 {
         let r = a % b;
         a = b;
         b = r;
     }
-    a
+    i128::try_from(a).unwrap_or(i128::MAX)
 }
 
 /// Exact value of a purely periodic continued fraction
@@ -2276,11 +2286,14 @@ pub fn level_payment(principal: f64, annual_rate_percent: f64, months: u32) -> O
     if r == 0.0 {
         return some_fin(principal / months as f64);
     }
-    let factor = (1.0 + r).powi(months as i32);
-    if !fin(factor) || factor <= 1.0 {
+    // expm1(months * log1p(r)) keeps factor - 1 accurate for
+    // tiny r, where (1 + r)^months rounds to exactly 1.0 and
+    // the payment was refused. Payment = P*r*(1 + 1/(f-1)).
+    let growth = (months as f64 * r.ln_1p()).exp_m1();
+    if !fin(growth) || growth <= 0.0 {
         return None;
     }
-    some_fin(principal * r * factor / (factor - 1.0))
+    some_fin(principal * r * (1.0 + 1.0 / growth))
 }
 
 fn schedule_totals(rows: &[ExtendedAmortRow]) -> Option<(f64, f64)> {

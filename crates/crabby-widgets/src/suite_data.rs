@@ -2,7 +2,7 @@
 //! board shows real suite state instead of only its own
 //! board-local config:
 //!
-//! - **Crabby Notes** store file (`crabby-notes-store v1`,
+//! - **Crabby Notes** store file (`crabby-notes-store` v1/v2,
 //!   the `--store` file crabby-notes writes): active note
 //!   count and the most recent titles, pinned first.
 //! - **Crabby Clock** alarms file (`crabby-clock-alarms 1`):
@@ -141,12 +141,15 @@ pub fn sanitize_card_title(raw: &str, fallback: &str) -> String {
         if (c.is_control() && !c.is_whitespace())
             || matches!(
                 c,
-                '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{200e}'
-                    | '\u{200f}'
-                    | '\u{feff}'
-                    | '\u{2060}'
+                '\u{00ad}' | '\u{034f}' | '\u{061c}'
+                    | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                    | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+                    | '\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                    | '\u{e0100}'..='\u{e01ef}'
             )
         {
             continue;
@@ -263,22 +266,49 @@ fn unescape_notes_field(s: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Parse the `crabby-notes-store v1` line format (see
-/// crabby-notes `persist.rs`). Bodies/attachments are
-/// skipped: titles and flags are all a glance needs, and
-/// note bodies stay out of the widget surface.
+/// Parse the `crabby-notes-store` line format (see crabby-notes
+/// `persist.rs`): v1, and v2 as the writer now emits it
+/// (note-tag/note-reminder/revision* records). Bodies and
+/// attachments are skipped after shape validation: titles and
+/// flags are all a glance needs, and note bodies stay out of
+/// the widget surface.
 pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
     let mut lines = text.lines();
-    match lines.next() {
-        Some("crabby-notes-store\tv1") => {}
+    let version = match lines.next() {
+        Some("crabby-notes-store\tv1") => 1,
+        Some("crabby-notes-store\tv2") => 2,
         _ => return Err("not a crabby-notes store file (bad header)".into()),
-    }
+    };
     struct Row {
         pinned: bool,
         updated_at: i64,
         title: String,
     }
     let mut rows: Vec<Row> = Vec::new();
+    let mut seen_ids: Vec<u64> = Vec::new();
+    let mut seen_next_id = false;
+    let canon_u64 = |s: &str| -> Option<u64> {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            None
+        } else {
+            s.parse().ok()
+        }
+    };
+    let canon_i64 = |s: &str| -> Option<i64> {
+        let digits = s.strip_prefix('-').unwrap_or(s);
+        if digits.is_empty()
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+            || s == "-0"
+        {
+            None
+        } else {
+            s.parse().ok()
+        }
+    };
     for (n, line) in lines.enumerate() {
         let mut fields = line.split('\t');
         match fields.next() {
@@ -294,16 +324,37 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                     "1" => Ok(true),
                     _ => Err(format!("notes store line {}: bad flag", n + 2)),
                 };
+                let id = canon_u64(f[0])
+                    .filter(|v| *v != 0)
+                    .ok_or_else(|| format!("notes store line {}: bad id", n + 2))?;
+                if seen_ids.contains(&id) {
+                    return Err(format!("notes store line {}: duplicate note id", n + 2));
+                }
+                seen_ids.push(id);
+                if f[1] != "-" && canon_u64(f[1]).filter(|v| *v != 0).is_none() {
+                    return Err(format!("notes store line {}: bad notebook", n + 2));
+                }
                 let pinned = flag(f[2])?;
                 let archived = flag(f[3])?;
                 let trashed = flag(f[4])?;
-                let updated_at: i64 = f[6]
-                    .parse()
-                    .map_err(|_| format!("notes store line {}: bad timestamp", n + 2))?;
+                let created_at: i64 = canon_i64(f[5])
+                    .ok_or_else(|| format!("notes store line {}: bad timestamp", n + 2))?;
+                let updated_at: i64 = canon_i64(f[6])
+                    .ok_or_else(|| format!("notes store line {}: bad timestamp", n + 2))?;
+                if updated_at < created_at {
+                    return Err(format!(
+                        "notes store line {}: updated before created",
+                        n + 2
+                    ));
+                }
+                unescape_notes_field(f[7])?;
+                // Validate the title escape even for hidden
+                // rows: a corrupt archived record is still a
+                // corrupt store, not a clean summary.
+                let title = unescape_notes_field(f[8])?;
                 if archived || trashed {
                     continue;
                 }
-                let title = unescape_notes_field(f[8])?;
                 let title = sanitize_card_title(&title, "Untitled note");
                 rows.push(Row {
                     pinned,
@@ -311,9 +362,84 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                     title,
                 });
             }
-            // next-id / notebook / body / attachment records
-            // carry nothing the card shows.
-            Some("next-id" | "notebook" | "body" | "attachment") => {}
+            // Auxiliary records carry nothing the card shows,
+            // but their shape is validated: a corrupt store is
+            // unavailable, not a clean summary. v2-only records
+            // in a v1 file are unknown records.
+            Some(
+                kind @ ("next-id"
+                | "notebook"
+                | "body"
+                | "attachment"
+                | "note-tag"
+                | "note-reminder"
+                | "revision"
+                | "revision-tag"
+                | "revision-attachment"
+                | "revision-meta"),
+            ) => {
+                let f: Vec<&str> = fields.collect();
+                let v2_only = matches!(
+                    kind,
+                    "note-tag"
+                        | "note-reminder"
+                        | "revision"
+                        | "revision-tag"
+                        | "revision-attachment"
+                        | "revision-meta"
+                );
+                let bad = || format!("notes store line {}: malformed {kind} record", n + 2);
+                let id = |s: &str| canon_u64(s).filter(|v| *v != 0);
+                let shape_ok = (!v2_only || version == 2)
+                    && match kind {
+                        "next-id" => f.len() == 1 && id(f[0]).is_some() && !seen_next_id,
+                        "notebook" => {
+                            f.len() == 3
+                                && id(f[0]).is_some()
+                                && f[1].len() == 6
+                                && f[1].bytes().all(|b| b.is_ascii_hexdigit())
+                                && unescape_notes_field(f[2]).is_ok()
+                        }
+                        "body" | "note-tag" | "revision-tag" => {
+                            f.len() == 2 && id(f[0]).is_some() && unescape_notes_field(f[1]).is_ok()
+                        }
+                        "note-reminder" => {
+                            (f.len() == 3 || f.len() == 4)
+                                && id(f[0]).is_some()
+                                && canon_i64(f[1]).is_some()
+                                && matches!(f[2], "0" | "1")
+                        }
+                        "attachment" | "revision-attachment" => {
+                            f.len() == 7
+                                && id(f[0]).is_some()
+                                && id(f[1]).is_some()
+                                && canon_u64(f[2]).is_some()
+                                && f[3..].iter().all(|v| unescape_notes_field(v).is_ok())
+                        }
+                        "revision" => {
+                            f.len() == 6
+                                && id(f[0]).is_some()
+                                && id(f[1]).is_some()
+                                && canon_i64(f[2]).is_some()
+                                && (f[3] == "-" || id(f[3]).is_some())
+                                && unescape_notes_field(f[4]).is_ok()
+                                && unescape_notes_field(f[5]).is_ok()
+                        }
+                        "revision-meta" => {
+                            f.len() == 3
+                                && id(f[0]).is_some()
+                                && matches!(f[1], "0" | "1")
+                                && unescape_notes_field(f[2]).is_ok()
+                        }
+                        _ => false,
+                    };
+                if !shape_ok {
+                    return Err(bad());
+                }
+                if kind == "next-id" {
+                    seen_next_id = true;
+                }
+            }
             Some(other) => {
                 return Err(format!(
                     "notes store line {}: unknown record {other:?}",
@@ -362,6 +488,7 @@ pub fn parse_clock_alarms(
         enabled: bool,
     }
     let mut alarms: Vec<Alarm> = Vec::new();
+    let mut seen_alarm_ids: Vec<u64> = Vec::new();
     for (n, line) in lines.enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -372,14 +499,32 @@ pub fn parse_clock_alarms(
         if parts.next() != Some("alarm") {
             return Err(bad("record"));
         }
-        let _id: u64 = parts
+        let id: u64 = parts
             .next()
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| {
+                if v.is_empty()
+                    || !v.bytes().all(|b| b.is_ascii_digit())
+                    || (v.len() > 1 && v.starts_with('0'))
+                {
+                    None
+                } else {
+                    v.parse().ok()
+                }
+            })
+            .filter(|v| *v != 0)
             .ok_or_else(|| bad("id"))?;
+        if seen_alarm_ids.contains(&id) {
+            return Err(bad("duplicate id"));
+        }
+        seen_alarm_ids.push(id);
         let (hour, minute) = parts
             .next()
             .and_then(|v| {
+                // Canonical HH:MM as the writer emits it.
                 let (h, m) = v.split_once(':')?;
+                if h.len() != 2 || m.len() != 2 {
+                    return None;
+                }
                 let h: u32 = h.parse().ok()?;
                 let m: u32 = m.parse().ok()?;
                 (h <= 23 && m <= 59).then_some((h, m))
@@ -398,7 +543,10 @@ pub fn parse_clock_alarms(
             Some("0") => false,
             _ => return Err(bad("enabled flag")),
         };
-        let label = parts.next().unwrap_or("Alarm");
+        let label = match parts.next() {
+            Some(l) if !l.trim().is_empty() => l,
+            _ => return Err(bad("label")),
+        };
         alarms.push(Alarm {
             label: sanitize_card_title(label, "Alarm"),
             hour,
@@ -479,8 +627,27 @@ fn unescape_ics_text(s: &str) -> String {
 /// at the board offset (the same fixed-offset model the
 /// calendar card already labels).
 fn parse_dtstart(params: &str, value: &str, offset_min: i32) -> Option<(i64, bool)> {
-    if params.to_ascii_uppercase().contains("TZID=") {
-        return None;
+    // Exact parameter keys: a TZID anywhere is unresolved, and
+    // a VALUE= type must match the value shape it declares.
+    let mut declared: Option<String> = None;
+    for param in params.split(';').filter(|p| !p.is_empty()) {
+        let (key, val) = param.split_once('=')?;
+        match key.to_ascii_uppercase().as_str() {
+            "TZID" => return None,
+            "VALUE" => {
+                if declared.is_some() {
+                    return None;
+                }
+                declared = Some(val.to_ascii_uppercase());
+            }
+            _ => {}
+        }
+    }
+    let v_trim = value.trim();
+    match declared.as_deref() {
+        None | Some("DATE-TIME") if v_trim.len() != 8 => {}
+        Some("DATE") if v_trim.len() == 8 => {}
+        _ => return None,
     }
     let v = value.trim();
     let digits = |s: &str| -> Option<Vec<u32>> {
@@ -496,7 +663,7 @@ fn parse_dtstart(params: &str, value: &str, offset_min: i32) -> Option<(i64, boo
             d[4] * 10 + d[5],
             d[6] * 10 + d[7],
         );
-        if !(1..=12).contains(&m) || day == 0 || day > crate::time::days_in_month(y, m) {
+        if y < 1 || !(1..=12).contains(&m) || day == 0 || day > crate::time::days_in_month(y, m) {
             return None;
         }
         return Some((
@@ -532,7 +699,8 @@ fn parse_dtstart(params: &str, value: &str, offset_min: i32) -> Option<(i64, boo
         d[6] * 10 + d[7],
     );
     let (hh, mm, ss) = (t[0] * 10 + t[1], t[2] * 10 + t[3], t[4] * 10 + t[5]);
-    if !(1..=12).contains(&m)
+    if y < 1
+        || !(1..=12).contains(&m)
         || day == 0
         || day > crate::time::days_in_month(y, m)
         || hh > 23
@@ -594,15 +762,22 @@ pub fn parse_calendar_ics(
     let mut start_seen = false;
     let mut recurring = false;
     let mut cancelled = false;
+    let mut summary_seen = false;
+    let mut ambiguous = false;
     for line in &logical {
         let line = line.trim();
         if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            if in_event {
+                return Err("ics: nested BEGIN:VEVENT".into());
+            }
             in_event = true;
             title.clear();
             start = None;
             start_seen = false;
             recurring = false;
             cancelled = false;
+            summary_seen = false;
+            ambiguous = false;
             continue;
         }
         if line.eq_ignore_ascii_case("END:VEVENT") {
@@ -610,7 +785,7 @@ pub fn parse_calendar_ics(
                 total_events += 1;
                 if recurring {
                     recurring_series += 1;
-                } else if let Some((start_unix, all_day)) = start {
+                } else if let Some((start_unix, all_day)) = start.filter(|_| !ambiguous) {
                     if start_unix >= now_unix.saturating_sub(3600) {
                         upcoming.push(UpcomingEvent {
                             title: if title.is_empty() {
@@ -622,7 +797,11 @@ pub fn parse_calendar_ics(
                             all_day,
                         });
                     }
-                } else if start_seen {
+                } else {
+                    // No DTSTART, an unparseable/TZID start, or a
+                    // duplicate SUMMARY: counted unresolved, never
+                    // silently dropped or last-wins guessed.
+                    let _ = start_seen;
                     tz_unresolved += 1;
                 }
             }
@@ -640,15 +819,30 @@ pub fn parse_calendar_ics(
             None => (name_params, ""),
         };
         match name.to_ascii_uppercase().as_str() {
-            "SUMMARY" => title = sanitize_card_title(&unescape_ics_text(value), ""),
+            "SUMMARY" => {
+                if summary_seen {
+                    ambiguous = true;
+                }
+                summary_seen = true;
+                title = sanitize_card_title(&unescape_ics_text(value), "");
+            }
             "DTSTART" => {
+                if start_seen {
+                    // Two starts is ambiguity: count the event
+                    // unresolved instead of taking the last.
+                    start = None;
+                } else {
+                    start = parse_dtstart(params, value, offset_min);
+                }
                 start_seen = true;
-                start = parse_dtstart(params, value, offset_min);
             }
             "RRULE" => recurring = true,
             "STATUS" if value.trim().eq_ignore_ascii_case("CANCELLED") => cancelled = true,
             _ => {}
         }
+    }
+    if in_event {
+        return Err("ics: unterminated VEVENT".into());
     }
     upcoming.sort_by(|a, b| a.start_unix.cmp(&b.start_unix).then(a.title.cmp(&b.title)));
     upcoming.truncate(3);
@@ -838,5 +1032,131 @@ mod tests {
         drop(f);
         assert!(read_capped(&big).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof75_notes_v2_store_and_ics_coherence() {
+        // The notes writer emits v2 (note-tag/note-reminder/
+        // revision* records); the widget card must read the
+        // store the suite actually writes, not only v1.
+        let v2 = "crabby-notes-store\tv2\n\
+            next-id\t9\n\
+            notebook\t1\t2563eb\tWork\n\
+            note\t1\t1\t1\t0\t0\t100\t500\twork,urgent\tShip it\n\
+            body\t1\tbody text\n\
+            note-tag\t1\twork\n\
+            note-reminder\t1\t9999999999\t0\n\
+            attachment\t1\t2\t12\ttext/plain\t-\ta.txt\tfiles/a.txt\n\
+            revision\t3\t1\t450\t1\tShip it\told body\n\
+            revision-tag\t3\twork\n\
+            revision-attachment\t3\t2\t12\ttext/plain\t-\ta.txt\tfiles/a.txt\n\
+            revision-meta\t3\t1\t-\n";
+        let s = parse_notes_store(v2).expect("v2 notes store rejected");
+        assert_eq!((s.active, s.pinned), (1, 1));
+        assert_eq!(s.recent_titles, ["Ship it"]);
+        // Malformed auxiliary records are corruption, not
+        // silently-ignored lines; updated<created likewise.
+        for bad in [
+            "crabby-notes-store\tv2\nnext-id\t9\nnext-id\t10\n",
+            "crabby-notes-store\tv2\nnotebook\t1\n",
+            "crabby-notes-store\tv2\nbody\tnotanid\tx\n",
+            "crabby-notes-store\tv1\nnote\t1\t-\t0\t0\t0\t500\t100\t\tBackwards\n",
+        ] {
+            assert!(parse_notes_store(bad).is_err(), "{bad:?}");
+        }
+        // Card titles: extended invisible set stripped.
+        assert_eq!(
+            sanitize_card_title("A\u{00ad}B\u{2065}C\u{e0041}D", "x"),
+            "ABCD"
+        );
+        assert_eq!(
+            sanitize_card_title("\u{2800}\u{3164}", "Fallback"),
+            "Fallback"
+        );
+        // ICS: no DTSTART and duplicate SUMMARY are unresolved,
+        // never silently dropped / last-wins.
+        let ics = |body: &str| format!("BEGIN:VCALENDAR\n{body}END:VCALENDAR\n");
+        let s = parse_calendar_ics(
+            &ics("BEGIN:VEVENT\nSUMMARY:No start\nEND:VEVENT\n"),
+            NOW,
+            OFFSET,
+        )
+        .unwrap();
+        assert_eq!(s.upcoming.len(), 0);
+        assert_eq!(s.tz_unresolved, 1, "startless event vanished silently");
+        let s = parse_calendar_ics(&ics(
+            "BEGIN:VEVENT\nSUMMARY:First\nSUMMARY:Second\nDTSTART:20261216T140000Z\nEND:VEVENT\n"),
+            NOW, OFFSET).unwrap();
+        assert_eq!(
+            s.upcoming.len(),
+            0,
+            "duplicate SUMMARY last-wins: {:?}",
+            s.upcoming
+        );
+        assert_eq!(s.tz_unresolved, 1);
+    }
+
+    #[test]
+    fn proof53_suite_data_coherence() {
+        // Duplicate note id / non-canonical timestamps.
+        let dup = "crabby-notes-store\tv1\n\
+            note\t1\t-\t0\t0\t0\t100\t500\t\tOne\n\
+            note\t1\t-\t0\t0\t0\t100\t600\t\tTwo\n";
+        assert!(parse_notes_store(dup).is_err());
+        let bad_ts = "crabby-notes-store\tv1\n\
+            note\t1\t-\t0\t0\t0\t100\t+500\t\tOne\n";
+        assert!(parse_notes_store(bad_ts).is_err());
+        let bad_archived = "crabby-notes-store\tv1\n\
+            note\t1\t-\t0\t1\t0\t100\t500\t\tBad \\q title\n";
+        assert!(parse_notes_store(bad_archived).is_err());
+        // Clock: duplicate id, non-canonical time/id, missing label.
+        for bad in [
+            "crabby-clock-alarms 1\nalarm 1 07:30 0000000 1 A\nalarm 1 08:30 0000000 1 B\n",
+            "crabby-clock-alarms 1\nalarm 01 07:30 0000000 1 A\n",
+            "crabby-clock-alarms 1\nalarm 1 7:30 0000000 1 A\n",
+            "crabby-clock-alarms 1\nalarm 1 07:30 0000000 1\n",
+            "crabby-clock-alarms 1\nalarm 1 07:30 0000000 1 \n",
+        ] {
+            assert!(parse_clock_alarms(bad, NOW, OFFSET).is_err(), "{bad:?}");
+        }
+        // ICS: nested/unterminated event, duplicate DTSTART,
+        // STATUS flip, VALUE mismatch, year 0000.
+        let ics = |body: &str| format!("BEGIN:VCALENDAR\n{body}END:VCALENDAR\n");
+        assert!(parse_calendar_ics(
+            &ics("BEGIN:VEVENT\nSUMMARY:A\nBEGIN:VEVENT\nDTSTART:20261216T140000Z\nEND:VEVENT\n"),
+            NOW,
+            OFFSET
+        )
+        .is_err());
+        assert!(parse_calendar_ics(
+            &ics("BEGIN:VEVENT\nSUMMARY:A\nDTSTART:20261216T140000Z\n"),
+            NOW,
+            OFFSET
+        )
+        .is_err());
+        let dup_dt = parse_calendar_ics(
+            &ics("BEGIN:VEVENT\nSUMMARY:A\nDTSTART:20261216T140000Z\nDTSTART:20261217T140000Z\nEND:VEVENT\n"),
+            NOW, OFFSET).unwrap();
+        assert_eq!(dup_dt.upcoming.len(), 0);
+        assert_eq!(dup_dt.tz_unresolved, 1);
+        let flip = parse_calendar_ics(
+            &ics("BEGIN:VEVENT\nSUMMARY:A\nDTSTART:20261216T140000Z\nSTATUS:CANCELLED\nSTATUS:CONFIRMED\nEND:VEVENT\n"),
+            NOW, OFFSET).unwrap();
+        assert_eq!(flip.total_events, 0, "cancelled then confirmed stays out");
+        for dt in [
+            "DTSTART;VALUE=DATE:20261216T140000Z",
+            "DTSTART;VALUE=DATE-TIME:20261216",
+            "DTSTART:00001216T140000Z",
+            "DTSTART;VALUE=DATE:00001216",
+        ] {
+            let s = parse_calendar_ics(
+                &ics(&format!("BEGIN:VEVENT\nSUMMARY:A\n{dt}\nEND:VEVENT\n")),
+                NOW,
+                OFFSET,
+            )
+            .unwrap();
+            assert_eq!(s.upcoming.len(), 0, "{dt}");
+            assert_eq!(s.tz_unresolved, 1, "{dt}");
+        }
     }
 }

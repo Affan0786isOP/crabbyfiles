@@ -70,6 +70,44 @@ pub fn theme_from_str(s: &str) -> Option<ThemeKind> {
     }
 }
 
+/// Characters that spoof or corrupt a displayed/accessible
+/// name: controls, bidi embeddings/overrides/isolates, line and
+/// paragraph separators, zero-width and deprecated format
+/// characters, soft hyphen, BOM and annotation anchors.
+pub(crate) fn is_spoof_char(c: char) -> bool {
+    c.is_control()
+        || ('\u{200b}'..='\u{200f}').contains(&c)
+        || ('\u{2028}'..='\u{202e}').contains(&c)
+        || ('\u{2060}'..='\u{2064}').contains(&c)
+        || ('\u{2066}'..='\u{206f}').contains(&c)
+        || ('\u{fff9}'..='\u{fffb}').contains(&c)
+        || c == '\u{feff}'
+        || c == '\u{061c}'
+        || c == '\u{00ad}'
+        || c == '\u{180e}'
+}
+
+/// Accessible-name text with spoof characters removed (tab /
+/// newline become a space so words do not fuse), bounded so a
+/// hostile label is not a memory sink.
+pub(crate) fn sanitize_at_text(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            '\t' | '\n' | '\r' => Some(' '),
+            c if is_spoof_char(c) => None,
+            c => Some(c),
+        })
+        .take(512)
+        .collect()
+}
+
+/// Nominal text sizes are design tokens (<= ~34px, density
+/// scales after); anything astronomical is hostile geometry,
+/// not a headline.
+fn valid_text_size(size: f32) -> bool {
+    size.is_finite() && size > 0.0 && size <= 512.0
+}
+
 pub fn theme_name(kind: ThemeKind) -> &'static str {
     match kind {
         ThemeKind::Light => "Light",
@@ -104,14 +142,30 @@ impl Text {
         self.font.is_some()
     }
     pub fn width(&self, s: &str, size: f32) -> f32 {
+        // Invalid sizes measure as zero rather than NaN/negative
+        // widths that slip past every `<= max` fit guard.
+        if !valid_text_size(size) {
+            return 0.0;
+        }
         let size = size * crate::density::current().text();
-        self.font
+        let w = self
+            .font
             .as_ref()
             .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
+            .unwrap_or(s.len() as f32 * size * 0.55);
+        // A hostile string/font metric must not hand callers an
+        // infinite or NaN width to lay out against.
+        if w.is_finite() {
+            w.clamp(0.0, 10_000_000.0)
+        } else {
+            0.0
+        }
     }
     /// Effective (density-scaled) size for a nominal text size.
     pub fn scaled(&self, size: f32) -> f32 {
+        if !valid_text_size(size) {
+            return 0.0;
+        }
         size * crate::density::current().text()
     }
     pub fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
@@ -166,18 +220,31 @@ impl Text {
         color: Color,
         bold: bool,
     ) {
+        if !valid_text_size(size) || !x.is_finite() || !baseline.is_finite() {
+            return;
+        }
         let Some(font) = &self.font else { return };
         let size = size * crate::density::current().text();
         let k = p.scale();
         let ds = size * k;
+        // A hostile painter scale must not rasterize gigantic
+        // glyph bitmaps.
+        if !ds.is_finite() || ds <= 0.0 || ds > 4096.0 || !k.is_finite() || k <= 0.0 {
+            return;
+        }
         let mut pen = x;
-        for ch in s.chars() {
+        for ch in s.chars().take(16_384) {
             if ch == '\n' {
                 continue;
             }
             let key = (ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
             if !cache.contains_key(&key) {
+                // Bound the glyph cache: hostile text at many
+                // sizes must not grow it for the process life.
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
                 let gid = font.glyph_id(ch);
                 let adv = font.advance(gid) * size / font.units_per_em() as f32;
                 cache.insert(key, (font.rasterize(gid, ds), adv));
@@ -204,7 +271,7 @@ impl Text {
     }
     /// Truncate with an ellipsis to fit `max` logical pixels.
     pub fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if max <= 0.0 {
+        if !valid_text_size(size) || !max.is_finite() || max <= 0.0 {
             return String::new();
         }
         if self.width(s, size) <= max {
@@ -233,6 +300,12 @@ impl Text {
     }
     /// Word-wrap plain text to at most `max_lines` lines.
     pub fn wrap(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+        if !valid_text_size(size) || !max_w.is_finite() || max_w <= 0.0 || max_lines == 0 {
+            return Vec::new();
+        }
+        // Caller-supplied cap, bounded: wrap output is lines of
+        // UI text, not an allocation licence.
+        let max_lines = max_lines.min(1024);
         // One sentinel line past the cap proves content was
         // dropped, so the kept last line can be ellipsis-marked.
         let mut lines: Vec<String> = Vec::new();
@@ -607,7 +680,7 @@ pub struct HitMeta {
 impl HitMeta {
     pub fn button(label: impl Into<String>) -> Self {
         Self {
-            label: label.into(),
+            label: sanitize_at_text(&label.into()),
             role: ui::Role::Button,
             checked: false,
             selected: false,
@@ -636,15 +709,20 @@ impl HitMeta {
         self
     }
     pub fn access_key(mut self, key: char) -> Self {
-        self.access_key = Some(key);
+        // A mnemonic is one printable, non-space character; a
+        // control/format/space key can never be typed as
+        // Alt+key and only spoofs the AT shortcut text.
+        self.access_key = (!is_spoof_char(key) && !key.is_whitespace()).then_some(key);
         self
     }
     pub fn group(mut self, group: impl Into<String>) -> Self {
-        self.group = Some(group.into());
+        let group = sanitize_at_text(&group.into());
+        self.group = (!group.is_empty()).then_some(group);
         self
     }
     pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
-        self.shortcut = Some(shortcut.into());
+        let shortcut = sanitize_at_text(&shortcut.into());
+        self.shortcut = (!shortcut.is_empty()).then_some(shortcut);
         self
     }
     pub fn expanded(mut self, expanded: Option<bool>) -> Self {
@@ -652,33 +730,76 @@ impl HitMeta {
         self
     }
     pub fn level(mut self, level: Option<u32>) -> Self {
-        self.level = level.map(|l| l.max(1));
+        self.level = level.map(|l| l.clamp(1, 64));
         self
     }
+}
+
+fn rect_is_finite(r: Rect) -> bool {
+    r.x().is_finite() && r.y().is_finite() && r.width().is_finite() && r.height().is_finite()
 }
 
 #[derive(Default)]
 pub struct Hits {
     items: Vec<(Rect, String)>,
     meta: Vec<HitMeta>,
+    ids: std::collections::HashSet<String>,
 }
+
+/// Per-frame registry ceiling: visible controls, not a store.
+const MAX_HITS: usize = 16_384;
 
 impl Hits {
     pub fn clear(&mut self) {
         self.items.clear();
         self.meta.clear();
+        self.ids.clear();
+    }
+    fn register(&mut self, rect: Rect, id: String, mut meta: HitMeta) {
+        // Degenerate rects are neither clickable nor focusable
+        // and poison AT bounds/group unions. Empty, oversized
+        // or spoof-char ids ambiguously alias the activated
+        // action; duplicate ids make pointer topmost-wins and
+        // focus-by-id disagree, so the first registration wins.
+        if !rect_is_finite(rect)
+            || rect.width() <= 0.0
+            || rect.height() <= 0.0
+            || id.is_empty()
+            || id.chars().count() > 512
+            || id.chars().any(is_spoof_char)
+            || self.items.len() >= MAX_HITS
+            || !self.ids.insert(id.clone())
+        {
+            return;
+        }
+        // Public HitMeta fields can be tampered after the
+        // builders ran; sanitize at the gate AT reads through.
+        meta.label = sanitize_at_text(&meta.label);
+        meta.group = meta
+            .group
+            .map(|g| sanitize_at_text(&g))
+            .filter(|g| !g.is_empty());
+        meta.shortcut = meta
+            .shortcut
+            .map(|s| sanitize_at_text(&s))
+            .filter(|s| !s.is_empty());
+        meta.access_key = meta
+            .access_key
+            .filter(|k| !is_spoof_char(*k) && !k.is_whitespace());
+        meta.level = meta.level.map(|l| l.clamp(1, 64));
+        self.meta.push(meta);
+        self.items.push((rect, id));
     }
     pub fn push(&mut self, rect: Rect, id: impl Into<String>) {
         let id = id.into();
-        self.meta.push(HitMeta::button(id.clone()));
-        self.items.push((rect, id));
+        let meta = HitMeta::button(id.clone());
+        self.register(rect, id, meta);
     }
     /// Register a hit with its accessible name/role/state. This
     /// is what makes the control reachable by Tab, arrows,
     /// Alt+letter and screen readers, not just the pointer.
     pub fn push_semantic(&mut self, rect: Rect, id: impl Into<String>, meta: HitMeta) {
-        self.meta.push(meta);
-        self.items.push((rect, id.into()));
+        self.register(rect, id.into(), meta);
     }
     /// Every hit with its metadata, in registration (document)
     /// order: the shared source for pointer, keyboard and AT.
@@ -704,6 +825,10 @@ impl Hits {
     /// same way or invisible card parts stay clickable.
     /// (Ported from crabby-widgets, its last local chrome copy.)
     pub fn clip_from(&mut self, mark: usize, view: Rect) {
+        // A stale mark past the current registry (previous
+        // frame, after clear) clips everything: treating it as
+        // "all pre-mark" left hidden hits clickable.
+        let mark = if mark > self.items.len() { 0 } else { mark };
         let mut kept = Vec::with_capacity(self.items.len());
         let mut kept_meta = Vec::with_capacity(self.meta.len());
         let items = std::mem::take(&mut self.items);
@@ -723,6 +848,7 @@ impl Hits {
                 kept_meta.push(m);
             }
         }
+        self.ids = kept.iter().map(|(_, id)| id.clone()).collect();
         self.items = kept;
         self.meta = kept_meta;
     }
@@ -730,10 +856,18 @@ impl Hits {
     /// dialogs: keyboard/AT/pointer see dialog controls only,
     /// never the covered app underneath).
     pub fn retain_id_prefix(&mut self, prefix: &str) {
+        if prefix.is_empty() {
+            // Empty prefix would retain the covered app under a
+            // modal; fail closed instead.
+            self.clear();
+            return;
+        }
         let items = std::mem::take(&mut self.items);
         let meta = std::mem::take(&mut self.meta);
+        self.ids.clear();
         for ((r, id), m) in items.into_iter().zip(meta) {
             if id.starts_with(prefix) {
+                self.ids.insert(id.clone());
                 self.items.push((r, id));
                 self.meta.push(m);
             }
@@ -886,27 +1020,41 @@ pub fn draw_scrollbar(
     pos: f32,
     vertical: bool,
 ) {
-    if frac >= 1.0 {
+    if !rect_is_finite(track)
+        || track.width() <= 0.0
+        || track.height() <= 0.0
+        || !frac.is_finite()
+        || frac <= 0.0
+        || frac >= 1.0
+    {
         return;
     }
     let frac = frac.clamp(0.05, 1.0);
-    let pos = pos.clamp(0.0, 1.0);
+    let pos = if pos.is_nan() {
+        0.0
+    } else {
+        pos.clamp(0.0, 1.0)
+    };
     p.rounded_rect(track, 3.0, pal.chip);
+    // The 28px minimum thumb never exceeds its track, and the
+    // cross-axis inset never makes a negative-size thumb.
     let thumb = if vertical {
-        let th = (track.height() * frac).max(28.0);
+        let th = (track.height() * frac).max(28.0).min(track.height());
+        let tw = (track.width() - 2.0).clamp(0.0, track.width());
         Rect::new(
-            track.x() + 1.0,
+            track.x() + (track.width() - tw) / 2.0,
             track.y() + (track.height() - th) * pos,
-            track.width() - 2.0,
+            tw,
             th,
         )
     } else {
-        let tw = (track.width() * frac).max(28.0);
+        let tw = (track.width() * frac).max(28.0).min(track.width());
+        let th = (track.height() - 2.0).clamp(0.0, track.height());
         Rect::new(
             track.x() + (track.width() - tw) * pos,
-            track.y() + 1.0,
+            track.y() + (track.height() - th) / 2.0,
             tw,
-            track.height() - 2.0,
+            th,
         )
     };
     p.rounded_rect(thumb, 3.0, pal.faint.with_alpha(190));
@@ -1905,8 +2053,15 @@ pub fn search_bar(
 /// Centered modal dialog rect, clamped inside the window with a
 /// 16px margin.
 pub fn dialog_rect(w: f32, h: f32, dw: f32, dh: f32) -> Rect {
-    let dw = dw.min((w - 32.0).max(120.0));
-    let dh = dh.min((h - 32.0).max(120.0));
+    // Sanitize every input: a floor larger than the window
+    // used to centre the dialog partly offscreen, and NaN /
+    // negative sizes produced non-finite or inverted rects
+    // callers then placed buttons into.
+    let dim = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let (w, h) = (dim(w), dim(h));
+    let avail = |v: f32| if v > 32.0 { v - 32.0 } else { v };
+    let dw = dim(dw).min(avail(w));
+    let dh = dim(dh).min(avail(h));
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -2351,5 +2506,205 @@ mod tests {
             let painted = fb.pixels().iter().filter(|&&px| px != 0).count();
             assert!(painted > 640 * 420 / 2, "{kind:?} painted {painted}");
         }
+    }
+
+    #[test]
+    fn proof61_text_fit_wrap_reject_invalid_geometry() {
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
+        let text = Text::load();
+        // NaN comparisons are all false, so every guard in
+        // fit/wrap used to wave hostile geometry through and
+        // return overflowing text as if it fitted.
+        assert_eq!(text.fit("hello world", 14.0, f32::NAN), "");
+        assert_eq!(text.fit("hello world", f32::NAN, 100.0), "");
+        assert_eq!(text.fit("hello world", -14.0, 100.0), "");
+        assert_eq!(text.width("hello", f32::NAN), 0.0);
+        assert_eq!(text.scaled(f32::INFINITY), 0.0);
+        assert!(text.wrap("hello world", 13.0, f32::NAN, 4).is_empty());
+        assert!(text.wrap("hello world", 13.0, -10.0, 4).is_empty());
+        assert!(text.wrap("hello world", f32::NAN, 100.0, 4).is_empty());
+    }
+
+    #[test]
+    fn proof61_hits_fail_closed_on_hostile_registry_state() {
+        // Non-finite rects are never legitimate controls: an
+        // infinite rect hits everywhere and poisons AT bounds.
+        let mut h = Hits::default();
+        h.push(Rect::new(0.0, 0.0, f32::INFINITY, 40.0), "everywhere");
+        h.push(Rect::new(f32::NAN, 0.0, 40.0, 40.0), "nowhere");
+        assert_eq!(h.len(), 0);
+        assert_eq!(h.hit(Point::new(10.0, 10.0)), None);
+        // A stale mark from a previous frame (past the current
+        // registry) must clip everything, not nothing: the
+        // unclipped card below the view stays clickable
+        // otherwise.
+        let mut h = Hits::default();
+        h.push(Rect::new(0.0, 300.0, 50.0, 50.0), "card-hidden");
+        h.clip_from(999, Rect::new(0.0, 0.0, 100.0, 100.0));
+        assert_eq!(h.len(), 0);
+        // An empty modal prefix is a caller bug; fail closed
+        // (no controls) rather than exposing the covered app.
+        let mut h = Hits::default();
+        h.push(Rect::new(0.0, 0.0, 10.0, 10.0), "save");
+        h.retain_id_prefix("");
+        assert_eq!(h.len(), 0);
+    }
+
+    #[test]
+    fn proof61_dialog_rect_stays_inside_hostile_windows() {
+        // The 120px floor used to push the dialog offscreen in
+        // windows narrower than the floor plus margins.
+        let d = dialog_rect(100.0, 80.0, 400.0, 400.0);
+        assert!(d.x() >= 0.0 && d.y() >= 0.0, "{d:?}");
+        assert!(d.right() <= 100.0 && d.bottom() <= 80.0, "{d:?}");
+        assert!(d.width() > 0.0 && d.height() > 0.0, "{d:?}");
+        for d in [
+            dialog_rect(800.0, 600.0, -50.0, -50.0),
+            dialog_rect(f32::NAN, f32::NAN, f32::NAN, f32::NAN),
+            dialog_rect(-100.0, -100.0, 400.0, 400.0),
+        ] {
+            assert!(
+                d.x().is_finite()
+                    && d.y().is_finite()
+                    && d.width().is_finite()
+                    && d.height().is_finite()
+                    && d.width() >= 0.0
+                    && d.height() >= 0.0,
+                "{d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof61_scrollbar_thumb_stays_in_track() {
+        let pal = palette(ThemeKind::Light);
+        // Track shorter than the 28px minimum thumb: the thumb
+        // used to paint above (and below) its track.
+        let mut fb = Framebuffer::new(80, 80);
+        {
+            let mut p = Painter::new(&mut fb);
+            draw_scrollbar(
+                &mut p,
+                Rect::new(10.0, 10.0, 8.0, 20.0),
+                &pal,
+                0.5,
+                1.0,
+                true,
+            );
+        }
+        for y in 0..80usize {
+            if !(10..30).contains(&y) {
+                assert!(
+                    fb.pixels()[y * 80..y * 80 + 80].iter().all(|&px| px == 0),
+                    "scrollbar painted outside track at row {y}"
+                );
+            }
+        }
+        // Unknown visible fraction draws nothing, not a track
+        // with a NaN thumb.
+        let mut fb = Framebuffer::new(80, 80);
+        {
+            let mut p = Painter::new(&mut fb);
+            draw_scrollbar(
+                &mut p,
+                Rect::new(10.0, 10.0, 8.0, 60.0),
+                &pal,
+                f32::NAN,
+                f32::NAN,
+                true,
+            );
+        }
+        assert!(fb.pixels().iter().all(|&px| px == 0));
+    }
+
+    #[test]
+    fn proof74_hits_reject_degenerate_duplicate_and_spoofed_ids() {
+        let mut h = Hits::default();
+        // Zero/negative-area rects are not clickable or focusable
+        // controls; they poison AT bounds and group unions.
+        h.push(Rect::new(0.0, 0.0, 0.0, 40.0), "zero-w");
+        h.push(Rect::new(0.0, 0.0, 40.0, -10.0), "neg-h");
+        // Empty and control/format-char ids spoof or ambiguously
+        // alias the action a click/Tab/Enter activates.
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "");
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "save\u{202e}");
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "save\nnow");
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "save\u{2066}");
+        assert_eq!(h.len(), 0);
+        // Duplicate ids: pointer topmost-wins vs focus-by-id
+        // disagree about which control activates. First wins.
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "save");
+        h.push_semantic(
+            Rect::new(100.0, 0.0, 40.0, 40.0),
+            "save",
+            HitMeta::button("Save copy"),
+        );
+        assert_eq!(h.len(), 1);
+        assert_eq!(h.hit(Point::new(110.0, 10.0)), None);
+        // The registry is per-frame UI, not an unbounded store.
+        let mut big = Hits::default();
+        for i in 0..20_000 {
+            big.push(Rect::new(0.0, 0.0, 10.0, 10.0), format!("id:{i}"));
+        }
+        assert!(big.len() <= 16_384, "registry grew to {}", big.len());
+    }
+
+    #[test]
+    fn proof74_hitmeta_sanitizes_spoofed_at_text() {
+        let m = HitMeta::button("Delete\u{2066}all\u{2028}now\u{00ad}")
+            .group("\u{202e}")
+            .shortcut("Ctrl+\u{0}F")
+            .access_key('\u{202e}')
+            .level(Some(u32::MAX));
+        assert!(
+            !m.label
+                .chars()
+                .any(|c| c.is_control() || c == '\u{2066}' || c == '\u{00ad}'),
+            "{:?}",
+            m.label
+        );
+        assert_eq!(m.group, None);
+        assert_eq!(m.shortcut.as_deref(), Some("Ctrl+F"));
+        assert_eq!(m.access_key, None);
+        assert_eq!(m.level, Some(64));
+        assert_eq!(HitMeta::button("x").access_key(' ').access_key, None);
+        assert_eq!(HitMeta::button("x").access_key('n').access_key, Some('n'));
+        // Public fields can be tampered after construction;
+        // push_semantic is the gate AT actually reads through.
+        let mut h = Hits::default();
+        let mut meta = HitMeta::button("ok");
+        meta.label = "Pay\u{2067}now".into();
+        meta.group = Some("Grp\u{202e}".into());
+        h.push_semantic(Rect::new(0.0, 0.0, 40.0, 40.0), "pay", meta);
+        let (_, _, m) = h.entries().next().unwrap();
+        assert!(!m.label.contains('\u{2067}'), "{:?}", m.label);
+        assert!(!m.group.as_deref().unwrap().contains('\u{202e}'));
+        // Accessible names are bounded, not a memory sink.
+        let long = HitMeta::button("x".repeat(100_000));
+        assert!(long.label.chars().count() <= 512);
+    }
+
+    #[test]
+    fn proof74_text_geometry_is_bounded() {
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
+        let text = Text::load();
+        // Finite-but-astronomical sizes overflowed width/scaled
+        // to inf and rasterized gigantic glyph bitmaps.
+        assert_eq!(text.width("hi", 1.0e30), 0.0);
+        assert_eq!(text.scaled(1.0e30), 0.0);
+        assert_eq!(text.fit("hello", 1.0e30, 100.0), "");
+        // An infinite box is not a fit verdict.
+        assert_eq!(text.fit("hello", 14.0, f32::INFINITY), "");
+        assert!(text.wrap("hello world", 13.0, f32::INFINITY, 4).is_empty());
+        // max_lines is caller input, not an allocation licence.
+        let many = "word ".repeat(5_000);
+        let lines = text.wrap(&many, 13.0, 60.0, usize::MAX);
+        assert!(lines.len() <= 1024, "wrap produced {} lines", lines.len());
     }
 }

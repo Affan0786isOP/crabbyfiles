@@ -231,7 +231,9 @@ impl Default for MaintenancePolicy {
 /// No other glob syntax: a pattern the user cannot predict
 /// is a privacy bug waiting to happen.
 pub fn pattern_matches(pattern: &str, label: &str) -> bool {
-    let pattern = pattern.trim().trim_matches('/');
+    // Windows-spelled patterns match like POSIX ones.
+    let pattern_owned = pattern.trim().replace('\\', "/");
+    let pattern = pattern_owned.trim_matches('/');
     if pattern.is_empty() || label.is_empty() {
         return false;
     }
@@ -251,7 +253,9 @@ pub fn pattern_matches(pattern: &str, label: &str) -> bool {
             return false;
         }
         let file_name = label_lower.rsplit('/').next().unwrap_or(&label_lower);
-        return file_name.ends_with(suffix) && file_name.len() > suffix.len();
+        // `*.key` also covers the dotfile literally named
+        // `.key` (suffix == whole name), not just `x.key`.
+        return file_name.ends_with(suffix) && file_name.len() >= suffix.len();
     }
     if pattern_lower.contains('/') {
         return label_lower == pattern_lower
@@ -455,20 +459,29 @@ pub fn assess_index_health(
     };
     let mut penalty: i64 = 0;
     for root in roots.iter().take(MAX_ROOTS) {
-        health.total_indexed_files += root.indexed_files;
-        health.total_changed_files += root.changed_files;
-        health.total_error_files += root.error_files;
-        health.total_excluded_indexed_files += root.excluded_indexed_files;
+        health.total_indexed_files = health
+            .total_indexed_files
+            .saturating_add(root.indexed_files);
+        health.total_changed_files = health
+            .total_changed_files
+            .saturating_add(root.changed_files);
+        health.total_error_files = health.total_error_files.saturating_add(root.error_files);
+        health.total_excluded_indexed_files = health
+            .total_excluded_indexed_files
+            .saturating_add(root.excluded_indexed_files);
         let age = root.last_indexed_at.map(|at| now.saturating_sub(at));
         if root.last_indexed_at.is_none() {
             health.never_indexed_roots += 1;
         }
-        if staleness_permille(age, policy) >= 1000 {
+        if staleness_permille(age, policy) >= 1000 || age.is_some_and(|a| a < -300) {
             health.stale_roots += 1;
         }
         // Per-root penalty, capped so one bad root cannot
         // zero an otherwise healthy index on its own.
         let mut root_penalty = (staleness_permille(age, policy) / 40) as i64; // 0..=25
+        if age.is_some_and(|a| a < -300) {
+            root_penalty += 25; // far-future timestamp: untrusted
+        }
         root_penalty += (root.error_permille() / 20) as i64; // 0..=50
         if root.excluded_indexed_files > 0 {
             root_penalty += 15;
@@ -621,6 +634,17 @@ pub fn plan_index_maintenance(
                 ),
                 root.indexed_files.max(root.changed_files),
             )
+        } else if age.is_some_and(|a| a < -300) {
+            // Far-future last-indexed is untrusted (clock
+            // skew/hostile stats), never "fresh".
+            (
+                RootAction::Incremental,
+                format!(
+                    "last indexed {}s in the future; timestamp untrusted, refreshing",
+                    age.unwrap_or(0).saturating_neg()
+                ),
+                root.changed_files,
+            )
         } else if stale_pm >= 1000 || root.changed_files > 0 {
             (
                 RootAction::Incremental,
@@ -723,8 +747,8 @@ pub fn plan_index_maintenance(
         // Purges ignore the budget: privacy first, and a
         // purge is deletion, not indexing work.
         if plan.action == RootAction::PurgeExcluded {
-            planned_files += plan.estimated_files;
-            planned_ms += plan.estimated_ms;
+            planned_files = planned_files.saturating_add(plan.estimated_files);
+            planned_ms = planned_ms.saturating_add(plan.estimated_ms);
             continue;
         }
         let over_files =
@@ -750,8 +774,8 @@ pub fn plan_index_maintenance(
                 plan.label
             ));
         }
-        planned_files += plan.estimated_files;
-        planned_ms += plan.estimated_ms;
+        planned_files = planned_files.saturating_add(plan.estimated_files);
+        planned_ms = planned_ms.saturating_add(plan.estimated_ms);
     }
     // Re-sort after budget deferrals so actionable work
     // stays ahead of deferred work in the reported order.
@@ -984,4 +1008,44 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a.roots.len(), MAX_ROOTS);
     }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_pattern_backslash_dotfile_future_and_overflow() {
+        // Windows-spelled patterns match like POSIX ones.
+        assert!(pattern_matches("home\\secret", "home/secret/file.txt"));
+        assert!(pattern_matches("private\\**", "private/notes.txt"));
+        // `*.key` covers the dotfile literally named `.key`.
+        assert!(pattern_matches("*.key", "certs/.key"));
+        assert!(!pattern_matches("*.key", "certs/key"));
+        // A last-indexed time far in the future is untrusted,
+        // never "fresh".
+        let mut future = RootState::new("future", RootKind::Documents);
+        future.indexed_files = 10;
+        future.last_indexed_at = Some(NOW + 86_400);
+        future.schema_version = 1;
+        let cond = MaintenanceConditions {
+            now: NOW,
+            ..MaintenanceConditions::default()
+        };
+        let plan = plan_index_maintenance(&[future], &cond, &MaintenancePolicy::default());
+        assert_ne!(plan.roots[0].action, RootAction::SkipFresh);
+        // Hostile counts saturate instead of overflowing.
+        let mut a = RootState::new("a", RootKind::Documents);
+        a.indexed_files = u64::MAX;
+        a.changed_files = u64::MAX;
+        a.error_files = u64::MAX;
+        a.excluded_indexed_files = u64::MAX;
+        let mut b = a.clone();
+        b.label = "b".into();
+        let health =
+            assess_index_health(&[a.clone(), b.clone()], &MaintenancePolicy::default(), NOW);
+        assert_eq!(health.total_indexed_files, u64::MAX);
+        let plan = plan_index_maintenance(&[a, b], &cond, &MaintenancePolicy::default());
+        assert_eq!(plan.planned_files, u64::MAX);
+    }
+    const NOW: i64 = 1_700_000_000;
 }

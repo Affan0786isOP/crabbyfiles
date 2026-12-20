@@ -410,6 +410,17 @@ pub fn parse_layer_identity_input(input: &str) -> Result<Option<LayerUser>, &'st
     if input.chars().any(char::is_control) {
         return Err("identity may not contain control characters");
     }
+    // Bidi/format spoofing characters are not control
+    // chars, but an identity carrying them displays as a
+    // different name than the one that matches.
+    if input.chars().any(|c| {
+        matches!(c,
+        '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
+        | '\u{feff}')
+    }) {
+        return Err("identity may not contain invisible format characters");
+    }
     let (user_type, name) = match input.split_once(':') {
         Some((prefix, rest)) => {
             let kind =
@@ -460,6 +471,19 @@ impl Default for LayerUsageContext {
 fn language_matches(rule: &str, selected: &str) -> bool {
     let norm = |tag: &str| tag.trim().replace('_', "-").to_lowercase();
     let (rule, selected) = (norm(rule), norm(selected));
+    // Malformed tags (empty, leading/trailing/doubled
+    // hyphens, non-alphanumeric subtags) match nothing:
+    // "-fr" prefix-matched an empty selection, and "fr-"
+    // matched "fr", leaking language-managed groups.
+    let well_formed = |tag: &str| {
+        !tag.is_empty()
+            && tag
+                .split('-')
+                .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+    };
+    if !well_formed(&rule) || !well_formed(&selected) {
+        return false;
+    }
     rule == selected
         || selected
             .strip_prefix(&rule)
@@ -1333,12 +1357,17 @@ impl OptionalContent {
                 _ => String::new(),
             };
             let intents = match dict_get(dict, "Intent") {
-                Some(value) => name_list(value, resolve).unwrap_or_else(|| {
-                    oc.warn(format!(
-                        "group {num} 0 R /Intent is malformed; assuming /View"
-                    ));
-                    vec!["View".to_string()]
-                }),
+                // An empty /Intent [] is malformed, not
+                // intent-exempt: it made OFF groups visible.
+                Some(value) => match name_list(value, resolve) {
+                    Some(names) if !names.is_empty() => names,
+                    _ => {
+                        oc.warn(format!(
+                            "group {num} 0 R /Intent is malformed; assuming /View"
+                        ));
+                        vec!["View".to_string()]
+                    }
+                },
                 None => vec!["View".to_string()],
             };
             oc.groups.push(OptionalContentGroup {
@@ -3077,5 +3106,28 @@ mod tests {
             assert!(parse_layer_identity_input(bad).is_err(), "{bad:?} rejected");
         }
         assert!(parse_layer_identity_input(&"n".repeat(129)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof30_tests {
+    use super::*;
+    #[test]
+    fn proof30_language_match_rejects_malformed_tags() {
+        assert!(!language_matches("-fr", ""));
+        assert!(!language_matches("fr-", "fr"));
+        assert!(!language_matches("fr--CA", "fr"));
+        assert!(language_matches("fr", "fr-CA"));
+        assert!(parse_layer_identity_input("Ada\u{202e}Admin").is_err());
+        assert!(parse_layer_identity_input("Ada Admin").is_ok());
+    }
+    #[test]
+    fn proof30_empty_intent_does_not_leak_off_group() {
+        let objects = [(6u32, "<< /Type /OCG /Name (Off) /Intent [] >>".to_string())];
+        let map: HashMap<u32, String> = objects.into_iter().collect();
+        let catalog = "<< /OCProperties << /OCGs [6 0 R] /D << /BaseState /OFF >> >> >>";
+        let oc = OptionalContent::from_catalog(catalog, &|n| map.get(&n).cloned());
+        assert!(!oc.groups()[0].visible, "empty /Intent leaked OFF group");
+        assert!(!oc.warnings().is_empty());
     }
 }

@@ -6707,10 +6707,12 @@ mod tests {
         // Arm: confirmation lists count + names, nothing killed.
         app.select(10);
         let mut calls: Vec<u32> = Vec::new();
-        assert!(!app.request_end_tree_with(KillSignal::Term, &mut |identity, _| {
-            calls.push(identity.pid);
-            Ok(String::new())
-        }));
+        assert!(
+            !app.request_end_tree_with(KillSignal::Term, &mut |identity, _| {
+                calls.push(identity.pid);
+                Ok(String::new())
+            })
+        );
         assert!(calls.is_empty());
         assert_eq!(
             app.confirm,
