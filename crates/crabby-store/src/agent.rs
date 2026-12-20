@@ -2722,6 +2722,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
         let installed = self
             .store
             .installed()
@@ -2796,6 +2799,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
         let installed = self
             .store
             .installed()
@@ -2853,6 +2859,14 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !typed_id_ok(&input.app_id)
+            || (!input.install_id.is_empty() && !typed_id_ok(&input.install_id))
+        {
+            return Err(format!(
+                "refused: malformed app/install id {:?}",
+                input.app_id
+            ));
+        }
         let mut input = input.clone();
         if input.install_id.is_empty() {
             input.install_id = self.device_id.clone();
@@ -2906,6 +2920,9 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
         }
         let plan = plan_rollout(
             app_id,
@@ -4544,6 +4561,14 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: agent may not read the catalog".into());
+        }
+        if !requested.iter().all(|id| typed_id_ok(id))
+            || !relations_typed_ids_ok(relations)
+            || !ranged
+                .iter()
+                .all(|r| typed_id_ok(&r.app_id) && typed_id_ok(&r.dependency))
+        {
+            return Err("refused: malformed app id in uninstall plan".into());
         }
         let (relations, ranged) = self.uninstall_relations(relations, ranged);
         let plan = plan_uninstall(
