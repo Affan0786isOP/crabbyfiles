@@ -1219,8 +1219,18 @@ impl SniTransport {
     fn check_coords(x: i32, y: i32) -> Result<(), String> {
         // Pointer coordinates are screen positions; extremes
         // are a caller bug/hostile value, not a click.
-        if x.abs() > 100_000 || y.abs() > 100_000 {
+        // unsigned_abs: i32::MIN.abs() panics in debug and
+        // wraps negative in release, bypassing the check.
+        if x.unsigned_abs() > 100_000 || y.unsigned_abs() > 100_000 {
             return Err("refusing tray activation at implausible coordinates".into());
+        }
+        Ok(())
+    }
+
+    fn check_scroll_delta(delta: i32) -> Result<(), String> {
+        // unsigned_abs for the same i32::MIN reason as above.
+        if delta == 0 || delta.unsigned_abs() > 10_000 {
+            return Err("refusing tray scroll with zero/implausible delta".into());
         }
         Ok(())
     }
@@ -1242,9 +1252,7 @@ impl SniTransport {
         self.item_call(item, "ContextMenu", &[Value::Int32(x), Value::Int32(y)])
     }
     pub fn scroll(&mut self, item: &TrayItem, delta: i32, horizontal: bool) -> Result<(), String> {
-        if delta == 0 || delta.abs() > 10_000 {
-            return Err("refusing tray scroll with zero/implausible delta".into());
-        }
+        Self::check_scroll_delta(delta)?;
         self.item_call(
             item,
             "Scroll",
@@ -1989,5 +1997,24 @@ mod proof2_tests {
         let item = item_from_props("org.example.Mail", "/StatusNotifierItem", &props);
         assert_eq!(item.app_id, "");
         assert_eq!(item.menu_path, "");
+    }
+
+    #[test]
+    fn tray_coords_and_scroll_reject_i32_min() {
+        // Regression: i32::MIN.abs() panicked in debug and
+        // wrapped negative in release, passing both checks.
+        assert!(SniTransport::check_coords(i32::MIN, 0).is_err());
+        assert!(SniTransport::check_coords(0, i32::MIN).is_err());
+        assert!(SniTransport::check_coords(i32::MAX, 0).is_err());
+        assert!(SniTransport::check_coords(100_000, -100_000).is_ok());
+        assert!(SniTransport::check_coords(100_001, 0).is_err());
+        assert!(SniTransport::check_coords(0, -100_001).is_err());
+        assert!(SniTransport::check_scroll_delta(i32::MIN).is_err());
+        assert!(SniTransport::check_scroll_delta(i32::MAX).is_err());
+        assert!(SniTransport::check_scroll_delta(0).is_err());
+        assert!(SniTransport::check_scroll_delta(10_000).is_ok());
+        assert!(SniTransport::check_scroll_delta(-10_000).is_ok());
+        assert!(SniTransport::check_scroll_delta(10_001).is_err());
+        assert!(SniTransport::check_scroll_delta(-10_001).is_err());
     }
 }

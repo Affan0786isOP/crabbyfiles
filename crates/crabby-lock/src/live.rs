@@ -23,6 +23,7 @@
 //! All parsers are pure over text / injected roots so they are
 //! unit-tested without touching the host.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -758,8 +759,11 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
     let mut out: Vec<LockNotification> = Vec::new();
     // Ids seen in any well-formed row, read or unread: a read
     // row suppresses a later unread duplicate of the same id,
-    // and for unread duplicates the newest row wins.
-    let mut seen_ids: Vec<u64> = Vec::new();
+    // and for unread duplicates the newest row wins. Hash
+    // set/index, not Vec scans: rows are pub-input content,
+    // so per-row linear search made parsing O(rows^2).
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    let mut out_index: HashMap<u64, usize> = HashMap::new();
     for line in lines.take(4096) {
         if line.is_empty() || line.len() > 16384 {
             continue;
@@ -810,9 +814,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             continue;
         };
         if f[3] == "1" {
-            if !seen_ids.contains(&id) {
-                seen_ids.push(id);
-            }
+            seen_ids.insert(id);
             continue; // already read: not waiting on the lock screen
         }
         let app = sanitize_display_text(&app, 64);
@@ -834,14 +836,15 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             at_unix: created,
             sensitive,
         };
-        if let Some(slot) = out.iter_mut().find(|n| n.id == id) {
-            if created >= slot.at_unix {
-                *slot = note;
+        if let Some(&slot) = out_index.get(&id) {
+            if created >= out[slot].at_unix {
+                out[slot] = note;
             }
         } else if seen_ids.contains(&id) {
             continue; // a read row already claimed this id
         } else {
-            seen_ids.push(id);
+            seen_ids.insert(id);
+            out_index.insert(id, out.len());
             out.push(note);
         }
     }
