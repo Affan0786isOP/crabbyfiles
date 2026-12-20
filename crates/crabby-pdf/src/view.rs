@@ -23,7 +23,11 @@ impl ZoomMode {
             // reachable via the public variant) encodes as
             // actual size, which decode accepts, instead of a
             // string decode would reject and silently drop.
-            ZoomMode::Custom(s) if s.is_finite() && *s > 0.0 => format!("custom:{s}"),
+            // Clamp to the renderable range: encoding 100
+            // would decode back as MAX_SCALE, a silent change.
+            ZoomMode::Custom(s) if s.is_finite() && *s > 0.0 => {
+                format!("custom:{}", s.clamp(MIN_SCALE, MAX_SCALE))
+            }
             ZoomMode::Custom(_) => "actual".into(),
         }
     }
@@ -45,7 +49,10 @@ impl ZoomMode {
             ZoomMode::FitWidth => "Fit width".into(),
             ZoomMode::ActualSize => "100%".into(),
             ZoomMode::Custom(s) if s.is_finite() && *s > 0.0 => {
-                format!("{}%", (s * 100.0).round() as i32)
+                format!(
+                    "{}%",
+                    (s.clamp(MIN_SCALE, MAX_SCALE) * 100.0).round() as i32
+                )
             }
             ZoomMode::Custom(_) => "100%".into(),
         }
@@ -122,7 +129,8 @@ impl ViewState {
         self.goto(self.page_count.saturating_sub(1))
     }
     pub fn can_next(&self) -> bool {
-        self.page + 1 < self.page_count
+        // Forged page at usize::MAX must not overflow.
+        self.page.saturating_add(1) < self.page_count
     }
     pub fn can_prev(&self) -> bool {
         self.page > 0
@@ -281,7 +289,11 @@ impl ViewState {
         if self.page_count == 0 {
             "No pages".into()
         } else {
-            format!("Page {} of {}", self.page + 1, self.page_count)
+            format!(
+                "Page {} of {}",
+                self.page.saturating_add(1),
+                self.page_count
+            )
         }
     }
 }
@@ -394,5 +406,25 @@ mod tests {
         v.clamp_scroll(800.0, 600.0, 1000.0, 500.0);
         assert_eq!(v.scroll_x, 200.0);
         assert_eq!(v.scroll_y, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_forged_view_state_never_overflows_or_lies() {
+        let mut v = ViewState::new(3);
+        v.page = usize::MAX;
+        assert!(!v.can_next());
+        assert!(v.page_label().contains("of 3"), "{}", v.page_label());
+        // Custom zoom past the scale cap encodes/labels as the
+        // clamped scale it will actually render at.
+        assert_eq!(ZoomMode::Custom(100.0).label(), "800%");
+        assert_eq!(
+            ZoomMode::decode(&ZoomMode::Custom(100.0).encode()),
+            Some(ZoomMode::Custom(MAX_SCALE))
+        );
+        assert_eq!(ZoomMode::Custom(0.001).label(), "10%");
     }
 }

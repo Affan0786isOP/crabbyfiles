@@ -318,6 +318,17 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
     if &bytes[0..4] != b"APIC" {
         return Err(MadtError::BadSignature);
     }
+    // SDT identity fields are printable labels (zero padding
+    // aside), as in acpi::parse_sdt: control bytes are log
+    // injection, not firmware identity.
+    if bytes[10..16]
+        .iter()
+        .chain(&bytes[16..24])
+        .chain(&bytes[28..32])
+        .any(|&b| b != 0 && !(0x20..=0x7E).contains(&b))
+    {
+        return Err(MadtError::BadSignature);
+    }
     let length = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
     if length < 44 || length > bytes.len() {
         return Err(MadtError::BadLength);
@@ -368,18 +379,25 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
         // A known entry type with a truncated body is a broken
         // table, not an entry to silently skip: skipping an
         // IOAPIC entry would leave the caller on guessed defaults.
-        let min_len = match entry_type {
-            0 => 8,   // processor LAPIC
-            1 => 12,  // IOAPIC
-            2 => 10,  // interrupt source override
-            3 => 8,   // NMI source
-            4 => 6,   // LAPIC NMI
-            5 => 12,  // LAPIC address override
-            9 => 16,  // processor x2APIC
-            10 => 12, // x2APIC NMI
-            _ => 2,
+        // Known x86 entry types have exact lengths: a longer
+        // entry carries trailing bytes nobody walks, and a
+        // shorter one is truncated. Defined non-x86 types
+        // (SAPIC/platform sources, GIC, RISC-V/LoongArch PICs)
+        // in an APIC table are a mixed/forged inventory, not
+        // skippable unknowns; only truly unknown types skip.
+        let exact_len = match entry_type {
+            0 => Some(8),   // processor LAPIC
+            1 => Some(12),  // IOAPIC
+            2 => Some(10),  // interrupt source override
+            3 => Some(8),   // NMI source
+            4 => Some(6),   // LAPIC NMI
+            5 => Some(12),  // LAPIC address override
+            9 => Some(16),  // processor x2APIC
+            10 => Some(12), // x2APIC NMI
+            6..=8 | 11..=27 => return Err(MadtError::BadEntry),
+            _ => None,
         };
-        if entry_len < min_len {
+        if exact_len.is_some_and(|want| entry_len != want) {
             return Err(MadtError::BadEntry);
         }
         match entry_type {
@@ -462,11 +480,15 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                 {
                     return Err(MadtError::BadEntry);
                 }
+                let gsi = u32::from_le_bytes(e[4..8].try_into().unwrap());
                 if info.overrides[..info.override_count]
                     .iter()
                     .flatten()
-                    .any(|p| p.source_irq == e[3])
+                    .any(|p| p.source_irq == e[3] || p.gsi == gsi)
                 {
+                    // Duplicate source, or two ISA IRQs onto
+                    // one GSI pin with possibly conflicting
+                    // polarity/trigger programming.
                     return Err(MadtError::BadEntry);
                 }
                 if info.override_count >= info.overrides.len() {
@@ -474,7 +496,7 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                 }
                 info.overrides[info.override_count] = Some(IrqOverride {
                     source_irq: e[3],
-                    gsi: u32::from_le_bytes(e[4..8].try_into().unwrap()),
+                    gsi,
                     polarity: match iflags & 0b11 {
                         3 => Polarity::ActiveLow,
                         _ => Polarity::ActiveHigh, // 0 = bus default, 1 = high
@@ -545,9 +567,9 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                 if !mps_flags_ok(iflags)
                     || e[5] > 1
                     || lapic_nmi_count >= lapic_nmis.len()
-                    || lapic_nmis[..lapic_nmi_count]
-                        .iter()
-                        .any(|&(uid, lint, _)| uid == e[2] as u32 && lint == e[5])
+                    || lapic_nmis[..lapic_nmi_count].iter().any(|&(uid, lint, _)| {
+                        lint == e[5] && (uid == e[2] as u32 || uid == 0xFF || e[2] == 0xFF)
+                    })
                 {
                     return Err(MadtError::BadEntry);
                 }
@@ -564,9 +586,9 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                     || e[10] != 0
                     || e[11] != 0
                     || x2_nmi_count >= x2_nmis.len()
-                    || x2_nmis[..x2_nmi_count]
-                        .iter()
-                        .any(|&(u, lint, _)| u == uid && lint == e[8])
+                    || x2_nmis[..x2_nmi_count].iter().any(|&(u, lint, _)| {
+                        lint == e[8] && (u == uid || u == 0xFFFF_FFFF || uid == 0xFFFF_FFFF)
+                    })
                 {
                     return Err(MadtError::BadEntry);
                 }
@@ -587,6 +609,12 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
     // An empty/all-disabled CPU inventory is not a machine we
     // can schedule on; guessing a BSP would be false-ready.
     if info.enabled_cpu_count() == 0 {
+        return Err(MadtError::BadEntry);
+    }
+    // No IOAPIC is an empty IRQ-routing inventory: overrides
+    // would already refuse as ownerless, but a table with
+    // neither is not a routable machine either.
+    if info.ioapic_count == 0 {
         return Err(MadtError::BadEntry);
     }
     let ioapics = &info.ioapics[..info.ioapic_count];
@@ -626,7 +654,20 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
         }
     }
     for &(uid, _, _) in &x2_nmis[..x2_nmi_count] {
-        if !x2_uids[..x2_uid_count].contains(&uid) {
+        // 0xFFFFFFFF is the x2APIC-form all-processors
+        // sentinel, like 0xFF in the LAPIC form.
+        if uid != 0xFFFF_FFFF && !x2_uids[..x2_uid_count].contains(&uid) {
+            return Err(MadtError::BadEntry);
+        }
+    }
+    // An NMI source pin an override already claims would be
+    // programmed both as NMI and as a maskable IRQ.
+    for &gsi in &nmi_gsis[..nmi_gsi_count] {
+        if info.overrides[..info.override_count]
+            .iter()
+            .flatten()
+            .any(|ov| ov.gsi == gsi)
+        {
             return Err(MadtError::BadEntry);
         }
     }
@@ -1368,5 +1409,149 @@ mod proof10_tests {
         // makes pin ownership arithmetic wrap with it.
         let (b, n) = build(&[&lapic(), &ioapic(0xFFFF_FFF0)]);
         assert_eq!(parse_madt(&b[..n]), Err(MadtError::BadEntry));
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    fn build(entries: &[&[u8]]) -> ([u8; 512], usize) {
+        let total = 44 + entries.iter().map(|e| e.len()).sum::<usize>();
+        let mut b = [0u8; 512];
+        b[0..4].copy_from_slice(b"APIC");
+        b[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        b[8] = 5;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        b[40..44].copy_from_slice(&1u32.to_le_bytes());
+        let mut off = 44;
+        for e in entries {
+            b[off..off + e.len()].copy_from_slice(e);
+            off += e.len();
+        }
+        let s: u8 = b[..total].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+        (b, total)
+    }
+    fn check(entries: &[&[u8]]) -> Result<MadtInfo, MadtError> {
+        let (b, n) = build(entries);
+        parse_madt(&b[..n])
+    }
+    fn lapic(uid: u8, id: u8) -> [u8; 8] {
+        [0, 8, uid, id, 1, 0, 0, 0]
+    }
+    fn ioapic() -> [u8; 12] {
+        let mut e = [0u8; 12];
+        e[0] = 1;
+        e[1] = 12;
+        e[2] = 2;
+        e[4..8].copy_from_slice(&0xFEC0_0000u32.to_le_bytes());
+        e
+    }
+    fn override_(irq: u8, gsi: u32) -> [u8; 10] {
+        let mut e = [0u8; 10];
+        e[0] = 2;
+        e[1] = 10;
+        e[3] = irq;
+        e[4..8].copy_from_slice(&gsi.to_le_bytes());
+        e
+    }
+    fn nmi_source(gsi: u32) -> [u8; 8] {
+        let mut e = [0u8; 8];
+        e[0] = 3;
+        e[1] = 8;
+        e[4..8].copy_from_slice(&gsi.to_le_bytes());
+        e
+    }
+    fn lapic_nmi(uid: u8, lint: u8) -> [u8; 6] {
+        [4, 6, uid, 0, 0, lint]
+    }
+
+    #[test]
+    fn proof15_madt_entry_and_gsi_strictness() {
+        assert!(check(&[&lapic(0, 0), &ioapic()]).is_ok(), "valid");
+        // Oversized known entry: trailing bytes nobody walks.
+        let mut big = [0u8; 16];
+        big[..8].copy_from_slice(&lapic(0, 0));
+        big[1] = 16;
+        big[15] = 0xFF;
+        assert_eq!(
+            check(&[&big, &ioapic()]),
+            Err(MadtError::BadEntry),
+            "oversized LAPIC entry"
+        );
+        // Two ISA IRQs overridden onto one GSI pin.
+        assert_eq!(
+            check(&[&lapic(0, 0), &ioapic(), &override_(0, 2), &override_(1, 2)]),
+            Err(MadtError::BadEntry),
+            "duplicate override GSI"
+        );
+        // NMI source on a pin an override already claims.
+        assert_eq!(
+            check(&[&lapic(0, 0), &ioapic(), &override_(0, 2), &nmi_source(2)]),
+            Err(MadtError::BadEntry),
+            "NMI/override GSI collision"
+        );
+        // LAPIC NMI for all processors plus a specific one on the
+        // same LINT: conflicting programming.
+        assert_eq!(
+            check(&[
+                &lapic(0, 0),
+                &ioapic(),
+                &lapic_nmi(0xFF, 1),
+                &lapic_nmi(0, 1)
+            ]),
+            Err(MadtError::BadEntry),
+            "all+specific LAPIC NMI"
+        );
+        // No IOAPIC: IRQ routing inventory is empty, not ready.
+        assert_eq!(
+            check(&[&lapic(0, 0)]),
+            Err(MadtError::BadEntry),
+            "no IOAPIC"
+        );
+        // A GIC entry (type 11) in an x86 APIC table is a mixed/
+        // forged inventory, not a skippable unknown.
+        assert_eq!(
+            check(&[&lapic(0, 0), &ioapic(), &[11, 8, 0, 0, 0, 0, 0, 0]]),
+            Err(MadtError::BadEntry),
+            "GIC entry"
+        );
+        // Control bytes in the OEM id: log injection, not identity.
+        let (mut b, n) = build(&[&lapic(0, 0), &ioapic()]);
+        b[10] = 0x01;
+        b[9] = 0;
+        let s: u8 = b[..n].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+        assert!(parse_madt(&b[..n]).is_err(), "control OEM id");
+    }
+
+    #[test]
+    fn proof15_x2apic_nmi_all_sentinel() {
+        // x2APIC processor (uid 7) + x2APIC NMI naming
+        // 0xFFFFFFFF = all processors: a real encoding.
+        let mut cpu = [0u8; 16];
+        cpu[0] = 9;
+        cpu[1] = 16;
+        cpu[4..8].copy_from_slice(&300u32.to_le_bytes());
+        cpu[8..12].copy_from_slice(&1u32.to_le_bytes());
+        cpu[12..16].copy_from_slice(&7u32.to_le_bytes());
+        let mut nmi = [0u8; 12];
+        nmi[0] = 10;
+        nmi[1] = 12;
+        nmi[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        nmi[8] = 1;
+        assert!(
+            check(&[&cpu, &ioapic(), &nmi]).is_ok(),
+            "x2APIC NMI all-sentinel refused"
+        );
+        // All + specific on the same LINT still conflicts.
+        let mut nmi2 = nmi;
+        nmi2[4..8].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(
+            check(&[&cpu, &ioapic(), &nmi, &nmi2]),
+            Err(MadtError::BadEntry),
+            "x2 all+specific NMI"
+        );
     }
 }

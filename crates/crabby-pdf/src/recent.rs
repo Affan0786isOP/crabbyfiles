@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use crate::json::Json;
 
 pub const MAX_RECENT: usize = 12;
+/// Bounds for persisted numeric fields: past these a value is
+/// forged, and f64 JSON would not round-trip it exactly.
+pub const MAX_RECENT_PAGE: usize = 1_000_000;
+pub const MAX_RECENT_UNIX: u64 = 253_402_300_799; // 9999-12-31
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecentEntry {
@@ -60,6 +64,14 @@ impl RecentFiles {
     /// Record an open (or re-open): moves the path to the front,
     /// updates title/page, caps the list.
     pub fn record(&mut self, path: PathBuf, title: String, last_page: usize, opened_unix: u64) {
+        // A path load would drop (empty/overlong) is not
+        // recorded: storing it would lose the entry silently
+        // on the next restart.
+        if path.as_os_str().is_empty() || path.display().to_string().chars().count() > 4096 {
+            return;
+        }
+        let last_page = last_page.min(MAX_RECENT_PAGE);
+        let opened_unix = opened_unix.min(MAX_RECENT_UNIX);
         let title: String = title.chars().take(512).collect();
         // Reopening must not wipe the remembered reading state.
         let previous = self.entries.iter().find(|e| e.path == path).cloned();
@@ -83,7 +95,7 @@ impl RecentFiles {
     /// close, without reordering the list).
     pub fn set_last_page(&mut self, path: &Path, page: usize) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
-            e.last_page = page;
+            e.last_page = page.min(MAX_RECENT_PAGE);
         }
     }
 
@@ -98,7 +110,7 @@ impl RecentFiles {
         if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
             e.zoom = Some(zoom);
             e.rotation = normalize_rotation(rotation as u64);
-            e.tab = tab;
+            e.tab = tab.map(|t| t.chars().take(64).collect());
         }
     }
 
@@ -147,6 +159,18 @@ impl RecentFiles {
     }
 
     pub fn from_json(v: &Json) -> RecentFiles {
+        // Another app's file, or a newer format version, is
+        // not ours to half-read (missing fields are legacy).
+        if let Some(app) = v.get("app") {
+            if app.as_str() != Some("crabby-pdf") {
+                return RecentFiles::new();
+            }
+        }
+        if let Some(version) = v.get("version") {
+            if version.as_f64() != Some(1.0) {
+                return RecentFiles::new();
+            }
+        }
         let mut out = RecentFiles::new();
         if let Some(arr) = v.get("recent").and_then(|a| a.as_arr()) {
             for item in arr {
@@ -161,7 +185,8 @@ impl RecentFiles {
                     // truncated into a different file; duplicate
                     // paths keep the first (most recent) entry,
                     // matching `record`'s dedupe.
-                    if path.chars().count() > 4096
+                    if path.trim().is_empty()
+                        || path.chars().count() > 4096
                         || out.entries.iter().any(|e| e.path == Path::new(path))
                     {
                         continue;
@@ -173,12 +198,17 @@ impl RecentFiles {
                             item.get("title").and_then(|t| t.as_str()).unwrap_or(""),
                             512,
                         ),
-                        last_page: item.get("last_page").and_then(|n| n.as_u64()).unwrap_or(0)
+                        last_page: (item
+                            .get("last_page")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0)
+                            .min(MAX_RECENT_PAGE as u64))
                             as usize,
                         opened_unix: item
                             .get("opened_unix")
                             .and_then(|n| n.as_u64())
-                            .unwrap_or(0),
+                            .unwrap_or(0)
+                            .min(MAX_RECENT_UNIX),
                         zoom: item
                             .get("zoom")
                             .and_then(|z| z.as_str())
@@ -199,6 +229,25 @@ impl RecentFiles {
     }
 
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
+        // Refuse what load would drop or cap: writing it would
+        // silently destroy entries on the next restart.
+        let unloadable = self.entries.len() > MAX_RECENT
+            || self.entries.iter().any(|e| {
+                e.path.as_os_str().is_empty()
+                    || e.path.display().to_string().chars().count() > 4096
+                    || e.title.chars().count() > 512
+                    || e.last_page > MAX_RECENT_PAGE
+                    || e.opened_unix > MAX_RECENT_UNIX
+                    || e.rotation % 90 != 0
+                    || e.rotation >= 360
+                    || e.tab.as_ref().is_some_and(|t| t.chars().count() > 64)
+            });
+        if unloadable {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "recent-files state holds entries load would drop; refusing to save truncated",
+            ));
+        }
         if let Some(parent) = file.parent() {
             // Config dir holds reading history: create it
             // private (0700) on Unix instead of inheriting a
@@ -350,5 +399,67 @@ mod reading_state_tests {
         let loaded = RecentFiles::from_json(&old);
         assert_eq!(loaded.entries[0].zoom, None);
         assert_eq!(loaded.entries[0].rotation, 0);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_planted_recent_wrong_app_empty_path_forged_numbers() {
+        let wrong = Json::parse(
+            r#"{"app":"other-app","version":1,"recent":[{"path":"/a/x.pdf","title":"X"}]}"#,
+        )
+        .unwrap();
+        assert!(RecentFiles::from_json(&wrong).entries.is_empty());
+        let future = Json::parse(
+            r#"{"app":"crabby-pdf","version":99,"recent":[{"path":"/a/x.pdf","title":"X"}]}"#,
+        )
+        .unwrap();
+        assert!(RecentFiles::from_json(&future).entries.is_empty());
+        let forged = Json::parse(
+            r#"{"app":"crabby-pdf","version":1,"recent":[
+                {"path":"","title":"Empty"},
+                {"path":"   ","title":"Blank"},
+                {"path":"/a/x.pdf","title":"X","last_page":999999999999,"opened_unix":99999999999999}
+            ]}"#,
+        )
+        .unwrap();
+        let loaded = RecentFiles::from_json(&forged);
+        assert_eq!(loaded.entries.len(), 1, "{:?}", loaded.entries);
+        assert!(loaded.entries[0].last_page <= 1_000_000);
+        assert!(loaded.entries[0].opened_unix <= 253_402_300_799);
+    }
+    #[test]
+    fn proof15_recent_save_refuses_what_load_would_drop() {
+        let dir = std::env::temp_dir().join(format!("crabby-pdf-proof15-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("recent.json");
+        let mut r = RecentFiles::new();
+        for i in 0..(MAX_RECENT + 5) {
+            r.entries.push(RecentEntry {
+                path: PathBuf::from(format!("/a/f{i}.pdf")),
+                title: String::new(),
+                last_page: 0,
+                opened_unix: 1,
+                zoom: None,
+                rotation: 0,
+                tab: None,
+            });
+        }
+        assert!(r.save(&file).is_err(), "over-cap recent saved truncated");
+        assert!(!file.exists());
+        // Reading-state tab is capped on the write path too.
+        let mut r = RecentFiles::new();
+        r.record(PathBuf::from("/a/x.pdf"), "X".into(), 0, 1);
+        r.set_reading_state(
+            Path::new("/a/x.pdf"),
+            crate::view::ZoomMode::ActualSize,
+            0,
+            Some("t".repeat(5000)),
+        );
+        assert!(r.entries[0].tab.as_ref().unwrap().chars().count() <= 64);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

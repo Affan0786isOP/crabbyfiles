@@ -12,9 +12,9 @@
 //! instead of accumulating wall-clock dt; the stub path keeps the
 //! dt clock so demo behavior is unchanged.
 
+use crate::dsp::DspConfig;
 use crate::library::Library;
 use crate::playlist::RecentlyPlayed;
-use crate::dsp::DspConfig;
 use crate::settings::{MediaSettings, OutputSink};
 use crate::subtitles::SubtitleSelection;
 use crate::track::Track;
@@ -332,6 +332,11 @@ pub struct Player {
     rng: Rng,
 }
 
+/// Play-history bound: previous-track walking needs recent
+/// entries, not an ever-growing Vec over a long session
+/// (repeat-all overnight pushed one entry per track forever).
+pub const MAX_PLAY_HISTORY: usize = 1024;
+
 impl Default for Player {
     fn default() -> Self {
         Self::new(0xC0FF_EE15_600D_F00D)
@@ -375,6 +380,17 @@ impl Player {
             .copied()
     }
 
+    fn push_history(&mut self, id: u64) {
+        if self.history.last() == Some(&id) {
+            return;
+        }
+        self.history.push(id);
+        if self.history.len() > MAX_PLAY_HISTORY {
+            let excess = self.history.len() - MAX_PLAY_HISTORY;
+            self.history.drain(..excess);
+        }
+    }
+
     pub fn current<'a>(&self, library: &'a Library) -> Option<&'a Track> {
         self.current_id().and_then(|id| library.get(id))
     }
@@ -392,7 +408,7 @@ impl Player {
     /// Number of tracks after the cursor (no allocation).
     pub fn up_next_len(&self) -> usize {
         match self.cursor {
-            Some(cursor) => self.order.len().saturating_sub(cursor + 1),
+            Some(cursor) => self.order.len().saturating_sub(cursor.saturating_add(1)),
             None => 0,
         }
     }
@@ -403,7 +419,7 @@ impl Player {
         };
         self.order
             .iter()
-            .skip(cursor + 1)
+            .skip(cursor.saturating_add(1))
             .take(limit)
             .filter_map(|qi| self.queue.get(*qi).copied())
             .collect()
@@ -432,7 +448,8 @@ impl Player {
         let qi = self.queue.len() - 1;
         if play_next {
             if let Some(cursor) = self.cursor {
-                self.order.insert((cursor + 1).min(self.order.len()), qi);
+                self.order
+                    .insert(cursor.saturating_add(1).min(self.order.len()), qi);
                 return;
             }
         }
@@ -478,14 +495,20 @@ impl Player {
 
     fn rebuild_order(&mut self, start_queue_index: usize) {
         self.order = (0..self.queue.len()).collect();
+        if self.queue.is_empty() {
+            return;
+        }
+        // Past-the-end start clamps to the last track in both
+        // modes (shuffle already did; plain order silently
+        // restarted at the first track).
+        let start = start_queue_index.min(self.queue.len() - 1);
         if self.shuffle && self.order.len() > 1 {
             // Current track stays first; the rest shuffles behind it.
-            let start = start_queue_index.min(self.queue.len() - 1);
             self.order.retain(|qi| *qi != start);
             self.rng.shuffle(&mut self.order);
             self.order.insert(0, start);
-        } else if start_queue_index > 0 && start_queue_index < self.queue.len() {
-            self.order.rotate_left(start_queue_index);
+        } else if start > 0 {
+            self.order.rotate_left(start);
         }
     }
 
@@ -501,8 +524,11 @@ impl Player {
         // Rebuild around the current track, keeping it at the cursor.
         let cursor = self.cursor.unwrap_or(0);
         let played: Vec<usize> = self.order.iter().take(cursor).copied().collect();
+        // Hash set, not Vec::contains per queue entry:
+        // toggling shuffle mid-queue was O(queue^2).
+        let played_set: std::collections::HashSet<usize> = played.iter().copied().collect();
         let mut rest: Vec<usize> = (0..self.queue.len())
-            .filter(|qi| *qi != current_qi && !played.contains(qi))
+            .filter(|qi| *qi != current_qi && !played_set.contains(qi))
             .collect();
         if on {
             self.rng.shuffle(&mut rest);
@@ -534,9 +560,7 @@ impl Player {
                 self.output.start(track);
                 self.push_dsp();
                 self.subtitles = self.pick_subtitles(track);
-                if self.history.last() != Some(&id) {
-                    self.history.push(id);
-                }
+                self.push_history(id);
                 recent.record(id, now_secs);
                 self.arm_next(library);
                 return true;
@@ -631,9 +655,7 @@ impl Player {
         self.state = PlaybackState::Playing;
         if let Some(track) = self.current(library).cloned() {
             self.subtitles = self.pick_subtitles(&track);
-            if self.history.last() != Some(&track.id) {
-                self.history.push(track.id);
-            }
+            self.push_history(track.id);
             recent.record(track.id, now_secs);
         }
         self.position_secs = self.output.position_secs().unwrap_or(0.0);
@@ -665,9 +687,7 @@ impl Player {
         self.output.start(&track);
         self.output.seek(self.position_secs);
         self.state = PlaybackState::Playing;
-        if self.history.last() != Some(&track.id) {
-            self.history.push(track.id);
-        }
+        self.push_history(track.id);
         recent.record(track.id, now_secs);
         self.push_dsp();
         self.arm_next(library);
@@ -768,8 +788,10 @@ impl Player {
         // History's last entry is the current track; step to the one
         // before it and reposition the cursor to match.
         if self.history.len() >= 2 {
-            self.history.pop();
-            let target = *self.history.last().unwrap();
+            // Peek first: popping the current entry before
+            // knowing the target is still queued destroyed
+            // history on a miss.
+            let target = self.history[self.history.len() - 2];
             if let Some(pos) = self
                 .order
                 .iter()
@@ -777,7 +799,8 @@ impl Player {
             {
                 self.cursor = Some(pos);
                 // start_current re-pushes history only if different;
-                // pop again so it records cleanly.
+                // pop both so it records cleanly.
+                self.history.pop();
                 self.history.pop();
                 return self.start_current(library, recent, now_secs);
             }
@@ -803,7 +826,11 @@ impl Player {
         // Sleep timer counts playing time; expiry pauses (the
         // fade gain for the sink chain is dsp::sleep_fade_gain).
         if let Some(remaining) = self.sleep_remaining_secs {
-            if dt_secs.is_finite() && dt_secs > 0.0 {
+            if !remaining.is_finite() {
+                // Forged NaN timer: clear it instead of sticking
+                // at zero effective volume and never pausing.
+                self.sleep_remaining_secs = None;
+            } else if dt_secs.is_finite() && dt_secs > 0.0 {
                 let left = remaining - dt_secs;
                 if left <= 0.0 {
                     self.sleep_remaining_secs = None;
@@ -829,7 +856,10 @@ impl Player {
                 return false;
             }
             self.position_secs = pos;
-            let duration = self.current(library).and_then(|t| t.duration_secs);
+            let duration = self
+                .current(library)
+                .and_then(|t| t.duration_secs)
+                .filter(|d| d.is_finite() && *d >= 0.0);
             let ended = self.output.finished() || duration.map(|d| pos >= d).unwrap_or(false);
             if !ended {
                 return false;
@@ -846,7 +876,14 @@ impl Player {
                 return false;
             }
         }
-        let Some(duration) = self.current(library).and_then(|t| t.duration_secs) else {
+        // NaN/negative/inf duration is unknown, not
+        // already-ended: position < NaN is false, so an
+        // unfiltered duration ended the track on first tick.
+        let Some(duration) = self
+            .current(library)
+            .and_then(|t| t.duration_secs)
+            .filter(|d| d.is_finite() && *d >= 0.0)
+        else {
             return false; // unknown duration: plays until user acts
         };
         if self.position_secs < duration {
@@ -881,6 +918,7 @@ impl Player {
                     self.position_secs = overflow.min(
                         self.current(library)
                             .and_then(|t| t.duration_secs)
+                            .filter(|d| d.is_finite() && *d >= 0.0)
                             .unwrap_or(overflow),
                     );
                 }
@@ -955,9 +993,15 @@ impl Player {
         }
         let fade = self
             .sleep_remaining_secs
+            .filter(|r| r.is_finite())
             .map(|r| crate::dsp::sleep_fade_gain(r, 10.0))
             .unwrap_or(1.0);
-        self.volume * fade
+        let volume = if self.volume.is_finite() {
+            self.volume.clamp(0.0, 1.0)
+        } else {
+            crate::persist::DEFAULT_VOLUME
+        };
+        volume * fade
     }
 
     /// 0.0..=1.0 progress, `None` when duration is unknown.
@@ -1145,5 +1189,76 @@ mod tests {
         p.tick(&lib, 61.0, &mut recent, 67);
         assert_eq!(p.state, PlaybackState::Paused);
         assert_eq!(p.sleep_remaining_secs, None);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    use std::path::PathBuf;
+    fn lib_with(durations: &[Option<f64>]) -> (Library, Vec<u64>) {
+        let mut lib = Library::new();
+        let mut ids = Vec::new();
+        for (i, d) in durations.iter().enumerate() {
+            let mut t = Track::from_path(0, PathBuf::from(format!("/m/p{i}.mp3")), 1).unwrap();
+            t.duration_secs = *d;
+            ids.push(lib.insert(t));
+        }
+        (lib, ids)
+    }
+    #[test]
+    fn proof15_start_index_clamps_and_invalid_duration_never_ends_track() {
+        let (lib, ids) = lib_with(&[Some(10.0), Some(10.0), Some(10.0)]);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(1);
+        p.play_queue(&lib, ids.clone(), 99, &mut recent, 0);
+        assert_eq!(
+            p.current_id(),
+            Some(ids[2]),
+            "start_index past end must clamp to last"
+        );
+        // NaN/negative duration is unknown, not already-ended.
+        for bad in [f64::NAN, -5.0, f64::INFINITY] {
+            let (lib, ids) = lib_with(&[Some(bad), Some(10.0)]);
+            let mut p = Player::new(1);
+            p.play_queue(&lib, ids.clone(), 0, &mut recent, 0);
+            p.tick(&lib, 1.0, &mut recent, 1);
+            assert_eq!(
+                p.current_id(),
+                Some(ids[0]),
+                "duration {bad} ended the track"
+            );
+            assert_eq!(p.state, PlaybackState::Playing);
+        }
+        // A forged NaN sleep timer clears instead of sticking
+        // at zero effective volume forever.
+        let (lib, ids) = lib_with(&[Some(100.0)]);
+        let mut p = Player::new(1);
+        p.play_queue(&lib, ids, 0, &mut recent, 0);
+        p.sleep_remaining_secs = Some(f64::NAN);
+        p.tick(&lib, 1.0, &mut recent, 1);
+        assert_eq!(p.sleep_remaining_secs, None);
+        assert!(p.effective_volume() > 0.0);
+    }
+    #[test]
+    fn proof15_history_is_bounded_and_previous_keeps_it_on_miss() {
+        let durations = vec![Some(60.0); 4];
+        let (lib, ids) = lib_with(&durations);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(1);
+        p.repeat = RepeatMode::All;
+        p.play_queue(&lib, ids.clone(), 0, &mut recent, 0);
+        for i in 0..3000 {
+            p.next(&lib, &mut recent, i);
+        }
+        assert!(
+            p.history.len() <= 1024,
+            "history grew to {}",
+            p.history.len()
+        );
+        // Previous still walks back after the cap.
+        let cur = p.current_id();
+        assert!(p.previous(&lib, &mut recent, 9999));
+        assert_ne!(p.current_id(), cur);
     }
 }
