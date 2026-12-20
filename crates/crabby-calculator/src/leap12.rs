@@ -1553,8 +1553,11 @@ impl Hmm {
         let n = self.n_states();
         let t_len = observations.len();
         let mut beta = vec![vec![0.0; n]; t_len];
+        // fin(): 1/scales overflows for subnormal scales and
+        // the last row returned inf as success.
+        let last = fin(1.0 / scales[t_len - 1])?;
         for v in beta[t_len - 1].iter_mut() {
-            *v = 1.0 / scales[t_len - 1];
+            *v = last;
         }
         for t in (0..t_len - 1).rev() {
             let obs = observations[t + 1];
@@ -1845,7 +1848,13 @@ impl<F: FnMut(&[f64]) -> f64> Objective<'_, F> {
 fn random_point(rng: &mut SplitMix64, bounds: &[(f64, f64)]) -> Vec<f64> {
     bounds
         .iter()
-        .map(|(lo, hi)| lo + unit(rng) * (hi - lo))
+        // Lerp form: hi - lo overflows for opposite-signed
+        // huge bounds and the point landed at inf, outside
+        // the box it claims to sample.
+        .map(|(lo, hi)| {
+            let u = unit(rng);
+            lo * (1.0 - u) + hi * u
+        })
         .collect()
 }
 

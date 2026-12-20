@@ -93,8 +93,26 @@ fn read_bounded(path: &Path) -> Option<String> {
         options.custom_flags(flags);
     }
     let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A group/world-writable or foreign-owned prefs file
+        // can preselect the user/session or weaken lock policy
+        // (idle never + privacy show-all); treat it as absent
+        // and load safe defaults. Save writes 0600 owner-only,
+        // so anything looser was not written by us.
+        extern "C" {
+            fn getuid() -> u32;
+        }
+        // SAFETY: getuid takes no arguments and cannot fail.
+        let euid = unsafe { getuid() };
+        if meta.mode() & 0o022 != 0 || meta.uid() != euid {
+            return None;
+        }
     }
     // Read cap+1 bytes so oversize is proven, not truncated
     // into a parseable prefix: anything larger than the cap
@@ -104,7 +122,7 @@ fn read_bounded(path: &Path) -> Option<String> {
     if buf.len() as u64 > MAX_PREFS_BYTES {
         return None;
     }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    String::from_utf8(buf).ok()
 }
 
 /// Every existing component of `parent` must be a plain
@@ -234,6 +252,20 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// Strict flag parse: only `0`/`1` count. Garbage keeps the
 /// current (safe default) value instead of silently turning a
 /// lock protection off.
+/// Canonical unsigned decimal as `serialize` emits: digits
+/// only, no sign, no leading zeros except `0` itself.
+/// `+1`/`01`/`-5` keep the safe default instead of being
+/// reinterpreted (or clamped) into a different policy.
+fn parse_canonical_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse().ok()
+}
+
 fn parse_flag(raw: &str) -> Option<bool> {
     match raw {
         "1" => Some(true),
@@ -343,7 +375,7 @@ impl LockPrefs {
                 "idle" if parts.len() == 2 => {
                     if parts[1] == "never" {
                         prefs.policy.idle_minutes = None;
-                    } else if let Ok(m) = parts[1].parse::<u32>() {
+                    } else if let Some(m) = parse_canonical_u32(parts[1]) {
                         prefs.policy.idle_minutes = Some(m.clamp(1, 480));
                     }
                     // Unparseable: keep the default timeout.
@@ -359,8 +391,8 @@ impl LockPrefs {
                     }
                 }
                 "grace" if parts.len() == 2 => {
-                    if let Ok(g) = parts[1].parse::<i64>() {
-                        prefs.policy.grace_secs = g.clamp(0, 300);
+                    if let Some(g) = parse_canonical_u32(parts[1]) {
+                        prefs.policy.grace_secs = i64::from(g.min(300));
                     }
                 }
                 "privacy" if parts.len() == 2 => {
@@ -401,6 +433,14 @@ impl LockPrefs {
     }
 
     pub fn load_from(path: &Path) -> LockPrefs {
+        // Same parent discipline as save: a symlinked parent
+        // component means the file read is not where the
+        // spelled path says, so defaults win.
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if check_parent_components(parent).is_err() {
+                return LockPrefs::default();
+            }
+        }
         read_bounded(path)
             .map(|t| LockPrefs::deserialize(&t))
             .unwrap_or_default()
@@ -503,8 +543,20 @@ impl IdleTracker {
         let reason = crate::shell::sanitize_display_text(reason, 128);
         let expires_at = now.saturating_add(secs.min(MAX_INHIBITOR_SECS));
         if let Some(existing) = self.inhibitors.iter_mut().find(|i| i.holder == holder) {
+            let old_expiry = existing.expires_at;
             existing.reason = reason;
             existing.expires_at = expires_at;
+            if expires_at < old_expiry && self.inhibited_until == old_expiry {
+                // Shortened renewal: idle credit must not extend
+                // to the old, longer expiry.
+                self.inhibited_until = self
+                    .inhibitors
+                    .iter()
+                    .map(|i| i.expires_at)
+                    .max()
+                    .unwrap_or(self.last_input_at)
+                    .max(self.last_input_at);
+            }
         } else {
             // Prune expired holders before enforcing the cap.
             self.inhibitors.retain(|i| i.expires_at > now);
@@ -527,12 +579,28 @@ impl IdleTracker {
         };
         let before = self.inhibitors.len();
         self.inhibitors.retain(|i| i.holder != holder);
-        if self.inhibitors.is_empty() {
-            // No idle credit beyond the release: without a
-            // timestamp, credit stops at the last known input.
-            self.inhibited_until = self.last_input_at;
+        let released = self.inhibitors.len() != before;
+        if released {
+            if self.inhibitors.is_empty() {
+                // No idle credit beyond the release: without a
+                // timestamp, credit stops at the last known input.
+                self.inhibited_until = self.last_input_at;
+            } else {
+                // Credit extends only to the remaining holders'
+                // latest expiry, not the released holder's.
+                self.inhibited_until = self
+                    .inhibitors
+                    .iter()
+                    .map(|i| i.expires_at)
+                    .max()
+                    .unwrap_or(self.last_input_at)
+                    .max(self.last_input_at);
+            }
         }
-        self.inhibitors.len() != before
+        // Releasing a holder that was not present changes
+        // nothing — in particular it must not erase expiry
+        // credit and cause an instant lock.
+        released
     }
 
     /// Release with a timestamp: idle time counts from `now`,
@@ -554,6 +622,10 @@ impl IdleTracker {
     }
 
     pub fn decide(&mut self, policy: &AutoLockPolicy, now: i64) -> IdleDecision {
+        // A directly-constructed policy bypasses prefs
+        // deserialisation: sanitise here so u32::MAX minutes
+        // is not "never lock" and 0 is not "lock instantly".
+        let policy = &policy.sanitized();
         let Some(mins) = policy.idle_minutes else {
             return IdleDecision::KeepUnlocked;
         };
@@ -791,6 +863,10 @@ mod hostile_tests {
         let mut text = marked.serialize();
         text.push_str(&"#".repeat(MAX_PREFS_BYTES as usize + 1 - text.len()));
         std::fs::write(&big, &text).unwrap();
+        // Owner-only like save writes: a group-writable file
+        // would load as defaults for that reason alone.
+        std::fs::set_permissions(&big, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
         assert_eq!(LockPrefs::load_from(&big), LockPrefs::default());
         text.truncate(MAX_PREFS_BYTES as usize);
         std::fs::write(&big, &text).unwrap();
@@ -878,5 +954,114 @@ mod hostile_tests {
             None
         );
         assert_eq!(default_path_from(None, None, None, "linux"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof5_writable_lock_prefs_load_as_safe_defaults() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-prefs-proof5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        let mut prefs = LockPrefs::default();
+        prefs.policy.privacy = NotificationPrivacy::ShowAll;
+        prefs.policy.idle_minutes = None;
+        prefs.save_to(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let loaded = LockPrefs::load_from(&path);
+        assert_eq!(loaded.policy.privacy, NotificationPrivacy::HideBody);
+        assert_eq!(loaded.policy.idle_minutes, Some(5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    use crate::model::NotificationPrivacy;
+
+    #[test]
+    fn group_writable_prefs_load_as_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-prefs-proof2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock-prefs.txt");
+        let mut prefs = LockPrefs::default();
+        prefs.policy.idle_minutes = None;
+        prefs.policy.privacy = NotificationPrivacy::ShowAll;
+        prefs.save_to(&path).unwrap();
+        assert_eq!(LockPrefs::load_from(&path), prefs);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+            assert_eq!(
+                LockPrefs::load_from(&path),
+                LockPrefs::default(),
+                "group-writable prefs must not weaken lock policy"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_release_and_shortened_renewal_keep_credit_honest() {
+        let policy = AutoLockPolicy {
+            idle_minutes: Some(1),
+            grace_secs: 0,
+            ..AutoLockPolicy::default()
+        };
+        let mut tracker = IdleTracker::new(0);
+        tracker.inhibit("video", "film", 0, 600);
+        // Releasing a non-holder erases nothing: after expiry
+        // at 600, idle counts from 600, so at 630 only the
+        // 30 s warning remains (erased credit would lock).
+        assert!(!tracker.release("stale-holder"));
+        assert_eq!(
+            tracker.decide(&policy, 630),
+            IdleDecision::Warn { in_secs: 30 }
+        );
+        // Shortened renewal: credit ends at the new expiry.
+        let mut tracker = IdleTracker::new(0);
+        tracker.inhibit("video", "film", 0, 3600);
+        tracker.inhibit("video", "film", 0, 60);
+        assert_eq!(
+            tracker.decide(&policy, 119),
+            IdleDecision::Warn { in_secs: 1 }
+        );
+        assert_eq!(tracker.decide(&policy, 120), IdleDecision::LockNow);
+    }
+
+    #[test]
+    fn decide_sanitises_direct_policy() {
+        let mut tracker = IdleTracker::new(0);
+        let instant = AutoLockPolicy {
+            idle_minutes: Some(0),
+            grace_secs: 0,
+            ..AutoLockPolicy::default()
+        };
+        assert_eq!(tracker.decide(&instant, 0), IdleDecision::KeepUnlocked);
+        let never = AutoLockPolicy {
+            idle_minutes: Some(u32::MAX),
+            grace_secs: 0,
+            ..AutoLockPolicy::default()
+        };
+        assert_eq!(tracker.decide(&never, 481 * 60), IdleDecision::LockNow);
+    }
+}
+
+#[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_noncanonical_numerics_keep_defaults() {
+        for bad in ["+1", "01", "-5", " 5"] {
+            let prefs =
+                LockPrefs::deserialize(&format!("crabby-lock\t1\nidle\t{bad}\ngrace\t{bad}\n"));
+            assert_eq!(prefs, LockPrefs::default(), "{bad:?}");
+        }
     }
 }

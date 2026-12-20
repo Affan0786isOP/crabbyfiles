@@ -707,18 +707,15 @@ fn classify_osc(payload: &[u8]) -> (SequenceKind, Option<u32>) {
     } else {
         payload
     };
-    let mut value: u32 = 0;
-    let mut digits = 0usize;
-    while digits < payload.len() && payload[digits].is_ascii_digit() && digits < 6 {
-        value = value
-            .saturating_mul(10)
-            .saturating_add(u32::from(payload[digits] - b'0'));
-        digits += 1;
-    }
-    if digits == 0 {
+    // One grammar with the streaming classifier and the
+    // acting parsers (proof rounds 2–3): leading zeros are
+    // part of the number however many there are — a digit
+    // cap here reclassified `OSC 0000052` as a colour
+    // sequence and let a clipboard write through the replay
+    // sanitiser — and the digits must be delimited.
+    let Some((value, rest)) = crate::proof3::split_osc_bytes(payload) else {
         return (SequenceKind::OscOther, None);
-    }
-    let rest = &payload[digits..];
+    };
     let kind = match value {
         0 | 1 | 2 => SequenceKind::Title,
         7 => SequenceKind::WorkingDirectory,
@@ -730,7 +727,7 @@ fn classify_osc(payload: &[u8]) -> (SequenceKind, Option<u32>) {
         9 => {
             // OSC 9;9;<cwd> is ConEmu cwd; bare OSC 9;<text> is an
             // iTerm2-style notification.
-            if rest.starts_with(b";9;") || rest == b";9" {
+            if crate::proof3::rest_is_subcommand(rest, 9) {
                 SequenceKind::WorkingDirectory
             } else {
                 SequenceKind::Notification
@@ -738,7 +735,7 @@ fn classify_osc(payload: &[u8]) -> (SequenceKind, Option<u32>) {
         }
         99 | 777 => SequenceKind::Notification,
         1337 => {
-            if rest.starts_with(b";CurrentDir=") {
+            if rest.starts_with(b"CurrentDir=") {
                 SequenceKind::WorkingDirectory
             } else {
                 SequenceKind::OscOther

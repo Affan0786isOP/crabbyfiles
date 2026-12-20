@@ -65,6 +65,9 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
     // name.partN.rar
     if let Some(stem) = lower.strip_suffix(".rar") {
         if let Some(pos) = stem.rfind(".part") {
+            if pos == 0 {
+                return None; // no base name: not a split set
+            }
             let digits = &stem[pos + 5..];
             if let Some(index) = volume_index(digits) {
                 return Some(SplitVolume {
@@ -152,14 +155,17 @@ pub struct ZipProbe {
 const MAX_PROBE_CD_ENTRIES: u64 = 100_000;
 
 fn u16le(d: &[u8], o: usize) -> Option<u16> {
-    d.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+    // Checked: declared offsets may sit near usize::MAX,
+    // where `o + 2` overflowed (panic on forged EOCD).
+    d.get(o..o.checked_add(2)?)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
 }
 fn u32le(d: &[u8], o: usize) -> Option<u32> {
-    d.get(o..o + 4)
+    d.get(o..o.checked_add(4)?)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 fn u64le(d: &[u8], o: usize) -> Option<u64> {
-    d.get(o..o + 8)
+    d.get(o..o.checked_add(8)?)
         .map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
@@ -209,9 +215,23 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
         // The record normally sits right before the locator, but its
         // declared offset is authoritative; accept either, verified
         // by signature, and never follow an out-of-range offset.
+        // The record must also be shaped like one: declared
+        // size covering the fixed fields and ending at or
+        // before the locator. A signature with a bogus size
+        // is a forged record; its counts are not trusted
+        // (the saturated branch then reports unknown).
         let record = [record_offset, loc.saturating_sub(56)]
             .into_iter()
-            .find(|&o| data.get(o..o + 4) == Some(b"PK\x06\x06".as_slice()));
+            .find(|&o| {
+                data.get(o..o + 4) == Some(b"PK\x06\x06".as_slice())
+                    && u64le(data, o + 4).is_some_and(|size| {
+                        size >= 44
+                            && (o as u64)
+                                .checked_add(12)
+                                .and_then(|start| start.checked_add(size))
+                                .is_some_and(|end| end <= loc as u64)
+                    })
+            });
         if let Some(rec) = record {
             zip64 = true;
             disk_number = disk_number.max(u32le(data, rec + 16)?);
@@ -251,7 +271,9 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
             let mut walked = 0u64;
             let mut ok = true;
             while walked < entries_total.min(MAX_PROBE_CD_ENTRIES) {
-                if data.get(pos..pos + 4) != Some(b"PK\x01\x02".as_slice()) {
+                if pos.checked_add(4).and_then(|end| data.get(pos..end))
+                    != Some(b"PK\x01\x02".as_slice())
+                {
                     ok = false;
                     break;
                 }
@@ -274,7 +296,13 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
                 if method == 99 {
                     aes_n += 1;
                 }
-                pos += 46 + nl as usize + el as usize + cl as usize;
+                match pos.checked_add(46 + nl as usize + el as usize + cl as usize) {
+                    Some(next) => pos = next,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
                 walked += 1;
             }
             // The walked directory must end exactly where the
@@ -830,6 +858,24 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
             ));
         }
     }
+    if let Some(g) = &probe.gzip {
+        if let Some(name) = &g.original_name {
+            if crate::unsafe_entry_name(name) {
+                probe.warnings.push(format!(
+                    "gzip stored original name {name:?} is unsafe; it must not be used as an extraction path"
+                ));
+            }
+        }
+    }
+    // Warnings embed archive-controlled names (maintainer
+    // scripts, signatures): one warning is one bounded line
+    // for every caller, not only the open path that used to
+    // sanitize after the fact.
+    probe.warnings = probe
+        .warnings
+        .iter()
+        .map(|w| crate::sanitize_metadata_line(w))
+        .collect();
     probe
 }
 

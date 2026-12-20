@@ -48,18 +48,27 @@ impl ControlGate {
     /// gate). `all` = focus+move+state+workspace, never close.
     pub fn parse(spec: &str) -> Result<ControlGate, String> {
         let mut gate = ControlGate::default();
-        for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            match token.to_ascii_lowercase().as_str() {
-                "focus" => gate.focus = true,
-                "move" | "move_resize" | "moveresize" => gate.move_resize = true,
-                "state" => gate.state = true,
-                "workspace" | "desktop" => gate.workspace = true,
-                "close" => gate.close = true,
+        if spec.is_empty() {
+            return Ok(gate);
+        }
+        for token in spec.split(',').map(str::trim) {
+            // Empty/duplicate tokens are malformed gate specs,
+            // not silently normalised away.
+            let slot = match token.to_ascii_lowercase().as_str() {
+                "focus" => &mut gate.focus,
+                "move" | "move_resize" | "moveresize" => &mut gate.move_resize,
+                "state" => &mut gate.state,
+                "workspace" | "desktop" => &mut gate.workspace,
+                "close" => &mut gate.close,
                 "all" => {
+                    if gate.focus && gate.move_resize && gate.state && gate.workspace {
+                        return Err("duplicate EWMH control capability \"all\"".into());
+                    }
                     gate.focus = true;
                     gate.move_resize = true;
                     gate.state = true;
                     gate.workspace = true;
+                    continue;
                 }
                 other => {
                     return Err(format!(
@@ -67,7 +76,11 @@ impl ControlGate {
                          (focus|move|state|workspace|close|all)"
                     ))
                 }
+            };
+            if *slot {
+                return Err(format!("duplicate EWMH control capability {token:?}"));
             }
+            *slot = true;
         }
         Ok(gate)
     }
@@ -264,6 +277,22 @@ pub fn plan(
         if window == 0 {
             return Err("window id 0 is not a window".into());
         }
+        if window > u64::from(u32::MAX) {
+            return Err(format!(
+                "window id 0x{window:x} exceeds the X11 32-bit id space"
+            ));
+        }
+    }
+    // Desktop indices are bounded well below overflow: a
+    // library caller passing usize::MAX must get an error,
+    // not a panic in `d + 1` description formatting.
+    let req_desktop = match req {
+        ControlRequest::MoveToDesktop { desktop, .. } => *desktop,
+        ControlRequest::SwitchDesktop { desktop } => Some(*desktop),
+        _ => None,
+    };
+    if req_desktop.is_some_and(|d| d >= 1024) {
+        return Err("desktop index implausibly large".into());
     }
     if let Some(snap) = snapshot {
         if !snap.supported {
@@ -318,7 +347,9 @@ pub fn plan(
                     rect.w, rect.h
                 ));
             }
-            if rect.x.abs() > 32768 || rect.y.abs() > 32768 {
+            // unsigned_abs: rect comes from caller/CLI i32s, and
+            // i32::MIN.abs() panics in debug / wraps in release.
+            if rect.x.unsigned_abs() > 32768 || rect.y.unsigned_abs() > 32768 {
                 return Err(format!(
                     "move/resize origin {},{} is implausible",
                     rect.x, rect.y
@@ -391,13 +422,44 @@ pub fn plan(
 }
 
 fn parse_window_id(s: &str) -> Result<u64, String> {
-    let s = s.trim();
-    let parsed = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16)
+    // Canonical only: no sign, leading zeros, whitespace, zero,
+    // or ids outside the X11 32-bit space.
+    let bad = || format!("bad window id {s:?} (decimal or 0xHEX)");
+    let parsed = if let Some(hex) = s.strip_prefix("0x") {
+        if hex.is_empty()
+            || hex.len() > 8
+            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || (hex.len() > 1 && hex.starts_with('0'))
+        {
+            return Err(bad());
+        }
+        u64::from_str_radix(hex, 16).map_err(|_| bad())?
     } else {
-        s.parse::<u64>()
+        if s.is_empty()
+            || s.len() > 10
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return Err(bad());
+        }
+        s.parse::<u64>().map_err(|_| bad())?
     };
-    parsed.map_err(|_| format!("bad window id {s:?} (decimal or 0xHEX)"))
+    if parsed == 0 || parsed > u64::from(u32::MAX) {
+        return Err(bad());
+    }
+    Ok(parsed)
+}
+
+fn parse_canon_i32(s: &str) -> Option<i32> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 
 /// Parse the CLI spec (desktops are 1-based here, as users see
@@ -407,10 +469,19 @@ fn parse_window_id(s: &str) -> Result<u64, String> {
 pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     let desktop_1based = |s: &str| -> Result<usize, String> {
+        if s.is_empty()
+            || s.len() > 4
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return Err(format!("bad desktop {s:?} (1-based number)"));
+        }
         let n: usize = s
-            .trim()
             .parse()
             .map_err(|_| format!("bad desktop {s:?} (1-based number)"))?;
+        if n > 1024 {
+            return Err(format!("bad desktop {s:?} (1-based number)"));
+        }
         n.checked_sub(1)
             .ok_or_else(|| "desktops are 1-based; 0 is invalid".to_string())
     };
@@ -446,11 +517,11 @@ pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
         ["moveresize", id, rect] => {
             let nums: Vec<i32> = rect
                 .split(',')
-                .map(|n| n.trim().parse::<i32>())
-                .collect::<Result<_, _>>()
-                .map_err(|_| format!("bad rect {rect:?} (x,y,w,h)"))?;
+                .map(parse_canon_i32)
+                .collect::<Option<_>>()
+                .ok_or_else(|| format!("bad rect {rect:?} (x,y,w,h)"))?;
             match nums.as_slice() {
-                [x, y, w, h] => Ok(ControlRequest::MoveResize {
+                [x, y, w, h] if *w >= 1 && *h >= 1 => Ok(ControlRequest::MoveResize {
                     window: parse_window_id(id)?,
                     rect: Geo::new(*x, *y, *w, *h),
                 }),
@@ -792,6 +863,19 @@ mod tests {
             None
         )
         .is_err());
+        // i32::MIN origin must refuse, not panic/wrap past.
+        for rect in [
+            Geo::new(i32::MIN, 0, 800, 600),
+            Geo::new(0, i32::MIN, 800, 600),
+        ] {
+            assert!(plan(
+                &ControlRequest::MoveResize { window: 1, rect },
+                &g,
+                false,
+                None
+            )
+            .is_err());
+        }
     }
 
     #[test]
@@ -830,5 +914,58 @@ mod tests {
         assert!(parse_cli_spec("kill:0x200").is_err(), "no kill verb exists");
         assert!(parse_cli_spec("switch:0").is_err());
         assert!(parse_cli_spec("activate:xyz").is_err());
+    }
+    #[test]
+    fn proof62_control_canonical_ids_and_no_overflow() {
+        for bad in [
+            "activate:0",
+            "activate:+512",
+            "activate:0512",
+            "activate:0x0200",
+            "activate:0x+200",
+            "activate:4294967296",
+            "switch:+2",
+            "switch:02",
+            "switch:999999999",
+            "desktop:0x200:999999999",
+            "moveresize:0x200:+10,10,800,600",
+            "moveresize:0x200:010,10,800,600",
+            "moveresize:0x200:10,10,0,600",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad}");
+        }
+        // Library-constructed huge desktop must error, not overflow-panic.
+        let g = full_gate();
+        assert!(plan(
+            &ControlRequest::SwitchDesktop {
+                desktop: usize::MAX
+            },
+            &g,
+            false,
+            None
+        )
+        .is_err());
+        assert!(plan(
+            &ControlRequest::MoveToDesktop {
+                window: 0x200,
+                desktop: Some(usize::MAX)
+            },
+            &g,
+            false,
+            None
+        )
+        .is_err());
+        assert!(plan(
+            &ControlRequest::Activate {
+                window: 0x1_0000_0000
+            },
+            &g,
+            false,
+            None
+        )
+        .is_err());
+        assert!(ControlGate::parse("focus,,close").is_err());
+        assert!(ControlGate::parse("focus,focus").is_err());
+        assert!(ControlGate::parse(",focus").is_err());
     }
 }

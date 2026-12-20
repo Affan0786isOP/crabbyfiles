@@ -1872,7 +1872,10 @@ mod tests {
             .is_symlink());
     }
 
-    #[cfg(unix)]
+    // Case-variant siblings cannot coexist on
+    // case-insensitive APFS (the macOS default), so this
+    // fixture is not constructible there.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn case_collisions_reported() {
         let l = TempDir::new("kl");

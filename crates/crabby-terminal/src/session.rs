@@ -892,7 +892,13 @@ impl TabSession {
             };
             return;
         }
-        let notification = if let Some(rest) = payload.strip_prefix("99;") {
+        // Shared OSC grammar: `099;…` is the multipart
+        // notification the classifiers say it is and must
+        // reach the assembler, not the single-shot parser.
+        let notification = if let Some(rest) = crate::proof2::split_osc_command(payload)
+            .filter(|(command, _)| *command == 99)
+            .map(|(_, rest)| rest)
+        {
             self.notification_assembler.feed_osc99(rest)
         } else {
             parse_notification(payload)

@@ -125,6 +125,21 @@ impl Default for DrillPolicy {
     }
 }
 
+/// Canonical policy number: digits only, no sign, no leading
+/// zeros. `+5`/`05` parse in Rust but are not spellings the
+/// policy writers emit; accepting them lets a spliced file
+/// smuggle values past a reader that compares text.
+fn parse_policy_u64(v: &str) -> Option<u64> {
+    if v.is_empty()
+        || v.len() > 20
+        || !v.bytes().all(|b| b.is_ascii_digit())
+        || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 impl DrillPolicy {
     pub fn validate(&self) -> Result<(), String> {
         if self.interval_days == 0 || self.interval_days > 3_650 {
@@ -175,7 +190,8 @@ impl DrillPolicy {
             }
             seen.push(key);
             let num = |v: &str| -> Result<u64, String> {
-                v.parse::<u64>()
+                parse_policy_u64(v)
+                    .ok_or(())
                     .map_err(|_| format!("drill policy {key} is not a number: {v:?}"))
             };
             let boolean = |v: &str| -> Result<bool, String> {
@@ -207,6 +223,11 @@ impl DrillPolicy {
                 "max_drill_secs" => policy.max_drill_secs = Some(num(value)?),
                 other => return Err(format!("unknown drill policy key {other:?}")),
             }
+        }
+        if seen.is_empty() {
+            // An empty/comment-only file is a truncated policy,
+            // not a request for defaults.
+            return Err("empty drill policy text".into());
         }
         policy.validate()?;
         Ok(policy)
@@ -1712,5 +1733,13 @@ mod tests {
         assert!(load_drill_history(&dir).is_empty());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "x");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof16_policy_empty_and_noncanonical_numbers_refused() {
+        assert!(DrillPolicy::from_text("").is_err());
+        assert!(DrillPolicy::from_text("# only a comment\n").is_err());
+        assert!(DrillPolicy::from_text("interval_days=+30\n").is_err());
+        assert!(DrillPolicy::from_text("interval_days=030\n").is_err());
+        assert!(DrillPolicy::from_text("interval_days=30\n").is_ok());
     }
 }

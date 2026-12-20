@@ -451,12 +451,24 @@ pub fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>> {
 /// the decompression-bomb bound: a small hostile stream must
 /// not expand without limit.
 pub fn inflate_zlib_limited(data: &[u8], max_out: usize) -> Result<Vec<u8>> {
+    inflate_zlib_inner(data, max_out, false)
+}
+
+/// PNG IDAT payloads are complete zlib streams: the Adler32
+/// trailer must be present, exact, and match.
+fn inflate_zlib_strict(data: &[u8], max_out: usize) -> Result<Vec<u8>> {
+    inflate_zlib_inner(data, max_out, true)
+}
+
+fn inflate_zlib_inner(data: &[u8], max_out: usize, strict_adler: bool) -> Result<Vec<u8>> {
     if data.len() < 2 {
         return Err(ImageError::Corrupt("zlib stream too short"));
     }
     let cmf = data[0];
     let flg = data[1];
-    if (cmf as u16 * 256 + flg as u16) % 31 != 0 || cmf & 0x0f != 8 {
+    // CINFO (high nibble) above 7 claims a window larger than
+    // DEFLATE's 32K maximum and is invalid (RFC 1950).
+    if (cmf as u16 * 256 + flg as u16) % 31 != 0 || cmf & 0x0f != 8 || cmf >> 4 > 7 {
         return Err(ImageError::Corrupt("bad zlib header"));
     }
     if flg & 0x20 != 0 {
@@ -577,6 +589,29 @@ pub fn inflate_zlib_limited(data: &[u8], max_out: usize) -> Result<Vec<u8>> {
             break;
         }
     }
+    // Bytes after the DEFLATE stream: the 4-byte Adler32 of the
+    // output, and nothing else. A zero-length remainder is the
+    // raw-DEFLATE fallback some PDF streams need (callers prepend
+    // a zlib header to a bare stream); PNG passes strict_adler
+    // and requires the trailer. A present-but-wrong Adler, or
+    // any other trailing junk, is corruption, not a preview.
+    let consumed = 2 + reader.pos - (reader.bit_len / 8) as usize;
+    let rest = &data[consumed.min(data.len())..];
+    if rest.len() == 4 {
+        let stored = u32::from_be_bytes(rest.try_into().unwrap());
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in &out {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        if stored != ((b << 16) | a) {
+            return Err(ImageError::Corrupt("zlib Adler32 mismatch"));
+        }
+    } else if strict_adler || !rest.is_empty() {
+        return Err(ImageError::Corrupt(
+            "zlib stream trailing/truncated Adler32",
+        ));
+    }
     Ok(out)
 }
 
@@ -631,10 +666,20 @@ pub fn decode_png(data: &[u8]) -> Result<Image> {
     let mut transparency: Vec<u8> = Vec::new();
     let mut idat: Vec<u8> = Vec::new();
     let mut seen_ihdr = false;
+    let mut seen_plte = false;
+    let mut seen_trns = false;
+    let mut seen_idat = false;
+    let mut idat_closed = false;
+    let mut seen_iend = false;
 
     while pos + 8 <= data.len() {
         let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
         let kind = &data[pos + 4..pos + 8];
+        // Chunk types are ASCII letters; the third letter's case
+        // is the reserved bit and must be uppercase (PNG spec).
+        if !kind.iter().all(|b| b.is_ascii_alphabetic()) || !kind[2].is_ascii_uppercase() {
+            return Err(ImageError::Corrupt("PNG bad chunk type"));
+        }
         if pos + 12 + len > data.len() {
             return Err(ImageError::Corrupt("PNG chunk truncated"));
         }
@@ -647,13 +692,19 @@ pub fn decode_png(data: &[u8]) -> Result<Image> {
         if crc32(&crc_data) != stored_crc {
             return Err(ImageError::Corrupt("PNG chunk CRC mismatch"));
         }
+        if !seen_ihdr && kind != b"IHDR" {
+            return Err(ImageError::Corrupt("PNG IHDR is not first"));
+        }
         match kind {
             b"IHDR" => {
-                if len != 13 {
-                    return Err(ImageError::Corrupt("bad IHDR"));
+                if seen_ihdr || len != 13 {
+                    return Err(ImageError::Corrupt("bad/duplicate IHDR"));
                 }
                 width = u32::from_be_bytes(chunk[0..4].try_into().unwrap());
                 height = u32::from_be_bytes(chunk[4..8].try_into().unwrap());
+                if width > i32::MAX as u32 || height > i32::MAX as u32 {
+                    return Err(ImageError::Corrupt("PNG dimensions out of range"));
+                }
                 bit_depth = chunk[8];
                 color_type = chunk[9];
                 if chunk[10] != 0 || chunk[11] != 0 {
@@ -663,16 +714,74 @@ pub fn decode_png(data: &[u8]) -> Result<Image> {
                 seen_ihdr = true;
             }
             b"PLTE" => {
+                if seen_plte || seen_idat || len == 0 || len % 3 != 0 || len / 3 > 256 {
+                    return Err(ImageError::Corrupt("bad/duplicate PLTE"));
+                }
+                if matches!(color_type, 0 | 4) {
+                    return Err(ImageError::Corrupt("PLTE on grayscale PNG"));
+                }
+                if color_type == 3 && len / 3 > (1usize << bit_depth.min(8)) {
+                    return Err(ImageError::Corrupt("PLTE larger than bit depth"));
+                }
+                seen_plte = true;
                 for rgb in chunk.chunks_exact(3) {
                     palette.push([rgb[0], rgb[1], rgb[2]]);
                 }
             }
-            b"tRNS" => transparency = chunk.to_vec(),
-            b"IDAT" => idat.extend_from_slice(chunk),
-            b"IEND" => break,
-            _ => {}
+            b"tRNS" => {
+                if seen_trns || seen_idat {
+                    return Err(ImageError::Corrupt("bad/duplicate tRNS"));
+                }
+                // Exact lengths per color type; alpha types (4/6)
+                // must not carry tRNS at all.
+                let ok = match color_type {
+                    0 => len == 2,
+                    2 => len == 6,
+                    3 => seen_plte && len >= 1 && len <= palette.len(),
+                    _ => false,
+                };
+                if !ok {
+                    return Err(ImageError::Corrupt("bad tRNS for color type"));
+                }
+                seen_trns = true;
+                transparency = chunk.to_vec();
+            }
+            b"IDAT" => {
+                if idat_closed {
+                    return Err(ImageError::Corrupt("PNG IDAT chunks not consecutive"));
+                }
+                seen_idat = true;
+                idat.extend_from_slice(chunk);
+            }
+            b"IEND" => {
+                if len != 0 {
+                    return Err(ImageError::Corrupt("bad IEND"));
+                }
+                seen_iend = true;
+                pos += 12 + len;
+                break;
+            }
+            _ => {
+                // Unknown critical chunks (uppercase first letter)
+                // must refuse; ancillary chunks are skippable.
+                if kind[0].is_ascii_uppercase() {
+                    return Err(ImageError::Unsupported("unknown critical PNG chunk"));
+                }
+                if seen_idat {
+                    idat_closed = true;
+                }
+            }
         }
         pos += 12 + len;
+    }
+    if !seen_iend || pos != data.len() {
+        return Err(ImageError::Corrupt("PNG missing IEND or trailing data"));
+    }
+    if !seen_idat {
+        return Err(ImageError::Corrupt("PNG has no IDAT"));
+    }
+    if color_type == 3 && !seen_plte {
+        return Err(ImageError::Corrupt("palette PNG without PLTE"));
     }
     if !seen_ihdr || width == 0 || height == 0 {
         return Err(ImageError::Corrupt("missing IHDR"));
@@ -689,7 +798,12 @@ pub fn decode_png(data: &[u8]) -> Result<Image> {
     if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) {
         return Err(ImageError::Unsupported("PNG bit depth"));
     }
-    if matches!(color_type, 2 | 4 | 6) && bit_depth < 8 {
+    let depth_ok = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => matches!(bit_depth, 8 | 16),
+    };
+    if !depth_ok {
         return Err(ImageError::Corrupt("invalid PNG depth for color type"));
     }
 
@@ -726,7 +840,7 @@ pub fn decode_png(data: &[u8]) -> Result<Image> {
             .checked_add(pass_h as usize * (1 + row_bytes))
             .ok_or(ImageError::Corrupt("PNG dimensions overflow"))?;
     }
-    let raw = inflate_zlib_limited(&idat, expected_raw)?;
+    let raw = inflate_zlib_strict(&idat, expected_raw)?;
     let mut pixels = vec![0u32; pixel_count];
     let mut offset = 0usize;
     for &(x_start, y_start, x_step, y_step) in passes {
@@ -917,8 +1031,20 @@ pub fn decode_bmp(data: &[u8]) -> Result<Image> {
     let top_down = height_i < 0;
     let pixel_count = check_pixel_cap("BMP exceeds the 100M-pixel cap", width, height)?;
 
+    if data.len() < 14 + header_size {
+        return Err(ImageError::Corrupt("BMP header truncated"));
+    }
+    // Pixel data must start after the header (and palette, for
+    // 8bpp): an offset inside the header would decode header
+    // bytes as pixels.
+    if data_offset < 14 + header_size {
+        return Err(ImageError::Corrupt("BMP data offset inside header"));
+    }
     let palette: Vec<[u8; 4]> = if bpp == 8 {
         let colors_used = u32::from_le_bytes(data[46..50].try_into().unwrap());
+        if colors_used > 256 {
+            return Err(ImageError::Corrupt("BMP palette count out of range"));
+        }
         let count = if colors_used == 0 {
             256
         } else {
@@ -932,6 +1058,9 @@ pub fn decode_bmp(data: &[u8]) -> Result<Image> {
                 return Err(ImageError::Corrupt("BMP palette truncated"));
             }
             pal.push([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+        }
+        if data_offset < start + count * 4 {
+            return Err(ImageError::Corrupt("BMP data offset inside palette"));
         }
         pal
     } else {
@@ -999,19 +1128,14 @@ pub fn decode_ppm(data: &[u8]) -> Result<Image> {
         b'2' => (false, false),
         _ => return Err(ImageError::Unsupported("PPM variant")),
     };
+    // Magic must be followed by whitespace (P61 is not P6 + 1).
+    if data.len() < 3 || !data[2].is_ascii_whitespace() {
+        return Err(ImageError::Corrupt("bad PPM signature"));
+    }
     let mut tokens = PpmTokens { data, pos: 2 };
-    let width: u32 = tokens
-        .next_token()?
-        .parse()
-        .map_err(|_| ImageError::Corrupt("bad PPM width"))?;
-    let height: u32 = tokens
-        .next_token()?
-        .parse()
-        .map_err(|_| ImageError::Corrupt("bad PPM height"))?;
-    let maxval: u32 = tokens
-        .next_token()?
-        .parse()
-        .map_err(|_| ImageError::Corrupt("bad PPM maxval"))?;
+    let width = parse_ppm_u32(&tokens.next_token()?)?;
+    let height = parse_ppm_u32(&tokens.next_token()?)?;
+    let maxval = parse_ppm_u32(&tokens.next_token()?)?;
     if width == 0 || height == 0 || maxval == 0 || maxval > 65535 {
         return Err(ImageError::Corrupt("bad PPM header values"));
     }
@@ -1024,8 +1148,8 @@ pub fn decode_ppm(data: &[u8]) -> Result<Image> {
         // pre-check (u64 math) before allocating samples.
         let start = tokens.pos + 1;
         let bytes_per = if maxval > 255 { 2u64 } else { 1 };
-        if start as u64 + count as u64 * bytes_per > data.len() as u64 {
-            return Err(ImageError::Corrupt("PPM pixel data truncated"));
+        if start as u64 + count as u64 * bytes_per != data.len() as u64 {
+            return Err(ImageError::Corrupt("PPM pixel data truncated/trailing"));
         }
         samples.reserve(count);
         for i in 0..count {
@@ -1042,15 +1166,16 @@ pub fn decode_ppm(data: &[u8]) -> Result<Image> {
         // separator), so a crafted header cannot pre-allocate.
         samples.reserve(count.min(data.len() / 2 + 1));
         for _ in 0..count {
-            let token = tokens.next_token()?;
-            samples.push(
-                token
-                    .parse()
-                    .map_err(|_| ImageError::Corrupt("bad PPM sample"))?,
-            );
+            samples.push(parse_ppm_u32(&tokens.next_token()?)?);
+        }
+        if tokens.next_token().is_ok() {
+            return Err(ImageError::Corrupt("PPM trailing samples"));
         }
     }
-    let scale = |v: u32| -> u8 { ((v * 255 + maxval / 2) / maxval).min(255) as u8 };
+    if samples.iter().any(|&v| v > maxval) {
+        return Err(ImageError::Corrupt("PPM sample above maxval"));
+    }
+    let scale = |v: u32| -> u8 { ((v * 255 + maxval / 2) / maxval) as u8 };
     let mut pixels = Vec::with_capacity(pixel_count);
     if color {
         for rgb in samples.chunks_exact(3) {
@@ -1063,6 +1188,21 @@ pub fn decode_ppm(data: &[u8]) -> Result<Image> {
         }
     }
     Ok(Image::new(width, height, pixels))
+}
+
+/// Canonical decimal only: no sign, no leading zeros (except
+/// "0" itself), no format characters -- a hostile header must
+/// not alias a different geometry through lenient parsing.
+fn parse_ppm_u32(token: &str) -> Result<u32> {
+    if token.is_empty()
+        || !token.bytes().all(|b| b.is_ascii_digit())
+        || (token.len() > 1 && token.starts_with('0'))
+    {
+        return Err(ImageError::Corrupt("bad PPM number"));
+    }
+    token
+        .parse()
+        .map_err(|_| ImageError::Corrupt("bad PPM number"))
 }
 
 struct PpmTokens<'a> {
@@ -1086,7 +1226,10 @@ impl<'a> PpmTokens<'a> {
             }
         }
         let start = self.pos;
-        while self.pos < self.data.len() && !self.data[self.pos].is_ascii_whitespace() {
+        while self.pos < self.data.len()
+            && !self.data[self.pos].is_ascii_whitespace()
+            && self.data[self.pos] != b'#'
+        {
             self.pos += 1;
         }
         if start == self.pos {
@@ -1298,7 +1441,7 @@ mod tests {
         );
         assert_eq!(
             decode_ppm(b"P6 1000 1000 255\n\x01"),
-            Err(ImageError::Corrupt("PPM pixel data truncated"))
+            Err(ImageError::Corrupt("PPM pixel data truncated/trailing"))
         );
         assert!(decode_ppm(b"P3 100000 100000 255 0").is_err());
     }
@@ -1407,5 +1550,121 @@ mod tests {
             let garbage: Vec<u8> = (0..len).map(|_| next() as u8).collect();
             let _ = decode_image(&garbage);
         }
+    }
+
+    #[test]
+    fn proof42_png_structure_and_zlib_strict() {
+        // 1x1 gray, raw scanline filter 0 + 0x80.
+        let raw = [0u8, 0x80];
+        let good = make_png_stored(1, 1, 8, 0, &[], &raw);
+        assert!(decode_png(&good).is_ok());
+        // Duplicate IHDR (geometry rewrite), unknown critical chunk,
+        // PLTE remainder bytes, tRNS wrong length for gray, and
+        // tRNS on an alpha color type must all refuse.
+        let mut ihdr2 = Vec::new();
+        ihdr2.extend_from_slice(&1u32.to_be_bytes());
+        ihdr2.extend_from_slice(&1u32.to_be_bytes());
+        ihdr2.extend_from_slice(&[8, 0, 0, 0, 0]);
+        assert!(
+            decode_png(&make_png_stored(1, 1, 8, 0, &[(b"IHDR", ihdr2)], &raw)).is_err(),
+            "dup IHDR"
+        );
+        assert!(
+            decode_png(&make_png_stored(1, 1, 8, 0, &[(b"ABCD", vec![1])], &raw)).is_err(),
+            "unknown critical"
+        );
+        assert!(
+            decode_png(&make_png_stored(
+                1,
+                1,
+                8,
+                3,
+                &[(b"PLTE", vec![9, 9, 9, 9])],
+                &raw
+            ))
+            .is_err(),
+            "PLTE remainder"
+        );
+        assert!(
+            decode_png(&make_png_stored(
+                1,
+                1,
+                8,
+                0,
+                &[(b"tRNS", vec![0, 0x80, 0])],
+                &raw
+            ))
+            .is_err(),
+            "tRNS len"
+        );
+        let raw_rgba = [0u8, 1, 2, 3, 4];
+        assert!(
+            decode_png(&make_png_stored(
+                1,
+                1,
+                8,
+                6,
+                &[(b"tRNS", vec![0, 1])],
+                &raw_rgba
+            ))
+            .is_err(),
+            "tRNS alpha type"
+        );
+        // Missing IEND and trailing junk after IEND refuse.
+        assert!(decode_png(&good[..good.len() - 12]).is_err(), "no IEND");
+        let mut trailing = good.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(decode_png(&trailing).is_err(), "trailing");
+        // Adler32 mismatch and CINFO>7 zlib headers refuse.
+        let mut bad_adler = good.clone();
+        let n = bad_adler.len();
+        bad_adler[n - 17] ^= 0xff; // last adler byte, before IDAT CRC + IEND
+                                   // Fix IDAT CRC so only the adler is wrong: recompute over
+                                   // chunk type+data. IDAT starts after sig+IHDR (8+25=33):
+                                   // len at 33..37, type 37..41, data 41..41+len, crc after.
+        let idat_len = u32::from_be_bytes(bad_adler[33..37].try_into().unwrap()) as usize;
+        let crc = crc32(&bad_adler[37..41 + idat_len]);
+        bad_adler[41 + idat_len..45 + idat_len].copy_from_slice(&crc.to_be_bytes());
+        assert!(decode_png(&bad_adler).is_err(), "adler");
+        assert!(
+            inflate_zlib(&[0x88, 0x1c, 1, 0, 0, 0xff, 0xff, 0, 0, 0, 1]).is_err(),
+            "CINFO"
+        );
+        // PPM: sample above maxval, signed/leading-zero header
+        // numbers, glued magic, trailing extra samples refuse.
+        assert!(
+            decode_ppm(b"P6 1 1 100\n\xc8\x00\x00").is_err(),
+            "ppm over maxval"
+        );
+        assert!(
+            decode_ppm(b"P6 +1 1 255\n\x00\x00\x00").is_err(),
+            "ppm signed width"
+        );
+        assert!(
+            decode_ppm(b"P6 01 1 255\n\x00\x00\x00").is_err(),
+            "ppm leading zero"
+        );
+        assert!(
+            decode_ppm(b"P61 1 255\n\x00\x00\x00").is_err(),
+            "ppm glued magic"
+        );
+        assert!(
+            decode_ppm(b"P6 1 1 255\n\x00\x00\x00\x00").is_err(),
+            "ppm trailing"
+        );
+        assert!(
+            decode_ppm(b"P3 1 1 255 0 0 0 9").is_err(),
+            "ppm ascii trailing"
+        );
+        // BMP: pixel data overlapping the header refuses.
+        let mut bmp = vec![0u8; 54 + 4];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&20u32.to_le_bytes()); // inside header
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        assert!(decode_bmp(&bmp).is_err(), "bmp overlap");
     }
 }
