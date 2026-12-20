@@ -352,16 +352,33 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
         }
     }
     for e in entries {
-        match classify_entry_name(&e.name) {
-            NameClass::Unsafe(why) => f.refusal(
-                "dest.unsafe-name",
-                format!("unsafe entry name {:?}: {why}", e.name),
-            ),
-            NameClass::WindowsHostile(why) => f.warning(
-                "dest.windows-hostile-name",
-                format!("Windows-hostile entry name {:?}: {why}", e.name),
-            ),
-            NameClass::Safe => {}
+        // Root spellings judged by kind, as listing health
+        // does: `.`/`./` as a directory is the payload root
+        // (benign); as a file it has no destination at all.
+        // classify_entry_name alone called file `./` Safe and
+        // directory `.` Unsafe.
+        if crate::analysis::destination_key(&e.name).is_empty() {
+            if !e.is_dir {
+                f.refusal(
+                    "dest.unsafe-name",
+                    format!(
+                        "unsafe entry name {:?}: name has no destination component",
+                        e.name
+                    ),
+                );
+            }
+        } else {
+            match classify_entry_name(&e.name) {
+                NameClass::Unsafe(why) => f.refusal(
+                    "dest.unsafe-name",
+                    format!("unsafe entry name {:?}: {why}", e.name),
+                ),
+                NameClass::WindowsHostile(why) => f.warning(
+                    "dest.windows-hostile-name",
+                    format!("Windows-hostile entry name {:?}: {why}", e.name),
+                ),
+                NameClass::Safe => {}
+            }
         }
         if e.is_link {
             match e.link_escape() {
@@ -802,6 +819,51 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                 );
             }
         }
+        // WinZip AES (method 99) is only readable with its
+        // 0x9901 extra: vendor version AE-1/AE-2, vendor
+        // "AE", strength 1-3, and the real compression
+        // method. Without it the entry lists as encrypted
+        // but no password can ever decrypt it; an AES extra
+        // on a non-AES method is the mirror forgery.
+        {
+            let mut aes_bodies: Vec<&[u8]> = Vec::new();
+            let mut at = 0usize;
+            while at + 4 <= extra.len() {
+                let tag = u16le(extra, at).unwrap_or(0);
+                let len = u16le(extra, at + 2).unwrap_or(0) as usize;
+                if at + 4 + len > extra.len() {
+                    break;
+                }
+                if tag == 0x9901 {
+                    aes_bodies.push(&extra[at + 4..at + 4 + len]);
+                }
+                at += 4 + len;
+            }
+            if method == 99 {
+                let valid = aes_bodies.len() == 1 && {
+                    let body = aes_bodies[0];
+                    body.len() == 7
+                        && matches!(u16le(body, 0), Some(1 | 2))
+                        && &body[2..4] == b"AE"
+                        && (1..=3).contains(&body[4])
+                        && u16le(body, 5)
+                            .is_some_and(|actual| matches!(actual, 0 | 8 | 9 | 12 | 14 | 93 | 95))
+                };
+                if !valid {
+                    f.refusal(
+                        "zip.aes-extra-malformed",
+                        format!(
+                            "entry {name:?} uses WinZip AES method 99 without a well-formed AES extra field; it cannot be decrypted"
+                        ),
+                    );
+                }
+            } else if !aes_bodies.is_empty() {
+                f.warning(
+                    "zip.aes-extra-without-method",
+                    format!("entry {name:?} carries a WinZip AES extra field but method {method}"),
+                );
+            }
+        }
         let uncomp64 = z64[0].unwrap_or(uncomp as u64);
         let comp64 = z64[1].unwrap_or(comp as u64);
         let local64 = z64[2].unwrap_or(local_off as u64);
@@ -876,7 +938,10 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                 format!("entry {name:?} expands {uncomp64} from {comp64} packed bytes"),
             );
         }
-        let count = seen_names.entry(name.clone()).or_default();
+        // Destination key, not raw spelling: `a` (file) and
+        // `a/` (directory) are one destination.
+        let dest_key = name.trim_end_matches('/').to_string();
+        let count = seen_names.entry(dest_key).or_default();
         *count += 1;
         if *count == 2 {
             audit.duplicate_names.push(name.clone());
@@ -921,6 +986,21 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                             ),
                         );
                     }
+                }
+                // Local CRC must agree with the directory CRC
+                // (with a data descriptor the local field may
+                // be zero, but a non-zero value that disagrees
+                // is a reader split: streaming readers trust
+                // the local/descriptor values, directory
+                // readers trust the CD).
+                let local_crc = u32le(data, local + 14).unwrap_or(0);
+                if local_crc != cd_crc && (flags & 0x0008 == 0 || local_crc != 0) {
+                    f.refusal(
+                        "zip.local-header-mismatch",
+                        format!(
+                            "entry {name:?}: local header CRC {local_crc:#x} disagrees with the directory {cd_crc:#x}"
+                        ),
+                    );
                 }
                 let local_nl = u16le(data, local + 26).unwrap_or(0) as usize;
                 let local_el = u16le(data, local + 28).unwrap_or(0) as usize;
@@ -1032,6 +1112,19 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                     "zip.data-overlap",
                     format!(
                         "entries {prev_name:?} and {name:?} overlap in local data (aliased bytes)"
+                    ),
+                );
+            } else if *start > prev_end {
+                // Bytes no entry references, between two local
+                // extents: a deleted entry's remains or a
+                // smuggled second payload. (Bytes before the
+                // first extent are the SFX-stub shape and are
+                // not judged here.)
+                f.warning(
+                    "zip.unreferenced-bytes",
+                    format!(
+                        "{} unreferenced byte(s) between entries {prev_name:?} and {name:?} (gap no entry names)",
+                        start - prev_end
                     ),
                 );
             }
@@ -1390,7 +1483,11 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                     let raw = tar_cstr(&block[157..257]);
                     (!raw.is_empty()).then_some(raw)
                 });
-                let count = seen.entry(name.clone()).or_default();
+                // Destination key: `a` (file) + `a/` (dir)
+                // is one destination.
+                let count = seen
+                    .entry(name.trim_end_matches('/').to_string())
+                    .or_default();
                 *count += 1;
                 if *count == 2 {
                     audit.duplicate_names.push(name.clone());
@@ -1399,11 +1496,16 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                         format!("duplicate entry name {name:?}"),
                     );
                 }
-                if let NameClass::Unsafe(why) = classify_entry_name(&name) {
-                    f.refusal(
-                        "tar.unsafe-name",
-                        format!("unsafe entry name {name:?}: {why}"),
-                    );
+                // Payload-root directory spellings are benign.
+                let root_dir =
+                    typeflag == b'5' && crate::analysis::destination_key(&name).is_empty();
+                if !root_dir {
+                    if let NameClass::Unsafe(why) = classify_entry_name(&name) {
+                        f.refusal(
+                            "tar.unsafe-name",
+                            format!("unsafe entry name {name:?}: {why}"),
+                        );
+                    }
                 }
                 // Mode/uid/gid/mtime fields that do not parse
                 // are not "mode 0": setuid detection and
@@ -1805,6 +1907,13 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
         } else {
             name = raw_name.trim_end_matches('/').to_string();
         }
+        if name.is_empty() && !matches!(raw_name.as_str(), "//" | "/" | "/SYM64/") {
+            // A member with no name (blank header, empty BSD
+            // or long-table name) is not a clean member; the
+            // symbol/long-name tables above are the only
+            // nameless members ar defines.
+            f.refusal("ar.blank-name", format!("member at {pos} has a blank name"));
+        }
         if !name.is_empty() {
             let count = seen.entry(name.clone()).or_default();
             *count += 1;
@@ -2008,11 +2117,17 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
                 format!("duplicate entry name {name:?}"),
             );
         }
-        if let NameClass::Unsafe(why) = classify_entry_name(&name) {
-            f.refusal(
-                "cpio.unsafe-name",
-                format!("unsafe entry name {name:?}: {why}"),
-            );
+        // Payload-root directory (`.` in initramfs images)
+        // is benign; a file with no destination is not.
+        let root_dir =
+            mode & 0o170000 == 0o040000 && crate::analysis::destination_key(&name).is_empty();
+        if !root_dir {
+            if let NameClass::Unsafe(why) = classify_entry_name(&name) {
+                f.refusal(
+                    "cpio.unsafe-name",
+                    format!("unsafe entry name {name:?}: {why}"),
+                );
+            }
         }
         match mode & 0o170000 {
             0o120000 => {
