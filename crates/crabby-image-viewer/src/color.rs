@@ -771,21 +771,21 @@ impl Trc {
                     0 => v.powf(get(0, 1.0)),
                     1 => {
                         if v >= -get(2, 0.0) / get(1, 1.0).max(1e-9) {
-                            (get(1, 1.0) * v + get(2, 0.0)).powf(get(0, 1.0))
+                            (get(1, 1.0) * v + get(2, 0.0)).max(0.0).powf(get(0, 1.0))
                         } else {
                             0.0
                         }
                     }
                     2 => {
                         if v >= -get(2, 0.0) / get(1, 1.0).max(1e-9) {
-                            (get(1, 1.0) * v + get(2, 0.0)).powf(get(0, 1.0)) + get(3, 0.0)
+                            (get(1, 1.0) * v + get(2, 0.0)).max(0.0).powf(get(0, 1.0)) + get(3, 0.0)
                         } else {
                             get(3, 0.0)
                         }
                     }
                     3 => {
                         if v >= get(4, 0.0) {
-                            (get(1, 1.0) * v + get(2, 0.0)).powf(get(0, 1.0))
+                            (get(1, 1.0) * v + get(2, 0.0)).max(0.0).powf(get(0, 1.0))
                         } else {
                             get(3, 0.0) * v
                         }
@@ -794,7 +794,7 @@ impl Trc {
                         // Params [g,a,b,c,d,e,f]:
                         // Y=(aX+b)^g+e for X>=d, else Y=cX+f.
                         if v >= get(4, 0.0) {
-                            (get(1, 1.0) * v + get(2, 0.0)).powf(get(0, 1.0)) + get(5, 0.0)
+                            (get(1, 1.0) * v + get(2, 0.0)).max(0.0).powf(get(0, 1.0)) + get(5, 0.0)
                         } else {
                             get(3, 0.0) * v + get(6, 0.0)
                         }
@@ -913,6 +913,10 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
 /// bidi overrides so a name cannot forge log lines or
 /// visually reorder the text around it.
 fn sanitize_profile_name(raw: &str) -> String {
+    // An interior NUL ends the name: filtering it out
+    // concatenated the tail ("Not\0sRGB" read as "NotsRGB",
+    // a name-only sRGB passthrough).
+    let raw = raw.split('\0').next().unwrap_or("");
     raw.trim()
         .trim_matches('\0')
         .trim()
@@ -930,9 +934,16 @@ fn parse_desc(t: &[u8]) -> Option<String> {
         b"desc" => {
             // textDescriptionType: ASCII count at 8, then string.
             let n = u32::from_be_bytes(t.get(8..12)?.try_into().ok()?) as usize;
+            // The declared count (including the terminating
+            // NUL) must fit the tag: a desc declaring 100000
+            // bytes with 3000 present was read as its first
+            // 2048 and trusted as a name.
+            if n == 0 || 12usize.checked_add(n)? > t.len() {
+                return None;
+            }
             // Cap before allocating: a desc tag can declare
             // megabytes of "name" the UI would carry whole.
-            let s = t.get(12..12 + n.saturating_sub(1).min(2048))?;
+            let s = t.get(12..12 + (n - 1).min(2048))?;
             let s: String = sanitize_profile_name(&String::from_utf8_lossy(s));
             (!s.is_empty()).then_some(s)
         }
@@ -948,7 +959,7 @@ fn parse_desc(t: &[u8]) -> Option<String> {
             // First record: language/country, length, offset.
             let len = u32::from_be_bytes(t.get(24..28)?.try_into().ok()?) as usize;
             let off = u32::from_be_bytes(t.get(28..32)?.try_into().ok()?) as usize;
-            if off < 16 + 12 || len % 2 != 0 {
+            if off < 16 + 12 || len % 2 != 0 || off.checked_add(len)? > t.len() {
                 return None;
             }
             let raw = t.get(off..off.checked_add(len.min(4096))?)?;
@@ -1021,6 +1032,19 @@ fn parse_trc(t: &[u8]) -> Option<Trc> {
                 || params.iter().any(|v| !v.is_finite() || v.abs() > 100.0)
             {
                 return None;
+            }
+            // Type 3/4 evaluate (aX+b)^g for X>=d: with a>0
+            // the base is smallest at the breakpoint, so a
+            // negative base there is a negative base on a
+            // whole band of device values. The probes below
+            // step over narrow bands (d=0.51, b=-0.54 hid
+            // between probes and linearize() was NaN there),
+            // so check the breakpoint analytically.
+            if kind >= 3 {
+                let d = params[4];
+                if d <= 1.0 && params[1] * d.clamp(0.0, 1.0) + params[2] < -1e-9 {
+                    return None;
+                }
             }
             // Probe the curve: type 3/4 evaluate (aX+b)^g
             // for X>=d with no base check, so b=-0.5, d=0

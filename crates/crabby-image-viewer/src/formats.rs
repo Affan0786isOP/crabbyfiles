@@ -444,7 +444,52 @@ pub fn decode_tga(data: &[u8]) -> Result<Image, String> {
                 ));
             }
         }
-        if remaining > 26 && ext_off == 0 && dev_off == 0 {
+        // The areas the footer points to must account for
+        // every byte between pixel data and footer: an offset
+        // pointing at the last junk byte accounted for
+        // nothing and smuggled the rest. Extension area size
+        // is its first u16 (495 in TGA 2.0); the developer
+        // directory is a u16 count plus 10-byte entries whose
+        // data ranges are accounted too.
+        let mut areas: Vec<(usize, usize)> = Vec::new();
+        if ext_off != 0 {
+            let size = data
+                .get(ext_off..ext_off + 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+                .ok_or("TGA: truncated extension area")?;
+            if size < 495 {
+                return Err("TGA: extension area smaller than the TGA 2.0 layout".into());
+            }
+            areas.push((ext_off, ext_off + size));
+        }
+        if dev_off != 0 {
+            let count = data
+                .get(dev_off..dev_off + 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+                .ok_or("TGA: truncated developer directory")?;
+            let dir_end = dev_off + 2 + count * 10;
+            if dir_end > footer_at {
+                return Err("TGA: developer directory overruns the footer".into());
+            }
+            areas.push((dev_off, dir_end));
+            for i in 0..count {
+                let at = dev_off + 2 + i * 10;
+                let off = u32::from_le_bytes(data[at + 2..at + 6].try_into().unwrap()) as usize;
+                let size = u32::from_le_bytes(data[at + 6..at + 10].try_into().unwrap()) as usize;
+                if off != 0 || size != 0 {
+                    areas.push((off, off + size));
+                }
+            }
+        }
+        areas.sort_unstable();
+        let mut cursor = pos;
+        for (start, stop) in areas {
+            if start != cursor || stop > footer_at || stop < start {
+                return Err("TGA: unaccounted bytes before the TGA footer".into());
+            }
+            cursor = stop;
+        }
+        if cursor != footer_at {
             return Err("TGA: unaccounted bytes before the TGA footer".into());
         }
     }
@@ -488,7 +533,9 @@ pub fn decode_ico(data: &[u8]) -> Result<Image, String> {
     // bits per pixel on ties.
     let dir_end = 6 + count * 16;
     let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut best: Option<(u32, u16, usize, usize, u32, u32)> = None; // area, bpp, offset, len, w, h
+    // (area, bpp, offset, len, w, h) per entry: every entry
+    // is validated below, not just the largest.
+    let mut entries: Vec<(u32, u16, usize, usize, u32, u32)> = Vec::new();
     for i in 0..count {
         let e = 6 + i * 16;
         let entry = data.get(e..e + 16).ok_or("ICO: truncated directory")?;
@@ -550,24 +597,54 @@ pub fn decode_ico(data: &[u8]) -> Result<Image, String> {
         if entry[3] != 0 {
             return Err(format!("ICO: entry {i} reserved byte is not zero"));
         }
-        let cand = (w * h, bpp, offset, len, w, h);
-        if best.is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
-            best = Some(cand);
-        }
+        entries.push((w * h, bpp, offset, len, w, h));
     }
-    // Nothing may follow the last entry's data: appended
-    // bytes are not part of the icon.
-    let data_end = ranges.iter().map(|(o, l)| o + l).max().unwrap_or(dir_end);
-    if data_end != data.len() {
+    // Entry data must tile the file exactly from the end of
+    // the directory: gaps before/between entries (and bytes
+    // after the last) are accounted by nobody.
+    ranges.sort_unstable();
+    let mut cursor = dir_end;
+    for (offset, len) in &ranges {
+        if *offset != cursor {
+            return Err("ICO: unaccounted bytes between directory entries".into());
+        }
+        cursor += len;
+    }
+    if cursor != data.len() {
         return Err("ICO: trailing bytes after the last entry".into());
     }
-    let (_, dir_bpp, offset, len, entry_w, entry_h) = best.ok_or("ICO: no readable entry")?;
-    let entry = &data[offset..offset + len];
+    // Decode every entry, returning the largest: a garbage
+    // non-chosen entry rode along in an icon reported clean.
+    // Entries are at most 256x256 and at most 256 of them, so
+    // validating all is bounded work.
+    let mut best: Option<((u32, u16), Image)> = None;
+    for (area, dir_bpp, offset, len, entry_w, entry_h) in entries {
+        let entry = &data[offset..offset + len];
+        let img = decode_ico_entry(data[2] == 1, dir_bpp, entry, entry_w, entry_h)?;
+        if best.as_ref().is_none_or(|(key, _)| (area, dir_bpp) > *key) {
+            best = Some(((area, dir_bpp), img));
+        }
+    }
+    return best
+        .map(|(_, img)| img)
+        .ok_or("ICO: no readable entry".into());
+}
+
+fn decode_ico_entry(
+    is_ico: bool,
+    dir_bpp: u16,
+    entry: &[u8],
+    entry_w: u32,
+    entry_h: u32,
+) -> Result<Image, String> {
     if entry.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         // IHDR preflight before decoding: a 1x1 directory
         // entry wrapping a 10000x10000 PNG forced a 400 MB
         // allocation before the size check below rejected it.
-        if entry.len() >= 24 && &entry[12..16] == b"IHDR" {
+        if entry.len() < 24 || &entry[12..16] != b"IHDR" {
+            return Err("ICO: PNG entry has no IHDR".into());
+        }
+        {
             let pw = u32::from_be_bytes(entry[16..20].try_into().unwrap());
             let ph = u32::from_be_bytes(entry[20..24].try_into().unwrap());
             if pw != entry_w || ph != entry_h {
@@ -591,7 +668,7 @@ pub fn decode_ico(data: &[u8]) -> Result<Image, String> {
     let img = decode_ico_dib(entry, entry_w, entry_h)?;
     // Directory bpp (ICO only; CUR stores hotspot Y there)
     // must agree with the DIB it describes.
-    if data[2] == 1 && dir_bpp != 0 {
+    if is_ico && dir_bpp != 0 {
         let dib_bpp = u16::from_le_bytes([entry[14], entry[15]]);
         if dir_bpp != dib_bpp {
             return Err(format!(
