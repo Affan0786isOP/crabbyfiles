@@ -215,14 +215,22 @@ impl LauncherPrefs {
     /// resolve are kept in the prefs file but skipped here, so
     /// reinstalling an app restores its pin.
     pub fn apply_to(&self, reg: &mut Registry) {
-        if !self.pinned.is_empty() {
-            reg.pinned = self
-                .pinned
-                .iter()
-                .filter(|id| reg.get(id).is_some())
-                .cloned()
-                .collect();
+        // The saved set replaces the registry's, including when
+        // it is empty: a profile with every app unpinned must
+        // not resurrect the default pins on load. Duplicate
+        // rows collapse, unresolved ids are skipped (they stay
+        // in the prefs value for a future reinstall).
+        let mut pinned: Vec<String> = Vec::new();
+        for id in &self.pinned {
+            if pinned.len() >= MAX_PINS {
+                break;
+            }
+            if reg.get(id).is_some() && !pinned.contains(id) {
+                pinned.push(id.clone());
+            }
         }
+        reg.pinned = pinned;
+        reg.usage.clear();
         for (id, u) in &self.usage {
             if reg.get(id).is_some() {
                 reg.usage.insert(id.clone(), *u);
@@ -407,14 +415,15 @@ pub fn default_store_path_from(
             return false;
         }
         if os == "windows" {
+            // Local drive paths only: a UNC base would put the
+            // prefs store on a network share.
             let b = text.as_bytes();
-            (b.len() >= 3
+            b.len() >= 3
                 && b[0].is_ascii_alphabetic()
                 && b[1] == b':'
-                && (b[2] == b'\\' || b[2] == b'/'))
-                || text.starts_with("\\\\")
+                && (b[2] == b'\\' || b[2] == b'/')
         } else {
-            text.starts_with('/')
+            text.starts_with('/') && !text.starts_with("//")
         }
     };
     let dir = match os {
@@ -771,5 +780,54 @@ mod tests {
         drop(f);
         assert!(load_prefs(&big).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof61_tests {
+    use super::*;
+
+    #[test]
+    fn proof61_apply_empty_pins_clears_and_dedupes() {
+        // A saved profile with every app unpinned must not
+        // resurrect the default pinned set on load.
+        let mut reg = Registry::with_suite();
+        assert!(!reg.pinned.is_empty());
+        let prefs = LauncherPrefs {
+            pinned: Vec::new(),
+            ..LauncherPrefs::default()
+        };
+        prefs.apply_to(&mut reg);
+        assert!(reg.pinned.is_empty(), "{:?}", reg.pinned);
+        // Duplicate pins in a hand-edited prefs value collapse.
+        let prefs = LauncherPrefs {
+            pinned: vec![
+                "suite:files".into(),
+                "suite:files".into(),
+                "suite:clock".into(),
+            ],
+            ..LauncherPrefs::default()
+        };
+        prefs.apply_to(&mut reg);
+        assert_eq!(reg.pinned, vec!["suite:files", "suite:clock"]);
+        // A network (UNC) config base is not a local store.
+        assert_eq!(
+            default_store_path_from(
+                None,
+                None,
+                Some(PathBuf::from("\\\\server\\share\\roaming")),
+                "windows"
+            ),
+            None
+        );
+        assert_eq!(
+            default_store_path_from(
+                None,
+                None,
+                Some(PathBuf::from("//server/share/roaming")),
+                "windows"
+            ),
+            None
+        );
     }
 }
