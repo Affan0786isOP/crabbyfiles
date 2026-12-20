@@ -37,7 +37,10 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "compat {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("compat {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -137,10 +140,8 @@ impl DeviceProfile {
             ));
         }
         let num = |i: usize, what: &str| -> Result<u64, String> {
-            parts[i]
-                .trim()
-                .parse()
-                .map_err(|_| format!("compat device spec {spec:?} has a bad {what}"))
+            crate::parse_canonical_u64(parts[i])
+                .ok_or_else(|| format!("compat device spec {spec:?} has a bad {what}"))
         };
         let device = DeviceProfile {
             os: parts[0].trim().to_string(),
@@ -259,10 +260,8 @@ impl AppRequirements {
             ));
         }
         let num = |i: usize, what: &str| -> Result<u64, String> {
-            parts[i]
-                .trim()
-                .parse()
-                .map_err(|_| format!("compat requirements spec {spec:?} has a bad {what}"))
+            crate::parse_canonical_u64(parts[i])
+                .ok_or_else(|| format!("compat requirements spec {spec:?} has a bad {what}"))
         };
         let requirements = AppRequirements {
             app_id: parts[0].trim().to_string(),

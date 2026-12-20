@@ -277,6 +277,8 @@ pub use uninstall_exec::{
     UninstallExecReport, UninstallTxn, MAX_UNINSTALL_BATCH, UNINSTALL_TXN_FILE,
 };
 #[cfg(test)]
+mod proof100;
+#[cfg(test)]
 mod proof76;
 pub mod update_plan;
 pub mod version_range;
@@ -1674,18 +1676,38 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, ManifestError> {
 /// identity or verdict text (zero-width, bidi controls and
 /// isolates, BOM, soft hyphen, Arabic letter mark).
 pub(crate) fn is_format_char(c: char) -> bool {
+    // Canonical extended set (proof93-98 parity, proof100):
+    // soft hyphen, combining grapheme joiner, Arabic letter
+    // mark, Hangul fillers, Khmer inherent, Mongolian
+    // separators, line/paragraph separators, bidi controls,
+    // invisible operators incl. unassigned U+2065, braille
+    // blank, Hangul/halfwidth fillers, variation selectors,
+    // interlinear annotation, object replacement, shorthand
+    // and musical format chars, tag characters and the
+    // variation-selector supplement.
     matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-        | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{2028}' | '\u{2029}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{206f}'
-        | '\u{2800}' | '\u{3164}'
-        | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// Canonical unsigned decimal: the only spelling `encode`/
+/// spec writers emit. Refuses "+1", "001" and padded forms,
+/// which are second spellings of one recorded value.
+pub(crate) fn parse_canonical_u64(text: &str) -> Option<u64> {
+    let value: u64 = text.parse().ok()?;
+    (value.to_string() == text).then_some(value)
+}
+
+/// Canonical signed decimal, same rule as above.
+pub(crate) fn parse_canonical_i64(text: &str) -> Option<i64> {
+    let value: i64 = text.parse().ok()?;
+    (value.to_string() == text).then_some(value)
 }
 
 /// Strict inverse of the store modules' `esc`: only the exact

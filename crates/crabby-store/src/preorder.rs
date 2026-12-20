@@ -31,7 +31,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("preorder {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("preorder {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -171,10 +174,8 @@ impl Offer {
             ));
         }
         let num = |i: usize, what: &str| -> Result<u64, String> {
-            parts[i]
-                .trim()
-                .parse()
-                .map_err(|_| format!("preorder {what} wants cents, got {:?}", parts[i]))
+            crate::parse_canonical_u64(parts[i])
+                .ok_or_else(|| format!("preorder {what} wants canonical cents, got {:?}", parts[i]))
         };
         let offer = Offer {
             app_id: parts[0].trim().to_string(),

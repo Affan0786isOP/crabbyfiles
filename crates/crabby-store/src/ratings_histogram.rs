@@ -14,7 +14,9 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
     if t.chars().count() > m {
         return Err(format!("{w} over {m} chars; refusing"));
     }
-    if t.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if t.chars()
+        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
+    {
         return Err(format!("{w} holds control or separator characters"));
     }
     let l = t.to_ascii_lowercase();
@@ -43,15 +45,12 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(t: &str, w: &str) -> Result<u64, String> {
-    t.trim()
-        .parse()
-        .map_err(|_| format!("{w} wants a number, got {t:?}"))
+    crate::parse_canonical_u64(t).ok_or_else(|| format!("{w} wants a canonical number, got {t:?}"))
 }
 #[allow(dead_code)]
 fn inum(t: &str, w: &str) -> Result<i64, String> {
-    t.trim()
-        .parse()
-        .map_err(|_| format!("{w} wants a whole number, got {t:?}"))
+    crate::parse_canonical_i64(t)
+        .ok_or_else(|| format!("{w} wants a canonical whole number, got {t:?}"))
 }
 fn esc(t: &str) -> String {
     t.replace('%', "%25")

@@ -38,7 +38,10 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "bundle {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("bundle {what} holds control characters"));
     }
     Ok(())
@@ -119,9 +122,8 @@ impl Bundle {
         if parts.len() != 5 {
             return Err("bundle spec is id|title|USD|bundle_cents|app:cents,app:cents".into());
         }
-        let bundle_price_cents: u64 = parts[3]
-            .parse()
-            .map_err(|_| format!("bundle price {:?} is not cents", parts[3]))?;
+        let bundle_price_cents: u64 = crate::parse_canonical_u64(parts[3])
+            .ok_or_else(|| format!("bundle price {:?} is not canonical cents", parts[3]))?;
         let mut items = Vec::new();
         for item in parts[4].split(',').filter(|i| !i.is_empty()) {
             let (app_id, cents) = item
@@ -129,9 +131,8 @@ impl Bundle {
                 .ok_or_else(|| format!("bundle item {item:?} is not app:cents"))?;
             items.push(BundleItem {
                 app_id: app_id.to_string(),
-                price_cents: cents
-                    .parse()
-                    .map_err(|_| format!("bundle item {item:?} price is not cents"))?,
+                price_cents: crate::parse_canonical_u64(cents)
+                    .ok_or_else(|| format!("bundle item {item:?} price is not canonical cents"))?,
             });
         }
         Bundle::new(parts[0], parts[1], parts[2], bundle_price_cents, items)
@@ -450,13 +451,11 @@ impl Bundles {
                 bundles.plans.push(BundlePlan {
                     bundle_id,
                     missing,
-                    complete_price_cents: parts[2]
-                        .parse()
-                        .map_err(|_| format!("bundle plan record {line:?} has a bad price"))?,
+                    complete_price_cents: crate::parse_canonical_u64(parts[2])
+                        .ok_or_else(|| format!("bundle plan record {line:?} has a bad price"))?,
                     currency: unesc(parts[3])?,
-                    created_unix: parts[4]
-                        .parse()
-                        .map_err(|_| format!("bundle plan record {line:?} has a bad time"))?,
+                    created_unix: crate::parse_canonical_u64(parts[4])
+                        .ok_or_else(|| format!("bundle plan record {line:?} has a bad time"))?,
                 });
             } else {
                 return Err(format!("bundles file has an unknown record {line:?}"));

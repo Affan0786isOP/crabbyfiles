@@ -30,7 +30,10 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             "update notes diff {what} over {max} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("update notes diff {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -82,13 +85,17 @@ impl NoteCategory {
 
 /// Dotted numeric version compare key; malformed refuses.
 pub fn version_key(text: &str) -> Result<Vec<u64>, String> {
-    let parts: Vec<&str> = text.trim().split('.').collect();
+    let parts: Vec<&str> = text.split('.').collect();
     if parts.is_empty() || parts.len() > 4 {
         return Err(format!("version {text:?} wants 1-4 dotted numbers"));
     }
     let mut key = Vec::new();
     for part in parts {
-        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) || part.len() > 6 {
+        if part.is_empty()
+            || !part.chars().all(|c| c.is_ascii_digit())
+            || part.len() > 6
+            || (part.len() > 1 && part.starts_with('0'))
+        {
             return Err(format!("version {text:?} wants dotted numbers"));
         }
         key.push(

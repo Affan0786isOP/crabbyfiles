@@ -208,10 +208,8 @@ impl Addon {
             app_id: parts[1].trim().to_string(),
             title: parts[2].trim().to_string(),
             kind: AddonKind::parse(parts[3])?,
-            price_cents: parts[4]
-                .trim()
-                .parse()
-                .map_err(|_| format!("addon price wants cents, got {:?}", parts[4]))?,
+            price_cents: crate::parse_canonical_u64(parts[4])
+                .ok_or_else(|| format!("addon price wants canonical cents, got {:?}", parts[4]))?,
             currency: parts[5].trim().to_string(),
             requires_version: parts[6].trim().to_string(),
             state: AddonState::parse(parts[7])?,

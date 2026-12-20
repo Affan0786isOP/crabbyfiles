@@ -36,7 +36,10 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "app detail {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("app detail {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -461,10 +464,10 @@ impl AppDetail {
                     kind: MediaKind::parse(parts[1])?,
                     label: unesc(parts[2])?,
                     alt_text: unesc(parts[3])?,
-                    width: parts[4]
-                        .parse()
-                        .map_err(|_| format!("app detail media record {line:?} has a bad width"))?,
-                    height: parts[5].parse().map_err(|_| {
+                    width: crate::parse_canonical_u64(parts[4]).ok_or_else(|| {
+                        format!("app detail media record {line:?} has a bad width")
+                    })?,
+                    height: crate::parse_canonical_u64(parts[5]).ok_or_else(|| {
                         format!("app detail media record {line:?} has a bad height")
                     })?,
                 })?;

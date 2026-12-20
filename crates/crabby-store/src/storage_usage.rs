@@ -371,10 +371,8 @@ pub fn parse_sizes(spec: &str) -> Result<Vec<(UsageCategory, u64)>, String> {
             .ok_or_else(|| format!("size {pair:?} is not category=bytes"))?;
         sizes.push((
             UsageCategory::parse(token.trim())?,
-            bytes
-                .trim()
-                .parse()
-                .map_err(|_| format!("size {pair:?} has bad bytes"))?,
+            crate::parse_canonical_u64(bytes)
+                .ok_or_else(|| format!("size {pair:?} has bad bytes"))?,
         ));
     }
     Ok(sizes)
