@@ -725,7 +725,9 @@ impl KeyReport {
 ///   characters stripped (except tab/enter, which are text a
 ///   key can legitimately produce) and is capped.
 pub fn encode_report(report: &KeyReport, flags: KittyFlags) -> Option<Vec<u8>> {
-    if flags.is_empty() || report.codepoint == 0 || report.codepoint > 0x10_FFFF {
+    // Same domain decode accepts: surrogates and other
+    // non-scalar values are not keys, however they arrived.
+    if flags.is_empty() || !valid_codepoint(report.codepoint) {
         return None;
     }
     if report.event != KeyEventType::Press && !flags.contains(KittyFlags::REPORT_EVENT_TYPES) {
@@ -760,7 +762,11 @@ pub fn encode_report(report: &KeyReport, flags: KittyFlags) -> Option<Vec<u8>> {
             .as_deref()
             .unwrap_or("")
             .chars()
-            .filter(|c| !c.is_control() || *c == '\t' || *c == '\r')
+            .filter(|c| {
+                (!c.is_control() && !crate::proof2::is_hidden_format(*c))
+                    || *c == '\t'
+                    || *c == '\r'
+            })
             .take(MAX_TEXT_CODEPOINTS)
             .map(|c| c as u32)
             .collect()
@@ -904,7 +910,16 @@ pub fn decode_report(bytes: &[u8]) -> Option<KeyReport> {
                 return None;
             }
             let value = parse_param(part)?;
-            chars.push(char::from_u32(value)?);
+            let ch = char::from_u32(value)?;
+            // Associated text is text: a control (ESC above
+            // all) or hidden-format codepoint in it is an
+            // injection attempt, not a keystroke. Mirror
+            // the encoder's filter by refusing.
+            if (ch.is_control() && ch != '\t' && ch != '\r') || crate::proof2::is_hidden_format(ch)
+            {
+                return None;
+            }
+            chars.push(ch);
         }
         text = Some(chars);
     }
@@ -1247,5 +1262,26 @@ mod tests {
         );
         assert!(legacy_collides('[' as u32, ctrl()));
         assert!(!legacy_collides('a' as u32, ctrl()));
+    }
+    #[test]
+    fn report_domain_is_symmetric() {
+        let all = KittyFlags::from_bits(0b11111);
+        // Surrogate / out-of-range codepoints encode to
+        // nothing, exactly as decode refuses them.
+        for cp in [0, 0xD800, 0xDFFF, 0x11_0000, u32::MAX] {
+            let report = KeyReport::new(cp, KeyMods::NONE);
+            assert_eq!(encode_report(&report, all), None, "{cp:#x}");
+            let wire = format!("\x1b[{cp}u");
+            assert_eq!(decode_report(wire.as_bytes()), None, "{cp:#x}");
+        }
+        // Associated text cannot carry ESC or bidi controls
+        // in either direction.
+        let mut report = KeyReport::new('a' as u32, KeyMods::NONE);
+        report.text = Some("a\u{1b}[31m\u{202e}b".into());
+        let wire = encode_report(&report, all).unwrap();
+        let decoded = decode_report(&wire).unwrap();
+        assert_eq!(decoded.text.as_deref(), Some("a[31mb"));
+        assert_eq!(decode_report(b"\x1b[97;1;27u"), None);
+        assert_eq!(decode_report(b"\x1b[97;1;8238u"), None);
     }
 }

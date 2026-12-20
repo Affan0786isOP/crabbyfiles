@@ -211,6 +211,13 @@ pub fn map_page_4k<S: TableStore>(
     if leaf_flags & flags::USER != 0 && leaf_flags & flags::GLOBAL != 0 {
         return Err(PagingError::InvalidFlags(leaf_flags));
     }
+    // A USER leaf in the kernel half would make kernel-half
+    // addresses ring-3 accessible (and upgrade the shared
+    // kernel-half intermediates to USER): user mappings belong
+    // in the user half only, mirroring user_accessible.
+    if leaf_flags & flags::USER != 0 && va >> 47 != 0 {
+        return Err(PagingError::InvalidFlags(leaf_flags));
+    }
     let (i4, i3, i2, i1) = indices(va);
     // Existing path entries must be encodable: reserved bits or
     // NX on an intermediate would fault/block the leaf we are
@@ -322,6 +329,21 @@ pub fn map_page_4k<S: TableStore>(
         is_present(e3).then(|| entry_addr(e3)),
         (is_present(e2) && e2 & flags::HUGE == 0).then(|| entry_addr(e2)),
     ];
+    // A user leaf naming a page-table frame on this path hands
+    // ring 3 its own page tables. (Supervisor leaves naming
+    // tables are the identity/direct-map design; table frames
+    // off this path cannot be known from the store trait.)
+    if leaf_flags & flags::USER != 0 && in_use.iter().flatten().any(|&u| u == pa) {
+        return Err(PagingError::DuplicateFrame(pa));
+    }
+    // A user leaf naming a page-table frame on this path (or
+    // one about to be linked into it) hands ring 3 its own
+    // page tables. Supervisor leaves are a separate design
+    // (the identity map already covers table frames); a USER
+    // alias of a known table frame is never legitimate.
+    if leaf_flags & flags::USER != 0 && in_use.iter().flatten().any(|&u| u == pa) {
+        return Err(PagingError::DuplicateFrame(pa));
+    }
     for i in 0..needed {
         let f = store.alloc_table().ok_or(PagingError::OutOfFrames)?;
         if f & !ADDR_MASK != 0 {
@@ -329,6 +351,14 @@ pub fn map_page_4k<S: TableStore>(
         }
         if prealloc[..i].contains(&f) || in_use.iter().flatten().any(|&u| u == f) {
             return Err(PagingError::DuplicateFrame(f));
+        }
+        // Same rule for a table frame allocated by this call:
+        // the user leaf must not name the PT being linked.
+        if leaf_flags & flags::USER != 0 && f == pa {
+            return Err(PagingError::DuplicateFrame(pa));
+        }
+        if leaf_flags & flags::USER != 0 && f == pa {
+            return Err(PagingError::DuplicateFrame(pa));
         }
         prealloc[i] = f;
     }
@@ -925,6 +955,28 @@ mod tests {
         assert_eq!(t.phys, va);
         assert_eq!(t.flags & flags::USER, 0);
     }
+
+    #[test]
+    fn proof20_user_leaf_must_not_alias_page_table_frame() {
+        // Mapping the PML4 frame itself user-writable would let
+        // ring 3 rewrite its own page tables.
+        let mut store = FakeStore::new();
+        let stats = build_identity(&mut store, 4).unwrap();
+        let va = 0x40_0000u64;
+        assert!(map_page_4k(
+            &mut store,
+            stats.root_phys,
+            va,
+            stats.root_phys,
+            flags::USER | flags::WRITABLE
+        )
+        .is_err());
+        assert!(!user_accessible(&store, stats.root_phys, va, true, false));
+        // The identity huge page is untouched by the refusal.
+        let t = translate(&store, stats.root_phys, va).unwrap();
+        assert_eq!(t.phys, va);
+        assert_eq!(t.page_size, HUGE_PAGE_SIZE);
+    }
 }
 
 #[cfg(test)]
@@ -1240,5 +1292,87 @@ mod proof2_tests {
             flags::PRESENT | flags::USER | flags::GLOBAL,
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+
+    struct FakeStore {
+        frames: [[u64; 512]; 24],
+        next: usize,
+    }
+
+    impl TableStore for FakeStore {
+        fn alloc_table(&mut self) -> Option<u64> {
+            if self.next >= self.frames.len() {
+                return None;
+            }
+            let phys = self.next as u64 * PAGE_SIZE;
+            self.frames[self.next] = [0; 512];
+            self.next += 1;
+            Some(phys)
+        }
+        fn table_mut(&mut self, phys: u64) -> &mut [u64; 512] {
+            &mut self.frames[(phys / PAGE_SIZE) as usize]
+        }
+        fn table(&self, phys: u64) -> &[u64; 512] {
+            &self.frames[(phys / PAGE_SIZE) as usize]
+        }
+    }
+
+    #[test]
+    fn proof23_user_leaf_in_kernel_half_is_refused() {
+        // Seeded: map_page_4k accepted a USER leaf at a
+        // kernel-half canonical VA, creating a ring-3-accessible
+        // mapping (and USER intermediates) in the half
+        // user_accessible already refuses to vouch for. A user
+        // leaf is only legitimate in the user half.
+        let mut store = FakeStore {
+            frames: [[0; 512]; 24],
+            next: 0,
+        };
+        let stats = build_identity(&mut store, 4).unwrap();
+        for va in [STACK_VA_BASE, 0xFFFF_FFFF_FFFF_F000] {
+            assert_eq!(
+                map_page_4k(
+                    &mut store,
+                    stats.root_phys,
+                    va,
+                    0x20_0000,
+                    flags::PRESENT | flags::USER | flags::WRITABLE | flags::NO_EXECUTE,
+                ),
+                Err(PagingError::InvalidFlags(
+                    flags::PRESENT | flags::USER | flags::WRITABLE | flags::NO_EXECUTE
+                )),
+                "va {va:#x}"
+            );
+            assert_eq!(translate(&store, stats.root_phys, va), None, "va {va:#x}");
+        }
+        // Supervisor kernel-half and USER user-half still map.
+        map_page_4k(
+            &mut store,
+            stats.root_phys,
+            kernel_stack_base_va(),
+            0x20_0000,
+            flags::PRESENT | flags::WRITABLE | flags::NO_EXECUTE,
+        )
+        .unwrap();
+        map_page_4k(
+            &mut store,
+            stats.root_phys,
+            0x40_0000,
+            0x21_0000,
+            flags::PRESENT | flags::USER | flags::NO_EXECUTE,
+        )
+        .unwrap();
+        assert!(user_accessible(
+            &store,
+            stats.root_phys,
+            0x40_0000,
+            false,
+            false
+        ));
     }
 }

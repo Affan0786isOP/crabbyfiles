@@ -84,12 +84,27 @@ impl FocusSchedule {
         if self.name.trim().is_empty() {
             return Err("schedule needs a name".into());
         }
+        // Padded names are look-alike duplicates of the trimmed
+        // name in every by-name operation; new() trims, so a
+        // padded name here was hand-built to shadow one.
+        if self.name.trim() != self.name {
+            return Err("schedule name has leading/trailing whitespace".into());
+        }
         if self.name.chars().any(|c| {
             c.is_control()
                 || matches!(
                     c,
-                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}' | '\u{00ad}' | '\u{2060}'..='\u{2064}'
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{feff}'
+                        | '\u{fff9}'..='\u{fffb}'
+                        | '\u{e0001}'
+                        | '\u{e0020}'..='\u{e007f}'
                 )
         }) {
             return Err("schedule name contains control/format characters".into());
@@ -669,5 +684,28 @@ mod tests {
             weekday_minute_from_unix(0, 840)
         );
         assert_eq!(weekday_minute_from_unix(i64::MAX, i32::MIN).0 <= 6, true);
+    }
+
+    #[test]
+    fn proof25_schedule_name_invisible_and_padded_rejected() {
+        for name in [
+            "Work\u{200b}",
+            "Work\u{2066}",
+            "Work\u{00ad}",
+            "Work\u{e0062}",
+        ] {
+            assert!(
+                FocusSchedule::new(name, FocusMode::Focus, DAYS_WEEKDAYS, 540, 1020).is_err(),
+                "{name:?}"
+            );
+        }
+        // Hand-built (public fields) padded names must not enter
+        // a set as a look-alike duplicate of the trimmed name.
+        let mut padded = FocusSchedule::work_focus();
+        padded.name = " Work".into();
+        assert!(padded.validate().is_err());
+        let mut set = ScheduleSet::new();
+        set.add(FocusSchedule::work_focus()).unwrap();
+        assert!(set.add(padded).is_err());
     }
 }

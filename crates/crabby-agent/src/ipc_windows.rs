@@ -457,8 +457,9 @@ fn read_line_bounded(handle: Handle, timeout_ms: u32) -> io::Result<String> {
         if n == 0 {
             break;
         }
+        let found_newline = chunk[..n].contains(&b'\n');
         buf.extend_from_slice(&chunk[..n]);
-        if buf.contains(&b'\n') || buf.len() >= cap {
+        if found_newline || buf.len() >= cap {
             break;
         }
     }

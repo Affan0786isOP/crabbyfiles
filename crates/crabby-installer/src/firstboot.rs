@@ -491,16 +491,14 @@ pub fn config_home_from_env() -> Result<PathBuf, String> {
 
 fn config_home_from(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(xdg) = xdg {
-        if xdg.is_absolute() && !xdg.as_os_str().is_empty() {
+        if xdg.has_root() && !xdg.as_os_str().is_empty() {
             return Ok(xdg);
         }
         // Empty/relative XDG_CONFIG_HOME is ignored (XDG spec,
         // same as the hook), falling back to HOME below.
     }
     match home {
-        Some(home) if home.is_absolute() && !home.as_os_str().is_empty() => {
-            Ok(home.join(".config"))
-        }
+        Some(home) if home.has_root() && !home.as_os_str().is_empty() => Ok(home.join(".config")),
         _ => Err("neither XDG_CONFIG_HOME nor HOME is set; cannot locate settings".into()),
     }
 }

@@ -65,7 +65,7 @@ pub fn plan_virtio_serial(req: &VirtioSerialRequest) -> Result<VirtioSerialPlan,
     };
     let s = s.as_str();
 
-    if !path.is_absolute() {
+    if !path.has_root() {
         errors.push(format!("guest-agent socket path {s} must be absolute"));
     }
     // The path rides in a QEMU option fragment and in a printed

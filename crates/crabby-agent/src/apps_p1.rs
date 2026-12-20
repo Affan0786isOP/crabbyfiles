@@ -8607,7 +8607,7 @@ impl SemanticApp for CalendarApp {
                     &[
                         ("calendar_id", "string", true),
                         ("address", "string", true),
-                        ("role", "string", false),
+                        ("share_role", "string", false),
                     ],
                 ),
                 destructive(
@@ -8615,7 +8615,7 @@ impl SemanticApp for CalendarApp {
                     &[
                         ("calendar_id", "string", true),
                         ("address", "string", true),
-                        ("role", "string", false),
+                        ("share_role", "string", false),
                         ("act_on_behalf", "boolean", false),
                     ],
                 ),
@@ -8638,7 +8638,7 @@ impl SemanticApp for CalendarApp {
                     &[
                         ("calendar_id", "string", false),
                         ("address", "string", true),
-                        ("role", "string", false),
+                        ("share_role", "string", false),
                     ],
                 ),
                 verb(
@@ -10056,10 +10056,7 @@ impl SemanticApp for CalendarApp {
                         .api
                         .plan_series_split(&event_id, split_at, &new_id, &edit, now)
                         .map_err(classify)?;
-                    let mut fields = match plan_json(&plan) {
-                        Json::Obj(fields) => fields,
-                        _ => Default::default(),
-                    };
+                    let mut fields = plan_json(&plan).into_obj().unwrap_or_default();
                     fields.insert(
                         "note".to_string(),
                         Json::s(
@@ -10072,10 +10069,7 @@ impl SemanticApp for CalendarApp {
                         .api
                         .split_series(&event_id, split_at, &new_id, edit, confirmed, now)
                         .map_err(classify)?;
-                    let mut fields = match plan_json(&split.plan) {
-                        Json::Obj(fields) => fields,
-                        _ => Default::default(),
-                    };
+                    let mut fields = plan_json(&split.plan).into_obj().unwrap_or_default();
                     fields.insert("new_series_uid".to_string(), Json::s(&split.new_series_uid));
                     ok_mutated(
                         Json::Obj(fields),
@@ -11162,7 +11156,7 @@ impl SemanticApp for CalendarApp {
                     .sharing_plan(
                         arg_str(args, "calendar_id")?,
                         arg_str(args, "address")?,
-                        opt_str(args, "role")?.unwrap_or_default(),
+                        opt_str(args, "share_role")?.unwrap_or_default(),
                         now,
                     )
                     .map_err(classify)?;
@@ -11179,7 +11173,7 @@ impl SemanticApp for CalendarApp {
                     .sharing_apply(
                         arg_str(args, "calendar_id")?,
                         arg_str(args, "address")?,
-                        opt_str(args, "role")?.unwrap_or_default(),
+                        opt_str(args, "share_role")?.unwrap_or_default(),
                         opt_bool(args, "act_on_behalf", false)?,
                         confirmed,
                         now,
@@ -11251,7 +11245,7 @@ impl SemanticApp for CalendarApp {
                     .invitee_create(
                         opt_str(args, "calendar_id")?.unwrap_or_default(),
                         arg_str(args, "address")?,
-                        opt_str(args, "role")?.unwrap_or("viewer"),
+                        opt_str(args, "share_role")?.unwrap_or("viewer"),
                         confirmed,
                         now,
                     )

@@ -363,7 +363,11 @@ pub fn embedded_from_bytes(head: &[u8]) -> Option<Lyrics> {
         let info = crate::ogg::probe_ogg_head(head)?;
         for key in ["LYRICS", "UNSYNCEDLYRICS", "UNSYNCED LYRICS"] {
             if let Some(text) = info.tag(key) {
-                let lyrics = parse_lrc(text);
+                // Same embedded cap as the MP4/FLAC/USLT
+                // paths; Ogg was the one uncapped route.
+                let (text, capped) = cap_chars_capped(text, MAX_EMBEDDED_LYRICS_CHARS);
+                let mut lyrics = parse_lrc(&text);
+                lyrics.truncated |= capped;
                 if !lyrics.lines.is_empty() {
                     return Some(lyrics);
                 }
@@ -438,7 +442,7 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
         return None;
     }
     let version = head[3];
-    if version < 3 {
+    if !(3..=4).contains(&version) {
         // ID3v2.2 frames use 6-byte headers and 3-char ids
         // (ULT/SLT); parsing them with the v2.3+ layout
         // invents frames from payload bytes. Not extracted
@@ -471,9 +475,16 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
         if id == b"SYLT" && body.len() > 6 {
             // encoding, language(3), timestamp format,
             // content type, description, then
-            // (text, u32 timestamp) entries.
+            // (text, u32 timestamp) entries. An unknown
+            // encoding or timestamp format is not SYLT we
+            // can read: returning its text unsynced shadowed
+            // a real USLT sheet with a guess.
             let encoding = body[0];
             let timestamp_format = body[4];
+            if encoding > 3 || !matches!(timestamp_format, 1 | 2) {
+                at += 10 + size;
+                continue;
+            }
             if let Some(mut pos) = id3_skip_description(encoding, body, 6) {
                 let mut lines = Vec::new();
                 let mut truncated = false;
@@ -858,5 +869,65 @@ mod proof19_tests {
         assert_eq!(lyrics.active_index(25.0), Some(3));
         assert_eq!(lyrics.active_index(f64::NAN), None);
         assert_eq!(lyrics.active_index(5.0), None);
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    fn id3(frames: &[(&[u8; 4], &[u8])], version: u8) -> Vec<u8> {
+        let mut tag = Vec::new();
+        for (id, body) in frames {
+            tag.extend_from_slice(*id);
+            tag.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            tag.extend_from_slice(&[0, 0]);
+            tag.extend_from_slice(body);
+        }
+        let mut out = vec![b'I', b'D', b'3', version, 0, 0];
+        let size = tag.len();
+        out.extend_from_slice(&[
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]);
+        out.extend_from_slice(&tag);
+        out
+    }
+    fn uslt() -> Vec<u8> {
+        let mut v = vec![3u8];
+        v.extend_from_slice(b"eng\0[00:01.00]uslt line");
+        v
+    }
+    fn sylt(encoding: u8, format: u8) -> Vec<u8> {
+        let mut v = vec![encoding];
+        v.extend_from_slice(b"eng");
+        v.push(format);
+        v.push(1);
+        v.push(0);
+        v.extend_from_slice(b"sylt line\0");
+        v.extend_from_slice(&1500u32.to_be_bytes());
+        v
+    }
+    #[test]
+    fn proof21_invalid_sylt_does_not_shadow_uslt_or_fabricate() {
+        // Timestamp format 9 / encoding 9 are not SYLT we can
+        // read; returning its text unsynced shadowed the real
+        // USLT sheet and presented a guess as the lyrics.
+        for (enc, fmt) in [(3u8, 9u8), (9, 2), (3, 0)] {
+            let head = id3(&[(b"USLT", &uslt()), (b"SYLT", &sylt(enc, fmt))], 3);
+            let lyrics = embedded_from_bytes(&head).expect("USLT fallback");
+            assert_eq!(lyrics.lines[0].text, "uslt line", "enc {enc} fmt {fmt}");
+            assert_eq!(lyrics.lines[0].at_secs, Some(1.0));
+        }
+        // Unknown ID3 major version is not v2.4 by default.
+        let head = id3(&[(b"USLT", &uslt())], 5);
+        assert!(embedded_from_bytes(&head).is_none());
+        // Valid SYLT (format 1 = MPEG frames, unsynced order)
+        // still extracts.
+        let head = id3(&[(b"SYLT", &sylt(3, 1))], 3);
+        let lyrics = embedded_from_bytes(&head).expect("format-1 SYLT");
+        assert_eq!(lyrics.lines[0].text, "sylt line");
+        assert_eq!(lyrics.lines[0].at_secs, None);
     }
 }

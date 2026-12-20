@@ -297,34 +297,57 @@ impl Rule {
             (RuleValue::Text(t), _) => format!("\"{t}\""),
             (RuleValue::Number(n), RuleField::DurationSecs) => format_duration(Some(*n)),
             (RuleValue::Number(n), RuleField::Rating) if n.is_finite() => {
-                format!("{} stars", n.clamp(0.0, 5.0) as u32)
+                // Preserve fractions: 4.5 stars described as
+                // "4 stars" understates the rule it names.
+                format!("{} stars", fmt_rule_number(n.clamp(0.0, 5.0)))
             }
-            (RuleValue::Number(n), _) => {
-                if !n.is_finite() {
-                    format!("{n}")
-                } else if n.fract() == 0.0 && n.abs() < 9.0e15 {
-                    format!("{}", *n as i64)
-                } else {
-                    format!("{n:.1}")
-                }
-            }
+            (RuleValue::Number(n), _) => fmt_rule_number(*n),
             (RuleValue::Range(lo, hi), RuleField::DurationSecs) => format!(
                 "{} and {}",
                 format_duration(Some(*lo)),
                 format_duration(Some(*hi))
             ),
             (RuleValue::Range(lo, hi), _) => {
-                let fmt = |n: &f64| {
-                    if n.is_finite() && n.abs() < 9.0e15 {
-                        format!("{}", *n as i64)
-                    } else {
-                        format!("{n}")
-                    }
-                };
-                format!("{} and {}", fmt(lo), fmt(hi))
+                format!("{} and {}", fmt_rule_number(*lo), fmt_rule_number(*hi))
             }
         };
         format!("{} {} {}", self.field.label(), self.op.label(), value)
+    }
+}
+
+/// Exact rule-number rendering: integers without a decimal
+/// point, fractions whole (never truncated/rounded away).
+fn fmt_rule_number(n: f64) -> String {
+    if n.is_finite() && n.fract() == 0.0 && n.abs() < 9.0e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+/// Field/op/value-kind shape a rule must have to mean
+/// anything: text fields take text ops + a text value,
+/// numeric fields take numeric ops, `Between` a range.
+/// A mismatched rule matches nothing silently, so both
+/// persistence directions refuse/drop it (counted on write).
+fn rule_shape_ok(field: RuleField, op: RuleOp, value: &RuleValue) -> bool {
+    if field.is_text() {
+        matches!(
+            op,
+            RuleOp::Contains | RuleOp::DoesNotContain | RuleOp::Is | RuleOp::IsNot
+        ) && matches!(value, RuleValue::Text(t) if !t.trim().is_empty())
+    } else if op == RuleOp::Between {
+        matches!(value, RuleValue::Range(_, _))
+    } else {
+        matches!(
+            op,
+            RuleOp::Is
+                | RuleOp::IsNot
+                | RuleOp::GreaterThan
+                | RuleOp::LessThan
+                | RuleOp::AtLeast
+                | RuleOp::AtMost
+        ) && matches!(value, RuleValue::Number(_))
     }
 }
 
@@ -594,6 +617,14 @@ impl SmartPlaylist {
         };
         let mut report = SmartTextReport::default();
         let (name, name_altered) = one_line(&self.name);
+        // An empty/blank name has no line form that reloads
+        // as itself (the parser trims lines); write the
+        // default name and count the alteration.
+        let (name, name_altered) = if name.trim().is_empty() {
+            ("Smart Playlist".to_string(), true)
+        } else {
+            (name, name_altered)
+        };
         report.texts_altered += usize::from(name_altered);
         let mut out = format!(
             "crabby-smart 1\nname {}\nmode {}\nsort {:?} {}\n",
@@ -610,6 +641,13 @@ impl SmartPlaylist {
         }
         report.rules_dropped = self.rules.len().saturating_sub(MAX_SMART_RULES);
         for rule in self.rules.iter().take(MAX_SMART_RULES) {
+            // Mismatched/empty-text rules match nothing and
+            // `from_text` now refuses them: drop whole and
+            // count, so the output still always reloads.
+            if !rule_shape_ok(rule.field, rule.op, &rule.value) {
+                report.rules_dropped += 1;
+                continue;
+            }
             let mut text_altered = false;
             let line = match &rule.value {
                 RuleValue::Text(t) => {
@@ -666,9 +704,21 @@ impl SmartPlaylist {
         };
         for line in lines {
             let line = line.trim();
+            // A bare known keyword is a malformed known line,
+            // not a future extension: ignoring a bare `limit`
+            // silently turned it into "unlimited".
+            if matches!(line, "name" | "mode" | "limit" | "sort" | "rule") {
+                return None;
+            }
             if let Some(rest) = line.strip_prefix("name ") {
                 scalar("name")?;
-                playlist.name = rest.chars().take(MAX_SMART_TEXT_CHARS).collect();
+                // Over-cap name fails closed like other
+                // malformed known lines; truncating it (or a
+                // rule needle) silently changes the meaning.
+                if rest.chars().count() > MAX_SMART_TEXT_CHARS {
+                    return None;
+                }
+                playlist.name = rest.to_string();
             } else if let Some(rest) = line.strip_prefix("mode ") {
                 scalar("mode")?;
                 // Known lines with malformed values fail
@@ -754,8 +804,8 @@ fn parse_rule(rest: &str) -> Option<Rule> {
     let value = parts.next().unwrap_or("");
     let finite = |v: &str| v.parse::<f64>().ok().filter(|n| n.is_finite());
     let value = match kind {
-        "text" if !value.is_empty() => {
-            RuleValue::Text(value.chars().take(MAX_SMART_TEXT_CHARS).collect())
+        "text" if !value.trim().is_empty() && value.chars().count() <= MAX_SMART_TEXT_CHARS => {
+            RuleValue::Text(value.to_string())
         }
         "num" => RuleValue::Number(finite(value)?),
         "range" => {
@@ -770,6 +820,9 @@ fn parse_rule(rest: &str) -> Option<Rule> {
         }
         _ => return None,
     };
+    if !rule_shape_ok(field, op, &value) {
+        return None;
+    }
     Some(Rule { field, op, value })
 }
 
@@ -1220,5 +1273,67 @@ mod proof19_tests {
             !nan_range.matches(track, &forged, 1_800_000_000),
             "NaN range fabricated an exact match"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    #[test]
+    fn proof21_from_text_fails_closed_not_silent_truncate_or_mismatch() {
+        // Over-cap name/text was silently truncated: a truncated
+        // Contains needle matches MORE tracks than the file states.
+        let long = "x".repeat(MAX_SMART_TEXT_CHARS + 1);
+        assert!(SmartPlaylist::from_text(&format!("crabby-smart 1\nname {long}\n")).is_none());
+        assert!(SmartPlaylist::from_text(&format!(
+            "crabby-smart 1\nrule Title Contains text {long}\n"
+        ))
+        .is_none());
+        // Bare known keywords were ignored as "unknown lines":
+        // a bare limit silently became unlimited.
+        for bad in [
+            "crabby-smart 1\nlimit\n",
+            "crabby-smart 1\nmode\n",
+            "crabby-smart 1\nsort\n",
+            "crabby-smart 1\nrule\n",
+            // Field/op/value-kind mismatches match nothing
+            // silently instead of failing the parse.
+            "crabby-smart 1\nrule Title Contains num 3\n",
+            "crabby-smart 1\nrule Year GreaterThan text jazz\n",
+            "crabby-smart 1\nrule Year Between num 3\n",
+            "crabby-smart 1\nrule Title GreaterThan text jazz\n",
+            "crabby-smart 1\nrule Year Contains num 3\n",
+        ] {
+            assert!(SmartPlaylist::from_text(bad).is_none(), "accepted {bad:?}");
+        }
+    }
+    #[test]
+    fn proof21_to_text_empty_and_blank_always_reloads_counted() {
+        // Doc contract: output always reloads, no silent loss.
+        // Empty/blank name and empty/blank text rules broke it.
+        for playlist in [
+            SmartPlaylist::new(""),
+            SmartPlaylist::new("   "),
+            SmartPlaylist::new("x").with_rule(Rule::text(RuleField::Title, RuleOp::Contains, "")),
+            SmartPlaylist::new("x").with_rule(Rule::text(
+                RuleField::Title,
+                RuleOp::Contains,
+                "   ",
+            )),
+        ] {
+            let (text, report) = playlist.to_text_with_report();
+            assert!(
+                SmartPlaylist::from_text(&text).is_some(),
+                "own output does not reload: {text:?}"
+            );
+            assert!(report.total() > 0, "loss not counted for {playlist:?}");
+        }
+    }
+    #[test]
+    fn proof21_describe_does_not_truncate_fractions() {
+        let d = Rule::between(RuleField::Year, 1950.5, 1969.5).describe();
+        assert!(d.contains("1950.5") && d.contains("1969.5"), "{d}");
+        let d = Rule::number(RuleField::Rating, RuleOp::AtLeast, 4.5).describe();
+        assert!(d.contains("4.5"), "{d}");
     }
 }

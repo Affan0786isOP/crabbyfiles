@@ -138,6 +138,16 @@ impl AuditEntry {
                 self.algorithm.key()
             ));
         }
+        if let Some(expected) = self.algorithm.expected_bits() {
+            if self.key_bits != expected {
+                return Err(format!(
+                    "encryption audit job {:?} claims {} with {} key bits (expected {expected}); refusing inconsistent facts",
+                    self.job,
+                    self.algorithm.key(),
+                    self.key_bits
+                ));
+            }
+        }
         if self.coverage_pct > 100 {
             return Err(format!(
                 "encryption audit job {:?} coverage {}% over 100; refusing, not clamping",
@@ -250,6 +260,11 @@ impl AuditEntry {
         if today_day > 0 {
             if self.last_verified_day == 0 {
                 out.push(format!("warn: {} encryption was never verified", self.job));
+            } else if self.last_verified_day > today_day {
+                out.push(format!(
+                    "critical: {} last verified day {} is in the future (today {today_day}); evidence is not trusted",
+                    self.job, self.last_verified_day
+                ));
             } else if today_day.saturating_sub(self.last_verified_day) > VERIFY_STALE_DAYS {
                 out.push(format!(
                     "warn: {} last verified {}d ago (over {VERIFY_STALE_DAYS}d)",
@@ -350,6 +365,13 @@ impl EncryptionAuditBook {
 
     /// Remediation plan naming exact jobs. Plan only.
     pub fn remediation_plan(&self, today_day: u64) -> Vec<String> {
+        if self.entries.is_empty() {
+            return vec![
+                "Remediation plan: no encryption posture recorded; nothing is proven strong."
+                    .into(),
+                "Plan only: nothing was re-encrypted or rotated.".into(),
+            ];
+        }
         let findings = self.all_findings(today_day);
         if findings.is_empty() {
             return vec![
@@ -677,5 +699,25 @@ mod tests {
             assert!(save_encryption_audit(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_empty_book_and_future_verification_are_not_strong() {
+        let empty = EncryptionAuditBook::default();
+        let plan = empty.remediation_plan(21_000).join("\n");
+        assert!(!plan.contains("no findings"), "{plan}");
+        let book = EncryptionAuditBook::parse_spec("a|aes-256|256|10|100|99999|yes").unwrap();
+        let f = book.all_findings(21_000).join("\n");
+        assert!(f.contains("future"), "{f}");
+    }
+    #[test]
+    fn proof23_key_bits_must_match_algorithm() {
+        assert!(AuditEntry::parse_spec("a|aes-256|1|10|100|21000|yes").is_err());
+        assert!(AuditEntry::parse_spec("a|aes-128|256|10|100|21000|yes").is_err());
+        assert!(AuditEntry::parse_spec("a|des|256|10|100|21000|yes").is_err());
     }
 }

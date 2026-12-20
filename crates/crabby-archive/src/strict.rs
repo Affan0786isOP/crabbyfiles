@@ -17,13 +17,15 @@
 //! problem was found in the structure actually examined" —
 //! never "safe", "ready", or "verified". Entry *contents* are
 //! not decoded here (CRC/integrity is `test_integrity`'s job),
-//! 7z/RAR internals are signature-checked only, and every walk
-//! that hits its cap says so via `scan_capped` instead of
-//! silently reporting a prefix as the whole.
+//! every format the app can list is walked through that same
+//! listing builder as well as its structural walk (a bare
+//! signature prefix is a refusal, never a clean audit), and
+//! every walk that hits its cap says so via `scan_capped`
+//! instead of silently reporting a prefix as the whole.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::analysis::{destination_key, unsafe_entry_name, windows_hostile_name};
+use crate::analysis::{destination_fold, destination_key, unsafe_entry_name, windows_hostile_name};
 use crate::{classify_link_target, ratio_budget_refuses, ArchiveDoc, CreateItem, EntryView};
 
 /// Cap on entries/headers examined by any audit walk. Matches
@@ -87,7 +89,14 @@ impl Findings {
             self.truncated = true;
             return;
         }
-        self.list.push(Finding::new(severity, code, message));
+        // Messages embed archive-controlled names: one
+        // finding is one bounded line, however long the name
+        // (256 findings x 100k-char names was a flood).
+        self.list.push(Finding::new(
+            severity,
+            code,
+            crate::sanitize_metadata_line(&message),
+        ));
     }
     fn refusal(&mut self, code: &'static str, message: String) {
         self.push(Severity::Refusal, code, message);
@@ -170,15 +179,11 @@ pub fn classify_entry_name(name: &str) -> NameClass {
 /// backslashes unified. Two names with the same fold are one
 /// file on Windows (and collide on default macOS volumes).
 pub fn windows_fold(name: &str) -> String {
-    name.trim_end_matches(['/', '\\'])
-        .split(['/', '\\'])
-        .map(|c| c.trim_end_matches(['.', ' ']).to_lowercase())
-        // Empty and dot-only components vanish in Windows
-        // path normalization; dropping them also makes the
-        // fold idempotent.
-        .filter(|c| !c.is_empty())
-        .collect::<Vec<_>>()
-        .join("/")
+    // One shared fold with health/preflight/extraction
+    // (analysis::destination_fold): case, trailing
+    // dots/spaces, spelling noise, and Latin NFC/NFD
+    // normalization all fold together.
+    destination_fold(name)
 }
 
 /// Whether two entry names denote the same destination on a
@@ -231,6 +236,9 @@ pub struct DeclaredTotals {
     pub extreme_ratio: usize,
     /// Largest declared file size, if any file exists.
     pub largest: Option<u64>,
+    /// Directory entries declaring data bytes (dropped by
+    /// every extraction/conversion surface).
+    pub dirs_with_data: usize,
 }
 
 pub fn declared_totals(entries: &[EntryView]) -> DeclaredTotals {
@@ -243,6 +251,9 @@ pub fn declared_totals(entries: &[EntryView]) -> DeclaredTotals {
     for e in entries {
         if e.is_dir {
             t.directories += 1;
+            if e.size > 0 {
+                t.dirs_with_data += 1;
+            }
             continue;
         }
         t.files += 1;
@@ -386,6 +397,34 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
                 format!("entry {:?} is password-protected", e.name),
             );
         }
+        if matches!(e.encryption, crate::Encryption::Unknown(_)) {
+            f.warning(
+                "dest.unknown-encryption",
+                format!(
+                    "entry {:?} encryption state unknown; refusing to guess it is plain",
+                    e.name
+                ),
+            );
+        }
+        if e.is_dir && e.size > 0 {
+            f.refusal(
+                "dest.dir-with-data",
+                format!(
+                    "directory entry {:?} carries {} data byte(s) extraction/conversion would drop",
+                    e.name, e.size
+                ),
+            );
+        }
+    }
+    if entries.len() > MAX_AUDIT_ENTRIES {
+        f.refusal(
+            "dest.aggregate-entries",
+            format!(
+                "{} entries, over the {} entry budget",
+                entries.len(),
+                MAX_AUDIT_ENTRIES
+            ),
+        );
     }
     let totals = declared_totals(entries);
     if totals.total_unpacked.is_none() {
@@ -393,6 +432,28 @@ pub fn audit_destinations(entries: &[EntryView]) -> DestinationAudit {
             "dest.size-overflow",
             "declared unpacked sizes overflow u64: the listing is forged".into(),
         );
+    }
+    if let Some(total) = totals.total_unpacked {
+        let limits = crate::extraction_limits();
+        if total > limits.max_total_bytes {
+            f.refusal(
+                "dest.aggregate-total",
+                format!(
+                    "declared unpacked total {total} bytes, over the {} extraction budget",
+                    limits.max_total_bytes
+                ),
+            );
+        } else if totals.packed_unknown == 0
+            && totals
+                .total_packed_known
+                .is_some_and(|packed| ratio_budget_refuses(total, Some(packed)))
+        {
+            f.refusal(
+                "dest.aggregate-ratio",
+                "aggregate expansion over known packed sizes refuses the decompression-bomb ratio budget"
+                    .into(),
+            );
+        }
     }
     if totals.extreme_ratio > 0 {
         f.refusal(
@@ -508,14 +569,17 @@ pub fn audit_create_items(items: &[CreateItem]) -> CreateAudit {
 // ------------------------------------------------------------ helpers
 
 fn u16le(d: &[u8], o: usize) -> Option<u16> {
-    d.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+    // Checked: offsets are attacker-declared and may sit
+    // near usize::MAX, where `o + 2` overflowed (panic).
+    d.get(o..o.checked_add(2)?)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
 }
 fn u32le(d: &[u8], o: usize) -> Option<u32> {
-    d.get(o..o + 4)
+    d.get(o..o.checked_add(4)?)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 fn u64le(d: &[u8], o: usize) -> Option<u64> {
-    d.get(o..o + 8)
+    d.get(o..o.checked_add(8)?)
         .map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
@@ -627,6 +691,13 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
     let cd_start = pos;
     let mut names: Vec<String> = Vec::new();
     let mut seen_names: HashMap<String, usize> = HashMap::new();
+    // Aggregate declared totals and local data extents: many
+    // allowance-sized entries can still bust the total budget,
+    // and two entries aliasing one local data extent is the
+    // ZIP spelling of the cabinet overlap shape.
+    let mut aggregate_unpacked: Option<u64> = Some(0);
+    let mut aggregate_packed: Option<u64> = Some(0);
+    let mut extents: Vec<(u64, u64, String)> = Vec::new();
     while (audit.entries_walked as u64) < probe.entries_total {
         if audit.entries_walked >= MAX_AUDIT_ENTRIES {
             audit.scan_capped = true;
@@ -636,7 +707,7 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
             );
             break;
         }
-        if data.get(pos..pos + 4) != Some(b"PK\x01\x02".as_slice()) {
+        if pos.checked_add(4).and_then(|end| data.get(pos..end)) != Some(b"PK\x01\x02".as_slice()) {
             f.refusal(
                 "zip.cd-truncated",
                 format!(
@@ -699,6 +770,8 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
         let uncomp64 = z64[0].unwrap_or(uncomp as u64);
         let comp64 = z64[1].unwrap_or(comp as u64);
         let local64 = z64[2].unwrap_or(local_off as u64);
+        aggregate_unpacked = aggregate_unpacked.and_then(|acc| acc.checked_add(uncomp64));
+        aggregate_packed = aggregate_packed.and_then(|acc| acc.checked_add(comp64));
         if (uncomp == 0xffff_ffff && z64[0].is_none())
             || (comp == 0xffff_ffff && z64[1].is_none())
             || (local_off == 0xffff_ffff && z64[2].is_none())
@@ -760,7 +833,38 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
         // signature, name agreement, and data extent staying
         // clear of the central directory.
         match usize::try_from(local64) {
-            Ok(local) if data.get(local..local + 4) == Some(b"PK\x03\x04".as_slice()) => {
+            Ok(local)
+                if local.checked_add(4).and_then(|end| data.get(local..end))
+                    == Some(b"PK\x03\x04".as_slice()) =>
+            {
+                // Flags/method/sizes must agree with the
+                // directory (sizes only when neither side is
+                // saturated and no data descriptor defers
+                // them): a reader following the local header
+                // and a checker following the directory must
+                // not see different entries.
+                let local_flags = u16le(data, local + 6).unwrap_or(0);
+                let local_method = u16le(data, local + 8).unwrap_or(0);
+                if local_flags != flags || local_method != method {
+                    f.refusal(
+                        "zip.local-header-mismatch",
+                        format!(
+                            "entry {name:?}: local header flags/method ({local_flags:#x}/{local_method}) disagree with the directory ({flags:#x}/{method})"
+                        ),
+                    );
+                }
+                if flags & 0x0008 == 0 && comp != 0xffff_ffff && uncomp != 0xffff_ffff {
+                    let local_comp = u32le(data, local + 18).unwrap_or(0);
+                    let local_uncomp = u32le(data, local + 22).unwrap_or(0);
+                    if local_comp != comp || local_uncomp != uncomp {
+                        f.refusal(
+                            "zip.local-header-mismatch",
+                            format!(
+                                "entry {name:?}: local header sizes ({local_comp}/{local_uncomp}) disagree with the directory ({comp}/{uncomp})"
+                            ),
+                        );
+                    }
+                }
                 let local_nl = u16le(data, local + 26).unwrap_or(0) as usize;
                 let local_el = u16le(data, local + 28).unwrap_or(0) as usize;
                 let local_name = data
@@ -792,6 +896,13 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
                         format!("entry {name:?} data extent runs past end of file"),
                     );
                 }
+                let data_start = (local as u64)
+                    .saturating_add(30)
+                    .saturating_add(local_nl as u64)
+                    .saturating_add(local_el as u64);
+                if comp64 > 0 {
+                    extents.push((data_start, data_end, name.clone()));
+                }
             }
             _ => {
                 if !probe.multi_disk {
@@ -803,7 +914,58 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
             }
         }
         audit.entries_walked += 1;
-        pos += 46 + nl as usize + el as usize + cl as usize;
+        match pos.checked_add(46 + nl as usize + el as usize + cl as usize) {
+            Some(next) => pos = next,
+            None => {
+                f.refusal(
+                    "zip.cd-truncated",
+                    "central directory offset overflow".into(),
+                );
+                break;
+            }
+        }
+    }
+    // Overlapping local data extents (aliased bytes).
+    extents.sort_by_key(|&(start, _, _)| start);
+    let mut furthest: Option<(u64, &str)> = None;
+    for (start, end, name) in &extents {
+        if let Some((prev_end, prev_name)) = furthest {
+            if *start < prev_end {
+                f.refusal(
+                    "zip.data-overlap",
+                    format!(
+                        "entries {prev_name:?} and {name:?} overlap in local data (aliased bytes)"
+                    ),
+                );
+            }
+        }
+        if furthest.is_none_or(|(prev_end, _)| *end > prev_end) {
+            furthest = Some((*end, name.as_str()));
+        }
+    }
+    // Aggregate declared totals against the shared budget.
+    match (aggregate_unpacked, aggregate_packed) {
+        (Some(total), Some(packed)) => {
+            let limits = crate::extraction_limits();
+            if total > limits.max_total_bytes {
+                f.refusal(
+                    "zip.aggregate-total",
+                    format!(
+                        "declared unpacked total {total} bytes, over the {} extraction budget",
+                        limits.max_total_bytes
+                    ),
+                );
+            } else if ratio_budget_refuses(total, Some(packed)) {
+                f.refusal(
+                    "zip.aggregate-ratio",
+                    "aggregate expansion refuses the decompression-bomb ratio budget".into(),
+                );
+            }
+        }
+        _ => f.refusal(
+            "zip.aggregate-overflow",
+            "declared sizes overflow u64 in aggregate: the directory is forged".into(),
+        ),
     }
     if !audit.scan_capped
         && audit.entries_walked as u64 == probe.entries_total
@@ -892,6 +1054,11 @@ pub fn parse_pax_records(data: &[u8]) -> Result<BTreeMap<String, String>, String
         if value.contains(&0) {
             return Err(format!("pax record at {pos} value contains NUL"));
         }
+        // Duplicate keys are a checker/extractor split: one
+        // reader takes the first path=, another the last.
+        if out.contains_key(key) {
+            return Err(format!("pax record at {pos} duplicates key {key:?}"));
+        }
         out.insert(key.to_string(), String::from_utf8_lossy(value).into_owned());
         pos += len;
     }
@@ -948,6 +1115,8 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
     let mut pos = 0usize;
     let mut pending_name: Option<String> = None;
     let mut pending_link: Option<String> = None;
+    let mut pending_pax_size: Option<u64> = None;
+    let mut aggregate: Option<u64> = Some(0);
     let mut seen: HashMap<String, usize> = HashMap::new();
     loop {
         if audit.headers_walked >= MAX_AUDIT_ENTRIES {
@@ -1051,11 +1220,12 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
                             pending_link = Some(link.clone());
                         }
                         if let Some(sz) = records.get("size") {
-                            if sz.parse::<u64>().is_err() {
-                                f.refusal(
+                            match sz.parse::<u64>() {
+                                Ok(parsed) => pending_pax_size = Some(parsed),
+                                Err(_) => f.refusal(
                                     "tar.pax-bad-size",
                                     format!("pax size override {sz:?} is not a number"),
-                                );
+                                ),
                             }
                         }
                     }
@@ -1065,6 +1235,27 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
             b'L' => pending_name = Some(tar_cstr(body)),
             b'K' => pending_link = Some(tar_cstr(body)),
             _ => {
+                if let Some(pax_size) = pending_pax_size.take() {
+                    if pax_size != size {
+                        f.warning(
+                            "tar.pax-size-mismatch",
+                            format!(
+                                "pax size override {pax_size} disagrees with header size {size}; readers split on which extent they walk"
+                            ),
+                        );
+                    }
+                }
+                if typeflag == b'5' && size > 0 {
+                    f.warning(
+                        "tar.dir-with-data",
+                        format!(
+                            "directory entry {header_name:?} carries {size} data byte(s) extraction would drop"
+                        ),
+                    );
+                }
+                if !matches!(typeflag, b'5') {
+                    aggregate = aggregate.and_then(|acc| acc.checked_add(size));
+                }
                 let name = pending_name.take().unwrap_or(header_name);
                 let link = pending_link.take().or_else(|| {
                     let raw = tar_cstr(&block[157..257]);
@@ -1130,6 +1321,20 @@ pub fn audit_tar(data: &[u8]) -> TarAudit {
             }
         }
         pos = next as usize;
+    }
+    match aggregate {
+        Some(total) if total > crate::extraction_limits().max_total_bytes => f.refusal(
+            "tar.aggregate-total",
+            format!(
+                "declared unpacked total {total} bytes, over the {} extraction budget",
+                crate::extraction_limits().max_total_bytes
+            ),
+        ),
+        None => f.refusal(
+            "tar.aggregate-overflow",
+            "declared sizes overflow u64 in aggregate: the headers are forged".into(),
+        ),
+        _ => {}
     }
     audit.findings = f.list;
     audit.findings_truncated = f.truncated;
@@ -1322,6 +1527,7 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
     }
     let mut pos = 8usize;
     let mut long_names: Vec<u8> = Vec::new();
+    let mut aggregate: Option<u64> = Some(0);
     let mut seen: HashMap<String, usize> = HashMap::new();
     while pos < data.len() {
         if audit.members_walked >= MAX_AUDIT_ENTRIES {
@@ -1365,6 +1571,7 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
             break;
         };
         audit.members_walked += 1;
+        aggregate = aggregate.and_then(|acc| acc.checked_add(size));
         // Resolve the member name across the three spellings.
         let mut name = raw_name.clone();
         if raw_name == "//" {
@@ -1426,6 +1633,20 @@ pub fn audit_ar(data: &[u8]) -> ArAudit {
         // Members are 2-byte aligned, padded with '\n'.
         pos = body_at + size as usize + (size as usize % 2);
     }
+    match aggregate {
+        Some(total) if total > crate::extraction_limits().max_total_bytes => f.refusal(
+            "ar.aggregate-total",
+            format!(
+                "declared member total {total} bytes, over the {} extraction budget",
+                crate::extraction_limits().max_total_bytes
+            ),
+        ),
+        None => f.refusal(
+            "ar.aggregate-overflow",
+            "declared member sizes overflow u64 in aggregate".into(),
+        ),
+        _ => {}
+    }
     audit.findings = f.list;
     audit.findings_truncated = f.truncated;
     audit
@@ -1467,6 +1688,7 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
         return audit;
     }
     let mut pos = 0usize;
+    let mut aggregate: Option<u64> = Some(0);
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut inodes: HashMap<u64, String> = HashMap::new();
     while pos < data.len() {
@@ -1536,6 +1758,15 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
             break;
         };
         audit.entries_walked += 1;
+        aggregate = aggregate.and_then(|acc| acc.checked_add(filesize));
+        if mode & 0o170000 == 0o040000 && filesize > 0 {
+            f.warning(
+                "cpio.dir-with-data",
+                format!(
+                    "directory entry {name:?} carries {filesize} data byte(s) extraction would drop"
+                ),
+            );
+        }
         if name == "TRAILER!!!" {
             audit.trailer_seen = true;
             let rest = &data[data_at + filesize as usize..];
@@ -1611,6 +1842,20 @@ pub fn audit_cpio(data: &[u8]) -> CpioAudit {
             "no TRAILER!!! terminator: archive is truncated or not really cpio".into(),
         );
     }
+    match aggregate {
+        Some(total) if total > crate::extraction_limits().max_total_bytes => f.refusal(
+            "cpio.aggregate-total",
+            format!(
+                "declared unpacked total {total} bytes, over the {} extraction budget",
+                crate::extraction_limits().max_total_bytes
+            ),
+        ),
+        None => f.refusal(
+            "cpio.aggregate-overflow",
+            "declared sizes overflow u64 in aggregate".into(),
+        ),
+        _ => {}
+    }
     audit.findings = f.list;
     audit.findings_truncated = f.truncated;
     audit
@@ -1673,24 +1918,26 @@ impl StrictAudit {
     }
 }
 
-/// Walk a CAB/LZ4/RPM/DEB package/container through the
-/// same listing builder the app opens it with, then judge
-/// that listing as extraction destinations. These formats
-/// used to audit signature-only (DEB: ar members only), so
-/// truncated magic audited refusal-free and payload
-/// traversal/links/list-only folders produced no findings
-/// at all. Decoding is bounded by the same caps as open
-/// (LZ4/gzip ratio-bounded, package payloads ratio-checked
-/// in core), so the audit cannot be made to allocate a
-/// bomb either. A structure the reader refuses is a
-/// refusal finding here, never a clean signature.
-fn audit_package(
+/// Walk one format through the same listing builder the app
+/// opens it with, then judge that listing as extraction
+/// destinations. Round 1 did this for CAB/LZ4/RPM/DEB only;
+/// 7z/RAR/gzip/xz/bzip2/zstd/ISO were signature-only, so a
+/// truncated magic audited refusal-free and a hostile tar
+/// payload inside a wrapper produced no findings at all.
+/// Decoding is bounded by the same caps as open (gzip/LZ4
+/// ratio-bounded during decode, package payloads
+/// ratio-checked in core; xz/bzip2/zstd core decoders cap
+/// at 4 GiB — a capped variant is owed from core, see
+/// proof2), so the audit cannot be made to allocate a bomb
+/// the open path would not. A structure the reader refuses
+/// is a refusal finding here, never a clean signature.
+fn audit_listing(
     kind: &'static str,
     archive_kind: crate::ArchiveKind,
     file_name: &str,
     data: &[u8],
-) -> (Vec<Finding>, bool, Option<usize>, bool) {
-    let mut f = Findings::default();
+    f: &mut Findings,
+) -> Option<usize> {
     if archive_kind == crate::ArchiveKind::Deb {
         let a = audit_ar(data);
         for finding in a.findings {
@@ -1720,15 +1967,15 @@ fn audit_package(
             }
             f.truncated |= dest.findings_truncated;
             // Whole-archive ratio: per-entry packed sizes are
-            // unknown for these formats, so judge the total
-            // against the package bytes exactly as extract /
-            // convert / integrity do.
+            // unknown for wrapper/package/solid formats, so
+            // judge the total against the archive bytes
+            // exactly as extract / convert / integrity do.
             if let Some(total) = dest.totals.total_unpacked {
                 if crate::ratio_budget_refuses(total, Some(data.len() as u64)) {
                     f.refusal(
                         "audit.extreme-ratio",
                         format!(
-                            "{kind} unpacks to {total} bytes from {} package bytes; decompression-bomb ratio budget refuses it",
+                            "{kind} unpacks to {total} bytes from {} archive bytes; decompression-bomb ratio budget refuses it",
                             data.len()
                         ),
                     );
@@ -1745,13 +1992,8 @@ fn audit_package(
         }
     };
     // Stream/package shape facts beyond the listing.
-    let shape_warnings = match archive_kind {
-        crate::ArchiveKind::Cab => crate::cab_shape_warnings(data),
-        crate::ArchiveKind::Lz4 => crate::lz4_shape_warnings(data),
-        _ => Vec::new(),
-    };
-    for warning in shape_warnings {
-        f.warning("audit.shape", crate::sanitize_metadata_line(&warning));
+    for warning in crate::shape_warnings(archive_kind, data) {
+        f.warning("audit.shape", warning);
     }
     match archive_kind {
         crate::ArchiveKind::Deb => {
@@ -1800,24 +2042,48 @@ fn audit_package(
         }
         _ => {}
     }
-    // Findings embed archive-controlled names; keep each
-    // message one line.
-    let findings = f
-        .list
-        .into_iter()
-        .map(|finding| Finding {
-            message: crate::sanitize_metadata_line(&finding.message),
-            ..finding
-        })
-        .collect();
-    (findings, f.truncated, examined, false)
+    examined
+}
+
+/// A truncated signature prefix: `data` is a strict prefix
+/// of a known magic (or the magic with nothing after it).
+/// Naming the format and refusing beats "unrecognized" for
+/// bytes that are plainly a cut-off archive.
+fn truncated_signature(data: &[u8]) -> Option<&'static str> {
+    const MAGICS: &[(&[u8], &str)] = &[
+        (b"PK\x03\x04", "ZIP"),
+        (b"PK\x05\x06", "ZIP"),
+        (&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c], "7z"),
+        (b"Rar!\x1a\x07\x00", "RAR"),
+        (b"Rar!\x1a\x07\x01\x00", "RAR"),
+        (&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00], "xz"),
+        (b"BZh", "bzip2"),
+        (&[0x28, 0xb5, 0x2f, 0xfd], "zstd"),
+        (&[0x1f, 0x8b], "gzip"),
+        (b"MSCF", "CAB"),
+        (&[0x04, 0x22, 0x4d, 0x18], "LZ4"),
+        (&[0xed, 0xab, 0xee, 0xdb], "RPM"),
+        (b"!<arch>\n", "ar"),
+        (b"!<thin>\n", "ar"),
+        (b"070701", "cpio (newc)"),
+        (b"070702", "cpio (newc)"),
+    ];
+    if data.is_empty() {
+        return None;
+    }
+    MAGICS
+        .iter()
+        .find(|(magic, _)| magic.starts_with(data) || data == *magic)
+        .map(|(_, kind)| *kind)
 }
 
 /// Audit raw archive bytes by magic. `file_name` is used only
-/// for the split-volume finding. Formats whose internals this
-/// module does not walk (7z, RAR, xz/bzip2/zstd bodies, ISO)
-/// say exactly that as an Info finding instead of implying a
-/// clean bill.
+/// for the split-volume finding and single-file wrapper
+/// naming. Detection order matches `ArchiveKind::detect`
+/// (the order the app opens with), so the audit can never
+/// judge a decoy structure the listing path would not see;
+/// SFX ZIP (EOCD without leading PK) and bare TAR, which
+/// detection reaches through core, are walked the same way.
 pub fn audit_archive_bytes(file_name: &str, data: &[u8]) -> StrictAudit {
     let mut out = StrictAudit::default();
     if let Some(split) = crate::probe::detect_split_volume(file_name) {
@@ -1845,124 +2111,110 @@ pub fn audit_archive_bytes(file_name: &str, data: &[u8]) -> StrictAudit {
             ));
         }
     }
-    let (kind, findings, truncated, examined, capped) = if data.starts_with(b"PK\x03\x04")
-        || data.starts_with(b"PK\x05\x06")
-        || data.starts_with(b"PK\x07\x08")
-        || crate::probe::probe_zip(data).is_some()
-    {
-        let a = audit_zip(data);
-        (
-            "ZIP",
-            a.findings,
-            a.findings_truncated,
-            Some(a.entries_walked),
-            a.scan_capped,
-        )
-    } else if crabby_core::deb::is_deb(data)
-        || crabby_core::cab::is_cab(data)
-        || crabby_core::rpm::is_rpm(data)
-        || crabby_core::lz4::is_lz4(data)
-    {
-        // Package/container formats are walked through the
-        // real listing builder (see `audit_package`), in the
-        // same detection order as `ArchiveKind::detect`.
-        let (kind, archive_kind) = if crabby_core::cab::is_cab(data) {
-            ("CAB", crate::ArchiveKind::Cab)
-        } else if crabby_core::deb::is_deb(data) {
-            ("DEB", crate::ArchiveKind::Deb)
-        } else if crabby_core::rpm::is_rpm(data) {
-            ("RPM", crate::ArchiveKind::Rpm)
-        } else {
-            ("LZ4", crate::ArchiveKind::Lz4)
-        };
-        let (findings, truncated, examined, capped) =
-            audit_package(kind, archive_kind, file_name, data);
-        (kind, findings, truncated, examined, capped)
-    } else if data.starts_with(b"!<arch>\n") || data.starts_with(b"!<thin>\n") {
-        let a = audit_ar(data);
-        (
-            "ar",
-            a.findings,
-            a.findings_truncated,
-            Some(a.members_walked),
-            a.scan_capped,
-        )
-    } else if data.starts_with(b"070701") || data.starts_with(b"070702") {
-        let a = audit_cpio(data);
-        (
-            "cpio (newc)",
-            a.findings,
-            a.findings_truncated,
-            Some(a.entries_walked),
-            a.scan_capped,
-        )
-    } else if data.starts_with(&[0x1f, 0x8b]) {
-        let a = audit_gzip(data);
-        ("gzip", a.findings, a.findings_truncated, None, false)
-    } else if crate::probe::probe_tar(data).is_some() {
-        let a = audit_tar(data);
-        (
-            "TAR",
-            a.findings,
-            a.findings_truncated,
-            Some(a.headers_walked),
-            a.scan_capped,
-        )
-    } else if data.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
-        (
-            "7z",
-            vec![Finding::new(
-                Severity::Info,
-                "audit.signature-only",
-                "7z signature recognized; folder structure not audited here".into(),
-            )],
-            false,
-            None,
-            false,
-        )
-    } else if data.starts_with(b"Rar!") {
-        (
-            "RAR",
-            vec![Finding::new(
-                Severity::Info,
-                "audit.signature-only",
-                "RAR signature recognized; block structure not audited here".into(),
-            )],
-            false,
-            None,
-            false,
-        )
-    } else if data.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])
-        || data.starts_with(b"BZh")
-        || data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
-    {
-        (
-            "compressed stream",
-            vec![Finding::new(
-                Severity::Info,
-                "audit.signature-only",
-                "xz/bzip2/zstd signature recognized; stream body not audited here".into(),
-            )],
-            false,
-            None,
-            false,
-        )
-    } else {
-        (
-            "unrecognized",
-            vec![Finding::new(
-                Severity::Refusal,
-                "audit.unrecognized",
-                "no recognized archive structure in these bytes".into(),
-            )],
-            false,
-            None,
-            false,
-        )
+    let mut f = Findings::default();
+    let (kind, examined, capped) = match crate::ArchiveKind::detect(data) {
+        Some(archive_kind) => {
+            let kind = archive_kind.label();
+            // Structural walk first (independent reading),
+            // then the listing walk; findings merge through
+            // the bounded sink.
+            let mut walked = None;
+            let mut capped = false;
+            match archive_kind {
+                crate::ArchiveKind::Core(crate::ArchiveFormat::Zip) => {
+                    let a = audit_zip(data);
+                    walked = Some(a.entries_walked);
+                    capped = a.scan_capped;
+                    for finding in a.findings {
+                        f.push(finding.severity, finding.code, finding.message);
+                    }
+                    f.truncated |= a.findings_truncated;
+                }
+                crate::ArchiveKind::Core(crate::ArchiveFormat::Tar) => {
+                    let a = audit_tar(data);
+                    walked = Some(a.headers_walked);
+                    capped = a.scan_capped;
+                    for finding in a.findings {
+                        f.push(finding.severity, finding.code, finding.message);
+                    }
+                    f.truncated |= a.findings_truncated;
+                }
+                crate::ArchiveKind::Core(crate::ArchiveFormat::Gzip) => {
+                    let a = audit_gzip(data);
+                    for finding in a.findings {
+                        f.push(finding.severity, finding.code, finding.message);
+                    }
+                    f.truncated |= a.findings_truncated;
+                }
+                crate::ArchiveKind::Core(crate::ArchiveFormat::Ar) => {
+                    let a = audit_ar(data);
+                    walked = Some(a.members_walked);
+                    capped = a.scan_capped;
+                    for finding in a.findings {
+                        f.push(finding.severity, finding.code, finding.message);
+                    }
+                    f.truncated |= a.findings_truncated;
+                }
+                crate::ArchiveKind::Core(crate::ArchiveFormat::Cpio) => {
+                    let a = audit_cpio(data);
+                    walked = Some(a.entries_walked);
+                    capped = a.scan_capped;
+                    for finding in a.findings {
+                        f.push(finding.severity, finding.code, finding.message);
+                    }
+                    f.truncated |= a.findings_truncated;
+                }
+                _ => {}
+            }
+            let listed = audit_listing(kind, archive_kind, file_name, data, &mut f);
+            (kind, listed.or(walked), capped)
+        }
+        None if crate::probe::probe_zip(data).is_some()
+            || data.starts_with(b"PK\x03\x04")
+            || data.starts_with(b"PK\x05\x06")
+            || data.starts_with(b"PK\x07\x08") =>
+        {
+            // SFX/prepended-stub ZIP or a forged EOCD core's
+            // detector declined: the ZIP walk still judges it.
+            let a = audit_zip(data);
+            let walked = a.entries_walked;
+            let capped = a.scan_capped;
+            for finding in a.findings {
+                f.push(finding.severity, finding.code, finding.message);
+            }
+            f.truncated |= a.findings_truncated;
+            ("ZIP", Some(walked), capped)
+        }
+        None if crate::probe::probe_tar(data).is_some() => {
+            let a = audit_tar(data);
+            let walked = a.headers_walked;
+            let capped = a.scan_capped;
+            for finding in a.findings {
+                f.push(finding.severity, finding.code, finding.message);
+            }
+            f.truncated |= a.findings_truncated;
+            ("TAR", Some(walked), capped)
+        }
+        None => match truncated_signature(data) {
+            Some(kind) => {
+                f.refusal(
+                    "audit.truncated-signature",
+                    format!("{kind} signature with no readable structure after it"),
+                );
+                (kind, None, false)
+            }
+            None => {
+                f.refusal(
+                    "audit.unrecognized",
+                    "no recognized archive structure in these bytes".into(),
+                );
+                ("unrecognized", None, false)
+            }
+        },
     };
     out.kind = kind;
-    out.findings.extend(findings);
-    out.findings_truncated = truncated;
+    out.findings.extend(f.list);
+    out.findings_truncated = f.truncated;
     out.entries_examined = examined;
     out.scan_capped = capped;
     out
@@ -2537,7 +2789,9 @@ mod tests {
         let audit = audit_archive_bytes("x.zip.002", &zip_bytes());
         assert!(codes(&audit.findings).contains(&"split.not-first-volume"));
 
-        // 7z: signature-only honesty, never a clean bill.
+        // 7z: walked through the listing builder, not
+        // signature-only — a clean 7z examines its entries
+        // and a bare magic refuses (proof2).
         let bytes = create_archive(
             CreateSpec {
                 format: CreateFormat::SevenZip,
@@ -2553,7 +2807,9 @@ mod tests {
         .unwrap();
         let audit = audit_archive_bytes("x.7z", &bytes);
         assert_eq!(audit.kind, "7z");
-        assert!(codes(&audit.findings).contains(&"audit.signature-only"));
+        assert_eq!(audit.entries_examined, Some(1));
+        assert!(!codes(&audit.findings).contains(&"audit.signature-only"));
+        assert_eq!(audit.refusals(), 0, "{:?}", audit.findings);
 
         // Doc-level audit on the sample: shape + structure.
         let doc = sample_archive();

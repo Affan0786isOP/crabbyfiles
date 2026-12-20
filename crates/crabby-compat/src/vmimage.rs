@@ -3130,6 +3130,33 @@ pub fn valid_snapshot_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
+/// Snapshot ids are store-format identities: `-` is the
+/// no-parent/no-overlay sentinel and the empty id aliases
+/// "no snapshot" in tree lookups, so neither can be a real id
+/// (a child of `-` would reload as a root). Controls would
+/// forge store/log lines; the cap matches other registry ids.
+pub fn valid_snapshot_id(id: &str) -> bool {
+    !id.is_empty() && id != "-" && id.len() <= 128 && !id.chars().any(char::is_control)
+}
+
+/// Creation times are Unix seconds a real registration or
+/// qcow2 snapshot can carry: not negative, and not past the
+/// u32 epoch the qcow2 snapshot table stores (2106). A
+/// hand-edited registry claiming otherwise is forged data,
+/// not a creation time any plan or status should trust.
+fn valid_created_unix(created_unix: i64) -> bool {
+    (0..=i64::from(u32::MAX)).contains(&created_unix)
+}
+
+/// A registered disk/overlay path must be absolute and
+/// control-free: a relative path resolves against whatever
+/// cwd a later plan runs in, and controls forge log/store
+/// lines. Registration stores absolute paths; the registry
+/// gate now refuses anything else however it arrived.
+fn valid_registered_path(path: &Path) -> bool {
+    path.is_absolute() && !path.to_string_lossy().chars().any(char::is_control)
+}
+
 /// Registry entry caps: `add_*` duplicate checks and
 /// `validate_tree` are linear/quadratic in entry count, so an
 /// uncapped hand-edited registry (up to the 1 MiB file cap,
@@ -3225,8 +3252,28 @@ impl VmImageRegistry {
                 "image registry is full ({MAX_REGISTERED_IMAGES} images); remove one first"
             ));
         }
-        if image.id.is_empty() {
-            return Err("image id is empty".into());
+        if !valid_snapshot_id(&image.id) || image.id.trim() != image.id {
+            return Err(format!(
+                "image id {:?} must be non-empty, not the \"-\" sentinel, \
+                 max 128 chars, no controls or surrounding whitespace",
+                image.id
+            ));
+        }
+        if image.name.trim().is_empty() || image.name.chars().any(char::is_control) {
+            return Err("image name must be non-empty without control characters".into());
+        }
+        if !valid_registered_path(&image.path) {
+            return Err(format!(
+                "image path {} is not an absolute, control-free path",
+                image.path.display()
+            ));
+        }
+        if !valid_created_unix(image.created_unix) {
+            return Err(format!(
+                "image created_unix {} is outside the Unix-seconds range a \
+                 registration can carry",
+                image.created_unix
+            ));
         }
         if self.image(&image.id).is_some() {
             return Err(format!("image id {:?} already exists", image.id));
@@ -3255,6 +3302,20 @@ impl VmImageRegistry {
         if self.snapshots.len() >= MAX_REGISTERED_SNAPSHOTS {
             return Err(format!(
                 "snapshot registry is full ({MAX_REGISTERED_SNAPSHOTS} snapshots); remove one first"
+            ));
+        }
+        if !valid_snapshot_id(&snapshot.id) {
+            return Err(format!(
+                "snapshot id {:?} must be non-empty, not the \"-\" sentinel, \
+                 max 128 chars, no controls",
+                snapshot.id
+            ));
+        }
+        if !valid_created_unix(snapshot.created_unix) {
+            return Err(format!(
+                "snapshot created_unix {} is outside the Unix-seconds range \
+                 a snapshot can carry",
+                snapshot.created_unix
             ));
         }
         if !valid_snapshot_name(&snapshot.name) {
@@ -3290,8 +3351,11 @@ impl VmImageRegistry {
             (SnapshotKind::ExternalOverlay, None) => {
                 return Err("external overlay snapshot needs an overlay path".into());
             }
-            (SnapshotKind::ExternalOverlay, Some(overlay)) if overlay.as_os_str().is_empty() => {
-                return Err("external overlay snapshot needs an overlay path".into());
+            (SnapshotKind::ExternalOverlay, Some(overlay)) if !valid_registered_path(overlay) => {
+                return Err(format!(
+                    "external overlay path {} is not an absolute, control-free path",
+                    overlay.display()
+                ));
             }
             (SnapshotKind::Internal, Some(_)) => {
                 return Err("internal snapshot must not carry an overlay path".into());
@@ -3603,8 +3667,18 @@ fn validate_image_registry_for_save(registry: &VmImageRegistry) -> std::io::Resu
         )));
     }
     for (i, image) in registry.images.iter().enumerate() {
-        if image.id.is_empty() {
-            return Err(invalid("image id is empty; refusing to save".into()));
+        if !valid_snapshot_id(&image.id)
+            || image.id.trim() != image.id
+            || image.name.trim().is_empty()
+            || image.name.chars().any(char::is_control)
+            || !valid_registered_path(&image.path)
+            || !valid_created_unix(image.created_unix)
+        {
+            return Err(invalid(format!(
+                "image {:?} has an invalid id, name, path, or creation \
+                 time; refusing to save",
+                image.id
+            )));
         }
         if image.path.to_str().is_none() {
             return Err(invalid(format!(
@@ -3623,6 +3697,25 @@ fn validate_image_registry_for_save(registry: &VmImageRegistry) -> std::io::Resu
         }
     }
     for (i, snap) in registry.snapshots.iter().enumerate() {
+        if !valid_snapshot_id(&snap.id) {
+            return Err(invalid(format!(
+                "snapshot id {:?} is empty, the \"-\" sentinel, oversized, or \
+                 control-bearing; refusing to save",
+                snap.id
+            )));
+        }
+        if !valid_created_unix(snap.created_unix)
+            || snap
+                .overlay_path
+                .as_ref()
+                .is_some_and(|overlay| !valid_registered_path(overlay))
+        {
+            return Err(invalid(format!(
+                "snapshot {:?} has an invalid creation time or overlay \
+                 path; refusing to save",
+                snap.id
+            )));
+        }
         if !valid_snapshot_name(&snap.name) {
             return Err(invalid(format!(
                 "snapshot {:?} has invalid name {:?}; refusing to save",
@@ -3812,7 +3905,7 @@ pub fn register_image_path(
     guest: GuestOs,
     now_unix: i64,
 ) -> Result<(String, Vec<String>), String> {
-    if name.is_empty() || name.chars().any(|c| c.is_control()) {
+    if name.trim().is_empty() || name.chars().any(|c| c.is_control()) {
         return Err("image name must be non-empty without control characters".into());
     }
     let absolute = if path.is_absolute() {
@@ -4060,6 +4153,13 @@ pub fn plan_snapshot_create(
     qemu_img: &str,
 ) -> Result<ImagePlan, Vec<String>> {
     require_stopped(state, "create a snapshot")?;
+    if snapshot.image_id != image.id {
+        return Err(vec![format!(
+            "snapshot {:?} belongs to image {:?}, not {:?}; refusing to \
+             plan it on a different base",
+            snapshot.name, snapshot.image_id, image.id
+        )]);
+    }
     if !valid_snapshot_name(&snapshot.name) {
         return Err(vec![format!("invalid snapshot name {:?}", snapshot.name)]);
     }
@@ -4143,6 +4243,63 @@ pub fn plan_snapshot_create(
     }
 }
 
+/// Recheck an external overlay (and, for revert, its base)
+/// at plan time: the file the plan tells the user to discard
+/// or delete must still be the registered overlay -- a
+/// regular, non-empty, non-symlink file that does not alias
+/// the base -- not a missing path, a link, or a hardlink
+/// onto the base created after registration.
+fn require_external_overlay(
+    image: &VmImage,
+    snapshot: &Snapshot,
+    require_base: bool,
+) -> Result<PathBuf, Vec<String>> {
+    let overlay = snapshot
+        .overlay_path
+        .clone()
+        .ok_or_else(|| vec!["overlay snapshot has no overlay path".to_string()])?;
+    if !valid_registered_path(&overlay) {
+        return Err(vec![format!(
+            "overlay {} is not an absolute, control-free path; refusing",
+            overlay.display()
+        )]);
+    }
+    if paths_alias(&overlay, &image.path) {
+        return Err(vec![format!(
+            "overlay {} aliases its base image; refusing",
+            overlay.display()
+        )]);
+    }
+    let require_file = |path: &Path, what: &str| -> Result<(), Vec<String>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(vec![format!(
+                "{what} {} is a symlink; refusing to plan against it",
+                path.display()
+            )]),
+            Ok(meta) if !meta.is_file() || meta.len() == 0 => Err(vec![format!(
+                "{what} {} is empty or not a regular file; refusing",
+                path.display()
+            )]),
+            Ok(_) => Ok(()),
+            Err(_) => Err(vec![format!(
+                "{what} {} does not exist; refusing to plan against a guess",
+                path.display()
+            )]),
+        }
+    };
+    require_file(&overlay, "overlay")?;
+    if require_base {
+        if !valid_registered_path(&image.path) {
+            return Err(vec![format!(
+                "base image {} is not an absolute, control-free path; refusing",
+                image.path.display()
+            )]);
+        }
+        require_file(&image.path, "base image")?;
+    }
+    Ok(overlay)
+}
+
 pub fn plan_snapshot_revert(
     registry: &VmImageRegistry,
     snapshot_id: &str,
@@ -4179,15 +4336,18 @@ pub fn plan_snapshot_revert(
                 warnings,
             })
         }
-        SnapshotKind::ExternalOverlay => Ok(ImagePlan {
-            argv: None,
-            steps: vec![format!(
-                "Discard the current overlay and boot from {} again \
+        SnapshotKind::ExternalOverlay => {
+            require_external_overlay(image, snapshot, true)?;
+            Ok(ImagePlan {
+                argv: None,
+                steps: vec![format!(
+                    "Discard the current overlay and boot from {} again \
                      (file operation, needs confirmation; not executed)",
-                image.path.display()
-            )],
-            warnings,
-        }),
+                    image.path.display()
+                )],
+                warnings,
+            })
+        }
     }
 }
 
@@ -4229,20 +4389,19 @@ pub fn plan_snapshot_delete(
                 warnings,
             })
         }
-        SnapshotKind::ExternalOverlay => Ok(ImagePlan {
-            argv: None,
-            steps: vec![format!(
-                "Delete overlay file {} after confirmation (not executed)",
-                snapshot
-                    .overlay_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default()
-            )],
-            warnings: vec!["changes stored only in the overlay are lost; merge first \
-                 with qemu-img commit if they matter"
-                .into()],
-        }),
+        SnapshotKind::ExternalOverlay => {
+            let overlay = require_external_overlay(image, snapshot, false)?;
+            Ok(ImagePlan {
+                argv: None,
+                steps: vec![format!(
+                    "Delete overlay file {} after confirmation (not executed)",
+                    overlay.display()
+                )],
+                warnings: vec!["changes stored only in the overlay are lost; merge first \
+                     with qemu-img commit if they matter"
+                    .into()],
+            })
+        }
     }
 }
 
@@ -4415,9 +4574,18 @@ pub fn parse_image_size(text: &str) -> Result<u64, String> {
         return Err("empty size".into());
     }
     // Optional trailing B / iB ("20GB", "20GiB", "20G" all mean
-    // 20 GiB here — binary, like qemu-img).
-    let t = t.strip_suffix(['B', 'b']).unwrap_or(t);
-    let t = t.strip_suffix('i').unwrap_or(t);
+    // 20 GiB here — binary, like qemu-img). The i belongs to
+    // iB only: a bare "20i" or "20Ki" is not a size, and
+    // stripping the i would silently shrink the disk.
+    let t = match t.strip_suffix(['B', 'b']) {
+        Some(stripped) => match stripped.strip_suffix('i') {
+            // iB must follow a unit letter ("20GiB", not "20iB").
+            Some(unit) if unit.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) => unit,
+            Some(_) => return Err(format!("size {text:?} has an iB suffix with no unit")),
+            None => stripped,
+        },
+        None => t,
+    };
     let (digits, mult): (&str, u64) = match t.chars().last() {
         Some('0'..='9') => (t, 1),
         Some(c) => {
@@ -4855,8 +5023,11 @@ pub fn parse_qemu_snapshot_list(text: &str) -> Vec<ParsedSnapshot> {
                 None => (n, None),
             };
             !int.is_empty()
+                && int.len() <= 10
                 && int.bytes().all(|c| c.is_ascii_digit())
-                && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|c| c.is_ascii_digit()))
+                && frac.is_none_or(|f| {
+                    !f.is_empty() && f.len() <= 6 && f.bytes().all(|c| c.is_ascii_digit())
+                })
                 && matches!(
                     fields[3],
                     "B" | "KiB" | "MiB" | "GiB" | "TiB" | "PiB" | "EiB"
@@ -4870,6 +5041,11 @@ pub fn parse_qemu_snapshot_list(text: &str) -> Vec<ParsedSnapshot> {
             parts.len() == 3
                 && parts[0].len() >= 2
                 && parts[0].bytes().all(|c| c.is_ascii_digit())
+                // VM clock is a u64 nanosecond count: more
+                // hours than that can hold is forged.
+                && parts[0]
+                    .parse::<u64>()
+                    .is_ok_and(|hours| hours <= u64::MAX / 3_600_000_000_000)
                 && parts[1].len() == 2
                 && parts[1].parse::<u32>().is_ok_and(|m| m < 60)
                 && parts[2].len() == 6
@@ -4879,8 +5055,15 @@ pub fn parse_qemu_snapshot_list(text: &str) -> Vec<ParsedSnapshot> {
         };
         let icount_ok = fields
             .get(7)
-            .is_none_or(|f| *f == "--" || f.bytes().all(|c| c.is_ascii_digit()));
-        if !size_ok || !clock_ok || !icount_ok || listing_date_unix(&date).is_none() {
+            .is_none_or(|f| *f == "--" || f.parse::<u64>().is_ok());
+        if !valid_snapshot_id(fields[0])
+            || !size_ok
+            || !clock_ok
+            || !icount_ok
+            // Snapshots do not predate the format: the
+            // table walk refuses pre-2000 date_sec.
+            || listing_date_unix(&date).is_none_or(|unix| unix < 946_684_800)
+        {
             continue;
         }
         out.push(ParsedSnapshot {
@@ -4940,7 +5123,7 @@ fn listing_date_unix(date: &str) -> Option<i64> {
         return None;
     }
     // Exact qemu field widths; a snapshot date_sec is a u32
-    // epoch, so pre-1970 (or five-digit) years are forged.
+    // epoch, so pre-2000 or five-digit years are forged.
     if dp[0].len() != 4
         || dp[1].len() != 2
         || dp[2].len() != 2
@@ -4970,7 +5153,7 @@ fn listing_date_unix(date: &str) -> Option<i64> {
         2 => 28,
         _ => return None,
     };
-    if !(1970..=9999).contains(&y)
+    if !(1970..=2106).contains(&y)
         || day == 0
         || day > days_in_month
         || !(0..24).contains(&hh)
@@ -4979,7 +5162,12 @@ fn listing_date_unix(date: &str) -> Option<i64> {
     {
         return None;
     }
-    Some(days_from_civil(y, m, day) * 86400 + hh * 3600 + mm * 60 + ss)
+    // qcow2 date_sec is a u32 epoch: a listing date past
+    // that range is forged. (The pre-2000 floor a real
+    // snapshot must clear is enforced by the listing parser
+    // and reconcile, not by this conversion.)
+    let unix = days_from_civil(y, m, day) * 86400 + hh * 3600 + mm * 60 + ss;
+    (0..=i64::from(u32::MAX)).contains(&unix).then_some(unix)
 }
 
 /// Merge a parsed `qemu-img snapshot -l` listing for `image_id`
@@ -4997,7 +5185,31 @@ pub fn reconcile_internal_snapshots(
     }
     let mut report = SnapshotReconcileReport::default();
     let mut seen_tags: Vec<&str> = Vec::new();
+    let mut seen_ids: Vec<&str> = Vec::new();
     for row in listing {
+        if seen_ids.contains(&row.id.as_str()) {
+            report
+                .skipped
+                .push(format!("duplicate id {:?} in listing", row.id));
+            continue;
+        }
+        seen_ids.push(&row.id);
+        // Rows are public data, not only parser output: a
+        // control-bearing or oversized id/vm_size/vm_clock
+        // must not be merged into the registry description.
+        if !valid_snapshot_id(&row.id)
+            || row.vm_size.len() > 64
+            || row.vm_clock.len() > 64
+            || row.vm_size.chars().any(char::is_control)
+            || row.vm_clock.chars().any(char::is_control)
+            || listing_date_unix(&row.date).is_none_or(|unix| unix < 946_684_800)
+        {
+            report.skipped.push(format!(
+                "tag {:?} has a forged id, vm_size, or vm_clock",
+                row.tag
+            ));
+            continue;
+        }
         if seen_tags.contains(&row.tag.as_str()) {
             report
                 .skipped
@@ -9877,6 +10089,368 @@ mod proof15_tests {
         assert!(
             verified(&dir, "spaced.vmdk", &b),
             "spaced extent name refused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+
+    #[test]
+    fn proof23_snapshot_sentinel_id_is_refused() {
+        // Seeded: a snapshot id of "-" (the store format's
+        // no-parent sentinel) or "" registered and saved fine;
+        // a child of "-" serialized parent=- and reloaded as a
+        // root, silently reparenting the tree.
+        let mut reg = VmImageRegistry::default();
+        reg.add_image(VmImage {
+            id: "win".into(),
+            name: "win".into(),
+            path: PathBuf::from("/tmp/win.qcow2"),
+            guest: GuestOs::Windows,
+            created_unix: 1_700_000_000,
+            notes: String::new(),
+        })
+        .unwrap();
+        for id in ["", "-", "bad\u{7}id"] {
+            let err = reg
+                .add_snapshot(Snapshot {
+                    id: id.into(),
+                    image_id: "win".into(),
+                    name: "clean".into(),
+                    parent: None,
+                    kind: SnapshotKind::Internal,
+                    overlay_path: None,
+                    created_unix: 1_700_000_100,
+                    description: String::new(),
+                })
+                .unwrap_err();
+            assert!(err.contains("snapshot id"), "{id:?}: {err}");
+        }
+        // A normal id still registers.
+        reg.add_snapshot(Snapshot {
+            id: "snap-1".into(),
+            image_id: "win".into(),
+            name: "clean".into(),
+            parent: None,
+            kind: SnapshotKind::Internal,
+            overlay_path: None,
+            created_unix: 1_700_000_100,
+            description: String::new(),
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+
+    fn image(id: &str, path: PathBuf) -> VmImage {
+        VmImage {
+            id: id.into(),
+            name: "Windows".into(),
+            path,
+            guest: GuestOs::Windows,
+            created_unix: 1_700_000_000,
+            notes: String::new(),
+        }
+    }
+
+    fn snap(image_id: &str, kind: SnapshotKind, overlay: Option<PathBuf>) -> Snapshot {
+        Snapshot {
+            id: "s1".into(),
+            image_id: image_id.into(),
+            name: "clean".into(),
+            parent: None,
+            kind,
+            overlay_path: overlay,
+            created_unix: 1_700_000_100,
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof28_add_image_hostile_fields_refused() {
+        // Seeded: add_image checked only a non-empty id, so a
+        // hand-edited registry (parse -> add_image) loaded
+        // control-bearing ids/names, relative/control paths,
+        // and impossible creation times as a clean registry
+        // (skipped == 0), and later plans trusted them.
+        let dir = fixture_dir("proof28-add-image");
+        let good = image("win", dir.join("win.qcow2"));
+        let mut variants: Vec<VmImage> = Vec::new();
+        for id in ["-", "bad\u{7}id", " win", "win "] {
+            variants.push(VmImage {
+                id: id.into(),
+                ..good.clone()
+            });
+        }
+        variants.push(VmImage {
+            id: "x".repeat(129),
+            ..good.clone()
+        });
+        variants.push(VmImage {
+            name: String::new(),
+            ..good.clone()
+        });
+        variants.push(VmImage {
+            name: "   ".into(),
+            ..good.clone()
+        });
+        variants.push(VmImage {
+            name: "bad\u{1b}[2J".into(),
+            ..good.clone()
+        });
+        variants.push(VmImage {
+            path: PathBuf::from("relative/win.qcow2"),
+            ..good.clone()
+        });
+        variants.push(VmImage {
+            path: PathBuf::new(),
+            ..good.clone()
+        });
+        variants.push(VmImage {
+            path: dir.join("bad\u{7}.qcow2"),
+            ..good.clone()
+        });
+        variants.push(VmImage {
+            created_unix: -1,
+            ..good.clone()
+        });
+        variants.push(VmImage {
+            created_unix: i64::from(u32::MAX) + 1,
+            ..good.clone()
+        });
+        for variant in variants {
+            let mut reg = VmImageRegistry::new();
+            assert!(
+                reg.add_image(variant.clone()).is_err(),
+                "hostile image registered: {variant:?}"
+            );
+            assert!(reg.images().is_empty());
+        }
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(good).unwrap();
+        // The same fields arriving through registry text are
+        // counted skipped, never silently loaded.
+        let text = "# crabby-compat vm images v1\n\
+            I\twin\tWindows\trelative/win.qcow2\twindows\t1700000000\t\n";
+        let (parsed, skipped) = VmImageRegistry::parse(text);
+        assert!(
+            parsed.images().is_empty() && skipped == 1,
+            "skipped={skipped}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof28_add_snapshot_overlay_and_created_refused() {
+        // Seeded: an external overlay could be relative or
+        // control-bearing and created_unix unbounded, so
+        // revert/delete steps named a cwd-relative file to
+        // discard/delete.
+        let dir = fixture_dir("proof28-add-snap");
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(image("win", dir.join("win.qcow2"))).unwrap();
+        for overlay in [
+            PathBuf::from("relative/ov.qcow2"),
+            dir.join("bad\u{7}.qcow2"),
+        ] {
+            assert!(
+                reg.add_snapshot(snap("win", SnapshotKind::ExternalOverlay, Some(overlay)))
+                    .is_err(),
+                "hostile overlay registered"
+            );
+        }
+        for created in [-1, i64::from(u32::MAX) + 1] {
+            let mut s = snap("win", SnapshotKind::Internal, None);
+            s.created_unix = created;
+            assert!(reg.add_snapshot(s).is_err(), "created {created} registered");
+        }
+        reg.add_snapshot(snap(
+            "win",
+            SnapshotKind::ExternalOverlay,
+            Some(dir.join("ov.qcow2")),
+        ))
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof28_snapshot_create_image_mismatch_refused() {
+        // Seeded: plan_snapshot_create never checked
+        // snapshot.image_id against image.id, so a snapshot
+        // registered to one image planned an internal tag /
+        // overlay on a different base.
+        let dir = fixture_dir("proof28-create-mismatch");
+        std::fs::write(dir.join("base.raw"), vec![0u8; 512]).unwrap();
+        let base = image("win", dir.join("base.raw"));
+        let external = snap(
+            "other",
+            SnapshotKind::ExternalOverlay,
+            Some(dir.join("ov.qcow2")),
+        );
+        assert!(
+            plan_snapshot_create(&base, &external, VmState::Stopped, "qemu-img").is_err(),
+            "overlay planned on mismatched base"
+        );
+        let internal = snap("other", SnapshotKind::Internal, None);
+        assert!(
+            plan_snapshot_create(&base, &internal, VmState::Stopped, "qemu-img").is_err(),
+            "internal snapshot planned on mismatched image"
+        );
+        // Matching id still plans (raw base, external overlay).
+        let matching = snap(
+            "win",
+            SnapshotKind::ExternalOverlay,
+            Some(dir.join("ov.qcow2")),
+        );
+        assert!(plan_snapshot_create(&base, &matching, VmState::Stopped, "qemu-img").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof28_external_revert_delete_recheck_overlay() {
+        // Seeded: external revert/delete returned an Ok plan
+        // naming the overlay to discard/delete without
+        // rechecking it: missing, symlinked, or hardlinked
+        // onto the base all planned ready.
+        let dir = fixture_dir("proof28-ext-recheck");
+        std::fs::write(dir.join("win.raw"), vec![0u8; 512]).unwrap();
+        let overlay = dir.join("ov.qcow2");
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(image("win", dir.join("win.raw"))).unwrap();
+        reg.add_snapshot(snap(
+            "win",
+            SnapshotKind::ExternalOverlay,
+            Some(overlay.clone()),
+        ))
+        .unwrap();
+        // Missing overlay.
+        assert!(plan_snapshot_revert(&reg, "s1", VmState::Stopped, "qemu-img").is_err());
+        assert!(plan_snapshot_delete(&reg, "s1", VmState::Stopped, "qemu-img").is_err());
+        // Symlinked overlay.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("win.raw"), &overlay).unwrap();
+            assert!(plan_snapshot_revert(&reg, "s1", VmState::Stopped, "qemu-img").is_err());
+            assert!(plan_snapshot_delete(&reg, "s1", VmState::Stopped, "qemu-img").is_err());
+            std::fs::remove_file(&overlay).unwrap();
+            // Hardlink onto the base: deleting the "overlay"
+            // would delete the base's only other name.
+            std::fs::hard_link(dir.join("win.raw"), &overlay).unwrap();
+            assert!(plan_snapshot_revert(&reg, "s1", VmState::Stopped, "qemu-img").is_err());
+            assert!(plan_snapshot_delete(&reg, "s1", VmState::Stopped, "qemu-img").is_err());
+            std::fs::remove_file(&overlay).unwrap();
+        }
+        // Real overlay file: plans again.
+        std::fs::write(&overlay, vec![0u8; 512]).unwrap();
+        assert!(plan_snapshot_revert(&reg, "s1", VmState::Stopped, "qemu-img").is_ok());
+        assert!(plan_snapshot_delete(&reg, "s1", VmState::Stopped, "qemu-img").is_ok());
+        // Base gone: revert would boot from nothing.
+        std::fs::remove_file(dir.join("win.raw")).unwrap();
+        assert!(plan_snapshot_revert(&reg, "s1", VmState::Stopped, "qemu-img").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof28_parse_image_size_bare_i_refused() {
+        // Seeded: "20i" parsed as 20 bytes and "20Ki" as
+        // 20 KiB -- the i of iB was stripped with no B and
+        // (for "20i") no unit at all, silently shrinking a
+        // disk size by orders of magnitude.
+        for bad in ["20i", "20Ki", "20ki", "20IB", "20iBB"] {
+            assert!(parse_image_size(bad).is_err(), "{bad:?} parsed");
+        }
+        assert_eq!(parse_image_size("20").unwrap(), 20);
+        assert_eq!(parse_image_size("20B").unwrap(), 20);
+        assert_eq!(parse_image_size("20G").unwrap(), 20 << 30);
+        assert_eq!(parse_image_size("20GB").unwrap(), 20 << 30);
+        assert_eq!(parse_image_size("20GiB").unwrap(), 20 << 30);
+        assert_eq!(parse_image_size("20gib").unwrap(), 20 << 30);
+    }
+
+    #[test]
+    fn proof28_snapshot_list_forged_fields_refused() {
+        // Seeded: rows qemu-img cannot print parsed as real
+        // snapshots -- pre-2000 / post-u32-epoch dates (the
+        // qcow2 table walk refuses both), an icount past
+        // u64, an oversized id, a VM clock past any u64-ns
+        // clock, and an unscaled VM_SIZE magnitude.
+        let long_id = "x".repeat(129);
+        for bad in [
+            "1 clean 0 B 1999-12-31 23:59:59 00:00:00.000 --".to_string(),
+            "1 clean 0 B 2107-01-01 00:00:00 00:00:00.000 --".to_string(),
+            "1 clean 0 B 2026-12-16 04:00:00 00:00:00.000 99999999999999999999999".to_string(),
+            format!("{long_id} clean 0 B 2026-12-16 04:00:00 00:00:00.000 --"),
+            "1 clean 0 B 2026-12-16 04:00:00 99999999:00:00.000 --".to_string(),
+            "1 clean 999999999999999999999 EiB 2026-12-16 04:00:00 00:00:00.000 --".to_string(),
+        ] {
+            assert!(
+                parse_qemu_snapshot_list(&bad).is_empty(),
+                "forged row parsed: {bad}"
+            );
+        }
+        let good = "1 clean 0 B 2026-12-16 04:00:00 00:00:00.000 --";
+        assert_eq!(parse_qemu_snapshot_list(good).len(), 1);
+    }
+
+    #[test]
+    fn proof28_reconcile_duplicate_id_and_control_row_skipped() {
+        // Seeded: reconcile checked duplicate tags but not
+        // duplicate qemu ids, and a directly constructed row
+        // with control bytes in id/vm_size/vm_clock was merged
+        // into the registry description verbatim.
+        let dir = fixture_dir("proof28-reconcile");
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(image("win", dir.join("win.qcow2"))).unwrap();
+        let row = |id: &str, tag: &str| ParsedSnapshot {
+            id: id.into(),
+            tag: tag.into(),
+            vm_size: "0 B".into(),
+            date: "2026-12-16 04:00:00".into(),
+            vm_clock: "00:00:00.000".into(),
+        };
+        let report =
+            reconcile_internal_snapshots(&mut reg, "win", &[row("1", "first"), row("1", "second")])
+                .unwrap();
+        assert_eq!(report.added, ["first"], "{report:?}");
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        let mut hostile = row("2", "third");
+        hostile.vm_clock = "00:00:00.000\u{1b}[2J".into();
+        let report = reconcile_internal_snapshots(&mut reg, "win", &[hostile]).unwrap();
+        assert!(
+            report.added.is_empty() && report.skipped.len() == 1,
+            "{report:?}"
+        );
+        assert_eq!(reg.snapshots().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof28_register_whitespace_name_and_bad_clock_refused() {
+        // Seeded: a whitespace-only name registered (slug
+        // fallback "image") and a negative now_unix was
+        // stored as the creation time.
+        let dir = fixture_dir("proof28-register");
+        std::fs::write(dir.join("disk.raw"), vec![0u8; 512]).unwrap();
+        let mut reg = VmImageRegistry::new();
+        assert!(
+            register_image_path(&mut reg, &dir.join("disk.raw"), "   ", GuestOs::Linux, 1).is_err(),
+            "whitespace name registered"
+        );
+        assert!(
+            register_image_path(&mut reg, &dir.join("disk.raw"), "Disk", GuestOs::Linux, -1)
+                .is_err(),
+            "negative creation time registered"
+        );
+        assert!(reg.images().is_empty());
+        assert!(
+            register_image_path(&mut reg, &dir.join("disk.raw"), "Disk", GuestOs::Linux, 1).is_ok()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
