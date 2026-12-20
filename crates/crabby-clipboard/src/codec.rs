@@ -313,30 +313,51 @@ pub fn ascii85_decode(text: &str) -> Result<Vec<u8>, String> {
 
 // ------------------------------------------------------- quoted-printable
 
-/// RFC 2045 quoted-printable encode with soft line breaks
-/// at 75 columns; trailing spaces/tabs are encoded.
-pub fn quoted_printable_encode(data: &[u8]) -> Result<String, String> {
-    check_input(data)?;
-    check_output(data.len() * 3 + data.len() / 25 * 3)?;
-    let mut out = String::new();
-    let mut col = 0usize;
-    let push_token = |out: &mut String, col: &mut usize, tok: &str| {
-        if *col + tok.len() > 75 {
-            out.push_str("=\r\n");
+/// One piece of quoted-printable output, in emit order.
+enum QpPiece {
+    /// Hard line break (`\r\n`).
+    LineBreak,
+    /// Soft line break (`=\r\n`) before a token that
+    /// would pass column 75.
+    SoftBreak,
+    /// A byte emitted as itself.
+    Literal(u8),
+    /// A byte emitted as `=XX`.
+    Escape(u8),
+}
+
+impl QpPiece {
+    fn len(&self) -> usize {
+        match self {
+            QpPiece::LineBreak => 2,
+            QpPiece::SoftBreak | QpPiece::Escape(_) => 3,
+            QpPiece::Literal(_) => 1,
+        }
+    }
+}
+
+/// Walk `data` in quoted-printable order, handing every
+/// output piece to `emit`. Shared by the sizing pass and
+/// the encoding pass so both see identical output.
+fn qp_walk(data: &[u8], mut emit: impl FnMut(QpPiece)) {
+    fn token(emit: &mut impl FnMut(QpPiece), col: &mut usize, piece: QpPiece) {
+        if *col + piece.len() > 75 {
+            emit(QpPiece::SoftBreak);
             *col = 0;
         }
-        out.push_str(tok);
-        *col += tok.len();
-    };
+        *col += piece.len();
+        emit(piece);
+    }
+    let mut col = 0usize;
     for (i, &b) in data.iter().enumerate() {
         let next = data.get(i + 1);
         let trailing_ws =
             (b == b' ' || b == b'\t') && matches!(next, None | Some(b'\r') | Some(b'\n'));
         if b == b'\n' && (i == 0 || data[i - 1] != b'\r') {
-            out.push_str("\r\n");
+            emit(QpPiece::LineBreak);
             col = 0;
         } else if b == b'\r' && next == Some(&b'\n') {
-            out.push_str("\r\n");
+            emit(QpPiece::LineBreak);
             col = 0;
         } else if b == b'\n' {
             // Already emitted as part of CRLF above.
@@ -345,11 +366,31 @@ pub fn quoted_printable_encode(data: &[u8]) -> Result<String, String> {
             || (62..=126).contains(&b)
             || ((b == b' ' || b == b'\t') && !trailing_ws)
         {
-            push_token(&mut out, &mut col, &(b as char).to_string());
+            token(&mut emit, &mut col, QpPiece::Literal(b));
         } else {
-            push_token(&mut out, &mut col, &format!("={b:02X}"));
+            token(&mut emit, &mut col, QpPiece::Escape(b));
         }
     }
+}
+
+/// RFC 2045 quoted-printable encode with soft line breaks
+/// at 75 columns; trailing spaces/tabs are encoded. The
+/// exact output length is computed first, so input is
+/// refused only when the real encoding would exceed
+/// `MAX_CODEC_OUTPUT_BYTES`.
+pub fn quoted_printable_encode(data: &[u8]) -> Result<String, String> {
+    check_input(data)?;
+    let mut len = 0usize;
+    qp_walk(data, |piece| len += piece.len());
+    check_output(len)?;
+    let mut out = String::with_capacity(len);
+    qp_walk(data, |piece| match piece {
+        QpPiece::LineBreak => out.push_str("\r\n"),
+        QpPiece::SoftBreak => out.push_str("=\r\n"),
+        QpPiece::Literal(b) => out.push(b as char),
+        QpPiece::Escape(b) => out.push_str(&format!("={b:02X}")),
+    });
+    debug_assert_eq!(out.len(), len);
     Ok(out)
 }
 
@@ -1352,6 +1393,66 @@ mod tests {
             "a".repeat(MAX_PUNYCODE_LABEL_BYTES - 1)
         );
         assert!(punycode_decode(&format!("a{label}")).is_err());
+    }
+
+    /// Input of `lines` lines of 25 escaped bytes plus
+    /// CRLF (77 output bytes each, no soft breaks) followed
+    /// by `tail` plain ASCII bytes on a final short line.
+    fn qp_sized_input(lines: usize, tail: usize) -> Vec<u8> {
+        let mut data = Vec::with_capacity(lines * 27 + tail);
+        for _ in 0..lines {
+            data.extend_from_slice(&[0xffu8; 25]);
+            data.extend_from_slice(b"\r\n");
+        }
+        data.extend(std::iter::repeat_n(b'a', tail));
+        data
+    }
+
+    #[test]
+    fn quoted_printable_refuses_only_on_real_output_size() {
+        // Plain ASCII text at the input cap, in short CRLF
+        // lines, encodes to exactly its own length and
+        // round-trips: the worst-case estimate must not
+        // refuse it.
+        let line = b"plain ascii text that never needs escaping.\r\n";
+        let mut text: Vec<u8> = line
+            .iter()
+            .copied()
+            .cycle()
+            .take(MAX_CODEC_INPUT_BYTES - 1)
+            .collect();
+        text.push(b'z');
+        assert_eq!(text.len(), MAX_CODEC_INPUT_BYTES);
+        let enc = quoted_printable_encode(&text).unwrap();
+        assert_eq!(enc.len(), MAX_CODEC_INPUT_BYTES);
+        assert_eq!(quoted_printable_decode(&enc).unwrap(), text);
+
+        // One long ASCII line at the input cap gains only
+        // soft breaks and stays under the output cap.
+        let at_cap = vec![b'a'; MAX_CODEC_INPUT_BYTES];
+        let enc = quoted_printable_encode(&at_cap).unwrap();
+        let soft_breaks = MAX_CODEC_INPUT_BYTES.div_ceil(75) - 1;
+        assert_eq!(enc.len(), MAX_CODEC_INPUT_BYTES + soft_breaks * 3);
+        assert!(enc.len() <= MAX_CODEC_OUTPUT_BYTES);
+
+        // Output of exactly the cap is accepted; one more
+        // output byte is refused with the output-cap error,
+        // never truncated.
+        let lines = MAX_CODEC_OUTPUT_BYTES / 77;
+        let tail = MAX_CODEC_OUTPUT_BYTES - lines * 77;
+        assert!(tail < 75);
+        let exact = qp_sized_input(lines, tail);
+        assert!(exact.len() <= MAX_CODEC_INPUT_BYTES);
+        assert_eq!(
+            quoted_printable_encode(&exact).unwrap().len(),
+            MAX_CODEC_OUTPUT_BYTES
+        );
+        let err = quoted_printable_encode(&qp_sized_input(lines, tail + 1)).unwrap_err();
+        assert!(err.starts_with("codec output too large"), "{err}");
+        assert!(
+            err.contains(&format!("{} bytes", MAX_CODEC_OUTPUT_BYTES + 1)),
+            "{err}"
+        );
     }
 
     #[test]
