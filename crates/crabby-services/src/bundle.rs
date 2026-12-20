@@ -163,19 +163,25 @@ pub fn parse_filter(s: &str) -> Option<StateFilter> {
     StateFilter::ALL.into_iter().find(|f| filter_name(*f) == s)
 }
 
+/// Extended invisible/format set (proof57/64 parity): soft hyphen,
+/// ALM, Khmer inherent, MVS, ZW/bidi, invisible operators and
+/// deprecated formats, braille/Hangul blanks, interlinear
+/// annotation and tag characters. None render as themselves, so
+/// keeping them only lets hostile text spoof a clean identity.
+pub(crate) fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}' | '\u{061c}' | '\u{17b4}'..='\u{17b5}' | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                        | '\u{ffa0}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+                        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
 pub(crate) fn sanitize_text(s: &str, cap: usize) -> String {
     s.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}'
-                )
-        })
+        .filter(|c| !c.is_control() && !is_format_char(*c))
         .take(cap)
         .collect()
 }
@@ -353,18 +359,7 @@ fn csv_field(s: &str) -> String {
     // exported CSV cannot inject escapes when viewed in a terminal.
     let cleaned: String = s
         .chars()
-        .filter(|c| {
-            matches!(c, '\t' | '\r' | '\n')
-                || (!c.is_control()
-                    && !matches!(
-                        c,
-                        '\u{200b}'..='\u{200f}'
-                            | '\u{202a}'..='\u{202e}'
-                            | '\u{2060}'
-                            | '\u{2066}'..='\u{2069}'
-                            | '\u{feff}'
-                    ))
-        })
+        .filter(|c| matches!(c, '\t' | '\r' | '\n') || (!c.is_control() && !is_format_char(*c)))
         .take(4096)
         .collect();
     let s = &cleaned;
@@ -588,5 +583,22 @@ mod proof49_tests {
         let mut svcs = crate::demo_services();
         svcs[0].description = "\u{2060}=cmd".into();
         assert!(export_csv(&svcs).contains("'=cmd"), "{}", export_csv(&svcs));
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_sanitize_extended_invisible_and_csv() {
+        // Extended invisible/format set (proof57 parity): ALM, MVS,
+        // invisible operators/deprecated formats, interlinear
+        // annotation, Hangul/braille blanks, Khmer inherent, tags.
+        let s = "a\u{061c}b\u{180e}c\u{2061}d\u{206a}e\u{fff9}f\u{3164}g\u{ffa0}h\u{2800}i\u{17b4}j\u{e0041}k\u{00ad}l";
+        assert_eq!(sanitize_text(s, 64), "abcdefghijkl");
+        let mut svcs = crate::demo_services();
+        svcs[0].description = "\u{061c}\u{2061}=cmd".into();
+        assert!(export_csv(&svcs).contains("'=cmd"), "{}", export_csv(&svcs));
+        assert_eq!(crate::sanitize_untrusted(s, 64), "abcdefghijkl");
     }
 }

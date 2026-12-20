@@ -195,8 +195,11 @@ pub fn negotiate_action(suggested: Option<DropAction>, ctrl: bool, shift: bool) 
 /// instead of lossily inventing a different one (a path with an
 /// embedded NUL or newline must never reach file operations).
 pub(crate) fn is_format_char(c: char) -> bool {
-    matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{17b4}'..='\u{17b5}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{ffa0}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
 
 fn percent_decode(s: &str) -> Option<String> {
@@ -279,10 +282,11 @@ pub fn parse_uri_list(data: &str) -> Vec<PathBuf> {
                     Some((host, tail)) if !host.is_empty() => {
                         if let Some(decoded) = percent_decode(&format!("{host}/{tail}")) {
                             if decoded.len() <= MAX_DROP_PATH_BYTES {
-                                out.push(PathBuf::from(format!(
-                                    "\\\\{}",
-                                    decoded.replace('/', "\\")
-                                )));
+                                let p =
+                                    PathBuf::from(format!("\\\\{}", decoded.replace('/', "\\")));
+                                if !out.contains(&p) {
+                                    out.push(p);
+                                }
                             }
                         }
                         continue;
@@ -307,13 +311,19 @@ pub fn parse_uri_list(data: &str) -> Vec<PathBuf> {
                         && (b[2] == b':' || b[2] == b'|')
                         && b[3] == b'/'
                     {
-                        out.push(PathBuf::from(format!(
+                        let p = PathBuf::from(format!(
                             "{}:{}",
                             b[1] as char,
                             decoded[3..].replace('/', "\\")
-                        )));
+                        ));
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
                     } else {
-                        out.push(PathBuf::from(decoded));
+                        let p = PathBuf::from(decoded);
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
                     }
                 }
             }
@@ -326,7 +336,10 @@ pub fn parse_uri_list(data: &str) -> Vec<PathBuf> {
                         && matches!(line.as_bytes()[2], b'\\' | b'/')))))
             && !line.chars().any(|c| c.is_control() || is_format_char(c))
         {
-            out.push(PathBuf::from(line)); // plain path fallback (text/plain)
+            let p = PathBuf::from(line); // plain path fallback (text/plain)
+            if !out.contains(&p) {
+                out.push(p);
+            }
         }
     }
     out
@@ -932,7 +945,10 @@ mod tests {
         }
         // Caps: oversize payload and path count.
         assert!(parse_uri_list(&"x".repeat(MAX_URI_LIST_BYTES + 1)).is_empty());
-        let many = "file:///tmp/a\r\n".repeat(MAX_DROP_PATHS + 50);
+        // Unique paths (duplicates de-duplicate, proof64).
+        let many: String = (0..MAX_DROP_PATHS + 50)
+            .map(|i| format!("file:///tmp/a{i}\r\n"))
+            .collect();
         assert_eq!(parse_uri_list(&many).len(), MAX_DROP_PATHS);
         // Encode skips relative paths (would read as remote host).
         #[cfg(not(windows))]
@@ -1014,5 +1030,18 @@ mod proof52_tests {
             }
             assert_eq!(parse_uri_list(&encode_uri_list(&paths)), vec![ok]);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_uri_list_format_and_duplicates() {
+        let payload = "file:///tmp/a%20b\r\nfile:///tmp/a%20b\r\nfile:///tmp/%e2%81%a1evil\r\n/tmp/\u{3164}evil\n/tmp/ok\n";
+        assert_eq!(
+            parse_uri_list(payload),
+            vec![PathBuf::from("/tmp/a b"), PathBuf::from("/tmp/ok")]
+        );
     }
 }

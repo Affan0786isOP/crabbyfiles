@@ -350,11 +350,17 @@ pub fn validate_bus_name(name: &str) -> Result<()> {
     }
     if let Some(rest) = name.strip_prefix(':') {
         let mut parts = rest.split('.');
+        // Canonical unique name: no leading zeros (`:01.042` is
+        // not a spelling a bus assigns; accepting it lets
+        // garbled evidence read as a real peer identity). A
+        // zero part is real (`:1.0` is the first connection).
+        let canon = |s: &str| {
+            !s.is_empty()
+                && (s == "0" || !s.starts_with('0'))
+                && s.bytes().all(|c| c.is_ascii_digit())
+        };
         let ok = matches!((parts.next(), parts.next(), parts.next()),
-            (Some(a), Some(b), None)
-            if !a.is_empty() && !b.is_empty()
-                && a.bytes().all(|c| c.is_ascii_digit())
-                && b.bytes().all(|c| c.is_ascii_digit()));
+            (Some(a), Some(b), None) if canon(a) && canon(b));
         return if ok {
             Ok(())
         } else {
@@ -367,6 +373,7 @@ pub fn validate_bus_name(name: &str) -> Result<()> {
     for elem in name.split('.') {
         if elem.is_empty()
             || elem.as_bytes()[0].is_ascii_digit()
+            || elem.as_bytes()[0] == b'-'
             || !elem
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -2033,5 +2040,19 @@ mod proof40_tests {
             parse_auth_reply(b"REJECTED EXTERNAL DBUS_COOKIE_SHA1").unwrap(),
             AuthReply::Rejected(vec!["EXTERNAL".into(), "DBUS_COOKIE_SHA1".into()])
         );
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_bus_name_canonical() {
+        assert!(validate_bus_name(":1.42").is_ok());
+        assert!(validate_bus_name(":01.42").is_err());
+        assert!(validate_bus_name(":1.042").is_err());
+        assert!(validate_bus_name(":1.0").is_ok());
+        assert!(validate_bus_name("org.-example.App").is_err());
+        assert!(validate_bus_name("org.example.App-1").is_ok());
     }
 }

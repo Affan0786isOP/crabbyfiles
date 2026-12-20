@@ -707,18 +707,27 @@ fn expand_field(field: &str, lo: u32, hi: u32) -> Option<BTreeSet<u32>> {
     if field.len() > 4096 {
         return None;
     }
+    // Canonical digits only (`+1` is not a spelling systemd
+    // prints or accepts in a calendar field) and no duplicate
+    // values: `01,01` / `00..02,01` is garbled evidence, not a
+    // schedule to silently de-duplicate into a clean one.
+    let num = |s: &str| -> Option<u32> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
     let mut out = BTreeSet::new();
     for part in field.split(',') {
         let (range, step) = match part.split_once('/') {
-            Some((r, s)) => (r, s.parse::<u32>().ok().filter(|v| *v > 0)?),
+            Some((r, s)) => (r, num(s).filter(|v| *v > 0)?),
             None => (part, 1),
         };
         let (a, b) = if range == "*" {
             (lo, hi)
         } else if let Some((a, b)) = range.split_once("..") {
-            (a.parse().ok()?, b.parse().ok()?)
+            (num(a)?, num(b)?)
         } else {
-            let v: u32 = range.parse().ok()?;
+            let v: u32 = num(range)?;
             (v, v)
         };
         if a < lo || b > hi || a > b {
@@ -726,7 +735,9 @@ fn expand_field(field: &str, lo: u32, hi: u32) -> Option<BTreeSet<u32>> {
         }
         let mut v = a as u64;
         while v <= b as u64 {
-            out.insert(v as u32);
+            if !out.insert(v as u32) {
+                return None;
+            }
             v += step as u64;
             if out.len() > 4096 {
                 return None;
@@ -769,9 +780,13 @@ fn parse_weekdays(field: &str) -> Option<BTreeSet<u32>> {
             if a > b {
                 return None;
             }
-            out.extend(a..=b);
-        } else {
-            out.insert(weekday_number(part)?);
+            for d in a..=b {
+                if !out.insert(d) {
+                    return None;
+                }
+            }
+        } else if !out.insert(weekday_number(part)?) {
+            return None;
         }
     }
     (!out.is_empty()).then_some(out)
@@ -1161,7 +1176,45 @@ fn journal_top_level(line: &str) -> Option<Vec<(String, JournalValue)>> {
                 if start == pos {
                     return None;
                 }
-                JournalValue::Bare(line[start..pos].to_string())
+                // Bare values must be strict JSON literals/numbers;
+                // `tru`/`01`/`+1` makes the whole line malformed
+                // evidence, not a field to silently ignore.
+                let bare = &line[start..pos];
+                let valid = matches!(bare, "true" | "false" | "null") || {
+                    let s = bare.strip_prefix('-').unwrap_or(bare);
+                    let (int, rest) = match s.find(['.', 'e', 'E']) {
+                        Some(i) => (&s[..i], &s[i..]),
+                        None => (s, ""),
+                    };
+                    let int_ok = int == "0"
+                        || (!int.is_empty()
+                            && !int.starts_with('0')
+                            && int.bytes().all(|b| b.is_ascii_digit()));
+                    let rest_ok = if let Some(frac) = rest.strip_prefix('.') {
+                        let (frac, exp) = match frac.find(['e', 'E']) {
+                            Some(i) => (&frac[..i], &frac[i..]),
+                            None => (frac, ""),
+                        };
+                        !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) && exp_ok(exp)
+                    } else {
+                        exp_ok(rest)
+                    };
+                    fn exp_ok(exp: &str) -> bool {
+                        if exp.is_empty() {
+                            return true;
+                        }
+                        let Some(digits) = exp[1..].strip_prefix(['+', '-']).or(Some(&exp[1..]))
+                        else {
+                            return false;
+                        };
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    }
+                    int_ok && rest_ok
+                };
+                if !valid {
+                    return None;
+                }
+                JournalValue::Bare(bare.to_string())
             }
             None => return None,
         };
@@ -1206,23 +1259,26 @@ pub fn parse_journal_json(text: &str) -> Vec<JournalEntry> {
         };
         let message = message.clone();
         let epoch_us = match field("__REALTIME_TIMESTAMP") {
-            Some(JournalValue::Str(v)) => {
-                crate::parse_canonical_u64(v).and_then(|us| i64::try_from(us).ok())
-            }
+            Some(JournalValue::Str(v)) => crate::parse_canonical_u64(v)
+                .and_then(|us| i64::try_from(us).ok())
+                .filter(|us| *us > 0),
             _ => None,
         };
         let priority = match field("PRIORITY") {
             None => 6,
             Some(JournalValue::Str(v)) => match crate::parse_canonical_u64(v) {
                 Some(p) if p <= 7 => p as u8,
-                // Canonical but out of range folds to info, as before.
-                Some(_) => 6,
+                // Out of range is malformed evidence; folding it
+                // to info would downgrade a possible error.
+                Some(_) => continue,
                 None => continue,
             },
             Some(_) => continue,
         };
         let unit = match field("_SYSTEMD_UNIT").or_else(|| field("UNIT")) {
-            Some(JournalValue::Str(u)) => u.clone(),
+            // A unit identity that is not a valid unit id is
+            // dropped, never carried as a free-form spoof string.
+            Some(JournalValue::Str(u)) if crate::validate_service_id(u).is_ok() => u.clone(),
             _ => String::new(),
         };
         out.push(JournalEntry {
@@ -1421,13 +1477,10 @@ mod tests {
 
         let text = "{\"__REALTIME_TIMESTAMP\":\"1766051152000000\",\"PRIORITY\":\"3\",\"_SYSTEMD_UNIT\":\"sshd.service\",\"MESSAGE\":\"failed password=hunter2 for user\"}\nnot json\n{\"MESSAGE\":\"ok\",\"PRIORITY\":\"99\"}\n";
         let entries = parse_journal_json(text);
-        assert_eq!(entries.len(), 2);
+        // Out-of-range priority (99) rejects its line (proof64).
+        assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].priority_label(), "err");
         assert!(!entries[0].message.contains("hunter2"));
-        assert_eq!(
-            entries[1].priority, 6,
-            "out-of-range priority folds to info"
-        );
         assert!(entries[0].time_utc().unwrap().ends_with("UTC"));
     }
 }
@@ -1643,5 +1696,42 @@ mod proof49_tests {
         for good in ["tty1", "a-b_c:1", "queue1"] {
             assert!(validate_instance(good).is_ok(), "{good:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_journal_bare_priority_unit_timestamp_strict() {
+        // Invalid bare JSON values reject the line; valid bare
+        // true/null/number in other fields is fine.
+        assert!(parse_journal_json("{\"MESSAGE\":\"x\",\"X\":tru}").is_empty());
+        assert!(parse_journal_json("{\"MESSAGE\":\"x\",\"X\":01}").is_empty());
+        assert!(parse_journal_json("{\"MESSAGE\":\"x\",\"X\":+1}").is_empty());
+        assert_eq!(
+            parse_journal_json("{\"MESSAGE\":\"x\",\"X\":true,\"Y\":null,\"Z\":-1.5e3}").len(),
+            1
+        );
+        // Out-of-range priority is malformed evidence, never info.
+        assert!(parse_journal_json("{\"MESSAGE\":\"x\",\"PRIORITY\":\"99\"}").is_empty());
+        // Unit identity must be a valid unit id or empty, never a
+        // free-form spoof string; zero timestamp is unstamped.
+        let e = parse_journal_json(
+            "{\"MESSAGE\":\"x\",\"_SYSTEMD_UNIT\":\"evil unit\",\"__REALTIME_TIMESTAMP\":\"0\"}",
+        );
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].unit, "");
+        assert_eq!(e[0].epoch_us, None);
+    }
+    #[test]
+    fn proof64_calendar_plus_and_duplicates_refused() {
+        assert!(parse_on_calendar("*-*-* +1:00").is_err());
+        assert!(parse_on_calendar("*-*-* 01,01:00").is_err());
+        assert!(parse_on_calendar("*-*-* 00..02,01:00").is_err());
+        assert!(parse_on_calendar("Mon,Mon *-*-* 00:00").is_err());
+        assert!(parse_on_calendar("Mon..Wed,Tue *-*-* 00:00").is_err());
+        assert!(parse_on_calendar("*-*-* 00:00/+2").is_err());
+        assert!(parse_on_calendar("Mon *-*-* 01,02:00").is_ok());
     }
 }

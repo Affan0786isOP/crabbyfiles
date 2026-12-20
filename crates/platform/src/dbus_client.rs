@@ -119,7 +119,10 @@ fn percent_decode(value: &str) -> Result<String> {
     }
     let decoded = String::from_utf8(out)
         .map_err(|_| ClientError::InvalidAddress("address value is not UTF-8".into()))?;
-    if decoded.chars().any(|c| c.is_control()) {
+    if decoded
+        .chars()
+        .any(|c| c.is_control() || crate::dnd::is_format_char(c))
+    {
         return Err(ClientError::InvalidAddress(
             "control character in address value".into(),
         ));
@@ -231,11 +234,7 @@ pub fn parse_bus_addresses(address: &str) -> Result<Vec<BusAddress>> {
                 if host.is_empty()
                     || host.len() > 255
                     || host.chars().any(|c| {
-                        c.is_whitespace()
-                            || c.is_control()
-                            || matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}'
-                                | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
-                                | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                        c.is_whitespace() || c.is_control() || crate::dnd::is_format_char(c)
                     })
                 {
                     return Err(ClientError::InvalidAddress("bad tcp host".into()));
@@ -1058,5 +1057,20 @@ mod proof40_tests {
         assert!(parse_bus_addresses("tcp:host=local\u{202e}host,port=1234").is_err());
         assert!(parse_bus_addresses("unix:path=/run/bus").is_ok());
         assert!(parse_bus_addresses("tcp:host=localhost,port=1234").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_bus_address_format_chars_refused() {
+        // Percent-encoded invisible/format chars in any value, and
+        // extended format chars in a tcp host, are refused.
+        assert!(parse_bus_addresses("unix:path=/run/%e2%81%a1bus").is_err());
+        assert!(parse_bus_addresses("unix:path=/run/\u{061c}bus").is_err());
+        assert!(parse_bus_addresses("tcp:host=local\u{2061}host,port=1234").is_err());
+        assert!(parse_bus_addresses("tcp:host=local\u{3164}host,port=1234").is_err());
+        assert!(parse_bus_addresses("unix:path=/run/bus").is_ok());
     }
 }

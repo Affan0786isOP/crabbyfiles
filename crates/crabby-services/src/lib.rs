@@ -1940,14 +1940,7 @@ pub const AUDIT_FIELD_CAP: usize = 512;
 #[allow(dead_code)]
 pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
     text.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-                        | '\u{feff}'
-                )
-        })
+        .filter(|c| !c.is_control() && !bundle::is_format_char(*c))
         .take(max_chars)
         .collect()
 }

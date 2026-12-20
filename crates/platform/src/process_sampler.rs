@@ -54,9 +54,7 @@ pub const MAX_CORES: usize = 4096;
 /// a crafted image name), and cap its length.
 pub fn sanitize_process_name(name: &str) -> String {
     name.chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
+        .filter(|c| !c.is_control() && !crate::dnd::is_format_char(*c))
         .take(256)
         .collect()
 }
