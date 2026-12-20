@@ -41,7 +41,7 @@ use std::path::Path;
 
 use crabby_core::archive::{ArchiveError, ExtractionBudget};
 
-use crate::analysis::subtree_suffix;
+use crate::analysis::{destination_key, subtree_suffix};
 use crate::{
     cap_problems, create_archive, format_size, preflight_create, ArchiveDoc, ArchiveFormat,
     CreateFormat, CreateItem, CreateSpec, Encryption, PayloadCache, Result, MAX_CREATE_BYTES,
@@ -308,19 +308,51 @@ impl ArchiveDoc {
                     let Some(entry) = self.entries.get(*index) else {
                         continue;
                     };
-                    let new_name = new_name.trim().to_string();
-                    if new_name.is_empty() {
+                    // No silent trimming: surrounding
+                    // whitespace is part of the typed name
+                    // (and Windows-hostile), not noise to
+                    // discard on the user's behalf.
+                    if new_name.trim().is_empty() {
                         plan.problems
                             .push(format!("rename of {}: new name is empty", entry.name));
                         continue;
                     }
-                    if new_name == entry.name.trim_end_matches('/') || new_name == entry.name {
+                    if new_name.trim() != new_name.as_str() {
+                        plan.problems.push(format!(
+                            "rename of {}: new name {new_name:?} has leading/trailing whitespace",
+                            entry.name
+                        ));
+                        continue;
+                    }
+                    // Same destination in another spelling
+                    // (`./a.txt`, `a//b.txt` for `a/b.txt`) is
+                    // a no-op, not a rename.
+                    if destination_key(new_name) == destination_key(&entry.name) {
                         plan.problems.push(format!(
                             "rename of {}: new name is the same name",
                             entry.name
                         ));
                         continue;
                     }
+                    if destination_key(new_name).is_empty() {
+                        plan.problems.push(format!(
+                            "rename of {}: new name {new_name:?} has no destination component",
+                            entry.name
+                        ));
+                        continue;
+                    }
+                    if !entry.is_dir && (new_name.ends_with('/') || new_name.ends_with('\\')) {
+                        plan.problems.push(format!(
+                            "rename of {}: new name {new_name:?} is a folder shape; files cannot be renamed into folders",
+                            entry.name
+                        ));
+                        continue;
+                    }
+                    // Canonicalize spelling noise (`x//y`,
+                    // `x/./y`, backslash separators) in the
+                    // plan the user approves, instead of
+                    // storing it verbatim in the output.
+                    let new_name = destination_key(new_name);
                     if entry.is_dir {
                         let new_prefix = dir_prefix(&new_name);
                         renames.push((*index, new_prefix.clone()));
@@ -404,6 +436,7 @@ impl ArchiveDoc {
             .map(|(pos, (i, _, _))| (*i, pos))
             .collect();
         let rename_of = |index: usize| rename_map.get(&index).map(|n| n.to_string());
+        let zip_kinds = self.zip_encryptions();
         let mut resulting: Vec<Resulting> = Vec::new();
         let mut shells: Vec<CreateItem> = Vec::new();
         let mut budget = ExtractionBudget::default();
@@ -449,7 +482,7 @@ impl ArchiveDoc {
                 match &entry.encryption {
                     Encryption::Yes => {
                         plan.encrypted += 1;
-                        if !self.entry_decryptable(entry) {
+                        if !self.entry_decryptable(entry, zip_kinds.as_deref()) {
                             plan.problems.push(format!(
                                 "{} is password-protected with encryption that cannot be decrypted here",
                                 entry.name
@@ -636,8 +669,13 @@ impl ArchiveDoc {
             encrypted_decrypted: plan.encrypted,
             verified_entries: reopened.entries.len(),
             // Package/container metadata the edit drops is
-            // named exactly as convert names it.
-            warnings: self.conversion_warnings(),
+            // named exactly as convert names it, plus any
+            // modification times the output format clamped.
+            warnings: {
+                let mut warnings = self.conversion_warnings();
+                warnings.extend(crate::mtime_clamp_warnings(&items, &reopened));
+                warnings
+            },
         };
         Ok((bytes, report))
     }

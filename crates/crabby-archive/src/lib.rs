@@ -132,6 +132,8 @@ mod proof;
 mod proof2;
 #[cfg(test)]
 mod proof3;
+#[cfg(test)]
+mod proof4;
 pub use crabby_core::password_prompt;
 pub mod probe;
 pub mod strict;
@@ -1823,17 +1825,32 @@ impl ArchiveDoc {
     /// only when this is true, so archives whose only
     /// encryption is undecryptable (e.g. ZIP strong) never
     /// ask for a password that cannot help.
+    /// Every ZIP entry's encryption kind in one central-
+    /// directory pass. The per-entry `zip_entry_encryption`
+    /// re-parses the whole directory, so classifying a
+    /// many-entry encrypted listing entry-by-entry was
+    /// quadratic on attacker-chosen listings.
+    pub(crate) fn zip_encryptions(&self) -> Option<Vec<ZipEncryption>> {
+        if self.format != ArchiveKind::Core(ArchiveFormat::Zip) {
+            return None;
+        }
+        crabby_core::zipcrypto::zip_entry_encryptions(&self.data).ok()
+    }
+
     pub fn has_decryptable_encrypted(&self) -> bool {
+        let zip_kinds = self.zip_encryptions();
         self.entries.iter().any(|e| {
             e.encryption.is_encrypted()
                 && match self.format {
                     ArchiveKind::Core(ArchiveFormat::SevenZip | ArchiveFormat::Rar) => {
                         e.decryptable
                     }
-                    ArchiveKind::Core(ArchiveFormat::Zip) => matches!(
-                        zip_entry_encryption(&self.data, e.index),
-                        Ok(ZipEncryption::Traditional | ZipEncryption::WinZipAes)
-                    ),
+                    ArchiveKind::Core(ArchiveFormat::Zip) => zip_kinds
+                        .as_ref()
+                        .and_then(|kinds| kinds.get(e.index))
+                        .is_some_and(|kind| {
+                            matches!(kind, ZipEncryption::Traditional | ZipEncryption::WinZipAes)
+                        }),
                     _ => false,
                 }
         })
@@ -2364,7 +2381,12 @@ impl ArchiveDoc {
         // is trimmed, not misclassified as binary.
         let text_head = match std::str::from_utf8(head) {
             Ok(t) => Some(t),
-            Err(e) if e.valid_up_to() > 0 && truncated => {
+            // Only an *incomplete* multi-byte sequence at the
+            // cap (error_len None) trims to the valid prefix;
+            // an invalid byte inside the head is binary, even
+            // when more data follows it. valid_up_to may be 0
+            // (the split char starts the head): still text.
+            Err(e) if truncated && e.error_len().is_none() => {
                 std::str::from_utf8(&head[..e.valid_up_to()]).ok()
             }
             Err(_) => None,
@@ -2413,17 +2435,19 @@ impl ArchiveDoc {
     /// encrypted entries that cannot be decrypted (no
     /// password, ZIP strong) stay `EncryptedSkipped`.
     pub fn test_integrity_with_password(&self, password: Option<&[u8]>) -> IntegrityReport {
+        let zip_kinds = self.zip_encryptions();
         let decryptable = |entry: &EntryView| {
             entry.encryption.is_encrypted()
                 && password.is_some()
                 && ((self.format == ArchiveKind::Core(ArchiveFormat::SevenZip)
                     && entry.decryptable)
                     || (self.format == ArchiveKind::Core(ArchiveFormat::Rar) && entry.decryptable)
-                    || (self.format == ArchiveKind::Core(ArchiveFormat::Zip)
-                        && matches!(
-                            zip_entry_encryption(&self.data, entry.index),
-                            Ok(ZipEncryption::Traditional | ZipEncryption::WinZipAes)
-                        )))
+                    || zip_kinds
+                        .as_ref()
+                        .and_then(|kinds| kinds.get(entry.index))
+                        .is_some_and(|kind| {
+                            matches!(kind, ZipEncryption::Traditional | ZipEncryption::WinZipAes)
+                        }))
         };
         // Whole-archive bomb budget first: testing must never
         // inflate more than extraction would be allowed to
@@ -2555,6 +2579,12 @@ impl ArchiveDoc {
         overwrite: Overwrite,
         password: Option<&[u8]>,
     ) -> Result<ExtractReport> {
+        if indices.is_empty() {
+            // An empty selection is not a successful
+            // extraction of nothing (and must not create the
+            // destination as a side effect).
+            return Err(ArchiveError::Invalid("nothing selected to extract"));
+        }
         // A later split volume / multi-disk member cannot extract
         // on its own, however clean its listing looked.
         if self.probe.needs_other_volumes() {
@@ -2563,6 +2593,9 @@ impl ArchiveDoc {
             ));
         }
         // Validate names/types before creating dest at all.
+        // One central-directory pass for every selected
+        // encrypted ZIP entry, not one re-parse per entry.
+        let zip_kinds = self.zip_encryptions();
         let mut entries: Vec<&EntryView> = Vec::new();
         for &index in indices {
             let entry = self
@@ -2603,13 +2636,13 @@ impl ArchiveDoc {
                         ));
                     }
                 } else if self.format == ArchiveKind::Core(ArchiveFormat::Zip) {
-                    match zip_entry_encryption(&self.data, entry.index) {
-                        Ok(kind) => {
+                    match zip_kinds.as_ref().and_then(|kinds| kinds.get(entry.index)) {
+                        Some(kind) => {
                             if let Some(refusal) = kind.refusal() {
                                 return Err(refusal);
                             }
                         }
-                        Err(_) => {
+                        None => {
                             return Err(ArchiveError::Unsupported(
                                 "password-protected entry (password required)",
                             ));
@@ -2815,11 +2848,15 @@ impl ArchiveDoc {
         // One payload cache across verify and write passes:
         // package payloads decode once per extraction.
         let mut cache = PayloadCache::default();
-        for (entry, path, _) in &plan {
+        for (entry, _path, existed) in &plan {
             if entry.is_dir {
                 continue;
             }
-            if path.exists() && overwrite == Overwrite::Skip {
+            // Judge Skip by the plan-time existence the write
+            // pass uses, not a fresh exists(): a file planted
+            // after preflight must not skip verification and
+            // then be replaced under Skip.
+            if *existed && overwrite == Overwrite::Skip {
                 continue;
             }
             let bytes = self.read_entry_cached(entry.index, password, &mut cache)?;
@@ -3260,6 +3297,28 @@ fn container_views(
         .collect()
 }
 
+/// Entry name for a single-file wrapper stream that stores
+/// no name of its own: the display name minus the wrapper
+/// extension (`notes.txt.xz` -> `notes.txt`), never a bare
+/// invented "data" when the name says what the file is. A
+/// traversal-shaped display name stays traversal-shaped in
+/// the listing, so health/extraction judge it as such
+/// instead of the name being silently laundered to its
+/// basename. `None` when nothing usable remains.
+fn wrapper_entry_name(display_name: &str, extensions: &[&str]) -> Option<String> {
+    let base = display_name;
+    let lower = base.to_ascii_lowercase();
+    let mut stem = base;
+    for ext in extensions {
+        if lower.ends_with(ext) && base.len() > ext.len() {
+            stem = &base[..base.len() - ext.len()];
+            break;
+        }
+    }
+    let stem = stem.trim();
+    (!stem.is_empty() && stem != "." && stem != "..").then(|| stem.to_string())
+}
+
 fn build_entries(
     format: ArchiveKind,
     display_name: &str,
@@ -3337,12 +3396,8 @@ fn build_entries(
                 // Single wrapped file: name it from the stream
                 // name (`notes.txt.lz4` -> `notes.txt`), never
                 // a bare invented "data" when the name says.
-                let lower = display_name.to_ascii_lowercase();
-                let name = if lower.ends_with(".lz4") && display_name.len() > 4 {
-                    display_name[..display_name.len() - 4].to_string()
-                } else {
-                    "data".to_string()
-                };
+                let name = wrapper_entry_name(display_name, &[".lz4"])
+                    .unwrap_or_else(|| "data".to_string());
                 Ok(vec![EntryView {
                     index: 0,
                     name,
@@ -3494,20 +3549,29 @@ fn build_entries(
             let (inner, name, mtime) = match format {
                 ArchiveKind::Core(ArchiveFormat::Gzip) => (
                     crabby_core::tar::gunzip_capped(data, wrapper_decode_cap(data.len() as u64))?,
-                    crabby_core::tar::gzip_filename(data),
+                    // Stored FNAME wins; without one, the
+                    // display name still says what this is.
+                    crabby_core::tar::gzip_filename(data)
+                        .or_else(|| wrapper_entry_name(display_name, &[".gz", ".tgz"])),
                     crabby_core::tar::gzip_mtime(data)
                         .filter(|&m| m != 0)
                         .map(|m| m as i64),
                 ),
-                ArchiveKind::Core(ArchiveFormat::Xz) => {
-                    (crabby_core::xz::decode_xz(data)?, None, None)
-                }
-                ArchiveKind::Core(ArchiveFormat::Bzip2) => {
-                    (crabby_core::bzip2::decode_bzip2(data)?, None, None)
-                }
-                ArchiveKind::Core(ArchiveFormat::Zstd) => {
-                    (crabby_core::zstd::decode_zstd(data)?, None, None)
-                }
+                ArchiveKind::Core(ArchiveFormat::Xz) => (
+                    crabby_core::xz::decode_xz(data)?,
+                    wrapper_entry_name(display_name, &[".xz", ".txz"]),
+                    None,
+                ),
+                ArchiveKind::Core(ArchiveFormat::Bzip2) => (
+                    crabby_core::bzip2::decode_bzip2(data)?,
+                    wrapper_entry_name(display_name, &[".bz2", ".tbz2"]),
+                    None,
+                ),
+                ArchiveKind::Core(ArchiveFormat::Zstd) => (
+                    crabby_core::zstd::decode_zstd(data)?,
+                    wrapper_entry_name(display_name, &[".zst"]),
+                    None,
+                ),
                 _ => return Err(ArchiveError::Unsupported("archive format")),
             };
             let budget = ExtractionBudget::default();
@@ -3727,6 +3791,9 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
             CreateProblem::FileIsParent(_) => "archive entry is both a file and a parent directory",
             CreateProblem::WindowsHostile(_) => "entry name Windows cannot extract as-is",
             CreateProblem::DirWithData(_) => "directory entry carries data that would be dropped",
+            CreateProblem::FolderShapedFile(_) => "file entry is named like a folder",
+            CreateProblem::TooManyItems => "too many items for one archive",
+            CreateProblem::TooLarge => "items exceed the in-memory create limit",
             CreateProblem::Truncated(_) => "too many create problems",
         }));
     }
@@ -3819,6 +3886,29 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
                 Ok(tar)
             }
         }
+    }
+}
+
+/// Modification times the output format could not carry
+/// exactly (ZIP DOS time clamps pre-1980 / post-2107 and
+/// rounds to 2-second steps): counted and named, so a
+/// conversion never reports a clean carry-over of times it
+/// silently changed. Unknown (`None`) source times are the
+/// writer's documented default, not a clamp.
+pub(crate) fn mtime_clamp_warnings(items: &[CreateItem], reopened: &ArchiveDoc) -> Vec<String> {
+    let clamped = items
+        .iter()
+        .zip(reopened.entries.iter())
+        .filter(|(item, entry)| {
+            item.modified_unix.is_some() && item.modified_unix != entry.modified_unix
+        })
+        .count();
+    if clamped == 0 {
+        Vec::new()
+    } else {
+        vec![format!(
+            "{clamped} modification time(s) could not be represented exactly in the output format and were clamped/rounded"
+        )]
     }
 }
 
@@ -3973,7 +4063,19 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
         .unwrap_or(display_name);
     let cleaned: String = base
         .chars()
-        .map(|c| if c.is_control() { '-' } else { c })
+        .map(|c| {
+            if c.is_control()
+                || matches!(c,
+                    '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}')
+            {
+                '-'
+            } else {
+                c
+            }
+        })
         .collect();
     let name = cleaned.trim_end_matches(" (sample)");
     let lower = name.to_ascii_lowercase();
@@ -3994,22 +4096,39 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
         }
     }
     let stem = if stem.is_empty() { "archive" } else { stem };
-    format!("{stem}-converted.{}", spec.format.extension())
+    // Bound the result to one filename component (255 bytes
+    // on ext4/NTFS/APFS): a 400-char display name otherwise
+    // produced a name no filesystem would accept, and the
+    // caller only learned at create_new time.
+    let suffix = format!("-converted.{}", spec.format.extension());
+    let budget = 255usize.saturating_sub(suffix.len());
+    let mut stem = stem.to_string();
+    while stem.len() > budget {
+        stem.pop();
+    }
+    let stem = stem.trim_end_matches(['.', ' ']);
+    let stem = if stem.is_empty() { "archive" } else { stem };
+    format!("{stem}{suffix}")
 }
 
 impl ArchiveDoc {
     /// Whether this entry's encryption can actually be decrypted
     /// with a password (mirrors the read/extract gates).
-    pub(crate) fn entry_decryptable(&self, entry: &EntryView) -> bool {
+    pub(crate) fn entry_decryptable(
+        &self,
+        entry: &EntryView,
+        zip_kinds: Option<&[ZipEncryption]>,
+    ) -> bool {
         if !entry.encryption.is_encrypted() {
             return false;
         }
         match self.format {
             ArchiveKind::Core(ArchiveFormat::SevenZip | ArchiveFormat::Rar) => entry.decryptable,
-            ArchiveKind::Core(ArchiveFormat::Zip) => matches!(
-                zip_entry_encryption(&self.data, entry.index),
-                Ok(ZipEncryption::Traditional | ZipEncryption::WinZipAes)
-            ),
+            ArchiveKind::Core(ArchiveFormat::Zip) => zip_kinds
+                .and_then(|kinds| kinds.get(entry.index))
+                .is_some_and(|kind| {
+                    matches!(kind, ZipEncryption::Traditional | ZipEncryption::WinZipAes)
+                }),
             _ => false,
         }
     }
@@ -4096,6 +4215,7 @@ impl ArchiveDoc {
             None => (0..self.entries.len()).collect(),
         };
         let mut seen: HashSet<usize> = HashSet::new();
+        let zip_kinds = self.zip_encryptions();
         let mut shells: Vec<CreateItem> = Vec::new();
         // Per-entry bomb budget, mirroring extraction exactly:
         // without it a >100:1 entry laundered by a large stored
@@ -4140,7 +4260,7 @@ impl ArchiveDoc {
             match &entry.encryption {
                 Encryption::Yes => {
                     plan.encrypted += 1;
-                    if !self.entry_decryptable(entry) {
+                    if !self.entry_decryptable(entry, zip_kinds.as_deref()) {
                         plan.problems.push(format!(
                             "{} is password-protected with encryption that cannot be decrypted here",
                             entry.name
@@ -4285,7 +4405,11 @@ impl ArchiveDoc {
             bytes_out: bytes.len() as u64,
             encrypted_decrypted: plan.encrypted,
             verified_entries: reopened.entries.len(),
-            warnings: self.conversion_warnings(),
+            warnings: {
+                let mut warnings = self.conversion_warnings();
+                warnings.extend(mtime_clamp_warnings(&items, &reopened));
+                warnings
+            },
         };
         Ok((bytes, report))
     }
@@ -4718,6 +4842,13 @@ pub enum QueueState {
     /// target could be anywhere); shown in the queue so the
     /// user sees why it will not be included.
     Symlink,
+    /// Present but never archivable as-is: a special file
+    /// (FIFO/device/socket) or a name the create preflight
+    /// would refuse (Windows-hostile, backslash, control or
+    /// bidi characters). Queuing it as Ready was false-ready:
+    /// expansion then skipped it or creation refused the
+    /// whole queue.
+    Unsupported,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4782,10 +4913,16 @@ impl DropQueue {
             // preflight then refused the whole queue).
             let duplicate_name =
                 ready_names.contains(&crate::analysis::destination_fold(&archive_name));
+            let unsupported = meta.as_ref().is_some_and(|m| !m.is_dir() && !m.is_file())
+                || archive_name.contains('\\')
+                || unsafe_entry_name(&archive_name)
+                || crate::analysis::windows_hostile_name(&archive_name);
             let state = if meta.is_none() || nameless {
                 QueueState::Missing
             } else if is_symlink {
                 QueueState::Symlink
+            } else if unsupported {
+                QueueState::Unsupported
             } else if duplicate_name {
                 QueueState::Duplicate
             } else {
@@ -4854,6 +4991,7 @@ impl DropQueue {
     pub fn expand(&self) -> Result<(Vec<CreateItem>, Vec<String>)> {
         let mut out = Vec::new();
         let mut warnings = Vec::new();
+        let mut suppressed = 0usize;
         let mut total_bytes: u64 = 0;
         for item in self.items.iter().filter(|i| i.state == QueueState::Ready) {
             expand_path(
@@ -4863,7 +5001,13 @@ impl DropQueue {
                 &mut total_bytes,
                 &mut out,
                 &mut warnings,
+                &mut suppressed,
             )?;
+        }
+        if suppressed > 0 {
+            warnings.push(format!(
+                "... and {suppressed} more expansion warning(s) (truncated)"
+            ));
         }
         cap_problems(&mut warnings);
         Ok((out, warnings))
@@ -4893,6 +5037,18 @@ impl DropQueue {
     }
 }
 
+/// Bounded expansion-warning sink: a tree of 100k symlinks
+/// must not materialize 100k warning strings before the
+/// caller's cap runs; the tail is counted, never dropped
+/// silently.
+fn expand_warn(warnings: &mut Vec<String>, suppressed: &mut usize, message: String) {
+    if warnings.len() < 64 {
+        warnings.push(message);
+    } else {
+        *suppressed += 1;
+    }
+}
+
 fn expand_path(
     path: &Path,
     archive_name: &str,
@@ -4900,6 +5056,7 @@ fn expand_path(
     total_bytes: &mut u64,
     out: &mut Vec<CreateItem>,
     warnings: &mut Vec<String>,
+    suppressed: &mut usize,
 ) -> Result<()> {
     if depth > MAX_CREATE_DEPTH {
         return Err(ArchiveError::LimitExceeded(format!(
@@ -4912,17 +5069,38 @@ fn expand_path(
         )));
     }
     let meta = fs::symlink_metadata(path)?;
+    if path.file_name().is_some_and(|name| name.to_str().is_none()) {
+        // The archive name is the lossy rendering; archiving
+        // under a mangled name silently is a false claim
+        // about what was stored.
+        expand_warn(
+            warnings,
+            suppressed,
+            format!(
+                "name is not valid UTF-8; archived as {archive_name:?}: {}",
+                path.display()
+            ),
+        );
+    }
     if meta.file_type().is_symlink() {
-        warnings.push(format!("skipped symlink: {}", path.display()));
+        expand_warn(
+            warnings,
+            suppressed,
+            format!("skipped symlink: {}", path.display()),
+        );
         return Ok(());
     }
     if !meta.is_dir() && !meta.is_file() {
         // FIFO/device/socket: opening a FIFO would block the app
         // forever; special files are never archived.
-        warnings.push(format!(
-            "skipped special file (not a regular file): {}",
-            path.display()
-        ));
+        expand_warn(
+            warnings,
+            suppressed,
+            format!(
+                "skipped special file (not a regular file): {}",
+                path.display()
+            ),
+        );
         return Ok(());
     }
     if meta.is_dir() {
@@ -4946,16 +5124,21 @@ fn expand_path(
             }
             match entry {
                 Ok(e) => children.push(e.path()),
-                Err(e) => warnings.push(format!(
-                    "skipped unreadable entry in {}: {e}",
-                    path.display()
-                )),
+                Err(e) => expand_warn(
+                    warnings,
+                    suppressed,
+                    format!("skipped unreadable entry in {}: {e}", path.display()),
+                ),
             }
         }
         children.sort();
         for child in children {
             let Some(name) = child.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                warnings.push(format!("skipped nameless entry: {}", child.display()));
+                expand_warn(
+                    warnings,
+                    suppressed,
+                    format!("skipped nameless entry: {}", child.display()),
+                );
                 continue;
             };
             expand_path(
@@ -4965,6 +5148,7 @@ fn expand_path(
                 total_bytes,
                 out,
                 warnings,
+                suppressed,
             )?;
         }
     } else {
@@ -4988,9 +5172,17 @@ fn expand_path(
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(libc_o_nofollow());
+            // O_NONBLOCK as well as O_NOFOLLOW: a regular
+            // file swapped for a FIFO after the metadata
+            // check must not block the open forever.
+            opts.custom_flags(libc_o_nofollow() | libc_o_nonblock());
         }
         let file = opts.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(ArchiveError::Invalid(
+                "queued file changed type while queueing; try again",
+            ));
+        }
         let mut data = Vec::new();
         file.take(meta.len() + 1).read_to_end(&mut data)?;
         if data.len() as u64 > meta.len() {
@@ -5004,6 +5196,30 @@ fn expand_path(
         });
     }
     Ok(())
+}
+
+/// `O_NONBLOCK` without a libc dependency: Linux 04000,
+/// macOS/BSD 0x0004.
+#[cfg(unix)]
+fn libc_o_nonblock() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    {
+        0o4000
+    }
 }
 
 /// `O_NOFOLLOW` without a libc dependency (pure-Rust policy):
@@ -5127,7 +5343,9 @@ pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
+    // Promote on the rounded value too: 1 MiB - 1 byte is
+    // "1.0 MB", never "1024.0 KB".
+    while unit < UNITS.len() - 1 && (value >= 1024.0 || (unit > 0 && value >= 1023.95)) {
         value /= 1024.0;
         unit += 1;
     }
