@@ -1215,7 +1215,8 @@ impl SnapshotManifest {
                     }
                     m.version = parts
                         .get(1)
-                        .and_then(|v| v.parse().ok())
+                        .and_then(|v| parse_canonical_u64(v))
+                        .and_then(|v| u32::try_from(v).ok())
                         .ok_or_else(|| bad("bad version"))?;
                     if m.version != MANIFEST_VERSION {
                         return Err(bad(&format!("unsupported version {}", m.version)));
@@ -1243,7 +1244,7 @@ impl SnapshotManifest {
                     }
                     m.created_unix = parts
                         .get(1)
-                        .and_then(|v| v.parse().ok())
+                        .and_then(|v| parse_canonical_u64(v))
                         .ok_or_else(|| bad("bad created"))?
                 }
                 "parent" => {
@@ -1323,17 +1324,17 @@ impl SnapshotManifest {
                     let rel_path =
                         unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
                     check_rel_path(&rel_path)?;
-                    let modified_unix: u64 = parts[2].parse().map_err(|_| bad("bad dir mtime"))?;
+                    let modified_unix: u64 =
+                        parse_canonical_u64(parts[2]).ok_or_else(|| bad("bad dir mtime"))?;
                     // Strict octal like `mode` records, or `-`
                     // for a platform with no mode to record.
                     let mode = if parts[3] == "-" {
                         None
                     } else {
-                        if parts[3].is_empty()
-                            || parts[3].len() > 4
+                        if parts[3].len() != 4
                             || !parts[3].bytes().all(|b| (b'0'..=b'7').contains(&b))
                         {
-                            return Err(bad("dir mode is not octal permission bits"));
+                            return Err(bad("dir mode is not canonical 4-digit octal"));
                         }
                         let mode = u32::from_str_radix(parts[3], 8)
                             .map_err(|_| bad("dir mode is not octal permission bits"))?;
@@ -1366,8 +1367,9 @@ impl SnapshotManifest {
                     }
                     m.files.push(FileEntry {
                         rel_path,
-                        size: parts[2].parse().map_err(|_| bad("bad size"))?,
-                        modified_unix: parts[3].parse().map_err(|_| bad("bad mtime"))?,
+                        size: parse_canonical_u64(parts[2]).ok_or_else(|| bad("bad size"))?,
+                        modified_unix: parse_canonical_u64(parts[3])
+                            .ok_or_else(|| bad("bad mtime"))?,
                         sha256_hex: parts[4].to_ascii_lowercase(),
                         chunks: Vec::new(),
                         mode: None,
@@ -1384,8 +1386,12 @@ impl SnapshotManifest {
                     if !is_sha256_hex(parts[3]) {
                         return Err(bad("chunk sha256 is not 64 hex digits"));
                     }
-                    let index: usize = parts[2].parse().map_err(|_| bad("bad chunk index"))?;
-                    let len: u32 = parts[4].parse().map_err(|_| bad("bad chunk len"))?;
+                    let index: usize = parse_canonical_u64(parts[2])
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(|| bad("bad chunk index"))?;
+                    let len: u32 = parse_canonical_u64(parts[4])
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| bad("bad chunk len"))?;
                     if len as usize > dedup::CHUNK_MAX_LEN {
                         return Err(bad("chunk len exceeds the format maximum"));
                     }
@@ -1412,11 +1418,9 @@ impl SnapshotManifest {
                     check_rel_path(&rel_path)?;
                     // Strict octal, no sign/prefix, within the
                     // recorded range: anything else is splicing.
-                    if parts[2].is_empty()
-                        || parts[2].len() > 4
-                        || !parts[2].bytes().all(|b| (b'0'..=b'7').contains(&b))
+                    if parts[2].len() != 4 || !parts[2].bytes().all(|b| (b'0'..=b'7').contains(&b))
                     {
-                        return Err(bad("mode is not octal permission bits"));
+                        return Err(bad("mode is not canonical 4-digit octal"));
                     }
                     let mode = u32::from_str_radix(parts[2], 8)
                         .map_err(|_| bad("mode is not octal permission bits"))?;
@@ -1466,8 +1470,9 @@ impl SnapshotManifest {
         // tab/newline/CR, and only job_name/sources may carry
         // those. Anything else is a spliced manifest.
         let bad_control = |s: &str, allow_ws: bool| {
-            s.chars()
-                .any(|c| c.is_control() && !(allow_ws && matches!(c, '\t' | '\n' | '\r')))
+            has_invisible_format(s)
+                || s.chars()
+                    .any(|c| c.is_control() && !(allow_ws && matches!(c, '\t' | '\n' | '\r')))
         };
         if bad_control(&m.snapshot_id, false)
             || bad_control(&m.job_id, false)
@@ -1772,6 +1777,34 @@ pub fn check_case_collisions<'a>(paths: impl Iterator<Item = &'a str>) -> Result
 /// quarantine record is corruption or hand-editing, not a hash.
 pub fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Canonical unsigned decimal as the writers emit it: digits
+/// only, no sign, no leading zero on a multi-digit value.
+/// `+1`/`001` spellings of a manifest number are a second
+/// identity for the same record, refused (proof54).
+pub(crate) fn parse_canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Invisible format characters (bidi controls, zero-width,
+/// word joiner, BOM) that spoof rendered identities.
+pub(crate) fn has_invisible_format(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}')
+    })
+}
+
+/// Lowercase-only SHA-256 hex, the only spelling writers emit.
+pub(crate) fn is_lower_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn escape(s: &str) -> String {
@@ -10663,5 +10696,26 @@ mod hardlink_tests {
             SnapshotManifest::from_text(&ok).unwrap().files[0].rel_path,
             "a%b.txt"
         );
+    }
+
+    #[test]
+    fn proof54_manifest_canonical_numbers_and_lowercase_hashes() {
+        let hash = "ab".repeat(32);
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJ\ncreated\t1\nparent\t-\nsource\t/src\n";
+        for bad in [
+            base.replace("\t1\nsnapshot", "\t01\nsnapshot"),
+            base.replace("\t1\nsnapshot", "\t+1\nsnapshot"),
+            base.replace("created\t1", "created\t001"),
+            base.replace("created\t1", "created\t+1"),
+            format!("{base}file\ta.txt\t01\t0\t{hash}\n"),
+            format!("{base}file\ta.txt\t1\t00\t{hash}\n"),
+            format!("{base}dir\td\t001\t0755\n"),
+            format!("{base}file\ta.txt\t1\t0\t{hash}\nchunk\ta.txt\t00\t{hash}\t1\n"),
+            format!("{base}file\ta.txt\t1\t0\t{hash}\nchunk\ta.txt\t0\t{hash}\t01\n"),
+            base.replace("snapshot\ts1", "snapshot\ts\u{202e}1"),
+        ] {
+            assert!(SnapshotManifest::from_text(&bad).is_err(), "{bad:?}");
+        }
+        assert!(SnapshotManifest::from_text(&format!("{base}file\ta.txt\t1\t0\t{hash}\n")).is_ok());
     }
 }
