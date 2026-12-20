@@ -1147,6 +1147,39 @@ pub fn plan_optional(
         ));
         return plan;
     }
+    // Duplicate offered/installed records (case-insensitively)
+    // are inconsistent facts, not last-wins: a revoked offer
+    // followed by a clean duplicate must not resolve clean.
+    for (label, ids) in [
+        (
+            "offered",
+            offered
+                .iter()
+                .map(|o| o.app_id.to_ascii_lowercase())
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "installed",
+            installed
+                .iter()
+                .map(|(id, _)| id.to_ascii_lowercase())
+                .collect::<Vec<_>>(),
+        ),
+    ] {
+        let mut seen: Vec<&String> = Vec::new();
+        for id in &ids {
+            if seen.contains(&id) {
+                plan.blockers.push(format!(
+                    "duplicate {label} record for {id}; refusing to guess"
+                ));
+            } else {
+                seen.push(id);
+            }
+        }
+    }
+    if !plan.blockers.is_empty() {
+        return plan;
+    }
     let offered_map: HashMap<&str, &OfferedApp> =
         offered.iter().map(|o| (o.app_id.as_str(), o)).collect();
     let installed_map: HashMap<&str, &Version> =
@@ -1566,6 +1599,48 @@ mod tests {
             kind,
             range: range.into(),
         }
+    }
+
+    #[test]
+    fn proof51_duplicate_offered_or_installed_is_a_blocker_not_last_wins() {
+        // A revoked offer followed by a clean duplicate must
+        // not silently resolve to the clean one.
+        let mut revoked = offer("editor", "2.0.0", 100);
+        revoked.revoked = true;
+        let offered = vec![revoked, offer("editor", "2.0.0", 100)];
+        let plan = plan_optional(
+            &["editor".into()],
+            &[],
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(!plan.can_proceed(), "{}", plan.summary());
+        assert!(
+            plan.blockers.iter().any(|b| b.contains("duplicate")),
+            "{:?}",
+            plan.blockers
+        );
+        // Conflicting duplicate installed records likewise.
+        let offered = vec![offer("editor", "2.0.0", 100)];
+        let plan = plan_optional(
+            &["editor".into()],
+            &[],
+            &offered,
+            &[("editor".into(), v("1.0.0")), ("editor".into(), v("3.0.0"))],
+            &OptionalPolicy::new(),
+        );
+        assert!(!plan.can_proceed(), "{}", plan.summary());
+        // Case-variant duplicates are the same app.
+        let offered = vec![offer("editor", "2.0.0", 100), offer("EDITOR", "2.0.0", 100)];
+        let plan = plan_optional(
+            &["editor".into()],
+            &[],
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(!plan.can_proceed(), "{}", plan.summary());
     }
 
     #[test]

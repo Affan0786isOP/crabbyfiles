@@ -32,7 +32,10 @@ fn valid_text(text: &str, what: &str) -> Result<(), String> {
     if text.chars().count() > 120 {
         return Err(format!("parental {what} over 120 chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || crate::is_format_char(c))
+    {
         return Err(format!("parental {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -71,6 +74,9 @@ fn parse_age(text: &str, what: &str) -> Result<u64, String> {
         .trim()
         .parse()
         .map_err(|_| format!("parental {what} {text:?} is not an age"))?;
+    if age.to_string() != text.trim() {
+        return Err(format!("parental {what} {text:?} is not a canonical age"));
+    }
     if age > MAX_AGE {
         return Err(format!(
             "parental {what} {age} outside 0..={MAX_AGE}; refusing"
@@ -841,6 +847,19 @@ mod tests {
             .is_err());
         assert!(FamilyProfile::parse_spec("Kids|99|no|yes|").is_err());
         assert!(FamilyProfile::parse_spec("pin=1234|12|no|yes|").is_err());
+    }
+
+    #[test]
+    fn proof51_format_chars_cannot_spoof_blocked_category() {
+        // A zero-width/bidi suffix makes the blocked category
+        // compare unequal to the rating's plain category, so
+        // the gate would allow what it claims to block.
+        assert!(FamilyProfile::parse_spec("Kids|12|yes|no|gambling\u{200b}").is_err());
+        assert!(FamilyProfile::parse_spec("Kids|12|yes|no|gambling\u{202e}").is_err());
+        assert!(AppRating::parse_spec("com.example.app|3|gambling\u{200b}||no").is_err());
+        assert!(FamilyProfile::parse_spec("Ki\u{200b}ds|12|yes|no|").is_err());
+        // Non-canonical age spelling.
+        assert!(FamilyProfile::parse_spec("Kids|+012|yes|no|").is_err());
     }
 
     #[test]

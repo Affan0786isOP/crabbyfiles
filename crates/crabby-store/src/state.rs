@@ -337,9 +337,10 @@ impl StoreState {
                 if version.raw != v.split_once('|').map(|(_, raw)| raw).unwrap_or("") {
                     return Err(bad("version is not canonical"));
                 }
-                if state.installed.insert(id.to_string(), version).is_some() {
+                if state.installed.keys().any(|k| k.eq_ignore_ascii_case(id)) {
                     return Err(bad("duplicate installed app"));
                 }
+                state.installed.insert(id.to_string(), version);
             } else if let Some(v) = line.strip_prefix("history: ") {
                 let (id, rest) = v
                     .split_once('|')
@@ -348,6 +349,13 @@ impl StoreState {
                     return Err(bad("bad app id"));
                 }
                 let parsed = VersionHistory::decode(&format!("{rest}\n")).map_err(|e| bad(&e))?;
+                if state
+                    .history
+                    .keys()
+                    .any(|k| k != id && k.eq_ignore_ascii_case(id))
+                {
+                    return Err(bad("duplicate history app"));
+                }
                 state
                     .history
                     .entry(id.to_string())
@@ -357,15 +365,17 @@ impl StoreState {
             } else if let Some(v) = line.strip_prefix("pinned: ") {
                 let (id, version) =
                     parse_id_version(v).ok_or_else(|| bad("pinned needs id|version"))?;
-                if state.pinned.insert(id, version).is_some() {
+                if state.pinned.keys().any(|k| k.eq_ignore_ascii_case(&id)) {
                     return Err(bad("duplicate pinned app"));
                 }
+                state.pinned.insert(id, version);
             } else if let Some(v) = line.strip_prefix("skipped: ") {
                 let (id, version) =
                     parse_id_version(v).ok_or_else(|| bad("skipped needs id|version"))?;
-                if state.skipped.insert(id, version).is_some() {
+                if state.skipped.keys().any(|k| k.eq_ignore_ascii_case(&id)) {
                     return Err(bad("duplicate skipped app"));
                 }
+                state.skipped.insert(id, version);
             } else if let Some(v) = line.strip_prefix("hold-until-unix: ") {
                 if state.hold_until_unix.is_some() {
                     return Err(bad("duplicate hold-until-unix"));
@@ -389,7 +399,7 @@ impl StoreState {
                     return Err(bad("journal needs epoch|kind|app|from|to"));
                 }
                 let epoch: i64 = parts[0].parse().map_err(|_| bad("bad journal epoch"))?;
-                if epoch < 0 || epoch.to_string() != parts[0] {
+                if epoch <= 0 || epoch.to_string() != parts[0] {
                     return Err(bad("bad journal epoch"));
                 }
                 let kind =
@@ -792,8 +802,21 @@ pub fn state_path(home: &Path) -> PathBuf {
 /// A present-but-malformed file is an error, never a reset.
 pub fn load_state(home: &Path) -> Result<Option<StoreState>, String> {
     let path = state_path(home);
-    if !path.is_file() {
-        return Ok(None);
+    // Only absence is Ok(None). A symlink, directory or other
+    // non-file is present-but-malformed: treating it as absent
+    // would silently reset installed/history and the
+    // anti-rollback clock, and following a symlink would read
+    // state from wherever it points.
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "store state {} is not a regular non-symlink file; refusing",
+            path.display()
+        ));
     }
     // Bounded read: a state file is small; never slurp an
     // unbounded file a tamperer planted in the store home.
@@ -815,8 +838,26 @@ pub fn load_state(home: &Path) -> Result<Option<StoreState>, String> {
 }
 
 pub fn save_state(home: &Path, state: &StoreState) -> Result<PathBuf, String> {
+    // Refuse to persist a state the strict decoder would not
+    // read back identically: public fields must not smuggle
+    // record injection (a newline in device_id minting an
+    // installed: line) into the file.
+    let encoded = state.encode();
+    match StoreState::decode(&encoded) {
+        Ok(round_trip) if round_trip == *state => {}
+        Ok(_) => return Err("store state does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("store state is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = state_path(home);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "store state {} is not a regular non-symlink file; refusing to overwrite",
+                path.display()
+            ));
+        }
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
     let tmp = home.join(format!(
@@ -833,8 +874,7 @@ pub fn save_state(home: &Path, state: &StoreState) -> Result<PathBuf, String> {
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(state.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -848,15 +888,11 @@ pub fn save_state(home: &Path, state: &StoreState) -> Result<PathBuf, String> {
             Ok(path)
         }
         Err(e) => {
-            if path.exists() {
-                let _ = fs::remove_file(&path);
-                fs::rename(&tmp, &path)
-                    .map(|_| path)
-                    .map_err(|_| e.to_string())
-            } else {
-                let _ = fs::remove_file(&tmp);
-                Err(e.to_string())
-            }
+            // Never delete the destination to force the rename:
+            // a failed save must leave the previous state (and
+            // its anti-rollback clock) intact.
+            let _ = fs::remove_file(&tmp);
+            Err(e.to_string())
         }
     }
 }
@@ -895,6 +931,71 @@ mod tests {
         )
         .is_err());
         assert!(StoreState::decode("crabby-store-state v1\ninstalled: a|1.0.0\n").is_err());
+    }
+
+    #[test]
+    fn proof51_decode_rejects_case_variant_duplicates_and_epoch_zero_journal() {
+        // Installed/pinned/skipped ids become directory names;
+        // case variants are one app on case-insensitive
+        // filesystems and must not both load.
+        for bad in [
+            "crabby-store-state v1\nchannel: stable\ninstalled: com.example.app|1.0.0\ninstalled: COM.EXAMPLE.APP|2.0.0\n",
+            "crabby-store-state v1\nchannel: stable\npinned: com.example.app|1.0.0\npinned: Com.Example.App|2.0.0\n",
+            "crabby-store-state v1\nchannel: stable\nskipped: com.example.app|1.0.0\nskipped: COM.EXAMPLE.APP|2.0.0\n",
+            // push_journal never emits epoch 0 (no clock, no
+            // entry); a hand-written one is not real activity.
+            "crabby-store-state v1\nchannel: stable\njournal: 0|installed|com.example.app|-|1.0.0\n",
+        ] {
+            assert!(StoreState::decode(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn proof51_load_state_refuses_symlink_and_non_file_instead_of_reset() {
+        let dir = std::env::temp_dir().join(format!("crabby-store-state51-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Absent is the only Ok(None): first run.
+        assert_eq!(load_state(&dir).unwrap(), None);
+        // A directory where the state file belongs is present
+        // but malformed, never a silent reset of the
+        // anti-rollback clock.
+        fs::create_dir(state_path(&dir)).unwrap();
+        assert!(load_state(&dir).is_err());
+        fs::remove_dir(state_path(&dir)).unwrap();
+        #[cfg(unix)]
+        {
+            let target = dir.join("elsewhere.txt");
+            fs::write(&target, StoreState::default().encode()).unwrap();
+            std::os::unix::fs::symlink(&target, state_path(&dir)).unwrap();
+            assert!(load_state(&dir).is_err());
+            // Saving must not clobber through the symlink either.
+            assert!(save_state(&dir, &StoreState::default()).is_err());
+            assert_eq!(
+                fs::read_to_string(&target).unwrap(),
+                StoreState::default().encode()
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof51_save_state_refuses_record_injection() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-state51b-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut state = StoreState::default();
+        state.device_id = Some("dev-aaaaaaaaaaaaaaaa\ninstalled: com.evil|9.9.9".into());
+        assert!(save_state(&dir, &state).is_err());
+        assert!(!state_path(&dir).exists());
+        let mut state = StoreState::default();
+        state
+            .installed
+            .insert("bad id\ninstalled: com.evil|9.9.9".into(), v("1.0.0"));
+        assert!(save_state(&dir, &state).is_err());
+        assert!(!state_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
