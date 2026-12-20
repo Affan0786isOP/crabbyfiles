@@ -118,6 +118,18 @@ impl JobHealthEntry {
                 self.job
             ));
         }
+        if self.successes_30d > 0 && self.last_success_day == 0 {
+            return Err(format!(
+                "health job {:?} counts successes but no success day; refusing inconsistent facts",
+                self.job
+            ));
+        }
+        if self.failures_30d > 0 && self.last_failure_day == 0 {
+            return Err(format!(
+                "health job {:?} counts failures but no failure day; refusing inconsistent facts",
+                self.job
+            ));
+        }
         if self.target_free_pct > 100 {
             return Err(format!(
                 "health job {:?} target free {}% wants 0..=100; refusing",
@@ -190,7 +202,9 @@ impl JobHealthEntry {
             score -= 20;
         }
         if today_day > 0 {
-            if self.last_success_day == 0 {
+            if self.last_success_day == 0 || self.last_success_day > today_day {
+                // Never succeeded, or success dated in the future:
+                // neither is evidence of a healthy job today.
                 score -= 30;
             } else if today_day.saturating_sub(self.last_success_day) > 7 {
                 score -= 20;
@@ -319,6 +333,12 @@ impl JobHealthBook {
                 .ok_or_else(|| format!("health job {:?} is not recorded; refusing", parts[0]))?;
             match parts[1].trim() {
                 "success" => {
+                    if entry.successes_30d >= 10_000 {
+                        return Err(format!(
+                            "health job {:?} 30-day counts are implausible; refusing",
+                            entry.job
+                        ));
+                    }
                     if day < entry.last_success_day {
                         return Err(format!(
                             "health job {:?} success day {day} predates {}; refusing",
@@ -329,6 +349,12 @@ impl JobHealthBook {
                     entry.successes_30d = entry.successes_30d.saturating_add(1);
                 }
                 "failure" => {
+                    if entry.failures_30d >= 10_000 {
+                        return Err(format!(
+                            "health job {:?} 30-day counts are implausible; refusing",
+                            entry.job
+                        ));
+                    }
                     if day < entry.last_failure_day {
                         return Err(format!(
                             "health job {:?} failure day {day} predates {}; refusing",
@@ -377,6 +403,24 @@ impl JobHealthBook {
                     e.job,
                     score,
                     e.band(today_day)
+                ));
+            }
+            if e.last_success_day == 0 {
+                lines.push(format!(
+                    "never-succeeded: job {:?} has no recorded success",
+                    e.job
+                ));
+            }
+            if today_day > 0 && e.last_success_day > today_day {
+                lines.push(format!(
+                    "future-success: job {:?} last success day {} is after today ({today_day}); evidence is not trusted",
+                    e.job, e.last_success_day
+                ));
+            }
+            if today_day > 0 && e.last_failure_day > today_day {
+                lines.push(format!(
+                    "future-failure: job {:?} last failure day {} is after today ({today_day}); evidence is not trusted",
+                    e.job, e.last_failure_day
                 ));
             }
             if today_day > 0
@@ -672,5 +716,40 @@ mod tests {
             assert!(save_job_health(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_never_succeeded_and_future_success_are_not_clean() {
+        let book = JobHealthBook::parse_spec("new|0|0|0|0|0|0|90").unwrap();
+        let f = book.findings(21_000).join("\n");
+        assert!(!f.contains("audit clean"), "{f}");
+        assert!(f.contains("never-succeeded"), "{f}");
+        let book = JobHealthBook::parse_spec("fut|99999|0|5|0|0|0|90").unwrap();
+        let f = book.findings(21_000).join("\n");
+        assert!(f.contains("future"), "{f}");
+        assert!(
+            book.entries[0].score(21_000) < 85,
+            "future success scored healthy"
+        );
+    }
+    #[test]
+    fn proof23_counts_without_outcome_day_refuse() {
+        assert!(JobHealthEntry::parse_spec("a|0|0|5|0|0|0|90").is_err());
+        assert!(JobHealthEntry::parse_spec("a|10|0|0|5|0|0|90").is_err());
+    }
+    #[test]
+    fn proof23_outcome_at_count_cap_does_not_corrupt_book() {
+        let mut book = JobHealthBook::parse_spec("a|10|0|10000|0|0|0|90").unwrap();
+        assert!(book.apply_record("outcome:a:success:11").is_err());
+        assert_eq!(
+            book.entries[0].successes_30d, 10_000,
+            "failed record mutated the book"
+        );
+        assert_eq!(book.entries[0].last_success_day, 10);
+        assert!(book.validate().is_ok());
     }
 }
