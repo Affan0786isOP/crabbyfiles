@@ -186,6 +186,10 @@ pub fn crossfade_mix(
     if total_samples == 0 {
         return;
     }
+    // A non-finite start progress is 0, not a fade pinned
+    // at outgoing-only for the whole chunk (crossfade_gains
+    // maps NaN to t=0 for every sample).
+    let start_t = if start_t.is_finite() { start_t } else { 0.0 };
     for (i, s) in outgoing.iter_mut().enumerate() {
         let t = start_t + offset_samples.saturating_add(i) as f32 / total_samples as f32;
         let (g_out, g_in) = crossfade_gains(t);
@@ -210,7 +214,9 @@ pub fn normalize_gain(peak: f32, rms: f32, target_dbfs: f32, preamp_db: f32) -> 
         return 1.0;
     }
     let want_db = target_dbfs - 20.0 * rms.log10() + preamp_db;
-    let peak_cap_db = -1.0 - 20.0 * peak.log10();
+    // Forged peak < rms: cap against at least rms, or the
+    // gain pushes the signal far past the -1 dBFS promise.
+    let peak_cap_db = -1.0 - 20.0 * peak.max(rms).log10();
     let gain_db = want_db.min(peak_cap_db).clamp(-12.0, 12.0);
     10f32.powf(gain_db / 20.0)
 }
@@ -373,5 +379,22 @@ mod proof15_tests {
         assert!(b.process(f32::NAN).is_finite());
         assert!(b.process(0.5).is_finite());
         assert!(b.process(0.5).is_finite());
+    }
+}
+
+#[cfg(test)]
+mod proof24_tests {
+    use super::*;
+    #[test]
+    fn proof24_crossfade_nan_start_and_forged_normalize() {
+        // NaN start_t must not pin the fade at outgoing-only
+        // for the whole chunk; offset/total still progresses.
+        let mut out = vec![1.0f32; 4];
+        crossfade_mix(&mut out, &[0.0; 4], f32::NAN, 4, 3);
+        assert!(out[0] < 0.5, "fade pinned at start: {out:?}");
+        // Forged peak < rms: the peak cap must use at least
+        // rms, or the gain clips far past the -1 dBFS promise.
+        let g = normalize_gain(0.01, 1.0, -14.0, 0.0);
+        assert!(g <= 1.0, "gain {g} pushes rms past full scale");
     }
 }
