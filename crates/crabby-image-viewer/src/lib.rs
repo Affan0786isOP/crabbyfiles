@@ -39,6 +39,9 @@
 //! - [`proof2`]: cross-surface consistency harness (audit vs
 //!   decoder vs metadata readers vs strip/embed vs colour
 //!   claims must agree; disagreement is a viewer bug).
+//! - [`proof3`]: hostile/false-ready depth round 3
+//!   (recursion-as-allocation, duplicate singletons,
+//!   container-flag disagreement, chunk/chain order).
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -68,6 +71,7 @@ pub mod library;
 pub mod metadata;
 pub mod prefs;
 pub mod proof2;
+pub mod proof3;
 pub mod recents;
 pub mod safeio;
 pub mod slideshow;

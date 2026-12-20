@@ -627,6 +627,8 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
     let mut idat_ended = false;
     let mut fctl_count = 0u32;
     let mut seq_expected = 0u32;
+    let mut prev_kind: [u8; 4] = [0; 4];
+    let mut seen_fdat = false;
     while pos + 8 <= data.len() {
         let Some(len) = be_u32(data, pos) else { break };
         let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
@@ -764,6 +766,9 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 if seen_idat {
                     report.error("png-actl-after-idat", "acTL must precede IDAT");
                 }
+                if seen_plte {
+                    report.error("png-actl-after-plte", "acTL must precede PLTE");
+                }
                 if len == 8 {
                     actl_frames = be_u32(body, 0);
                     if actl_frames == Some(0) {
@@ -802,6 +807,13 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 }
             }
             b"fdAT" => {
+                if seen_fdat && &prev_kind != b"fdAT" && &prev_kind != b"fcTL" {
+                    report.error(
+                        "png-fdat-not-consecutive",
+                        "fdAT chunks of one frame are separated by another chunk",
+                    );
+                }
+                seen_fdat = true;
                 if len < 4 {
                     report.error("png-bad-fdat", "fdAT too short for its sequence number");
                 } else {
@@ -845,6 +857,7 @@ pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
                 }
             }
         }
+        prev_kind = kind;
         chunks.push(PngChunk {
             kind,
             data: pos + 8..pos + 8 + len,
@@ -1853,7 +1866,7 @@ pub fn audit_iptc_stream(data: &[u8]) -> AuditReport {
             if dataset != 25 && !seen_singletons.insert(dataset) {
                 report.warning(
                     "iptc-duplicate-dataset",
-                    format!("dataset 2:{dataset} appears twice; readers take the last"),
+                    format!("dataset 2:{dataset} appears twice; the field is ambiguous"),
                 );
             }
             if dataset == 55 {

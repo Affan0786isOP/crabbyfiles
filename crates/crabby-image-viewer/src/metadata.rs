@@ -258,7 +258,12 @@ fn walk_jpeg_segments<'a>(data: &'a [u8], f: &mut dyn FnMut(u8, &'a [u8])) -> bo
             return false;
         };
         if marker == 0xD9 {
-            return true;
+            // Bytes after EOI are appended data. A reader
+            // that stops here reports the header metadata
+            // as the whole story while a second packet sits
+            // appended (strip removes it, audit flags it):
+            // the claim is ambiguous, not clean.
+            return marker_at + 1 == data.len();
         }
         if marker == 0x00 || marker == 0xD8 {
             return false;
@@ -371,7 +376,14 @@ fn png_xmp(data: &[u8]) -> Option<Vec<u8>> {
             });
         }
         if kind == b"IEND" {
-            return found;
+            // Trailing bytes after IEND are appended data;
+            // an XMP packet before them is not the whole
+            // story (same rule as JPEG EOI).
+            return if pos.checked_add(12)?.checked_add(len)? == data.len() {
+                found
+            } else {
+                None
+            };
         }
         pos = pos.checked_add(12)?.checked_add(len)?;
     }
@@ -386,6 +398,13 @@ fn webp_xmp(data: &[u8]) -> Option<&[u8]> {
     };
     let mut pos = 12usize;
     let mut found: Option<&[u8]> = None;
+    // XMP exists only in extended WebP: VP8X must be the
+    // first chunk and its XMP flag (0x04) must agree with
+    // the chunk's presence, exactly as the ICC reader
+    // already required for ICCP. A flag/chunk disagreement
+    // is the false-ready shape a privacy UI must not trust.
+    let mut vp8x_xmp_flag: Option<bool> = None;
+    let mut first = true;
     while pos + 8 <= end {
         let kind = data.get(pos..pos + 4)?;
         let len = u32::from_le_bytes(data.get(pos + 4..pos + 8)?.try_into().ok()?) as usize;
@@ -393,13 +412,23 @@ fn webp_xmp(data: &[u8]) -> Option<&[u8]> {
         if pos + 8 + len > end {
             return None;
         }
+        if kind == b"VP8X" {
+            if !first || vp8x_xmp_flag.is_some() || len != 10 {
+                return None;
+            }
+            vp8x_xmp_flag = Some(chunk[0] & 0x04 != 0);
+        }
         if kind == b"XMP " {
             if found.is_some() {
                 return None;
             }
             found = Some(chunk);
         }
+        first = false;
         pos = pos.checked_add(8 + len + (len % 2))?;
+    }
+    if found.is_some() && vp8x_xmp_flag != Some(true) {
+        return None;
     }
     found
 }
@@ -416,21 +445,116 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
     while cap > 0 && !xml.is_char_boundary(cap) {
         cap -= 1;
     }
-    let xml = &xml[..cap];
+    let xml = normalize_xml(&xml[..cap]);
+    let xml = &xml;
     XmpMetadata {
-        title: first_li(xml, "dc:title").or_else(|| element_text(xml, "dc:title")),
-        description: first_li(xml, "dc:description")
-            .or_else(|| element_text(xml, "dc:description")),
-        creator: first_li(xml, "dc:creator").or_else(|| element_text(xml, "dc:creator")),
-        rights: first_li(xml, "dc:rights").or_else(|| element_text(xml, "dc:rights")),
+        title: field_value(xml, "dc:title"),
+        description: field_value(xml, "dc:description"),
+        creator: field_value(xml, "dc:creator"),
+        rights: field_value(xml, "dc:rights"),
         keywords: all_li(xml, "dc:subject"),
-        rating: attr_value(xml, "xmp:Rating")
-            .or_else(|| element_text(xml, "xmp:Rating"))
-            .and_then(|v| v.trim().parse::<i8>().ok())
-            .filter(|r| (-1..=5).contains(r)),
-        label: attr_value(xml, "xmp:Label").or_else(|| element_text(xml, "xmp:Label")),
-        create_date: attr_value(xml, "xmp:CreateDate")
-            .or_else(|| element_text(xml, "xmp:CreateDate")),
+        rating: unique_value(
+            attr_values(xml, "xmp:Rating")
+                .into_iter()
+                .chain(element_texts(xml, "xmp:Rating"))
+                .collect(),
+        )
+        .and_then(|v| v.trim().parse::<i8>().ok())
+        .filter(|r| (-1..=5).contains(r)),
+        label: unique_value(
+            attr_values(xml, "xmp:Label")
+                .into_iter()
+                .chain(element_texts(xml, "xmp:Label"))
+                .collect(),
+        ),
+        create_date: unique_value(
+            attr_values(xml, "xmp:CreateDate")
+                .into_iter()
+                .chain(element_texts(xml, "xmp:CreateDate"))
+                .collect(),
+        ),
+    }
+}
+
+/// The one value a field claims, or `None` when duplicate
+/// occurrences disagree: entry order must not decide which
+/// rating/title the viewer reports.
+fn unique_value(values: Vec<String>) -> Option<String> {
+    let mut iter = values.into_iter();
+    let first = iter.next()?;
+    if iter.any(|v| v != first) {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+/// A dc:* field across every occurrence of its element:
+/// language alternatives resolve to `x-default` (not file
+/// order), plain text is the fallback, and occurrences
+/// that disagree make the field ambiguous.
+fn field_value(xml: &str, tag: &str) -> Option<String> {
+    let mut values = Vec::new();
+    for inner in element_inners(xml, tag) {
+        let entries = li_entries(inner);
+        let value = entries
+            .iter()
+            .find(|(lang, _)| lang.as_deref() == Some("x-default"))
+            .or_else(|| entries.first())
+            .map(|(_, text)| text.clone())
+            .or_else(|| clean(&strip_tags(inner)));
+        if let Some(value) = value {
+            values.push(value);
+        }
+    }
+    unique_value(values)
+}
+
+/// Make the packet safe for the substring readers below:
+/// CDATA sections become entity-escaped text (their
+/// content is text, not markup), and comments are removed
+/// (a rating mentioned in a comment is not a rating).
+/// Unterminated constructs drop the rest of the packet
+/// rather than leaking their contents as fields.
+fn normalize_xml(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    loop {
+        let cdata = rest.find("<![CDATA[");
+        let comment = rest.find("<!--");
+        let next = match (cdata, comment) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(at) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if rest.starts_with("<![CDATA[") {
+            let body = &rest[9..];
+            let Some(end) = body.find("]]>") else {
+                return out;
+            };
+            for c in body[..end].chars() {
+                match c {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    _ => out.push(c),
+                }
+            }
+            rest = &body[end + 3..];
+        } else {
+            let body = &rest[4..];
+            let Some(end) = body.find("-->") else {
+                return out;
+            };
+            rest = &body[end + 3..];
+        }
     }
 }
 
@@ -511,8 +635,18 @@ fn decode_entities(s: &str) -> String {
     out
 }
 
-/// Inner XML of `<tag ...>...</tag>`, first occurrence.
-fn element_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+/// Inner XML of every `<tag ...>...</tag>` occurrence.
+fn element_inners<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some((inner, after)) = element_inner_from(rest, tag) {
+        out.push(inner);
+        rest = after;
+    }
+    out
+}
+
+fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
     let mut rest = xml;
@@ -539,14 +673,17 @@ fn element_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
         }
         let body = &after[gt + 1..];
         let end = body.find(&close)?;
-        return Some(&body[..end]);
+        return Some((&body[..end], &body[end + close.len()..]));
     }
 }
 
-/// Text of `<tag>text</tag>` with nested markup stripped.
-fn element_text(xml: &str, tag: &str) -> Option<String> {
-    let inner = element_inner(xml, tag)?;
-    clean(&strip_tags(inner))
+/// Text of every `<tag>text</tag>` occurrence, nested
+/// markup stripped.
+fn element_texts(xml: &str, tag: &str) -> Vec<String> {
+    element_inners(xml, tag)
+        .into_iter()
+        .filter_map(|inner| clean(&strip_tags(inner)))
+        .collect()
 }
 
 fn strip_tags(s: &str) -> String {
@@ -563,15 +700,10 @@ fn strip_tags(s: &str) -> String {
     out
 }
 
-/// All `rdf:li` texts inside `<tag>...</tag>`, capped.
-fn all_li(xml: &str, tag: &str) -> Vec<String> {
-    let Some(inner) = element_inner(xml, tag) else {
-        return Vec::new();
-    };
+/// `(xml:lang, text)` for every `rdf:li` in one element
+/// body, in file order.
+fn li_entries(inner: &str) -> Vec<(Option<String>, String)> {
     let mut out = Vec::new();
-    // HashSet dedup: Vec::contains made a packet of repeated
-    // near-identical keywords quadratic in the cap.
-    let mut seen = std::collections::HashSet::new();
     let mut rest = inner;
     while out.len() < MAX_KEYWORDS {
         let Some(at) = rest.find("<rdf:li") else {
@@ -587,37 +719,61 @@ fn all_li(xml: &str, tag: &str) -> Vec<String> {
             }
         }
         let Some(gt) = after.find('>') else { break };
-        if after[..gt].ends_with('/') {
+        let attrs = &after[..gt];
+        if attrs.ends_with('/') {
             rest = &after[gt + 1..];
             continue;
         }
+        let lang = ["xml:lang=\"", "xml:lang='"].iter().find_map(|prefix| {
+            let start = attrs.find(prefix)? + prefix.len();
+            let quote = prefix.chars().last().unwrap();
+            let end = attrs[start..].find(quote)? + start;
+            Some(attrs[start..end].to_string())
+        });
         let body = &after[gt + 1..];
         let Some(end) = body.find("</rdf:li>") else {
             break;
         };
         if let Some(text) = clean(&strip_tags(&body[..end])) {
-            if seen.insert(text.clone()) {
-                out.push(text);
-            }
+            out.push((lang, text));
         }
         rest = &body[end + 9..];
     }
     out
 }
 
-fn first_li(xml: &str, tag: &str) -> Option<String> {
-    all_li(xml, tag).into_iter().next()
+/// All `rdf:li` texts inside every `<tag>...</tag>`,
+/// deduplicated and capped.
+fn all_li(xml: &str, tag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // HashSet dedup: Vec::contains made a packet of repeated
+    // near-identical keywords quadratic in the cap.
+    let mut seen = std::collections::HashSet::new();
+    for inner in element_inners(xml, tag) {
+        for (_, text) in li_entries(inner) {
+            if out.len() >= MAX_KEYWORDS {
+                return out;
+            }
+            if seen.insert(text.clone()) {
+                out.push(text);
+            }
+        }
+    }
+    out
 }
 
-/// Attribute value `name="..."` or `name='...'`, first match.
-fn attr_value(xml: &str, name: &str) -> Option<String> {
+/// Every attribute value `name="..."` / `name='...'`.
+fn attr_values(xml: &str, name: &str) -> Vec<String> {
     // Search past lookalikes (`xmp:RatingExtra=`, the name
     // mentioned in text) instead of letting the first textual
     // hit veto a real attribute later in the packet. The name
     // must start at a word boundary (whitespace, as in a tag).
+    let mut out = Vec::new();
     let mut rest = xml;
     loop {
-        let at = rest.find(name)?;
+        let Some(at) = rest.find(name) else {
+            return out;
+        };
         let boundary = at == 0
             || rest[..at]
                 .chars()
@@ -630,7 +786,11 @@ fn attr_value(xml: &str, name: &str) -> Option<String> {
                 if let Some(quote) = v.chars().next().filter(|c| *c == '"' || *c == '\'') {
                     let body = &v[quote.len_utf8()..];
                     if let Some(end) = body.find(quote) {
-                        return clean(&body[..end]);
+                        if let Some(value) = clean(&body[..end]) {
+                            out.push(value);
+                        }
+                        rest = &body[end + quote.len_utf8()..];
+                        continue;
                     }
                 }
             }
@@ -749,8 +909,16 @@ fn jpeg_iptc(data: &[u8]) -> Option<&[u8]> {
 /// (IPTC-NAA record). Blocks: "8BIM", u16 id, Pascal name
 /// padded to even, u32 size, data padded to even.
 fn photoshop_irb_iptc(mut data: &[u8]) -> Option<&[u8]> {
-    while data.len() >= 7 {
-        if &data[0..4] != b"8BIM" {
+    // Iterative, never recursive: the duplicate scan used
+    // to recurse once per IPTC block, so a TIFF Photoshop
+    // tag packed with tiny 0x0404 resources overflowed the
+    // stack (recursion depth as an allocation vector).
+    // Exactly one IPTC resource, and every block must
+    // parse: a malformed tail makes the whole IRB
+    // ambiguous rather than leaving the first block clean.
+    let mut found: Option<&[u8]> = None;
+    while !data.is_empty() {
+        if data.len() < 7 || &data[0..4] != b"8BIM" {
             return None;
         }
         let id = u16::from_be_bytes([data[4], data[5]]);
@@ -770,20 +938,17 @@ fn photoshop_irb_iptc(mut data: &[u8]) -> Option<&[u8]> {
         let start = size_at + 4;
         let block = data.get(start..start.checked_add(size)?)?;
         if id == 0x0404 {
-            // A second IPTC resource later in the IRB makes
-            // the first ambiguous; scan the rest to check.
-            let advance = start + size + (size & 1);
-            if let Some(rest) = data.get(advance..) {
-                if photoshop_irb_iptc(rest).is_some() {
-                    return None;
-                }
+            if found.is_some() {
+                return None;
             }
-            return Some(block);
+            found = Some(block);
         }
-        let advance = start + size + (size & 1);
+        let advance = start.checked_add(size)?.checked_add(size & 1)?;
+        // The pad byte is part of the block: a final block
+        // missing it is truncated, not complete.
         data = data.get(advance..)?;
     }
-    None
+    found
 }
 
 /// Parse an IIM dataset stream: 0x1C, record, dataset,
@@ -791,6 +956,8 @@ fn photoshop_irb_iptc(mut data: &[u8]) -> Option<&[u8]> {
 pub fn parse_iim(data: &[u8]) -> IptcMetadata {
     let mut out = IptcMetadata::default();
     let mut seen_keywords = std::collections::HashSet::new();
+    let mut seen_singletons = std::collections::HashSet::new();
+    let mut ambiguous = std::collections::HashSet::new();
     let mut pos = 0usize;
     let capped = &data[..data.len().min(MAX_XMP_BYTES)];
     while pos + 5 <= capped.len() {
@@ -822,6 +989,34 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
         if record != 2 {
             continue;
         }
+        // Singleton datasets (everything but keywords):
+        // a duplicate makes the field ambiguous, exactly
+        // as duplicate EXIF/XMP/ICC blocks already are.
+        // First-wins let entry order choose the headline.
+        if dataset != 25 && !seen_singletons.insert(dataset) {
+            ambiguous.insert(dataset);
+            match dataset {
+                5 => out.headline = None,
+                55 => out.date_created = None,
+                80 => out.byline = None,
+                90 => out.city = None,
+                101 => out.country = None,
+                110 => out.credit = None,
+                116 => out.copyright = None,
+                120 => out.caption = None,
+                _ => {}
+            }
+            continue;
+        }
+        if ambiguous.contains(&dataset) {
+            continue;
+        }
+        // An interior NUL ends the text; filtering it out
+        // would concatenate what follows onto the field.
+        let value = match value.iter().position(|&b| b == 0) {
+            Some(end) => &value[..end],
+            None => value,
+        };
         let text = String::from_utf8_lossy(value)
             .trim()
             .chars()
@@ -834,9 +1029,6 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
         if text.is_empty() {
             continue;
         }
-        // Singleton datasets are first-wins: a later duplicate
-        // must not silently replace the headline/caption a
-        // reader already reported (the audit flags the dup).
         match dataset {
             5 => {
                 out.headline.get_or_insert(text);
@@ -847,8 +1039,7 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
                 }
             }
             55 => {
-                out.date_created
-                    .get_or_insert_with(|| format_iim_date(&text));
+                out.date_created = format_iim_date(&text);
             }
             80 => {
                 out.byline.get_or_insert(text);
@@ -874,9 +1065,10 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
     out
 }
 
-fn format_iim_date(text: &str) -> String {
-    // CCYYMMDD -> CCYY-MM-DD only for a real calendar date:
-    // 99999999 formatted as 9999-99-99 is a false claim.
+fn format_iim_date(text: &str) -> Option<String> {
+    // CCYYMMDD -> CCYY-MM-DD only for a real calendar
+    // date. 99999999 reported verbatim as "Date created"
+    // is the same false claim as formatting it 9999-99-99.
     if text.len() == 8 && text.bytes().all(|b| b.is_ascii_digit()) {
         let year: u32 = text[0..4].parse().unwrap_or(0);
         let month: u32 = text[4..6].parse().unwrap_or(0);
@@ -889,11 +1081,11 @@ fn format_iim_date(text: &str) -> String {
             2 => 28,
             _ => 0,
         };
-        if (1..=days).contains(&day) {
-            return format!("{}-{}-{}", &text[0..4], &text[4..6], &text[6..8]);
+        if year >= 1 && (1..=days).contains(&day) {
+            return Some(format!("{}-{}-{}", &text[0..4], &text[4..6], &text[6..8]));
         }
     }
-    text.to_string()
+    None
 }
 
 // ------------------------------------------------------ metadata strip
@@ -1747,16 +1939,25 @@ mod tests {
         png.extend(png_crc32(b"IEND", &[]).to_be_bytes());
         assert_eq!(xmp_metadata(&png).rating, Some(4));
 
-        // WebP XMP chunk (odd length exercises padding).
-        let mut webp = b"RIFF".to_vec();
-        webp.extend([0; 4]);
-        webp.extend(b"WEBP");
-        webp.extend(b"XMP ");
-        webp.extend((PACKET.len() as u32).to_le_bytes());
-        webp.extend(PACKET.as_bytes());
+        // WebP XMP chunk in extended form (VP8X flag set;
+        // odd length exercises padding).
+        let mut chunks = Vec::new();
+        chunks.extend(b"VP8X");
+        chunks.extend(10u32.to_le_bytes());
+        chunks.extend([0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        chunks.extend(b"VP8 ");
+        chunks.extend(10u32.to_le_bytes());
+        chunks.extend([0x10, 2, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0]);
+        chunks.extend(b"XMP ");
+        chunks.extend((PACKET.len() as u32).to_le_bytes());
+        chunks.extend(PACKET.as_bytes());
         if PACKET.len() % 2 == 1 {
-            webp.push(0);
+            chunks.push(0);
         }
+        let mut webp = b"RIFF".to_vec();
+        webp.extend(((4 + chunks.len()) as u32).to_le_bytes());
+        webp.extend(b"WEBP");
+        webp.extend(chunks);
         assert_eq!(xmp_metadata(&webp).keywords.len(), 2);
 
         assert!(xmp_metadata(b"plain bytes").is_empty());
@@ -2144,9 +2345,8 @@ mod chunk4_tests {
         }
         let meta = parse_iim(&stream);
         assert_eq!(
-            meta.date_created.as_deref(),
-            Some("99999999"),
-            "not reformatted as a date"
+            meta.date_created, None,
+            "a non-date is not reported as a date (proof3)"
         );
         assert_eq!(meta.keywords, vec!["dusk"]);
         // A real leap date formats.

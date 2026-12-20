@@ -489,8 +489,39 @@ pub fn decode_ico(data: &[u8]) -> Result<Image, String> {
         let bpp = u16::from_le_bytes([entry[6], entry[7]]);
         let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
         let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+        // Every directory entry describes this file, not
+        // just the largest: an entry pointing past EOF
+        // was skipped and the icon reported clean.
         if offset.checked_add(len).is_none_or(|end| end > data.len()) || len == 0 {
-            continue;
+            return Err(format!("ICO: entry {i} data is outside the file"));
+        }
+        if data[2] == 2 {
+            // CUR: planes/bpp fields are the hotspot, which
+            // must land inside the cursor it belongs to.
+            let (hot_x, hot_y) = (u16::from_le_bytes([entry[4], entry[5]]) as u32, bpp as u32);
+            if hot_x >= w || hot_y >= h {
+                return Err(format!(
+                    "CUR: entry {i} hotspot ({hot_x},{hot_y}) outside {w}x{h}"
+                ));
+            }
+        } else {
+            // ICO: colour-count byte must agree with the
+            // depth (0 means 256), planes is 0 or 1.
+            let planes = u16::from_le_bytes([entry[4], entry[5]]);
+            if planes > 1 {
+                return Err(format!("ICO: entry {i} planes {planes} is not 0 or 1"));
+            }
+            let colors = entry[2] as u32;
+            let colors_ok = match bpp {
+                1 | 2 | 4 => colors == (1u32 << bpp),
+                8 => colors == 0,
+                _ => colors == 0,
+            };
+            if bpp != 0 && !colors_ok {
+                return Err(format!(
+                    "ICO: entry {i} colour count {colors} disagrees with {bpp}bpp"
+                ));
+            }
         }
         // Entry data overlapping the directory, or another
         // entry, is parser-confusion geometry: the directory
@@ -515,6 +546,12 @@ pub fn decode_ico(data: &[u8]) -> Result<Image, String> {
         if best.is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
             best = Some(cand);
         }
+    }
+    // Nothing may follow the last entry's data: appended
+    // bytes are not part of the icon.
+    let data_end = ranges.iter().map(|(o, l)| o + l).max().unwrap_or(dir_end);
+    if data_end != data.len() {
+        return Err("ICO: trailing bytes after the last entry".into());
     }
     let (_, dir_bpp, offset, len, entry_w, entry_h) = best.ok_or("ICO: no readable entry")?;
     let entry = &data[offset..offset + len];
@@ -550,7 +587,10 @@ fn decode_ico_dib(d: &[u8], entry_w: u32, entry_h: u32) -> Result<Image, String>
         return Err("ICO: truncated DIB header".into());
     }
     let header_size = u32::from_le_bytes(d[0..4].try_into().unwrap());
-    if header_size < 40 {
+    // BITMAPINFOHEADER (40) and its V2-V5 successors;
+    // an arbitrary size shifts the palette into bytes
+    // that are not a palette.
+    if !matches!(header_size, 40 | 52 | 56 | 108 | 124) {
         return Err(format!("ICO: unsupported DIB header size {header_size}"));
     }
     let width = i32::from_le_bytes(d[4..8].try_into().unwrap());
@@ -1386,7 +1426,9 @@ fn gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
 /// (version, RLE encoding, bits/plane, planes, even
 /// bytes-per-line covering the width) before we claim it.
 pub fn is_pcx(data: &[u8]) -> bool {
-    if data.len() < 128 || data[0] != 0x0A || data[1] > 5 || data[2] != 1 {
+    // Versions are 0, 2, 3, 4, 5; 1 was never assigned.
+    if data.len() < 128 || data[0] != 0x0A || !matches!(data[1], 0 | 2 | 3 | 4 | 5) || data[2] != 1
+    {
         return false;
     }
     let bpp = data[3];
@@ -1454,6 +1496,17 @@ pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
         return Err(format!("PCX: palette info {palette_info} is not defined"));
     }
     let grayscale = palette_info == 2;
+    if grayscale && planes >= 3 {
+        // Palette-info 2 is a grayscale image; planar
+        // RGB planes contradict it (the decoder used to
+        // ignore the flag and show colour anyway).
+        return Err("PCX: grayscale palette info on a planar colour file".into());
+    }
+    if data[70..128].iter().any(|&b| b != 0) {
+        // The header tail is defined filler (zero); data
+        // hidden there is not a PCX the writer produced.
+        return Err("PCX: reserved header filler is not zero".into());
+    }
     if grayscale && trailer_palette.is_some() {
         return Err("PCX: grayscale file carries a colour trailer palette".into());
     }

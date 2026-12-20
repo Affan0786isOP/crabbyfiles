@@ -201,7 +201,11 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
                 found = Some(body);
             }
             if kind == b"IEND" {
-                return found;
+                // Trailing bytes after IEND are appended
+                // data; the eXIf before them is not the
+                // whole story.
+                let end = pos.checked_add(12)?.checked_add(len)?;
+                return if end == data.len() { found } else { None };
             }
             pos = pos.checked_add(12)?.checked_add(len)?;
         }
@@ -217,6 +221,11 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
             8usize.checked_add(riff_len)?.min(data.len())
         };
         let mut pos = 12usize;
+        // EXIF exists only in extended WebP: VP8X first,
+        // EXIF flag (0x08) agreeing with the chunk, as
+        // the ICC/XMP readers already require.
+        let mut vp8x_exif_flag: Option<bool> = None;
+        let mut first = true;
         while pos + 8 <= end {
             let kind = data.get(pos..pos + 4)?;
             let len = u32::from_le_bytes([
@@ -229,13 +238,23 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
             if pos + 8 + len > end {
                 return None;
             }
+            if kind == b"VP8X" {
+                if !first || vp8x_exif_flag.is_some() || len != 10 {
+                    return None;
+                }
+                vp8x_exif_flag = Some(body[0] & 0x08 != 0);
+            }
             if kind == b"EXIF" {
                 if found.is_some() {
                     return None;
                 }
                 found = Some(body);
             }
+            first = false;
             pos = pos.checked_add(8 + len + (len % 2))?;
+        }
+        if found.is_some() && vp8x_exif_flag != Some(true) {
+            return None;
         }
         return found;
     }
@@ -357,6 +376,13 @@ impl<'a> Tiff<'a> {
         // Slice-cap before allocating: only the first bytes can
         // survive the field cap in push().
         let bytes = self.value_bytes(entry, ty, count)?;
+        // An interior NUL ends the string: filtering it
+        // out concatenated the smuggled tail onto the
+        // field ("CC-1\0GPS" read as "CC-1GPS").
+        let bytes = match bytes.iter().position(|&b| b == 0) {
+            Some(end) => &bytes[..end],
+            None => bytes,
+        };
         let bytes = &bytes[..bytes.len().min(MAX_FIELD_CHARS * 4)];
         Some(
             String::from_utf8_lossy(bytes)
@@ -476,33 +502,56 @@ impl<'a> Tiff<'a> {
         None
     }
     fn entries(&self, ifd: usize) -> Vec<(u16, u16, u64, usize)> {
+        // The whole IFD must be present: declared entries
+        // plus the next-IFD pointer. A truncated IFD that
+        // yielded its first entries reported fields from a
+        // directory the file does not actually contain,
+        // and a count past the cap silently dropped the
+        // tail instead of reading as corrupt.
         let mut out = Vec::new();
         if ifd >= self.data.len() {
             return out;
         }
-        if self.big {
-            if let Some(n) = self.u64(ifd) {
-                for i in 0..(n as usize).min(512) {
-                    let Some(e) = ifd.checked_add(8 + i * 20) else {
-                        break;
-                    };
-                    if let (Some(tag), Some(ty), Some(count)) =
-                        (self.u16(e), self.u16(e + 2), self.u64(e + 4))
-                    {
-                        out.push((tag, ty, count, e));
-                    }
-                }
+        let (count, entry_size, header_size, next_size) = if self.big {
+            let Some(n) = self.u64(ifd) else {
+                return out;
+            };
+            if n > 512 {
+                return out;
             }
-        } else if let Some(n) = self.u16(ifd) {
-            for i in 0..(n as usize).min(512) {
-                let Some(e) = ifd.checked_add(2 + i * 12) else {
-                    break;
-                };
-                if let (Some(tag), Some(ty), Some(count)) =
-                    (self.u16(e), self.u16(e + 2), self.u32(e + 4))
-                {
-                    out.push((tag, ty, count as u64, e));
-                }
+            (n as usize, 20usize, 8usize, 8usize)
+        } else {
+            let Some(n) = self.u16(ifd) else {
+                return out;
+            };
+            if n > 512 {
+                return out;
+            }
+            (n as usize, 12usize, 2usize, 4usize)
+        };
+        let Some(ifd_end) = ifd
+            .checked_add(header_size)
+            .and_then(|v| v.checked_add(count * entry_size))
+            .and_then(|v| v.checked_add(next_size))
+        else {
+            return out;
+        };
+        if ifd_end > self.data.len() {
+            return out;
+        }
+        for i in 0..count {
+            let e = ifd + header_size + i * entry_size;
+            let (tag, ty, count) = if self.big {
+                (self.u16(e), self.u16(e + 2), self.u64(e + 4))
+            } else {
+                (
+                    self.u16(e),
+                    self.u16(e + 2),
+                    self.u32(e + 4).map(|v| v as u64),
+                )
+            };
+            if let (Some(tag), Some(ty), Some(count)) = (tag, ty, count) {
+                out.push((tag, ty, count, e));
             }
         }
         out
@@ -580,6 +629,22 @@ fn push_datetime(fields: &mut Fields, label: &str, value: String) {
     }
 }
 
+/// Tags appearing more than once in one IFD. A duplicate
+/// makes the fact ambiguous; first-wins let entry order
+/// choose the make/orientation/GPS the viewer reported,
+/// while the TIFF decoder and audit already refuse
+/// duplicate tags outright.
+fn duplicate_tags(entries: &[(u16, u16, u64, usize)]) -> std::collections::HashSet<u16> {
+    let mut seen = std::collections::HashSet::new();
+    let mut dup = std::collections::HashSet::new();
+    for (tag, ..) in entries {
+        if !seen.insert(*tag) {
+            dup.insert(*tag);
+        }
+    }
+    dup
+}
+
 /// EXIF orientation (tag 0x0112), 1..=8, if present and valid.
 /// Phone cameras store the sensor frame plus this tag instead of
 /// rotating pixels, so a viewer that ignores it shows most
@@ -587,7 +652,11 @@ fn push_datetime(fields: &mut Fields, label: &str, value: String) {
 pub fn parse_orientation(data: &[u8]) -> Option<u16> {
     let blob = tiff_blob(data)?;
     let (t, ifd0) = Tiff::open(blob)?;
-    for (tag, ty, count, e) in t.entries(ifd0) {
+    let entries = t.entries(ifd0);
+    if duplicate_tags(&entries).contains(&0x0112) {
+        return None;
+    }
+    for (tag, ty, count, e) in entries {
         if tag == 0x0112 {
             // Range-check before narrowing: 65542 must not
             // truncate to orientation 6.
@@ -661,7 +730,12 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
         return fields;
     };
     let (mut exif_ifd, mut gps_ifd) = (None, None);
-    for (tag, ty, count, e) in t.entries(ifd0) {
+    let ifd0_entries = t.entries(ifd0);
+    let ifd0_dup = duplicate_tags(&ifd0_entries);
+    for (tag, ty, count, e) in ifd0_entries {
+        if ifd0_dup.contains(&tag) {
+            continue;
+        }
         match tag {
             0x010F => push(
                 &mut fields,
@@ -754,8 +828,23 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
             _ => {}
         }
     }
+    // A sub-IFD pointer back at IFD0 (or at the other
+    // sub-IFD) re-reads one directory as another: the
+    // audit calls it a cycle, so no fields come from it.
+    if exif_ifd == Some(ifd0) || (exif_ifd.is_some() && exif_ifd == gps_ifd) {
+        exif_ifd = None;
+        gps_ifd = None;
+    }
+    if gps_ifd == Some(ifd0) {
+        gps_ifd = None;
+    }
     if let Some(ifd) = exif_ifd {
-        for (tag, ty, count, e) in t.entries(ifd) {
+        let entries = t.entries(ifd);
+        let dup = duplicate_tags(&entries);
+        for (tag, ty, count, e) in entries {
+            if dup.contains(&tag) {
+                continue;
+            }
             match tag {
                 0x9003 => push_datetime(
                     &mut fields,
@@ -769,7 +858,9 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                 }
                 0x829D => {
                     if let Some(v) = t.rational(e, ty, count) {
-                        if v > 0.0 {
+                        // Same sanity range as IFD0: the
+                        // ExifIFD copy accepted f/1000000.
+                        if (0.5..=256.0).contains(&v) {
                             push(&mut fields, "Aperture", format!("f/{}", trim_num(v)));
                         }
                     }
@@ -783,14 +874,14 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                 }
                 0x920A => {
                     if let Some(v) = t.rational(e, ty, count) {
-                        if v > 0.0 {
+                        if (1.0..=10_000.0).contains(&v) {
                             push(&mut fields, "Focal length", format!("{} mm", trim_num(v)));
                         }
                     }
                 }
                 0xA405 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        if v > 0 {
+                        if (1..=10_000).contains(&v) {
                             push(&mut fields, "Focal (35mm)", format!("{v} mm"));
                         }
                     }
@@ -802,14 +893,14 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                 ),
                 0xA002 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        if v > 0 {
+                        if (1..=1_000_000).contains(&v) {
                             push(&mut fields, "EXIF width", v.to_string());
                         }
                     }
                 }
                 0xA003 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        if v > 0 {
+                        if (1..=1_000_000).contains(&v) {
                             push(&mut fields, "EXIF height", v.to_string());
                         }
                     }
@@ -835,7 +926,10 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                             match v {
                                 1 => "sRGB".into(),
                                 2 => "Adobe RGB".into(),
-                                _ => format!("{v}"),
+                                65535 => "Uncalibrated".into(),
+                                // Undefined colour-space codes
+                                // are not a space to report.
+                                _ => String::new(),
                             },
                         );
                     }
@@ -847,7 +941,12 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
     if let Some(ifd) = gps_ifd {
         let (mut lat_ref, mut lon_ref) = (String::new(), String::new());
         let (mut lat, mut lon, mut alt, mut alt_ref) = (None, None, None, None);
-        for (tag, ty, count, e) in t.entries(ifd) {
+        let entries = t.entries(ifd);
+        let dup = duplicate_tags(&entries);
+        for (tag, ty, count, e) in entries {
+            if dup.contains(&tag) {
+                continue;
+            }
             match tag {
                 1 => lat_ref = t.ascii(e, ty, count).unwrap_or_default(),
                 2 => lat = t.rationals(e, ty, count),
@@ -863,10 +962,15 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
         // reporting it as coordinates is a false-ready claim.
         let dms =
             |parts: &[f64], reference: &str, limit: f64, pos: char, neg: char| -> Option<f64> {
-                if parts.len() < 3 {
+                if parts.len() != 3 {
                     return None;
                 }
                 let (d, m, s) = (parts[0], parts[1], parts[2]);
+                // Fractional degrees/minutes alongside
+                // smaller units double-count the angle.
+                if (d.fract() != 0.0 && (m != 0.0 || s != 0.0)) || (m.fract() != 0.0 && s != 0.0) {
+                    return None;
+                }
                 if !(0.0..=limit).contains(&d)
                     || !(0.0..60.0).contains(&m)
                     || !(0.0..60.0).contains(&s)
@@ -895,7 +999,10 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
         if let Some(a) = alt {
             // GPSAltitudeRef: 0 above, 1 below sea level;
             // anything else makes the sign unknowable.
-            if matches!(alt_ref, None | Some(0) | Some(1)) && a.abs() <= 100_000.0 {
+            // Altitude is an unsigned rational; its sign
+            // comes from the ref alone. A negative value
+            // with ref 0 contradicted itself.
+            if matches!(alt_ref, None | Some(0) | Some(1)) && (0.0..=100_000.0).contains(&a) {
                 let a = if alt_ref == Some(1) { -a.abs() } else { a };
                 push(&mut fields, "Altitude", format!("{} m", trim_num(a)));
             }
