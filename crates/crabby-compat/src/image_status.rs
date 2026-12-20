@@ -23,7 +23,8 @@
 //!   VDI/VMDK/qcow2 name whose header does not parse is a
 //!   problem. VDI/VMDK verification walks the header plus
 //!   the block map / grain directory and tables against the
-//!   file; block/grain contents are not read.
+//!   file; compressed VMDK grains are inflated to exact
+//!   size, other block/grain contents are not read.
 //! - Registry tree errors ([`VmImageRegistry::validate_tree`])
 //!   that name one of this image's snapshots are problems for
 //!   this image; tree errors attributable only to other images

@@ -271,6 +271,12 @@ pub fn map_page_4k<S: TableStore>(
         if e2 & flags::HUGE != 0 && entry_addr(e2) & (HUGE_PAGE_SIZE - 1) != 0 {
             return Err(PagingError::InvalidFlags(e2));
         }
+        // Splitting a USER|GLOBAL huge leaf would propagate
+        // the combination map_page_4k refuses to create into
+        // 512 placeholder leaves.
+        if e2 & flags::HUGE != 0 && e2 & flags::USER != 0 && e2 & flags::GLOBAL != 0 {
+            return Err(PagingError::InvalidFlags(e2));
+        }
     }
     // XD on any intermediate blocks execution below it and cannot
     // be cleared by the flag upgrade (that would widen access):
@@ -415,6 +421,15 @@ fn entry_valid(entry: u64, level: u8) -> bool {
         allowed |= flags::HUGE;
     }
     if !is_present(entry) || entry & !allowed != 0 {
+        return false;
+    }
+    // A GLOBAL user leaf survives address-space switches in
+    // the TLB: map_page_4k refuses to create one, and the
+    // software walk must not vouch for a forged one either.
+    if (level == 1 || (huge && (level == 3 || level == 2)))
+        && entry & flags::USER != 0
+        && entry & flags::GLOBAL != 0
+    {
         return false;
     }
     // Huge-page phys must be naturally aligned: the low address
@@ -649,6 +664,39 @@ mod tests {
         assert!(is_canonical(0x0000_7FFF_FFFF_FFFF));
         assert!(!is_canonical(0x0000_8000_0000_0000));
         assert!(!is_canonical(0xFFFF_0000_0000_0000));
+    }
+
+    #[test]
+    fn proof17_user_global_leaf_never_vouched_or_split() {
+        // map_page_4k refuses to create a USER|GLOBAL leaf (a
+        // global TLB entry survives address-space switches);
+        // a forged one already in the tables must not be
+        // vouched for by translate/user_accessible, nor
+        // propagated into 512 split placeholders.
+        let mut store = FakeStore::new();
+        let stats = build_identity(&mut store, 4).unwrap();
+        // Forge the 2 MiB leaf covering 0 as USER|GLOBAL.
+        let pdpt = entry_addr(store.table(stats.root_phys)[0]);
+        let pd = entry_addr(store.table(pdpt)[0]);
+        store.table_mut(pd)[0] |= flags::USER | flags::GLOBAL;
+        assert_eq!(translate(&store, stats.root_phys, 0x1000), None);
+        assert!(!user_accessible(
+            &store,
+            stats.root_phys,
+            0x1000,
+            false,
+            false
+        ));
+        assert!(map_page_4k(
+            &mut store,
+            stats.root_phys,
+            0x1000,
+            0x1000,
+            flags::PRESENT | flags::USER,
+        )
+        .is_err());
+        // The failed split left the huge leaf untouched.
+        assert!(store.table(pd)[0] & flags::HUGE != 0);
     }
 
     #[test]

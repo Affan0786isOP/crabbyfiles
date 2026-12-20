@@ -602,8 +602,8 @@ enum Qcow2L2Ref {
     Standard { offset: u64, copied: bool },
     /// Compressed cluster descriptor: data starts at `start`
     /// (usually unaligned) and occupies 512-byte sectors up to
-    /// `sector_end`; the exact compressed length is only known
-    /// by decompressing, which this audit does not do.
+    /// `sector_end`; the exact compressed length is known only
+    /// by inflating the payload, which the audit does.
     Compressed { start: u64, sector_end: u64 },
 }
 
@@ -740,8 +740,9 @@ fn qcow2_ranges_overlap(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
 /// verify rather than forcing unbounded work.
 ///
 /// Honest limits: this is still not `qemu-img check` (absent
-/// here; fixture evidence only). Guest data and compressed
-/// payloads are not read or decompressed. Bitmap dirty-bit
+/// here; fixture evidence only). Compressed payloads are
+/// inflated to exactly one cluster (contents not otherwise
+/// judged); standard guest data is not read. Bitmap dirty-bit
 /// accuracy for guest bytes, LUKS key material/digest
 /// correctness (no passphrase is tried, so the master key
 /// and its PBKDF2 digest cannot be recomputed), and VM-state
@@ -1794,6 +1795,37 @@ fn validate_qcow2_structure(
         }
     }
 
+    // Compressed payloads are inflated, not trusted: each
+    // distinct span must hold one raw DEFLATE stream
+    // (compression type 0 is headerless; the compression-type
+    // incompatible feature that would name another algorithm
+    // is refused at header parse) inflating to exactly one
+    // cluster, ending in the span's final sector -- the
+    // additional-sectors count is derived from the stream
+    // length, so a stream ending sectors earlier means the
+    // descriptor claims sectors that are not this cluster.
+    // Bytes after the stream inside the final sector are
+    // sector padding or a packed neighbour, not checked.
+    // Charged to the audit budget by input+output size, so a
+    // file full of compressed clusters cannot force unbounded
+    // inflate work; past the budget the image does not verify.
+    for &(start, sector_end) in &compressed_spans {
+        let span_len = sector_end - start;
+        let work = (span_len + cluster) / 512 + 1;
+        if work > budget {
+            return None;
+        }
+        budget -= work;
+        let mut payload = vec![0u8; span_len as usize];
+        if !read_at(file, start, &mut payload) {
+            return None;
+        }
+        match crate::png_inflate::validate_raw_deflate_exact(&payload, cluster) {
+            Some(consumed) if start + consumed as u64 > sector_end - 512 => {}
+            _ => return None,
+        }
+    }
+
     // Expand non-L2 metadata ranges into computed references.
     let metadata_clusters: u64 = ranges.iter().map(|&(s, e)| (e - s) / cluster).sum();
     if metadata_clusters > (MAX_QCOW2_AUDIT_REFERENCES - refs.len()) as u64 {
@@ -2186,10 +2218,12 @@ fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) 
 /// grain (1, only under the zeroed-grain flag), or a grain
 /// sector at or past the overhead whose extent fits in the
 /// file and overlaps no other grain. Compressed grains are
-/// walked to their GrainMarker: it must name the grain's
-/// logical sector and carry a plausible compressed size
-/// whose exact sector extent fits and overlaps no other
-/// grain; the markers flag (stream-optimized layout) does
+/// walked to their GrainMarker and inflated: the marker must
+/// name the grain's logical sector, carry a plausible
+/// compressed size whose exact sector extent fits and
+/// overlaps no other grain, and the payload must inflate to
+/// exactly one grain consuming exactly that size; the
+/// markers flag (stream-optimized layout) does
 /// not verify. Descriptor-file
 /// VMDKs (text referencing extent files) never verify here:
 /// the extents are not walked, so claiming the disk would be
@@ -2203,8 +2237,8 @@ fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) 
 /// the last grain must be zero (bounded walk).
 ///
 /// Honest limits: uncompressed grain contents are not read
-/// and compressed payloads are not inflated, and the
-/// descriptor's extent
+/// (compressed payloads are inflated for exact size only),
+/// and the descriptor's extent
 /// file name is not checked against this file's name. This proves the grain map is
 /// self-consistent with the file, not that guest grains are
 /// intact.
@@ -2505,9 +2539,17 @@ fn validate_vmdk_structure(file: &mut std::fs::File, head: &[u8], file_len: u64)
     // must be a plausible deflate of one grain (never zero,
     // which is a metadata marker, and never beyond twice
     // the grain plus slack), and the exact sector extent
-    // must fit the file. The deflate stream itself is not
-    // inflated; that remains an honest limit below.
+    // must fit the file. The payload is then inflated: it
+    // must be one DEFLATE stream -- raw (RFC 1951, as the
+    // VMware spec names) or zlib-wrapped (as real writers
+    // emit) -- inflating to exactly one grain and consuming
+    // exactly the marker's claimed size, so trailing bytes
+    // inside the size are part of the claimed stream, not
+    // padding. Inflate work is budget-capped in total; past
+    // the cap the image does not verify rather than forcing
+    // unbounded decompression.
     let mut grain_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut inflate_budget: u64 = 1 << 28;
     for &(grain_index, start) in &allocated {
         let end = if compressed {
             let mut marker = [0u8; 12];
@@ -2517,6 +2559,20 @@ fn validate_vmdk_structure(file: &mut std::fs::File, head: &[u8], file_len: u64)
             let lba = le_u64(&marker, 0).unwrap();
             let size = le_u32(&marker, 8).unwrap() as u64;
             if lba != grain_index * grain || size == 0 || size > grain * 512 * 2 + 1024 {
+                return false;
+            }
+            let grain_bytes = grain * 512;
+            let work = grain_bytes + size;
+            if work > inflate_budget {
+                return false;
+            }
+            inflate_budget -= work;
+            let mut payload = vec![0u8; size as usize];
+            if !read_exact_at(file, start * 512 + 12, &mut payload, file_len)
+                || !(crate::png_inflate::validate_raw_deflate_exact(&payload, grain_bytes)
+                    == Some(size as usize)
+                    || crate::png_inflate::validate_zlib_exact(&payload, grain_bytes))
+            {
                 return false;
             }
             match start.checked_add((12 + size).div_ceil(512)) {
@@ -2696,7 +2752,8 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
     {
         warnings.push(
             "VMDK sparse header, grain directory, grain tables and \
-             compressed grain markers verified; grain payloads not read"
+             compressed grain markers verified; compressed grains \
+             inflated to exact size, uncompressed contents not read"
                 .into(),
         );
         (ImageFormat::Vmdk, true)
@@ -5015,6 +5072,121 @@ pub fn reconcile_internal_snapshots(
     Ok(report)
 }
 
+/// Test fixture: a raw DEFLATE stream (fixed Huffman) that
+/// inflates to exactly `n` zero bytes -- one literal zero,
+/// then distance-1 matches. This is the payload shape a real
+/// qcow2 compressed cluster / VMDK compressed grain carries.
+#[cfg(test)]
+fn deflate_zeros(n: usize) -> Vec<u8> {
+    struct Bits {
+        out: Vec<u8>,
+        acc: u32,
+        len: u32,
+    }
+    impl Bits {
+        fn push(&mut self, value: u32, len: u32) {
+            self.acc |= value << self.len;
+            self.len += len;
+            while self.len >= 8 {
+                self.out.push(self.acc as u8);
+                self.acc >>= 8;
+                self.len -= 8;
+            }
+        }
+        /// Huffman codes are packed most-significant-bit first.
+        fn code(&mut self, code: u32, len: u32) {
+            self.push(code.reverse_bits() >> (32 - len), len);
+        }
+    }
+    let mut w = Bits {
+        out: Vec::new(),
+        acc: 0,
+        len: 0,
+    };
+    w.push(0b011, 3); // BFINAL=1, BTYPE=fixed (bits LSB-first)
+    if n > 0 {
+        w.code(0b0011_0000, 8); // literal 0
+        let mut remaining = n - 1;
+        const BASES: [(usize, u32); 29] = [
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (6, 0),
+            (7, 0),
+            (8, 0),
+            (9, 0),
+            (10, 0),
+            (11, 1),
+            (13, 1),
+            (15, 1),
+            (17, 1),
+            (19, 2),
+            (23, 2),
+            (27, 2),
+            (31, 2),
+            (35, 3),
+            (43, 3),
+            (51, 3),
+            (59, 3),
+            (67, 4),
+            (83, 4),
+            (99, 4),
+            (115, 4),
+            (131, 5),
+            (163, 5),
+            (195, 5),
+            (227, 5),
+            (258, 0),
+        ];
+        while remaining >= 3 {
+            let take = remaining.min(258);
+            // A remainder of 1 or 2 cannot be a match; shorten
+            // this match so the tail is itself a legal match.
+            let take = if (1..=2).contains(&(remaining - take)) {
+                take - (3 - (remaining - take))
+            } else {
+                take
+            };
+            let (idx, &(base, extra)) = BASES
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|&(_, &(base, extra))| base <= take && take < base + (1usize << extra))
+                .unwrap();
+            let symbol = 257 + idx as u32;
+            if symbol < 280 {
+                w.code(symbol - 256, 7);
+            } else {
+                w.code(0b1100_0000 + (symbol - 280), 8);
+            }
+            if extra > 0 {
+                w.push((take - base) as u32, extra);
+            }
+            w.code(0, 5); // distance symbol 0 = distance 1
+            remaining -= take;
+        }
+        for _ in 0..remaining {
+            w.code(0b0011_0000, 8);
+        }
+    }
+    w.code(0, 7); // end of block (symbol 256)
+    if w.len > 0 {
+        w.out.push(w.acc as u8);
+    }
+    w.out
+}
+
+/// Test fixture: `deflate_zeros` in a zlib wrapper (header +
+/// Adler-32 of `n` zero bytes: a=1, b=n mod 65521).
+#[cfg(test)]
+fn zlib_zeros(n: usize) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    out.extend_from_slice(&deflate_zeros(n));
+    let adler = (((n % 65521) as u32) << 16) | 1;
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6615,6 +6787,9 @@ mod proof3_qcow2_tests {
             l2 as usize + 8,
             compressed_entry(16, l2 + 2 * c + 100, 1),
         );
+        let payload = deflate_zeros(c as usize);
+        b[(l2 + 2 * c + 100) as usize..(l2 + 2 * c + 100) as usize + payload.len()]
+            .copy_from_slice(&payload);
         set_refcount(&mut b, &lay, l2, 2);
         set_refcount(&mut b, &lay, l2 + c, 2);
         set_refcount(&mut b, &lay, l2 + 2 * c, 2);
@@ -6636,7 +6811,10 @@ mod proof3_qcow2_tests {
         set_refcount(&mut b, &lay, data, 2);
         assert!(inspect_bytes(&b).format_verified, "distinct L2 sharing");
 
-        // Two compressed clusters packed sharing a final sector.
+        // Two compressed clusters packed sharing a final sector:
+        // the first stream occupies [host, host+418) inside its
+        // one claimed sector, the second starts at host+450 in
+        // that same sector and claims one additional sector.
         let spec = Spec {
             snapshots: 0,
             data_clusters: 3,
@@ -6646,8 +6824,11 @@ mod proof3_qcow2_tests {
         let l2 = lay.data_off;
         let host = lay.data_off + c;
         put64(&mut b, lay.l1_off as usize, COPIED | l2);
-        put64(&mut b, l2 as usize, compressed_entry(16, host + 400, 0));
-        put64(&mut b, l2 as usize + 8, compressed_entry(16, host + 450, 0));
+        put64(&mut b, l2 as usize, compressed_entry(16, host, 0));
+        put64(&mut b, l2 as usize + 8, compressed_entry(16, host + 450, 1));
+        let payload = deflate_zeros(c as usize);
+        b[host as usize..host as usize + payload.len()].copy_from_slice(&payload);
+        b[(host + 450) as usize..(host + 450) as usize + payload.len()].copy_from_slice(&payload);
         set_refcount(&mut b, &lay, host, 2);
         assert!(inspect_bytes(&b).format_verified, "compressed tail sharing");
     }
@@ -6897,6 +7078,66 @@ mod proof3_qcow2_tests {
         put64(&mut b, l2 as usize + 8, compressed_entry(16, host + 100, 0));
         set_refcount(&mut b, &lay, host, 2);
         assert_refused(&b, "duplicate compressed in one L2");
+    }
+
+    #[test]
+    fn proof17_qcow2_compressed_payload_inflated() {
+        // A compressed descriptor whose span holds no DEFLATE
+        // stream inflating to one cluster is a guest cluster
+        // QEMU cannot read, however clean the tables are: it
+        // must not verify. A real payload must.
+        let spec = Spec {
+            snapshots: 0,
+            data_clusters: 3,
+            ..Spec::default()
+        };
+        let (base, lay) = build(&spec);
+        let c = lay.cluster;
+        let l2 = lay.data_off;
+        let host = l2 + c;
+        let payload = deflate_zeros(c as usize);
+        assert!(payload.len() < 512, "fixture stream fits one sector");
+        let with_payload = |bytes: &[u8], additional: u64| {
+            let mut b = base.clone();
+            put64(&mut b, lay.l1_off as usize, COPIED | l2);
+            put64(&mut b, l2 as usize, compressed_entry(16, host, additional));
+            b[host as usize..host as usize + bytes.len()].copy_from_slice(bytes);
+            b
+        };
+        assert!(
+            inspect_bytes(&with_payload(&payload, 0)).format_verified,
+            "real compressed cluster verifies"
+        );
+        // Zeroed span (the old fixture shape), garbage span,
+        // truncated stream, stream inflating to half a cluster,
+        // stream inflating past a cluster, and a zlib-wrapped
+        // stream (qcow2 compression type 0 is raw DEFLATE, no
+        // zlib header) all refuse.
+        assert_refused(&with_payload(&[], 0), "zeroed compressed payload");
+        assert_refused(&with_payload(&[0x5a; 512], 0), "garbage compressed payload");
+        assert_refused(
+            &with_payload(&payload[..payload.len() / 2], 0),
+            "truncated compressed payload",
+        );
+        assert_refused(
+            &with_payload(&deflate_zeros(c as usize / 2), 0),
+            "compressed payload inflates short",
+        );
+        assert_refused(
+            &with_payload(&deflate_zeros(c as usize + 512), 0),
+            "compressed payload inflates past cluster",
+        );
+        assert_refused(
+            &with_payload(&zlib_zeros(c as usize), 0),
+            "zlib-wrapped qcow2 payload",
+        );
+        // Descriptor claiming sectors the stream does not reach:
+        // the stream ends in the first of four claimed sectors,
+        // so the extra sectors are not this cluster's data.
+        assert_refused(
+            &with_payload(&payload, 3),
+            "compressed span past stream end",
+        );
     }
 
     #[test]
@@ -8331,10 +8572,12 @@ mod proof10_tests {
         p32(&mut b, 8, 0b11 | (1 << 16));
         b[77..79].copy_from_slice(&1u16.to_le_bytes());
         p32(&mut b, 4 * 512 + 8, 20);
-        p64(&mut b, 6 * 512, 0);
-        p32(&mut b, 6 * 512 + 8, 100);
-        p64(&mut b, 20 * 512, 256);
-        p32(&mut b, 20 * 512 + 8, 100);
+        let payload = deflate_zeros(65536);
+        for (sector, lba) in [(6usize, 0u64), (20, 256)] {
+            p64(&mut b, sector * 512, lba);
+            p32(&mut b, sector * 512 + 8, payload.len() as u32);
+            b[sector * 512 + 12..sector * 512 + 12 + payload.len()].copy_from_slice(&payload);
+        }
         assert!(verified(&dir, "compressed.vmdk", &b), "valid compressed");
         let cases: Vec<(&str, Vec<u8>)> = {
             let mut v: Vec<(&str, Vec<u8>)> = Vec::new();
@@ -8465,15 +8708,17 @@ mod proof11_tests {
     fn compressed_vmdk11() -> Vec<u8> {
         // Compressed grains at sectors 6 (grain 0, lba 0) and
         // 20 (grain 2, lba 256), each a GrainMarker (lba u64,
-        // compressed size u32) plus 100 bytes of payload.
+        // compressed size u32) plus a real DEFLATE payload
+        // inflating to one 64 KiB grain.
         let mut b = sparse_vmdk11();
         p32(&mut b, 8, 0b11 | (1 << 16));
         b[77..79].copy_from_slice(&1u16.to_le_bytes());
         p32(&mut b, 4 * 512 + 8, 20);
+        let payload = deflate_zeros(65536);
         for (sector, lba) in [(6usize, 0u64), (20, 256)] {
             p64(&mut b, sector * 512, lba);
-            p32(&mut b, sector * 512 + 8, 100);
-            b[sector * 512 + 12..sector * 512 + 112].fill(0x5a);
+            p32(&mut b, sector * 512 + 8, payload.len() as u32);
+            b[sector * 512 + 12..sector * 512 + 12 + payload.len()].copy_from_slice(&payload);
         }
         b
     }
@@ -8524,6 +8769,62 @@ mod proof11_tests {
         for (name, bytes) in &cases {
             assert!(!verified(&dir, name, bytes), "{name} verified");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof17_vmdk_compressed_grain_payload_inflated() {
+        // Grain is 128 sectors = 64 KiB. A marker naming the
+        // right lba with a plausible size whose payload does
+        // not inflate to exactly one grain is unreadable guest
+        // data and must not verify; raw DEFLATE and the
+        // zlib-wrapped form real writers emit both verify.
+        let dir = dir11("inflate");
+        let with_payload = |payload: &[u8]| {
+            let mut b = compressed_vmdk11();
+            for sector in [6usize, 20] {
+                b[sector * 512 + 12..sector * 512 + 512].fill(0);
+                p32(&mut b, sector * 512 + 8, payload.len() as u32);
+                b[sector * 512 + 12..sector * 512 + 12 + payload.len()].copy_from_slice(payload);
+            }
+            b
+        };
+        assert!(
+            verified(&dir, "raw.vmdk", &with_payload(&deflate_zeros(65536))),
+            "raw deflate grain verifies"
+        );
+        assert!(
+            verified(&dir, "zlib.vmdk", &with_payload(&zlib_zeros(65536))),
+            "zlib grain verifies"
+        );
+        for (name, payload) in [
+            ("garbage.vmdk", vec![0x5a; 100]),
+            ("zeroed.vmdk", vec![0; 100]),
+            ("short.vmdk", deflate_zeros(32768)),
+            ("long.vmdk", deflate_zeros(65536 + 512)),
+            ("truncated.vmdk", deflate_zeros(65536)[..200].to_vec()),
+        ] {
+            assert!(
+                !verified(&dir, name, &with_payload(&payload)),
+                "{name} verified"
+            );
+        }
+        // Marker size longer than the stream: trailing bytes
+        // inside the claimed compressed size are not padding a
+        // reader skips, they are part of the claimed stream.
+        let mut payload = deflate_zeros(65536);
+        payload.extend_from_slice(&[0; 16]);
+        assert!(
+            !verified(&dir, "trailing.vmdk", &with_payload(&payload)),
+            "trailing bytes in grain size verified"
+        );
+        // Corrupt zlib Adler-32.
+        let mut payload = zlib_zeros(65536);
+        *payload.last_mut().unwrap() ^= 0xff;
+        assert!(
+            !verified(&dir, "adler.vmdk", &with_payload(&payload)),
+            "bad adler grain verified"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
