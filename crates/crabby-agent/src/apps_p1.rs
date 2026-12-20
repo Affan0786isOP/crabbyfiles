@@ -798,20 +798,20 @@ fn strs_json(items: &[String]) -> Json {
 
 fn presence_publish_policy(
     args: &Json,
-) -> crabby_calendar::presence_publish::PresencePublishPolicy {
-    crabby_calendar::presence_publish::PresencePublishPolicy {
-        enabled: opt_bool(args, "enabled", false),
-        audience: opt_str(args, "audience").unwrap_or_default().to_string(),
-        include_location: opt_bool(args, "include_location", false),
-        include_focus: opt_bool(args, "include_focus", false),
+) -> Result<crabby_calendar::presence_publish::PresencePublishPolicy, BusError> {
+    Ok(crabby_calendar::presence_publish::PresencePublishPolicy {
+        enabled: opt_bool(args, "enabled", false)?,
+        audience: opt_str(args, "audience")?.unwrap_or_default().to_string(),
+        include_location: opt_bool(args, "include_location", false)?,
+        include_focus: opt_bool(args, "include_focus", false)?,
         include_focus_labels: false,
-        include_ooo: opt_bool(args, "include_ooo", false),
+        include_ooo: opt_bool(args, "include_ooo", false)?,
         include_ooo_message: false,
         include_delegate: false,
-        include_freebusy: opt_bool(args, "include_freebusy", false),
-        horizon_days: opt_i64(args, "horizon_days").unwrap_or(14).clamp(1, 90),
+        include_freebusy: opt_bool(args, "include_freebusy", false)?,
+        horizon_days: opt_i64(args, "horizon_days")?.unwrap_or(14).clamp(1, 90),
         expires_unix: None,
-    }
+    })
 }
 
 fn ok_read(result: Json) -> Result<CallOutcome, BusError> {
@@ -3545,12 +3545,15 @@ fn contact_json(c: &crabby_mail::Contact) -> Json {
 /// Build/edit a contact from bus args. With `base`, fields
 /// not supplied keep their existing values (update); without,
 /// a fresh contact is built (add).
-fn contact_from_args(args: &Json, base: Option<crabby_mail::Contact>) -> crabby_mail::Contact {
+fn contact_from_args(
+    args: &Json,
+    base: Option<crabby_mail::Contact>,
+) -> Result<crabby_mail::Contact, BusError> {
     let mut contact = base.unwrap_or_default();
-    if let Some(name) = opt_str(args, "name") {
+    if let Some(name) = opt_str(args, "name")? {
         contact.display_name = name.to_string();
     }
-    if let Some(email) = opt_str(args, "email") {
+    if let Some(email) = opt_str(args, "email")? {
         if email.trim().is_empty() {
             contact.emails.clear();
         } else if let Some(first) = contact.emails.first_mut() {
@@ -3564,7 +3567,7 @@ fn contact_from_args(args: &Json, base: Option<crabby_mail::Contact>) -> crabby_
             });
         }
     }
-    if let Some(phone) = opt_str(args, "phone") {
+    if let Some(phone) = opt_str(args, "phone")? {
         if phone.trim().is_empty() {
             contact.phones.clear();
         } else if let Some(first) = contact.phones.first_mut() {
@@ -3576,16 +3579,16 @@ fn contact_from_args(args: &Json, base: Option<crabby_mail::Contact>) -> crabby_
             });
         }
     }
-    if let Some(org) = opt_str(args, "organization") {
+    if let Some(org) = opt_str(args, "organization")? {
         contact.organization = org.to_string();
     }
     if args.get("groups").is_some() {
-        contact.groups = str_arr(args, "groups").unwrap_or_default();
+        contact.groups = opt_str_arr(args, "groups")?;
     }
     if args.get("favorite").is_some() {
-        contact.favorite = opt_bool(args, "favorite", false);
+        contact.favorite = opt_bool(args, "favorite", false)?;
     }
-    contact
+    Ok(contact)
 }
 
 impl SemanticApp for MailApp {
@@ -6089,7 +6092,7 @@ impl SemanticApp for MailApp {
                 ]))
             }
             "add_contact" => {
-                let contact = contact_from_args(args, None);
+                let contact = contact_from_args(args, None)?;
                 let stored = self
                     .api
                     .add_contact(contact, confirmed, now)
@@ -6111,7 +6114,7 @@ impl SemanticApp for MailApp {
                         reason: format!("no contact {id}"),
                     });
                 };
-                let edited = contact_from_args(args, Some(base));
+                let edited = contact_from_args(args, Some(base))?;
                 let previous = self
                     .api
                     .update_contact(edited, confirmed, now)
@@ -10175,7 +10178,7 @@ impl SemanticApp for CalendarApp {
             }
 
             "presence_publish_preview" => {
-                let policy = presence_publish_policy(args);
+                let policy = presence_publish_policy(args)?;
                 let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
                     opt_i64(args, "date_unix")?.unwrap_or(now),
                 )
@@ -10200,7 +10203,7 @@ impl SemanticApp for CalendarApp {
                 ]))
             }
             "presence_publish_export" => {
-                let policy = presence_publish_policy(args);
+                let policy = presence_publish_policy(args)?;
                 let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
                     opt_i64(args, "date_unix")?.unwrap_or(now),
                 )
@@ -11874,7 +11877,7 @@ impl SemanticApp for CalendarApp {
             }
             "presence_add_focus" => {
                 let mut weekdays = [false; 7];
-                match opt_u64_arr(args, "weekdays") {
+                match opt_u64_arr(args, "weekdays")? {
                     Some(days) => {
                         for day in days {
                             if day < 7 {
@@ -12623,7 +12626,7 @@ impl SemanticApp for CalendarApp {
             }
             Some("restore_focus") => {
                 let mut weekdays = [false; 7];
-                if let Some(days) = opt_u64_arr(&token.payload, "weekdays") {
+                if let Some(days) = opt_u64_arr(&token.payload, "weekdays")? {
                     for day in days {
                         if day < 7 {
                             weekdays[day] = true;
