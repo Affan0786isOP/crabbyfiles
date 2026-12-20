@@ -365,7 +365,15 @@ pub fn parse_gaming_compat(text: &str) -> Result<GamingCompatImport, Vec<String>
             },
             "default_compat_profile_id" => {
                 let id = value.trim();
-                if is_slug(id) {
+                if out.default_profile_id.is_some() {
+                    // Conflicting defaults must not resolve by
+                    // file position (last-wins silently switched
+                    // every inheriting game's runtime/prefix).
+                    errors.push(format!(
+                        "line {}: duplicate default_compat_profile_id",
+                        lineno + 1
+                    ));
+                } else if is_slug(id) {
                     out.default_profile_id = Some(id.to_string());
                 } else {
                     errors.push(format!(
@@ -1098,5 +1106,46 @@ game=g|G|game.exe|discrete||native|
         // Existing profile and global layer exactly unchanged.
         assert_eq!(existing.global, before_global);
         assert_eq!(existing.profiles(), before_profiles.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+
+    const PROFILES: &str = "\
+compat=proton-stable|Proton (stable)|proton|9.0|true|true|fsync|pfx-proton||\n\
+compat=wine-staging|Wine Staging|wine|staging|true|false|esync|pfx-wine||\n";
+
+    #[test]
+    fn proof23_duplicate_default_profile_id_is_an_error() {
+        // Seeded: profile/game/env identities are duplicate-
+        // checked, but a second default_compat_profile_id
+        // silently overwrote the first (last-wins), switching
+        // every inheriting game's runtime/prefix/env.
+        let text = format!(
+            "{PROFILES}default_compat_profile_id=proton-stable\n\
+             default_compat_profile_id=wine-staging\n"
+        );
+        let errors = parse_gaming_compat(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate default")),
+            "{errors:?}"
+        );
+        // Even an identical repeat is conflicting evidence.
+        let text = format!(
+            "{PROFILES}default_compat_profile_id=proton-stable\n\
+             default_compat_profile_id=proton-stable\n"
+        );
+        assert!(parse_gaming_compat(&text).is_err());
+        // A single default still parses.
+        let text = format!("{PROFILES}default_compat_profile_id=wine-staging\n");
+        assert_eq!(
+            parse_gaming_compat(&text)
+                .unwrap()
+                .default_profile_id
+                .as_deref(),
+            Some("wine-staging")
+        );
     }
 }

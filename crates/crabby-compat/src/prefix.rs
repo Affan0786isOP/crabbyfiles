@@ -246,7 +246,7 @@ fn registry_header_ok(path: &Path) -> bool {
 /// Proton compatdata `version` contents Wine/Steam actually
 /// write: one short token such as `9.0-4`. Empty, multi-line,
 /// spaced, or digit-free contents are not version evidence.
-fn valid_proton_version(text: &str) -> Option<String> {
+pub(crate) fn valid_proton_version(text: &str) -> Option<String> {
     let value = text.trim();
     let ok = !value.is_empty()
         && value.len() <= 64
@@ -408,8 +408,31 @@ fn inspect_wine_tree(
         if let Ok(rd) = std::fs::read_dir(root.join("dosdevices")) {
             // Only drive letters matter (at most 26 mappings); cap
             // the listing so a planted dosdevices with millions of
-            // entries is not collected whole.
-            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).take(4096).collect();
+            // entries is not collected whole. A truncated or
+            // partially unreadable listing is incomplete evidence:
+            // a duplicate C: or root drive past the cap would be
+            // invisible, so it must never read as a clean,
+            // initialized dosdevices.
+            const MAX_DOSDEVICES_ENTRIES: usize = 4096;
+            let mut entries: Vec<PathBuf> = Vec::new();
+            let mut listing_incomplete = false;
+            for entry in rd {
+                if entries.len() >= MAX_DOSDEVICES_ENTRIES {
+                    listing_incomplete = true;
+                    break;
+                }
+                match entry {
+                    Ok(e) => entries.push(e.path()),
+                    Err(_) => listing_incomplete = true,
+                }
+            }
+            if listing_incomplete {
+                warnings.push(format!(
+                    "dosdevices listing is truncated or unreadable past \
+                     {MAX_DOSDEVICES_ENTRIES} entries; drive mappings cannot \
+                     be fully verified"
+                ));
+            }
             entries.sort();
             let mut seen_letters: Vec<char> = Vec::new();
             let mut c_entries: Vec<PathBuf> = Vec::new();
@@ -452,7 +475,8 @@ fn inspect_wine_tree(
             }
             #[cfg(unix)]
             {
-                c_drive_evidence = c_entries.len() == 1
+                c_drive_evidence = !listing_incomplete
+                    && c_entries.len() == 1
                     && marker_present("drive_c")
                     && std::fs::canonicalize(&c_entries[0])
                         .ok()
@@ -3224,6 +3248,44 @@ mod tests {
                 got.warnings
             );
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod proof23_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+
+    #[test]
+    fn proof23_dosdevices_listing_truncation_is_not_initialized() {
+        // Seeded: the dosdevices scan capped at 4096 entries in
+        // raw readdir order and silently treated the truncated
+        // listing as complete evidence, so a duplicate C: (or
+        // root drive) past the cap was invisible and the prefix
+        // still reported Initialized.
+        let home = fixture_dir("prefix-proof23-dosdevices-cap");
+        let root = home.join("pfx");
+        std::fs::create_dir_all(root.join("drive_c/windows/system32")).unwrap();
+        std::fs::create_dir_all(root.join("drive_c/windows/syswow64")).unwrap();
+        std::fs::write(root.join("system.reg"), "WINE REGISTRY\n").unwrap();
+        std::fs::write(root.join("user.reg"), "WINE REGISTRY\n").unwrap();
+        std::fs::create_dir_all(root.join("dosdevices")).unwrap();
+        std::os::unix::fs::symlink("../drive_c", root.join("dosdevices/c:")).unwrap();
+        std::os::unix::fs::symlink("/etc", root.join("dosdevices/C:")).unwrap();
+        // Junk entries push the listing past the scan cap; the
+        // duplicate may or may not be seen, but the listing is
+        // provably incomplete either way.
+        for n in 0..4096 {
+            std::fs::write(root.join(format!("dosdevices/junk-{n:04}")), "").unwrap();
+        }
+        let got = inspect_prefix(&root);
+        assert_ne!(got.health, PrefixHealth::Initialized, "{got:?}");
+        assert!(
+            got.warnings.iter().any(|w| w.contains("truncat")),
+            "{:?}",
+            got.warnings
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 }

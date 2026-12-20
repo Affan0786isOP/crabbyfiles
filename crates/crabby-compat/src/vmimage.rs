@@ -3130,6 +3130,15 @@ pub fn valid_snapshot_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
+/// Snapshot ids are store-format identities: `-` is the
+/// no-parent/no-overlay sentinel and the empty id aliases
+/// "no snapshot" in tree lookups, so neither can be a real id
+/// (a child of `-` would reload as a root). Controls would
+/// forge store/log lines; the cap matches other registry ids.
+pub fn valid_snapshot_id(id: &str) -> bool {
+    !id.is_empty() && id != "-" && id.len() <= 128 && !id.chars().any(char::is_control)
+}
+
 /// Registry entry caps: `add_*` duplicate checks and
 /// `validate_tree` are linear/quadratic in entry count, so an
 /// uncapped hand-edited registry (up to the 1 MiB file cap,
@@ -3255,6 +3264,13 @@ impl VmImageRegistry {
         if self.snapshots.len() >= MAX_REGISTERED_SNAPSHOTS {
             return Err(format!(
                 "snapshot registry is full ({MAX_REGISTERED_SNAPSHOTS} snapshots); remove one first"
+            ));
+        }
+        if !valid_snapshot_id(&snapshot.id) {
+            return Err(format!(
+                "snapshot id {:?} must be non-empty, not the \"-\" sentinel, \
+                 max 128 chars, no controls",
+                snapshot.id
             ));
         }
         if !valid_snapshot_name(&snapshot.name) {
@@ -3623,6 +3639,13 @@ fn validate_image_registry_for_save(registry: &VmImageRegistry) -> std::io::Resu
         }
     }
     for (i, snap) in registry.snapshots.iter().enumerate() {
+        if !valid_snapshot_id(&snap.id) {
+            return Err(invalid(format!(
+                "snapshot id {:?} is empty, the \"-\" sentinel, oversized, or \
+                 control-bearing; refusing to save",
+                snap.id
+            )));
+        }
         if !valid_snapshot_name(&snap.name) {
             return Err(invalid(format!(
                 "snapshot {:?} has invalid name {:?}; refusing to save",
@@ -9879,5 +9902,55 @@ mod proof15_tests {
             "spaced extent name refused"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+
+    #[test]
+    fn proof23_snapshot_sentinel_id_is_refused() {
+        // Seeded: a snapshot id of "-" (the store format's
+        // no-parent sentinel) or "" registered and saved fine;
+        // a child of "-" serialized parent=- and reloaded as a
+        // root, silently reparenting the tree.
+        let mut reg = VmImageRegistry::default();
+        reg.add_image(VmImage {
+            id: "win".into(),
+            name: "win".into(),
+            path: PathBuf::from("/tmp/win.qcow2"),
+            guest: GuestOs::Windows,
+            created_unix: 1_700_000_000,
+            notes: String::new(),
+        })
+        .unwrap();
+        for id in ["", "-", "bad\u{7}id"] {
+            let err = reg
+                .add_snapshot(Snapshot {
+                    id: id.into(),
+                    image_id: "win".into(),
+                    name: "clean".into(),
+                    parent: None,
+                    kind: SnapshotKind::Internal,
+                    overlay_path: None,
+                    created_unix: 1_700_000_100,
+                    description: String::new(),
+                })
+                .unwrap_err();
+            assert!(err.contains("snapshot id"), "{id:?}: {err}");
+        }
+        // A normal id still registers.
+        reg.add_snapshot(Snapshot {
+            id: "snap-1".into(),
+            image_id: "win".into(),
+            name: "clean".into(),
+            parent: None,
+            kind: SnapshotKind::Internal,
+            overlay_path: None,
+            created_unix: 1_700_000_100,
+            description: String::new(),
+        })
+        .unwrap();
     }
 }
