@@ -793,7 +793,8 @@ pub fn load_restore_remap(dir: &Path) -> Result<Option<RestoreRemapBook>, String
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_RESTORE_REMAP_BYTES as u64 + 1)
         .read_to_end(&mut buf)

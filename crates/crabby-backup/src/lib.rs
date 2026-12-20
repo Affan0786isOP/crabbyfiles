@@ -400,7 +400,9 @@ pub const MAX_HISTORY_READ_BYTES: u64 = 4 * 1024 * 1024;
 pub fn read_manifest_text(snapshot_dir: &Path) -> Result<String> {
     let path = snapshot_dir.join(MANIFEST_NAME);
     let mut bytes = Vec::new();
-    fs::File::open(&path)
+    // A symlinked manifest is a forged snapshot identity
+    // pointing outside the snapshot; never follow it.
+    open_regular_no_follow(&path)
         .map_err(|e| BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display())))?
         .take(MAX_MANIFEST_BYTES + 1)
         .read_to_end(&mut bytes)?;
@@ -1791,13 +1793,61 @@ pub(crate) fn parse_canonical_u64(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
+/// Canonical unsigned decimal converted to a narrower type.
+pub(crate) fn parse_canonical<T: TryFrom<u64>>(s: &str) -> Option<T> {
+    parse_canonical_u64(s).and_then(|v| T::try_from(v).ok())
+}
+
 /// Invisible format characters (bidi controls, zero-width,
 /// word joiner, BOM) that spoof rendered identities.
 pub(crate) fn has_invisible_format(s: &str) -> bool {
+    // Extended set, parity with crabby-store/services (proof79):
+    // soft hyphen, combining grapheme joiner, Arabic letter mark,
+    // Hangul fillers, Khmer inherent, Mongolian vowel separator,
+    // line/paragraph separators, invisible operators incl. the
+    // unassigned U+2065, braille blank, Hangul filler, halfwidth
+    // filler, interlinear annotation, tag characters.
     s.chars().any(|c| {
-        matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}')
+        matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+            | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
     })
+}
+
+/// Add `O_NOFOLLOW` (where the value is known) so a symlink
+/// swapped in after a `symlink_metadata` check is refused by
+/// the kernel instead of followed (proof79). Other platforms
+/// keep the metadata check only.
+pub(crate) fn apply_no_follow(opts: &mut fs::OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(0o400000);
+        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
+        opts.custom_flags(0x0100);
+    }
+    #[cfg(not(unix))]
+    let _ = opts;
+}
+
+/// Open an existing regular file without following a final
+/// symlink; the opened handle must still be a regular file.
+pub(crate) fn open_regular_no_follow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    apply_no_follow(&mut opts);
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
 }
 
 /// Lowercase-only SHA-256 hex, the only spelling writers emit.
@@ -2631,15 +2681,23 @@ impl HistoryEntry {
         if p.len() != 7 {
             return None;
         }
-        Some(Self {
-            unix: p[0].parse().ok()?,
+        let entry = Self {
+            unix: parse_canonical_u64(p[0])?,
             job_id: unescape(p[1])?,
             event: HistoryEvent::from_code(p[2])?,
             snapshot_id: unescape(p[3])?,
-            files: p[4].parse().ok()?,
-            bytes: p[5].parse().ok()?,
+            files: usize::try_from(parse_canonical_u64(p[4])?).ok()?,
+            bytes: parse_canonical_u64(p[5])?,
             message: unescape(p[6])?,
-        })
+        };
+        if entry.job_id.is_empty()
+            || [&entry.job_id, &entry.snapshot_id, &entry.message]
+                .iter()
+                .any(|s| s.chars().any(|c| c.is_control()) || has_invisible_format(s))
+        {
+            return None;
+        }
+        Some(entry)
     }
 }
 
@@ -2672,6 +2730,7 @@ pub fn append_history(job_dir: &Path, entry: &HistoryEntry) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    apply_no_follow(&mut opts);
     let mut f = opts.open(&path)?;
     f.write_all(entry.to_line().as_bytes())?;
     Ok(())
@@ -2685,8 +2744,22 @@ pub fn load_history(job_dir: &Path) -> Vec<HistoryEntry> {
     // call. Only the newest entries survive the bound, which is
     // what every reader displays; a partial first line from the
     // seek is dropped.
+    // Same posture as append: a symlinked job dir or history
+    // log is not this job's evidence (proof79).
+    if fs::symlink_metadata(job_dir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
     let path = job_dir.join(HISTORY_NAME);
-    let Ok(mut file) = fs::File::open(&path) else {
+    if fs::symlink_metadata(&path)
+        .map(|m| m.file_type().is_symlink() || !m.is_file())
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
+    let Ok(mut file) = open_regular_no_follow(&path) else {
         return Vec::new();
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -10698,6 +10771,64 @@ mod hardlink_tests {
         );
     }
 
+    #[test]
+    fn proof79_history_and_manifest_symlink_and_canonical() {
+        // Extended invisible set parity (store/services).
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{180e}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2065}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{e0001}',
+            '\u{e0041}',
+        ] {
+            assert!(has_invisible_format(&format!("a{c}b")), "{c:?}");
+        }
+        // History numerics canonical, identities format-free.
+        for bad in [
+            "001\tj\tbackup\ts\t1\t2\tok",
+            "+1\tj\tbackup\ts\t1\t2\tok",
+            "1\tj\u{061c}\tbackup\ts\t1\t2\tok",
+            "1\tj\tbackup\ts\t01\t2\tok",
+            "1\tj\tbackup\ts\t1\t+2\tok",
+            "1\tj\tbackup\ts\u{2800}\t1\t2\tok",
+        ] {
+            assert!(HistoryEntry::from_line(bad).is_none(), "{bad:?}");
+        }
+        assert!(HistoryEntry::from_line("1\tj\tbackup\ts\t1\t2\tok").is_some());
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("crabby-proof79-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("job")).unwrap();
+            fs::create_dir_all(dir.join("snap")).unwrap();
+            fs::write(dir.join("outside.log"), "1\tj\tbackup\ts\t1\t2\tforged\n").unwrap();
+            std::os::unix::fs::symlink(dir.join("outside.log"), dir.join("job/history.log"))
+                .unwrap();
+            assert!(
+                load_history(&dir.join("job")).is_empty(),
+                "symlinked history followed"
+            );
+            fs::write(dir.join("outside.txt"), "manifest").unwrap();
+            std::os::unix::fs::symlink(dir.join("outside.txt"), dir.join("snap/manifest.txt"))
+                .unwrap();
+            assert!(
+                read_manifest_text(&dir.join("snap")).is_err(),
+                "symlinked manifest followed"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
     #[test]
     fn proof54_manifest_canonical_numbers_and_lowercase_hashes() {
         let hash = "ab".repeat(32);

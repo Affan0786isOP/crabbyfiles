@@ -39,9 +39,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
 }
 #[allow(dead_code)]
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text.trim())
+        .ok_or_else(|| format!("{what} wants a number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -583,7 +582,8 @@ pub fn load_job_health(dir: &Path) -> Result<Option<JobHealthBook>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)

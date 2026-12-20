@@ -165,7 +165,8 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
     // Bounded read: the size check must not come after reading
     // a hostile/runaway file whole into memory.
     let mut bytes = Vec::new();
-    match fs::File::open(&path) {
+    // Symlinked state would let an outside file reset backoff.
+    match crate::open_regular_no_follow(&path) {
         Ok(f) => {
             f.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
         }
@@ -177,12 +178,17 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| BackupError::Invalid(format!("{} is not valid UTF-8", path.display())))?;
+    // Writer shape is exact: LF-terminated, no blank lines, no
+    // CR, no trailing space (proof79).
+    if !text.ends_with('\n') || text.contains('\r') {
+        return crate::invalid(format!("{}: not writer-shaped", path.display()));
+    }
     let mut state = DaemonJobState::default();
     let mut seen_header = false;
     let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
     for line in text.lines() {
-        if line.is_empty() {
-            continue;
+        if line.is_empty() || line.ends_with(' ') {
+            return crate::invalid(format!("{}: bad line {line:?}", path.display()));
         }
         if !seen_header {
             if line != "crabby-backup-daemon-state v1" {
@@ -201,22 +207,26 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
         }
         match key {
             "failures" => {
-                state.consecutive_failures = value.parse().map_err(|_| {
-                    BackupError::Invalid(format!("{}: bad failures", path.display()))
-                })?
+                state.consecutive_failures = crate::parse_canonical_u64(value)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        BackupError::Invalid(format!("{}: bad failures", path.display()))
+                    })?
             }
             "last-failure" => {
-                state.last_failure_unix = Some(value.parse().map_err(|_| {
-                    BackupError::Invalid(format!("{}: bad last-failure", path.display()))
-                })?)
+                state.last_failure_unix =
+                    Some(crate::parse_canonical_u64(value).ok_or_else(|| {
+                        BackupError::Invalid(format!("{}: bad last-failure", path.display()))
+                    })?)
             }
             "next-retry" => {
-                state.next_retry_unix = Some(value.parse().map_err(|_| {
-                    BackupError::Invalid(format!("{}: bad next-retry", path.display()))
-                })?)
+                state.next_retry_unix =
+                    Some(crate::parse_canonical_u64(value).ok_or_else(|| {
+                        BackupError::Invalid(format!("{}: bad next-retry", path.display()))
+                    })?)
             }
             "error" => {
-                if value.chars().any(|c| c.is_control()) {
+                if value.chars().any(|c| c.is_control()) || crate::has_invisible_format(value) {
                     return crate::invalid(format!(
                         "{}: error contains a control character",
                         path.display()
@@ -227,8 +237,22 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
             other => return crate::invalid(format!("{}: unknown key {other:?}", path.display())),
         }
     }
-    if !seen_header {
+    if !seen_header || !seen_keys.contains("failures") {
         return crate::invalid(format!("{}: empty state file", path.display()));
+    }
+    // Coherence: failure stamps exist only with failures, and
+    // a retry is never scheduled before the failure it follows.
+    if state.consecutive_failures == 0
+        && (state.last_failure_unix.is_some()
+            || state.next_retry_unix.is_some()
+            || !state.last_error.is_empty())
+    {
+        return crate::invalid(format!("{}: incoherent clean state", path.display()));
+    }
+    if let (Some(last), Some(next)) = (state.last_failure_unix, state.next_retry_unix) {
+        if next < last {
+            return crate::invalid(format!("{}: retry before failure", path.display()));
+        }
     }
     Ok(state)
 }
@@ -1652,6 +1676,51 @@ enabled false
         );
     }
 
+    #[test]
+    fn proof79_daemon_state_canonical_coherent_no_follow() {
+        let dir = temp_dir("proof79");
+        let job = BackupJob {
+            id: "j".into(),
+            name: "j".into(),
+            sources: vec![dir.join("src")],
+            destination: dir.join("dest"),
+            schedule: Schedule::Hourly,
+            retention: Retention::default(),
+            enabled: true,
+            excludes: Vec::new(),
+            orchestration: Default::default(),
+            signing_key_file: None,
+        };
+        fs::create_dir_all(job.job_dir()).unwrap();
+        let path = daemon_state_path(&job);
+        for bad in [
+            "crabby-backup-daemon-state v1\nfailures 00\n",
+            "crabby-backup-daemon-state v1\nfailures +1\n",
+            "crabby-backup-daemon-state v1\nfailures 0\nlast-failure 10\n",
+            "crabby-backup-daemon-state v1\nfailures 1\nnext-retry 5\nlast-failure 10\n",
+            "crabby-backup-daemon-state v1\nfailures 1\nerror boom\u{061c}\n",
+            "crabby-backup-daemon-state v1\n\nfailures 1\n",
+            "crabby-backup-daemon-state v1\r\nfailures 1\r\n",
+            "crabby-backup-daemon-state v1\nfailures 1 \n",
+            "crabby-backup-daemon-state v1\nfailures 1",
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(load_daemon_state(&job).is_err(), "{bad:?}");
+        }
+        fs::write(&path, "crabby-backup-daemon-state v1\nfailures 1\nlast-failure 10\nnext-retry 20\nerror boom\n").unwrap();
+        assert_eq!(load_daemon_state(&job).unwrap().consecutive_failures, 1);
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside-state");
+            fs::write(&outside, "crabby-backup-daemon-state v1\nfailures 0\n").unwrap();
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            assert!(
+                load_daemon_state(&job).is_err(),
+                "symlinked daemon state followed"
+            );
+        }
+    }
     #[test]
     fn failure_backoff_persists_and_clears_on_success() {
         let dir = temp_dir("backoff");

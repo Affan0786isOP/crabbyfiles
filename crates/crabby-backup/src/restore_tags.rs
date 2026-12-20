@@ -39,9 +39,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text.trim())
+        .ok_or_else(|| format!("{what} wants a number, got {text:?}"))
 }
 pub const RESTORE_TAGS_FILE: &str = "restore-tags.txt";
 
@@ -383,12 +382,10 @@ impl RestoreTagsBook {
             }
             book.record(RestorePoint {
                 point: unesc(p[0])?,
-                day: p[1]
-                    .parse()
-                    .map_err(|_| "restore point day is malformed".to_string())?,
-                size_mb: p[2]
-                    .parse()
-                    .map_err(|_| "restore point size is malformed".to_string())?,
+                day: crate::parse_canonical(p[1])
+                    .ok_or_else(|| "restore point day is malformed".to_string())?,
+                size_mb: crate::parse_canonical(p[2])
+                    .ok_or_else(|| "restore point size is malformed".to_string())?,
                 tags: if p[3] == "-" {
                     Vec::new()
                 } else {
@@ -464,7 +461,8 @@ pub fn load_restore_tags(dir: &Path) -> Result<Option<RestoreTagsBook>, String> 
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)

@@ -532,9 +532,8 @@ impl JobDepsBook {
                 name: unesc(parts[0])?,
                 depends_on,
                 group: unesc(parts[2])?,
-                est_minutes: parts[3]
-                    .parse()
-                    .map_err(|_| "job deps record has a bad minute estimate".to_string())?,
+                est_minutes: crate::parse_canonical(parts[3])
+                    .ok_or_else(|| "job deps record has a bad minute estimate".to_string())?,
                 enabled: match parts[4] {
                     "yes" => true,
                     "no" => false,
@@ -598,7 +597,8 @@ pub fn load_job_deps(dir: &Path) -> Result<Option<JobDepsBook>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_JOB_DEPS_BYTES as u64 + 1)
         .read_to_end(&mut buf)
