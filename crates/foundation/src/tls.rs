@@ -259,7 +259,14 @@ pub fn encode_record(content_type: u8, fragment: &[u8]) -> Result<Vec<u8>> {
     if !matches!(content_type, 20..=23) {
         return Err(TlsError::Malformed("unknown record content type"));
     }
-    if fragment.len() > MAX_CIPHERTEXT_FRAGMENT {
+    // Only TLSCiphertext (application_data) gets the +256
+    // allowance; TLSPlaintext fragments cap at 2^14 (RFC 8446 §5.1).
+    let limit = if content_type == content_type::APPLICATION_DATA {
+        MAX_CIPHERTEXT_FRAGMENT
+    } else {
+        MAX_RECORD_FRAGMENT
+    };
+    if fragment.len() > limit {
         return Err(TlsError::Malformed("record fragment too large"));
     }
     let mut out = Vec::with_capacity(5 + fragment.len());
@@ -290,7 +297,12 @@ pub fn decode_record(input: &[u8]) -> Result<(Record, usize)> {
         return Err(TlsError::Malformed("record legacy version"));
     }
     let len = u16::from_be_bytes([input[3], input[4]]) as usize;
-    if len > MAX_CIPHERTEXT_FRAGMENT {
+    let limit = if content_type == content_type::APPLICATION_DATA {
+        MAX_CIPHERTEXT_FRAGMENT
+    } else {
+        MAX_RECORD_FRAGMENT
+    };
+    if len > limit {
         return Err(TlsError::Malformed("record length exceeds limit"));
     }
     if input.len() < 5 + len {
@@ -479,6 +491,12 @@ pub fn build_client_hello(params: &ClientHelloParams) -> Result<ClientHello> {
     }
     if params.supported_groups.is_empty() {
         return Err(TlsError::Malformed("no supported groups offered"));
+    }
+    if params.key_shares.is_empty() {
+        // A TLS 1.3 ClientHello must carry a key_share extension
+        // (RFC 8446 §4.2.8); supported_groups alone is not an offer
+        // a server can answer without a retry we never provoked.
+        return Err(TlsError::Malformed("no key shares offered"));
     }
     // Identity/ambiguity checks: duplicates make the offer
     // ambiguous, and every length below is cast to u16 on the
@@ -706,6 +724,9 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
             51 => {
                 let mut k = Cursor::new(&ext_body);
                 let group = k.u16()?;
+                if group == 0 {
+                    return Err(TlsError::Malformed("key_share group zero"));
+                }
                 if is_hello_retry_request {
                     if k.remaining() != 0 {
                         return Err(TlsError::Malformed("HelloRetryRequest key_share body"));
@@ -1098,6 +1119,10 @@ impl RecordProtector {
 pub struct RecordUnprotector {
     keys: TrafficKeys,
     sequence: u64,
+    /// Set after an authentication/inner-plaintext failure: the
+    /// connection is dead and no further record may be accepted
+    /// at this (or any) sequence under these keys.
+    failed: bool,
 }
 
 impl RecordUnprotector {
@@ -1105,10 +1130,15 @@ impl RecordUnprotector {
         Self {
             keys: TrafficKeys::from_secret(suite, traffic_secret),
             sequence: 0,
+            failed: false,
         }
     }
     pub fn from_keys(keys: TrafficKeys) -> Self {
-        Self { keys, sequence: 0 }
+        Self {
+            keys,
+            sequence: 0,
+            failed: false,
+        }
     }
     pub fn suite(&self) -> CipherSuite {
         self.keys.suite
@@ -1128,6 +1158,9 @@ impl RecordUnprotector {
     }
 
     pub fn decrypt_record(&mut self, record: &Record, header: &[u8]) -> Result<(u8, Vec<u8>)> {
+        if self.failed {
+            return Err(TlsError::BadRecordMac);
+        }
         // A peer that never KeyUpdates must not be able to make
         // us decrypt past the AEAD limit under one key either.
         // One record of grace past the limit is allowed so a
@@ -1157,16 +1190,15 @@ impl RecordUnprotector {
                 "record header does not describe record",
             ));
         }
-        let inner = self
-            .keys
-            .suite
-            .aead_decrypt(
-                &self.keys.key,
-                &self.keys.nonce(self.sequence),
-                &record.fragment,
-                header,
-            )
-            .ok_or(TlsError::BadRecordMac)?;
+        let Some(inner) = self.keys.suite.aead_decrypt(
+            &self.keys.key,
+            &self.keys.nonce(self.sequence),
+            &record.fragment,
+            header,
+        ) else {
+            self.failed = true;
+            return Err(TlsError::BadRecordMac);
+        };
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -1177,9 +1209,11 @@ impl RecordUnprotector {
             end -= 1;
         }
         if end == 0 {
+            self.failed = true;
             return Err(TlsError::Malformed("empty inner plaintext"));
         }
         if !matches!(inner[end - 1], 21..=23) {
+            self.failed = true;
             return Err(TlsError::Malformed("inner content type"));
         }
         Ok((inner[end - 1], inner[..end - 1].to_vec()))
@@ -1214,6 +1248,9 @@ pub fn parse_certificate_message(body: &[u8]) -> Result<(Vec<u8>, Vec<Certificat
         let mut e = Cursor::new(ext_bytes);
         let mut extensions = Vec::new();
         while e.remaining() > 0 {
+            if extensions.len() >= 16 {
+                return Err(TlsError::Malformed("too many certificate extensions"));
+            }
             let ext_type = e.u16()?;
             if extensions.iter().any(|(t, _)| *t == ext_type) {
                 return Err(TlsError::Malformed("duplicate certificate extension"));
@@ -1224,6 +1261,11 @@ pub fn parse_certificate_message(body: &[u8]) -> Result<(Vec<u8>, Vec<Certificat
             cert_data,
             extensions,
         });
+        if entries.len() > 32 {
+            // Chain validation refuses more than 32 presented
+            // certs; refuse here instead of copying them all.
+            return Err(TlsError::Malformed("too many certificates presented"));
+        }
     }
     if entries.is_empty() {
         return Err(TlsError::Malformed("empty certificate list"));
@@ -1334,6 +1376,10 @@ pub struct TlsClient {
     /// group the final ServerHello must select (RFC 8446 §4.1.4).
     retry: Option<(CipherSuite, u16)>,
     negotiated_group: Option<u16>,
+    /// Set when a ServerHello is rejected: the handshake is dead
+    /// and no second ServerHello may be tried against this
+    /// ClientHello/transcript.
+    failed: bool,
 }
 
 impl TlsClient {
@@ -1402,6 +1448,7 @@ impl TlsClient {
             sent_share_groups: Vec::new(),
             retry: None,
             negotiated_group: None,
+            failed: false,
         }
     }
 
@@ -1462,6 +1509,19 @@ impl TlsClient {
     /// share for, and that the post-retry ServerHello keeps the
     /// retry's suite and group.
     pub fn accept_server_hello(&mut self, handshake: &[u8]) -> Result<ServerHelloOutcome> {
+        if self.failed {
+            return Err(TlsError::Malformed(
+                "ServerHello after a rejected ServerHello",
+            ));
+        }
+        let outcome = self.accept_server_hello_inner(handshake);
+        if outcome.is_err() && self.first_client_hello.is_some() {
+            self.failed = true;
+        }
+        outcome
+    }
+
+    fn accept_server_hello_inner(&mut self, handshake: &[u8]) -> Result<ServerHelloOutcome> {
         let (messages, consumed) = parse_handshake_messages(handshake);
         if messages.len() != 1 || consumed != handshake.len() {
             return Err(TlsError::Malformed("expected one ServerHello message"));
@@ -1872,7 +1932,13 @@ fn parse_name(content: &[u8]) -> Result<Name> {
         if rdn.tag != 0x31 || rdn.content.is_empty() {
             return Err(TlsError::Malformed("RDN is not a non-empty SET"));
         }
-        for atv in der_children(rdn.content)? {
+        let atvs = der_children(rdn.content)?;
+        // RDN is a DER SET OF AttributeTypeAndValue: encodings are
+        // sorted and unique, or the same name has two spellings.
+        if atvs.windows(2).any(|w| w[0].raw >= w[1].raw) {
+            return Err(TlsError::Malformed("RDN SET not in DER order"));
+        }
+        for atv in atvs {
             if atv.tag != 0x30 {
                 return Err(TlsError::Malformed("attribute is not a SEQUENCE"));
             }
@@ -1880,7 +1946,12 @@ fn parse_name(content: &[u8]) -> Result<Name> {
             if parts.len() != 2 || parts[0].tag != 0x06 {
                 return Err(TlsError::Malformed("attribute type/value"));
             }
-            attributes.push((oid_to_string(parts[0].content)?, der_string(&parts[1])?));
+            let oid = oid_to_string(parts[0].content)?;
+            // countryName is PrintableString SIZE(2) (RFC 5280).
+            if oid == "2.5.4.6" && (parts[1].tag != 0x13 || parts[1].content.len() != 2) {
+                return Err(TlsError::Malformed("countryName encoding"));
+            }
+            attributes.push((oid, der_string(&parts[1])?));
         }
     }
     Ok(Name { attributes })
@@ -2026,6 +2097,47 @@ impl Certificate {
     }
 }
 
+/// AlgorithmIdentifier parameters must match the algorithm: RSA
+/// PKCS#1 takes NULL-or-absent, ECDSA/EdDSA take none, EC SPKI
+/// parameters are the curve OID. A signature that verifies under
+/// incoherent parameters is still an incoherent certificate.
+fn check_algorithm_params(oid: &str, params: Option<&Der>, spki: bool) -> Result<()> {
+    let null_or_absent = match params {
+        None => true,
+        Some(p) => p.tag == 0x05 && p.content.is_empty(),
+    };
+    let ok = match oid {
+        // sha*WithRSAEncryption / rsaEncryption
+        "1.2.840.113549.1.1.1"
+        | "1.2.840.113549.1.1.4"
+        | "1.2.840.113549.1.1.5"
+        | "1.2.840.113549.1.1.11"
+        | "1.2.840.113549.1.1.12"
+        | "1.2.840.113549.1.1.13"
+        | "1.2.840.113549.1.1.14" => null_or_absent,
+        // RSASSA-PSS: parameters, when present, are a SEQUENCE
+        // (fully parsed by verify::parse_pss_params at use).
+        "1.2.840.113549.1.1.10" => params.is_none_or(|p| p.tag == 0x30),
+        // ecdsa-with-SHA*, Ed25519/Ed448, X25519/X448: no parameters.
+        "1.2.840.10045.4.3.1"
+        | "1.2.840.10045.4.3.2"
+        | "1.2.840.10045.4.3.3"
+        | "1.2.840.10045.4.3.4"
+        | "1.3.101.112"
+        | "1.3.101.113"
+        | "1.3.101.110"
+        | "1.3.101.111" => params.is_none(),
+        // id-ecPublicKey SPKI parameters are the named-curve OID.
+        "1.2.840.10045.2.1" if spki => params.is_some_and(|p| p.tag == 0x06),
+        _ => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(TlsError::Malformed("algorithm parameters"))
+    }
+}
+
 fn parse_algorithm_oid(content: &[u8]) -> Result<String> {
     let parts = der_children(content)?;
     if parts.is_empty() || parts.len() > 2 || parts[0].tag != 0x06 {
@@ -2049,6 +2161,13 @@ fn parse_san(value: &[u8], cert: &mut Certificate) -> Result<()> {
                 if !valid_dns_name(dns, true) {
                     return Err(TlsError::Malformed("dNSName not a DNS name"));
                 }
+                if cert
+                    .san_dns_names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(dns))
+                {
+                    return Err(TlsError::Malformed("duplicate dNSName SAN"));
+                }
                 cert.san_dns_names.push(dns.to_string());
             }
             // [7] iPAddress OCTET STRING: exactly 4 or 16 bytes
@@ -2059,7 +2178,11 @@ fn parse_san(value: &[u8], cert: &mut Certificate) -> Result<()> {
                     16 => std::net::IpAddr::from(<[u8; 16]>::try_from(name.content).unwrap()),
                     _ => return Err(TlsError::Malformed("iPAddress SAN length")),
                 };
-                cert.san_ip_addresses.push(ip.to_string());
+                let ip = ip.to_string();
+                if cert.san_ip_addresses.contains(&ip) {
+                    return Err(TlsError::Malformed("duplicate iPAddress SAN"));
+                }
+                cert.san_ip_addresses.push(ip);
             }
             _ => {}
         }
@@ -2125,6 +2248,7 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
     let signature_algorithm = parse_algorithm_oid(parts[1].content)?;
     let signature_params = {
         let alg_parts = der_children(parts[1].content)?;
+        check_algorithm_params(&signature_algorithm, alg_parts.get(1), false)?;
         if alg_parts.len() > 1 {
             Some(alg_parts[1].raw.to_vec())
         } else {
@@ -2145,7 +2269,9 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
         if inner.len() != 1 || inner[0].tag != 0x02 || inner[0].content.len() != 1 {
             return Err(TlsError::Malformed("certificate version"));
         }
-        if inner[0].content[0] > 2 {
+        if inner[0].content[0] == 0 || inner[0].content[0] > 2 {
+            // Explicit v1 is the DER default value and must be
+            // omitted; v4+ does not exist.
             return Err(TlsError::Malformed("certificate version"));
         }
         version = inner[0].content[0] + 1;
@@ -2182,6 +2308,9 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
         return Err(TlsError::Malformed("issuer name tag"));
     }
     let issuer = parse_name(need(i)?.content)?;
+    if issuer.attributes.is_empty() {
+        return Err(TlsError::Malformed("empty issuer name"));
+    }
     i += 1;
     if need(i)?.tag != 0x30 {
         return Err(TlsError::Malformed("validity tag"));
@@ -2192,6 +2321,9 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
     }
     let not_before = parse_cert_time(&validity[0])?;
     let not_after = parse_cert_time(&validity[1])?;
+    if not_before.unix_seconds > not_after.unix_seconds {
+        return Err(TlsError::Malformed("validity window runs backwards"));
+    }
     i += 1;
     if need(i)?.tag != 0x30 {
         return Err(TlsError::Malformed("subject name tag"));
@@ -2213,6 +2345,10 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
         return Err(TlsError::Malformed("subjectPublicKeyInfo"));
     }
     let spki_algorithm = parse_algorithm_oid(spki_parts[0].content)?;
+    {
+        let alg_parts = der_children(spki_parts[0].content)?;
+        check_algorithm_params(&spki_algorithm, alg_parts.get(1), true)?;
+    }
     let public_key_bytes = spki_parts[1].content[1..].to_vec();
     i += 1;
 
@@ -2255,6 +2391,17 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
             ));
         }
         last_optional = which;
+        if matches!(field.tag, 0x81 | 0x82) {
+            // Implicit BIT STRING: unused-bits byte, then data
+            // whose unused low bits are zero.
+            let c = field.content;
+            if c.len() < 2
+                || c[0] > 7
+                || (c[0] > 0 && c[c.len() - 1] & ((1u16 << c[0]) - 1) as u8 != 0)
+            {
+                return Err(TlsError::Malformed("uniqueID BIT STRING"));
+            }
+        }
         if field.tag == 0xa3 {
             if version != 3 {
                 return Err(TlsError::Malformed("extensions require v3"));
@@ -2298,6 +2445,18 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
             }
         }
         i += 1;
+    }
+    if cert.subject.attributes.is_empty()
+        && !cert
+            .extensions
+            .iter()
+            .any(|(oid, critical, _)| oid == "2.5.29.17" && *critical)
+    {
+        // An empty subject is only legal when a critical SAN
+        // carries the identity (RFC 5280 §4.1.2.6).
+        return Err(TlsError::Malformed(
+            "empty subject without critical subjectAltName",
+        ));
     }
     Ok(cert)
 }
