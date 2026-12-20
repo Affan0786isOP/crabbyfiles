@@ -10,6 +10,42 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+/// Display-forgery characters: controls, bidi/format/invisible
+/// codepoints, variation selectors, tag chars, and non-ASCII
+/// spaces. Identity/display fields on this bus refuse or strip
+/// them so a hostile string cannot visually impersonate another.
+pub(crate) fn is_display_forgery(c: char) -> bool {
+    let u = c as u32;
+    c.is_control()
+        || matches!(u,
+            0x00ad | 0x061c | 0x180e | 0x200b..=0x200f | 0x202a..=0x202e
+            | 0x2060..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0x3164 | 0xffa0
+            | 0x2800 | 0x17b4..=0x17b5 | 0xfe00..=0xfe0f | 0xe0100..=0xe01ef
+            | 0xe0001 | 0xe0020..=0xe007f
+            | 0x00a0 | 0x1680 | 0x2000..=0x200a | 0x2028 | 0x2029 | 0x202f
+            | 0x205f | 0x3000)
+}
+
+/// Bounded, forgery-free rendering of a hostile string for
+/// error/audit reflection.
+pub(crate) fn sanitized_reflection(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .filter(|c| !is_display_forgery(*c))
+        .take(max_chars)
+        .collect()
+}
+
+/// Canonical confirmation token: `ct_` + 64 lowercase hex
+/// (the only shape the host issues).
+pub(crate) fn is_canonical_confirmation_token(s: &str) -> bool {
+    s.strip_prefix("ct_").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 /// Largest accepted JSON document (one MCP/IPC frame).
 pub const MAX_JSON_BYTES: usize = 1 << 20;
 /// Deepest accepted nesting.
@@ -79,7 +115,9 @@ impl PartialEq for Json {
             match (a, b) {
                 (Json::Null, Json::Null) => {}
                 (Json::Bool(x), Json::Bool(y)) if x == y => {}
-                (Json::Num(x), Json::Num(y)) if x == y => {}
+                // -0 serializes distinctly; equality must too,
+                // or plan-hash/eq disagree on the same value.
+                (Json::Num(x), Json::Num(y)) if x.to_bits() == y.to_bits() => {}
                 (Json::Str(x), Json::Str(y)) if x == y => {}
                 (Json::Arr(x), Json::Arr(y)) if x.len() == y.len() => {
                     pairs.extend(x.iter().zip(y.iter()));
@@ -195,8 +233,10 @@ impl Json {
         }
     }
     pub fn as_f64(&self) -> Option<f64> {
+        // A programmatically built NaN/inf is not a JSON number;
+        // handing it to a verb as if requested is false-ready.
         match self {
-            Json::Num(n) => Some(*n),
+            Json::Num(n) if n.is_finite() => Some(*n),
             _ => None,
         }
     }
@@ -670,6 +710,13 @@ impl Parser<'_> {
             Ok(n) if n.is_finite() => {
                 // Nonzero mantissa underflowing to 0 (1e-999)
                 // silently changes the value; refuse.
+                // Subnormal results lose mantissa bits silently
+                // (1e-320 is not the value written); refuse like
+                // underflow-to-zero rather than act on a rounded
+                // argument.
+                if n != 0.0 && n.abs() < f64::MIN_POSITIVE {
+                    return Err(format!("number underflows to subnormal at offset {start}"));
+                }
                 if n == 0.0 && text.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
                     // ...but only if a nonzero digit is in the
                     // mantissa, not merely the exponent (0e999).
@@ -768,6 +815,16 @@ mod tests {
             Json::parse(r#""\ud83d\ude00""#).unwrap(),
             Json::s("\u{1f600}")
         );
+    }
+
+    #[test]
+    fn proof69_subnormal_and_nonfinite_are_not_false_ready() {
+        assert!(Json::parse("1e-320").is_err(), "subnormal precision loss");
+        assert!(Json::parse("5e-324").is_err());
+        assert!(Json::parse("2.2250738585072014e-308").is_ok());
+        assert_eq!(Json::Num(f64::NAN).as_f64(), None);
+        assert_eq!(Json::Num(f64::INFINITY).as_f64(), None);
+        assert_ne!(Json::Num(-0.0), Json::Num(0.0));
     }
 
     #[test]
