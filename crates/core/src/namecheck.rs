@@ -597,34 +597,46 @@ mod tests {
             std::env::temp_dir().join(format!("crabby-namecheck-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::write(root.join("CON.txt"), b"x").unwrap();
+        // Names Windows itself cannot hold (invalid char,
+        // trailing dot stripped on create) only exist on Unix;
+        // on Windows use flagged-but-creatable names.
+        #[cfg(not(windows))]
+        let (bad_root, bad_sub) = ("CON.txt", ["a<b.txt", "trailing."]);
+        #[cfg(windows)]
+        let (bad_root, bad_sub) = ("COM\u{00b9}.txt", [" leading.txt", ".empty.txt"]);
+        std::fs::write(root.join(bad_root), b"x").unwrap();
         std::fs::write(root.join("ok.txt"), b"x").unwrap();
-        std::fs::write(root.join("sub").join("a<b.txt"), b"x").unwrap();
-        std::fs::write(root.join("sub").join("trailing."), b"x").unwrap();
+        for name in bad_sub {
+            std::fs::write(root.join("sub").join(name), b"x").unwrap();
+        }
         let cancel = AtomicBool::new(false);
         let audit = audit_tree(&root, NameAuditOptions::default(), &cancel);
         assert_eq!(audit.scanned, 5);
         assert_eq!(audit.dirs_scanned, 2);
         assert!(!audit.truncated);
         let tags: Vec<_> = audit.issues.iter().map(|i| i.kind.tag()).collect();
-        assert_eq!(
-            tags,
-            ["reserved-device", "invalid-char", "trailing-dot-or-space"],
-            "{:?}",
-            audit.issues
-        );
+        #[cfg(not(windows))]
+        let expected_tags = ["reserved-device", "invalid-char", "trailing-dot-or-space"];
+        #[cfg(windows)]
+        let expected_tags = ["reserved-device", "leading-space", "empty-stem"];
+        assert_eq!(tags, expected_tags, "{:?}", audit.issues);
         assert!(audit
             .issues
             .iter()
             .all(|i| i.suggestion.is_some() && i.path.starts_with(&root)));
-        assert_eq!(
-            audit.counts_by_tag(),
-            [
-                ("invalid-char", 1),
-                ("reserved-device", 1),
-                ("trailing-dot-or-space", 1)
-            ]
-        );
+        #[cfg(not(windows))]
+        let expected_counts = [
+            ("invalid-char", 1),
+            ("reserved-device", 1),
+            ("trailing-dot-or-space", 1),
+        ];
+        #[cfg(windows)]
+        let expected_counts = [
+            ("empty-stem", 1),
+            ("leading-space", 1),
+            ("reserved-device", 1),
+        ];
+        assert_eq!(audit.counts_by_tag(), expected_counts);
         // Cap: scanning stops and truncated is honest.
         let capped = audit_tree(
             &root,

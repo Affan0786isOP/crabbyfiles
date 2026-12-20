@@ -37,16 +37,42 @@ use platform::windows_com::{self, Guid, HResult, ThumbnailPixels};
 /// `cx` x `cx`, preserving aspect ratio, never upscaling.
 /// Registered with `platform::windows_com` before Explorer
 /// can create a thumbnail provider.
+/// Explorer asks for at most a few hundred px; a hostile/huge
+/// `cx` must not bless an unbounded thumbnail buffer.
+const MAX_THUMBNAIL_CX: u32 = 4096;
+const MAX_THUMBNAIL_PIXELS: usize = 16_777_216;
+
 fn decode_thumbnail(data: &[u8], cx: u32) -> Option<ThumbnailPixels> {
-    if cx == 0 {
+    if cx == 0 || cx > MAX_THUMBNAIL_CX {
         return None;
     }
     let image = render::image::decode_image(data).ok()?;
-    if image.width == 0 || image.height == 0 {
+    if image.width == 0
+        || image.height == 0
+        || (image.width as usize)
+            .checked_mul(image.height as usize)
+            .is_none_or(|n| n != image.pixels.len())
+    {
         return None;
     }
-    let thumb = image.thumbnail(cx, cx);
-    if thumb.width == 0 || thumb.height == 0 {
+    thumbnail_pixels(image.thumbnail(cx, cx), cx)
+}
+
+fn thumbnail_pixels(thumb: render::image::Image, cx: u32) -> Option<ThumbnailPixels> {
+    // Exact geometry or failure: an inconsistent decoder buffer
+    // must not be padded/truncated into a false-ready thumbnail,
+    // and the result must fit the requested bound.
+    if thumb.width == 0
+        || thumb.height == 0
+        || cx == 0
+        || cx > MAX_THUMBNAIL_CX
+        || thumb.width > cx
+        || thumb.height > cx
+        || thumb.pixels.len() > MAX_THUMBNAIL_PIXELS
+        || (thumb.width as usize)
+            .checked_mul(thumb.height as usize)
+            .is_none_or(|n| n != thumb.pixels.len())
+    {
         return None;
     }
     Some(ThumbnailPixels {
@@ -211,5 +237,45 @@ mod tests {
             assert_eq!(((*hvtbl).base.release)(handler), 0);
             ((*fvtbl).base.release)(factory);
         }
+    }
+
+    #[test]
+    fn proof43_thumbnail_rejects_inconsistent_pixels() {
+        // A decoder image whose buffer does not match its geometry
+        // must fail, not be padded/truncated into a false-ready
+        // thumbnail.
+        let short = render::image::Image {
+            width: 2,
+            height: 2,
+            pixels: vec![0xff00_0000],
+        };
+        assert!(thumbnail_pixels(short, 256).is_none());
+        let over = render::image::Image {
+            width: 300,
+            height: 1,
+            pixels: vec![0; 300],
+        };
+        assert!(thumbnail_pixels(over, 256).is_none());
+    }
+    #[test]
+    fn proof62_thumbnail_pixel_cap_regardless_of_cx() {
+        // cx=u32::MAX must not bless an unbounded argb buffer.
+        let huge = render::image::Image {
+            width: 8192,
+            height: 2049,
+            pixels: vec![0; 8192 * 2049],
+        };
+        assert!(thumbnail_pixels(huge, u32::MAX).is_none());
+        assert!(decode_thumbnail(&tiny_bmp(), u32::MAX).is_none());
+    }
+    #[test]
+    fn proof85_thumbnail_cx_bound_enforced_in_helper() {
+        let img = render::image::Image {
+            width: 2,
+            height: 1,
+            pixels: vec![0, 0],
+        };
+        assert!(thumbnail_pixels(img.clone(), 0).is_none());
+        assert!(thumbnail_pixels(img, MAX_THUMBNAIL_CX + 1).is_none());
     }
 }

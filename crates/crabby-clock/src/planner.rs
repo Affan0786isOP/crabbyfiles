@@ -132,7 +132,12 @@ impl CivilDate {
     }
 
     /// `2026-12-18` (years 0..=9999 zero-padded to four).
+    /// An invalid hand-built date reads `Invalid date`
+    /// instead of a plausible-looking `2026-13-40`.
     pub fn iso(self) -> String {
+        if !self.is_valid() {
+            return "Invalid date".to_string();
+        }
         if (0..=9999).contains(&self.year) {
             format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
         } else {

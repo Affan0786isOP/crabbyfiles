@@ -116,13 +116,26 @@ impl SlideshowSettings {
     }
 
     pub fn to_text(&self) -> String {
+        // Report/persist the clamped interval save() would
+        // write, and never let a preserved line inject a
+        // known key or extra lines on reload.
+        let clamped = self.clamped();
         let mut out = format!(
             "# Crabby Image Viewer slideshow settings\ninterval_secs={}\nloop={}\nshuffle={}\n",
-            self.interval_secs,
+            clamped.interval_secs,
             if self.loop_on { "on" } else { "off" },
             if self.shuffle { "on" } else { "off" },
         );
         for line in &self.preserved {
+            let line = line.trim();
+            let Some((k, _)) = line.split_once('=') else {
+                continue;
+            };
+            if line.contains(['\n', '\r'])
+                || matches!(k.trim(), "interval_secs" | "loop" | "shuffle")
+            {
+                continue;
+            }
             out.push_str(line);
             out.push('\n');
         }
@@ -170,7 +183,7 @@ impl SlideshowSettings {
     pub fn label(&self) -> String {
         format!(
             "{}s \u{b7} loop {} \u{b7} shuffle {}",
-            self.interval_secs,
+            self.clamped().interval_secs,
             if self.loop_on { "on" } else { "off" },
             if self.shuffle { "on" } else { "off" },
         )

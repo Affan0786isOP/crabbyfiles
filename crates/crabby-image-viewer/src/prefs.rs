@@ -167,6 +167,30 @@ impl ViewerPrefs {
             p.contact_cols,
         ));
         for line in &p.preserved {
+            // Preserved lines are emitted verbatim, so a
+            // line carrying a newline or a known key could
+            // inject settings on reload; only single-line
+            // unknown key=value lines survive.
+            let line = line.trim();
+            let Some((k, _)) = line.split_once('=') else {
+                continue;
+            };
+            if line.contains(['\n', '\r'])
+                || matches!(
+                    k.trim(),
+                    "theme"
+                        | "sort"
+                        | "export_format"
+                        | "export_jpeg_quality"
+                        | "export_max_dim"
+                        | "resample"
+                        | "info_open"
+                        | "batch_scope"
+                        | "contact_cols"
+                )
+            {
+                continue;
+            }
             out.push_str(line);
             out.push('\n');
         }
@@ -185,7 +209,14 @@ impl ViewerPrefs {
             };
             let v = v.trim();
             match k.trim() {
-                "theme" => p.theme = Some(v.to_ascii_lowercase()),
+                // Invalid later values never clobber a valid
+                // earlier one (theme/info_open used to).
+                "theme" => {
+                    let v = v.to_ascii_lowercase();
+                    if matches!(v.as_str(), "light" | "dark" | "glass") {
+                        p.theme = Some(v);
+                    }
+                }
                 "sort" => {
                     if let Some(sort) = parse_sort(v) {
                         p.sort = sort;
@@ -211,9 +242,11 @@ impl ViewerPrefs {
                         p.resample = resample;
                     }
                 }
-                "info_open" => {
-                    p.info_open = matches!(v, "on" | "true" | "yes" | "1");
-                }
+                "info_open" => match v {
+                    "on" | "true" | "yes" | "1" => p.info_open = true,
+                    "off" | "false" | "no" | "0" => p.info_open = false,
+                    _ => {}
+                },
                 "batch_scope" => {
                     if let Some(scope) = BatchScope::parse(v) {
                         p.batch_scope = scope;

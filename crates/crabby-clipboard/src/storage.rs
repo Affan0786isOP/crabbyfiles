@@ -616,18 +616,26 @@ pub struct QuotaPlan {
 }
 
 pub fn plan_quota(history: &History, quota_bytes: u64, policy: EvictionPolicy) -> QuotaPlan {
+    // No entry cap here: truncating silently reported
+    // `already_within_quota` for histories past the cap
+    // whose ignored tail was over quota. Entries are
+    // already materialised; counting all of them is
+    // linear and honest. Sums saturate on forged
+    // histories instead of overflowing.
     let entries: Vec<&Entry> = history
         .entries
         .iter()
         .filter(|e| !e.is_sensitive())
-        .take(MAX_STORAGE_ENTRIES)
         .collect();
-    let current: u64 = entries.iter().map(|e| e.text.len() as u64).sum();
+    let current: u64 = entries
+        .iter()
+        .map(|e| e.text.len() as u64)
+        .fold(0u64, u64::saturating_add);
     let pinned: u64 = entries
         .iter()
         .filter(|e| e.pinned)
         .map(|e| e.text.len() as u64)
-        .sum();
+        .fold(0u64, u64::saturating_add);
     if current <= quota_bytes {
         return QuotaPlan {
             quota_bytes,
@@ -777,11 +785,13 @@ pub fn plan_compaction(
 /// regardless of history order. Empty history hashes the
 /// empty string. Planning fingerprint only.
 pub fn merkle_root(history: &History) -> [u8; 32] {
+    // Every non-sensitive entry is a leaf: capping the
+    // tree made `verify_merkle_root` return true after
+    // an entry past the cap was modified.
     let mut leaves: Vec<(u64, [u8; 32])> = history
         .entries
         .iter()
         .filter(|e| !e.is_sensitive())
-        .take(MAX_STORAGE_ENTRIES)
         .map(|e| (e.id, sha256(e.text.as_bytes())))
         .collect();
     leaves.sort_by_key(|(id, _)| *id);
@@ -833,12 +843,7 @@ pub fn plan_scrub(history: &History, sample_permille: u32, seed: u64) -> ScrubPl
     let mut sample_ids = Vec::new();
     let mut sample_bytes: u64 = 0;
     let mut leaves = 0usize;
-    for entry in history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_STORAGE_ENTRIES)
-    {
+    for entry in history.entries.iter().filter(|e| !e.is_sensitive()) {
         leaves += 1;
         let roll = fnv1a64(&entry.id.to_le_bytes()) ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         if (roll % 1000) < permille as u64 {

@@ -119,7 +119,10 @@ fn percent_decode(value: &str) -> Result<String> {
     }
     let decoded = String::from_utf8(out)
         .map_err(|_| ClientError::InvalidAddress("address value is not UTF-8".into()))?;
-    if decoded.chars().any(|c| c.is_control()) {
+    if decoded
+        .chars()
+        .any(|c| c.is_control() || crate::dnd::is_format_char(c))
+    {
         return Err(ClientError::InvalidAddress(
             "control character in address value".into(),
         ));
@@ -183,6 +186,17 @@ pub fn parse_bus_addresses(address: &str) -> Result<Vec<BusAddress>> {
         };
         match transport {
             "unix" => {
+                // path/abstract/runtime are mutually exclusive;
+                // ambiguity must not silently pick one endpoint.
+                let selectors = ["path", "abstract", "runtime"]
+                    .iter()
+                    .filter(|k| seen.contains(k))
+                    .count();
+                if selectors > 1 {
+                    return Err(ClientError::InvalidAddress(
+                        "ambiguous unix bus address".into(),
+                    ));
+                }
                 if let Some(path) = get("path")? {
                     let path = PathBuf::from(path);
                     if !path.is_absolute() {
@@ -219,12 +233,23 @@ pub fn parse_bus_addresses(address: &str) -> Result<Vec<BusAddress>> {
                 })?;
                 if host.is_empty()
                     || host.len() > 255
-                    || host.chars().any(|c| c.is_whitespace() || c.is_control())
+                    || host.chars().any(|c| {
+                        c.is_whitespace() || c.is_control() || crate::dnd::is_format_char(c)
+                    })
                 {
                     return Err(ClientError::InvalidAddress("bad tcp host".into()));
                 }
-                let port = get("port")?
-                    .ok_or_else(|| ClientError::InvalidAddress("tcp address without port".into()))?
+                let port_text = get("port")?.ok_or_else(|| {
+                    ClientError::InvalidAddress("tcp address without port".into())
+                })?;
+                // Canonical decimal port (no sign / leading zeros).
+                if port_text.is_empty()
+                    || !port_text.bytes().all(|b| b.is_ascii_digit())
+                    || (port_text.len() > 1 && port_text.starts_with('0'))
+                {
+                    return Err(ClientError::InvalidAddress("bad tcp port".into()));
+                }
+                let port = port_text
                     .parse::<u16>()
                     .ok()
                     .filter(|p| *p != 0)
@@ -711,7 +736,9 @@ impl Connection {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            self.stream.set_read_timeout(Some(remaining))?;
+            // >=1ms: zero timeval is EINVAL on macOS.
+            self.stream
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Err(ClientError::Closed),
                 Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
@@ -1015,5 +1042,35 @@ mod tests {
             "unix:path=/run/user/1000/bus,guid=0123456789abcdef0123456789abcdef"
         )
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    #[test]
+    fn proof40_bus_address_ambiguity_and_canonical_port() {
+        assert!(parse_bus_addresses("unix:path=/run/bus,abstract=/tmp/bus").is_err());
+        assert!(parse_bus_addresses("unix:path=/run/bus,runtime=yes").is_err());
+        assert!(parse_bus_addresses("tcp:host=localhost,port=+1234").is_err());
+        assert!(parse_bus_addresses("tcp:host=localhost,port=01234").is_err());
+        assert!(parse_bus_addresses("tcp:host=local\u{202e}host,port=1234").is_err());
+        assert!(parse_bus_addresses("unix:path=/run/bus").is_ok());
+        assert!(parse_bus_addresses("tcp:host=localhost,port=1234").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_bus_address_format_chars_refused() {
+        // Percent-encoded invisible/format chars in any value, and
+        // extended format chars in a tcp host, are refused.
+        assert!(parse_bus_addresses("unix:path=/run/%e2%81%a1bus").is_err());
+        assert!(parse_bus_addresses("unix:path=/run/\u{061c}bus").is_err());
+        assert!(parse_bus_addresses("tcp:host=local\u{2061}host,port=1234").is_err());
+        assert!(parse_bus_addresses("tcp:host=local\u{3164}host,port=1234").is_err());
+        assert!(parse_bus_addresses("unix:path=/run/bus").is_ok());
     }
 }

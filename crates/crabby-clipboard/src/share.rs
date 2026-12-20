@@ -354,33 +354,6 @@ fn is_long_hex(token: &str) -> bool {
         && token.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
-/// Phone-shaped: optional leading `+`, then digits with
-/// space/`-`/`.`/`(`/`)` separators, 7–15 digits total,
-/// and at least one separator or `+` (a bare digit run is
-/// a number, not a phone number). Dates (`2026-12-18`,
-/// 8 digits with dashes) are explicitly not phones.
-fn is_phone(token: &str) -> bool {
-    let digits = token.bytes().filter(|b| b.is_ascii_digit()).count();
-    if !(7..=15).contains(&digits) {
-        return false;
-    }
-    if !token.starts_with('+') && !token.contains([' ', '-', '.', '(', ')']) {
-        return false;
-    }
-    if !token
-        .chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '.' | '(' | ')'))
-    {
-        return false;
-    }
-    // ISO-date shape YYYY-MM-DD / YYYY/MM/DD is not a phone.
-    let b = token.as_bytes();
-    if b.len() == 10 && b[4] == b'-' && b[7] == b'-' && b[..4].iter().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    token.starts_with('+') || token.starts_with('(') || token.as_bytes()[0].is_ascii_digit()
-}
-
 /// Collect candidate spans for one whitespace-delimited
 /// token. A token may yield a URL-query span (the query
 /// part only) or a home-path-user span (the user segment
@@ -457,36 +430,78 @@ fn token_spans(text: &str, start: usize, end: usize, out: &mut Vec<RedactionSpan
 /// Phone numbers can contain spaces, so they are scanned
 /// over the whole text rather than per token: maximal runs
 /// of phone characters starting at a digit/`+`/`(` boundary.
+///
+/// Linear time: a digit prefix-count makes each candidate
+/// start O(1). Rescanning the run from every boundary
+/// start was quadratic on phone-character soup (`+ `
+/// repeated to the entry cap took minutes).
 fn phone_spans(text: &str, out: &mut Vec<RedactionSpan>) {
     let bytes = text.as_bytes();
+    let is_phone_char =
+        |b: u8| b.is_ascii_digit() || matches!(b, b'+' | b' ' | b'-' | b'.' | b'(' | b')');
+    // Prefix counts make each candidate start O(1):
+    // digit_prefix[i] = digits in text[..i], likewise
+    // separators (space/`-`/`.`/`(`/`)`; a `+` inside the
+    // run is not a separator).
+    let mut digit_prefix = vec![0usize; bytes.len() + 1];
+    let mut sep_prefix = vec![0usize; bytes.len() + 1];
+    for (i, &b) in bytes.iter().enumerate() {
+        digit_prefix[i + 1] = digit_prefix[i] + usize::from(b.is_ascii_digit());
+        sep_prefix[i + 1] =
+            sep_prefix[i] + usize::from(matches!(b, b' ' | b'-' | b'.' | b'(' | b')'));
+    }
     let mut i = 0;
     while i < bytes.len() {
-        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric());
-        if boundary && (bytes[i].is_ascii_digit() || bytes[i] == b'+' || bytes[i] == b'(') {
-            let mut j = i;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_digit()
-                    || matches!(bytes[j], b'+' | b' ' | b'-' | b'.' | b'(' | b')'))
+        if !is_phone_char(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        // Maximal phone-character run [i, j).
+        let mut j = i;
+        while j < bytes.len() && is_phone_char(bytes[j]) {
+            j += 1;
+        }
+        // Trim trailing separators from the run.
+        let mut e = j;
+        while e > i && matches!(bytes[e - 1], b' ' | b'-' | b'.') {
+            e -= 1;
+        }
+        // Candidate starts inside the run, in order; the
+        // first phone found consumes the whole run, as
+        // before.
+        for start in i..e {
+            let boundary = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            if !boundary || !(bytes[start].is_ascii_digit() || matches!(bytes[start], b'+' | b'('))
             {
-                j += 1;
-            }
-            // Trim trailing separators from the run.
-            let mut e = j;
-            while e > i && matches!(bytes[e - 1], b' ' | b'-' | b'.') {
-                e -= 1;
-            }
-            if e > i && is_phone(&text[i..e]) {
-                out.push(RedactionSpan {
-                    category: RedactionCategory::Phone,
-                    start: i,
-                    end: e,
-                });
-                i = j;
                 continue;
             }
+            let digits = digit_prefix[e] - digit_prefix[start];
+            if !(7..=15).contains(&digits) {
+                continue;
+            }
+            // Phone shape: a separator (or leading `+`) is
+            // required — a bare digit run is a number, not
+            // a phone — and an ISO date is not a phone.
+            let has_separator = sep_prefix[e] - sep_prefix[start] > 0;
+            if bytes[start] != b'+' && !has_separator {
+                continue;
+            }
+            let token = &bytes[start..e];
+            if token.len() == 10
+                && token[4] == b'-'
+                && token[7] == b'-'
+                && token[..4].iter().all(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+            out.push(RedactionSpan {
+                category: RedactionCategory::Phone,
+                start,
+                end: e,
+            });
+            break;
         }
-        // Advance one UTF-8 char.
-        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i = j;
     }
 }
 
@@ -1434,6 +1449,24 @@ pub fn apply_import_plan(
             plan.candidates.len(),
             candidates.len()
         ));
+    }
+    // A forged or stale plan must be refused whole,
+    // before anything is applied: an out-of-range index
+    // panicked, and a duplicate index applied one
+    // candidate twice while ignoring another.
+    {
+        let mut seen = vec![false; candidates.len()];
+        for planned in &plan.candidates {
+            match seen.get_mut(planned.index) {
+                Some(slot) if !*slot => *slot = true,
+                _ => {
+                    return Err(format!(
+                        "plan candidate index {} is duplicated or out of range",
+                        planned.index
+                    ));
+                }
+            }
+        }
     }
     let mut report = ImportApplyReport::default();
     for planned in plan.candidates.iter().rev() {
