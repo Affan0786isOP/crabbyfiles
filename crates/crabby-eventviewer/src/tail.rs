@@ -258,7 +258,8 @@ mod chunk3_tail_tests {
     use std::io::Write as _;
     #[test]
     fn partial_line_never_grows_across_polls() {
-        let p = std::env::temp_dir().join(format!("crabby-ev-tail-partial-{}.log", std::process::id()));
+        let p =
+            std::env::temp_dir().join(format!("crabby-ev-tail-partial-{}.log", std::process::id()));
         let _ = std::fs::remove_file(&p);
         std::fs::write(&p, "x".repeat(200_000)).unwrap();
         let mut w = TailWatcher::open(&p, "file:test", true).unwrap();

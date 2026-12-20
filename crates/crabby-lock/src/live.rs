@@ -29,7 +29,21 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use platform::dbus::Value;
-use platform::dbus_client::{parse_bus_addresses, session_bus_addresses, Connection};
+#[cfg(unix)]
+use platform::dbus_client::{parse_bus_addresses, session_bus_addresses};
+
+/// D-Bus connection handle for the MPRIS/logind calls below.
+/// On Unix this is the real `platform::dbus_client` connection;
+/// elsewhere D-Bus is unavailable, so this is an opaque
+/// placeholder that is never constructed (`session_bus` /
+/// `system_bus` return `Err`) and every call taking one fails
+/// with an honest unavailable error rather than faking success.
+#[cfg(unix)]
+pub use platform::dbus_client::Connection;
+#[cfg(not(unix))]
+pub struct Connection {
+    _private: (),
+}
 
 use crate::model::{
     notification_is_sensitive, wipe_bytes, AuthContext, AuthOutcome, BatteryState, BatteryStatus,
@@ -43,6 +57,7 @@ const MAX_USERS: usize = 512;
 const MAX_NOTIFICATION_BYTES: u64 = 1024 * 1024;
 const MAX_NOTIFICATIONS: usize = 20;
 const MAX_SMALL_FILE_BYTES: u64 = 64 * 1024;
+#[cfg(unix)]
 const DBUS_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Bounded regular-file read: a fifo/device planted at a feed
@@ -1189,6 +1204,11 @@ pub struct MprisPlayer {
 
 /// Find the best MPRIS player (playing first, then paused) and
 /// read its properties. `Ok(None)` = no player on the bus.
+#[cfg(not(unix))]
+pub fn mpris_refresh(_conn: &mut Connection) -> Result<Option<MprisPlayer>, String> {
+    Err("MPRIS unavailable: D-Bus session bus is Unix-only".into())
+}
+#[cfg(unix)]
 pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, String> {
     let names = conn
         .call_timeout(
@@ -1290,6 +1310,19 @@ pub fn mpris_control_allowed(session: &MediaSession, method: &str) -> bool {
 /// Drive a player: `PlayPause` / `Next` / `Previous`. The
 /// session that advertised the capability is required — a
 /// bare bus name + method would bypass CanControl/Can*.
+#[cfg(not(unix))]
+pub fn mpris_control(
+    _conn: &mut Connection,
+    bus_name: &str,
+    session: &MediaSession,
+    method: &str,
+) -> Result<(), String> {
+    if !valid_mpris_bus_name(bus_name) || !mpris_control_allowed(session, method) {
+        return Err("refused: transport not advertised by this player".into());
+    }
+    Err("MPRIS unavailable: D-Bus session bus is Unix-only".into())
+}
+#[cfg(unix)]
 pub fn mpris_control(
     conn: &mut Connection,
     bus_name: &str,
@@ -1313,6 +1346,23 @@ pub fn mpris_control(
 
 /// Set player volume (0..=100) via the `Volume` property.
 /// Requires a controllable session that reported a volume.
+#[cfg(not(unix))]
+pub fn mpris_set_volume(
+    _conn: &mut Connection,
+    bus_name: &str,
+    session: &MediaSession,
+    percent: u8,
+) -> Result<(), String> {
+    if !valid_mpris_bus_name(bus_name)
+        || !session.can_control
+        || session.volume.is_none()
+        || percent > 100
+    {
+        return Err("refused: volume not controllable on this player".into());
+    }
+    Err("MPRIS unavailable: D-Bus session bus is Unix-only".into())
+}
+#[cfg(unix)]
 pub fn mpris_set_volume(
     conn: &mut Connection,
     bus_name: &str,
@@ -1344,6 +1394,11 @@ pub fn mpris_set_volume(
     .map_err(|e| clean_error(&e))
 }
 
+#[cfg(not(unix))]
+pub fn session_bus() -> Result<Connection, String> {
+    Err("D-Bus session bus unavailable on this platform (Unix-only)".into())
+}
+#[cfg(unix)]
 pub fn session_bus() -> Result<Connection, String> {
     let addresses = session_bus_addresses().map_err(|e| clean_error(&e))?;
     Connection::connect_any(&addresses).map_err(|e| clean_error(&e))
@@ -1351,6 +1406,11 @@ pub fn session_bus() -> Result<Connection, String> {
 
 // ---------- logind lock request (request-only) ----------
 
+#[cfg(not(unix))]
+pub fn system_bus() -> Result<Connection, String> {
+    Err("D-Bus system bus unavailable on this platform (Unix-only)".into())
+}
+#[cfg(unix)]
 pub fn system_bus() -> Result<Connection, String> {
     // Fixed address: honoring DBUS_SYSTEM_BUS_ADDRESS would let
     // the lock-screen environment point logind calls at a fake
@@ -1364,6 +1424,13 @@ pub fn system_bus() -> Result<Connection, String> {
 /// back to `Manager.LockSessions()`. This is a *request*: the OS
 /// owns the real lock surface, so the result is reported as a
 /// request outcome and never as "session locked by Crabby".
+#[cfg(not(unix))]
+pub fn request_system_lock() -> Result<String, String> {
+    Err("System lock request unavailable: logind is Unix-only; \
+         no lock was requested."
+        .into())
+}
+#[cfg(unix)]
 pub fn request_system_lock() -> Result<String, String> {
     let mut conn = system_bus()?;
     let pid = std::process::id();

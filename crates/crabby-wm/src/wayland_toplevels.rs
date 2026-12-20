@@ -1836,7 +1836,6 @@ fn normalize_caps(mut caps: Vec<u32>) -> Vec<u32> {
     caps
 }
 
-#[cfg(any(unix, test))]
 fn push_string(body: &mut Vec<u8>, s: &str) {
     let len = s.len() + 1; // NUL-terminated on the wire.
     body.extend_from_slice(&(len as u32).to_ne_bytes());

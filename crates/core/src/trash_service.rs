@@ -356,10 +356,7 @@ impl PrunePlan {
     pub fn fingerprint(&self) -> String {
         let mut material = String::new();
         for c in &self.candidates {
-            material.push_str(&format!(
-                "{}\t{}\t{}\n",
-                c.name, c.deletion_date, c.bytes
-            ));
+            material.push_str(&format!("{}\t{}\t{}\n", c.name, c.deletion_date, c.bytes));
         }
         crate::sha256::sha256_hex(material.as_bytes())
     }
@@ -491,7 +488,10 @@ pub fn choose_trash_root(
             return candidate.clone();
         }
     }
-    candidates.into_iter().nth(1).unwrap_or_else(|| home_root.to_path_buf())
+    candidates
+        .into_iter()
+        .nth(1)
+        .unwrap_or_else(|| home_root.to_path_buf())
 }
 
 // ---------------------------------------------------------------- $Recycle.Bin
@@ -514,15 +514,11 @@ pub fn filetime_to_unix(filetime: u64) -> i64 {
 }
 
 fn le_u64(bytes: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(
-        bytes.get(at..at + 8)?.try_into().ok()?,
-    ))
+    Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
 }
 
 fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        bytes.get(at..at + 4)?.try_into().ok()?,
-    ))
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
 fn utf16le_path(bytes: &[u8]) -> Option<String> {
@@ -771,9 +767,8 @@ impl Trash {
                     ) {
                         Ok(Some(_)) => {
                             let _ = fs::remove_file(&staged);
-                            let _ = fs::remove_file(
-                                self.info_dir().join(format!("{name}.trashinfo")),
-                            );
+                            let _ =
+                                fs::remove_file(self.info_dir().join(format!("{name}.trashinfo")));
                             return Ok(item.original_path.clone());
                         }
                         _ => {
@@ -1076,9 +1071,10 @@ impl Trash {
             use std::os::unix::fs::MetadataExt;
             let dev_of = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
             let parent = path.parent().unwrap_or(path);
-            let same_volume = match (dev_of(parent), dev_of(home.root()).or_else(|| {
-                crate::entry::home_dir().and_then(|h| dev_of(&h))
-            })) {
+            let same_volume = match (
+                dev_of(parent),
+                dev_of(home.root()).or_else(|| crate::entry::home_dir().and_then(|h| dev_of(&h))),
+            ) {
                 (Some(a), Some(b)) => a == b,
                 _ => true,
             };
@@ -1157,10 +1153,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "crabby-trashsvc-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("crabby-trashsvc-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1173,9 +1167,7 @@ mod tests {
         fs::write(&file, content).unwrap();
         let item = trash.trash(&file).unwrap();
         // Rewrite the deletion date for deterministic ages.
-        let info = trash
-            .info_dir()
-            .join(format!("{}.trashinfo", item.name));
+        let info = trash.info_dir().join(format!("{}.trashinfo", item.name));
         fs::write(
             &info,
             format!(
@@ -1264,11 +1256,12 @@ mod tests {
         assert_eq!(stats.dirs, 1);
         assert_eq!(stats.total_bytes, 115);
         assert!(stats.oldest_unix.is_some() && stats.newest_unix.is_some());
-        let found = trash
-            .search_entries("REPORT", TrashSort::NameAsc)
-            .unwrap();
+        let found = trash.search_entries("REPORT", TrashSort::NameAsc).unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].age_days(parse_deletion_date("2026-12-11T00:00:00").unwrap()), Some(10));
+        assert_eq!(
+            found[0].age_days(parse_deletion_date("2026-12-11T00:00:00").unwrap()),
+            Some(10)
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1325,9 +1318,21 @@ mod tests {
     fn retention_prune_plan_and_fingerprint() {
         let base = temp_dir("prune");
         let trash = Trash::at(base.join("Trash"));
-        seed(&trash, &base, "ancient.txt", &[1u8; 10], "2026-01-01T00:00:00");
+        seed(
+            &trash,
+            &base,
+            "ancient.txt",
+            &[1u8; 10],
+            "2026-01-01T00:00:00",
+        );
         seed(&trash, &base, "mid.txt", &[2u8; 20], "2026-11-01T00:00:00");
-        seed(&trash, &base, "fresh.txt", &[3u8; 30], "2026-12-17T00:00:00");
+        seed(
+            &trash,
+            &base,
+            "fresh.txt",
+            &[3u8; 30],
+            "2026-12-17T00:00:00",
+        );
         let now = parse_deletion_date("2026-12-18T00:00:00").unwrap();
 
         let unbounded = trash.plan_prune(&RetentionPolicy::default(), now).unwrap();
@@ -1512,10 +1517,7 @@ mod tests {
         fs::write(base.join("desktop.ini"), b"x").unwrap();
         let scanned = scan_recycle_bin(&base).unwrap();
         assert_eq!(scanned.len(), 2);
-        assert_eq!(
-            scanned.iter().filter(|e| e.payload_present).count(),
-            1
-        );
+        assert_eq!(scanned.iter().filter(|e| e.payload_present).count(), 1);
         let _ = fs::remove_dir_all(&base);
     }
 

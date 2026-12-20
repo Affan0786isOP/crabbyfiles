@@ -31,7 +31,7 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_lock::encode_png_argb;
 use crabby_lock::live::{
     discover_users, mpris_control, mpris_refresh, mpris_set_volume, read_battery, read_network,
-    read_notifications, request_system_lock, session_bus, UnixChkpwdAuthenticator,
+    read_notifications, request_system_lock, session_bus, Connection, UnixChkpwdAuthenticator,
 };
 use crabby_lock::model::{
     caps_lock_hint, format_media_time, load_family_gate, preview_notification, relative_age,
@@ -41,7 +41,6 @@ use crabby_lock::model::{
     SubmitResult, UnavailableAuthenticator, UserAccount,
 };
 use crabby_lock::persist::{default_path, LockPrefs};
-use platform::dbus_client::Connection;
 
 /// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
 /// `(gate, load_error)`. An explicitly configured file that

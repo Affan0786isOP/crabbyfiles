@@ -37,7 +37,7 @@ pub use live::{
     mpris_control_allowed, mpris_refresh, mpris_set_volume, network_status, notifications_path,
     parse_default_route, parse_notifications, parse_notifications_at, parse_passwd_users,
     parse_wireless, read_battery, read_battery_from, read_network, read_notifications,
-    request_system_lock, signal_bars, UnixChkpwdAuthenticator, UNIX_CHKPWD_PATH,
+    request_system_lock, signal_bars, Connection, UnixChkpwdAuthenticator, UNIX_CHKPWD_PATH,
 };
 pub use model::{
     caps_lock_hint, format_media_time, notification_is_sensitive, preview_notification,

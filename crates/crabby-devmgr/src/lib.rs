@@ -649,8 +649,7 @@ fn enumerate_cpus(proc_: &Path, out: &mut Vec<Device>) {
             name: sanitize_untrusted(&cpu.model, 256),
             category: Category::Processors,
             status: Status::Working,
-            manufacturer: (!cpu.vendor.is_empty())
-                .then(|| sanitize_untrusted(&cpu.vendor, 256)),
+            manufacturer: (!cpu.vendor.is_empty()).then(|| sanitize_untrusted(&cpu.vendor, 256)),
             driver: None,
             bus: "cpu".into(),
             location: format!("Processor {}", cpu.index),
@@ -1717,7 +1716,6 @@ pub enum ThemeChoice {
     Glass,
 }
 
-
 // ---------- chunk3 hardening helpers (argv/render/audit/subprocess) ----------
 
 /// Collect argv as UTF-8 strings. `std::env::args()` panics on a
@@ -2003,12 +2001,8 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
             }
         }
     };
-    let (stdout, t1) = out_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
-    let (stderr, t2) = err_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
+    let (stdout, t1) = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let (stderr, t2) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
     Ok(BoundedOutput {
         stdout,
         stderr,
@@ -2048,8 +2042,7 @@ mod chunk3_guard_tests {
             std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
             assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
             assert!(
-                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil")
-                    .is_err()
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil").is_err()
             );
             assert_eq!(
                 std::fs::read(base.join("real/victim.png")).unwrap(),
@@ -2100,12 +2093,18 @@ mod chunk3_guard_tests {
     }
 }
 
-
 #[cfg(test)]
 mod chunk3_args_tests {
     #[test]
     fn duplicate_and_boolean_value_flags_refused() {
-        for bad in [vec!["--once","--once"], vec!["--once=x"], vec!["--render","a.png","--render=b.png"], vec!["--render","--once"], vec!["--render="], vec!["--help","-h"]] {
+        for bad in [
+            vec!["--once", "--once"],
+            vec!["--once=x"],
+            vec!["--render", "a.png", "--render=b.png"],
+            vec!["--render", "--once"],
+            vec!["--render="],
+            vec!["--help", "-h"],
+        ] {
             let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
             assert!(super::parse_args(v.into_iter()).is_err(), "{bad:?}");
         }
@@ -2136,7 +2135,6 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
 }
 
 pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
-
     fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
             Some(v) => Err(format!("{name} takes no value, got {v:?}")),
@@ -2192,10 +2190,22 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
             seen.push(canon);
         }
         match key.as_str() {
-            "--help" | "-h" => { no_value(&inline, "--help")?; a.help = true; }
-            "--once" => { no_value(&inline, "--once")?; a.once = true; }
-            "--json" => { no_value(&inline, "--json")?; a.json = true; }
-            "--problems" => { no_value(&inline, "--problems")?; a.problems_only = true; }
+            "--help" | "-h" => {
+                no_value(&inline, "--help")?;
+                a.help = true;
+            }
+            "--once" => {
+                no_value(&inline, "--once")?;
+                a.once = true;
+            }
+            "--json" => {
+                no_value(&inline, "--json")?;
+                a.json = true;
+            }
+            "--problems" => {
+                no_value(&inline, "--problems")?;
+                a.problems_only = true;
+            }
             "--locale" => {
                 let v = take_value(inline, &mut it, "--locale")?;
                 a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?);
@@ -2726,14 +2736,24 @@ mod chunk3_audit_tests {
         let mut mgr = DeviceManager::with_devices(vec![], Box::new(SystemExecutor));
         let long = "x".repeat(5000);
         for _ in 0..(AUDIT_CAP + 7) {
-            mgr.record(&long, Permission::Operator, Action::Rescan, None, &Ok(long.clone()));
+            mgr.record(
+                &long,
+                Permission::Operator,
+                Action::Rescan,
+                None,
+                &Ok(long.clone()),
+            );
         }
         assert_eq!(mgr.audit_log().len(), AUDIT_CAP);
         assert_eq!(mgr.audit_dropped(), 7);
         assert_eq!(mgr.audit_log()[0].seq, 8);
         assert!(mgr.audit_log()[0].actor.chars().count() <= AUDIT_FIELD_CAP);
         for _ in 0..(AUDIT_CAP + 3) {
-            mgr.push_undo(UndoRecord { device_id: None, inverse: Action::Rescan, description: long.clone() });
+            mgr.push_undo(UndoRecord {
+                device_id: None,
+                inverse: Action::Rescan,
+                description: long.clone(),
+            });
         }
         assert_eq!(mgr.undo_stack.len(), AUDIT_CAP);
         assert_eq!(mgr.undo_dropped(), 3);
@@ -2746,7 +2766,8 @@ mod chunk3_defect_tests {
     #[cfg(unix)]
     #[test]
     fn usb_dmi_strings_sanitized_and_reads_capped() {
-        let root = std::env::temp_dir().join(format!("crabby-devmgr-sanitize-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("crabby-devmgr-sanitize-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let usb = root.join("sys/bus/usb/devices/1-1");
         let dmi = root.join("sys/class/dmi/id");
@@ -2755,15 +2776,29 @@ mod chunk3_defect_tests {
         std::fs::create_dir_all(root.join("proc")).unwrap();
         std::fs::write(usb.join("idVendor"), "1234\n").unwrap();
         std::fs::write(usb.join("idProduct"), "5678\n").unwrap();
-        std::fs::write(usb.join("product"), format!("Evil\u{1b}[31m\u{202e}Name{}", "x".repeat(5000))).unwrap();
+        std::fs::write(
+            usb.join("product"),
+            format!("Evil\u{1b}[31m\u{202e}Name{}", "x".repeat(5000)),
+        )
+        .unwrap();
         std::fs::write(dmi.join("sys_vendor"), "Vend\u{7}or\u{2066}\n").unwrap();
         std::fs::write(dmi.join("product_name"), "Box\u{202e}evil\n").unwrap();
         let devices = enumerate_from(&root.join("sys"), &root.join("proc"));
         let _ = std::fs::remove_dir_all(&root);
         let u = devices.iter().find(|d| d.id == "usb:1-1").unwrap();
-        assert!(!u.name.chars().any(|c| c.is_control() || c == '\u{202e}'), "{:?}", u.name);
+        assert!(
+            !u.name.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{:?}",
+            u.name
+        );
         assert!(u.name.chars().count() <= 512);
         let d = devices.iter().find(|d| d.id == "system:dmi").unwrap();
-        assert!(!d.name.chars().any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{2066}')), "{:?}", d.name);
+        assert!(
+            !d.name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{2066}')),
+            "{:?}",
+            d.name
+        );
     }
 }

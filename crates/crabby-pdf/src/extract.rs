@@ -987,7 +987,20 @@ fn enter_form(
 /// PDF y grows upward, so descending y), words split on gaps
 /// wider than ~0.25 em or explicit spaces.
 pub fn layout_lines(runs: &[TextRun]) -> Vec<TextLine> {
-    let mut sorted: Vec<&TextRun> = runs.iter().filter(|r| !r.text.trim().is_empty()).collect();
+    // Non-finite geometry (forged/restored runs) has no
+    // place in reading order: NaN comparisons are not a
+    // total order for the sort and the runs leaked into
+    // layout text at fabricated positions.
+    let mut sorted: Vec<&TextRun> = runs
+        .iter()
+        .filter(|r| {
+            !r.text.trim().is_empty()
+                && r.x.is_finite()
+                && r.y.is_finite()
+                && r.font_size.is_finite()
+                && r.font_size > 0.0
+        })
+        .collect();
     // Sort by baseline descending, then x ascending; grouping
     // tolerance is relative to font size so superscripts stay
     // with their line but the next line does not merge.
@@ -1423,5 +1436,29 @@ mod proof13_tests {
         assert_eq!(runs.len(), 1);
         assert_eq!((runs[0].x, runs[0].y), (100.0, 700.0), "{runs:?}");
         assert!(truncated);
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_layout_ignores_nonfinite_runs() {
+        let mk = |text: &str, x: f32, y: f32, size: f32| TextRun {
+            text: text.to_string(),
+            x,
+            y,
+            font_size: size,
+            width: 10.0,
+        };
+        let runs = vec![
+            mk("real", 10.0, 700.0, 12.0),
+            mk("nan-y", 10.0, f32::NAN, 12.0),
+            mk("inf-x", f32::INFINITY, 690.0, 12.0),
+            mk("nan-size", 10.0, 680.0, f32::NAN),
+        ];
+        let text = layout_text(&runs);
+        assert_eq!(text, "real", "non-finite runs leaked into layout: {text:?}");
     }
 }

@@ -489,7 +489,10 @@ impl AnnotationStore {
 
     /// True when no further annotation can be added.
     pub fn is_full(&self) -> bool {
-        self.items.len() >= MAX_ANNOTATIONS
+        // Id-space exhaustion (planted sidecar carrying the
+        // maximum id) also refuses adds; reporting not-full
+        // let callers claim an id-0 annotation was added.
+        self.items.len() >= MAX_ANNOTATIONS || self.next_id >= MAX_ANNOTATION_ID
     }
 
     pub fn add_highlight(
@@ -1220,7 +1223,17 @@ pub fn backup_corrupt_sidecar(
         }
     };
     match std::fs::metadata(sidecar) {
-        Ok(meta) if meta.is_file() => {}
+        Ok(meta) if meta.is_file() => {
+            // Known-oversize: refuse before copying 64 MiB
+            // only to delete the partial backup.
+            if meta.len() > MAX_BACKUP_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "corrupt sidecar exceeds the backup size cap; \
+                     refusing to overwrite it",
+                ));
+            }
+        }
         Ok(_) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1232,7 +1245,29 @@ pub fn backup_corrupt_sidecar(
         }
         Err(e) => return Err(e),
     }
-    let mut source = match std::fs::File::open(sidecar) {
+    // O_NONBLOCK closes the metadata/open race on Unix:
+    // a sidecar swapped for a FIFO after the metadata
+    // check must not block the open (same guard as the
+    // capped reads in lib.rs / crabby-media bounded).
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.read(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_options.custom_flags(0o4000);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_options.custom_flags(0x0004);
+    }
+    let mut source = match open_options.open(sidecar) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return missing_or_dangling(sidecar);
@@ -1823,5 +1858,51 @@ mod proof15_tests {
         }
         .sanitized();
         assert_eq!((r.w, r.h), (100_000.0, 50.0));
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_backup_oversize_sidecar_refused_untouched() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-annot-proof19-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sidecar = dir.join("doc.pdf.crabby.json");
+        let f = std::fs::File::create(&sidecar).unwrap();
+        // Sparse: past the 64 MiB backup cap without writing it.
+        f.set_len(64 * 1024 * 1024 + 1).unwrap();
+        drop(f);
+        assert!(backup_corrupt_sidecar(&sidecar, 42).is_err());
+        assert_eq!(
+            std::fs::metadata(&sidecar).unwrap().len(),
+            64 * 1024 * 1024 + 1,
+            "original sidecar touched"
+        );
+        assert!(
+            !dir.join("doc.pdf.crabby.json.corrupt-42").exists(),
+            "partial backup left behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof19_id_exhausted_store_is_full() {
+        let store = AnnotationStore::from_items(vec![Annotation {
+            id: MAX_ANNOTATION_ID,
+            page: 0,
+            kind: AnnotationKind::Note {
+                at: (0.0, 0.0),
+                text: "x".into(),
+            },
+            quote: None,
+            author: None,
+            created_unix: 0,
+            modified_unix: 0,
+            resolved: false,
+        }]);
+        assert!(store.is_full(), "id-exhausted store reported not full");
     }
 }

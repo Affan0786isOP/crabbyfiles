@@ -425,9 +425,7 @@ pub fn audit_to_text_checkpoint(
     }
 }
 
-pub fn audit_from_text_checkpoint(
-    s: &str,
-) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
+pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
     let mut dropped = 0u64;
     let mut anchor_seq = 0u64;
     let mut anchor_hash = "genesis".to_string();
@@ -517,9 +515,7 @@ pub fn load_audit(path: &Path) -> Result<Vec<AuditEntry>, String> {
 /// Load + verify, returning (entries, dropped, anchor_seq, anchor_hash).
 /// Verification starts from the checkpoint anchor, so a capped log
 /// verifies without its dropped prefix.
-pub fn load_audit_checkpoint(
-    path: &Path,
-) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
+pub fn load_audit_checkpoint(path: &Path) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
     let (entries, dropped, anchor_seq, anchor_hash) =
         audit_from_text_checkpoint(&read_text_bounded(path, 16 * 1024 * 1024)?)?;
     let mut prev = anchor_hash.clone();
@@ -899,13 +895,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("real.txt"), "hello").unwrap();
-        assert_eq!(read_text_bounded(&dir.join("real.txt"), u64::MAX).unwrap(), "hello");
+        assert_eq!(
+            read_text_bounded(&dir.join("real.txt"), u64::MAX).unwrap(),
+            "hello"
+        );
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(dir.join("real.txt"), dir.join("link.txt")).unwrap();
             assert!(read_text_bounded(&dir.join("link.txt"), 1024).is_err());
             let fifo = dir.join("fifo");
-            if std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false) {
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
                 assert!(read_text_bounded(&fifo, 1024).is_err());
             }
         }
@@ -913,7 +917,10 @@ mod tests {
     }
     #[test]
     fn prefs_to_text_cannot_inject_lines() {
-        let p = Prefs { theme: "glass\nprofile=public\nlocale=fr".into(), ..Prefs::default() };
+        let p = Prefs {
+            theme: "glass\nprofile=public\nlocale=fr".into(),
+            ..Prefs::default()
+        };
         let text = p.to_text();
         assert_eq!(text.lines().count(), 3, "{text}");
         assert_eq!(Prefs::from_text(&text).profile, Profile::All);
@@ -925,24 +932,39 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("audit.txt");
         let mut e = AuditEntry {
-            seq: 10, unix: 42, actor: "a".into(), action: "firewall.status".into(),
-            target: "-".into(), outcome: "read".into(), detail: "x".into(),
-            prev_hash: "anchorhash".into(), hash: String::new(),
+            seq: 10,
+            unix: 42,
+            actor: "a".into(),
+            action: "firewall.status".into(),
+            target: "-".into(),
+            outcome: "read".into(),
+            detail: "x".into(),
+            prev_hash: "anchorhash".into(),
+            hash: String::new(),
         };
         e.hash = crate::audit_hash(&e);
         save_audit_checkpoint(&path, &[e.clone()], 9, 9, "anchorhash").unwrap();
         let (entries, dropped, anchor_seq, anchor_hash) = load_audit_checkpoint(&path).unwrap();
         assert_eq!(entries, vec![e]);
-        assert_eq!((dropped, anchor_seq, anchor_hash.as_str()), (9, 9, "anchorhash"));
+        assert_eq!(
+            (dropped, anchor_seq, anchor_hash.as_str()),
+            (9, 9, "anchorhash")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn hostile_audit_hash_injection_and_checkpoint() {
         let e = AuditEntry {
-            seq: 1, unix: 42, actor: "a".into(), action: "x".into(), target: "-".into(),
-            outcome: "read".into(), detail: "d".into(),
-            prev_hash: "genesis\tx".into(), hash: "abc\n1\tforged".into(),
+            seq: 1,
+            unix: 42,
+            actor: "a".into(),
+            action: "x".into(),
+            target: "-".into(),
+            outcome: "read".into(),
+            detail: "d".into(),
+            prev_hash: "genesis\tx".into(),
+            hash: "abc\n1\tforged".into(),
         };
         let text = audit_to_text(&[e.clone()]);
         assert_eq!(text.lines().count(), 1, "{text:?}");
@@ -957,7 +979,11 @@ mod tests {
     #[test]
     fn hostile_prefs_duplicates_locale_and_analyze_findings() {
         let p = Prefs::from_text("profile=public\nprofile=home\ntheme=dark\ntheme=light\n");
-        assert_eq!(p.profile, Profile::Public, "duplicate prefs key silently overwrote");
+        assert_eq!(
+            p.profile,
+            Profile::Public,
+            "duplicate prefs key silently overwrote"
+        );
         assert_eq!(p.theme, "dark");
         assert_eq!(Locale::parse("en-"), None);
         assert_eq!(Locale::parse("en-!!"), None);
@@ -967,7 +993,14 @@ mod tests {
         dup.id = "demo:dup".into();
         dup.name = "Web server copy".into();
         snap.rules.push(dup);
-        assert!(analyze(&snap).iter().any(|w| w.to_ascii_lowercase().contains("duplicate") || w.to_ascii_lowercase().contains("covered")), "{:?}", analyze(&snap));
+        assert!(
+            analyze(&snap)
+                .iter()
+                .any(|w| w.to_ascii_lowercase().contains("duplicate")
+                    || w.to_ascii_lowercase().contains("covered")),
+            "{:?}",
+            analyze(&snap)
+        );
     }
     #[test]
     fn proof16_log_conflicts_and_prefs_scan_cap() {
