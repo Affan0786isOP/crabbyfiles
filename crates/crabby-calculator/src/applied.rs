@@ -113,15 +113,59 @@ pub fn trigamma(x: f64) -> Option<f64> {
     fin(acc + series)
 }
 
+/// ln B(a, b) across the whole positive quadrant. The direct
+/// lgamma difference breaks when a parameter is huge
+/// (lgamma(1e308) itself overflows, and a + b can overflow):
+/// beta(1e308, 1e308) underflows to 0 and beta(0.5, 1e308)
+/// is ~1.8e-154, both finite answers the direct route
+/// refused. Large-parameter regimes use the Stirling /
+/// gamma-ratio expansions instead.
+fn ln_beta(a: f64, b: f64) -> Option<f64> {
+    if !(a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
+        return None;
+    }
+    let (small, large) = if a <= b { (a, b) } else { (b, a) };
+    if large < 1e305 && a + b < 1e305 {
+        return Some(lgamma(a).ok()? + lgamma(b).ok()? - lgamma(a + b).ok()?);
+    }
+    if small <= 1e6 {
+        // ln Gamma(large + small) - ln Gamma(large)
+        //   = small*ln(large) + small(small-1)/(2*large)
+        //     - small(small-1)(2*small-1)/(12*large^2) + ...
+        // (Stirling expansion; the correction terms vanish
+        // when large >> small, the only way to reach here
+        // with a small parameter.)
+        let s = small;
+        let l = large;
+        return Some(
+            lgamma(s).ok()? - s * l.ln() - s * (s - 1.0) / (2.0 * l)
+                + s * (s - 1.0) * (2.0 * s - 1.0) / (12.0 * l * l),
+        );
+    }
+    // Both parameters huge: Stirling in scaled form so a + b
+    // never materialises.
+    let m = large;
+    let (as_, bs) = (a / m, b / m);
+    let s = as_ + bs;
+    let tail = if a + b > 0.0 && (a + b).is_finite() {
+        1.0 / (12.0 * (a + b))
+    } else {
+        0.0
+    };
+    Some(
+        (a - 0.5) * (as_ / s).ln() + (b - 0.5) * (bs / s).ln() - 0.5 * (m * s).ln()
+            + 0.5 * (2.0 * std::f64::consts::PI).ln()
+            + 1.0 / (12.0 * a)
+            + 1.0 / (12.0 * b)
+            - tail,
+    )
+}
+
 /// Beta function B(a, b) = Gamma(a)Gamma(b)/Gamma(a+b), a,b > 0,
 /// computed in log space so large parameters do not overflow
 /// through the gamma values themselves.
 pub fn beta_function(a: f64, b: f64) -> Option<f64> {
-    if !(a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
-        return None;
-    }
-    let ln = lgamma(a).ok()? + lgamma(b).ok()? - lgamma(a + b).ok()?;
-    fin(ln.exp())
+    fin(ln_beta(a, b)?.exp())
 }
 
 fn beta_continued_fraction(a: f64, b: f64, x: f64) -> Option<f64> {
@@ -188,17 +232,38 @@ pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> Option<f64> {
     if x == 1.0 {
         return Some(1.0);
     }
-    let ln_front =
-        lgamma(a + b).ok()? - lgamma(a).ok()? - lgamma(b).ok()? + a * x.ln() + b * (1.0 - x).ln();
-    let front = ln_front.exp();
-    if !front.is_finite() {
-        return None;
+    if !(a + b).is_finite() {
+        // Both shapes huge: the distribution is a step at its
+        // mean at f64 resolution (sd ~ 1e-154, far below the
+        // spacing of x near the mean), and the continued
+        // fraction's a + b terms are inf/inf = NaN.
+        let mean = 1.0 / (1.0 + b / a);
+        return Some(if x < mean {
+            0.0
+        } else if x > mean {
+            1.0
+        } else {
+            0.5
+        });
     }
+    // Log-space front factor: exp(ln_front) underflows to 0
+    // for tiny shapes (ibeta(0.5, 5e-324, 5e-324) is 0.5, but
+    // the front factor is ~2.5e-324 and the continued
+    // fraction / a term that rescues it is ~1/a).
+    let ln_front = -ln_beta(a, b)? + a * x.ln() + b * (1.0 - x).ln();
     // Use the continued fraction on whichever side converges fast.
     let value = if x < (a + 1.0) / (a + b + 2.0) {
-        front * beta_continued_fraction(a, b, x)? / a
+        let cf = beta_continued_fraction(a, b, x)?;
+        if !(cf > 0.0) {
+            return None;
+        }
+        (ln_front + cf.ln() - a.ln()).exp()
     } else {
-        1.0 - front * beta_continued_fraction(b, a, 1.0 - x)? / b
+        let cf = beta_continued_fraction(b, a, 1.0 - x)?;
+        if !(cf > 0.0) {
+            return None;
+        }
+        1.0 - (ln_front + cf.ln() - b.ln()).exp()
     };
     fin(value.clamp(0.0, 1.0))
 }
@@ -212,11 +277,24 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
     if x == 0.0 {
         return Some(0.0);
     }
+    if a >= 1e7 {
+        // Wilson-Hilferty cube-root normal approximation.
+        // The series/continued-fraction routes need O(sqrt(a))
+        // terms and lgamma(a) overflows outright for huge a
+        // (gammainc(1e308, 1e308) is ~0.5, not a refusal);
+        // WH is accurate to ~1e-7 in the CDF at a = 1e7 and
+        // improves as a grows.
+        let z = 3.0 * a.sqrt() * ((x / a).cbrt() - 1.0 + 1.0 / (9.0 * a));
+        return fin(normal_cdf(z).clamp(0.0, 1.0));
+    }
     if x < a + 1.0 {
-        // Series representation.
+        // Series representation, rescaled by a: the textbook
+        // sum starts at 1/a, which overflows for subnormal a
+        // (gammainc(5e-324, 1) is 1, not a refusal). With
+        // a*sum the front factor uses lgamma(a + 1).
         let mut ap = a;
-        let mut sum = 1.0 / a;
-        let mut delta = sum;
+        let mut sum = 1.0;
+        let mut delta = 1.0;
         for _ in 0..10_000 {
             ap += 1.0;
             delta *= x / ap;
@@ -225,7 +303,7 @@ pub fn regularized_gamma_p(a: f64, x: f64) -> Option<f64> {
                 break;
             }
         }
-        let value = sum * (-x + a * x.ln() - lgamma(a).ok()?).exp();
+        let value = sum * (-x + a * x.ln() - lgamma(a + 1.0).ok()?).exp();
         fin(value.clamp(0.0, 1.0))
     } else {
         Some(1.0 - regularized_gamma_q_cf(a, x)?)
@@ -1815,7 +1893,8 @@ impl DateTime {
     /// UTC+05:30). This is arithmetic on a fixed offset, not a
     /// time-zone database: no DST rules are invented.
     pub fn shifted_by_offset_minutes(self, offset_minutes: i64) -> Option<DateTime> {
-        if offset_minutes.abs() > 24 * 60 {
+        // unsigned_abs: i64::MIN.abs() panics/wraps.
+        if offset_minutes.unsigned_abs() > 24 * 60 {
             return None;
         }
         Some(self.add_seconds(offset_minutes * 60))
@@ -2009,14 +2088,15 @@ pub fn roll_business_day(
 /// weekends and supplied holidays. The start date itself is not
 /// counted, matching `Date::add_business_days` for n != 0.
 pub fn add_business_days_with_holidays(date: Date, n: i64, holidays: &[Date]) -> Option<Date> {
-    if n.abs() > 100_000 || holidays.len() > MAX_APPLIED_VALUES {
+    // unsigned_abs: i64::MIN.abs() panics/wraps.
+    if n.unsigned_abs() > 100_000 || holidays.len() > MAX_APPLIED_VALUES {
         return None;
     }
     if n == 0 {
         return Some(date);
     }
     let dir = n.signum();
-    let mut remaining = n.abs();
+    let mut remaining = n.unsigned_abs() as i64;
     let mut d = date;
     // Bounded: every 7 calendar days contain at least one business
     // day unless the holiday list blocks them all, in which case
@@ -2069,6 +2149,18 @@ pub fn vec3_normalize(a: (f64, f64, f64)) -> Option<(f64, f64, f64)> {
 /// which stays accurate near 0 and pi (unlike acos of the
 /// normalized dot).
 pub fn vec3_angle(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<f64> {
+    // Scale each vector by its largest component first: the
+    // angle is scale-invariant, but raw cross/dot products
+    // overflow (or underflow to a zero vector) at extreme
+    // magnitudes although the angle is representable.
+    let scale = |v: (f64, f64, f64)| -> Option<(f64, f64, f64)> {
+        let m = v.0.abs().max(v.1.abs()).max(v.2.abs());
+        if m == 0.0 || !m.is_finite() {
+            return None;
+        }
+        Some((v.0 / m, v.1 / m, v.2 / m))
+    };
+    let (a, b) = (scale(a)?, scale(b)?);
     let cross = vec3_cross(a, b)?;
     let cross_norm = vec3_norm(cross)?;
     let dot = vec3_dot(a, b)?;
@@ -2080,14 +2172,33 @@ pub fn vec3_angle(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<f64> {
 
 /// Scalar projection of `a` onto `b` and the vector projection.
 pub fn vec3_projection(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<((f64, f64, f64), f64)> {
+    // Work with each vector scaled by its largest component
+    // (a = ma*A, b = mb*B): proj = ma * ((A.B)/(B.B)) * B
+    // and the scalar projection is ma * ((A.B)/|B|). Raw
+    // dot products overflow/underflow at extreme magnitudes
+    // although the projection itself is representable.
+    let ma = a.0.abs().max(a.1.abs()).max(a.2.abs());
+    let mb = b.0.abs().max(b.1.abs()).max(b.2.abs());
+    if !ma.is_finite() || mb == 0.0 || !mb.is_finite() {
+        return None;
+    }
+    if ma == 0.0 {
+        return Some(((0.0, 0.0, 0.0), 0.0));
+    }
+    let a = (a.0 / ma, a.1 / ma, a.2 / ma);
+    let b = (b.0 / mb, b.1 / mb, b.2 / mb);
     let bb = vec3_dot(b, b)?;
     if bb == 0.0 {
         return None;
     }
-    let scale = vec3_dot(a, b)? / bb;
-    let scalar = scale * vec3_norm(b)?;
+    let coeff = vec3_dot(a, b)? / bb;
+    let scalar = ma * coeff * vec3_norm(b)?;
     Some((
-        (fin(scale * b.0)?, fin(scale * b.1)?, fin(scale * b.2)?),
+        (
+            fin(ma * coeff * b.0)?,
+            fin(ma * coeff * b.1)?,
+            fin(ma * coeff * b.2)?,
+        ),
         fin(scalar)?,
     ))
 }
@@ -2110,12 +2221,31 @@ pub fn triangle_area_sss(a: f64, b: f64, c: f64) -> Option<f64> {
 
 /// Triangle angles (radians, opposite sides a, b, c) from SSS.
 pub fn triangle_angles_sss(a: f64, b: f64, c: f64) -> Option<(f64, f64, f64)> {
-    triangle_area_sss(a, b, c)?;
+    if !(positive(a) && positive(b) && positive(c)) {
+        return None;
+    }
+    // Angles are scale-invariant: normalise by the longest
+    // side before squaring. Gating on the Heron area (the
+    // old code) refused equilateral 1e200 (area overflows)
+    // and returned NaN angles for 1e-200 (area underflows,
+    // cos = 0/0).
+    let m = a.max(b).max(c);
+    let (a, b, c) = (a / m, b / m, c / m);
+    let mut sides = [a, b, c];
+    sides.sort_by(|x, y| y.total_cmp(x)); // descending
+    if sides[1] + sides[2] <= sides[0] {
+        return None; // degenerate / impossible
+    }
     let angle = |opp: f64, x: f64, y: f64| {
         let cos = ((x * x + y * y - opp * opp) / (2.0 * x * y)).clamp(-1.0, 1.0);
         cos.acos()
     };
-    Some((angle(a, b, c), angle(b, a, c), angle(c, a, b)))
+    let angles = (angle(a, b, c), angle(b, a, c), angle(c, a, b));
+    if [angles.0, angles.1, angles.2].iter().all(|v| v.is_finite()) {
+        Some(angles)
+    } else {
+        None
+    }
 }
 
 /// Solve a triangle from two sides and the included angle
@@ -2129,12 +2259,15 @@ pub fn triangle_solve_sas(a: f64, b: f64, included_angle: f64) -> Option<(f64, f
     {
         return None;
     }
-    let c = (a * a + b * b - 2.0 * a * b * included_angle.cos()).sqrt();
-    let (_, ang_a, ang_b) = {
-        let angles = triangle_angles_sss(c, a, b)?;
-        angles
-    };
-    Some((fin(c)?, ang_a, ang_b))
+    // Scale by the longer side before squaring: a*a
+    // overflowed for a = b = 1e200 although the third side
+    // (sqrt(2) * 1e200) is representable.
+    let m = a.max(b);
+    let (sa, sb) = (a / m, b / m);
+    let c = m * (sa * sa + sb * sb - 2.0 * sa * sb * included_angle.cos()).sqrt();
+    let c = fin(c)?;
+    let (_, ang_a, ang_b) = triangle_angles_sss(c, a, b)?;
+    Some((c, ang_a, ang_b))
 }
 
 /// Polygon signed area (shoelace; positive = counter-clockwise),
@@ -2150,10 +2283,16 @@ pub fn polygon_area(points: &[(f64, f64)]) -> Option<f64> {
     {
         return None;
     }
+    // Translate to the first vertex before the shoelace sum:
+    // raw products cancel catastrophically for a small
+    // polygon far from the origin (a 2x2 square at
+    // (1e16, 1e16) reported area 0).
+    let (ox, oy) = points[0];
     let mut sum = 0.0;
     for i in 0..points.len() {
-        let (x1, y1) = points[i];
-        let (x2, y2) = points[(i + 1) % points.len()];
+        let (x1, y1) = (points[i].0 - ox, points[i].1 - oy);
+        let next = points[(i + 1) % points.len()];
+        let (x2, y2) = (next.0 - ox, next.1 - oy);
         sum += x1 * y2 - x2 * y1;
         if !sum.is_finite() {
             return None;
@@ -2183,15 +2322,22 @@ pub fn polygon_centroid(points: &[(f64, f64)]) -> Option<(f64, f64)> {
     if area == 0.0 {
         return None;
     }
+    // Same translation as polygon_area, added back at the
+    // end: raw moments cancel far from the origin.
+    let (ox, oy) = points[0];
     let (mut cx, mut cy) = (0.0, 0.0);
     for i in 0..points.len() {
-        let (x1, y1) = points[i];
-        let (x2, y2) = points[(i + 1) % points.len()];
+        let (x1, y1) = (points[i].0 - ox, points[i].1 - oy);
+        let next = points[(i + 1) % points.len()];
+        let (x2, y2) = (next.0 - ox, next.1 - oy);
         let cross = x1 * y2 - x2 * y1;
         cx += (x1 + x2) * cross;
         cy += (y1 + y2) * cross;
+        if !cx.is_finite() || !cy.is_finite() {
+            return None;
+        }
     }
-    Some((fin(cx / (6.0 * area))?, fin(cy / (6.0 * area))?))
+    Some((fin(ox + cx / (6.0 * area))?, fin(oy + cy / (6.0 * area))?))
 }
 
 /// Circle sector area and arc length for radius r, angle theta
@@ -2894,7 +3040,8 @@ pub fn from_roman(text: &str) -> Option<u32> {
 /// "one thousand two hundred thirty-four". No "and" (American
 /// style), hyphenated tens.
 pub fn number_to_words(n: i64) -> Option<String> {
-    if n.abs() >= 1_000_000_000_000_000 {
+    // unsigned_abs: i64::MIN.abs() panics/wraps.
+    if n.unsigned_abs() >= 1_000_000_000_000_000 {
         return None;
     }
     if n == 0 {
@@ -4422,5 +4569,47 @@ mod tests {
         assert!(parse_iso_date("2024-13-01").is_none());
         assert!(parse_iso_date("garbage").is_none());
         assert!(haversine_km(f64::NAN, 0.0, 0.0, 0.0).is_none());
+    }
+    #[test]
+    fn proof_beta_gamma_family_extremes() {
+        // Beta: tiny shapes overflow honestly, huge shapes
+        // underflow / stay finite instead of refusing through
+        // lgamma overflow.
+        assert!(beta_function(5e-324, 1.0).is_none());
+        assert_eq!(beta_function(1e308, 1e308), Some(0.0));
+        let v = beta_function(0.5, 1e308).unwrap();
+        assert!((v / 1.772453850905516e-154 - 1.0).abs() < 1e-9, "{v}");
+        let v = beta_function(2.0, 3.0).unwrap();
+        assert!((v - 1.0 / 12.0).abs() < 1e-14);
+        assert!(beta_function(-1.0, 2.0).is_none());
+        assert!(beta_function(f64::NAN, 2.0).is_none());
+        // Incomplete beta at tiny/huge shapes.
+        let v = regularized_incomplete_beta(0.5, 5e-324, 5e-324).unwrap();
+        assert!((v - 0.5).abs() < 1e-12, "{v}");
+        assert_eq!(regularized_incomplete_beta(0.5, 1e308, 1e308), Some(0.5));
+        assert_eq!(regularized_incomplete_beta(0.4, 1e308, 1e308), Some(0.0));
+        assert_eq!(regularized_incomplete_beta(0.6, 1e308, 1e308), Some(1.0));
+        // Incomplete gamma at tiny/huge shapes.
+        let v = regularized_gamma_p(5e-324, 1.0).unwrap();
+        assert!((v - 1.0).abs() < 1e-12, "{v}");
+        let v = regularized_gamma_p(1e308, 1e308).unwrap();
+        assert!((v - 0.5).abs() < 1e-6, "{v}");
+        let v = regularized_gamma_p(1e7, 1e7).unwrap();
+        assert!((v - 0.5).abs() < 1e-4, "{v}");
+        assert_eq!(regularized_gamma_p(2.0, 0.0), Some(0.0));
+        // P(a, x) + Q(a, x) = 1 across regimes, via the
+        // complement identity P(a, x) = 1 - P(a, x) trivially
+        // avoided: check monotonicity and range on a grid
+        // spanning tiny to huge shapes.
+        for a in [5e-324, 1e-10, 0.5, 1.0, 5.0, 100.0, 1e5, 1e8] {
+            let mut last = 0.0;
+            for x in [0.0, 0.1, 1.0, 10.0, 100.0, 1e5] {
+                if let Some(v) = regularized_gamma_p(a, x) {
+                    assert!((0.0..=1.0).contains(&v), "P({a}, {x}) = {v}");
+                    assert!(v >= last - 1e-12, "P({a}, .) not monotone at {x}");
+                    last = v;
+                }
+            }
+        }
     }
 }

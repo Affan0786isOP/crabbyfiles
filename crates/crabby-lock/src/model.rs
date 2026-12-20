@@ -61,7 +61,23 @@ impl UserAccount {
 
     /// Up-to-two-letter avatar initials drawn in a circle.
     pub fn initials(&self) -> String {
-        crabby_auth::initials_for(&self.display_name, &self.id)
+        // A word starting with a format/combining character
+        // (bidi override, stray accent) must not yield that
+        // invisible mark as the avatar initial.
+        let cleaned: String = self
+            .display_name
+            .split_whitespace()
+            .map(|word| {
+                word.trim_start_matches(|c: char| {
+                    c.is_control()
+                        || crabby_auth::is_format_spoof(c)
+                        || ('\u{300}'..='\u{36f}').contains(&c)
+                })
+            })
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        crabby_auth::initials_for(&cleaned, &self.id)
     }
 }
 
@@ -86,7 +102,7 @@ impl std::fmt::Debug for LockNotification {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LockNotification")
             .field("id", &self.id)
-            .field("app", &self.app)
+            .field("app", &"<redacted>")
             .field("title", &"<redacted>")
             .field("body", &"<redacted>")
             .field("at_unix", &self.at_unix)
@@ -97,13 +113,222 @@ impl std::fmt::Debug for LockNotification {
 
 /// What the lock screen may render for one notification after the
 /// privacy filter. `None` fields must not be drawn or announced.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NotificationPreview {
     pub id: u64,
     pub app: Option<String>,
     pub title: Option<String>,
     pub body: Option<String>,
     pub at_unix: i64,
+}
+
+impl std::fmt::Debug for NotificationPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Notification text can carry codes/secrets; never leak
+        // it through Debug/logs (same rule as LockNotification).
+        f.debug_struct("NotificationPreview")
+            .field("id", &self.id)
+            .field("app", &self.app.as_ref().map(|_| "<redacted>"))
+            .field("title", &self.title.as_ref().map(|_| "<redacted>"))
+            .field("body", &self.body.as_ref().map(|_| "<redacted>"))
+            .field("at_unix", &self.at_unix)
+            .finish()
+    }
+}
+
+/// Fold a notification field for sensitivity matching:
+/// fullwidth and common Cyrillic/Greek homoglyphs to ASCII,
+/// leetspeak digits/symbols to letters, format/zero-width
+/// characters dropped, lowercased. Display sanitising strips
+/// zero-width characters, so classification must see through
+/// them too — `pass\u{200b}word` displays as `password`.
+fn fold_for_sensitivity(text: &str) -> String {
+    // Single implementation (proof29): callers classify each
+    // field separately and treat any field over 4096 chars as
+    // sensitive outright, so this fold only ever needs the
+    // first 4096 chars — padding cannot push a keyword/code
+    // out of the scanned window without tripping that rule.
+    let mut out = String::new();
+    for c in text.chars().take(4096) {
+        let c = match c {
+            // Fullwidth ASCII.
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            // Cyrillic homoglyphs.
+            'а' | 'А' => 'a',
+            'е' | 'Е' => 'e',
+            'о' | 'О' => 'o',
+            'р' | 'Р' => 'p',
+            'с' | 'С' => 'c',
+            'у' | 'У' => 'y',
+            'х' | 'Х' => 'x',
+            'і' | 'І' | 'ї' | 'Ї' => 'i',
+            'ѕ' | 'Ѕ' => 's',
+            'һ' | 'Һ' => 'h',
+            'ј' | 'Ј' => 'j',
+            'к' | 'К' => 'k',
+            'м' | 'М' => 'm',
+            'н' | 'Н' => 'h',
+            'т' | 'Т' => 't',
+            'в' | 'В' => 'b',
+            // Greek homoglyphs.
+            'α' | 'Α' => 'a',
+            'ε' | 'Ε' => 'e',
+            'ι' | 'Ι' => 'i',
+            'κ' | 'Κ' => 'k',
+            'ν' | 'Ν' => 'v',
+            'ο' | 'Ο' => 'o',
+            'ρ' | 'Ρ' => 'p',
+            'τ' | 'Τ' => 't',
+            'υ' | 'Υ' => 'u',
+            'χ' | 'Χ' => 'x',
+            _ => c,
+        };
+        // Non-ASCII decimal digits (Arabic-Indic, Devanagari,
+        // Thai, ...) are digit codes too; fold them to ASCII so
+        // the code heuristic and leet folding see them.
+        let c = match c {
+            '\u{660}'..='\u{669}' => char::from_u32('0' as u32 + c as u32 - 0x660).unwrap_or(c),
+            '\u{6f0}'..='\u{6f9}' => char::from_u32('0' as u32 + c as u32 - 0x6f0).unwrap_or(c),
+            '\u{966}'..='\u{96f}' => char::from_u32('0' as u32 + c as u32 - 0x966).unwrap_or(c),
+            '\u{9e6}'..='\u{9ef}' => char::from_u32('0' as u32 + c as u32 - 0x9e6).unwrap_or(c),
+            '\u{e50}'..='\u{e59}' => char::from_u32('0' as u32 + c as u32 - 0xe50).unwrap_or(c),
+            '\u{1040}'..='\u{1049}' => char::from_u32('0' as u32 + c as u32 - 0x1040).unwrap_or(c),
+            _ => c,
+        };
+        // Same extended format set the display sanitiser
+        // strips: a narrower fold let a code/short term split
+        // by U+206A/U+180B past the classifiers while
+        // rendering as the plain sensitive text.
+        if c.is_control() || crabby_auth::is_format_spoof(c) {
+            continue;
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
+}
+
+/// Whether notification content must be treated as sensitive
+/// on the lock screen, judged on the content itself (app,
+/// title, body, category), not only a category an app chose
+/// or a flag a caller set. Fail-closed: keyword, spaced/
+/// leet/homoglyph-obfuscated keyword, and digit-code forms
+/// all count. Bare `verification`/`security` stay sensitive.
+pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &str) -> bool {
+    // Classify every field separately with its own budget:
+    // joining/concatenating first let a padded category/app/title
+    // push the actual code/keyword in another field past the fold
+    // window, so it was never scanned. A field too long to scan
+    // whole is sensitive, not clean (proof29 rule).
+    let mut folded = String::new();
+    for field in [category, app, title, body] {
+        if field.chars().count() > 4096 {
+            return true;
+        }
+        folded.push_str(&fold_for_sensitivity(field));
+        folded.push(' ');
+    }
+    // Word form: leet-folded, punctuation as separators.
+    let words: Vec<String> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            w.chars()
+                .map(|c| match c {
+                    '0' => 'o',
+                    '1' => 'i',
+                    '3' => 'e',
+                    '4' => 'a',
+                    '5' => 's',
+                    '7' => 't',
+                    '8' => 'b',
+                    _ => c,
+                })
+                .collect()
+        })
+        .collect();
+    const WORD_TERMS: &[&str] = &[
+        "auth",
+        "otp",
+        "password",
+        "passcode",
+        "passphrase",
+        "verification",
+        "security",
+        "2fa",
+        "code",
+        "pin",
+        "token",
+        "secret",
+        "credential",
+        "credentials",
+        "login",
+        "signin",
+        "authentication",
+        "approve",
+        "approval",
+        "reset",
+        "recovery",
+        "bank",
+        "payment",
+        "mfa",
+        "totp",
+        "passkey",
+    ];
+    if words.iter().any(|w| WORD_TERMS.contains(&w.as_str())) {
+        return true;
+    }
+    // Squashed form catches spaced/hyphenated obfuscation
+    // ("p a s s w o r d", "sign-in", "two-factor") for the
+    // long distinctive terms, where substring false positives
+    // are unlikely. Short terms stay word-boundary only, so
+    // "author"/"codec"/"shipping" are not sensitive.
+    let squashed: String = words.concat();
+    const SQUASHED_TERMS: &[&str] = &[
+        "password",
+        "passcode",
+        "passphrase",
+        "verification",
+        "onetimecode",
+        "onetime",
+        "twofactor",
+        "signin",
+        "credential",
+        "passkey",
+        "securitycode",
+        "verificationcode",
+        "logincode",
+        "authcode",
+        // "log in" is the same phrase as the `login` word term.
+        "login",
+    ];
+    if SQUASHED_TERMS.iter().any(|t| squashed.contains(t)) {
+        return true;
+    }
+    // Digit-code heuristic: a run of 6-8 digits (optionally
+    // space/hyphen separated) is a code even with no keyword;
+    // 4-5 digits count with a keyword above already handled,
+    // so bare years/prices do not hide ordinary notifications.
+    let digits: Vec<char> = folded.chars().collect();
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < digits.len() {
+        if digits[i].is_ascii_digit() {
+            run += 1;
+            i += 1;
+        } else if (digits[i] == ' ' || digits[i] == '-')
+            && run > 0
+            && digits.get(i + 1).is_some_and(|c| c.is_ascii_digit())
+        {
+            i += 1; // separator inside a digit run
+        } else {
+            if (6..=8).contains(&run) {
+                return true;
+            }
+            run = 0;
+            i += 1;
+        }
+    }
+    (6..=8).contains(&run)
 }
 
 pub fn preview_notification(
@@ -113,6 +338,21 @@ pub fn preview_notification(
     // Every rendered field is sanitised and capped: app/title/
     // body are attacker-influenced strings on a lock screen.
     let clean = |s: &str, max: usize| crate::shell::sanitize_display_text(s, max);
+    // Defense in depth: never trust the stored flag alone —
+    // a directly-constructed or misclassified notification
+    // with a code in its content is sensitive here too.
+    // Classify the sanitised fields that will actually be
+    // rendered as well as the raw ones: two-sided padding
+    // can push a code out of the raw fold window while
+    // sanitising collapses the padding and reveals it.
+    let sensitive = n.sensitive
+        || notification_is_sensitive(&n.app, &n.title, &n.body, "")
+        || notification_is_sensitive(
+            &clean(&n.app, 64),
+            &clean(&n.title, 120),
+            &clean(&n.body, 240),
+            "",
+        );
     match privacy {
         NotificationPrivacy::HideAll => NotificationPreview {
             id: n.id,
@@ -123,11 +363,18 @@ pub fn preview_notification(
         },
         NotificationPrivacy::HideBody => NotificationPreview {
             id: n.id,
-            app: Some(clean(&n.app, 64)),
+            // The app field is attacker-chosen too: a spoofed
+            // app name can itself carry the secret, so it is
+            // hidden for sensitive notifications.
+            app: if sensitive {
+                None
+            } else {
+                Some(clean(&n.app, 64))
+            },
             // A sensitive title can itself carry the secret
             // ("Your code is 123456"), so it is hidden too
             // unless the user opted into ShowAll.
-            title: if n.sensitive {
+            title: if sensitive {
                 None
             } else {
                 Some(clean(&n.title, 120))
@@ -139,7 +386,7 @@ pub fn preview_notification(
             id: n.id,
             app: Some(clean(&n.app, 64)),
             title: Some(clean(&n.title, 120)),
-            body: if n.sensitive {
+            body: if sensitive {
                 None
             } else {
                 Some(clean(&n.body, 240))
@@ -151,6 +398,11 @@ pub fn preview_notification(
 
 /// `now`, `5 min ago`, `2 h ago`, `3 d ago`.
 pub fn relative_age(at_unix: i64, now_unix: i64) -> String {
+    // Beyond small clock skew, a future timestamp is not
+    // "now" — say so instead of dressing it as fresh.
+    if at_unix > now_unix.saturating_add(300) {
+        return "future-dated".into();
+    }
     let secs = now_unix.saturating_sub(at_unix).max(0);
     if secs < 60 {
         "now".into()
@@ -190,6 +442,9 @@ pub struct MediaSession {
     pub can_next: bool,
     pub can_previous: bool,
     pub can_play_pause: bool,
+    /// MPRIS CanControl: false disables every transport and
+    /// volume change, whatever the individual caps say.
+    pub can_control: bool,
 }
 
 impl MediaSession {
@@ -239,8 +494,9 @@ impl MediaSession {
         }
     }
     pub fn set_volume(&mut self, volume: i32) {
-        // Only a player that reported a volume gets one set.
-        if self.volume.is_some() {
+        // Only a controllable player that reported a volume
+        // gets one set.
+        if self.can_control && self.volume.is_some() {
             self.volume = Some(volume.clamp(0, 100) as u8);
         }
     }
@@ -285,15 +541,15 @@ pub struct BatteryStatus {
 impl BatteryStatus {
     pub fn new(percent: i32, state: BatteryState, minutes_remaining: Option<i64>) -> Self {
         Self {
-            percent: if state == BatteryState::NoBattery {
+            // Out-of-range readings are unknown, not clamped
+            // into plausible facts (999% is not 100%).
+            percent: if state == BatteryState::NoBattery || !(0..=100).contains(&percent) {
                 None
             } else {
-                Some(percent.clamp(0, 100) as u8)
+                Some(percent as u8)
             },
             state,
-            // Negative or absurd estimates are clamped, never
-            // rendered as "-90 min left".
-            minutes_remaining: minutes_remaining.map(|m| m.clamp(0, 7 * 24 * 60)),
+            minutes_remaining: minutes_remaining.filter(|m| (0..=7 * 24 * 60).contains(m)),
         }
     }
     /// Honest absent-battery state (desktop / VM / no sysfs entry).
@@ -317,9 +573,11 @@ impl BatteryStatus {
     pub fn label(&self) -> String {
         let pct = self.percent.map(|p| p.min(100));
         match (self.state, pct) {
-            (BatteryState::NoBattery, _) => "No battery · AC power".into(),
+            (BatteryState::NoBattery, _) => "No battery".into(),
             (BatteryState::Unknown, None) => "Battery unknown".into(),
-            (BatteryState::Full, Some(p)) => format!("Battery {p}% · full"),
+            // "Full" at a low percentage is contradictory
+            // sysfs state; trust the percentage, drop the claim.
+            (BatteryState::Full, Some(p)) if p >= 90 => format!("Battery {p}% · full"),
             (BatteryState::NotCharging, Some(p)) => {
                 format!("Battery {p}% · not charging")
             }
@@ -461,13 +719,10 @@ impl SecureEntry {
     pub fn push(&mut self, kind: CredentialKind, c: char) -> bool {
         let ok = match kind {
             CredentialKind::Pin => c.is_ascii_digit(),
-            CredentialKind::Password => {
-                !c.is_control()
-                    && !matches!(c,
-                        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}')
-            }
+            // Parity with login SecureEntry / CredentialEntry:
+            // one shared format-spoof set, not a narrower
+            // hand list a lock-only password could slip past.
+            CredentialKind::Password => !c.is_control() && !crabby_auth::is_format_spoof(c),
         };
         if !ok || self.chars >= kind.max_len() {
             return false;
@@ -718,9 +973,11 @@ impl LockController {
         self.entry.clear();
     }
     pub fn entry_set_kind(&mut self, kind: CredentialKind) {
-        if let Some(secure) = &mut self.secure_entry {
-            secure.clear();
-        }
+        // Switching credential kind discards the typed entry
+        // entirely: clearing only the secure buffer left the
+        // mirror length (and, without secure entry, a PIN
+        // typed as a password) submittable under the new kind.
+        self.entry_clear();
         self.entry.set_kind(kind);
     }
 
@@ -730,7 +987,11 @@ impl LockController {
     pub fn set_family_gate(&mut self, gate: Option<FamilyGate>, offset_min: i32) {
         self.family_gate = gate;
         self.family_gate_error = None;
-        self.family_offset_min = offset_min;
+        // Clamp to real timezone offsets (-12h..=+14h): an
+        // absurd offset (CLI/env) would shift the gate's
+        // civil date/hour by days and evaluate bedtime /
+        // screen-time against the wrong day.
+        self.family_offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     }
 
     /// Record that an explicitly configured gate file failed
@@ -741,7 +1002,11 @@ impl LockController {
     pub fn set_family_gate_load_error(&mut self, error: Option<String>, offset_min: i32) {
         self.family_gate = None;
         self.family_gate_error = error;
-        self.family_offset_min = offset_min;
+        // Clamp to real timezone offsets (-12h..=+14h): an
+        // absurd offset (CLI/env) would shift the gate's
+        // civil date/hour by days and evaluate bedtime /
+        // screen-time against the wrong day.
+        self.family_offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     }
 
     pub fn family_gate_error(&self) -> Option<&str> {
@@ -819,6 +1084,42 @@ impl LockController {
         self.users.get(self.selected)
     }
 
+    /// Reconcile a refreshed user list (feed refresh).
+    /// Rows always replace the old ones, so signed-in /
+    /// display data cannot go stale. If the selected
+    /// identity disappears, selection falls back to the
+    /// first user but the typed secret and any verified
+    /// phase are cleared first: a different person must
+    /// never inherit them. Returns true when the selected
+    /// identity changed.
+    pub fn reconcile_users(&mut self, users: Vec<UserAccount>) -> bool {
+        let selected_id = self.current_user().map(|u| u.id.clone());
+        self.users = users;
+        match selected_id
+            .as_deref()
+            .and_then(|id| self.users.iter().position(|u| u.id == id))
+        {
+            Some(index) => {
+                self.selected = index;
+                false
+            }
+            None => {
+                self.selected = 0;
+                self.entry_clear();
+                self.phase = LockPhase::Locked;
+                if let Some(u) = self.current_user() {
+                    self.announcement = format!(
+                        "Locked. Signing in as {}.",
+                        crate::shell::sanitize_display_text(&u.display_name, 64)
+                    );
+                } else {
+                    self.announcement = "Locked.".into();
+                }
+                selected_id.is_some()
+            }
+        }
+    }
+
     pub fn select_user(&mut self, index: usize) -> bool {
         if index >= self.users.len() || index == self.selected {
             return false;
@@ -827,7 +1128,12 @@ impl LockController {
         self.entry_clear();
         self.phase = LockPhase::Locked;
         if let Some(u) = self.current_user() {
-            self.announcement = format!("Locked. Signing in as {}.", u.display_name);
+            // Display names are other-people-influenced text:
+            // never announce them raw (bidi/ESC spoofing).
+            self.announcement = format!(
+                "Locked. Signing in as {}.",
+                crate::shell::sanitize_display_text(&u.display_name, 64)
+            );
         }
         true
     }
@@ -904,6 +1210,22 @@ impl LockController {
         if self.secure_entry.is_none() {
             self.entry_clear();
             self.announcement = "Unlock unavailable: secure entry is not enabled.".into();
+            return SubmitResult::BackendUnavailable;
+        }
+        // Mirror/secure desync must fail closed: never hand the
+        // backend a secret whose length disagrees with the
+        // submittable entry the context claims.
+        let secure_len = self
+            .secure_entry
+            .as_ref()
+            .map(|e| e.char_len())
+            .unwrap_or(0);
+        if secure_len != self.entry.len()
+            || secure_len < self.entry.kind.min_len()
+            || secure_len > self.entry.kind.max_len()
+        {
+            self.entry_clear();
+            self.announcement = "Unlock unavailable: entry state is inconsistent.".into();
             return SubmitResult::BackendUnavailable;
         }
         self.submit_with(now_unix, true, |ctx, secret| {
@@ -1148,7 +1470,7 @@ pub fn should_lock(
         LockTrigger::Manual | LockTrigger::SystemRequest => true,
         LockTrigger::Suspend => policy.lock_on_suspend,
         LockTrigger::LidClose => policy.lock_on_lid_close,
-        LockTrigger::IdleTimeout => match policy.idle_minutes {
+        LockTrigger::IdleTimeout => match policy.sanitized().idle_minutes {
             None => false,
             Some(mins) => {
                 idle_secs >= i64::from(mins) * 60
@@ -1407,6 +1729,7 @@ mod tests {
             can_next: true,
             can_previous: true,
             can_play_pause: true,
+            can_control: true,
         };
         m.tick(10);
         assert_eq!(m.position_secs, 90);
@@ -1440,8 +1763,8 @@ mod tests {
         assert!(!BatteryStatus::new(15, BatteryState::Charging, None).is_low());
         assert_eq!(
             BatteryStatus::new(150, BatteryState::Full, None).percent,
-            Some(100),
-            "percent clamps"
+            None,
+            "out-of-range percent is unknown, not clamped"
         );
         assert_eq!(BatteryStatus::no_battery().percent, None);
         assert_eq!(
@@ -1449,7 +1772,7 @@ mod tests {
             None,
             "no battery never carries a percentage"
         );
-        assert_eq!(BatteryStatus::no_battery().label(), "No battery · AC power");
+        assert_eq!(BatteryStatus::no_battery().label(), "No battery");
         assert_eq!(BatteryStatus::unknown().label(), "Battery unknown");
         let net = NetworkStatus {
             kind: NetworkKind::Wifi,
@@ -1591,6 +1914,7 @@ mod shell_depth_tests {
         // Hostile strings are sanitised and capped.
         let hostile = LockNotification {
             title: format!("Evil\u{202e}{}", "x".repeat(300)),
+            body: "hello".into(),
             sensitive: false,
             ..n.clone()
         };
@@ -1617,6 +1941,7 @@ mod shell_depth_tests {
             can_next: false,
             can_previous: false,
             can_play_pause: true,
+            can_control: true,
         };
         m.tick(100);
         assert_eq!(m.state, PlaybackState::Paused);
@@ -1626,10 +1951,10 @@ mod shell_depth_tests {
         m.duration_secs = 0;
         m.toggle();
         assert_eq!(m.state, PlaybackState::Stopped);
-        // Battery/network clamps.
+        // Battery/network ranges: absurd estimates are unknown.
         let b = BatteryStatus::new(50, BatteryState::Discharging, Some(-90));
-        assert_eq!(b.minutes_remaining, Some(0));
-        assert!(b.label().contains("0 min left"));
+        assert_eq!(b.minutes_remaining, None);
+        assert!(!b.label().contains("min left"));
         let net = NetworkStatus {
             kind: NetworkKind::Wifi,
             ssid: Some("Evil\u{202e}Net".into()),
@@ -2019,5 +2344,299 @@ mod hostile_submit_tests {
         assert_eq!(c.submit_secure(&mut Accept, 0), SubmitResult::Accepted);
         assert_eq!(c.phase, LockPhase::UnlockedVerified);
         assert_eq!(c.entry.len(), 0);
+    }
+
+    #[test]
+    fn proof5_preview_debug_redacts_and_secure_desync_fails_closed() {
+        let preview = preview_notification(
+            &LockNotification {
+                id: 1,
+                app: "Mail".into(),
+                title: "code 123456".into(),
+                body: "secret body".into(),
+                at_unix: 0,
+                sensitive: false,
+            },
+            NotificationPrivacy::ShowAll,
+        );
+        let debug = format!("{preview:?}");
+        assert!(
+            !debug.contains("123456") && !debug.contains("secret body"),
+            "{debug}"
+        );
+        // Mirror says submittable, secure buffer is empty (desync):
+        // the backend must never be handed an empty secret as ready.
+        struct AcceptEmpty;
+        impl SecureAuthenticator for AcceptEmpty {
+            fn verify_secure(&mut self, _ctx: &AuthContext<'_>, secret: &[u8]) -> AuthOutcome {
+                if secret.is_empty() {
+                    AuthOutcome::Accepted
+                } else {
+                    AuthOutcome::Rejected
+                }
+            }
+            fn backend_label(&self) -> &'static str {
+                "test"
+            }
+        }
+        let mut c = LockController::new(
+            vec![UserAccount::new("roshan", "Roshan", "", true)],
+            CredentialKind::Password,
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            c.entry.push(ch);
+        }
+        assert_eq!(
+            c.submit_secure(&mut AcceptEmpty, 0),
+            SubmitResult::BackendUnavailable
+        );
+        assert_ne!(c.phase, LockPhase::UnlockedVerified);
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+
+    #[test]
+    fn battery_out_of_range_is_unknown_not_clamped() {
+        let b = BatteryStatus::new(999, BatteryState::Discharging, Some(999_999));
+        assert_eq!(b.percent, None);
+        assert_eq!(b.minutes_remaining, None);
+        assert_eq!(BatteryStatus::no_battery().label(), "No battery");
+        let full_low = BatteryStatus::new(5, BatteryState::Full, None);
+        assert_eq!(full_low.label(), "Battery 5%");
+    }
+
+    #[test]
+    fn future_notification_age_is_honest() {
+        assert_eq!(relative_age(2_000_000_000, 1_700_000_000), "future-dated");
+        assert_eq!(relative_age(1_700_000_100, 1_700_000_000), "now");
+    }
+
+    #[test]
+    fn unsanitised_policy_cannot_disable_or_instant_lock() {
+        let never = AutoLockPolicy {
+            idle_minutes: Some(u32::MAX),
+            grace_secs: 0,
+            ..AutoLockPolicy::default()
+        };
+        // Sanitised to 480 minutes: 481 idle minutes locks.
+        assert!(should_lock(
+            &never,
+            LockTrigger::IdleTimeout,
+            481 * 60,
+            10_000
+        ));
+        let instant = AutoLockPolicy {
+            idle_minutes: Some(0),
+            grace_secs: 0,
+            ..AutoLockPolicy::default()
+        };
+        // Sanitised to 1 minute: fresh input does not lock.
+        assert!(!should_lock(&instant, LockTrigger::IdleTimeout, 0, 10_000));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    fn user(id: &str, name: &str) -> UserAccount {
+        UserAccount::new(id, name, "Signed in", true)
+    }
+    #[test]
+    fn select_user_announcement_is_sanitised() {
+        let mut c = LockController::new(
+            vec![user("a", "Alice"), user("b", "Evil\u{202e}\u{1b}[31mName")],
+            CredentialKind::Password,
+        );
+        assert!(c.select_user(1));
+        assert!(!c.announcement.contains('\u{202e}'));
+        assert!(!c.announcement.contains('\u{1b}'));
+    }
+    #[test]
+    fn entry_set_kind_clears_mirror_and_secure() {
+        let mut c = LockController::new(vec![user("a", "Alice")], CredentialKind::Password);
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            c.entry_push(ch);
+        }
+        assert_eq!(c.entry.len(), 7);
+        c.entry_set_kind(CredentialKind::Pin);
+        assert_eq!(c.entry.len(), 0, "kind switch must not keep typed length");
+        assert_eq!(c.secure_entry.as_ref().map(|e| e.char_len()), Some(0));
+    }
+    #[test]
+    fn family_offset_is_clamped_to_real_timezones() {
+        let mut c = LockController::new(vec![user("a", "Alice")], CredentialKind::Password);
+        c.set_family_gate(None, i32::MAX);
+        assert_eq!(c.family_offset_min, 14 * 60);
+        c.set_family_gate_load_error(Some("x".into()), i32::MIN);
+        assert_eq!(c.family_offset_min, -12 * 60);
+    }
+    #[test]
+    fn initials_skip_format_and_combining_leaders() {
+        assert_eq!(user("alice", "\u{202e}Alice Smith").initials(), "AS");
+        assert_eq!(user("bob", "\u{301}Bob Jones").initials(), "BJ");
+    }
+}
+
+#[cfg(test)]
+mod proof3_notification_tests {
+    use super::*;
+    #[test]
+    fn padded_fields_cannot_hide_a_code() {
+        let pad = "a".repeat(5000);
+        assert!(notification_is_sensitive("Chat", "Hi", "123456", &pad));
+        assert!(notification_is_sensitive(
+            &pad,
+            "Hi",
+            "your code is 123456",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Chat",
+            "Hi",
+            &format!("{pad} 123456"),
+            ""
+        ));
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_users_never_transfers_secret_or_unlock() {
+        let alice = UserAccount::new("alice", "Alice", "Signed in", true);
+        let bob = UserAccount::new("bob", "Bob", "Signed in", true);
+        let mut c = LockController::new(vec![alice, bob.clone()], CredentialKind::Password);
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            c.entry_push(ch);
+        }
+        c.phase = LockPhase::UnlockedVerified;
+        // Alice disappears from passwd; Bob must not inherit
+        // her typed secret or verified phase.
+        assert!(c.reconcile_users(vec![bob]));
+        assert_eq!(c.current_user().map(|u| u.id.as_str()), Some("bob"));
+        assert_eq!(c.phase, LockPhase::Locked);
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(c.secure_entry.as_ref().map(|e| e.char_len()), Some(0));
+        // Same identity, refreshed row data: no reset, but
+        // the row itself is updated (signed_in/display).
+        let mut c2 = LockController::new(
+            vec![UserAccount::new("alice", "Alice", "Signed in", true)],
+            CredentialKind::Password,
+        );
+        for ch in "hunter2".chars() {
+            c2.entry_push(ch);
+        }
+        let refreshed = UserAccount::new("alice", "Alice A.", "Not signed in", false);
+        assert!(!c2.reconcile_users(vec![refreshed]));
+        assert_eq!(c2.current_user().unwrap().display_name, "Alice A.");
+        assert!(!c2.current_user().unwrap().signed_in);
+        assert_eq!(c2.entry.len(), 7);
+    }
+
+    #[test]
+    fn two_sided_padding_cannot_hide_a_code_from_preview() {
+        let pad = " ".repeat(5000);
+        let n = LockNotification {
+            id: 1,
+            app: "Chat".into(),
+            title: format!("{pad}123456{pad}"),
+            body: format!("{pad}123456{pad}"),
+            at_unix: 10,
+            sensitive: false,
+        };
+        let show = preview_notification(&n, NotificationPrivacy::ShowAll);
+        assert_eq!(show.body, None, "sanitised body would reveal the code");
+        let hide = preview_notification(&n, NotificationPrivacy::HideBody);
+        assert_eq!(hide.title, None, "sanitised title would reveal the code");
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_sensitivity_not_padded_or_phrased_past() {
+        // Title padding must not push the code body out of the scan.
+        let padded = "a".repeat(4096);
+        assert!(notification_is_sensitive("Mail", &padded, "123456", ""));
+        assert!(notification_is_sensitive(
+            "Mail",
+            "Hello",
+            "Log in: 1234",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Mail",
+            "Hello",
+            "Authentication: 1234",
+            ""
+        ));
+        // Arabic-Indic digits are a digit code too.
+        assert!(notification_is_sensitive("Mail", "Hello", "١٢٣٤٥٦", ""));
+        // Ordinary content stays non-sensitive.
+        assert!(!notification_is_sensitive(
+            "Mail",
+            "Lunch?",
+            "See you at 1230 by the door",
+            ""
+        ));
+    }
+    #[test]
+    fn proof93_secure_entry_and_sensitivity_parity() {
+        // Lock SecureEntry must reject exactly what login/auth reject.
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{115f}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{2028}',
+            '\u{206a}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e0100}',
+            '\u{00a0}',
+        ] {
+            let mut e = SecureEntry::new();
+            assert!(!e.push(CredentialKind::Password, c), "{c:?} accepted");
+        }
+        // Extended format chars must not split a code / short term
+        // past the sensitivity classifier.
+        assert!(notification_is_sensitive(
+            "Chat",
+            "Hi",
+            "123\u{206a}456",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Chat",
+            "Hi",
+            "o\u{180b}tp inside",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Chat",
+            "Hi",
+            "12\u{e0041}3456",
+            ""
+        ));
     }
 }

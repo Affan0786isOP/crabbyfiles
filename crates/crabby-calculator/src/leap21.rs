@@ -806,21 +806,33 @@ pub fn gf2_poly_gcd(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn gf2_poly_mod_mul(a: &[u8], b: &[u8], modulus: &[u8]) -> Option<Vec<u8>> {
-    let product = gf2_poly_mul(a, b)?;
-    Some(gf2_poly_divmod(&product, modulus)?.1)
-}
-
-fn gf2_poly_mod_pow(base: &[u8], mut exp: u64, modulus: &[u8]) -> Option<Vec<u8>> {
-    let mut acc = vec![1u8];
-    let mut cur = gf2_poly_divmod(base, modulus)?.1;
-    while exp > 0 {
-        if exp & 1 == 1 {
-            acc = gf2_poly_mod_mul(&acc, &cur, modulus)?;
-        }
-        cur = gf2_poly_mod_mul(&cur, &cur, modulus)?;
-        exp >>= 1;
+    // Raw multiply/reduce without the public 512-coefficient
+    // input cap: reduced operands have degree < deg(modulus)
+    // <= 511, so the product legitimately reaches 1021
+    // coefficients and the capped public helpers refused it.
+    if modulus.is_empty() || a.len() > 1024 || b.len() > 1024 {
+        return None;
     }
-    Some(acc)
+    if a.is_empty() || b.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut rem = vec![0u8; a.len() + b.len() - 1];
+    for (i, &ca) in a.iter().enumerate() {
+        if ca == 1 {
+            for (j, &cb) in b.iter().enumerate() {
+                rem[i + j] ^= cb;
+            }
+        }
+    }
+    let mut rem = gf2_trim(rem);
+    while rem.len() >= modulus.len() && !rem.is_empty() {
+        let shift = rem.len() - modulus.len();
+        for (j, &cb) in modulus.iter().enumerate() {
+            rem[shift + j] ^= cb;
+        }
+        rem = gf2_trim(rem);
+    }
+    Some(rem)
 }
 
 /// Rabin's irreducibility test over GF(2).
@@ -834,9 +846,18 @@ pub fn gf2_poly_is_irreducible(p: &[u8]) -> Option<bool> {
         return Some(true);
     }
     let x = vec![0u8, 1];
+    // x^(2^k) (mod p) by k repeated squarings: forming the
+    // exponent 1u64 << m overflowed for degree m >= 64,
+    // well inside the accepted input cap.
+    let x_pow_2 = |k: usize| -> Option<Vec<u8>> {
+        let mut cur = x.clone();
+        for _ in 0..k {
+            cur = gf2_poly_mod_mul(&cur, &cur, &p)?;
+        }
+        Some(cur)
+    };
     // x^(2^m) == x (mod p)
-    let x_pow = gf2_poly_mod_pow(&x, 1u64 << m, &p)?;
-    if x_pow != x {
+    if x_pow_2(m)? != x {
         return Some(false);
     }
     // For each prime divisor q of m: gcd(p, x^(2^(m/q)) - x) == 1.
@@ -844,7 +865,7 @@ pub fn gf2_poly_is_irreducible(p: &[u8]) -> Option<bool> {
     let mut q = 2usize;
     while q * q <= rest {
         if rest % q == 0 {
-            let h = gf2_poly_mod_pow(&x, 1u64 << (m / q), &p)?;
+            let h = x_pow_2(m / q)?;
             let diff = gf2_poly_add(&h, &x)?;
             if gf2_poly_gcd(&p, &diff)? != vec![1] {
                 return Some(false);
@@ -856,7 +877,7 @@ pub fn gf2_poly_is_irreducible(p: &[u8]) -> Option<bool> {
         q += 1;
     }
     if rest > 1 {
-        let h = gf2_poly_mod_pow(&x, 1u64 << (m / rest), &p)?;
+        let h = x_pow_2(m / rest)?;
         let diff = gf2_poly_add(&h, &x)?;
         if gf2_poly_gcd(&p, &diff)? != vec![1] {
             return Some(false);
