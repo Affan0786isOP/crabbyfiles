@@ -306,23 +306,127 @@ pub fn slugify_app_id(app_name: &str) -> String {
 /// or `unix:abstract=...,guid=...`). Returns the socket path or
 /// abstract name for the transport to connect to.
 pub fn parse_session_bus_address(addr: &str) -> Option<String> {
-    if addr.len() > 4096 {
+    if addr.len() > 4096
+        || addr.chars().any(|c| {
+            // Same extended set as the decoded-value check:
+            // non-unix parts and key names never reach
+            // pct_decode, so a narrower raw check let
+            // U+061C/U+E0041 ride in on them.
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+                    | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+        })
+    {
         return None;
     }
-    for part in addr.split(';').take(16) {
-        let part = part.trim();
-        if let Some(rest) = part.strip_prefix("unix:") {
-            for kv in rest.split(',') {
-                if let Some(v) = kv.strip_prefix("path=") {
-                    return (!v.is_empty() && v.len() <= 1024).then(|| v.to_string());
+    // D-Bus address values are percent-escaped; decode strictly
+    // so `%2C` in a path is a comma in the path, not a separator,
+    // and a malformed escape is refused rather than passed on.
+    fn pct_decode(v: &str) -> Option<String> {
+        let bytes = v.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hex = v.get(i + 1..i + 3)?;
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
                 }
-                if let Some(v) = kv.strip_prefix("abstract=") {
-                    return (!v.is_empty() && v.len() <= 1024).then(|| format!("@{v}"));
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        let s = String::from_utf8(out).ok()?;
+        // Decoded values get the same format-spoof refusal as
+        // the raw address: %E2%80%AE must not smuggle a bidi
+        // override into a socket path past the raw check.
+        if s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+        }) {
+            return None;
+        }
+        Some(s)
+    }
+    let mut found: Option<String> = None;
+    for part in addr.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        let Some(rest) = part.strip_prefix("unix:") else {
+            continue;
+        };
+        // Exactly one unix address, with exactly one of
+        // path=/abstract= and no duplicate keys: two candidate
+        // sockets is ambiguity, not a fallback list we guess.
+        if found.is_some() {
+            return None;
+        }
+        let mut socket: Option<String> = None;
+        let mut seen_keys: Vec<&str> = Vec::new();
+        for kv in rest.split(',') {
+            let (key, value) = kv.split_once('=')?;
+            if key.is_empty() || seen_keys.contains(&key) {
+                return None;
+            }
+            seen_keys.push(key);
+            match key {
+                "path" | "abstract" => {
+                    if socket.is_some() || value.is_empty() || value.len() > 1024 {
+                        return None;
+                    }
+                    let decoded = pct_decode(value)?;
+                    if decoded.is_empty() || decoded.len() > 1024 {
+                        return None;
+                    }
+                    // Clean shape only: `//`, `.`/`..` components
+                    // and a trailing slash are not the socket
+                    // path the address claims to name.
+                    let clean = !decoded.contains("//")
+                        && !decoded.ends_with('/')
+                        && decoded.split('/').all(|c| c != "." && c != "..");
+                    if !clean {
+                        return None;
+                    }
+                    socket = Some(if key == "path" {
+                        if !decoded.starts_with('/') || decoded.len() <= 1 {
+                            return None;
+                        }
+                        decoded
+                    } else {
+                        format!("@{decoded}")
+                    });
+                }
+                // guid and other keys carry no socket; their
+                // values still must be well-formed escapes.
+                _ => {
+                    pct_decode(value)?;
                 }
             }
         }
+        found = socket;
+        if found.is_none() {
+            return None;
+        }
     }
-    None
+    found
 }
 
 /// Legacy handle kept for the Platform tab. The real server is
@@ -579,9 +683,70 @@ mod tests {
     }
 
     #[test]
+    fn proof75_bus_address_decoded_format_and_shape() {
+        for bad in [
+            "unix:path=/run/%E2%80%AEbus",
+            "unix:path=/run/%E2%80%8Bbus",
+            "unix:path=//run/bus",
+            "unix:path=/run/../bus",
+            "unix:path=/run/./bus",
+            "unix:path=/run/bus/",
+            "unix:abstract=foo/../bar",
+            "unix:path=/run/bus,guid=%E2%80%AE",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_session_bus_address("unix:path=/run/user/1000/bus"),
+            Some("/run/user/1000/bus".into())
+        );
+    }
+
+    #[test]
     fn mac_payload_levels() {
         let p = mac_payload(&sample_notification());
         assert_eq!(p.interruption_level, "timeSensitive");
         assert_eq!(p.identifier, "crabby-notifications-1");
+    }
+
+    #[test]
+    fn proof53_bus_address_strict() {
+        assert_eq!(
+            parse_session_bus_address("unix:path=/run/user/1000/bus%2Cguid%3Dx"),
+            Some("/run/user/1000/bus,guid=x".into())
+        );
+        assert_eq!(
+            parse_session_bus_address("unix:abstract=%2Ftmp%2Fdbus-xyz,guid=abc"),
+            Some("@/tmp/dbus-xyz".into())
+        );
+        for bad in [
+            "unix:path=relative/bus",
+            "unix:path=/run/bus,path=/other/bus",
+            "unix:path=/run/bus,abstract=/tmp/x",
+            "unix:path=/run/%zz/bus",
+            "unix:path=/run/%2/bus",
+            "unix:path=/run/bus\u{200b}",
+            "unix:path=/run/bus\u{1}",
+            "unix:path=/run/bus,",
+            "unix:,path=/run/bus",
+            "unix:path=/run/bus;unix:path=/other/bus",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
+        // A later well-formed address after a non-unix one is fine.
+        assert_eq!(
+            parse_session_bus_address("tcp:host=localhost;unix:path=/run/bus"),
+            Some("/run/bus".into())
+        );
+    }
+    #[test]
+    fn proof93_bus_address_raw_extended_format_refused() {
+        for bad in [
+            "tcp:host=evil\u{61c};unix:path=/run/bus",
+            "unix:path=/run/bus,guid\u{e0041}=abc",
+            "unix:path=/run/bus,foo=bar\u{180b}",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
     }
 }

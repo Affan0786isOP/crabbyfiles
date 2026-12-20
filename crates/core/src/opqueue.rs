@@ -20,7 +20,9 @@
 //! silently, matching Explorer's merge); pause takes effect between
 //! copy chunks / items, so a single huge `rename` or trash move is not
 //! interruptible mid-flight; verification hashes whole files after the
-//! copy, so it roughly doubles read I/O.
+//! copy, so it roughly doubles read I/O. Verification applies to
+//! Copy jobs; a Move has no source left to compare against, so
+//! `verify` is ignored for Move (stated, not silently implied).
 
 use crate::ops::{
     copy_path, delete_path, move_path, move_to_trash, unique_destination, ConflictPolicy,
@@ -476,6 +478,9 @@ struct PlannedItem {
     item: usize,
     src: PathBuf,
     dest: PathBuf,
+    /// Replaced destination staged aside during a parallel move,
+    /// restored if the copy leg fails, deleted once it lands.
+    staged: Option<PathBuf>,
 }
 
 struct FileTask {
@@ -559,6 +564,13 @@ fn plan_item(
         )));
     };
     let mut dest = job.dest_dir.join(name);
+    if dest != src && crate::ops::is_same_or_descendant(&dest, src) {
+        return Err(ItemResult::Error(format!(
+            "{}: destination {} is inside the source",
+            src.display(),
+            dest.display()
+        )));
+    }
     if dest == src {
         if job.kind == JobKind::Move {
             return Err(ItemResult::Skipped);
@@ -617,7 +629,7 @@ fn run_job_parallel(queued: Queued, events: &Sender<OpEvent>) {
         let duplicate = job
             .sources
             .iter()
-            .filter_map(|s| s.file_name().map(|n| n.to_os_string()))
+            .filter_map(|s| s.file_name().map(|n| n.to_string_lossy().to_lowercase()))
             .any(|n| !names.insert(n));
         if duplicate {
             run_job_sequential(id, &job, &control, events, &mut outcome, &mut remembered);
@@ -642,6 +654,7 @@ fn run_job_parallel(queued: Queued, events: &Sender<OpEvent>) {
                 item,
                 src: src.clone(),
                 dest,
+                staged: None,
             }),
             Err(ItemResult::Skipped) => outcome.skipped += 1,
             Err(ItemResult::Cancelled) => {
@@ -675,15 +688,47 @@ fn run_job_parallel(queued: Queued, events: &Sender<OpEvent>) {
                     let _ = std::fs::create_dir_all(parent);
                 }
             }
-            // Replace semantics: clear the destination first, as
-            // move_path does.
-            if plan.dest.exists() || std::fs::symlink_metadata(&plan.dest).is_ok() {
-                if plan.dest != plan.src {
-                    let _ = remove_any_pub(&plan.dest);
+            // Replace semantics without destroying the old item
+            // before the replacement is known-good: stage it
+            // aside (as ops::move_path does), rename, then delete
+            // the staged copy. A cross-device failure keeps the
+            // staged copy for restore if the copy leg fails.
+            let mut plan = plan;
+            if plan.dest != plan.src && std::fs::symlink_metadata(&plan.dest).is_ok() {
+                let mut attempt = 0u32;
+                let staged = loop {
+                    let candidate = plan.dest.with_file_name(format!(
+                        ".crabby-staged-{}-{}-{attempt}",
+                        std::process::id(),
+                        plan.item
+                    ));
+                    if std::fs::symlink_metadata(&candidate).is_err() {
+                        break candidate;
+                    }
+                    attempt += 1;
+                };
+                match std::fs::rename(&plan.dest, &staged) {
+                    Ok(()) => plan.staged = Some(staged),
+                    Err(e) => {
+                        outcome.errors.push(format!(
+                            "{}: could not stage destination: {e}",
+                            plan.src.display()
+                        ));
+                        continue;
+                    }
                 }
             }
             match std::fs::rename(&plan.src, &plan.dest) {
                 Ok(()) => {
+                    if let Some(staged) = plan.staged.take() {
+                        if let Err(e) = remove_any_pub(&staged) {
+                            outcome.errors.push(format!(
+                                "moved to {}, but the replaced item remains at {}: {e}",
+                                plan.dest.display(),
+                                staged.display()
+                            ));
+                        }
+                    }
                     outcome.done += 1;
                     outcome.undo.push(UndoAction::Move {
                         from: plan.src,
@@ -752,11 +797,20 @@ fn copy_planned_parallel(
     let mut tasks: Vec<FileTask> = Vec::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
     for plan in &planned {
-        let mut stack: Vec<(PathBuf, PathBuf)> = vec![(plan.src.clone(), plan.dest.clone())];
-        while let Some((src, dest)) = stack.pop() {
-            // Never descend into the destination when it lives inside
-            // the source tree.
+        // (src, dest, depth, canonical ancestor dirs): the walk
+        // is depth-bounded and cycle-checked, so a directory
+        // symlink loop cannot spin the expansion forever.
+        let mut stack: Vec<(PathBuf, PathBuf, usize, Vec<PathBuf>)> =
+            vec![(plan.src.clone(), plan.dest.clone(), 0, Vec::new())];
+        while let Some((src, dest, depth, ancestors)) = stack.pop() {
             if src == plan.dest && src != plan.src {
+                continue;
+            }
+            if depth > crate::ops::MAX_TREE_DEPTH {
+                fail_item(
+                    plan.item,
+                    format!("{}: folder nesting too deep", src.display()),
+                );
                 continue;
             }
             let meta = match std::fs::symlink_metadata(&src) {
@@ -772,13 +826,39 @@ fn copy_planned_parallel(
                 meta.is_dir()
             };
             if is_dir {
+                let canon = std::fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+                if ancestors.contains(&canon) {
+                    fail_item(
+                        plan.item,
+                        format!("{}: links back to an ancestor folder", src.display()),
+                    );
+                    continue;
+                }
+                // Never create/copy a folder through a destination
+                // symlink: that writes outside the chosen folder.
+                if let Ok(dmeta) = std::fs::symlink_metadata(&dest) {
+                    if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
+                        fail_item(
+                            plan.item,
+                            format!("{}: destination is not a real folder", dest.display()),
+                        );
+                        continue;
+                    }
+                }
                 dirs.push(dest.clone());
+                let mut child_ancestors = ancestors.clone();
+                child_ancestors.push(canon);
                 match std::fs::read_dir(&src) {
                     Ok(read) => {
                         for entry in read {
                             match entry {
                                 Ok(entry) => {
-                                    stack.push((entry.path(), dest.join(entry.file_name())));
+                                    stack.push((
+                                        entry.path(),
+                                        dest.join(entry.file_name()),
+                                        depth + 1,
+                                        child_ancestors.clone(),
+                                    ));
                                 }
                                 Err(e) => fail_item(plan.item, format!("{}: {e}", src.display())),
                             }
@@ -814,7 +894,7 @@ fn copy_planned_parallel(
     let _ = std::fs::create_dir_all(&job.dest_dir);
 
     let files_total = tasks.len() as u64;
-    let bytes_total: u64 = tasks.iter().map(|t| t.size).sum();
+    let bytes_total: u64 = tasks.iter().fold(0u64, |a, t| a.saturating_add(t.size));
     let shared = ParallelShared {
         files_done: std::sync::atomic::AtomicU64::new(0),
         bytes_done: std::sync::atomic::AtomicU64::new(0),
@@ -895,8 +975,22 @@ fn copy_planned_parallel(
 
     for plan in planned {
         let complete = item_remaining[plan.item].load(Ordering::SeqCst) == 0
-            && !item_failed[plan.item].load(Ordering::SeqCst);
+            && !item_failed[plan.item].load(Ordering::SeqCst)
+            && !outcome.cancelled;
         if !complete {
+            // Restore a staged replaced destination: drop the
+            // partial replacement and put the old item back.
+            if let Some(staged) = &plan.staged {
+                if std::fs::symlink_metadata(&plan.dest).is_ok() {
+                    let _ = remove_any_pub(&plan.dest);
+                }
+                if let Err(e) = std::fs::rename(staged, &plan.dest) {
+                    outcome.errors.push(format!(
+                        "replaced item could not be restored and remains at {}: {e}",
+                        staged.display()
+                    ));
+                }
+            }
             continue;
         }
         if job.kind == JobKind::Move {
@@ -907,6 +1001,15 @@ fn copy_planned_parallel(
                     plan.src.display()
                 ));
                 continue;
+            }
+            if let Some(staged) = &plan.staged {
+                if let Err(e) = remove_any_pub(staged) {
+                    outcome.errors.push(format!(
+                        "moved to {}, but the replaced item remains at {}: {e}",
+                        plan.dest.display(),
+                        staged.display()
+                    ));
+                }
             }
             outcome.done += 1;
             outcome.undo.push(UndoAction::Move {
@@ -975,45 +1078,57 @@ fn copy_one(
     id: u64,
     events: &Sender<OpEvent>,
 ) -> Result<(), String> {
-    // File replacing a folder (merge-replace semantics).
-    if let Ok(meta) = std::fs::symlink_metadata(&task.dest) {
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            std::fs::remove_dir_all(&task.dest).map_err(|e| e.to_string())?;
+    // Route every file through ops::copy_path: partial-file +
+    // rename-over (never writes through a destination symlink,
+    // a cancelled copy never leaves a torn file under the final
+    // name), special-file refusal (no fifo hang), broken-link
+    // recreation, and pause/cancel between chunks. The previous
+    // fs::copy / File::create path had none of those.
+    let mut counted: u64 = 0;
+    let mut progress = |p: &OpProgress| {
+        if p.bytes_done > counted {
+            shared
+                .bytes_done
+                .fetch_add(p.bytes_done - counted, Ordering::SeqCst);
+            counted = p.bytes_done;
         }
-    }
-    if task.size <= SMALL_FILE_THRESHOLD {
-        std::fs::copy(&task.src, &task.dest).map_err(|e| e.to_string())?;
-        shared.bytes_done.fetch_add(task.size, Ordering::SeqCst);
-    } else {
-        use std::io::{Read, Write};
-        let mut input = std::fs::File::open(&task.src).map_err(|e| e.to_string())?;
-        let mut output = std::fs::File::create(&task.dest).map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; 1024 * 1024];
-        loop {
-            if !control.wait_while_paused() {
-                return Err("operation cancelled".into());
+        shared.report(id, &task.src, false, events, false);
+        control.wait_while_paused();
+    };
+    let result = copy_path(
+        &task.src,
+        &task.dest,
+        ConflictPolicy::Overwrite,
+        &control.cancelled,
+        &mut progress,
+    );
+    match result {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err("copy was skipped".into()),
+        Err(e) => {
+            if counted > 0 {
+                shared.bytes_done.fetch_sub(counted, Ordering::SeqCst);
             }
-            let n = input.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            output.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-            shared.bytes_done.fetch_add(n as u64, Ordering::SeqCst);
-            shared.report(id, &task.src, false, events, false);
-        }
-        output.flush().map_err(|e| e.to_string())?;
-        if let Ok(meta) = std::fs::metadata(&task.src) {
-            let _ = std::fs::set_permissions(&task.dest, meta.permissions());
+            return Err(e.to_string());
         }
     }
     if verify {
-        let a = hash_file(&task.src).map_err(|e| e.to_string())?;
-        let b = hash_file(&task.dest).map_err(|e| e.to_string())?;
-        if a != b {
-            return Err(format!(
-                "verification failed: hash mismatch (copy kept at {})",
-                task.dest.display()
-            ));
+        // Broken links verify by target; plain files by hash.
+        if std::fs::metadata(&task.src).is_err() {
+            let want = std::fs::read_link(&task.src).map_err(|e| e.to_string())?;
+            let got = std::fs::read_link(&task.dest).map_err(|e| e.to_string())?;
+            if want != got {
+                return Err("verification failed: link target mismatch".into());
+            }
+        } else {
+            let a = hash_file(&task.src).map_err(|e| e.to_string())?;
+            let b = hash_file(&task.dest).map_err(|e| e.to_string())?;
+            if a != b {
+                return Err(format!(
+                    "verification failed: hash mismatch (copy kept at {})",
+                    task.dest.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -1456,5 +1571,73 @@ mod tests {
         std::fs::remove_file(dir.path().join("dst/dangling")).unwrap();
         std::os::unix::fs::symlink("other/target", dir.path().join("dst/dangling")).unwrap();
         assert!(verify_tree(&dir.path().join("src"), &dir.path().join("dst")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief_lane1_parallel_copy_does_not_write_through_dest_symlink() {
+        let dir = TempDir::new("lane1-parlink");
+        dir.write("src/a.txt", b"new");
+        let outside = dir.write("outside.txt", b"old");
+        dir.mkdir("dest/src");
+        std::os::unix::fs::symlink(&outside, dir.path().join("dest/src/a.txt")).unwrap();
+        let (mut queue, rx) = OpQueue::spawn();
+        let (id, _c) = queue.submit(OpJob::new(
+            JobKind::Copy,
+            vec![dir.path().join("src")],
+            dir.path().join("dest"),
+        ));
+        // Answer any conflict prompt with Replace.
+        let outcome = loop {
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                OpEvent::Conflict { reply, .. } => {
+                    let _ = reply.send(ConflictAnswer::all(ConflictChoice::Replace));
+                }
+                OpEvent::Finished { outcome, .. } => break outcome,
+                _ => {}
+            }
+        };
+        let _ = id;
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"old",
+            "symlink target must not be truncated: {:?}",
+            outcome.errors
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("dest/src/a.txt")).unwrap(),
+            b"new"
+        );
+    }
+    #[test]
+    fn chief_lane1_parallel_copy_into_own_subfolder_refused() {
+        let dir = TempDir::new("lane1-parself");
+        dir.write("src/a.txt", b"a");
+        let src = dir.path().join("src");
+        let (mut queue, rx) = OpQueue::spawn();
+        let (_id, _c) = queue.submit(OpJob::new(JobKind::Copy, vec![src.clone()], src.clone()));
+        let outcome = drain_until_finished(&rx, _id);
+        assert_eq!(outcome.done, 0, "{:?}", outcome.errors);
+        assert!(!src.join("src").exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn chief_lane1_parallel_broken_link_recreated() {
+        let dir = TempDir::new("lane1-parbroken");
+        dir.mkdir("src");
+        std::os::unix::fs::symlink("gone/target", dir.path().join("src/dangling")).unwrap();
+        let dest = dir.mkdir("dest");
+        let (mut queue, rx) = OpQueue::spawn();
+        let (id, _c) = queue.submit(OpJob::new(
+            JobKind::Copy,
+            vec![dir.path().join("src")],
+            dest.clone(),
+        ));
+        let outcome = drain_until_finished(&rx, id);
+        assert_eq!(outcome.done, 1, "{:?}", outcome.errors);
+        assert_eq!(
+            std::fs::read_link(dest.join("src/dangling")).unwrap(),
+            PathBuf::from("gone/target")
+        );
     }
 }

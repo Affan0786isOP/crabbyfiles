@@ -3693,6 +3693,47 @@ fn chord_from_event(key: Key, modifiers: Modifiers) -> Option<BindChord> {
     ))
 }
 
+/// `O_NONBLOCK` for the config open, per OS: the value is
+/// NOT portable across unix. Linux/Android (asm-generic)
+/// use `0o4000`; Darwin and the BSDs use `0x0004` — on
+/// macOS `0o4000` is `O_EXLOCK`, so passing the Linux value
+/// there would take an exclusive lock instead of opening
+/// non-blocking and the FIFO-swap protection would not
+/// exist. Linux alpha/mips/parisc/sparc also override the
+/// generic value, so they (and any other unix whose value
+/// is not pinned here) get `None`: a plain open behind the
+/// metadata gate, never a guessed flag that could mean
+/// something else.
+fn o_nonblock_flag() -> Option<i32> {
+    if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "alpha",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "parisc",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    )) {
+        Some(0o4000)
+    } else if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )) {
+        Some(0x0004)
+    } else {
+        None
+    }
+}
+
 /// Bounded config-file read for keybindings/scheme: regular
 /// files only (a FIFO would block), 256 KiB cap, lossy
 /// UTF-8 (the parsers report bad lines; invalid bytes must
@@ -3706,10 +3747,25 @@ fn read_config_text(path: &std::path::Path) -> Option<String> {
     // re-check plus the capped `take` below keep the
     // regular-file/size bounds even if the path is swapped
     // or the file grows between the gate and the read.
-    if !std::fs::metadata(path).ok()?.is_file() {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > 256 * 1024 {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
+    // Open non-blocking where the platform allows: the
+    // metadata gate alone has a TOCTOU hole — swap the path
+    // for a FIFO between gate and open and a blocking open
+    // hangs startup until a writer appears. O_NONBLOCK
+    // makes that open return at once, and the post-open
+    // is_file re-check then refuses it. (Reading a regular
+    // file is unaffected by the flag.)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if let Some(flag) = o_nonblock_flag() {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(flag);
+    }
+    let file = options.open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -3755,13 +3811,18 @@ fn take_mouse_report(
 /// env var (`off` disables, a path wins), else the named
 /// file beside the session file when it exists.
 fn config_path(env_key: &str, session_path: &Option<PathBuf>, file_name: &str) -> Option<PathBuf> {
-    match std::env::var(env_key).as_deref() {
-        Ok("off") => None,
-        Ok(path) => Some(PathBuf::from(path)),
-        Err(_) => session_path
-            .as_ref()
-            .and_then(|p| p.parent().map(|dir| dir.join(file_name)))
-            .filter(|p| p.exists()),
+    use crabby_terminal::proof2::{config_env, ConfigEnv};
+    match std::env::var_os(env_key) {
+        // A non-UTF-8 value is a path, not "off" and not unset.
+        Some(value) if value.to_str().is_none() => Some(PathBuf::from(value)),
+        value => match config_env(value.as_deref().and_then(|v| v.to_str())) {
+            ConfigEnv::Disabled => None,
+            ConfigEnv::Path(path) => Some(PathBuf::from(path)),
+            ConfigEnv::Unset => session_path
+                .as_ref()
+                .and_then(|p| p.parent().map(|dir| dir.join(file_name)))
+                .filter(|p| p.exists()),
+        },
     }
 }
 
@@ -3785,6 +3846,12 @@ fn report_mouse(
     modifiers: Modifiers,
     target: Option<PaneId>,
 ) -> Option<PaneId> {
+    // Hostile geometry (NaN/inf pointer or window size from
+    // a broken platform event) reports nothing rather than
+    // a clamped click in a corner cell.
+    if !pt.x.is_finite() || !pt.y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return None;
+    }
     let area = body_area(w, h);
     if target.is_none() && !area.contains(pt) {
         return None;
@@ -3814,7 +3881,7 @@ fn report_mouse(
             button,
             kind,
             col: pos.col as u32 + 1,
-            row: (pos.line - tab.top_line()) as u32 + 1,
+            row: pos.line.saturating_sub(tab.top_line()) as u32 + 1,
             pixel: Some((
                 (pt.x - rect.x()).max(0.0) as u32 + 1,
                 (pt.y - rect.y()).max(0.0) as u32 + 1,
@@ -6395,5 +6462,96 @@ mod tests {
         assert!(!app.apply_render_state("scrollback"));
         assert!(!app.find_open);
         assert!(app.notice.is_none());
+    }
+    #[test]
+    fn o_nonblock_flag_matches_target_os() {
+        // Pin the per-OS value: a regression to one unix-wide
+        // constant (the Linux 0o4000 on macOS, where it is
+        // O_EXLOCK) must fail here on the affected target.
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "alpha",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "parisc",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ))]
+        assert_eq!(o_nonblock_flag(), Some(0o4000));
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        assert_eq!(o_nonblock_flag(), Some(0x0004));
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        assert_eq!(o_nonblock_flag(), None);
+    }
+
+    #[test]
+    fn read_config_text_refuses_non_regular_and_oversized() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-terminal-proof2-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // Directory, missing file, oversized file: refused.
+        assert_eq!(read_config_text(&dir), None);
+        assert_eq!(read_config_text(&dir.join("missing.conf")), None);
+        let big = dir.join("big.conf");
+        std::fs::write(&big, vec![b'x'; 256 * 1024 + 1]).unwrap();
+        assert_eq!(read_config_text(&big), None);
+        // A regular file at the cap reads back.
+        let ok = dir.join("ok.conf");
+        std::fs::write(&ok, "find = Ctrl+Shift+F\n").unwrap();
+        assert_eq!(
+            read_config_text(&ok).as_deref(),
+            Some("find = Ctrl+Shift+F\n")
+        );
+        #[cfg(unix)]
+        {
+            // FIFO and symlink-to-FIFO: refused without
+            // blocking (this test completing is the proof).
+            let fifo = dir.join("fifo.conf");
+            let _ = std::fs::remove_file(&fifo);
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|st| st.success())
+                .unwrap_or(false);
+            if made {
+                assert_eq!(read_config_text(&fifo), None);
+                let link = dir.join("link.conf");
+                let _ = std::fs::remove_file(&link);
+                if std::os::unix::fs::symlink(&fifo, &link).is_ok() {
+                    assert_eq!(read_config_text(&link), None);
+                }
+            }
+            // Symlink to a regular file is fine.
+            let link = dir.join("ok-link.conf");
+            let _ = std::fs::remove_file(&link);
+            if std::os::unix::fs::symlink(&ok, &link).is_ok() {
+                assert!(read_config_text(&link).is_some());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

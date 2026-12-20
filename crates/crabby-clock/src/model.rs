@@ -1867,6 +1867,13 @@ impl FocusSession {
         self.short_break_minutes = short.clamp(1, 120);
         self.long_break_minutes = long.clamp(1, 180);
         self.cycles_before_long = cycles.clamp(1, 12);
+        // Shrinking the set below the completed count must
+        // not leave completed_in_set >= cycles_before_long:
+        // persistence refuses that state, so every save
+        // would fail (proof round 3).
+        if self.completed_in_set >= self.cycles_before_long {
+            self.completed_in_set = self.cycles_before_long - 1;
+        }
         match self.state {
             TimerState::Running => {}
             TimerState::Paused => {

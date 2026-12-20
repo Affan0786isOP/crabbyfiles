@@ -142,12 +142,12 @@ impl PhotoQuery {
         }
         let haystack = format!("{} {} {}", photo.name, photo.folder(), photo.tags.join(" "))
             .to_ascii_lowercase();
-        // Token cap: each token scans the haystack per photo, so
-        // an unbounded query is a complexity knob (GUI search box
-        // included). Extra tokens past 16 are ignored.
+        // Every token filters: silently ignoring tokens past
+        // a cap returned a superset as if the full query
+        // matched. Work is bounded by the query text the
+        // caller supplied; agent search caps it upstream.
         self.text
             .split_whitespace()
-            .take(16)
             .all(|token| haystack.contains(&token.to_ascii_lowercase()))
     }
 }
@@ -303,18 +303,44 @@ impl PhotoLibrary {
                 p.favorite as u8,
                 p.rating.min(5)
             ));
+            // Public-field tags may exceed sidecar caps;
+            // emitting them verbatim produced a sidecar the
+            // checked loader rejects whole. Emit only the
+            // loadable prefix set (trimmed, deduped, capped).
+            let mut seen_tags: std::collections::HashSet<String> = Default::default();
+            let mut written_tags = 0;
             for tag in &p.tags {
+                let tag = tag.trim();
+                if tag.is_empty()
+                    || tag.chars().count() > 128
+                    || written_tags >= MAX_PHOTO_TAGS
+                    || !seen_tags.insert(tag.to_ascii_lowercase())
+                {
+                    continue;
+                }
                 out.push('\t');
                 out.push_str(&esc(tag));
+                written_tags += 1;
             }
             out.push('\n');
         }
-        for album in &self.user_albums {
-            out.push_str(&format!("album\t{}", esc(&album.name)));
-            for id in &album.photo_ids {
-                if let Some(p) = self.get(*id) {
-                    out.push('\t');
-                    out.push_str(&esc(&p.path.display().to_string()));
+        let mut seen_albums: std::collections::HashSet<String> = Default::default();
+        for album in self.user_albums.iter().take(MAX_LIBRARY_ALBUMS) {
+            let name = album.name.trim();
+            if name.is_empty()
+                || name.chars().count() > 128
+                || !seen_albums.insert(name.to_ascii_lowercase())
+            {
+                continue;
+            }
+            out.push_str(&format!("album\t{}", esc(name)));
+            let mut seen_members: std::collections::HashSet<u64> = Default::default();
+            for id in album.photo_ids.iter().take(MAX_ALBUM_MEMBERS) {
+                if seen_members.insert(*id) {
+                    if let Some(p) = self.get(*id) {
+                        out.push('\t');
+                        out.push_str(&esc(&p.path.display().to_string()));
+                    }
                 }
             }
             out.push('\n');
@@ -349,6 +375,59 @@ impl PhotoLibrary {
     /// photo records matched a known path.
     pub fn apply_sidecar_checked(&mut self, text: &str) -> Result<usize, String> {
         let records = parse_sidecar(text)?;
+        // Preflight album/member caps against the live
+        // library: create_album/member insertion used to
+        // silently drop past-cap curation and return Ok,
+        // so the next save clobbered it. All-or-nothing.
+        {
+            let mut album_names: std::collections::HashSet<String> = self
+                .user_albums
+                .iter()
+                .map(|a| a.name.to_ascii_lowercase())
+                .collect();
+            let mut new_albums = 0usize;
+            for record in &records {
+                if let SidecarRecord::Album { name, members } = record {
+                    if album_names.insert(name.to_ascii_lowercase()) {
+                        new_albums += 1;
+                    }
+                    let existing = self
+                        .user_albums
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(name))
+                        .map(|a| a.photo_ids.len())
+                        .unwrap_or(0);
+                    // Members that resolve to known photos and
+                    // are not already in the album.
+                    let known: std::collections::HashSet<&PathBuf> =
+                        self.photos.iter().map(|p| &p.path).collect();
+                    let album_ids: std::collections::HashSet<u64> = self
+                        .user_albums
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(name))
+                        .map(|a| a.photo_ids.iter().copied().collect())
+                        .unwrap_or_default();
+                    let additions = members
+                        .iter()
+                        .filter(|m| known.contains(m))
+                        .filter(|m| {
+                            self.photos
+                                .iter()
+                                .find(|p| &p.path == *m)
+                                .is_some_and(|p| !album_ids.contains(&p.id))
+                        })
+                        .count();
+                    if existing + additions > MAX_ALBUM_MEMBERS {
+                        return Err(
+                            "library sidecar: album would exceed member cap; not applied".into(),
+                        );
+                    }
+                }
+            }
+            if self.user_albums.len() + new_albums > MAX_LIBRARY_ALBUMS {
+                return Err("library sidecar: albums would exceed album cap; not applied".into());
+            }
+        }
         let by_path: std::collections::HashMap<PathBuf, usize> = self
             .photos
             .iter()
@@ -603,7 +682,10 @@ impl PhotoLibrary {
     pub fn totals(&self) -> (usize, u64, usize) {
         (
             self.photos.len(),
-            self.photos.iter().map(|p| p.size_bytes).sum(),
+            self.photos
+                .iter()
+                .map(|p| p.size_bytes)
+                .fold(0u64, u64::saturating_add),
             self.photos.iter().filter(|p| p.favorite).count(),
         )
     }
@@ -627,6 +709,11 @@ enum SidecarRecord {
 /// Allocation is bounded by the caller's bounded read (4 MiB)
 /// plus the caps enforced here.
 fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
+    // Byte cap in the parser itself, not only in callers'
+    // bounded reads (public validate/apply take raw text).
+    if text.len() as u64 > crate::safeio::MAX_LIBRARY_SIDECAR_BYTES {
+        return Err("library sidecar: exceeds size cap".into());
+    }
     fn unesc(s: &str) -> Result<String, String> {
         let mut out = String::with_capacity(s.len());
         let mut chars = s.chars();
@@ -660,11 +747,13 @@ fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
         if line.is_empty() {
             return Err("library sidecar: empty record".into());
         }
-        // Field count is bounded by the record checks below;
-        // splitting first is O(line) within the bounded read.
-        // (The old take(256) silently truncated albums with
-        // more than 254 members, then the next save clobbered
-        // the full membership.)
+        // Field-count cap BEFORE materializing fields: one
+        // line of millions of tabs amplified a 4 MiB sidecar
+        // into ~150 MB of field vectors before rejection.
+        // The widest valid record is an album at member cap.
+        if line.matches('\t').count() > 1 + MAX_ALBUM_MEMBERS {
+            return Err("library sidecar: too many fields".into());
+        }
         let raw_fields: Vec<&str> = line.split('\t').collect();
         if raw_fields.iter().any(|f| f.len() > MAX_SIDECAR_FIELD_BYTES) {
             return Err("library sidecar: field too long".into());
@@ -770,7 +859,8 @@ pub fn month_name(month: u32) -> &'static str {
         9 => "September",
         10 => "October",
         11 => "November",
-        _ => "December",
+        12 => "December",
+        _ => "Unknown",
     }
 }
 

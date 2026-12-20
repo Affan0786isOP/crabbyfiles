@@ -892,7 +892,13 @@ impl TabSession {
             };
             return;
         }
-        let notification = if let Some(rest) = payload.strip_prefix("99;") {
+        // Shared OSC grammar: `099;…` is the multipart
+        // notification the classifiers say it is and must
+        // reach the assembler, not the single-shot parser.
+        let notification = if let Some(rest) = crate::proof2::split_osc_command(payload)
+            .filter(|(command, _)| *command == 99)
+            .map(|(_, rest)| rest)
+        {
             self.notification_assembler.feed_osc99(rest)
         } else {
             parse_notification(payload)
@@ -1612,8 +1618,20 @@ fn scan_osc(
 }
 
 fn dispatch_osc(payload: &[u8], line: usize, now_ms: u64, shell: &mut ShellIntegration) {
-    const PREFIXES: &[&[u8]] = &[b"133;", b"7;", b"633;", b"9;9;", b"1337;"];
-    if !PREFIXES.iter().any(|p| payload.starts_with(p)) {
+    // One OSC grammar (proof rounds 2-4): the gate must
+    // accept every spelling the acting parser does.
+    // Exact byte prefixes here silently dropped
+    // leading-zero marks/cwd (`OSC 0133;A`, `07;file://…`,
+    // `09;09;…`) that every classifier recognised.
+    let Some((command, rest)) = crate::proof3::split_osc_bytes(payload) else {
+        return;
+    };
+    let wanted = match command {
+        133 | 633 | 7 | 1337 => true,
+        9 => crate::proof3::rest_is_subcommand(rest, 9),
+        _ => false,
+    };
+    if !wanted {
         return;
     }
     if let Ok(text) = std::str::from_utf8(payload) {

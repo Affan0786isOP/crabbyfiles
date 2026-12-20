@@ -5657,6 +5657,12 @@ pub struct QueuedMessage {
     pub next_attempt_unix: i64,
     pub state: QueueState,
     pub last_error: Option<String>,
+    /// Leap-24: JMAP Email id of the imported draft for
+    /// this queued message, recorded after `Email/import`
+    /// so a retry after a crash/failure reuses the same
+    /// server draft instead of importing a duplicate.
+    /// `None` for SMTP entries and never-imported mail.
+    pub jmap_email_id: Option<String>,
 }
 
 impl QueuedMessage {
@@ -5679,6 +5685,7 @@ impl QueuedMessage {
             next_attempt_unix: now_unix,
             state: QueueState::Queued,
             last_error: None,
+            jmap_email_id: None,
         })
     }
 
@@ -5873,6 +5880,41 @@ pub struct SyncReport {
     /// Leap-15: quota refresh failure (secret-scrubbed),
     /// non-fatal: mail sync already succeeded.
     pub quota_error: Option<String>,
+    /// Leap-24 (JMAP): local flag/move edits pushed via
+    /// `Email/set` this cycle.
+    pub jmap_edits_pushed: usize,
+    /// Leap-24 (JMAP): permanent deletions pushed via
+    /// `Email/set` destroy this cycle.
+    pub jmap_destroys_pushed: usize,
+    /// Leap-24 (JMAP): edits the server already satisfied
+    /// (another client made the same change, or the email
+    /// was already gone for a destroy).
+    pub jmap_edits_already_applied: usize,
+    /// Leap-24 (JMAP): edits kept queued because the server
+    /// state conflicted (stateMismatch / moved elsewhere);
+    /// detail in `jmap_edit_errors`.
+    pub jmap_edit_conflicts: usize,
+    /// Leap-24 (JMAP): edits still queued after this cycle.
+    pub jmap_edits_pending: usize,
+    /// Leap-24 (JMAP): per-edit push failures/conflicts
+    /// (secret-scrubbed); those edits stay queued.
+    pub jmap_edit_errors: Vec<String>,
+    /// Leap-24 (JMAP): local folders pruned because the
+    /// server mailbox no longer exists.
+    pub folders_pruned: usize,
+    /// Leap-24 (JMAP): initial-sync paging stopped early
+    /// (cancelled or per-mailbox cap) with older mail not
+    /// yet fetched; the Email state was not advanced, so
+    /// the next sync continues the initial sync instead of
+    /// claiming completeness.
+    pub initial_sync_incomplete: bool,
+    /// Leap-24 (JMAP): a queued VacationResponse update was
+    /// accepted by the server this cycle.
+    pub vacation_pushed: bool,
+    /// Leap-24 (JMAP): VacationResponse fetch/push failure
+    /// (secret-scrubbed), non-fatal; a queued update stays
+    /// queued.
+    pub vacation_error: Option<String>,
 }
 
 /// Log in over an already-connected IMAP client, mirror the
@@ -7426,6 +7468,11 @@ pub fn attachment_refetch_blocker(
             att.size_label(),
             MAX_REFETCH_ATTACHMENT_BYTES / (1024 * 1024)
         ));
+    }
+    // JMAP-synced attachments carry their blob id as a label
+    // (Leap-23); the fetch path downloads that blob.
+    if msg.labels.iter().any(|l| l.starts_with("jmap-blob:")) {
+        return None;
     }
     if remote_attachment_ref(store, msg).is_none() {
         return Some(format!(
@@ -11978,6 +12025,13 @@ mod tests {
             authentication: None,
             autocrypt: None,
             autocrypt_gossip: Vec::new(),
+            arc_headers: Vec::new(),
+            report_body: None,
+            tnef_summary: None,
+            smime_summary: None,
+            list_post: None,
+            list_help: None,
+            list_subscribe: None,
         })
     }
 
@@ -13143,6 +13197,7 @@ mod tests {
             next_attempt_unix: 0,
             state: QueueState::Queued,
             last_error: None,
+            jmap_email_id: None,
         }];
         let report = drain_queue(&mut queue, "acc", 100, |_| {
             panic!("corrupt entry must never reach the sender")

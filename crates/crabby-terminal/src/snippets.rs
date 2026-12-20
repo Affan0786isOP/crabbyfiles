@@ -101,11 +101,15 @@ impl Snippet {
                 return Err(format!("tag '{tag}' has unsupported characters"));
             }
             if !clean.contains(&tag) {
+                // Cap charged as tags arrive (proof round
+                // 4): checking after the loop made a file
+                // with ~500k distinct tags quadratic in
+                // `contains` before rejection.
+                if clean.len() >= 16 {
+                    return Err("at most 16 tags per snippet".to_string());
+                }
                 clean.push(tag);
             }
-        }
-        if clean.len() > 16 {
-            return Err("at most 16 tags per snippet".to_string());
         }
         self.tags = clean;
         Ok(self)

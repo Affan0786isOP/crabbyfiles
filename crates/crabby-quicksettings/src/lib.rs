@@ -88,19 +88,37 @@ pub(crate) fn parse_offset_hhmm(s: &str) -> Option<i32> {
     }
     let h = i32::from(b[1] - b'0') * 10 + i32::from(b[2] - b'0');
     let m = i32::from(b[3] - b'0') * 10 + i32::from(b[4] - b'0');
-    if h > 14 || m > 59 || (h == 14 && m > 0) {
+    if h > 14 || m > 59 || (h == 14 && m > 0) || (b[0] == b'-' && h == 0 && m == 0) {
         return None;
     }
     let sign = if b[0] == b'-' { -1 } else { 1 };
     Some(sign * (h * 60 + m))
 }
 
+/// Canonical env offset seconds: optional '-', no sign-plus,
+/// leading zeros or surrounding space, whole minutes only
+/// (3599 must not silently truncate to 59 minutes).
+pub(crate) fn parse_offset_secs(s: &str) -> Option<i32> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || digits.len() > 5
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    let secs: i64 = s.parse().ok()?;
+    if !(-14 * 3600..=14 * 3600).contains(&secs) || secs % 60 != 0 {
+        return None;
+    }
+    Some((secs / 60) as i32)
+}
+
 pub fn discover_offset_min() -> i32 {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
-        if let Ok(secs) = v.trim().parse::<i64>() {
-            if (-14 * 3600..=14 * 3600).contains(&secs) {
-                return (secs / 60) as i32;
-            }
+        if let Some(min) = parse_offset_secs(&v) {
+            return min;
         }
     }
     #[cfg(unix)]
@@ -129,5 +147,24 @@ mod tests {
         assert_eq!(parse_offset_hhmm("+9999"), None);
         assert_eq!(parse_offset_hhmm("ééx"), None);
         assert_eq!(parse_offset_hhmm("0500"), None);
+    }
+    #[test]
+    fn proof62_offset_negative_zero_and_env_secs_canonical() {
+        assert_eq!(parse_offset_hhmm("-0000"), None);
+        assert_eq!(parse_offset_hhmm("+0000"), Some(0));
+        assert_eq!(super::parse_offset_secs("3600"), Some(60));
+        assert_eq!(super::parse_offset_secs("-18000"), Some(-300));
+        for bad in [
+            "+3600",
+            "03600",
+            "3599",
+            "-3599",
+            " 3600",
+            "3600 ",
+            "99999999999999999999",
+            "50401",
+        ] {
+            assert_eq!(super::parse_offset_secs(bad), None, "{bad}");
+        }
     }
 }
