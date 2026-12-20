@@ -349,7 +349,7 @@ pub fn is_sane_term(value: &str) -> bool {
 pub fn sanitize_terminal_text(value: &str) -> String {
     let mut out: String = value
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(128)
         .collect();
     out = out.trim().to_string();

@@ -219,7 +219,7 @@ impl Notification {
 
 fn clean_name(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(MAX_NAME_CHARS)
         .collect()
 }
