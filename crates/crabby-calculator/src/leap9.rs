@@ -1330,8 +1330,12 @@ pub fn spectral_peak(x: &[f64], sample_rate: f64) -> Option<(f64, f64)> {
             best = k;
         }
     }
+    // Divide before multiplying: best * sample_rate
+    // overflowed for a huge sample rate although the peak
+    // frequency (at most Nyquist) is representable, and
+    // inf was returned as success.
     Some((
-        best as f64 * sample_rate / x.len() as f64,
+        ok(best as f64 / x.len() as f64 * sample_rate)?,
         ok(spectrum[best] / gain)?,
     ))
 }

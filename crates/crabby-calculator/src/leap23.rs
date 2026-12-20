@@ -3804,13 +3804,38 @@ fn interp23_check_scattered(
 /// the node range is refused (`None`), never extrapolated or clamped.
 #[derive(Clone, Debug, PartialEq)]
 struct Hermite23 {
+    /// Nodes divided by `x_scale` (a power of two, 1.0 for
+    /// ordinary magnitudes); slopes are dy/dx in scaled
+    /// coordinates.
     xs: Vec<f64>,
     ys: Vec<f64>,
     slopes: Vec<f64>,
+    /// Power-of-two node scaling, as in the natural cubic
+    /// spline: a span like [-1e308, 1e308] has h = inf in
+    /// raw coordinates, which made delta = 0 and returned
+    /// the left value at the midpoint instead of the true
+    /// interpolant. Exact scaling, engaged only past 2^500.
+    x_scale: f64,
+}
+
+/// Power-of-two scale bringing the largest |x| into
+/// [1, 2), or 1.0 when the nodes are already ordinary.
+fn node23_x_scale(xs: &[f64]) -> f64 {
+    let max_abs = xs.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if max_abs <= 2f64.powi(500) {
+        return 1.0;
+    }
+    let exp_field = (max_abs.to_bits() >> 52) & 0x7ff;
+    f64::from_bits(exp_field << 52)
 }
 impl Hermite23 {
     fn segment(&self, x: f64) -> Option<usize> {
-        if !fin(x) || x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
+        // `x` is in original coordinates; nodes are scaled.
+        if !fin(x) {
+            return None;
+        }
+        let x = x / self.x_scale;
+        if x < self.xs[0] || x > self.xs[self.xs.len() - 1] {
             return None;
         }
         match self
@@ -3823,6 +3848,7 @@ impl Hermite23 {
     }
     fn eval(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
+        let x = x / self.x_scale;
         let h = self.xs[i + 1] - self.xs[i];
         let t = (x - self.xs[i]) / h;
         let (t2, t3) = (t * t, t * t * t);
@@ -3833,17 +3859,22 @@ impl Hermite23 {
     }
     fn derivative(&self, x: f64) -> Option<f64> {
         let i = self.segment(x)?;
+        let x = x / self.x_scale;
         let h = self.xs[i + 1] - self.xs[i];
         let t = (x - self.xs[i]) / h;
-        ok(((6.0 * t * t - 6.0 * t) * self.ys[i]
+        // Derivative in scaled coordinates, divided by the
+        // scale to return to original coordinates.
+        ok((((6.0 * t * t - 6.0 * t) * self.ys[i]
             + (3.0 * t * t - 4.0 * t + 1.0) * h * self.slopes[i]
             + (-6.0 * t * t + 6.0 * t) * self.ys[i + 1]
             + (3.0 * t * t - 2.0 * t) * h * self.slopes[i + 1])
             / h)
+            / self.x_scale)
     }
     /// Antiderivative from `xs[0]` to `x` (exact for the cubic pieces).
     fn integral_to(&self, x: f64) -> Option<f64> {
         let seg = self.segment(x)?;
+        let x = x / self.x_scale;
         let mut total = 0.0;
         for i in 0..=seg {
             let h = self.xs[i + 1] - self.xs[i];
@@ -3855,7 +3886,8 @@ impl Hermite23 {
                     + (-0.5 * t4 + t3) * self.ys[i + 1]
                     + (0.25 * t4 - t3 / 3.0) * h * self.slopes[i + 1]);
         }
-        ok(total)
+        // Antiderivative is in scaled coordinates.
+        ok(total * self.x_scale)
     }
 }
 /// PCHIP: monotone piecewise cubic Hermite interpolation with
@@ -3868,6 +3900,9 @@ impl Pchip {
     pub fn new(xs: &[f64], ys: &[f64]) -> Option<Self> {
         interp23_check_nodes(xs, ys, 2)?;
         let n = xs.len();
+        let x_scale = node23_x_scale(xs);
+        let xs: Vec<f64> = xs.iter().map(|x| x / x_scale).collect();
+        let xs = &xs[..];
         let h: Vec<f64> = (0..n - 1).map(|i| xs[i + 1] - xs[i]).collect();
         let delta: Vec<f64> = (0..n - 1).map(|i| (ys[i + 1] - ys[i]) / h[i]).collect();
         if delta.iter().any(|v| !fin(*v)) {
@@ -3898,6 +3933,7 @@ impl Pchip {
             xs: xs.to_vec(),
             ys: ys.to_vec(),
             slopes,
+            x_scale,
         }))
     }
     /// One-sided endpoint slope with the Fritsch-Carlson limiter.

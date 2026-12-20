@@ -1891,7 +1891,10 @@ pub fn harmonic_fraction(n: u32) -> Option<(u128, u128)> {
 // ---------- String metrics ----------
 
 fn metric_chars(s: &str) -> Option<Vec<char>> {
-    let chars: Vec<char> = s.chars().collect();
+    // Collect at most cap + 1 chars: collecting the whole
+    // input first made a hostile megabyte string allocate
+    // 4 bytes per char just to be refused.
+    let chars: Vec<char> = s.chars().take(MAX_METRIC_CHARS + 1).collect();
     (chars.len() <= MAX_METRIC_CHARS).then_some(chars)
 }
 
