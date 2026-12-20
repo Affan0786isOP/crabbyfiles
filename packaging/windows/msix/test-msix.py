@@ -78,6 +78,10 @@ def read_bytes_bounded(path):
         os.close(fd)
 
 
+def read_text_bounded(path):
+    return read_bytes_bounded(path).decode("utf-8")
+
+
 def q(ns, tag):
     return f"{{{ns}}}{tag}"
 
@@ -564,7 +568,7 @@ def main():
 
     def read_text(path):
         try:
-            return read_bytes_bounded(path).decode("utf-8")
+            return read_text_bounded(path)
         except (OSError, UnicodeDecodeError) as exc:
             check(False, f"{path.name} unreadable: {exc}")
             return ""
