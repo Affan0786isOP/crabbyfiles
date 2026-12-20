@@ -664,7 +664,18 @@ pub fn business_overlap(
     start_hour: u32,
     end_hour: u32,
 ) -> Option<(i64, i64)> {
-    if cities.is_empty() || start_hour >= end_hour || end_hour > 24 || !in_range(day_unix) {
+    if cities.is_empty()
+        || cities.len() > 64
+        || start_hour >= end_hour
+        || end_hour > 24
+        || !in_range(day_unix)
+        // Real zone offsets are quarter-hour multiples; a
+        // forged +00:07 would make the 15-minute sampling
+        // grid report a window running past local close.
+        || cities
+            .iter()
+            .any(|c| !valid_std_offset(rule_for_city(c), c.offset_min) || c.offset_min % 15 != 0)
+    {
         return None;
     }
     let day_start = day_unix.div_euclid(86_400) * 86_400;

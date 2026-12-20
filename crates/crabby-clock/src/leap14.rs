@@ -1891,29 +1891,43 @@ pub fn next_moon_quarter(unix: i64, quarter: MoonQuarter14) -> Option<i64> {
     if to_go < 0.01 {
         to_go += 360.0;
     }
-    // Mean rate ~12.19 deg/day; bracket generously.
+    // Mean rate ~12.19 deg/day. Step in <=4-day increments
+    // accumulating *unwrapped* elongation travel: a single
+    // normalized difference wraps past 360 when the quarter
+    // is almost a full cycle away (just after a new moon,
+    // the next new moon read as unreachable).
     let approx_days = to_go / 12.19;
-    let mut lo = unix as f64;
-    let mut hi = unix as f64 + (approx_days + 2.0) * 86_400.0;
-    let travelled = |at: f64| -> Option<f64> {
-        let s = moon_state14(at as i64)?;
-        Some(norm360(s.elongation_deg - start.elongation_deg))
-    };
-    if travelled(hi)? < to_go {
-        hi += 3.0 * 86_400.0;
-        if travelled(hi)? < to_go {
+    let horizon = unix as f64 + (approx_days + 5.0) * 86_400.0;
+    let mut seg_start = unix as f64;
+    let mut seg_elongation = start.elongation_deg;
+    let mut travelled_before = 0.0f64;
+    loop {
+        let seg_end = (seg_start + 4.0 * 86_400.0).min(horizon);
+        let end_state = moon_state14(seg_end as i64)?;
+        let seg_travel = norm360(end_state.elongation_deg - seg_elongation);
+        if travelled_before + seg_travel >= to_go {
+            // Bisect inside this segment, where travel from
+            // the segment start cannot wrap.
+            let need = to_go - travelled_before;
+            let (mut lo, mut hi) = (seg_start, seg_end);
+            for _ in 0..48 {
+                let mid = (lo + hi) / 2.0;
+                let s = moon_state14(mid as i64)?;
+                if norm360(s.elongation_deg - seg_elongation) < need {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Some(((lo + hi) / 2.0).round() as i64);
+        }
+        travelled_before += seg_travel;
+        seg_start = seg_end;
+        seg_elongation = end_state.elongation_deg;
+        if seg_start >= horizon {
             return None;
         }
     }
-    for _ in 0..48 {
-        let mid = (lo + hi) / 2.0;
-        if travelled(mid)? < to_go {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Some(((lo + hi) / 2.0).round() as i64)
 }
 
 /// All four quarters in `(from_unix, from_unix + days]`,
@@ -2436,6 +2450,11 @@ pub enum DayCount {
 /// Year fraction between two dates under a convention.
 /// Negative when `to < from` (computed by symmetry).
 pub fn day_count_fraction(from: CivilDate, to: CivilDate, convention: DayCount) -> Option<f64> {
+    // A forged date must not launder through the epoch
+    // day-count fallback into a huge plausible fraction.
+    if !from.is_valid() || !to.is_valid() {
+        return None;
+    }
     if to < from {
         return day_count_fraction(to, from, convention).map(|f| -f);
     }
@@ -2547,6 +2566,24 @@ pub fn cron_next_in_zone(
     cron_next_in_zone_budgeted(expr, tz, after_unix, policy, &mut budget)
 }
 
+/// The other instant with the same wall minute as
+/// `candidate` under the zone's other offset, if the zone
+/// has a DST rule with a different offset.
+fn other_occurrence(tz: &PosixTz, candidate: i64, offset: i32) -> Option<i64> {
+    let dst = tz.dst.as_ref()?;
+    let other_offset = if offset == dst.offset_secs {
+        tz.std_offset_secs
+    } else if offset == tz.std_offset_secs {
+        dst.offset_secs
+    } else {
+        return None;
+    };
+    if other_offset == offset {
+        return None;
+    }
+    candidate.checked_add(i64::from(offset - other_offset))
+}
+
 /// [`cron_next_in_zone`] drawing minute-steps from a shared
 /// `budget`, so a multi-fire call cannot multiply the
 /// per-fire search bound by the fire count. Exhausting the
@@ -2578,7 +2615,7 @@ fn cron_next_in_zone_budgeted(
             return None;
         }
         *budget -= 1;
-        let (civil, offset, is_dst) = wall(candidate)?;
+        let (civil, offset, _is_dst) = wall(candidate)?;
         let wall_minute = candidate + i64::from(offset);
         // Detect a forward jump of the wall clock (gap):
         // wall time advanced by more than the 60 s step.
@@ -2611,14 +2648,18 @@ fn cron_next_in_zone_budgeted(
                 CronDstPolicy::WallClock | CronDstPolicy::ShiftForwardFirst => {
                     // ShiftForwardFirst must not double-fire
                     // in a fold: if this wall minute already
-                    // occurred an hour ago (the other offset),
-                    // skip the second occurrence.
-                    if policy == CronDstPolicy::ShiftForwardFirst && !is_dst {
-                        if let Some(dst) = &tz.dst {
-                            let earlier = candidate - i64::from(dst.offset_secs - offset);
-                            if earlier > after_unix {
-                                if let Some((ec, _, ed)) = wall(earlier) {
-                                    if ed && expr.matches(&ec) {
+                    // occurred at the other offset, skip this
+                    // second occurrence. Chronology, not the
+                    // DST label, decides which is second
+                    // (negative-DST zones fold the other way).
+                    if policy == CronDstPolicy::ShiftForwardFirst {
+                        if let Some(other) = other_occurrence(tz, candidate, offset) {
+                            // Even when the search starts
+                            // after the first occurrence, the
+                            // second is not this policy's fire.
+                            if other < candidate {
+                                if let Some((oc, _, _)) = wall(other) {
+                                    if expr.matches(&oc) {
                                         candidate += 60;
                                         continue;
                                     }
@@ -2629,20 +2670,18 @@ fn cron_next_in_zone_budgeted(
                     return Some(candidate);
                 }
                 CronDstPolicy::SkipGapFirst | CronDstPolicy::SkipGapSecond => {
-                    // In a fold, decide by whether the same
-                    // wall minute occurs at the other offset.
-                    if let Some(dst) = &tz.dst {
-                        let delta = i64::from(dst.offset_secs - tz.std_offset_secs);
-                        if delta != 0 {
-                            let other = if is_dst {
-                                candidate + delta
-                            } else {
-                                candidate - delta
-                            };
-                            if let Some((oc, _, od)) = wall(other) {
-                                if od != is_dst && expr.matches(&oc) {
-                                    let want_dst = policy == CronDstPolicy::SkipGapFirst;
-                                    if is_dst != want_dst {
+                    // In a fold, "first"/"second" are the
+                    // chronological occurrences of the wall
+                    // minute, whichever offset is labelled
+                    // DST (Ireland-style negative DST inverts
+                    // the usual assumption).
+                    if let Some(other) = other_occurrence(tz, candidate, offset) {
+                        if other != candidate {
+                            if let Some((oc, _, _)) = wall(other) {
+                                if expr.matches(&oc) {
+                                    let is_first = other > candidate;
+                                    let want_first = policy == CronDstPolicy::SkipGapFirst;
+                                    if is_first != want_first {
                                         candidate += 60;
                                         continue;
                                     }
