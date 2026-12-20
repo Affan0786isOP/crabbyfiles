@@ -50,6 +50,15 @@ fn cap_title(title: &str) -> String {
     title.chars().take(MAX_TITLE_CHARS).collect()
 }
 
+/// `(capped, was_cut)`: import caps must signal truncation
+/// on the parsed model instead of presenting a shortened
+/// title/name as the whole text.
+fn cap_title_capped(title: &str) -> (String, bool) {
+    let mut chars = title.chars();
+    let capped: String = chars.by_ref().take(MAX_TITLE_CHARS).collect();
+    (capped, chars.next().is_some())
+}
+
 /// Duration hints past a week are forged metadata, not a
 /// track length; drop them instead of displaying them.
 pub const MAX_DURATION_HINT_SECS: f64 = 7.0 * 24.0 * 3600.0;
@@ -289,7 +298,11 @@ pub fn parse_m3u(text: &str) -> ParsedPlaylist {
         if let Some(rest) = line.strip_prefix('#') {
             if let Some(ext) = rest.strip_prefix("EXTINF:") {
                 let (dur, title) = match ext.split_once(',') {
-                    Some((d, t)) => (d.trim(), Some(cap_title(t.trim()))),
+                    Some((d, t)) => {
+                        let (title, cut) = cap_title_capped(t.trim());
+                        out.truncated |= cut;
+                        (d.trim(), Some(title))
+                    }
                     None => (ext.trim(), None),
                 };
                 // EXTINF may carry attributes: `123 tvg-id="x",Title`.
@@ -301,8 +314,15 @@ pub fn parse_m3u(text: &str) -> ParsedPlaylist {
                 pending = Some((secs, title.filter(|t| !t.is_empty())));
             } else if let Some(name) = rest.strip_prefix("PLAYLIST:") {
                 let name = name.trim();
-                if !name.is_empty() && name.chars().count() <= 256 {
-                    out.name = Some(name.to_string());
+                if !name.is_empty() {
+                    // Keep the capped name but signal the cut;
+                    // dropping an overlong name silently (or
+                    // keeping it whole past the export cap)
+                    // both misstate the playlist.
+                    let mut chars = name.chars();
+                    let capped: String = chars.by_ref().take(256).collect();
+                    out.truncated |= chars.next().is_some();
+                    out.name = Some(capped);
                 }
             }
             continue;
@@ -402,7 +422,9 @@ pub fn parse_pls(text: &str) -> ParsedPlaylist {
             }
             "title" => {
                 if !value.is_empty() {
-                    entry.title = Some(cap_title(value));
+                    let (title, cut) = cap_title_capped(value);
+                    out.truncated |= cut;
+                    entry.title = Some(title);
                 }
             }
             "length" => {
@@ -486,7 +508,12 @@ impl ImportReport {
 pub fn resolve_import(parsed: &ParsedPlaylist, base_dir: &Path, library: &Library) -> ImportReport {
     let mut by_path: std::collections::HashMap<PathBuf, u64> = Default::default();
     for track in library.tracks() {
-        by_path.insert(normalize_path(&track.path), track.id);
+        // First track wins, matching Library::get and the
+        // export index; last-wins resolved a duplicate path
+        // to a different track than every other lookup.
+        by_path
+            .entry(normalize_path(&track.path))
+            .or_insert(track.id);
     }
     let mut report = ImportReport {
         truncated: parsed.truncated,
@@ -687,7 +714,7 @@ pub fn export_m3u(
         // Import only keeps names up to 256 chars.
         let name = sanitize_line(&playlist.name);
         let capped: String = name.chars().take(256).collect();
-        if capped.chars().count() != name.chars().count() {
+        if capped != playlist.name {
             report.altered_titles += 1;
         }
         text.push_str(&format!("#PLAYLIST:{capped}\n"));
@@ -705,7 +732,15 @@ pub fn export_m3u(
         // A path is one playlist line: a newline in a hostile
         // filename must not forge extra entries on re-import,
         // and a leading '#' would re-import as a comment.
-        let mut line = sanitize_line(&path.display().to_string());
+        // Rewriting the newline to a space would export a
+        // different path while counting it written, so an
+        // unrepresentable path is skipped and counted.
+        let raw_path = path.display().to_string();
+        if raw_path.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+            report.skipped_overlong += 1;
+            continue;
+        }
+        let mut line = sanitize_line(&raw_path);
         if line.starts_with('#') {
             line = format!("./{line}");
         }
@@ -714,9 +749,12 @@ pub fn export_m3u(
             continue;
         }
         let secs = export_duration_secs(track.duration_secs).unwrap_or(-1);
-        let raw_title = sanitize_line(&display_title(&track.artist, &track.title));
+        let display = display_title(&track.artist, &track.title);
+        let raw_title = sanitize_line(&display);
         let title = cap_title(&raw_title);
-        let title_altered = title.chars().count() != raw_title.chars().count();
+        // Sanitizing control chars alters the title too,
+        // not only shortening it past the cap.
+        let title_altered = title != display;
         let chunk = format!("#EXTINF:{secs},{title}\n{line}\n");
         if report.fits(text.len(), chunk.len(), 0) {
             if title_altered {
@@ -749,15 +787,21 @@ pub fn export_pls(
             Some(base) => relative_path(&track.path, base),
             None => track.path.clone(),
         };
-        let line = sanitize_line(&path.display().to_string());
+        let raw_path = path.display().to_string();
+        if raw_path.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+            report.skipped_overlong += 1;
+            continue;
+        }
+        let line = sanitize_line(&raw_path);
         if line.is_empty() || line.chars().count() > MAX_ENTRY_CHARS {
             report.skipped_overlong += 1;
             continue;
         }
         let secs = export_duration_secs(track.duration_secs).unwrap_or(-1);
-        let raw_title = sanitize_line(&display_title(&track.artist, &track.title));
+        let display = display_title(&track.artist, &track.title);
+        let raw_title = sanitize_line(&display);
         let title = cap_title(&raw_title);
-        let title_altered = title.chars().count() != raw_title.chars().count();
+        let title_altered = title != display;
         let n = report.written + 1;
         let chunk = format!("File{n}={line}\nTitle{n}={title}\nLength{n}={secs}\n");
         // Reserve room for the [playlist] header + footer.
@@ -976,7 +1020,11 @@ pub fn parse_xspf(text: &str) -> ParsedPlaylist {
     }
     parsed.name = xml_tag_text(&text[..head_end], "title")
         .filter(|t| !t.trim().is_empty())
-        .map(|t| cap_title(t.trim()));
+        .map(|t| {
+            let (name, cut) = cap_title_capped(t.trim());
+            parsed.truncated |= cut;
+            name
+        });
     let mut scan = 0usize;
     'tracks: while let Some((open_tag, name)) = xml_next_tag(&lower, scan) {
         scan = open_tag.close + 1;
@@ -1037,9 +1085,15 @@ pub fn parse_xspf(text: &str) -> ParsedPlaylist {
         };
         let title = match (xml_tag_text(block, "creator"), xml_tag_text(block, "title")) {
             (Some(a), Some(t)) if !a.trim().is_empty() && !t.trim().is_empty() => {
-                Some(cap_title(&format!("{} - {}", a.trim(), t.trim())))
+                let (title, cut) = cap_title_capped(&format!("{} - {}", a.trim(), t.trim()));
+                parsed.truncated |= cut;
+                Some(title)
             }
-            (_, Some(t)) if !t.trim().is_empty() => Some(cap_title(t.trim())),
+            (_, Some(t)) if !t.trim().is_empty() => {
+                let (title, cut) = cap_title_capped(t.trim());
+                parsed.truncated |= cut;
+                Some(title)
+            }
             _ => None,
         };
         let duration_secs = xml_tag_text(block, "duration")
@@ -1111,9 +1165,14 @@ pub fn export_xspf(
             report.skipped_overlong += 1;
             continue;
         }
-        // Re-import combines creator + title under one cap.
+        // Re-import combines creator + title under one cap;
+        // xml_escape also drops control chars, which is an
+        // alteration too, not only shortening.
         let combined = display_title(&track.artist, &track.title);
-        let title_altered = combined.chars().count() > MAX_TITLE_CHARS;
+        let title_altered = combined.chars().count() > MAX_TITLE_CHARS
+            || combined
+                .chars()
+                .any(|c| (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r'));
         let mut chunk = String::from("    <track>\n");
         chunk.push_str(&format!(
             "      <location>{}</location>\n",
@@ -1448,5 +1507,62 @@ mod proof13_tests {
         assert_eq!(out.truncated_entries, 5);
         assert!(out.text.len() <= MAX_PLAYLIST_BYTES);
         assert_eq!(parse_m3u(&out.text).entries.len(), MAX_PLAYLIST_ENTRIES);
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    use crate::track::Track;
+    #[test]
+    fn proof21_import_title_and_name_caps_are_signalled() {
+        let long_title = "T".repeat(MAX_TITLE_CHARS + 88);
+        let parsed = parse_m3u(&format!("#EXTM3U\n#EXTINF:10,{long_title}\na.mp3\n"));
+        assert!(parsed.truncated, "EXTINF title cap silent: {parsed:?}");
+        let long_name = "N".repeat(300);
+        let parsed = parse_m3u(&format!("#EXTM3U\n#PLAYLIST:{long_name}\na.mp3\n"));
+        assert!(parsed.truncated, "PLAYLIST name cap silent: {parsed:?}");
+        assert!(parsed.name.is_some());
+        let parsed = parse_pls(&format!(
+            "[playlist]\nFile1=a.mp3\nTitle1={long_title}\nNumberOfEntries=1\n"
+        ));
+        assert!(parsed.truncated, "PLS title cap silent: {parsed:?}");
+        let parsed = parse_xspf(&format!(
+            "<playlist><title>{long_title}</title><trackList><track><location>a.mp3</location><title>{long_title}</title></track></trackList></playlist>"
+        ));
+        assert!(parsed.truncated, "XSPF title cap silent: {parsed:?}");
+    }
+    #[test]
+    fn proof21_export_newline_path_skipped_counted_title_alter_counted() {
+        let mut lib = Library::new();
+        let t = Track::from_path(0, PathBuf::from("/music/a\nb.mp3"), 1).unwrap();
+        let id = lib.insert(t);
+        let mut playlist = Playlist::new("Mix");
+        playlist.track_ids = vec![id];
+        // Rewriting the newline to a space exports a DIFFERENT
+        // path while counting it written.
+        let m3u = export_m3u(&playlist, &lib, None);
+        assert_eq!((m3u.written, m3u.skipped_overlong), (0, 1), "{}", m3u.text);
+        let pls = export_pls(&playlist, &lib, None);
+        assert_eq!((pls.written, pls.skipped_overlong), (0, 1), "{}", pls.text);
+        // Title control chars replaced on export are an alteration.
+        let mut lib = Library::new();
+        let mut t = Track::from_path(0, PathBuf::from("/music/a.mp3"), 1).unwrap();
+        t.artist = "A\nB".into();
+        t.title = "T".into();
+        let id = lib.insert(t);
+        playlist.track_ids = vec![id];
+        let m3u = export_m3u(&playlist, &lib, None);
+        assert_eq!(m3u.written, 1);
+        assert!(m3u.altered_titles >= 1, "title sanitize silent: {m3u:?}");
+    }
+    #[test]
+    fn proof21_resolve_duplicate_path_first_wins_like_library_get() {
+        let mut lib = Library::new();
+        let first = lib.insert(Track::from_path(0, PathBuf::from("/music/a.mp3"), 1).unwrap());
+        let _second = lib.insert(Track::from_path(0, PathBuf::from("/music/a.mp3"), 1).unwrap());
+        let parsed = parse_m3u("#EXTM3U\na.mp3\n");
+        let report = resolve_import(&parsed, Path::new("/music"), &lib);
+        assert_eq!(report.track_ids, vec![first]);
     }
 }

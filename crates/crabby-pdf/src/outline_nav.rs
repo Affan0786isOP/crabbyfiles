@@ -211,7 +211,7 @@ pub fn visible_rows<'a>(
                 if n > 0 {
                     key.push('\u{1f}');
                 }
-                key.push_str(title);
+                push_escaped_title(&mut key, title);
                 if collapsed.contains(&key) {
                     return false;
                 }
@@ -221,8 +221,28 @@ pub fn visible_rows<'a>(
         .collect()
 }
 
+/// Escape the separator (and the escape char) inside a
+/// title so a title containing `\u{1f}` cannot forge the
+/// collapse key of a deeper ancestor path.
+fn push_escaped_title(key: &mut String, title: &str) {
+    for c in title.chars() {
+        match c {
+            '\\' => key.push_str("\\\\"),
+            '\u{1f}' => key.push_str("\\u{1f}"),
+            _ => key.push(c),
+        }
+    }
+}
+
 pub fn collapse_key(row: &OutlineRow) -> String {
-    row.path.join("\u{1f}")
+    let mut key = String::new();
+    for (n, title) in row.path.iter().enumerate() {
+        if n > 0 {
+            key.push('\u{1f}');
+        }
+        push_escaped_title(&mut key, title);
+    }
+    key
 }
 
 /// Search hits grouped by page for the results panel, pages in
@@ -562,5 +582,37 @@ mod proof17_tests {
         );
         let (_, matched, _) = highlight_segments("xİy", "i\u{307}", false);
         assert_eq!(matched, "İ");
+    }
+}
+
+#[cfg(test)]
+mod proof21_tests {
+    use super::*;
+    fn row(path: &[&str]) -> OutlineRow {
+        OutlineRow {
+            title: path.last().unwrap().to_string(),
+            page: Some(0),
+            depth: path.len() - 1,
+            path: path.iter().map(|s| s.to_string()).collect(),
+            has_children: false,
+            end_page: None,
+        }
+    }
+    #[test]
+    fn proof21_collapse_key_separator_in_title_cannot_forge_ancestor() {
+        // A title containing the \u{1f} join separator forged
+        // the collapse key of a two-level ancestor path, so
+        // collapsing A>B also hid an unrelated section.
+        let parent = row(&["A", "B"]);
+        let child = row(&["A", "B", "C"]);
+        let forged = row(&["A\u{1f}B", "X"]);
+        let rows = vec![parent.clone(), child, forged];
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(collapse_key(&parent));
+        let visible: Vec<&str> = visible_rows(&rows, &collapsed)
+            .iter()
+            .map(|r| r.title.as_str())
+            .collect();
+        assert_eq!(visible, vec!["B", "X"]);
     }
 }
