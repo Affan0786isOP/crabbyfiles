@@ -303,6 +303,47 @@ def _(fx):
 def _(fx):
     edit(fx / APP / "Discovery.kt", 'fingerprint = attr("fp")', 'fingerprint = attr("xx")')
 
+@mut("A7 kotlin header frame cap widened", "android/check-android.py", android_fixture)
+def _(fx):
+    edit(fx / APP / "Protocol.kt", "FRAME_HEADER -> 32 * 1024 * 1024 + 16",
+         "FRAME_HEADER -> 64 * 1024 * 1024")
+
+@mut("A8 kotlin identity id-binding dropped", "android/check-android.py", android_fixture)
+def _(fx):
+    edit(fx / APP / "Protocol.kt",
+         "require(id.contentEquals(Protocol.sha256(publicKey).copyOfRange(0, 16))) {\n                \"bad device identity\"\n            }",
+         "require(true) { \"bad device identity\" }")
+
+@mut("A9 kotlin header trailing bytes accepted", "android/check-android.py", android_fixture)
+def _(fx):
+    edit(fx / APP / "Protocol.kt",
+         'require(pos == data.size) { "header trailing bytes" }',
+         'require(pos <= data.size) { "header trailing bytes" }')
+
+@mut("A10 kotlin ct1_ token length loosened", "android/check-android.py", android_fixture)
+def _(fx):
+    edit(fx / APP / "Protocol.kt", "hex.length == 32", "hex.length >= 1")
+
+@mut("A11 kotlin chunk cap dropped", "android/check-android.py", android_fixture)
+def _(fx):
+    edit(fx / APP / "Protocol.kt",
+         "payload.size in 12..12 + Protocol.CHUNK_SIZE", "payload.size >= 12")
+
+@mut("A12 transfer output truncates planted file", "android/check-android.py", android_fixture)
+def _(fx):
+    edit(fx / APP / "Transfer.kt", "StandardOpenOption.CREATE_NEW",
+         "StandardOpenOption.TRUNCATE_EXISTING")
+
+@mut("A13 transfer basename stripping returns", "android/check-android.py", android_fixture)
+def _(fx):
+    edit(fx / APP / "Transfer.kt", "require(Protocol.isSafeFileName(name))",
+         "val stripped = name.substringAfterLast('/')\n        require(Protocol.isSafeFileName(stripped))")
+
+@mut("A14 discovery fingerprint shape dropped", "android/check-android.py", android_fixture)
+def _(fx):
+    edit(fx / APP / "Discovery.kt", "Protocol.validFingerprint(fingerprint)",
+         "fingerprint.isNotEmpty()")
+
 @mut("E1 example command export loses #[no_mangle]", "examples/check-examples.py", examples_fixture)
 def _(fx):
     edit(fx / "examples/hello-plugin/src/lib.rs",
