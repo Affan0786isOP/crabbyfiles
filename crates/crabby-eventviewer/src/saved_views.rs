@@ -29,25 +29,46 @@ impl SavedView {
         filter: Filter,
         sort: EventSort,
     ) -> Result<Self, String> {
-        let name = name.trim().to_string();
+        // ASCII padding only, extended format set, and no silent
+        // repair: an over-long field, unknown level bits, or an
+        // inverted time window is refused, never truncated/masked
+        // into a different view than the one requested.
+        let name = name.trim_matches(|c| c == ' ' || c == '\t');
         if name.is_empty() || name.chars().count() > MAX_NAME {
             return Err(format!("view name must be 1..={MAX_NAME} characters"));
         }
-        if name.chars().any(|c| {
-            c.is_control()
-                || c == '['
-                || c == ']'
-                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{00ad}' | '\u{180e}' | '\u{061c}' | '\u{feff}')
-        }) {
+        let bad_text = |v: &str| {
+            v.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fffc}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+            })
+        };
+        if bad_text(name) || name.contains(['[', ']']) {
             return Err("view name contains illegal characters".into());
         }
-        let cap = |v: &str| v.chars().take(MAX_FIELD).collect::<String>();
+        let check_field = |v: &str| -> Result<String, String> {
+            if v.chars().count() > MAX_FIELD || bad_text(v) {
+                return Err(format!(
+                    "view field must be at most {MAX_FIELD} clean characters"
+                ));
+            }
+            Ok(v.to_string())
+        };
+        if filter.levels.0 & !0b1_1111 != 0 {
+            return Err("view levels contain unknown level bits".into());
+        }
+        if let (Some(from), Some(to)) = (filter.from_key, filter.to_key) {
+            if from > to {
+                return Err("view time window is inverted (from after to)".into());
+            }
+        }
         let mut filter = filter;
-        filter.query = cap(&filter.query);
-        filter.provider = filter.provider.as_deref().map(cap);
+        filter.query = check_field(&filter.query)?;
+        filter.provider = filter.provider.as_deref().map(check_field).transpose()?;
+        filter.source = filter.source.as_deref().map(check_field).transpose()?;
         Ok(SavedView {
-            name,
-            source: source.as_deref().map(cap),
+            name: name.to_string(),
+            source: source.as_deref().map(check_field).transpose()?,
             filter,
             sort,
         })
@@ -209,7 +230,7 @@ pub fn parse_views(text: &str) -> (Vec<SavedView>, usize) {
                 None => *bad = true,
             },
             "levels" => match canonical_i64(val) {
-                Some(n) if (0..=255).contains(&n) => filter.levels = LevelSet((n as u8) & 0b1_1111),
+                Some(n) if (0..=31).contains(&n) => filter.levels = LevelSet(n as u8),
                 _ => *bad = true,
             },
             "query" => match unesc(val) {
@@ -383,11 +404,11 @@ mod tests {
 
     #[test]
     fn tolerant_parse_skips_bad_and_dupes() {
-        let text = "[view]\nname=\n[view]\nname=Ok\nlevels=99\nbogus=x\n[view]\nname=ok\n";
+        let text = "[view]\nname=\n[view]\nname=Ok\nlevels=31\nbogus=x\n[view]\nname=ok\n[view]\nname=Masked\nlevels=99\n";
         let (views, skipped) = parse_views(text);
         assert_eq!(views.len(), 1);
-        assert_eq!(views[0].filter.levels.0, 0b1_1111 & 99);
-        assert_eq!(skipped, 2);
+        assert_eq!(views[0].filter.levels.0, 0b1_1111);
+        assert_eq!(skipped, 3);
     }
 
     #[test]
@@ -405,14 +426,14 @@ mod tests {
     }
 
     #[test]
-    fn oversized_views_file_refused_and_fields_capped() {
+    fn oversized_views_file_refused_and_fields_refused() {
         let dir = std::env::temp_dir().join(format!("crabby-ev-views-big-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("views.txt");
         std::fs::write(&path, "x".repeat((MAX_VIEWS_BYTES + 1) as usize)).unwrap();
         assert!(load_views(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
-        let v = SavedView::new(
+        assert!(SavedView::new(
             "Ok",
             Some("s".repeat(5000)),
             Filter {
@@ -421,9 +442,7 @@ mod tests {
             },
             EventSort::Newest,
         )
-        .unwrap();
-        assert_eq!(v.source.unwrap().chars().count(), MAX_FIELD);
-        assert_eq!(v.filter.query.chars().count(), MAX_FIELD);
+        .is_err());
         assert!(SavedView::new(
             "bad\u{202e}name",
             None,

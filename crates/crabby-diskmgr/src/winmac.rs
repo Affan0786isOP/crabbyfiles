@@ -116,7 +116,9 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
 /// Parse a diskutil size token pair like `500.3 GB` / `524.3 MB` /
 /// `1024 B`. diskutil uses decimal (SI) units.
 pub fn parse_diskutil_size(number: &str, unit: &str) -> Option<u64> {
-    let number = number.trim().strip_prefix('*').unwrap_or(number.trim());
+    // ASCII padding only: NBSP/format padding is not diskutil.
+    let number = number.trim_matches(|c| c == ' ' || c == '\t');
+    let number = number.strip_prefix('*').unwrap_or(number);
     // diskutil prints plain decimal (no sign/exponent/NaN/inf);
     // anything else is a different writer, not a size.
     let (int, frac) = match number.split_once('.') {
@@ -133,7 +135,7 @@ pub fn parse_diskutil_size(number: &str, unit: &str) -> Option<u64> {
         return None;
     }
     let value: f64 = number.parse().ok()?;
-    let mult: f64 = match unit.trim() {
+    let mult: f64 = match unit.trim_matches(|c| c == ' ' || c == '\t') {
         "B" => 1.0,
         "KB" => 1e3,
         "MB" => 1e6,
@@ -143,7 +145,10 @@ pub fn parse_diskutil_size(number: &str, unit: &str) -> Option<u64> {
         _ => return None,
     };
     let bytes = (value * mult).round();
-    if !bytes.is_finite() || bytes < 0.0 || bytes > u64::MAX as f64 {
+    // u64::MAX as f64 is 2^64, so a >= check is required: the
+    // saturating cast would otherwise mint u64::MAX for a size
+    // that does not fit.
+    if !bytes.is_finite() || bytes < 0.0 || bytes >= 18_446_744_073_709_551_616.0 {
         return None;
     }
     Some(bytes as u64)

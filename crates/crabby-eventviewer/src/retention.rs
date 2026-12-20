@@ -237,7 +237,19 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
 /// for those fields; `sort_key` is unknown for imported rows (0)
 /// because the CSV carries display time only.
 pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
+    // Bounded import: an unbounded file/row/field is refused
+    // whole, never partially imported into a clean-looking set.
+    if text.len() > 32 * 1024 * 1024 {
+        return Err("CSV import exceeds 32 MiB".into());
+    }
     let rows = parse_csv_rows(text)?;
+    if rows.len() > 100_001
+        || rows
+            .iter()
+            .any(|r| r.iter().any(|f| f.chars().count() > 65_536))
+    {
+        return Err("CSV import exceeds row/field bounds".into());
+    }
     let mut rows = rows.into_iter();
     let header = rows.next().ok_or("CSV export is empty")?;
     if header != ["time", "level", "source", "provider", "pid", "message"] {
@@ -350,6 +362,9 @@ fn json_pid_field(obj: &str) -> Option<(Option<u32>, &str)> {
 /// Import events exported with [`crate::ExportFormat::Json`]
 /// (one object per line inside a JSON array, as emitted).
 pub fn import_events_json(text: &str) -> Result<Vec<Event>, String> {
+    if text.len() > 32 * 1024 * 1024 {
+        return Err("JSON import exceeds 32 MiB".into());
+    }
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -381,6 +396,13 @@ pub fn import_events_json(text: &str) -> Result<Vec<Event>, String> {
             json_string_field(cur, "message").ok_or_else(|| bad("missing 'message'"))?;
         if rest != "}" {
             return Err(bad("trailing data after message"));
+        }
+        if [&time, &source, &provider, &message]
+            .iter()
+            .any(|f| f.chars().count() > 65_536)
+            || out.len() >= 100_000
+        {
+            return Err(bad("import exceeds row/field bounds"));
         }
         let level =
             exact_level(&level_s).ok_or_else(|| bad(&format!("unknown level '{level_s}'")))?;
