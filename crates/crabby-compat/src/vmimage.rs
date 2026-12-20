@@ -2632,7 +2632,29 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
                     warnings.push("raw format is unverified: raw has no header to check".into());
                 }
             }
-            ImageFormat::Unknown => {}
+            ImageFormat::Unknown => {
+                // No verified header and no declared format is
+                // not silence: foreign magic or a non-sector
+                // size is a forged/corrupt disk under a neutral
+                // name, and plain sectors are unverified raw at
+                // best. Callers keying readiness off warnings
+                // must see one either way.
+                if let Some(magic) = foreign_magic(&head) {
+                    warnings.push(format!(
+                        "extension declares no format but the header does not parse                          as a plain sector image: it carries {magic} magic — format drift"
+                    ));
+                } else if file_len % 512 != 0 || file_len > MAX_IMAGE_BYTES {
+                    warnings.push(
+                        "extension declares no format and the header does not parse                          as a usable raw disk: size is not a whole number of                          512-byte sectors within the size cap"
+                            .into(),
+                    );
+                } else {
+                    warnings.push(
+                        "format is unverified: no verified header and the extension                          declares no known format; at best this is raw, which has                          no header to check"
+                            .into(),
+                    );
+                }
+            }
         }
         (ext_format, false)
     };
@@ -2709,9 +2731,22 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
 /// backing paths against each image's directory. Returns the
 /// chain (starting image first) or the first problem found:
 /// missing file, unparseable header, cycle, or excessive depth.
+/// Chain warnings (a raw backing element is unverified by
+/// construction) are dropped by this form; callers reporting
+/// readiness should use [`validate_backing_chain_detailed`] so
+/// the raw element is signalled, not silently trusted.
 pub fn validate_backing_chain(path: &Path) -> Result<Vec<PathBuf>, String> {
+    validate_backing_chain_detailed(path).map(|(chain, _warnings)| chain)
+}
+
+/// [`validate_backing_chain`] plus the warnings a readiness
+/// verdict must carry: every raw backing element is named as
+/// unverified (raw has no header to check, so the chain proof
+/// for that element is only "plain sectors, no foreign magic").
+pub fn validate_backing_chain_detailed(path: &Path) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     const MAX_DEPTH: usize = 16;
     let mut chain: Vec<PathBuf> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut current = path.to_path_buf();
     // Format the previous image's header declares for this one.
     let mut expected: Option<String> = None;
@@ -2783,8 +2818,17 @@ pub fn validate_backing_chain(path: &Path) -> Result<Vec<PathBuf>, String> {
             // reader cannot verify) breaks the chain however
             // well the file parses as something else.
             let matches = match backing_format_kind(fmt) {
+                // Raw proof is negative: no verified header, no
+                // foreign magic / non-sector size (the
+                // does-not-parse warnings, which now cover
+                // unknown extensions too), a whole number of
+                // sectors within the size cap, and a name that
+                // claims raw or nothing.
                 Some(ImageFormat::Raw) => {
                     !inspection.format_verified
+                        && matches!(inspection.format, ImageFormat::Raw | ImageFormat::Unknown)
+                        && inspection.size_on_disk_bytes % 512 == 0
+                        && inspection.size_on_disk_bytes <= MAX_IMAGE_BYTES
                         && !inspection
                             .warnings
                             .iter()
@@ -2800,8 +2844,33 @@ pub fn validate_backing_chain(path: &Path) -> Result<Vec<PathBuf>, String> {
                     current.display()
                 ));
             }
+            if backing_format_kind(fmt) == Some(ImageFormat::Raw) {
+                warnings.push(format!(
+                    "backing image {} is raw and unverified: raw has no header \
+                     to check, so its contents are trusted as a plain sector image",
+                    current.display()
+                ));
+            }
         }
         chain.push(canonical);
+        // A backing file with no backing-format extension
+        // forces QEMU to probe the backing format — the
+        // fallback modern QEMU refuses/warns on for security,
+        // and exactly how a crafted base gets opened as the
+        // wrong driver. Warned at inspect time; refused here,
+        // where the verdict is "chain validated". Images this
+        // crate creates always carry the extension (-F).
+        if let Some(h) = &inspection.qcow2 {
+            if h.backing_file.is_some() && h.backing_format.is_none() {
+                return Err(format!(
+                    "image {} has a backing file but no backing format \
+                     extension; refusing to probe the backing format — \
+                     set it explicitly (rebase or recreate the overlay \
+                     with -F <format>)",
+                    current.display()
+                ));
+            }
+        }
         expected = inspection
             .qcow2
             .as_ref()
@@ -2818,7 +2887,7 @@ pub fn validate_backing_chain(path: &Path) -> Result<Vec<PathBuf>, String> {
                         .unwrap_or(backing)
                 };
             }
-            None => return Ok(chain),
+            None => return Ok((chain, warnings)),
         }
     }
 }
@@ -4672,6 +4741,11 @@ mod tests {
             b[8..16].copy_from_slice(&512u64.to_be_bytes());
             b[16..20].copy_from_slice(&(backing.len() as u32).to_be_bytes());
             b[512..512 + backing.len()].copy_from_slice(backing.as_bytes());
+            // Backing-format extension, as qemu-img create -F
+            // writes it; without it the chain refuses to probe.
+            b[104..108].copy_from_slice(&0xe279_2acau32.to_be_bytes());
+            b[108..112].copy_from_slice(&5u32.to_be_bytes());
+            b[112..117].copy_from_slice(b"qcow2");
         }
         b
     }
@@ -8584,5 +8658,129 @@ mod proof13_tests {
         assert_eq!(listing_date_unix("2026-02-30 00:00:00"), None);
         assert_eq!(listing_date_unix("2023-02-29 00:00:00"), None);
         assert!(listing_date_unix("2024-02-29 00:00:00").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+    const C: u64 = 65536;
+    fn p32(b: &mut [u8], o: usize, v: u32) {
+        b[o..o + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    fn p64(b: &mut [u8], o: usize, v: u64) {
+        b[o..o + 8].copy_from_slice(&v.to_be_bytes());
+    }
+    fn p16(b: &mut [u8], o: usize, v: u16) {
+        b[o..o + 2].copy_from_slice(&v.to_be_bytes());
+    }
+    fn img(backing: Option<(&str, Option<&str>)>) -> Vec<u8> {
+        let total = 10u64;
+        let mut b = vec![0u8; (total * C) as usize];
+        b[0..4].copy_from_slice(b"QFI\xfb");
+        p32(&mut b, 4, 3);
+        p32(&mut b, 20, 16);
+        p64(&mut b, 24, 1 << 28);
+        p32(&mut b, 36, 1);
+        p64(&mut b, 40, 3 * C);
+        p64(&mut b, 48, C);
+        p32(&mut b, 56, 1);
+        p32(&mut b, 96, 4);
+        p32(&mut b, 100, 104);
+        p64(&mut b, C as usize, 2 * C);
+        for i in 0..total as usize {
+            p16(&mut b, 2 * C as usize + i * 2, 1);
+        }
+        if let Some((name, fmt)) = backing {
+            p64(&mut b, 8, 512);
+            p32(&mut b, 16, name.len() as u32);
+            b[512..512 + name.len()].copy_from_slice(name.as_bytes());
+            if let Some(fmt) = fmt {
+                p32(&mut b, 104, 0xe279_2aca);
+                p32(&mut b, 108, fmt.len() as u32);
+                b[112..112 + fmt.len()].copy_from_slice(fmt.as_bytes());
+                let next = 112 + fmt.len().div_ceil(8) * 8;
+                p32(&mut b, next, 0);
+                p32(&mut b, next + 4, 0);
+            }
+        }
+        b
+    }
+    fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    #[test]
+    fn proof14_missing_backing_format_chain_refused() {
+        // No backing-format extension: QEMU would have to probe
+        // the backing format, the exact fallback modern QEMU
+        // refuses for security. A warning on inspect is not a
+        // chain verdict; the chain must refuse, with the remedy.
+        let dir = fixture_dir("proof14-no-fmt");
+        write(&dir, "base.qcow2", &img(None));
+        let p = write(&dir, "ov.qcow2", &img(Some(("base.qcow2", None))));
+        let err = validate_backing_chain(&p).unwrap_err();
+        assert!(err.contains("backing format"), "{err}");
+        let p = write(&dir, "ov.qcow2", &img(Some(("base.qcow2", Some("qcow2")))));
+        assert_eq!(validate_backing_chain(&p).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof14_raw_backing_foreign_magic_or_short_refused() {
+        // Declared raw backing under an unknown extension: a
+        // qcow2-magic forgery or a non-sector size must not pass
+        // as raw just because the extension declares nothing.
+        let dir = fixture_dir("proof14-raw-backing");
+        let mut magic = vec![0u8; 512];
+        magic[0..4].copy_from_slice(b"QFI\xfb");
+        write(&dir, "base.bin", &magic);
+        let p = write(&dir, "ov.qcow2", &img(Some(("base.bin", Some("raw")))));
+        assert!(
+            validate_backing_chain(&p).is_err(),
+            "qcow2 magic as raw backing"
+        );
+        write(&dir, "base.bin", &vec![0u8; 100]);
+        assert!(
+            validate_backing_chain(&p).is_err(),
+            "non-sector raw backing"
+        );
+        // Plain sector-multiple raw still chains.
+        write(&dir, "base.bin", &vec![0u8; 512]);
+        assert_eq!(validate_backing_chain(&p).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof14_unknown_extension_inspect_signals_unverified() {
+        let dir = fixture_dir("proof14-unknown-ext");
+        let plain = write(&dir, "disk.bin", &vec![0u8; 512]);
+        let got = inspect_image(&plain);
+        assert!(!got.format_verified);
+        assert!(
+            got.warnings.iter().any(|w| w.contains("unverified")),
+            "unknown extension silent: {:?}",
+            got.warnings
+        );
+        let mut magic = vec![0u8; 512];
+        magic[0..4].copy_from_slice(b"QFI\xfb");
+        let forged = write(&dir, "forged.bin", &magic);
+        let got = inspect_image(&forged);
+        assert!(
+            got.warnings.iter().any(|w| w.contains("does not parse")),
+            "foreign magic under unknown extension silent: {:?}",
+            got.warnings
+        );
+        let short = write(&dir, "short.bin", &vec![0u8; 100]);
+        let got = inspect_image(&short);
+        assert!(
+            got.warnings.iter().any(|w| w.contains("does not parse")),
+            "non-sector unknown extension silent: {:?}",
+            got.warnings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

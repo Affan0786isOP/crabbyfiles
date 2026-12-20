@@ -160,10 +160,10 @@ pub enum MemmapDecodeError {
     /// regions (possibly reserved/MMIO) and let the frame
     /// allocator hand out their frames, so this fails closed.
     TooManyRegions { count: usize },
-    /// A descriptor field is forged/corrupt: unaligned physical
-    /// start, nonzero virtual start (pre-SetVirtualAddressMap
-    /// it is always 0), zero pages, unknown attribute bits, or
-    /// an empty map.
+    /// A descriptor field is forged/corrupt: nonzero reserved
+    /// padding, unaligned physical start, nonzero virtual start
+    /// (pre-SetVirtualAddressMap it is always 0), zero pages,
+    /// unknown attribute bits, or an empty map.
     BadDescriptor,
 }
 
@@ -205,8 +205,17 @@ pub fn decode_uefi_memory_map(
     for i in 0..count {
         let d = &bytes[i * desc_size..i * desc_size + 40];
         let virt = u64::from_le_bytes(d[16..24].try_into().unwrap());
+        // Bytes 4..8 are reserved padding in
+        // EFI_MEMORY_DESCRIPTOR; nonzero is the same forged/
+        // corrupt descriptor class as the fields below.
+        let padding = u32::from_le_bytes(d[4..8].try_into().unwrap());
         let (_, phys, pages, attr) = read(i);
-        if phys % PAGE_SIZE != 0 || virt != 0 || pages == 0 || attr & !KNOWN_ATTR != 0 {
+        if padding != 0
+            || phys % PAGE_SIZE != 0
+            || virt != 0
+            || pages == 0
+            || attr & !KNOWN_ATTR != 0
+        {
             return Err(MemmapDecodeError::BadDescriptor);
         }
         match pages.checked_mul(PAGE_SIZE) {
@@ -751,5 +760,33 @@ mod proof9_tests {
         let bytes = desc(7, 0x10_0000, 0, 16, 0x8 | (1u64 << 63));
         let n = decode_uefi_memory_map(&bytes, 40, &mut out).unwrap();
         assert_eq!(out[..n][0].kind, MemoryKind::ReservedRuntime);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_descriptor_padding_must_be_zero() {
+        // EFI_MEMORY_DESCRIPTOR bytes 4..8 are reserved padding.
+        // Every other forged field is refused; a nonzero padding
+        // dword is the same class of corrupt/forged descriptor
+        // and must not decode as usable RAM.
+        let mut d = [0u8; 40];
+        d[0..4].copy_from_slice(&7u32.to_le_bytes());
+        d[4..8].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        d[8..16].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        d[24..32].copy_from_slice(&16u64.to_le_bytes());
+        let sentinel = MemoryRegion {
+            start: 0xAA,
+            len: 0xBB,
+            kind: MemoryKind::Mmio,
+        };
+        let mut out = [sentinel; 2];
+        assert_eq!(
+            decode_uefi_memory_map(&d, 40, &mut out),
+            Err(MemmapDecodeError::BadDescriptor)
+        );
+        assert_eq!(out, [sentinel; 2], "out touched on error");
     }
 }
