@@ -58,7 +58,7 @@ impl TrayCategory {
     /// Parse an SNI Category property. Unknown values from a
     /// misbehaving app are `None`, never a panic or a guess.
     pub fn from_sni_value(s: &str) -> Option<TrayCategory> {
-        match s.trim() {
+        match s {
             "ApplicationStatus" => Some(TrayCategory::ApplicationStatus),
             "Communications" => Some(TrayCategory::Communications),
             "SystemServices" => Some(TrayCategory::SystemServices),
@@ -101,7 +101,7 @@ impl TrayStatus {
         }
     }
     pub fn from_sni_value(s: &str) -> Option<TrayStatus> {
-        match s.trim() {
+        match s {
             "Passive" => Some(TrayStatus::Passive),
             "Active" => Some(TrayStatus::Active),
             "NeedsAttention" => Some(TrayStatus::NeedsAttention),
@@ -181,7 +181,7 @@ pub const MAX_ID_CHARS: usize = 256;
 /// Registry cap: hostile SNI apps cannot grow the bar without bound.
 pub const MAX_TRAY_ITEMS: usize = 256;
 
-fn is_format_spoof(c: char) -> bool {
+pub(crate) fn is_format_spoof(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
@@ -222,6 +222,8 @@ pub(crate) fn valid_tray_bus_name(name: &str) -> bool {
             (Some(a), Some(b), None)
                 if !a.is_empty()
                     && !b.is_empty()
+                    && (a.len() == 1 || !a.starts_with('0'))
+                    && (b.len() == 1 || !b.starts_with('0'))
                     && a.bytes().all(|c| c.is_ascii_digit())
                     && b.bytes().all(|c| c.is_ascii_digit())
         );
@@ -334,6 +336,12 @@ impl TrayItem {
             // SNI Id is required by the spec; fall back to the
             // service so the item stays addressable and honest.
             self.app_id = self.service.clone();
+        }
+        if self.menu_path.is_empty() {
+            // Clickable entries without a menu identity are
+            // not a menu this item advertised; label-only
+            // menu_items stay as display text.
+            self.menu_entries.clear();
         }
         self.title = sanitize_text(&self.title, MAX_TITLE_CHARS);
         if self.title.is_empty() {
@@ -581,6 +589,9 @@ impl TrayRegistry {
                 }
                 if let Some(n) = icon_name {
                     i.icon_name = sanitize_text(n, MAX_ID_CHARS);
+                    if !valid_icon_name(&i.icon_name) {
+                        i.icon_name.clear();
+                    }
                 }
                 true
             }
@@ -1091,5 +1102,62 @@ mod proof2_tests {
         assert_eq!(stored.menu_entries.len(), 1);
         assert_eq!(stored.menu_entries[0].label, "Open");
         assert_eq!(stored.menu_items, vec!["Open".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    fn base(service: &str) -> TrayItem {
+        TrayItem {
+            service: service.into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "mail".into(),
+            title: "Mail".into(),
+            category: TrayCategory::Communications,
+            status: TrayStatus::Active,
+            icon_name: "mail".into(),
+            tooltip: String::new(),
+            menu_path: String::new(),
+            menu_entries: vec![],
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+    #[test]
+    fn proof82_canonical_identity_and_display_coherence() {
+        // Unique-name parity with tray_dbus: leading zeros are a
+        // second spelling of an identity the bus never assigns.
+        let mut r = TrayRegistry::new();
+        assert!(r.try_register(base(":01.42")).is_err());
+        assert!(r.try_register(base(":1.042")).is_err());
+        // SNI enum properties are exact; padded attention is not attention.
+        assert_eq!(TrayStatus::from_sni_value(" NeedsAttention "), None);
+        assert_eq!(TrayCategory::from_sni_value(" Hardware"), None);
+        // Menu entries with no menu identity die, like a bad menu path.
+        let mut it = base(":1.42");
+        it.menu_entries = vec![TrayMenuEntry {
+            id: 1,
+            label: "Open".into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            depth: 0,
+        }];
+        it.menu_items = vec!["Open".into()];
+        r.try_register(it).unwrap();
+        let stored = r.get(":1.42", "/StatusNotifierItem").unwrap();
+        assert!(stored.menu_entries.is_empty());
+        assert_eq!(stored.menu_items, vec!["Open".to_string()]);
+        // Display updates get registration's icon validation.
+        assert!(r.update_display(
+            ":1.42",
+            "/StatusNotifierItem",
+            None,
+            None,
+            Some("../../etc/passwd")
+        ));
+        assert_eq!(r.get(":1.42", "/StatusNotifierItem").unwrap().icon_name, "");
     }
 }
