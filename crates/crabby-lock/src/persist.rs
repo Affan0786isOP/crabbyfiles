@@ -93,8 +93,19 @@ fn read_bounded(path: &Path) -> Option<String> {
         options.custom_flags(flags);
     }
     let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A world-writable prefs file can preselect the
+        // user/session (login) or weaken lock policy (lock);
+        // treat it as absent and load safe defaults.
+        if meta.mode() & 0o002 != 0 {
+            return None;
+        }
     }
     // Read cap+1 bytes so oversize is proven, not truncated
     // into a parseable prefix: anything larger than the cap
@@ -104,7 +115,7 @@ fn read_bounded(path: &Path) -> Option<String> {
     if buf.len() as u64 > MAX_PREFS_BYTES {
         return None;
     }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    String::from_utf8(buf).ok()
 }
 
 /// Every existing component of `parent` must be a plain
@@ -878,5 +889,25 @@ mod hostile_tests {
             None
         );
         assert_eq!(default_path_from(None, None, None, "linux"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof5_writable_lock_prefs_load_as_safe_defaults() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-prefs-proof5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        let mut prefs = LockPrefs::default();
+        prefs.policy.privacy = NotificationPrivacy::ShowAll;
+        prefs.policy.idle_minutes = None;
+        prefs.save_to(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let loaded = LockPrefs::load_from(&path);
+        assert_eq!(loaded.policy.privacy, NotificationPrivacy::HideBody);
+        assert_eq!(loaded.policy.idle_minutes, Some(5));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -160,6 +160,11 @@ pub enum MemmapDecodeError {
     /// regions (possibly reserved/MMIO) and let the frame
     /// allocator hand out their frames, so this fails closed.
     TooManyRegions { count: usize },
+    /// A descriptor field is forged/corrupt: unaligned physical
+    /// start, nonzero virtual start (pre-SetVirtualAddressMap
+    /// it is always 0), zero pages, unknown attribute bits, or
+    /// an empty map.
+    BadDescriptor,
 }
 
 /// Decode raw UEFI memory descriptors into `out`. All-or-nothing:
@@ -170,8 +175,11 @@ pub fn decode_uefi_memory_map(
     desc_size: usize,
     out: &mut [MemoryRegion],
 ) -> Result<usize, MemmapDecodeError> {
-    if !(40..=1024).contains(&desc_size) {
+    if !(40..=1024).contains(&desc_size) || desc_size % 8 != 0 {
         return Err(MemmapDecodeError::BadDescriptorSize);
+    }
+    if bytes.is_empty() {
+        return Err(MemmapDecodeError::BadDescriptor);
     }
     if bytes.len() % desc_size != 0 {
         return Err(MemmapDecodeError::PartialDescriptor);
@@ -189,8 +197,18 @@ pub fn decode_uefi_memory_map(
         let attr = u64::from_le_bytes(d[32..40].try_into().unwrap());
         (ty, phys, pages, attr)
     };
+    // Known EFI_MEMORY_* attribute bits: cacheability (0..=4),
+    // protection (12..=19), ISA range (44..=59), runtime (63).
+    // Anything else is a forged/future attribute we must not
+    // silently treat as plain usable RAM.
+    const KNOWN_ATTR: u64 = 0x1F | (0xFF << 12) | (0xFFFF << 44) | (1u64 << 63);
     for i in 0..count {
-        let (_, phys, pages, _) = read(i);
+        let d = &bytes[i * desc_size..i * desc_size + 40];
+        let virt = u64::from_le_bytes(d[16..24].try_into().unwrap());
+        let (_, phys, pages, attr) = read(i);
+        if phys % PAGE_SIZE != 0 || virt != 0 || pages == 0 || attr & !KNOWN_ATTR != 0 {
+            return Err(MemmapDecodeError::BadDescriptor);
+        }
         match pages.checked_mul(PAGE_SIZE) {
             Some(len) if phys.checked_add(len).is_some() => {}
             _ => return Err(MemmapDecodeError::Overflow { start: phys }),
@@ -669,5 +687,69 @@ mod hostile_round4_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+    fn desc(ty: u32, phys: u64, virt: u64, pages: u64, attr: u64) -> [u8; 40] {
+        let mut d = [0u8; 40];
+        d[0..4].copy_from_slice(&ty.to_le_bytes());
+        d[8..16].copy_from_slice(&phys.to_le_bytes());
+        d[16..24].copy_from_slice(&virt.to_le_bytes());
+        d[24..32].copy_from_slice(&pages.to_le_bytes());
+        d[32..40].copy_from_slice(&attr.to_le_bytes());
+        d
+    }
+    #[test]
+    fn proof9_decode_rejects_forged_descriptor_fields() {
+        let sentinel = MemoryRegion {
+            start: 0xAA,
+            len: 0xBB,
+            kind: MemoryKind::Mmio,
+        };
+        for (name, bytes, size) in [
+            (
+                "unaligned phys",
+                std::vec::Vec::from(desc(7, 0x10_0800, 0, 16, 0)),
+                40usize,
+            ),
+            (
+                "virtual start set",
+                std::vec::Vec::from(desc(7, 0x10_0000, 0xFFFF_8000_0000_0000, 16, 0)),
+                40,
+            ),
+            (
+                "unknown attribute bit",
+                std::vec::Vec::from(desc(7, 0x10_0000, 0, 16, 1 << 20)),
+                40,
+            ),
+            (
+                "zero pages usable",
+                std::vec::Vec::from(desc(7, 0x10_0000, 0, 0, 0)),
+                40,
+            ),
+            ("empty map", Vec::new(), 40),
+        ] {
+            let mut out = [sentinel; 2];
+            assert!(
+                decode_uefi_memory_map(&bytes, size, &mut out).is_err(),
+                "{name}"
+            );
+            assert_eq!(out, [sentinel; 2], "{name}: out touched");
+        }
+        // 41-byte descriptor stride.
+        let mut bytes = std::vec![0u8; 41];
+        bytes[..40].copy_from_slice(&desc(7, 0x10_0000, 0, 16, 0));
+        let mut out = [sentinel; 2];
+        assert!(decode_uefi_memory_map(&bytes, 41, &mut out).is_err());
+        // Known attributes (WB | runtime) still decode, runtime
+        // still wins over the type.
+        let bytes = desc(7, 0x10_0000, 0, 16, 0x8 | (1u64 << 63));
+        let n = decode_uefi_memory_map(&bytes, 40, &mut out).unwrap();
+        assert_eq!(out[..n][0].kind, MemoryKind::ReservedRuntime);
     }
 }

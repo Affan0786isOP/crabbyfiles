@@ -53,20 +53,27 @@ fn open_nofollow(path: &Path, write: bool, create: bool) -> std::io::Result<fs::
 /// Exactly one `ID=` assignment, exactly `crabby`, no control
 /// characters. Duplicate ID lines are laundering: parsers
 /// disagree on first-vs-last wins, so `ID=debian` + `ID=crabby`
-/// (in either order) must not validate a foreign root.
+/// (in either order) must not validate a foreign root. The
+/// spelling must be the canonical line itself: the guest
+/// verifier is `grep -qx "ID=crabby"`, so a lenient spelling
+/// (` ID=crabby`, `ID =crabby`, trailing space/CR, NBSP) the
+/// verifier rejects must not validate here either — the writer
+/// would mark a root the verifier then fails.
 fn os_release_is_crabby(text: &str) -> bool {
     if text
         .chars()
-        .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
     {
         return false;
     }
     let mut seen = 0usize;
-    for line in text.lines() {
-        if let Some((key, value)) = line.trim().split_once('=') {
+    // split('\n'), not lines(): lines() strips a trailing CR,
+    // laundering a CRLF `ID=crabby\r` into the canonical line.
+    for line in text.split('\n') {
+        if let Some((key, _)) = line.trim().split_once('=') {
             if key.trim() == "ID" {
                 seen += 1;
-                if value != "crabby" {
+                if line != "ID=crabby" {
                     return false;
                 }
             }
@@ -400,6 +407,15 @@ mod tests {
             ("dup3", "ID=crabby\nID=crabby\n"),
             ("quoted", "ID=\"crabby\"\n"),
             ("spaced", "ID= crabby\n"),
+            // The guest verifier is `grep -qx "ID=crabby"`:
+            // spellings it rejects must not validate here, or
+            // the writer marks a root the verifier then fails
+            // (false-ready), however a lenient parser reads them.
+            ("lead-space", " ID=crabby\n"),
+            ("key-space", "ID =crabby\n"),
+            ("trail-space", "ID=crabby \n"),
+            ("crlf", "ID=crabby\r\n"),
+            ("nbsp", "\u{a0}ID=crabby\n"),
             ("ctrl", "ID=crabby\u{0}\n"),
         ] {
             let root = fixture_root(name);

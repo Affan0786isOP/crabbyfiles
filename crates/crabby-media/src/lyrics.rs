@@ -155,6 +155,10 @@ pub fn parse_lrc(text: &str) -> Lyrics {
                     out.dropped_lines += 1;
                 }
             } else if let Some((k, v)) = tag.split_once(':') {
+                // Only known ID tags are metadata. An unknown
+                // bracket ([Chorus], [foo:bar], a malformed
+                // stamp) is lyric text: consuming it silently
+                // deleted lines from the sheet.
                 match k.trim().to_ascii_lowercase().as_str() {
                     "ti" => {
                         let (title, capped) = cap_chars_capped(v.trim(), MAX_LYRIC_META_CHARS);
@@ -167,8 +171,12 @@ pub fn parse_lrc(text: &str) -> Lyrics {
                         out.artist = Some(artist);
                     }
                     "offset" => offset_ms = parse_offset_ms(v.trim()),
-                    _ => {}
+                    // Standard ID tags we do not surface.
+                    "al" | "au" | "by" | "id" | "length" | "lr" | "re" | "tool" | "ve" => {}
+                    _ => break,
                 }
+            } else {
+                break;
             }
             rest = rest[end + 1..].trim_start();
         }
@@ -203,7 +211,7 @@ pub fn parse_lrc(text: &str) -> Lyrics {
             }
         }
     }
-    if raw_lines.next().is_some_and(|l| !l.trim().is_empty()) {
+    if raw_lines.any(|l| !l.trim().is_empty()) {
         out.truncated = true;
     }
     out.offset_ms = offset_ms;
@@ -263,7 +271,6 @@ pub fn load_sidecar(track_path: &Path) -> Option<Lyrics> {
     }
     None
 }
-
 
 /// Head window for embedded-tag reads (same as track probe).
 const MAX_EMBEDDED_HEAD_BYTES: usize = 4 * 1024 * 1024;
@@ -446,20 +453,13 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
                 let mut truncated = false;
                 let mut dropped_lines = 0usize;
                 while pos < body.len() {
-                    let Some(text_end) = id3_skip_description(encoding, body, pos)
-                    else {
+                    let Some(text_end) = id3_skip_description(encoding, body, pos) else {
                         break;
                     };
                     // text_end is just past the terminator.
-                    let term = if encoding == 1 || encoding == 2 {
-                        2
-                    } else {
-                        1
-                    };
-                    let (text, text_capped) = id3_text(
-                        encoding,
-                        &body[pos..text_end.saturating_sub(term)],
-                    );
+                    let term = if encoding == 1 || encoding == 2 { 2 } else { 1 };
+                    let (text, text_capped) =
+                        id3_text(encoding, &body[pos..text_end.saturating_sub(term)]);
                     truncated |= text_capped;
                     let Some(ts) = body
                         .get(text_end..text_end + 4)
@@ -677,11 +677,7 @@ mod tests {
         head.extend_from_slice(&[0u8; 34]);
         head.push(0x84);
         let len = comment.len();
-        head.extend_from_slice(&[
-            (len >> 16) as u8,
-            (len >> 8) as u8,
-            len as u8,
-        ]);
+        head.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
         head.extend_from_slice(&comment);
         let lyrics = embedded_from_bytes(&head).unwrap();
         assert!(lyrics.is_synced());
@@ -757,5 +753,36 @@ mod tests {
         let c = sidecar_candidates(Path::new("/m/song.flac"));
         assert_eq!(c[0], PathBuf::from("/m/song.lrc"));
         assert_eq!(c[1], PathBuf::from("/m/song.txt"));
+    }
+
+    #[test]
+    fn proof12_unknown_bracket_tags_are_lyric_text() {
+        // Only known ID tags ([ti:], [ar:], [offset:]...) and
+        // timestamps are metadata. An unknown bracket at line
+        // start is lyric text: consuming it silently deleted
+        // section markers and malformed-stamp lines.
+        let l = parse_lrc(
+            "[ti:Song]\n[Chorus]\n[00:01.00][Verse] sing\n[foo:bar] hum\n[00:99.00] bad stamp\n",
+        );
+        assert_eq!(l.title.as_deref(), Some("Song"));
+        let texts: Vec<_> = l.lines.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "[Verse] sing",
+                "[Chorus]",
+                "[foo:bar] hum",
+                "[00:99.00] bad stamp"
+            ],
+            "{:?}",
+            l.lines
+        );
+        // Raw-line scan cap: content past the cap signals
+        // truncation even when the first line past it is
+        // blank (only that one line was checked before).
+        let mut text = "x\n".repeat(MAX_LYRIC_LINES * 2);
+        text.push_str("\nlate line\n");
+        let l = parse_lrc(&text);
+        assert!(l.truncated, "late content past scan cap not signalled");
     }
 }

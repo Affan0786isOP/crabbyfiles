@@ -153,10 +153,12 @@ impl ScancodeDecoder {
         let shift = self.shift_left || self.shift_right;
         let ctrl = self.ctrl_left || self.ctrl_right;
         let alt = self.alt_left || self.alt_right;
-        // Alt+key is a command chord, not text: KeyEvent carries
-        // no modifier fields, so emitting plain ASCII would inject
-        // characters into a consumer that trusts `ascii`.
-        let ascii = if pressed && alt {
+        // Alt+key (and Ctrl+extended key, whose plain branch
+        // below never runs) is a command chord, not text:
+        // KeyEvent carries no modifier fields, so emitting
+        // plain ASCII would inject characters into a consumer
+        // that trusts `ascii`.
+        let ascii = if pressed && (alt || (ctrl && extended)) {
             None
         } else if pressed && ctrl && !extended {
             // Ctrl+letter is a control code, not the plain letter.
@@ -525,5 +527,30 @@ mod proof3_tests {
         assert_eq!(d.feed(0x1E).unwrap().ascii, None);
         d.feed(0xB8); // LAlt up
         assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_extended_enter_and_slash_emit_no_plain_ascii() {
+        // Ctrl+keypad-Enter / Ctrl+keypad-slash are command
+        // chords like Alt+key: KeyEvent has no modifier fields,
+        // so plain '\n'/'/' would inject text into a consumer
+        // that trusts `ascii` (the extended branch skipped the
+        // Ctrl check the plain branch applies).
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x1D); // LCtrl down
+        d.feed(0xE0);
+        assert_eq!(d.feed(0x1C).unwrap().ascii, None); // KP Enter
+        d.feed(0xE0);
+        assert_eq!(d.feed(0x35).unwrap().ascii, None); // KP slash
+        d.feed(0x9D); // LCtrl up
+        d.feed(0xE0);
+        assert_eq!(d.feed(0x1C).unwrap().ascii, Some(b'\n'));
+        d.feed(0xE0);
+        assert_eq!(d.feed(0x35).unwrap().ascii, Some(b'/'));
     }
 }
