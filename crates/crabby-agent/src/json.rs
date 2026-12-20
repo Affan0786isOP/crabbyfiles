@@ -18,7 +18,12 @@ pub const MAX_JSON_DEPTH: usize = 64;
 /// would otherwise amplify into ~500k heap nodes.
 pub const MAX_JSON_NODES: usize = 262_144;
 
-#[derive(Clone, Debug, PartialEq)]
+/// Clone, Debug, PartialEq and Drop are hand-written iterative
+/// below: the parser caps nesting at [`MAX_JSON_DEPTH`], but
+/// `Json` is a public enum and a programmatically built value
+/// can nest arbitrarily deep (plan/audit paths clone, compare,
+/// Debug-format and drop such values). Derived impls recursed
+/// and stack-overflowed (abort) on deep values.
 pub enum Json {
     Null,
     Bool(bool),
@@ -28,6 +33,140 @@ pub enum Json {
     Str(String),
     Arr(Vec<Json>),
     Obj(BTreeMap<String, Json>),
+}
+
+impl Clone for Json {
+    fn clone(&self) -> Json {
+        enum Task<'a> {
+            Visit(&'a Json),
+            Arr(usize),
+            Obj(Vec<String>),
+        }
+        let mut tasks = vec![Task::Visit(self)];
+        let mut done: Vec<Json> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Visit(Json::Null) => done.push(Json::Null),
+                Task::Visit(Json::Bool(b)) => done.push(Json::Bool(*b)),
+                Task::Visit(Json::Num(n)) => done.push(Json::Num(*n)),
+                Task::Visit(Json::Str(s)) => done.push(Json::Str(s.clone())),
+                Task::Visit(Json::Arr(items)) => {
+                    tasks.push(Task::Arr(items.len()));
+                    tasks.extend(items.iter().rev().map(Task::Visit));
+                }
+                Task::Visit(Json::Obj(map)) => {
+                    tasks.push(Task::Obj(map.keys().cloned().collect()));
+                    tasks.extend(map.values().rev().map(Task::Visit));
+                }
+                Task::Arr(n) => {
+                    let items = done.split_off(done.len() - n);
+                    done.push(Json::Arr(items));
+                }
+                Task::Obj(keys) => {
+                    let values = done.split_off(done.len() - keys.len());
+                    done.push(Json::Obj(keys.into_iter().zip(values).collect()));
+                }
+            }
+        }
+        done.pop().unwrap_or(Json::Null)
+    }
+}
+
+impl PartialEq for Json {
+    fn eq(&self, other: &Json) -> bool {
+        let mut pairs: Vec<(&Json, &Json)> = vec![(self, other)];
+        while let Some((a, b)) = pairs.pop() {
+            match (a, b) {
+                (Json::Null, Json::Null) => {}
+                (Json::Bool(x), Json::Bool(y)) if x == y => {}
+                (Json::Num(x), Json::Num(y)) if x == y => {}
+                (Json::Str(x), Json::Str(y)) if x == y => {}
+                (Json::Arr(x), Json::Arr(y)) if x.len() == y.len() => {
+                    pairs.extend(x.iter().zip(y.iter()));
+                }
+                (Json::Obj(x), Json::Obj(y)) if x.len() == y.len() => {
+                    for (k, v) in x {
+                        match y.get(k) {
+                            Some(w) => pairs.push((v, w)),
+                            None => return false,
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl std::fmt::Debug for Json {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Same rendering as the derived impl (compact form;
+        // alternate/pretty also renders compact rather than
+        // recursing), produced with an explicit stack.
+        enum Act<'a> {
+            Val(&'a Json),
+            Key(&'a str),
+            Text(&'static str),
+        }
+        let mut stack = vec![Act::Val(self)];
+        while let Some(act) = stack.pop() {
+            match act {
+                Act::Text(t) => f.write_str(t)?,
+                Act::Key(k) => {
+                    write!(f, "{k:?}: ")?;
+                }
+                Act::Val(Json::Null) => f.write_str("Null")?,
+                Act::Val(Json::Bool(b)) => write!(f, "Bool({b})")?,
+                Act::Val(Json::Num(n)) => write!(f, "Num({n:?})")?,
+                Act::Val(Json::Str(s)) => write!(f, "Str({s:?})")?,
+                Act::Val(Json::Arr(items)) => {
+                    f.write_str("Arr([")?;
+                    stack.push(Act::Text("])"));
+                    for (i, item) in items.iter().enumerate().rev() {
+                        stack.push(Act::Val(item));
+                        if i > 0 {
+                            stack.push(Act::Text(", "));
+                        }
+                    }
+                }
+                Act::Val(Json::Obj(map)) => {
+                    f.write_str("Obj({")?;
+                    stack.push(Act::Text("})"));
+                    for (i, (k, v)) in map.iter().enumerate().collect::<Vec<_>>().into_iter().rev()
+                    {
+                        stack.push(Act::Val(v));
+                        stack.push(Act::Key(k));
+                        if i > 0 {
+                            stack.push(Act::Text(", "));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Json {
+    fn drop(&mut self) {
+        // Drain children into a worklist so dropping a deep
+        // value is a loop, not recursion: each popped value has
+        // its own children extracted before it drops, so its
+        // container is empty and its drop is shallow.
+        fn take_children(value: &mut Json, work: &mut Vec<Json>) {
+            match value {
+                Json::Arr(items) => work.append(&mut std::mem::take(items)),
+                Json::Obj(map) => work.extend(std::mem::take(map).into_values()),
+                _ => {}
+            }
+        }
+        let mut work: Vec<Json> = Vec::new();
+        take_children(self, &mut work);
+        while let Some(mut value) = work.pop() {
+            take_children(&mut value, &mut work);
+        }
+    }
 }
 
 impl Json {
@@ -85,6 +224,28 @@ impl Json {
     pub fn is_null(&self) -> bool {
         matches!(self, Json::Null)
     }
+    /// Consume into the object map, if this is an object.
+    /// (Json implements Drop for iterative deep-drop, so
+    /// callers cannot move fields out by pattern matching;
+    /// these are the sanctioned extractions.)
+    pub fn into_obj(mut self) -> Option<BTreeMap<String, Json>> {
+        match &mut self {
+            Json::Obj(map) => Some(std::mem::take(map)),
+            _ => None,
+        }
+    }
+    pub fn into_arr(mut self) -> Option<Vec<Json>> {
+        match &mut self {
+            Json::Arr(items) => Some(std::mem::take(items)),
+            _ => None,
+        }
+    }
+    pub fn into_string(mut self) -> Option<String> {
+        match &mut self {
+            Json::Str(s) => Some(std::mem::take(s)),
+            _ => None,
+        }
+    }
 
     pub fn parse(input: &str) -> Result<Json, String> {
         if input.len() > MAX_JSON_BYTES {
@@ -115,8 +276,8 @@ impl Json {
         // Iterative: parsed values are depth-capped, but a
         // programmatically constructed Json is not, and the
         // serializer (plan hashing / audit rendering) must not
-        // stack-overflow on it. (Drop/Clone/PartialEq remain
-        // recursive in std derive; that is a documented limit.)
+        // stack-overflow on it. (Clone/Debug/PartialEq/Drop are
+        // likewise iterative; see the impls above.)
         enum Act<'a> {
             Val(&'a Json),
             Key(&'a str),
@@ -301,9 +462,9 @@ impl Parser<'_> {
                 }
                 loop {
                     self.ws();
-                    let key = match self.value(depth + 1)? {
-                        Json::Str(s) => s,
-                        _ => return Err("object key must be a string".into()),
+                    let key = match self.value(depth + 1)?.into_string() {
+                        Some(s) => s,
+                        None => return Err("object key must be a string".into()),
                     };
                     self.ws();
                     self.expect(b':')?;

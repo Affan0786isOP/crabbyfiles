@@ -694,7 +694,19 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
     // the check.
     let base = name.split(':').next().unwrap_or(name);
     let base = base.trim_start_matches(' ').trim_end_matches(['.', ' ']);
-    let lower = base.to_ascii_lowercase();
+    let mut lower = base.to_ascii_lowercase();
+    // Backup copies carry the same secrets as the original:
+    // `server.pem.bak`, `.npmrc.old`, `.envrc~` must judge as
+    // the file they copy, not slip past the suffix/exact lists.
+    loop {
+        let stripped = [".bak", ".old", ".orig", ".save", ".swp", ".backup", "~"]
+            .iter()
+            .find_map(|suffix| lower.strip_suffix(suffix));
+        match stripped {
+            Some(stem) if !stem.is_empty() => lower = stem.to_string(),
+            _ => break,
+        }
+    }
     if lower == ".env"
         || lower.starts_with(".env.")
         || lower.starts_with(".env-")

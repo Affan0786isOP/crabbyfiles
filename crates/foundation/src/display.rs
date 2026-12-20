@@ -216,7 +216,14 @@ pub fn parse_scale_override(s: &str) -> Option<ScaleFactor> {
         if den <= 0.0 || num <= 0.0 || !num.is_finite() || !den.is_finite() {
             return None;
         }
-        return Some(ScaleFactor::new(num / den));
+        // Finite operands can still overflow to infinity or
+        // underflow to zero; ScaleFactor::new would silently
+        // report 1.0 for both, fabricating an override.
+        let ratio = num / den;
+        if !ratio.is_finite() || ratio <= 0.0 {
+            return None;
+        }
+        return Some(ScaleFactor::new(ratio));
     }
     let v: f32 = s.parse().ok()?;
     if v <= 0.0 || !v.is_finite() {
