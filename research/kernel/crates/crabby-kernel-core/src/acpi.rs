@@ -866,6 +866,17 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
             }
         }
     }
+    // The SMI command port must not alias a resolved PM
+    // block or the reset/sleep registers: writing the
+    // ACPI-enable value there would drive that register.
+    if smi_command_port != 0 {
+        let smi = smi_command_port as u64;
+        for reg in resolved.iter().chain(extra_regs.iter()).flatten() {
+            if reg.0 == 1 && smi >= reg.1 && smi < reg.1 + reg.2 as u64 {
+                return Err(AcpiError::BadLength);
+            }
+        }
+    }
     Ok(Fadt {
         revision: header.revision,
         dsdt,
@@ -947,7 +958,11 @@ pub fn parse_hpet(bytes: &[u8]) -> Result<Hpet, AcpiError> {
     // Bits 12:8 are NUM_TIM_CAP = timers - 1; spec minimum is
     // 3 timers, so a field below 2 is not a real HPET.
     let num_tim_cap = ((block_id >> 8) & 0x1F) as u8;
-    if hardware_rev_id == 0 || num_tim_cap < 2 || block_id & (1 << 14) != 0 {
+    if hardware_rev_id == 0
+        || num_tim_cap < 2
+        || block_id & (1 << 14) != 0
+        || matches!(block_id >> 16, 0 | 0xFFFF)
+    {
         return Err(AcpiError::BadLength);
     }
     let base = decode_gas(&bytes[40..52]).ok_or(AcpiError::BadLength)?;
@@ -1030,6 +1045,7 @@ pub fn parse_hpet_capabilities(reg: u64) -> Option<HpetCapabilities> {
         || period_fs > 0x05F5_E100
         || ((reg >> 8) & 0x1F) < 2
         || reg & (1 << 14) != 0
+        || matches!((reg >> 16) & 0xFFFF, 0 | 0xFFFF)
     {
         return None;
     }
@@ -2352,5 +2368,87 @@ mod proof6_unwalked_fields_tests {
         bad[53] = 0xA0;
         fix(&mut bad);
         assert!(parse_fadt(&bad).is_err(), "acpi enable == disable");
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    fn fix(b: &mut [u8]) {
+        b[9] = 0;
+        let s: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+    }
+    fn fadt() -> [u8; 276] {
+        let mut b = [0u8; 276];
+        b[0..4].copy_from_slice(b"FACP");
+        b[4..8].copy_from_slice(&276u32.to_le_bytes());
+        b[8] = 6;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[36..40].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
+        b[40..44].copy_from_slice(&0x7FFE_0000u32.to_le_bytes());
+        b[45] = 1;
+        b[46..48].copy_from_slice(&9u16.to_le_bytes());
+        b[48..52].copy_from_slice(&0xB2u32.to_le_bytes());
+        b[52] = 0xA0;
+        b[53] = 0xA1;
+        b[56..60].copy_from_slice(&0x600u32.to_le_bytes());
+        b[64..68].copy_from_slice(&0x604u32.to_le_bytes());
+        b[76..80].copy_from_slice(&0x608u32.to_le_bytes());
+        b[88] = 4;
+        b[89] = 2;
+        b[91] = 4;
+        b[109..111].copy_from_slice(&3u16.to_le_bytes());
+        b[112..116].copy_from_slice(&(1u32 << 10).to_le_bytes());
+        b[116] = 1;
+        b[117] = 8;
+        b[119] = 1;
+        b[120..128].copy_from_slice(&0xCF9u64.to_le_bytes());
+        b[128] = 6;
+        fix(&mut b);
+        b
+    }
+    #[test]
+    fn proof15_fadt_smi_alias_and_hpet_vendor() {
+        assert!(parse_fadt(&fadt()).is_ok(), "valid FADT");
+        // SMI command port aliasing PM1a control: writing the
+        // ACPI-enable value would drive the control register.
+        let mut b = fadt();
+        b[48..52].copy_from_slice(&0x604u32.to_le_bytes());
+        fix(&mut b);
+        assert_eq!(
+            parse_fadt(&b),
+            Err(AcpiError::BadLength),
+            "SMI alias PM1a_CNT"
+        );
+        // SMI aliasing the reset register likewise.
+        let mut b = fadt();
+        b[48..52].copy_from_slice(&0xCF9u32.to_le_bytes());
+        fix(&mut b);
+        assert_eq!(parse_fadt(&b), Err(AcpiError::BadLength), "SMI alias reset");
+        // HPET vendor 0 / 0xFFFF is not a PCI vendor identity.
+        for vendor in [0u32, 0xFFFF] {
+            let mut b = [0u8; 56];
+            b[0..4].copy_from_slice(b"HPET");
+            b[4..8].copy_from_slice(&56u32.to_le_bytes());
+            b[8] = 1;
+            b[10..16].copy_from_slice(b"CRABBY");
+            b[36..40].copy_from_slice(&((vendor << 16) | 0xA201).to_le_bytes());
+            b[41] = 64;
+            b[44..52].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
+            b[53..55].copy_from_slice(&0x80u16.to_le_bytes());
+            fix(&mut b);
+            assert_eq!(
+                parse_hpet(&b),
+                Err(AcpiError::BadLength),
+                "HPET vendor {vendor:#x}"
+            );
+            let reg = ((0x05F5_E100u64) << 32) | ((vendor as u64) << 16) | 0xA201;
+            assert_eq!(
+                parse_hpet_capabilities(reg),
+                None,
+                "HPET caps vendor {vendor:#x}"
+            );
+        }
     }
 }

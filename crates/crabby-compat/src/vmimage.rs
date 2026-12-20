@@ -1979,6 +1979,32 @@ fn scan_le_u32(
     true
 }
 
+/// Cap on zero-padding/trailing walks: padding past this is
+/// not padding, and a hostile sparse file must not make the
+/// inspector scan unbounded claimed-empty space.
+const MAX_ZERO_WALK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Walk `[start, end)` proving every byte zero, streaming in
+/// fixed chunks. A range past the cap or the file does not
+/// verify rather than scanning unbounded sparse space.
+fn zero_range_walk(file: &mut std::fs::File, start: u64, end: u64, file_len: u64) -> bool {
+    if end < start || end > file_len || end - start > MAX_ZERO_WALK_BYTES {
+        return false;
+    }
+    let mut chunk = [0u8; 8192];
+    let mut at = start;
+    while at < end {
+        let take = ((end - at).min(chunk.len() as u64)) as usize;
+        if !read_exact_at(file, at, &mut chunk[..take], file_len)
+            || chunk[..take].iter().any(|&b| b != 0)
+        {
+            return false;
+        }
+        at += take as u64;
+    }
+    true
+}
+
 /// VDI verification (dynamic/fixed only): header geometry
 /// plus a full block-map walk against the actual file. Every
 /// map entry is the unallocated sentinel (0xFFFF_FFFF), the
@@ -1995,9 +2021,11 @@ fn scan_le_u32(
 /// Undo/differencing types never verify here.
 ///
 /// The legacy CHS geometry and description field contents
-/// are cross-checked against the disk size. Honest limits:
-/// block contents are not read and trailing bytes past the
-/// allocated extent are not walked. This proves the block map is
+/// are cross-checked against the disk size, and the padding
+/// between header, block map, and data plus any trailing
+/// bytes past the allocated extent are walked and must be
+/// zero (bounded; see [`zero_range_walk`]). Honest limits:
+/// guest block contents are not read. This proves the block map is
 /// self-consistent with the file, not that guest blocks are
 /// intact.
 fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) -> bool {
@@ -2117,7 +2145,30 @@ fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) 
             }
         },
     );
-    walked && allocated_seen == u64::from(c_allocated)
+    // Padding/trailing contents: nonzero bytes between the
+    // header, block map, and data, or appended past the
+    // allocated extent, are contents nobody accounted for
+    // (a second image, a footer contradicting the header).
+    walked
+        && allocated_seen == u64::from(c_allocated)
+        && zero_range_walk(
+            file,
+            0x40 + u64::from(cb_header),
+            u64::from(off_blocks),
+            file_len,
+        )
+        && zero_range_walk(
+            file,
+            u64::from(off_blocks) + u64::from(c_blocks) * 4,
+            u64::from(off_data),
+            file_len,
+        )
+        && zero_range_walk(
+            file,
+            u64::from(off_data) + u64::from(c_allocated) * u64::from(cb_block),
+            file_len,
+            file_len,
+        )
 }
 
 /// VMDK sparse-extent verification: header geometry plus a
@@ -2144,12 +2195,17 @@ fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) 
 /// the extents are not walked, so claiming the disk would be
 /// claiming files nobody checked.
 ///
+/// The header sector's pad bytes must be zero, descriptor
+/// identity lines (version/CID/parentCID/createType) are
+/// walked exactly once each -- a non-ffffffff parentCID is a
+/// delta disk -- the extent line carries no junk past its
+/// quoted name and zero offset, and trailing sectors past
+/// the last grain must be zero (bounded walk).
+///
 /// Honest limits: uncompressed grain contents are not read
-/// and compressed payloads are not inflated, the
+/// and compressed payloads are not inflated, and the
 /// descriptor's extent
-/// file name is not checked against this file's name, and
-/// trailing sectors past the last grain (including any
-/// footer) are not walked. This proves the grain map is
+/// file name is not checked against this file's name. This proves the grain map is
 /// self-consistent with the file, not that guest grains are
 /// intact.
 fn validate_vmdk_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) -> bool {
@@ -2233,7 +2289,10 @@ fn validate_vmdk_structure(file: &mut std::fs::File, head: &[u8], file_len: u64)
         && grain_tables <= MAX_TABLE_RANGES
         && grain_tables
             .checked_mul(gt_sectors * 128)
-            .is_some_and(|visits| visits <= MAX_TABLE_ENTRIES_WALKED);
+            .is_some_and(|visits| visits <= MAX_TABLE_ENTRIES_WALKED)
+        // Header pad (bytes 79..512) is reserved-zero; nonzero
+        // pad is forged header contents a footer reader trusts.
+        && head[79..512].iter().all(|&b| b == 0);
     if !geometry_ok {
         return false;
     }
@@ -2271,21 +2330,42 @@ fn validate_vmdk_structure(file: &mut std::fs::File, head: &[u8], file_len: u64)
             return false;
         }
         let mut extents = 0u32;
+        // Identity lines appear at most once: a duplicate is
+        // two descriptors' worth of identity in one file, and
+        // which one a consumer honours is its choice, not ours.
+        let mut seen_keys: Vec<&str> = Vec::new();
         for line in text.lines() {
+            let trimmed = line.trim_start();
             // A parent hint makes this a delta disk whose base
             // nobody walked, whatever the extent line claims.
-            if line.trim_start().starts_with("parentFileNameHint") {
+            if trimmed.starts_with("parentFileNameHint") {
                 return false;
             }
-            if let Some(rest) = line.trim_start().strip_prefix("createType=") {
-                // The embedded descriptor must name a sparse
-                // layout this walk actually proves.
-                if !matches!(
-                    rest.trim().trim_matches('"'),
-                    "monolithicSparse" | "twoGbMaxExtentSparse"
-                ) {
-                    return false;
+            for key in ["version=", "CID=", "parentCID=", "createType=", "encoding="] {
+                if let Some(rest) = trimmed.strip_prefix(key) {
+                    if seen_keys.contains(&key) {
+                        return false;
+                    }
+                    seen_keys.push(key);
+                    let value = rest.trim().trim_matches('"');
+                    let ok = match key {
+                        "version=" => value == "1",
+                        "CID=" => value.len() == 8 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+                        // A parent CID other than ffffffff names
+                        // a parent disk nobody walked: a delta
+                        // in standalone clothing.
+                        "parentCID=" => value.eq_ignore_ascii_case("ffffffff"),
+                        "createType=" => {
+                            matches!(value, "monolithicSparse" | "twoGbMaxExtentSparse")
+                        }
+                        _ => !value.is_empty(),
+                    };
+                    if !ok {
+                        return false;
+                    }
                 }
+            }
+            if trimmed.starts_with("createType=") {
                 continue;
             }
             let mut fields = line.split_whitespace();
@@ -2296,7 +2376,23 @@ fn validate_vmdk_structure(file: &mut std::fs::File, head: &[u8], file_len: u64)
                 Some("RW") => {
                     extents += 1;
                     let claimed: Option<u64> = fields.next().and_then(|n| n.parse().ok());
-                    if claimed != Some(capacity) || fields.next() != Some("SPARSE") {
+                    // Extent line ends at its quoted name
+                    // (spaces inside the quotes are a real
+                    // file name) plus an optional zero
+                    // offset; junk or a nonzero offset past
+                    // that is unwalked extent geometry.
+                    let tail_ok = fields.next() == Some("SPARSE")
+                        && trimmed.split_once("SPARSE").is_some_and(|(_, after)| {
+                            let after = after.trim();
+                            let Some(rest) = after.strip_prefix('"') else {
+                                return false;
+                            };
+                            let Some(close) = rest.find('"') else {
+                                return false;
+                            };
+                            close > 0 && matches!(rest[close + 1..].trim(), "" | "0")
+                        });
+                    if claimed != Some(capacity) || !tail_ok {
                         return false;
                     }
                 }
@@ -2439,7 +2535,19 @@ fn validate_vmdk_structure(file: &mut std::fs::File, head: &[u8], file_len: u64)
         grain_ranges.push((start, end));
     }
     grain_ranges.sort_unstable();
-    !grain_ranges.windows(2).any(|w| w[1].0 < w[0].1)
+    if grain_ranges.windows(2).any(|w| w[1].0 < w[0].1) {
+        return false;
+    }
+    // Trailing sectors past the last grain (or the overhead
+    // when no grain is allocated) must be zero padding, not
+    // an appended footer/second image nobody walked.
+    let content_end = grain_ranges
+        .iter()
+        .map(|&(_, end)| end)
+        .max()
+        .unwrap_or(overhead)
+        .max(overhead);
+    zero_range_walk(file, content_end * 512, file_len, file_len)
 }
 
 fn foreign_magic(head: &[u8]) -> Option<&'static str> {
@@ -3751,6 +3859,143 @@ fn require_stopped(state: VmState, action: &str) -> Result<(), Vec<String>> {
     }
 }
 
+/// qemu-img's name for a format (`-f`/`-F`/`-O` values are
+/// lowercase driver names, unlike the display label).
+fn qemu_format_name(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Qcow2 => "qcow2",
+        ImageFormat::Raw => "raw",
+        ImageFormat::Vdi => "vdi",
+        ImageFormat::Vmdk => "vmdk",
+        ImageFormat::Unknown => "unknown",
+    }
+}
+
+/// Prove the format a qemu-img plan must pin with `-f`/`-F`
+/// for `path`, or refuse to plan. Probing is never the plan:
+/// qemu-img format probing is how a raw file carrying a
+/// forged qcow2 header gets opened as qcow2 (the classic
+/// image-format confusion), so every convert/overlay/resize
+/// argv carries the format this inspection proved, and a
+/// source whose format cannot be proved -- missing, symlink,
+/// corrupt header, foreign magic under a raw name, unknown
+/// extension, encrypted (no key is ever in argv), or a
+/// backing chain that does not validate -- does not plan at
+/// all. Raw is pinned only under a raw name with plain
+/// sector contents, and its unverified warning propagates.
+fn pinned_source_format(
+    path: &Path,
+) -> Result<(ImageFormat, Vec<String>, Option<Qcow2Header>), String> {
+    if !path.is_absolute() || path.to_string_lossy().chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "image path {} is not an absolute, control-free path; refusing to plan qemu-img against it",
+            path.display()
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "image {} is a symlink; refusing to run qemu-img through it",
+                path.display()
+            ))
+        }
+        Ok(_) => {
+            return Err(format!(
+                "image {} is empty or not a regular file; refusing",
+                path.display()
+            ))
+        }
+        Err(_) => {
+            return Err(format!(
+                "image {} does not exist; not planning qemu-img against a guess",
+                path.display()
+            ))
+        }
+    }
+    let got = inspect_image(path);
+    if got.warnings.iter().any(|w| w.contains("does not parse")) {
+        return Err(format!(
+            "image {} header does not parse as its name claims ({}); refusing to let qemu-img probe it",
+            path.display(),
+            got.warnings.join("; ")
+        ));
+    }
+    match got.format {
+        ImageFormat::Qcow2 if got.format_verified => {
+            let header = got.qcow2.clone();
+            if header.as_ref().is_some_and(|h| h.encrypted) {
+                return Err(format!(
+                    "image {} is encrypted; qemu-img would need a key this plan never carries",
+                    path.display()
+                ));
+            }
+            let (_chain, warnings) = validate_backing_chain_detailed(path)?;
+            Ok((ImageFormat::Qcow2, warnings, header))
+        }
+        ImageFormat::Vdi | ImageFormat::Vmdk if got.format_verified => {
+            Ok((got.format, got.warnings, None))
+        }
+        ImageFormat::Raw => {
+            if got.size_on_disk_bytes % 512 != 0 || got.size_on_disk_bytes > MAX_IMAGE_BYTES {
+                return Err(format!(
+                    "raw image {} is not a whole number of sectors within the size cap; refusing",
+                    path.display()
+                ));
+            }
+            Ok((
+                ImageFormat::Raw,
+                vec![format!(
+                    "source {} is raw and unverified: raw has no header to check, so its contents are trusted as a plain sector image",
+                    path.display()
+                )],
+                None,
+            ))
+        }
+        _ => Err(format!(
+            "image {} format cannot be proved ({}); refusing to let qemu-img probe it",
+            path.display(),
+            got.warnings.join("; ")
+        )),
+    }
+}
+
+/// A qcow2-output destination must not be mislabelled with
+/// another format's extension, relative, or control-bearing:
+/// the next plan would pin a format from that name.
+fn refuse_mislabelled_qcow2_dest(dest: &Path) -> Result<(), String> {
+    if !dest.is_absolute() || dest.to_string_lossy().chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "destination {} is not an absolute, control-free path; refusing",
+            dest.display()
+        ));
+    }
+    let by_ext = ImageFormat::from_extension(dest);
+    if by_ext != ImageFormat::Unknown && by_ext != ImageFormat::Qcow2 {
+        return Err(format!(
+            "destination {} is named {} but the output is qcow2; refusing a mislabelled disk",
+            dest.display(),
+            by_ext.label()
+        ));
+    }
+    Ok(())
+}
+
+/// Internal-snapshot plans (create/revert/delete) all run
+/// `qemu-img snapshot`, which has no `-f`: only a proved
+/// qcow2 may plan, never a file qemu-img would probe.
+fn require_qcow2_image(path: &Path) -> Result<Vec<String>, Vec<String>> {
+    let (format, warnings, _) = pinned_source_format(path).map_err(|e| vec![e])?;
+    if format != ImageFormat::Qcow2 {
+        return Err(vec![format!(
+            "internal snapshots need a qcow2 image; {} is {}",
+            path.display(),
+            format.label()
+        )]);
+    }
+    Ok(warnings)
+}
+
 pub fn plan_snapshot_create(
     image: &VmImage,
     snapshot: &Snapshot,
@@ -3767,20 +4012,27 @@ pub fn plan_snapshot_create(
         ]);
     }
     match snapshot.kind {
-        SnapshotKind::Internal => Ok(ImagePlan {
-            argv: Some(vec![
-                qemu_img.into(),
-                "snapshot".into(),
-                "-c".into(),
-                snapshot.name.clone(),
-                image.path.to_string_lossy().into_owned(),
-            ]),
-            steps: vec![
-                "qemu-img argv plan; runs only on explicit confirmation".into(),
-                "Internal snapshot grows the qcow2 file; guest RAM state is not saved".into(),
-            ],
-            warnings: Vec::new(),
-        }),
+        SnapshotKind::Internal => {
+            // qemu-img snapshot has no -f: it probes. Only a
+            // proved qcow2 may be planned, or a raw/VDI file
+            // would be probed (and refused or misread) at run
+            // time after the plan said ready.
+            let warnings = require_qcow2_image(&image.path)?;
+            Ok(ImagePlan {
+                argv: Some(vec![
+                    qemu_img.into(),
+                    "snapshot".into(),
+                    "-c".into(),
+                    snapshot.name.clone(),
+                    image.path.to_string_lossy().into_owned(),
+                ]),
+                steps: vec![
+                    "qemu-img argv plan; runs only on explicit confirmation".into(),
+                    "Internal snapshot grows the qcow2 file; guest RAM state is not saved".into(),
+                ],
+                warnings,
+            })
+        }
         SnapshotKind::ExternalOverlay => {
             let overlay = snapshot
                 .overlay_path
@@ -3803,6 +4055,14 @@ pub fn plan_snapshot_create(
             if overlay.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
                 refuse_symlinked_dest_parent(&overlay).map_err(|e| vec![e])?;
             }
+            refuse_mislabelled_qcow2_dest(&overlay).map_err(|e| vec![e])?;
+            // -F pins the backing format qemu-img opens the
+            // base as: it must be the base's proved format,
+            // not a hardcoded qcow2 a raw/VDI base would be
+            // misread through.
+            let (base_format, mut warnings, _) =
+                pinned_source_format(&image.path).map_err(|e| vec![e])?;
+            warnings.push("never modify the base image while an overlay references it".into());
             Ok(ImagePlan {
                 argv: Some(vec![
                     qemu_img.into(),
@@ -3812,7 +4072,7 @@ pub fn plan_snapshot_create(
                     "-b".into(),
                     image.path.to_string_lossy().into_owned(),
                     "-F".into(),
-                    "qcow2".into(),
+                    qemu_format_name(base_format).into(),
                     overlay.to_string_lossy().into_owned(),
                 ]),
                 steps: vec![
@@ -3820,7 +4080,7 @@ pub fn plan_snapshot_create(
                     "Future writes go to the overlay; the base image becomes read-only in practice"
                         .into(),
                 ],
-                warnings: vec!["never modify the base image while an overlay references it".into()],
+                warnings,
             })
         }
     }
@@ -3848,17 +4108,20 @@ pub fn plan_snapshot_revert(
         ));
     }
     match snapshot.kind {
-        SnapshotKind::Internal => Ok(ImagePlan {
-            argv: Some(vec![
-                qemu_img.into(),
-                "snapshot".into(),
-                "-a".into(),
-                snapshot.name.clone(),
-                image.path.to_string_lossy().into_owned(),
-            ]),
-            steps: vec!["qemu-img argv plan; runs only on explicit confirmation".into()],
-            warnings,
-        }),
+        SnapshotKind::Internal => {
+            warnings.extend(require_qcow2_image(&image.path)?);
+            Ok(ImagePlan {
+                argv: Some(vec![
+                    qemu_img.into(),
+                    "snapshot".into(),
+                    "-a".into(),
+                    snapshot.name.clone(),
+                    image.path.to_string_lossy().into_owned(),
+                ]),
+                steps: vec!["qemu-img argv plan; runs only on explicit confirmation".into()],
+                warnings,
+            })
+        }
         SnapshotKind::ExternalOverlay => Ok(ImagePlan {
             argv: None,
             steps: vec![format!(
@@ -3894,17 +4157,21 @@ pub fn plan_snapshot_delete(
         )]);
     }
     match snapshot.kind {
-        SnapshotKind::Internal => Ok(ImagePlan {
-            argv: Some(vec![
-                qemu_img.into(),
-                "snapshot".into(),
-                "-d".into(),
-                snapshot.name.clone(),
-                image.path.to_string_lossy().into_owned(),
-            ]),
-            steps: vec!["qemu-img argv plan; runs only on explicit confirmation".into()],
-            warnings: vec!["deleting a snapshot does not shrink the qcow2 file".into()],
-        }),
+        SnapshotKind::Internal => {
+            let mut warnings = require_qcow2_image(&image.path)?;
+            warnings.push("deleting a snapshot does not shrink the qcow2 file".into());
+            Ok(ImagePlan {
+                argv: Some(vec![
+                    qemu_img.into(),
+                    "snapshot".into(),
+                    "-d".into(),
+                    snapshot.name.clone(),
+                    image.path.to_string_lossy().into_owned(),
+                ]),
+                steps: vec!["qemu-img argv plan; runs only on explicit confirmation".into()],
+                warnings,
+            })
+        }
         SnapshotKind::ExternalOverlay => Ok(ImagePlan {
             argv: None,
             steps: vec![format!(
@@ -3993,10 +4260,22 @@ pub fn plan_clone_image(
         )]);
     }
     refuse_symlinked_dest_parent(dest).map_err(|e| vec![e])?;
+    refuse_mislabelled_qcow2_dest(dest).map_err(|e| vec![e])?;
+    if paths_alias(&image.path, dest) {
+        return Err(vec![
+            "clone destination aliases its source image; refusing".into()
+        ]);
+    }
+    // -f pins the source format: without it qemu-img probes,
+    // and a raw image carrying a forged header is opened as
+    // that header's format instead of as sectors.
+    let (format, warnings, _) = pinned_source_format(&image.path).map_err(|e| vec![e])?;
     Ok(ImagePlan {
         argv: Some(vec![
             qemu_img.into(),
             "convert".into(),
+            "-f".into(),
+            qemu_format_name(format).into(),
             "-O".into(),
             "qcow2".into(),
             image.path.to_string_lossy().into_owned(),
@@ -4006,7 +4285,7 @@ pub fn plan_clone_image(
             "qemu-img argv plan; runs only on explicit confirmation".into(),
             "Convert flattens the backing chain into a standalone image".into(),
         ],
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -4028,12 +4307,13 @@ pub fn plan_resize_image(
             MAX_IMAGE_BYTES / (1024 * 1024 * 1024 * 1024)
         )]);
     }
-    let inspection = inspect_image(&image.path);
-    let Some(header) = &inspection.qcow2 else {
+    let (format, warnings, header) = pinned_source_format(&image.path).map_err(|e| vec![e])?;
+    let Some(header) = &header else {
         return Err(vec![format!(
-            "refusing to resize {}: qcow2 header does not parse, so the \
+            "refusing to resize {}: it is {}, not qcow2, so the \
              current virtual size is unknown and grow-only cannot be proven",
-            image.path.display()
+            image.path.display(),
+            format.label()
         )]);
     };
     if new_bytes <= header.virtual_size_bytes {
@@ -4047,6 +4327,8 @@ pub fn plan_resize_image(
         argv: Some(vec![
             qemu_img.into(),
             "resize".into(),
+            "-f".into(),
+            "qcow2".into(),
             image.path.to_string_lossy().into_owned(),
             format!("{new_size_gib}G"),
         ]),
@@ -4054,7 +4336,7 @@ pub fn plan_resize_image(
             "qemu-img argv plan; runs only on explicit confirmation".into(),
             "After resizing, extend the partition inside the guest".into(),
         ],
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -4282,6 +4564,18 @@ pub fn image_command_plan(plan: &ImagePlan) -> Result<CommandPlan, ExecError> {
                 )));
             }
             require_image(&argv[4])?;
+            // snapshot has no -f to pin: re-prove qcow2 at
+            // spawn so qemu-img probing a swapped-in raw/VDI
+            // file is refused here, not misread there.
+            let (format, _, _) =
+                pinned_source_format(Path::new(&argv[4])).map_err(ExecError::InvalidPlan)?;
+            if format != ImageFormat::Qcow2 {
+                return Err(ExecError::InvalidPlan(format!(
+                    "internal snapshots need a qcow2 image; {} is {}",
+                    argv[4],
+                    format.label()
+                )));
+            }
         }
         Some("create") if argv.len() == 6 => {
             // Fresh image: create -f qcow2|raw <dest> <size-bytes>.
@@ -4329,9 +4623,11 @@ pub fn image_command_plan(plan: &ImagePlan) -> Result<CommandPlan, ExecError> {
                 || argv[3] != "qcow2"
                 || argv[4] != "-b"
                 || argv[6] != "-F"
-                || argv[7] != "qcow2"
+                || !matches!(argv[7].as_str(), "qcow2" | "raw" | "vdi" | "vmdk")
             {
-                return Err(bad_shape("create -f qcow2 -b <backing> -F qcow2 <overlay>"));
+                return Err(bad_shape(
+                    "create -f qcow2 -b <backing> -F <backing-format> <overlay>",
+                ));
             }
             if paths_alias(Path::new(&argv[5]), Path::new(&argv[8])) {
                 return Err(ExecError::InvalidPlan(
@@ -4339,44 +4635,82 @@ pub fn image_command_plan(plan: &ImagePlan) -> Result<CommandPlan, ExecError> {
                 ));
             }
             require_image(&argv[5])?;
+            // -F must name the backing file's proved format
+            // as it is now, not the format it had at plan time.
+            let (base_format, _, _) =
+                pinned_source_format(Path::new(&argv[5])).map_err(ExecError::InvalidPlan)?;
+            if argv[7] != qemu_format_name(base_format) {
+                return Err(ExecError::InvalidPlan(format!(
+                    "overlay backing format {} does not match the proved format {} of {}; refusing",
+                    argv[7],
+                    qemu_format_name(base_format),
+                    argv[5]
+                )));
+            }
+            refuse_mislabelled_qcow2_dest(Path::new(&argv[8])).map_err(ExecError::InvalidPlan)?;
             require_fresh_dest(&argv[8])?;
         }
         Some("convert") => {
-            if argv.len() != 6 || argv[2] != "-O" || argv[3] != "qcow2" {
-                return Err(bad_shape("convert -O qcow2 <src> <dest>"));
+            // -f is mandatory: an unpinned convert lets
+            // qemu-img probe the source format, the exact
+            // format-confusion this gate exists to refuse.
+            if argv.len() != 8
+                || argv[2] != "-f"
+                || !matches!(argv[3].as_str(), "qcow2" | "raw" | "vdi" | "vmdk")
+                || argv[4] != "-O"
+                || argv[5] != "qcow2"
+            {
+                return Err(bad_shape("convert -f <src-format> -O qcow2 <src> <dest>"));
             }
-            require_image(&argv[4])?;
-            require_fresh_dest(&argv[5])?;
+            require_image(&argv[6])?;
+            let (format, _, _) =
+                pinned_source_format(Path::new(&argv[6])).map_err(ExecError::InvalidPlan)?;
+            if argv[3] != qemu_format_name(format) {
+                return Err(ExecError::InvalidPlan(format!(
+                    "convert source format {} does not match the proved format {} of {}; refusing",
+                    argv[3],
+                    qemu_format_name(format),
+                    argv[6]
+                )));
+            }
+            if paths_alias(Path::new(&argv[6]), Path::new(&argv[7])) {
+                return Err(ExecError::InvalidPlan(
+                    "convert destination aliases its source image; refusing".into(),
+                ));
+            }
+            refuse_mislabelled_qcow2_dest(Path::new(&argv[7])).map_err(ExecError::InvalidPlan)?;
+            require_fresh_dest(&argv[7])?;
         }
         Some("resize") => {
-            if argv.len() != 4 {
-                return Err(bad_shape("resize <image> <n>G"));
+            if argv.len() != 6 || argv[2] != "-f" || argv[3] != "qcow2" {
+                return Err(bad_shape("resize -f qcow2 <image> <n>G"));
             }
-            let gib = argv[3]
+            let gib = argv[5]
                 .strip_suffix('G')
                 .and_then(|n| n.parse::<u64>().ok())
                 .filter(|n| *n > 0)
-                .ok_or_else(|| bad_shape("resize <image> <n>G"))?;
-            require_image(&argv[2])?;
+                .ok_or_else(|| bad_shape("resize -f qcow2 <image> <n>G"))?;
+            require_image(&argv[4])?;
             // Re-inspect at spawn: grow-only is proven against
             // the header as it is now, in u64 bytes (a u32 GiB
             // cast wraps past 4 TiB), under the maximum cap, and
             // refused when the header does not parse.
             let new_bytes = gib
                 .checked_mul(1024 * 1024 * 1024)
-                .ok_or_else(|| bad_shape("resize <image> <n>G"))?;
+                .ok_or_else(|| bad_shape("resize -f qcow2 <image> <n>G"))?;
             if new_bytes > MAX_IMAGE_BYTES {
                 return Err(ExecError::InvalidPlan(format!(
                     "refusing to resize to {gib} GiB: over the {} TiB maximum",
                     MAX_IMAGE_BYTES / (1024 * 1024 * 1024 * 1024)
                 )));
             }
-            let inspection = inspect_image(Path::new(&argv[2]));
-            let Some(header) = &inspection.qcow2 else {
+            let (_format, _, header) =
+                pinned_source_format(Path::new(&argv[4])).map_err(ExecError::InvalidPlan)?;
+            let Some(header) = &header else {
                 return Err(ExecError::InvalidPlan(format!(
-                    "refusing to resize {}: qcow2 header does not parse, so \
+                    "refusing to resize {}: not a proved qcow2, so \
                      grow-only cannot be proven",
-                    argv[2]
+                    argv[4]
                 )));
             };
             if new_bytes <= header.virtual_size_bytes {
@@ -5162,6 +5496,8 @@ mod tests {
         let err = image_command_plan(&hostile(Some(vec![
             fake.clone(),
             "resize".into(),
+            "-f".into(),
+            "qcow2".into(),
             dir.join("gone.qcow2").to_string_lossy().into_owned(),
             "128G".into(),
         ])))
@@ -5393,6 +5729,8 @@ mod tests {
             argv: Some(vec![
                 "/usr/bin/qemu-img".into(),
                 "convert".into(),
+                "-f".into(),
+                "qcow2".into(),
                 "-O".into(),
                 "qcow2".into(),
                 dir.join("empty.qcow2").display().to_string(),
@@ -5443,6 +5781,8 @@ mod tests {
             argv: Some(vec![
                 fake.display().to_string(),
                 "resize".into(),
+                "-f".into(),
+                "qcow2".into(),
                 path.display().to_string(),
                 format!("{gib}G"),
             ]),
@@ -8780,6 +9120,461 @@ mod proof14_tests {
             got.warnings.iter().any(|w| w.contains("does not parse")),
             "non-sector unknown extension silent: {:?}",
             got.warnings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+    const C: u64 = 65536;
+    fn p32be(b: &mut [u8], o: usize, v: u32) {
+        b[o..o + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    fn p64be(b: &mut [u8], o: usize, v: u64) {
+        b[o..o + 8].copy_from_slice(&v.to_be_bytes());
+    }
+    fn p16be(b: &mut [u8], o: usize, v: u16) {
+        b[o..o + 2].copy_from_slice(&v.to_be_bytes());
+    }
+    fn p32le(b: &mut [u8], o: usize, v: u32) {
+        b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn p64le(b: &mut [u8], o: usize, v: u64) {
+        b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn qcow2() -> Vec<u8> {
+        let mut b = vec![0u8; (10 * C) as usize];
+        b[0..4].copy_from_slice(b"QFI\xfb");
+        p32be(&mut b, 4, 3);
+        p32be(&mut b, 20, 16);
+        p64be(&mut b, 24, 1 << 28);
+        p32be(&mut b, 36, 1);
+        p64be(&mut b, 40, 3 * C);
+        p64be(&mut b, 48, C);
+        p32be(&mut b, 56, 1);
+        p32be(&mut b, 96, 4);
+        p32be(&mut b, 100, 104);
+        p64be(&mut b, C as usize, 2 * C);
+        for i in 0..10 {
+            p16be(&mut b, 2 * C as usize + i * 2, 1);
+        }
+        b
+    }
+    fn vdi() -> Vec<u8> {
+        let mut b = vec![0u8; 8192 + 2 * 4096];
+        p32le(&mut b, 0x40, 0xBEDA_107F);
+        p32le(&mut b, 0x44, 0x0001_0001);
+        p32le(&mut b, 0x48, 0x190);
+        p32le(&mut b, 0x4C, 1);
+        p32le(&mut b, 0x154, 1024);
+        p32le(&mut b, 0x158, 8192);
+        p32le(&mut b, 0x168, 512);
+        p64le(&mut b, 0x170, 16 * 4096);
+        p32le(&mut b, 0x178, 4096);
+        p32le(&mut b, 0x180, 16);
+        p32le(&mut b, 0x184, 2);
+        b[0x188] = 0x42;
+        for i in 0..16 {
+            p32le(&mut b, 1024 + i * 4, 0xFFFF_FFFF);
+        }
+        p32le(&mut b, 1024, 1);
+        p32le(&mut b, 1028, 0xFFFF_FFFE);
+        p32le(&mut b, 1032, 0);
+        b
+    }
+    fn vmdk() -> Vec<u8> {
+        let mut b = vec![0u8; 262 * 512];
+        b[0..4].copy_from_slice(b"KDMV");
+        p32le(&mut b, 4, 1);
+        p32le(&mut b, 8, 0b11);
+        p64le(&mut b, 12, 1024);
+        p64le(&mut b, 20, 128);
+        p64le(&mut b, 28, 1);
+        p64le(&mut b, 36, 1);
+        p32le(&mut b, 44, 4);
+        p64le(&mut b, 48, 3);
+        p64le(&mut b, 56, 2);
+        p64le(&mut b, 64, 6);
+        b[73] = b'\n';
+        b[74] = b' ';
+        b[75] = b'\r';
+        b[76] = b'\n';
+        let desc = b"# Disk DescriptorFile\nversion=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nRW 1024 SPARSE \"ok.vmdk\"\n";
+        b[512..512 + desc.len()].copy_from_slice(desc);
+        p32le(&mut b, 2 * 512, 4);
+        p32le(&mut b, 2 * 512 + 4, 5);
+        p32le(&mut b, 3 * 512, 4);
+        p32le(&mut b, 3 * 512 + 4, 5);
+        p32le(&mut b, 4 * 512, 6);
+        p32le(&mut b, 4 * 512 + 8, 134);
+        b
+    }
+    fn image(path: PathBuf) -> VmImage {
+        VmImage {
+            id: "x".into(),
+            name: "x".into(),
+            path,
+            guest: GuestOs::Linux,
+            created_unix: 1,
+            notes: String::new(),
+        }
+    }
+    fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+    fn verified(dir: &Path, name: &str, bytes: &[u8]) -> bool {
+        inspect_image(&write(dir, name, bytes)).format_verified
+    }
+
+    #[test]
+    fn proof15_clone_convert_format_pinned() {
+        let dir = fixture_dir("proof15-clone");
+        let q = write(&dir, "a.qcow2", &qcow2());
+        let plan = plan_clone_image(
+            &image(q.clone()),
+            &dir.join("c.qcow2"),
+            VmState::Stopped,
+            "qemu-img",
+        )
+        .unwrap();
+        assert_eq!(
+            plan.argv.as_ref().unwrap()[1..6],
+            ["convert", "-f", "qcow2", "-O", "qcow2"],
+            "clone must pin source format, not probe: {:?}",
+            plan.argv
+        );
+        // Raw source: pin raw (a raw file carrying qcow2 magic must
+        // never be probed as qcow2) and say it is unverified.
+        let r = write(&dir, "a.raw", &vec![0u8; 1024 * 1024]);
+        let plan = plan_clone_image(
+            &image(r),
+            &dir.join("c2.qcow2"),
+            VmState::Stopped,
+            "qemu-img",
+        )
+        .unwrap();
+        assert_eq!(
+            plan.argv.as_ref().unwrap()[1..6],
+            ["convert", "-f", "raw", "-O", "qcow2"]
+        );
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("unverified")),
+            "{:?}",
+            plan.warnings
+        );
+        // VDI source pins vdi.
+        let v = write(&dir, "a.vdi", &vdi());
+        let plan = plan_clone_image(
+            &image(v),
+            &dir.join("c3.qcow2"),
+            VmState::Stopped,
+            "qemu-img",
+        )
+        .unwrap();
+        assert_eq!(plan.argv.as_ref().unwrap()[3], "vdi");
+        // Corrupt / missing / unknown-format sources do not plan.
+        let bad = write(&dir, "bad.qcow2", b"not a disk at all........");
+        assert!(
+            plan_clone_image(
+                &image(bad),
+                &dir.join("c4.qcow2"),
+                VmState::Stopped,
+                "qemu-img"
+            )
+            .is_err(),
+            "corrupt source planned"
+        );
+        assert!(
+            plan_clone_image(
+                &image(dir.join("gone.qcow2")),
+                &dir.join("c5.qcow2"),
+                VmState::Stopped,
+                "qemu-img"
+            )
+            .is_err(),
+            "missing source planned"
+        );
+        let unk = write(&dir, "a.bin", &vec![0u8; 512]);
+        assert!(
+            plan_clone_image(
+                &image(unk),
+                &dir.join("c6.qcow2"),
+                VmState::Stopped,
+                "qemu-img"
+            )
+            .is_err(),
+            "unknown-format source planned"
+        );
+        let mut magic = vec![0u8; 512];
+        magic[0..4].copy_from_slice(b"QFI\xfb");
+        let sneaky = write(&dir, "sneaky.raw", &magic);
+        assert!(
+            plan_clone_image(
+                &image(sneaky),
+                &dir.join("c7.qcow2"),
+                VmState::Stopped,
+                "qemu-img"
+            )
+            .is_err(),
+            "foreign-magic raw planned"
+        );
+        // Mislabelled / relative destinations do not plan.
+        assert!(
+            plan_clone_image(
+                &image(q.clone()),
+                &dir.join("c.raw"),
+                VmState::Stopped,
+                "qemu-img"
+            )
+            .is_err(),
+            "qcow2 output named .raw planned"
+        );
+        assert!(
+            plan_clone_image(
+                &image(q.clone()),
+                Path::new("rel.qcow2"),
+                VmState::Stopped,
+                "qemu-img"
+            )
+            .is_err(),
+            "relative dest planned"
+        );
+        // Spawn gate: unpinned convert, wrong pin, mislabelled dest.
+        let hostile = |argv: Vec<String>| ImagePlan {
+            argv: Some(argv),
+            steps: vec![],
+            warnings: vec![],
+        };
+        let prog_path = write(&dir, "qemu-img", b"#!/bin/sh\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prog_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let prog = prog_path.display().to_string();
+        assert!(
+            image_command_plan(&hostile(vec![
+                prog.clone(),
+                "convert".into(),
+                "-O".into(),
+                "qcow2".into(),
+                q.display().to_string(),
+                dir.join("g.qcow2").display().to_string()
+            ]))
+            .is_err(),
+            "unpinned convert passed gate"
+        );
+        assert!(
+            image_command_plan(&hostile(vec![
+                prog.clone(),
+                "convert".into(),
+                "-f".into(),
+                "raw".into(),
+                "-O".into(),
+                "qcow2".into(),
+                q.display().to_string(),
+                dir.join("g.qcow2").display().to_string()
+            ]))
+            .is_err(),
+            "raw pin on qcow2 source passed gate"
+        );
+        assert!(
+            image_command_plan(&hostile(vec![
+                prog.clone(),
+                "convert".into(),
+                "-f".into(),
+                "qcow2".into(),
+                "-O".into(),
+                "qcow2".into(),
+                q.display().to_string(),
+                dir.join("g.raw").display().to_string()
+            ]))
+            .is_err(),
+            "mislabelled dest passed gate"
+        );
+        assert!(
+            image_command_plan(&hostile(vec![
+                prog,
+                "convert".into(),
+                "-f".into(),
+                "qcow2".into(),
+                "-O".into(),
+                "qcow2".into(),
+                q.display().to_string(),
+                dir.join("g.qcow2").display().to_string()
+            ]))
+            .is_ok(),
+            "pinned convert refused at gate"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof15_overlay_resize_snapshot_format_pinned() {
+        let dir = fixture_dir("proof15-overlay");
+        let snap = |kind: SnapshotKind, overlay: Option<PathBuf>| Snapshot {
+            id: "s".into(),
+            image_id: "x".into(),
+            name: "s1".into(),
+            parent: None,
+            kind,
+            overlay_path: overlay,
+            created_unix: 1,
+            description: String::new(),
+        };
+        // Overlay over a raw base must pin -F raw, not qcow2.
+        let r = write(&dir, "base.raw", &vec![0u8; 1024 * 1024]);
+        let plan = plan_snapshot_create(
+            &image(r.clone()),
+            &snap(SnapshotKind::ExternalOverlay, Some(dir.join("ov.qcow2"))),
+            VmState::Stopped,
+            "qemu-img",
+        )
+        .unwrap();
+        let argv = plan.argv.unwrap();
+        assert_eq!(
+            argv[argv.len() - 2],
+            "raw",
+            "overlay backing format not pinned to base: {argv:?}"
+        );
+        // Corrupt base does not plan an overlay.
+        let bad = write(&dir, "bad.qcow2", b"not a disk at all........");
+        assert!(
+            plan_snapshot_create(
+                &image(bad),
+                &snap(SnapshotKind::ExternalOverlay, Some(dir.join("ov2.qcow2"))),
+                VmState::Stopped,
+                "qemu-img"
+            )
+            .is_err(),
+            "overlay over corrupt base planned"
+        );
+        // Gate: -F qcow2 over the raw base refuses.
+        let hostile = ImagePlan {
+            argv: Some(vec![
+                "/usr/bin/qemu-img".into(),
+                "create".into(),
+                "-f".into(),
+                "qcow2".into(),
+                "-b".into(),
+                r.display().to_string(),
+                "-F".into(),
+                "qcow2".into(),
+                dir.join("ov3.qcow2").display().to_string(),
+            ]),
+            steps: vec![],
+            warnings: vec![],
+        };
+        assert!(
+            image_command_plan(&hostile).is_err(),
+            "wrong -F passed gate"
+        );
+        // Resize pins -f qcow2 in plan and gate.
+        let q = write(&dir, "a.qcow2", &qcow2());
+        let plan = plan_resize_image(&image(q.clone()), 1, VmState::Stopped, "qemu-img").unwrap();
+        assert_eq!(
+            plan.argv.as_ref().unwrap()[1..4],
+            ["resize", "-f", "qcow2"],
+            "{:?}",
+            plan.argv
+        );
+        let hostile = ImagePlan {
+            argv: Some(vec![
+                "/usr/bin/qemu-img".into(),
+                "resize".into(),
+                q.display().to_string(),
+                "1G".into(),
+            ]),
+            steps: vec![],
+            warnings: vec![],
+        };
+        assert!(
+            image_command_plan(&hostile).is_err(),
+            "unpinned resize passed gate"
+        );
+        // Internal snapshot is qcow2-only: raw refuses in plan+gate.
+        assert!(
+            plan_snapshot_create(
+                &image(r.clone()),
+                &snap(SnapshotKind::Internal, None),
+                VmState::Stopped,
+                "qemu-img"
+            )
+            .is_err(),
+            "internal snapshot on raw planned"
+        );
+        let hostile = ImagePlan {
+            argv: Some(vec![
+                "/usr/bin/qemu-img".into(),
+                "snapshot".into(),
+                "-c".into(),
+                "s1".into(),
+                r.display().to_string(),
+            ]),
+            steps: vec![],
+            warnings: vec![],
+        };
+        assert!(
+            image_command_plan(&hostile).is_err(),
+            "snapshot on raw passed gate"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof15_vdi_vmdk_contents_walked() {
+        let dir = fixture_dir("proof15-contents");
+        assert!(verified(&dir, "ok.vdi", &vdi()), "valid VDI");
+        assert!(verified(&dir, "ok.vmdk", &vmdk()), "valid VMDK");
+        // VDI: nonzero padding between block map and data, and
+        // appended trailing junk past the allocated extent.
+        let mut b = vdi();
+        b[4096] = 0xFF;
+        assert!(!verified(&dir, "gap.vdi", &b), "VDI gap junk verified");
+        let mut b = vdi();
+        b.extend_from_slice(&[0xFF; 512]);
+        assert!(
+            !verified(&dir, "trail.vdi", &b),
+            "VDI trailing junk verified"
+        );
+        // VMDK: nonzero header pad, delta parentCID, duplicate
+        // descriptor keys, extent-line junk, trailing junk.
+        let mut b = vmdk();
+        b[200] = 0xFF;
+        assert!(!verified(&dir, "pad.vmdk", &b), "VMDK header pad verified");
+        for (name, desc) in [
+            ("parent.vmdk", "# Disk DescriptorFile\nversion=1\nCID=12345678\nparentCID=12345678\nRW 1024 SPARSE \"ok.vmdk\"\n"),
+            ("dupver.vmdk", "# Disk DescriptorFile\nversion=1\nversion=1\nRW 1024 SPARSE \"ok.vmdk\"\n"),
+            ("duptype.vmdk", "# Disk DescriptorFile\nversion=1\ncreateType=\"monolithicSparse\"\ncreateType=\"monolithicSparse\"\nRW 1024 SPARSE \"ok.vmdk\"\n"),
+            ("badver.vmdk", "# Disk DescriptorFile\nversion=99\nRW 1024 SPARSE \"ok.vmdk\"\n"),
+            ("extjunk.vmdk", "# Disk DescriptorFile\nversion=1\nRW 1024 SPARSE \"ok.vmdk\" 7 junk\n"),
+            ("extoff.vmdk", "# Disk DescriptorFile\nversion=1\nRW 1024 SPARSE \"ok.vmdk\" 7\n"),
+        ] {
+            let mut b = vmdk();
+            b[512..1024].fill(0);
+            b[512..512 + desc.len()].copy_from_slice(desc.as_bytes());
+            assert!(!verified(&dir, name, &b), "{name} verified");
+        }
+        let mut b = vmdk();
+        b.extend_from_slice(&[0xFF; 512]);
+        assert!(
+            !verified(&dir, "trail.vmdk", &b),
+            "VMDK trailing junk verified"
+        );
+        // A quoted extent name containing spaces is a real
+        // file name, not extent-line junk.
+        let desc = "# Disk DescriptorFile\nversion=1\nRW 1024 SPARSE \"my disk.vmdk\" 0\n";
+        let mut b = vmdk();
+        b[512..1024].fill(0);
+        b[512..512 + desc.len()].copy_from_slice(desc.as_bytes());
+        assert!(
+            verified(&dir, "spaced.vmdk", &b),
+            "spaced extent name refused"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
