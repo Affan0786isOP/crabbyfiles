@@ -60,28 +60,33 @@ fn esc(t: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(t: &str) -> Result<String, String> {
-    let b = t.as_bytes();
-    let mut o = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            if i + 2 >= b.len() {
-                return Err("bad escape".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of catalog_search file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in catalog_search file"
+                ))
             }
-            o.push(
-                u8::from_str_radix(
-                    std::str::from_utf8(&b[i + 1..i + 3]).map_err(|_| "bad escape".to_string())?,
-                    16,
-                )
-                .map_err(|_| "bad escape".to_string())?,
-            );
-            i += 3
-        } else {
-            o.push(b[i]);
-            i += 1
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(o).map_err(|_| "not UTF-8".into())
+    out.push_str(rest);
+    Ok(out)
 }
 fn one_of(v: &str, a: &[&str], w: &str) -> Result<(), String> {
     if a.contains(&v) {

@@ -15,7 +15,9 @@
 //! action that needs explicit user confirmation at execution time.
 
 use crate::detection::{read_bounded_text, RuntimeInstall};
-use crate::textfmt::{esc, open_store_file, read_head_bytes, refuse_symlinked_store_parent, unesc};
+use crate::textfmt::{
+    esc, open_store_file, read_head_bytes, refuse_symlinked_store_parent, unesc_strict,
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1049,26 +1051,37 @@ impl PrefixRegistry {
                         other => other.parse::<i64>().ok().map(Some),
                     };
                     match (
+                        unesc_strict(id),
+                        unesc_strict(name),
+                        unesc_strict(path),
+                        unesc_strict(runtime),
                         PrefixKind::from_str(kind),
                         PrefixArch::from_str(arch),
                         created.parse::<i64>(),
                         last_used_unix,
                     ) {
-                        (Some(kind), Some(arch), Ok(created_unix), Some(last_used_unix)) => {
-                            Some(ManagedPrefix {
-                                id: unesc(id),
-                                name: unesc(name),
-                                path: PathBuf::from(unesc(path)),
-                                kind,
-                                arch,
-                                runtime_id: match unesc(runtime).as_str() {
-                                    "-" => None,
-                                    other => Some(other.to_string()),
-                                },
-                                created_unix,
-                                last_used_unix,
-                            })
-                        }
+                        (
+                            Some(id),
+                            Some(name),
+                            Some(path),
+                            Some(runtime),
+                            Some(kind),
+                            Some(arch),
+                            Ok(created_unix),
+                            Some(last_used_unix),
+                        ) => Some(ManagedPrefix {
+                            id,
+                            name,
+                            path: PathBuf::from(path),
+                            kind,
+                            arch,
+                            runtime_id: match runtime.as_str() {
+                                "-" => None,
+                                other => Some(other.to_string()),
+                            },
+                            created_unix,
+                            last_used_unix,
+                        }),
                         _ => None,
                     }
                 }
@@ -3347,5 +3360,15 @@ mod proof23_tests {
             got.warnings
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+    #[test]
+    fn proof31_unknown_escape_skips_not_rewrites_path_or_id() {
+        let text = "P\tpfx\\q1\tName\t/home/u/pfx\twine\twin64\t-\t7\t-\n\
+                    P\tpfx-2\tName\t/home/u/bad\\qpfx\twine\twin64\t-\t7\t-\n\
+                    P\tpfx-3\tName\t/home/u/good\twine\twin64\t-\t7\t-\n";
+        let (reg, skipped) = PrefixRegistry::parse(text);
+        assert_eq!(skipped, 2, "{:?}", reg.prefixes());
+        assert_eq!(reg.prefixes().len(), 1);
+        assert_eq!(reg.prefixes()[0].id, "pfx-3");
     }
 }
