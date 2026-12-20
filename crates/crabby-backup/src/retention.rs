@@ -553,12 +553,7 @@ fn year_bucket(created: u64) -> i64 {
 fn sanitize_id_for_explain(id: &str) -> String {
     let mut out = String::new();
     for c in id.chars().take(128) {
-        if c.is_control()
-            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}'
-                | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206f}' | '\u{feff}')
-        {
+        if c.is_control() || crate::has_invisible_format(&c.to_string()) {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             out.push(c);

@@ -117,7 +117,7 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "recovery kit {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("recovery kit {what} holds control characters"));
     }
     Ok(())
