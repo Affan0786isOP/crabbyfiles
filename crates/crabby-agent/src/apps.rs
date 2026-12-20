@@ -7637,13 +7637,219 @@ mod catalog_pin_tests {
             "backup.catalog_search_record",
             "store.ratings_histogram_list",
             "store.ratings_histogram_record",
+            // Union with chief/shell-next37: 161 shell/settings
+            // verbs below added on top of the HEAD list (no
+            // overlap with HEAD or the list above; deduped).
+            // Catalog pin stays provisional (see CATALOG_PIN);
+            // integrator measured recount after full merge.
+            // Shell surfaces (shell-next10): Start/tray/
+            // notification-center/taskbar-progress wiring
+            // (base pin 691 was stale: actual base 704; +8 = 712).
+            "shell.start_state",
+            "shell.start_apply",
+            "shell.tray_state",
+            "shell.tray_apply",
+            "shell.snooze_notification",
+            "shell.notification_groups",
+            "shell.taskbar_progress",
+            "shell.report_taskbar_progress",
+            // Shell-next11 surfaces (712 + 7 = 719; + 2 shell-next12 settings journal undo/redo = 721; + 4 shell-next13 taskbar pins/digest = 725; + 3 shell-next14 layout restore/session = 728; + 8 shell-next15 quick/switcher/idle/policy-audit = 736): desktop
+            // icons, lock policy (tighten-only), windows, tray
+            // status cluster + calendar agenda.
+            "shell.desktop_state",
+            "shell.desktop_apply",
+            "shell.lock_policy_state",
+            "shell.lock_policy_apply",
+            "shell.window_state",
+            "shell.window_apply",
+            "shell.tray_status",
+            // Shell-next12 settings journal (719 + 2 = 721).
+            "settings.undo_change",
+            "settings.redo_change",
+            // Shell-next13 taskbar pins + digest (721 + 4 = 725).
+            "shell.taskbar_pins",
+            "shell.taskbar_pin_apply",
+            "shell.digest_state",
+            "shell.digest_apply",
+            // Shell-next14 workspace layouts + session restore
+            // (725 + 3 = 728).
+            "shell.layout_restore_apply",
+            "shell.session_state",
+            "shell.session_apply",
+            // Shell-next15 quick/switcher/idle/policy-audit
+            // surfaces (728 + 8 = 736).
+            "shell.quick_state",
+            "shell.quick_apply",
+            "shell.switcher_state",
+            "shell.switcher_apply",
+            "shell.idle_state",
+            "shell.idle_apply",
+            "shell.policy_audit_state",
+            "shell.policy_audit_apply",
+            // Shell-next16 family/policy/search/plans surfaces
+            // (736 + 7 = 743).
+            "shell.family_state",
+            "shell.family_apply",
+            "shell.policy_state",
+            "shell.policy_apply",
+            "shell.search_prefs_state",
+            "shell.search_prefs_apply",
+            "shell.plans_preview",
+            // Shell-next17 sound/power/focus/devices surfaces
+            // (743 + 8 = 751).
+            "shell.sound_state",
+            "shell.sound_apply",
+            "shell.power_state",
+            "shell.power_apply",
+            "shell.focus_state",
+            "shell.focus_apply",
+            "shell.devices_state",
+            "shell.devices_apply",
+            // Shell-next18 update/apps/display/accounts
+            // surfaces (751 + 8 = 759).
+            "shell.update_state",
+            "shell.update_apply",
+            "shell.apps_state",
+            "shell.apps_apply",
+            "shell.display_state",
+            "shell.display_apply",
+            "shell.accounts_state",
+            "shell.accounts_apply",
+            // Shell-next19 personalization/network/
+            // time-language/privacy surfaces (759 + 8 = 767).
+            "shell.personalization_state",
+            "shell.personalization_apply",
+            "shell.network_state",
+            "shell.network_apply",
+            "shell.time_language_state",
+            "shell.time_language_apply",
+            "shell.privacy_state",
+            "shell.privacy_apply",
+            // Shell-next20 gaming/accessibility/multitasking/
+            // input surfaces (767 + 8 = 775).
+            "shell.gaming_state",
+            "shell.gaming_apply",
+            "shell.accessibility_state",
+            "shell.accessibility_apply",
+            "shell.multitasking_state",
+            "shell.multitasking_apply",
+            "shell.input_state",
+            "shell.input_apply",
+            // Shell-next21 grouped applet/registry surfaces
+            // (775 + 12 = 787).
+            "shell.fonts_text_state",
+            "shell.fonts_text_apply",
+            "shell.colour_state",
+            "shell.colour_apply",
+            "shell.speech_state",
+            "shell.speech_apply",
+            "shell.remote_state",
+            "shell.remote_apply",
+            "shell.storage_state",
+            "shell.storage_apply",
+            "shell.advanced_state",
+            "shell.advanced_apply",
+            // Shell-next22 non-Settings panels (787 + 8).
+            "shell.widgets_state",
+            "shell.widgets_apply",
+            "shell.clipboard_state",
+            "shell.clipboard_apply",
+            "shell.emoji_state",
+            "shell.emoji_apply",
+            "shell.snip_state",
+            "shell.snip_apply",
+            // Shell-next23 dedicated panels (795 + 8).
+            "shell.taskview_state",
+            "shell.taskview_apply",
+            "shell.quickedit_state",
+            "shell.quickedit_apply",
+            "shell.share_state",
+            "shell.share_apply",
+            "shell.greeter_state",
+            "shell.greeter_apply",
+            // Shell-next24 depth panels (803 + 8).
+            "shell.printqueue_state",
+            "shell.printqueue_apply",
+            "shell.flyout_state",
+            "shell.flyout_apply",
+            "shell.desktopmenu_state",
+            "shell.desktopmenu_apply",
+            "shell.oobe_state",
+            "shell.oobe_apply",
+            // Shell-next25 depth panels (811 + 8).
+            "shell.startrecs_state",
+            "shell.startrecs_apply",
+            "shell.trayoverflow_state",
+            "shell.trayoverflow_apply",
+            "shell.notifgroups_state",
+            "shell.notifgroups_apply",
+            "shell.searchproviders_state",
+            "shell.searchproviders_apply",
+            // Shell-next26 panels (819 + 14).
+            "shell.sessionpower_state",
+            "shell.sessionpower_apply",
+            "shell.windowrules_state",
+            "shell.windowrules_apply",
+            "shell.inputmethod_state",
+            "shell.inputmethod_apply",
+            "shell.layoutbackup_state",
+            "shell.layoutbackup_apply",
+            "shell.kiosk_state",
+            "shell.kiosk_apply",
+            "shell.shelldiag_state",
+            "shell.shelldiag_apply",
+            "shell.a11yshortcuts_state",
+            "shell.a11yshortcuts_apply",
+            // Shell-next27 panels (833 + 12).
+            "shell.extensions_state",
+            "shell.extensions_apply",
+            "shell.hostlegs_state",
+            "shell.hostlegs_apply",
+            "shell.staterepair_state",
+            "shell.staterepair_apply",
+            "shell.consistency_state",
+            "shell.consistency_apply",
+            "shell.perfbudget_state",
+            "shell.perfbudget_apply",
+            "shell.guestsession_state",
+            "shell.guestsession_apply",
+            // Shell-next28 host-leg executors (845 + 2).
+            "shell.hostexec_state",
+            "shell.hostexec_assess",
+            // Shell-next29 host legs (847 + 2).
+            "shell.hostlegs2_state",
+            "shell.hostlegs2_assess",
+            // Shell-next30 host-depth legs (849 + 2).
+            "shell.hostlegs3_state",
+            "shell.hostlegs3_assess",
+            // Shell-next31 host next-depth legs (851 + 2).
+            "shell.hostlegs4_state",
+            "shell.hostlegs4_assess",
+            // Shell-next32 host next2-depth legs (853 + 2).
+            "shell.hostlegs5_state",
+            "shell.hostlegs5_assess",
+            // Shell-next33 host next3-depth legs (855 + 2).
+            "shell.hostlegs6_state",
+            "shell.hostlegs6_assess",
+            // Shell-next34 host next4-depth legs (857 + 2).
+            "shell.hostlegs7_state",
+            "shell.hostlegs7_assess",
+            // Shell-next35 host next5-depth legs (859 + 2).
+            "shell.hostlegs8_state",
+            "shell.hostlegs8_assess",
+            // Shell-next36 host next6-depth legs (861 + 2).
+            "shell.hostlegs9_state",
+            "shell.hostlegs9_assess",
+            // Shell-next37 host next7-depth legs (863 + 2).
+            "shell.hostlegs10_state",
+            "shell.hostlegs10_assess",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 949; // PROVISIONAL union pin 949 = 772 (main+Browser+Explorer+MailCal provisional) + 81 incoming office descriptors + 96 incoming P1 verbs (backup +40, store +56; P1 union 542 = 446 provisional + 96); Store batch counted once (Leap-26 canonical, Leap-32 duplicates dropped); integrator must recount measured after Shell/full merge and update apps/bus/host/ttev pins together
+    const CATALOG_PIN: usize = 949; // PROVISIONAL union pin 949 = 772 (main+Browser+Explorer+MailCal provisional) + 81 incoming office descriptors + 96 incoming P1 verbs (backup +40, store +56; P1 union 542 = 446 provisional + 96); Store batch counted once (Leap-26 canonical, Leap-32 duplicates dropped); integrator must recount measured after Shell/full merge and update apps/bus/host/ttev pins together; Shell union (chief/shell-next37) adds 161 shell/settings verbs on top of this 949 provisional (incoming shell pin was 865 on its own base) -- pin intentionally left provisional, integrator must measured-recount after Shell/full merge and update apps/bus/host/ttev pins together
 }
 
 #[cfg(test)]

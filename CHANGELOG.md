@@ -1906,6 +1906,1509 @@ version (currently 0.2.0, pre-release; packaging prep on
   Mail and Calendar facades are registered exactly once
   in full (backup/store verbs remain other lanes').
 
+### Shell host next7-depth legs: indexer rank/D-Bus variant/Wayland input/WASM globals/IPP finishing/logind schedule/a11y collection/kiosk allowlist (2026-12-19)
+- **Ninth depth layer** over the shell-next28..36 host
+  legs (new `host_next7` module, all eight next7-depth
+  candidates built, no substitution, no new dependency):
+  indexer ranking depth (generated 600-document scoped
+  corpus, labelled generated, no user files read; BM25
+  ranking execution with monotone top-10, positional
+  phrase-query execution, prefix expansion and bounded
+  edit-distance fuzzy expansion over the term dictionary;
+  summary 0600); D-Bus depth (variant/dict signature
+  depth: complete-type parsing with dict-entry placement
+  and basic-key rules, variant unwrap model with contents
+  redacted to lengths, match-rule parser/validator,
+  error-name classification; no live bus connection,
+  subscription or mutating call); Wayland depth (keyboard
+  repeat delay/rate schedule model, relative-pointer
+  accumulation, pointer-lock region clamping, layer-shell
+  anchor geometry model with margins/stretch; no
+  compositor binding or input injection); extension
+  runtime depth 8 (i64/f64 arithmetic and mutable globals
+  executed, memory.grow/size over a bounded 4-page cap,
+  table get/set and ref.null subset, atomics/threads
+  refusal; audit 0600; first-party checksum allowlist
+  only, third-party refused before any opcode); IPP depth
+  (finishing/media-source/document-format negotiation
+  with named substitutions, printer-state-reasons parsing
+  with severity tally and unknown counting,
+  Get-Printer-Attributes read-only roundtrip against a
+  loopback fake server; encoder refuses mutating ops and
+  non-loopback URIs, nothing prints/cancels/subscribes);
+  logind depth (inhibit delay/block/block-weak assessment
+  model, scheduled-shutdown assessment only, cgroup
+  session path shape validation, session class/type
+  model; summary 0600; no power/lock/switch/inhibit-take
+  /schedule execution); AT-SPI depth (collection
+  match-rule query execution over a fixture tree, table
+  cell/header model, hypertext link-span model by offsets
+  only, value/range clamp/step/percent model;
+  fixture-executed, contents never stored); kiosk/IME
+  depth (app allowlist policy execution in a scoped
+  registry with nothing launched, https-only URL filter
+  model with subdomain matching and spoof-suffix denial,
+  IME composition state machine over lengths only with
+  nothing retained, OSK layer model, allowlist audit
+  hash-chain verification with tamper detection, 0600
+  counts-only). Card buttons (Rank / D-Bus variant /
+  Wayland input / WASM globals / IPP finishing /
+  Inhibit/schedule / A11y collection / Kiosk allowlist;
+  chrome i18n en/es/fr/de/ar), CLI `surfaces hostexec
+  indexer rank|rank-counts | dbus variant | wayland input
+  | wasm global | ipp finish | session schedule | a11y
+  collection | kiosk allowlist`, agent verbs
+  `hostlegs10_state` (sensitive, counts/journal tails) and
+  `hostlegs10_assess` (host-confirmation-only, plan/assess
+  only; no credential/unlock/power/print/extension-execute
+  verb or CLI op exists). Catalog 863 to 865 measured
+  from the pin test. 24 screenshots (hostnext7 x
+  Light/Dark/Glass). No live enforcement beyond
+  scoped/generated/fixture/loopback-fake-server execution
+  is claimed; real-host proof owed per TESTING_BACKLOG.
+
+### Shell host next6-depth legs: indexer scale/D-Bus fd/Wayland output/WASM vector/IPP progress/logind users/a11y action/kiosk watchdog (2026-12-19)
+- **Eighth depth layer** over the shell-next28..35 host
+  legs (new `host_next6` module, all eight next6-depth
+  candidates built, no substitution, no new dependency):
+  indexer scale depth (generated 5000-document scoped
+  corpus, labelled generated, no user files read;
+  inverted-index AND queries with measured latency
+  percentiles over 200 queries, segment compaction policy
+  execution 8->1, tombstone GC of 250 docs, integrity
+  audit hash chain with tamper detection; summary 0600);
+  D-Bus depth (fd-passing fixture model: header field 9
+  count + body indices parsed, SCM_RIGHTS never
+  sent/received and no live fd exists; serial/reply
+  correlation model with duplicate/unknown/expired
+  counting; fake-bus multi-call roundtrip over a scoped
+  Unix socket; recursive signature validator depth; names
+  redacted, no mutating live call); Wayland depth
+  (wl_output mode/transform model with preferred-mode
+  pick and rotated effective size, fractional-scale
+  120ths model, presentation-time feedback buckets,
+  tablet/touch counts-only models, fake-compositor depth
+  roundtrip over a scoped Unix socket); extension runtime
+  depth 7 (SIMD depth executed: f32x4 splat/add/mul/
+  extract lane0=7, i16x8 splat/add/extract lane3=123,
+  v128 store/load over bounded 64KiB linear memory;
+  relaxed-simd and memory64 refusal depth; custom
+  annotations parse with name-section hash only; audit
+  0600; first-party checksum allowlist only, third-party
+  refused before any opcode); IPP depth (job progress
+  polling against a loopback fake server, 3 read-only
+  Get-Job-Attributes polls to completed 10/10, supply
+  levels model with low/empty/unknown counting,
+  media/copies negotiation with named substitutions,
+  subscription event parse fixture; encoder refuses
+  mutating ops and non-loopback URIs, nothing
+  prints/cancels/subscribes); logind depth (user/session
+  enumeration fixture with names redacted to len+hash,
+  linger model, seat multi-session model with
+  switch assessment only, idle action schedule
+  assessment only; no power/lock/switch execution);
+  AT-SPI depth (action/keybinding models with conflict
+  counting, state-change diff execution over a fixture
+  tree, text boundary model by offsets only,
+  magnification tracking with viewport clamping;
+  fixture-executed, contents never stored); kiosk/IME
+  depth (watchdog/restart policy execution in a scoped
+  registry with backoff and restart cap, decisions
+  recorded and nothing launched/killed, IME candidate
+  learning refusal model with nothing retained, OSK swipe
+  model by path lengths only, session audit verification
+  execution with tamper detection, 0600 counts-only).
+  Card buttons (Scale / D-Bus FD / Wayland output / WASM
+  vector / IPP progress / Users/seat / A11y actions /
+  Kiosk watchdog; chrome i18n en/es/fr/de/ar), CLI
+  `surfaces hostexec indexer scale|scale-counts | dbus fd
+  | wayland output | wasm vector | ipp progress | session
+  users | a11y action | kiosk watchdog`, agent verbs
+  `hostlegs9_state` (sensitive, counts/journal tails) and
+  `hostlegs9_assess` (host-confirmation-only, plan/assess
+  only; no credential/unlock/power/print/extension-execute
+  verb or CLI op exists). Catalog 861 to 863 measured
+  from the pin test. 24 screenshots (hostnext6 x
+  Light/Dark/Glass). No live enforcement beyond
+  scoped/generated/fixture/loopback/fake-socket execution
+  is claimed; real-host proof owed per TESTING_BACKLOG.
+
+### Shell host next5-depth legs: indexer query/D-Bus signal/Wayland DnD/WASM SIMD/IPP template/logind session/a11y hyperlink/kiosk multi (2026-12-19)
+- **Seventh depth layer** over the shell-next28..34 host
+  legs (new `host_next5` module, all eight next5-depth
+  candidates built, no substitution, no new dependency):
+  indexer query depth (phrase/prefix/field query execution
+  over a scoped positional corpus with a fixed grammar and
+  malformed-query refusal, snippet model with offsets/
+  lengths/hash only, index stats, segment merge execution
+  over 0600 segment files with collision resolution,
+  watch-driven incremental update via snapshot diff;
+  document names hashed, contents never stored beyond the
+  scoped corpus, queries never logged); D-Bus depth
+  (signal emission encoder model for allowlisted signals,
+  never sent to a live bus, Properties.Set refusal encoder
+  refusing before any byte exists, peer-to-peer fake-socket
+  roundtrip over a scoped Unix socket, nested variant depth
+  parsing a{sv} holding ao and a nested variant, error-name
+  mapping model with unknown names never echoed; names
+  redacted, no mutating live call); Wayland depth
+  (wl_data_device drag-and-drop model with mime allowlist
+  and drop contents hashed+counted never stored,
+  wl_subsurface stacking model with ancestor-cycle refusal,
+  xdg_popup positioning model with anchor/gravity/constraint
+  flip+slide, keyboard repeat and pointer axis models,
+  fake-compositor depth roundtrip over a scoped Unix
+  socket); extension runtime depth 6 (SIMD v128 subset
+  executed: v128.const, i32x4.splat/add/sub/mul,
+  extract/replace lane, i8x16.shuffle; tail-call
+  return_call subset executed; exception-handling
+  try/catch, threads/atomics prefix and GC prefix refusal
+  depth; audit log 0600; first-party generated modules only
+  by checksum allowlist, third-party refused before any
+  opcode); IPP depth (job template attributes model
+  validated against printer-supported sets, printer
+  defaults negotiation with named substitutions,
+  subscription renewal lease model with create/renew send
+  refusal, scoped fake-server Get-Printer-Attributes
+  typed-groups roundtrip on 127.0.0.1 ephemeral; encoder
+  refuses mutating ops and non-loopback URIs, nothing
+  prints/subscribes/cancels); logind depth (session
+  class/type model with invalid-combination refusal, user
+  runtime dir model with hashed paths, inhibitor who/why
+  redaction model, scheduled power plan assessment only
+  with calendar-spec next-elapse model; no power/lock/
+  switch execution); AT-SPI depth (hyperlink/image/value
+  interface models with contents never stored, document
+  attributes model over an allowlist, focus tracking
+  execution in a fixture tree, announcement dedupe depth
+  with hashed text; fixture-executed); kiosk/IME depth
+  (multi-app session policy execution in a scoped registry
+  with concurrency cap and denied counting, IME language
+  switching model with RTL detection, OSK prediction model
+  with lengths only, lockdown audit export with hash chain
+  to a 0600 counts-only file).
+  Card buttons (Query / D-Bus signal / Wayland DnD / WASM
+  SIMD / IPP template / Session class / A11y links / Kiosk
+  multi; chrome i18n en/es/fr/de/ar), CLI `surfaces hostexec
+  indexer query|query-counts | dbus signal | wayland dnd |
+  wasm simd | ipp template | session class | a11y hyperlink
+  | kiosk multi`, agent verbs `hostlegs8_state` (sensitive,
+  counts/journal tails) and `hostlegs8_assess`
+  (host-confirmation-only, plan/assess only; no credential/
+  unlock/power/print/extension-execute verb or CLI op
+  exists). Catalog 859 to 861 measured from the pin test.
+  24 screenshots (hostnext5 x Light/Dark/Glass). No live
+  enforcement beyond scoped/fixture/loopback/fake-socket
+  execution is claimed; real-host proof owed per
+  TESTING_BACKLOG.
+
+### Shell host next4-depth legs: indexer persistence/D-Bus introspection/Wayland surface/WASM bulk/IPP jobs/logind inhibitors/a11y component/kiosk policy (2026-12-19)
+- **Sixth depth layer** over the shell-next28..33 host legs
+  (new `host_next4` module, all eight next4-depth
+  candidates built, no substitution, no new dependency):
+  indexer persistence (on-disk index format v2 executed
+  scoped: write/read/checksum-verify, v1-to-v2 migration,
+  corruption quarantine by rename-aside with nothing
+  deleted, tombstone compaction with measured byte
+  shrinkage, ranked query execution with verified ordering,
+  watch+index snapshot integration over a scoped corpus;
+  document names hashed, contents never stored, queries
+  never logged, symlinks refused); D-Bus depth
+  (method-return/error fixture parsing incl. error-name
+  header field with sender redacted, introspection XML
+  subset parser restricted to allowlisted interfaces with
+  DOCTYPE/ENTITY refusal, object-path and bus-name
+  validators, scoped fake-bus Properties.GetAll roundtrip
+  over a Unix socket with a{sv} counts only; no mutating
+  call); Wayland depth (wl_surface attach/commit state
+  machine with released-buffer reattach refusal,
+  damage/frame sequencing with out-of-order refusal,
+  xdg_toplevel configure states with serial ack discipline,
+  pointer/keyboard event models with contents never
+  stored, scoped fake-compositor create/attach/damage/
+  frame/commit roundtrip with frame-done + buffer release);
+  extension runtime depth 5 (multi-value returns via block
+  type-index arity, sign-extension ops, saturating
+  truncation, bulk memory copy/fill with bounds traps,
+  funcref table with call_indirect/ref.null/table.size,
+  component-model refusal distinct from third-party
+  refusal, audit log 0600; first-party generated modules
+  only by checksum allowlist, third-party refused before
+  any opcode); IPP depth (Validate-Job/Create-Job plan-only
+  builders with executed send refusal, Print-Job plan and
+  non-loopback URI refusal, printer-state-reasons severity
+  model with unknown reasons counted never retained,
+  document-format negotiation model with octet-stream
+  auto-sense skipped, scoped fake-server
+  Get-Job-Attributes roundtrip on 127.0.0.1 ephemeral;
+  nothing prints or creates jobs); logind depth (inhibitor
+  block/delay timing execution in scoped state with delay
+  cap, session idle/lock hint propagation, seat device
+  model from fixtures with sysfs paths hashed, power plan
+  assessment only; no power/lock/switch execution);
+  AT-SPI depth (component bounds containment/intersection/
+  point-hit, selection and table interface models with
+  contents never stored, event listener registration model
+  over allowlisted event classes, cache refresh plan;
+  fixture-executed); kiosk/IME depth (session policy
+  enforcement execution in a scoped registry with
+  confirm-token policy changes, IME candidate paging model
+  with lengths only, on-screen keyboard layout model, exit
+  audit journal 0600 with token-gated plan-only exit).
+  Card buttons (Persist / D-Bus introspect / Wayland
+  surface / WASM bulk / IPP jobs / Inhibitors / A11y
+  component / Kiosk policy; chrome i18n en/es/fr/de/ar),
+  CLI `surfaces hostexec indexer persist|persist-counts |
+  dbus introspect | wayland surface | wasm bulk | ipp jobs |
+  session inhibit-depth | a11y component | kiosk policy`,
+  agent verbs `hostlegs7_state` (sensitive, counts/journal
+  tails) and `hostlegs7_assess` (host-confirmation-only,
+  plan/assess only; no credential/unlock/power/print/
+  extension-execute verb or CLI op exists). Catalog 857 to
+  859 measured from the pin test. 24 screenshots
+  (hostnext4 x Light/Dark/Glass). No live enforcement
+  beyond scoped/fixture/loopback/fake-socket execution is
+  claimed; real-host proof owed per TESTING_BACKLOG.
+
+### Shell host next3-depth legs: recursive inotify/D-Bus live/Wayland live/WASM control/IPP attrs/logind/a11y registry/kiosk IME (2026-12-19)
+- **Fifth depth layer** over the shell-next28/29/30/31/32
+  host legs (new `host_next3` module, all eight next3-depth
+  candidates built, no substitution, no new dependency):
+  recursive inotify (scoped tree scan with depth/dir/file
+  caps and symlink refusal, watch-limit accounting with
+  whole-plan refusal over the limit, real recursive kernel
+  watches via the own-code syscall subset, dir create/delete
+  watch add/remove executed, rename cookie pairing,
+  coalescing, overflow-triggered rescan executed; names
+  counted, never stored); D-Bus live-if-present (session-bus
+  socket connect with timeouts + AUTH EXTERNAL / Hello /
+  GetNameOwner read-only execution when a socket exists,
+  honest unavailable otherwise, the same client executed
+  against a scoped fake bus on a Unix socket, signal
+  delivery queue with backpressure/coalescing and priority
+  retention; unique names/guid counted and redacted, no
+  mutating call); Wayland live-if-present (display socket
+  connect + wl_display.get_registry/sync roundtrip when
+  present, honest unavailable otherwise, the same client
+  executed against a scoped fake compositor, wl_shm pool
+  model with overlap/format/extent refusals, wl_buffer
+  lifecycle state machine, frame callback model);
+  extension runtime depth 4 (typed WASM interpreter depth:
+  i64/f32/f64 ops and conversions, block/loop/if/br control
+  flow, tables + call_indirect with exact type checks and
+  undefined-element traps, memory load/store bounds, fuel
+  accounting per opcode class, audit log 0600; first-party
+  generated modules only by checksum allowlist, third-party
+  and mutated modules refused before any opcode, FNV-1a
+  checksum with no cryptographic claim); IPP depth
+  (Get-Printer-Attributes and Get-Jobs request builders +
+  typed response parsers executed against a scoped fake
+  server on 127.0.0.1 with an ephemeral port, loopback
+  asserted both sides, subscription lease/event/sequence
+  model, job hold/release plan only with confirm-token
+  binding; the encoder refuses mutating ops, no real CUPS
+  contacted, nothing prints/holds/releases/cancels);
+  logind depth (session/seat property fixture model with
+  names counted/redacted and non-allowlisted keys refused,
+  inhibitor delay-lock timing execution in scoped state,
+  idle-hint propagation model, user-switching plan; no
+  power/lock/switch/credential execution); AT-SPI depth
+  (registry/application tree model with role/state/relation
+  allowlists, orphan/duplicate/cycle guards, editable-text
+  lengths model with contents never stored, announcement
+  priority queue with coalescing/expiry/counted drops);
+  kiosk/IME depth (app allowlist enforcement over a scoped
+  registry + process-launch plan with exec-prefix and
+  shell-metacharacter refusals, nothing launched, IME
+  composition state machine with preedit lengths only,
+  gesture sequence verifier with timing windows and replay
+  refusal). Card buttons run the legs (Recursive / D-Bus
+  live / Wayland live / WASM control / IPP attrs / Logind /
+  A11y registry / Kiosk IME, chrome i18n en/es/fr/de/ar);
+  CLI `surfaces hostexec indexer
+  recursive|recursive-counts`, `dbus live`, `wayland live`,
+  `wasm control`, `ipp attrs`, `session logind`,
+  `a11y registry`, `kiosk ime`, `assess <next3-plan>`. Two
+  agent verbs `hostlegs6_state` (sensitive, counts/journal
+  tails only) and `hostlegs6_assess`
+  (host-confirmation-only, plan/assess only; catalog 855
+  to 857, measured from the pin test). No live enforcement
+  beyond the scoped/fixture/loopback/fake-socket execution
+  above is claimed.
+
+### Shell host next2-depth legs: inotify/D-Bus signals/Wayland xdg/WASM interp/IPP localhost/lock-seat/a11y events/kiosk gate (2026-12-19)
+- **Fourth depth layer** over the shell-next28/29/30/31
+  host legs (new `host_next2` module, all eight next2-depth
+  candidates built, no substitution, no new dependency):
+  inotify watch (own-code inotify_init1/add_watch syscall
+  subset via the C library std already links, scoped demo
+  corpus, real create/modify/rename/delete kernel events
+  parsed and batched by kind, queue-overflow rescan model,
+  polling-diff fallback executed; names counted, never
+  stored); D-Bus signals (match-rule validation with a
+  fixed allowlist, eavesdrop/arg-filter/method-call rules
+  refused, subscription model with duplicate/cap refusals,
+  PropertiesChanged sa{sv}as and NameOwnerChanged sss
+  fixture parse plus owner-change model, truncation
+  hardening; live bus socket stat-only, unavailable on
+  this VM); Wayland xdg depth (wl_output/wl_seat/
+  xdg_wm_base event sequence model, xdg_surface
+  configure/ack state machine with stale/duplicate ack
+  refusals, fractional-scale numerator/120 model,
+  clipboard-offer model with mime allowlist and byte cap,
+  contents never stored; fixture-executed); extension
+  runtime depth 3 (fuel-metered WASM interpreter subset:
+  i32 arithmetic/locals, gated capability calls,
+  memory.grow cap, unreachable/divide traps, audit log
+  0600; first-party generated test modules only by
+  checksum allowlist, third-party code never executes,
+  FNV-1a checksum with no cryptographic claim); IPP/CUPS
+  depth (job/printer state-transition models,
+  attribute-group parser depth, real HTTP IPP
+  Get-Printer-Attributes framing executed against a
+  scoped fake server on 127.0.0.1 with an ephemeral port,
+  loopback asserted both sides; no real CUPS contacted,
+  nothing prints/cancels); logind/session depth
+  (inhibitor fd model with close-releases/dup-refcount/
+  delay-timeout, idle-action model, seat-attach fixture
+  model, session lock state machine; no power/session/
+  lock execution); AT-SPI depth (focus/state-change event
+  coalescing model, text-interface lengths/ranges model
+  with contents never stored, action-interface plan only);
+  kiosk/IME depth (launch-gate execution over a scoped
+  app registry with allow/deny reasons, IME candidate
+  commit model with composition lengths only and no typed
+  content retained, exit-gesture timing model). Card
+  buttons run the legs (Inotify watch / D-Bus signals /
+  Wayland xdg / WASM interp / IPP localhost / Lock +
+  seats / A11y events / Kiosk gate, chrome i18n
+  en/es/fr/de/ar); CLI `surfaces hostexec indexer
+  inotify|inotify-counts`, `dbus signals`, `wayland xdg`,
+  `wasm interp`, `ipp localhost`, `session lockseat`,
+  `a11y events`, `kiosk gate`, `assess <next2-plan>`. Two
+  agent verbs `hostlegs5_state` (sensitive, counts/journal
+  tails only) and `hostlegs5_assess`
+  (host-confirmation-only, plan/assess only; catalog 853
+  to 855, measured from the pin test). No live enforcement
+  beyond the scoped/fixture/loopback execution above is
+  claimed.
+
+### Shell host next-depth legs: watch/D-Bus props/Wayland/WASM/IPP hardening/inhibitors/a11y tree (2026-12-19)
+- **Third depth layer** over the shell-next28/29/30 host
+  legs (new `host_next` module, all seven next-depth
+  candidates built, no substitution, no new dependency):
+  indexer watch (scoped polling watcher with bounded
+  snapshot diff incl. rename detection, debounce
+  coalescing model, query-cache invalidation execution,
+  generated 600-file corpus scale run with measured
+  timing labelled, index corruption detection by checksum
+  and rebuild recovery with the corrupt copy renamed
+  aside, never deleted; queries never logged, agent
+  counts only); D-Bus properties depth (own-code wire
+  subset extended to org.freedesktop.DBus.Properties
+  Get/GetAll for a fixed read-only allowlist covering
+  org.freedesktop.DBus, login1 Manager read properties
+  and a11y Status, a{sv} variant parser with string
+  values length-only, AddMatch signal-subscription model
+  for allowlisted signals, truncation/mutation no-panic
+  hardening; fixture-executed, a live bus socket is
+  stat-only in this leg and absent on this VM); Wayland/
+  X11 protocol depth (wl_registry globals encode/parse,
+  wl_output geometry/mode/scale/done model with refused
+  out-of-range scale, wl_seat capability decode, xdg
+  ping/pong serial model, handshake state machine with
+  refused illegal transitions, X11 setup-reply fixture
+  parse counts-only; live sockets stat-only, no
+  compositor control); extension WASM depth (section
+  order, import/export tables, start-function refusal,
+  memory-limit refusal over a 64-page cap,
+  non-allowlisted import refusal, function/code count
+  match; capability-gate audit-log execution in scoped
+  state; update/rollback execution over scoped version
+  slots with hash verification and tamper refusal;
+  third-party code never executes, first-party test
+  modules only, no cryptographic signature claim); IPP
+  hardening (deep response parser with printer/job state
+  enums and state-reasons models incl. additional-value
+  reasons, every truncation prefix refused, single-byte
+  mutation sweep no-panic, localhost HTTP framing fixture
+  with content-length verification and chunked refusal,
+  127.0.0.1:631 connect probe; no IPP sent live, nothing
+  prints/cancels, names counted never shown); session
+  inhibitor depth (inhibitor lock model execution in
+  scoped state with allowlisted what/mode and
+  block/delay/allowed decisions, idle-hint model,
+  seat/session property diff execution from fixtures,
+  guest-switching plan depth; no real lock, switch or
+  power action); accessibility tree depth (AT-SPI
+  tree-walk model from a fixture with node/depth caps and
+  labelled truncation, announcement priority queue with
+  assertive preemption/expiry/coalescing, magnification
+  viewport model with scale and screen clamping; no typed
+  content stored). Card buttons run the legs (Watch index
+  / D-Bus props / Wayland proto / WASM deep / IPP hardened
+  / Inhibitors / A11y tree, chrome i18n en/es/fr/de/ar);
+  CLI `surfaces hostexec indexer watch|watch-counts`,
+  `dbus props`, `wayland proto`, `wasm deep`, `ipp
+  hardened`, `session inhibit`, `a11y tree`, `assess
+  <next-plan>`. Two agent verbs `hostlegs4_state`
+  (sensitive, counts/journal tails only) and
+  `hostlegs4_assess` (host-confirmation-only, plan/assess
+  only; catalog 851 to 853, measured from the pin test).
+  On this VM the D-Bus/Wayland/IPP legs report honest
+  unavailable; no live enforcement beyond the
+  scoped/fixture execution above is claimed.
+
+### Shell host-depth legs: indexer/D-Bus/IPP/runtime/compositor/session/a11y (2026-12-19)
+- **Second depth layer** over the shell-next28/29 host legs
+  (new `host_deep` module, all seven depth candidates
+  built, no substitution, no new dependency): indexer
+  depth (scoped v2 index with mtime/size/hash change
+  detection, rename detection by hash, tombstones for
+  removals, compaction execution with backup copy,
+  term-frequency + recency ranked query, integrity
+  re-hash verify and rebuild-plan execution in the scoped
+  demo corpus; queries never logged, agent counts only);
+  a D-Bus read-only client in own-code pure-Rust wire
+  subset over a Unix socket (AUTH EXTERNAL, Hello,
+  ListNames, GetNameOwner of org.freedesktop.DBus only,
+  strict caps/timeouts, counts-only redaction; no mutating
+  method-call encoder exists; absent bus is unavailable,
+  never fake-healthy); CUPS IPP read-only depth
+  (Get-Printer-Attributes/Get-Jobs request encoding and
+  response parsing executed over recorded-shape fixtures,
+  localhost-only 127.0.0.1:631 connect probe, no IPP sent
+  live, printer/job names counted never shown; no
+  print/cancel); extension runtime depth (WASM core-module
+  validation model with component-model refusal, manifest
+  validation, in-process capability gate for first-party
+  test modules only: declared vs granted vs attempted,
+  deny-by-default, fuel/memory/call counter caps,
+  revocation enforced in the gate; third-party code still
+  never executes); compositor protocol depth (Wayland/X11
+  socket stat depth, wl_display get_registry handshake
+  encode/parse over a recorded fixture, DRM connector
+  mode counts from sysfs with no serials, window sync
+  diff execution in scoped state); session depth (logind
+  seat/session property parsing from recorded fixtures
+  plus live read-only counts, idle/inhibitor model
+  execution in scoped state, lock/session action journal;
+  no power/session execution); accessibility depth
+  (AT-SPI registry fixture app-tree counts, screen-reader
+  announcement queue model, magnification/focus tracking
+  model in scoped state; no typed content stored). Card
+  buttons run the legs (Deep index / Probe D-Bus / Probe
+  IPP / Runtime gate / Deep compositor / Deep session /
+  Deep access, chrome i18n en/es/fr/de/ar); CLI `surfaces
+  hostexec indexer deep|deep-counts`, `dbus probe`, `ipp
+  probe`, `ext-runtime gate`, `compositor deep`, `session
+  deep`, `a11y deep`, `assess <deep-plan>`. Two agent
+  verbs `hostlegs3_state` (sensitive, counts/journal tails
+  only) and `hostlegs3_assess` (host-confirmation-only,
+  plan/assess only; catalog 849 to 851, measured from the
+  pin test). On this VM the D-Bus/IPP/Wayland/AT-SPI legs
+  report honest unavailable; no live enforcement beyond
+  the scoped/fixture execution above is claimed.
+
+### Shell host legs: session/CUPS/indexer/IME/compositor/kiosk/sandbox executors (2026-12-19)
+- **Next executor layer** behind the remaining host legs
+  (`host_exec`, all seven legs built, no substitution):
+  session/power read-only probes (fixed-argv `loginctl
+  list-sessions/list-seats --no-legend` parsed to counts
+  only, `/run/user` and seat entry counts, environment
+  presence redacted, sysfs power-supply type counts and
+  sleep-state capability tokens; action plans stay
+  non-executing, no power/session execution exists);
+  CUPS/print read-only probes (fixed-argv `lpstat
+  -r/-p/-o/-d` parsed to printer/queue counts with names,
+  owners and titles redacted, CUPS socket stat, PPD count;
+  no print/pause/cancel execution); a real scoped indexer
+  (walk with file/depth/size caps and skip rules, symlinks
+  counted and never followed, hidden/VCS/build dirs
+  skipped, token index written 0600 in the scoped state
+  dir, incremental added/changed/unchanged/removed counts,
+  measured build/query timing, panel query rows with
+  relative paths and counts-only agent form, queries never
+  logged or sent to a web provider); IME/accessibility
+  (input-method and AT-SPI environment presence redacted,
+  AT-SPI bus socket stat, candidate-window model execution
+  in scoped state with counts only and no typed input ever
+  accepted or stored, accessibility shortcut conflict
+  re-check execution over panel state); compositor
+  read-only probes (display/session environment presence
+  redacted, DRM card/connector/connected/EDID-presence
+  counts with serials never parsed, window/desktop sync
+  plan; no compositor control execution); kiosk lockdown
+  model execution in scoped state (launch-plan
+  allowed/denied decisions incl. deny-by-default unknown
+  apps, exit-gesture verification model with persisted
+  counters; no real session lockdown); and the extension
+  sandbox capability proof harness (declared vs granted vs
+  simulated attempted access for panel/actions/tray/
+  search/network/filesystem/credentials, deny by default,
+  credentials always denied, attempt log 0600; nothing
+  executes third-party code). Card buttons run the legs
+  (Probe session / Probe CUPS / Build index / Probe IME /
+  Probe display / Kiosk proof / Sandbox proof, chrome i18n
+  en/es/fr/de/ar); CLI `surfaces hostexec session|cups|
+  indexer|ime|compositor|kiosk|sandbox|assess`. Two agent
+  verbs `hostlegs2_state` (sensitive, counts/journal tails
+  only) and `hostlegs2_assess` (host-confirmation-only,
+  plan/assess only; agents cannot run probes, power
+  actions, printing, indexing, composition, compositor
+  control, kiosk lockdown or third-party code; catalog
+  847 to 849, measured from the pin test). Absent host
+  services report unavailable/degraded, never fake-healthy
+  (on this VM: loginctl degraded with no logind, CUPS and
+  IME/AT-SPI unavailable, no compositor session). Remaining
+  shell backlog: real-host proof of every leg (live
+  logind/CUPS/compositor/IME/kiosk/accessibility bus,
+  display-manager guest enforcement, extension runtime
+  with cryptographic verification). No live enforcement
+  beyond the scoped execution above is claimed.
+
+### Shell host-leg executors: repair/probes/layout/measured-perf/extension-verify/guest-isolation (2026-12-19)
+- **First real host legs** behind the shell-next27 panels
+  (`host_exec`, all six candidates built, no substitution):
+  state-repair integrity scan of the actual guarded panel
+  state files in a scoped directory with schema detection,
+  rename-aside quarantine execution (never deletes),
+  migration execution to canonical current schema and
+  per-surface reset-to-default, backup copy first;
+  diagnostics probes from a fixed read-only allowlist
+  (`/proc`/sysfs facts, environment presence redacted,
+  D-Bus socket stat, fixed-argv `lpstat -r` /
+  `systemctl --version`, no shell, 2s timeout, output cap
+  and redaction; absent services report unavailable, never
+  fake-healthy); layout export/diff/apply/rollback
+  execution on scoped state files (diff counts and changed
+  pref keys only); a measured performance harness (panel
+  parse/serialize, scoped state load/save, search-corpus
+  query; labelled methodology, percentiles, budget
+  comparison labelled proxy, no telemetry); extension
+  manifest signature-structure and checksum-chain
+  verification offline with trust states, revocation-list
+  handling and a capability grant ledger that records host
+  decisions (FNV-1a checksum evidence, explicitly not a
+  cryptographic signature; nothing executes third-party
+  code); guest per-user state-dir isolation proof,
+  shared-device rule enforcement and scoped guest wipe
+  execution (no credentials). Destructive execution needs
+  a confirm token bound to the exact plan hash shown
+  (scan/diff/verify/proof), via CLI `surfaces hostexec
+  repair|probes|layout|perf|extensions|guest|assess`;
+  card buttons run only the non-destructive legs
+  (Run scan / Run probes / Measure / Verify / Layout diff /
+  Isolation proof, chrome i18n en/es/fr/de/ar, Arabic
+  next27 chrome strings corrected from German). Two agent
+  verbs `hostexec_state` (sensitive, counts/journal tails
+  only) and `hostexec_assess` (host-confirmation-only,
+  plan/assess only; agents cannot execute probes, repairs,
+  resets, applies or wipes or grant capabilities; catalog
+  845 to 847, measured from the pin test). Executors touch
+  only a scoped state directory (absolute, symlinked
+  components refused), journal counts/module names only,
+  state files 0600. Remaining shell backlog: compositor/
+  session/CUPS/indexer/IME/kiosk/accessibility legs,
+  extension runtime/sandbox enforcement, display-manager
+  guest enforcement and real-host proof. No live
+  enforcement beyond the scoped execution above is claimed.
+
+### Shell extension-host/host-leg-executor/state-repair/consistency-audit/perf-budget/guest-session panels (2026-12-19)
+- **Six whole shell panels end-to-end**, the layer below
+  the panels, from an audit of base a4c8436b: no extension/
+  plugin host existed (first-party applet backends only),
+  host-leg execution was scattered per-surface plans with
+  no leg registry, state repair was a diagnostics report
+  row, and there was no consistency audit, resource-budget
+  or guest/multi-user model; all six candidates built, no
+  substitution. One shared model each (`shell_panels`)
+  across the shell cards "extension-host-depth" /
+  "host-leg-executor-depth" / "state-repair-depth" /
+  "consistency-audit-depth" / "perf-budget-depth" /
+  "guest-session-depth" (search deep links, chrome i18n
+  en/es/fr/de/ar), CLI `surfaces
+  extensions|hostlegs|staterepair|consistency|perfbudget|
+  guestsession state|plan|set|add|remove|move|reset`, and
+  twelve agent verbs (catalog 833 to 845, measured from
+  the pin test; state sensitive, host-confirmation-only,
+  tighten-only). Extension host: manifest model
+  (id/version/declared capabilities), deny-by-default
+  sandbox (no network/filesystem/credential access by
+  default, credentials never declarable), install/enable/
+  disable/remove plans, signed/unsigned/revoked/unknown
+  trust states, inventory; nothing executes third-party
+  code and agents cannot grant capabilities or enable
+  extensions. Host-leg executor: per-leg registry
+  (compositor, session/power, CUPS, indexer, IME, kiosk,
+  accessibility, layout, diagnostics) with health states,
+  exact probe commands/D-Bus names as plan data (never
+  executed from the panel), per-leg fallback and an
+  append-only redacted journal model. State repair:
+  integrity scan model across panel state files,
+  rename-aside quarantine plan (never deletes), schema
+  migration registry, per-surface reset-to-default with
+  confirm, backup-before-repair. Consistency audit:
+  card/CLI/agent/i18n/screenshot seam completeness,
+  orphan state files, duplicate-verb detection, i18n key
+  parity and gallery coverage findings with severity,
+  report-only, auto-fix always refused. Performance
+  budgets: per-surface memory/CPU/startup estimates,
+  startup and frame budgets, warning thresholds, all
+  labelled estimates with no fake measurements. Guest/
+  multi-user: guest session model (off by default),
+  per-user state isolation, shared-device rules, account
+  switching linked to session/power, no credential
+  handling. Guarded applet-backend state files
+  (canonicalized, atomic 0600, symlink/corrupt refused,
+  strict parsers, bounds refuse, never clamp). No
+  credential, unlock, power-execute, extension-execute,
+  probe-execute, repair-execute, reset-execute or delete
+  verb or CLI op exists (asserted in tests); agents
+  cannot fake leg health, state integrity, audit
+  findings or budget status, and labels are redacted in
+  agent rows. Remaining shell backlog: panel and
+  design-surface backlog empty; only the real host legs
+  themselves (extension runtime/sandbox enforcement,
+  executor probes, repair/migration execution, measured
+  performance, guest session enforcement) and real-host
+  proof remain. No live enforcement is claimed.
+
+### Shell session-power/window-rules/input-method/layout-backup/kiosk/diagnostics/accessibility-shortcuts panels (2026-12-19)
+- **Seven whole shell panels end-to-end** from a full shell
+  audit of base 5a4781dc: session/power existed only as the
+  core SessionAction model plus greeter/power settings,
+  window rules and kiosk/assigned-access did not exist,
+  input methods were keyboard settings rows, layout backup
+  covered workspace layouts only, diagnostics were scattered
+  graphics/privacy rows, and accessibility shortcuts were
+  settings rows; no substitution, existing surfaces not
+  rebuilt. One shared model each (`shell_panels`) across the
+  shell cards "session-power-depth" / "window-rules-depth" /
+  "input-method-depth" / "layout-backup-depth" /
+  "kiosk-depth" / "shell-diagnostics-depth" /
+  "accessibility-shortcuts-depth" (search deep links, chrome
+  i18n en/es/fr/de/ar), CLI `surfaces
+  sessionpower|windowrules|inputmethod|layoutbackup|kiosk|
+  shelldiag|a11yshortcuts state|plan|set|add|remove|move|
+  clear|reset`, and fourteen agent verbs (catalog 819 to
+  833, measured from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Session/power:
+  sign-out/switch/lock/sleep/restart/shutdown plans (never
+  executed), confirmations, menu ordering, fast user
+  switching, restore list. Window rules: per-app desktop,
+  always-on-top, opacity floor, position/size memory, focus,
+  conflict detection, apply preview. Input methods: methods,
+  candidate window, composition, per-app memory, switching
+  shortcuts; typed content never stored or logged. Layout
+  backup: validated JSON export/import plan, diff preview,
+  conflict strategies, secrets/contents excluded. Kiosk:
+  single/multi-app model, allowed apps, exit plan, lockdown
+  toggles, honest enforcement notes. Diagnostics: component
+  inventory, state-file health report, counters labelled
+  estimates, redacted export plan. Accessibility shortcuts:
+  magnifier/narrator/contrast/sticky bindings with Input
+  conflict detection and high-contrast toggle plan. Guarded
+  applet-backend state files (canonicalized, atomic 0600,
+  symlink/corrupt refused, strict parsers, bounds refuse,
+  never clamp). No credential, unlock, power-execute,
+  sign-out, launch or kiosk-exit verb exists; agents cannot
+  enable/disable kiosk or weaken lockdown, enable session
+  restore of sensitive apps, or expose layout contents
+  beyond counts; app/user/snapshot labels are redacted in
+  agent rows. Execution is preview plans with honest
+  host-leg refusals. Remaining shell backlog: the panel
+  backlog is empty; only host-leg depth, the extension/
+  plugin host product decision and real-host proof remain.
+
+### Shell Start-recommendations/taskbar-overflow/notification-grouping/search-provider depth panels (2026-12-19)
+- **The four depth candidates named by shell-next24 are now
+  dedicated panels**: audit of base bb93129e found Start
+  recommendations only as StartSurface pinned/Recommended
+  rows, tray overflow only as tray/taskbar overflow flyouts,
+  notification grouping only as the notification center/digest
+  model, and search providers only as the search overlay/
+  federation model; none had a depth card/CLI/agent seam, so
+  no substitution was needed and existing surfaces were not
+  rebuilt. They now share one model each (`shell_panels`)
+  across the shell cards "start-recommendations-depth" /
+  "taskbar-overflow-depth" / "notification-grouping-depth" /
+  "search-provider-depth" (search deep links, chrome i18n
+  en/es/fr/de/ar), CLI `surfaces
+  startrecs|trayoverflow|notifgroups|searchproviders
+  state|plan|set|add|remove|move|clear|reset`, and eight
+  agent verbs `shell.startrecs_state`/`startrecs_apply`,
+  `trayoverflow_state`/`trayoverflow_apply`,
+  `notifgroups_state`/`notifgroups_apply`,
+  `searchproviders_state`/`searchproviders_apply` (catalog
+  811 to 819, measured from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Start
+  recommendations: recent/most-used/pinned model with
+  per-type apps/files/websites toggles, pinned folders,
+  most-used management, clear history (confirm token),
+  Personalization layout link, reasons labelled heuristic,
+  no telemetry. Taskbar overflow: tray show/hide/always-show
+  per icon, overflow corner behaviour, combine mode/labels/
+  badges, jump-list recent/pinned counts with clear,
+  alignment link, multi-monitor rules. Notification
+  grouping: per-app group priority/expand-collapse/
+  breakthrough rules, priority ordering, quiet-hours Focus
+  link, history-retention link, banner-action counts,
+  critical breakthrough list; contents never stored or
+  returned. Search providers: apps/files/settings/web/
+  calendar/mail/contacts registry with per-provider enable/
+  order/caps, web privacy (queries never logged, provider
+  choice, safe search), indexing-scope Search link,
+  highlights/tips toggles. Guarded applet-backend state
+  files (canonicalized, atomic 0600, symlink/corrupt
+  refused, strict parsers, bounds refuse, never clamp). No
+  credential, unlock, launch, open-file or search-execute
+  verb exists; agents cannot enable recommendations/history
+  exposure, always-show sensitive tray indicators, enable
+  notification breakthrough, or enable the web provider/
+  query logging; file names, jump-list paths, notification
+  contents and search queries are redacted or never stored.
+  Execution is preview plans with honest host-leg refusals
+  (compositor Start/taskbar, notification daemon, search/
+  indexer owed). Remaining shell backlog: no named
+  dedicated-panel/depth candidate from the shell-next24
+  audit remains; host-leg depth (compositor Start/taskbar/
+  notifications/search, CUPS, flyouts/desktop, installer/
+  OOBE session) and real-host proof remain.
+
+### Shell print-queue/flyout/desktop-menu/OOBE depth panels (2026-12-19)
+- **Host-leg depth for the four already-covered surfaces is
+  now dedicated panels**: audit of base 5672f6b1 found print
+  queue only as Devices/CUPS settings rows, battery/network/
+  volume only as Power/Network/Sound surfaces plus tray,
+  desktop arrangement only as DesktopSurface icons, and OOBE
+  only as installer/first-boot surfaces; none had a depth
+  card/CLI/agent seam, so no substitution was needed and
+  existing surfaces were not rebuilt. They now share one
+  model each (`shell_panels`) across the shell cards
+  "print-queue-depth" / "flyout-depth" /
+  "desktop-menu-depth" / "oobe-depth" (search deep links,
+  chrome i18n en/es/fr/de/ar), CLI `surfaces
+  printqueue|flyout|desktopmenu|oobe
+  state|plan|set|add|remove|move|clear|reset`, and eight
+  agent verbs `shell.printqueue_state`/`printqueue_apply`,
+  `flyout_state`/`flyout_apply`,
+  `desktopmenu_state`/`desktopmenu_apply`,
+  `oobe_state`/`oobe_apply` (catalog 803 to 811, measured
+  from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Print queue: jobs
+  model (queued/printing/paused/error/done, pages, copies,
+  duplex/colour), pause/resume/cancel/reorder plans, honest
+  modelled printer status, default printer + Devices link,
+  toner/paper warnings; nothing prints or cancels without
+  the CUPS leg. Flyout: one unified card, per-device battery
+  levels with labelled time-remaining estimate and Power
+  link, known networks/data-usage link to Network with
+  airplane/VPN states, output/input devices, per-app mixer
+  link to Sound, spatial state, volume cap; no divergent
+  state. Desktop menu: sort/group/auto-arrange, icon
+  size/spacing, show/hide system icons, desktop folder
+  location, context-menu entries model with new folder/file
+  templates and display/personalize deep links, alignment
+  grid. OOBE: steps model (language, keyboard, network,
+  account, privacy, apps, finish), skip rules with privacy
+  never skippable, completion/resume state and progress
+  persistence, never blocks existing users, account step
+  presence-flags only. Guarded applet-backend state files
+  (canonicalized, atomic 0600, symlink/corrupt refused,
+  strict parsers, bounds refuse, never clamp). No
+  credential, unlock, PIN, print-execute, cancel-execute or
+  power-execute verb exists; agents cannot enable printer
+  sharing, network discoverability, desktop icon exposure of
+  system locations, or OOBE privacy skips, or raise
+  volume/brightness beyond caps; document titles and
+  device/network labels are redacted in agent rows.
+  Execution is preview plans with honest host-leg refusals
+  (CUPS, compositor flyouts/desktop, installer/OOBE session
+  owed). Remaining shell backlog: no named dedicated-panel
+  or depth gap from the shell-next23 audit; Start
+  recommendations, taskbar overflow, notification grouping
+  and search-provider depth plus real-host proof remain.
+
+### Shell task-view/quick-tile/share/greeter panels (2026-12-19)
+- **Shell-next22's four remaining dedicated panels are shared
+  surfaces**: task-view desktop overview, quick-settings
+  tile-edit, share sheet with nearby sharing, and lock-screen
+  greeter now share one model each (`shell_panels`) across the
+  shell cards "task-view-overview" / "quick-tile-edit" /
+  "share-sheet" / "lock-greeter" (search deep links, chrome
+  i18n en/es/fr/de/ar), CLI `surfaces
+  taskview|quickedit|share|greeter
+  state|plan|set|add|remove|move|clear|reset`, and eight agent
+  verbs `shell.taskview_state`/`taskview_apply`,
+  `quickedit_state`/`quickedit_apply`, `share_state`/
+  `share_apply`, `greeter_state`/`greeter_apply` (catalog 795
+  to 803, measured from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Task view: window
+  thumbnails modelled per desktop, desktop strip
+  create/rename/close with window-migration plan, timeline
+  integration, shortcuts, per-desktop wallpaper link. Quick
+  tiles: catalogue grid add/remove/reorder, brightness/volume
+  sliders linked to Display/Sound, per-tile state sourced from
+  existing surfaces, edit-mode persistence. Share: targets
+  model, nearby discovery plan with honest no-radio state,
+  PIN/QR accept flow (auto-accept always refused), encrypted
+  transfer plan; nothing sent. Greeter: user list, sign-in
+  option presence flags only (no credential handling), lock
+  notification privacy, accessibility entry points, power menu
+  plan, wallpaper/status link to Personalization. Guarded
+  applet-backend state files (canonicalized, atomic 0600,
+  symlink/corrupt refused, bounds refuse, never clamp). No
+  share-send, unlock, credential, PIN, pairing or
+  power-execute verb exists; agents cannot enable nearby
+  discoverability, lock-screen exposure or share targets.
+  Execution is preview plans with honest host-leg refusals
+  (compositor overview/tiles, nearby radio, greeter/session
+  owed).
+
+### Shell widgets/clipboard/emoji/snip panels (2026-12-19)
+- **Four non-Settings shell panels are shared surfaces**: with
+  the Settings model-only backlog empty (shell-next21), an audit
+  of the non-Settings shell surfaces found Start, tray/overflow,
+  notification center, taskbar progress/pins, quick settings,
+  Alt-Tab switcher, desktop icons, lock policy, window/workspace
+  and search-privacy already wired (shell-next10..15, not
+  rebuilt), standalone crabby-widgets/crabby-clipboard/
+  crabby-lock/crabby-login/crabby-quicksettings apps present,
+  but no shell seam for the widgets board, clipboard history
+  panel, emoji/symbol/GIF picker or snipping tool. They now
+  share one model each (`shell_panels`) across the shell cards
+  "widgets-board" / "clipboard-history" / "emoji-picker" /
+  "snipping-tool" (search deep links, chrome i18n
+  en/es/fr/de/ar), CLI `surfaces widgets|clipboard|emoji|snip
+  state|plan|set|add|remove|move|clear|reset`, and eight agent
+  verbs `shell.widgets_state`/`widgets_apply`,
+  `clipboard_state`/`clipboard_apply`, `emoji_state`/
+  `emoji_apply`, `snip_state`/`snip_apply` (catalog 787 to 795,
+  measured from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Widgets: catalogue
+  (clock/weather/calendar/tasks/photos/system/news/traffic),
+  add/remove/resize/reorder, per-widget refresh, board layout
+  persistence; weather/news/traffic are seeded local data
+  labelled no-network, precise location refuses (coarse city
+  only, redacted for agents), telemetry refuses. Clipboard:
+  text/image/file entries, pin/delete/clear-all with confirm
+  token, sensitive-content masking (preview never persisted),
+  password-manager entries never stored, caps/retention,
+  history/sync toggles linked to Advanced, keyboard plan;
+  agent rows are counts/metadata only, contents never returned.
+  Emoji: categories, local search, recents/favourites,
+  skin-tone variants, symbols/kaomoji tabs, insert plan, local
+  seeded GIFs (no network fetch); glyphs are picker data, card
+  shows names (no tofu), chrome stays SVG. Snip:
+  rectangle/window/fullscreen/freeform modes, delay timer,
+  annotation toolbar model (pen/highlighter/eraser/crop),
+  save/copy/share and recording preview plans, capture
+  metadata only (no pixels). Persistence is guarded
+  applet-backend state files (canonicalized, atomic 0600,
+  symlink/corrupt refused, strict parsers, bounds refuse with
+  out-of-bounds wording, never clamp). No capture-execute,
+  paste, insert, share-send, credential, PIN or unlock verb
+  exists; agents cannot enable clipboard history/sync, widget
+  news/location, recording audio or cursor capture, unmask
+  sensitive entries, or grow caps/retention. Execution is
+  preview plans with honest host-leg refusals (compositor,
+  clipboard portal, input method, capture pipeline owed).
+
+### Shell fonts/colour/speech/remote/storage/advanced surfaces (2026-12-19)
+- **The remaining applet/registry models are shared surfaces**:
+  a fresh audit of every `settings_*` module found sixteen
+  models with no Settings-card / surfaces-CLI / agent-verb
+  entry point (twelve with no surface reference at all, four
+  only read by the applet-plans preview or for a shared type).
+  They are grouped into six coherent surfaces, every model key
+  reachable via the canonical `<module>:<key>` grammar plus
+  `surface.<extra>` preferences and add-lines/remove-line for
+  list entries, over guarded applet-backend state files
+  (canonicalized, atomic 0600, symlink/corrupt refused, strict
+  parsers refuse unknown/duplicate/non-canonical keys, bounds
+  refuse with out-of-bounds wording, never clamp):
+  Fonts & text (`settings_fonts` + `settings_charmap`; UI/mono/
+  serif families, smoothing/hinting, variable-font axes,
+  fallback order, install/remove preview plans), Colour &
+  effects (`settings_color`; ICC profiles/assignments/intent
+  with a Display link, accent history, transparency/animation/
+  visual effects, cursor theme/size), Speech & typing
+  (`settings_speech`; recognizer profiles, dictation/voice
+  commands, recognition/dictation language, TTS voice/rate
+  with a narrator link, typing suggestions/autocorrect/
+  multilingual/hardware-keyboard suggestions, voice-typing
+  plan, recordings never retained), Remote & casting
+  (`settings_remote` + `settings_phone_modem`; remote desktop
+  enable/port/network-level-auth/allowed users, assistance
+  invitations, casting discoverable/PIN-requirement plan,
+  nearby-sharing link, phone-link/cross-device plan),
+  Storage & maintenance (`settings_storage` +
+  `settings_storage_spaces` + `settings_optimize`; volumes,
+  storage-sense cleanup rules preview that never deletes,
+  save locations, pools, optimize schedule), and Advanced &
+  system (`settings_env`, `settings_config_editor`,
+  `settings_explorer_options`, `settings_scheduler`,
+  `settings_troubleshoot`, `settings_power_plans`, report-only
+  `settings_graphics_diag`; about/device specs read-only and
+  honest, clipboard history/sync, sensor/rotation lock,
+  tablet mode, developer options with tighten-only agent
+  rules). Settings cards "fonts-text" / "colour-effects" /
+  "speech-typing" / "remote-casting" / "storage-maintenance"
+  / "advanced-system" (search/category deep links, chrome
+  i18n en/es/fr/de/ar), CLI `surfaces fonts-text|colour|
+  speech|remote|storage|advanced ...`, and twelve agent verbs
+  `shell.fonts_text_state`/`fonts_text_apply`,
+  `colour_state`/`colour_apply`, `speech_state`/
+  `speech_apply`, `remote_state`/`remote_apply`,
+  `storage_state`/`storage_apply`, `advanced_state`/
+  `advanced_apply` (catalog 775 to 787, measured from the pin
+  test; state sensitive, apply host-confirmation-only,
+  tighten-only: remote/casting/developer-mode/discovery/
+  clipboard-sync/speech/dictation/scheduler/optimize/
+  storage-sense cannot be enabled by an agent, speech
+  protections cannot be weakened, cleanup retention cannot
+  be shortened, env/config values and agent-permission keys
+  are user-only; no credential/unlock/remote-secret/PIN verb
+  exists, credential-shaped keys/names refuse everywhere and
+  env/config/task-arg values are redacted in state rows).
+  Execution is preview plans with honest refusals: nothing
+  installs a font, applies a profile, speaks, records,
+  connects, casts, dials, deletes, trims, pools, runs a task
+  or applies a fix. With this bundle the settings model-only
+  backlog is empty; host backend legs remain owed per surface.
+
+### Shell gaming/accessibility/multitasking/input surfaces (2026-12-19)
+- **Gaming & captures is a shared surface**: the 4,017-line
+  `settings_gaming` model had no shared entry point (verified:
+  only lib/registry rows and the compat crate's own parser
+  referenced it). `GamingSurface` drives game mode, game bar
+  and overlay toggles with shortcuts, captures (background
+  recording, max length, audio source, HDR capture plan,
+  replay buffer estimate), GPU preference with a Display
+  surface link, per-game profiles with launch-plan previews,
+  controller settings, FPS limiter, compat profiles, honest
+  anti-cheat notes and an unmeasured (never fabricated)
+  network-latency row, over the guarded backend state file
+  (canonicalized, atomic 0600, corrupt state refuses, bounds
+  refuse, never clamp). Settings "gaming-captures" card, CLI
+  `surfaces gaming ...`, agent `shell.gaming_state`
+  (sensitive) / `gaming_apply` (host-confirmation-only,
+  tighten-only: an agent cannot enable overlay/game-bar/
+  capture/recording or lengthen recording; no launch or
+  recording verb exists; recordings are never retained by
+  settings).
+- **Accessibility & vision is a shared surface**: the
+  2,434-line `settings_accessibility` model was model-only
+  (the ui/app a11y types are separate models).
+  `AccessibilitySurface` drives vision (text size with a
+  Display density link, magnifier zoom/increment/mode/follow,
+  colour filters including protanopia/deuteranopia/
+  tritanopia/achromatopsia with intensity, high-contrast
+  themes, cursor size/colour, text-cursor indicator),
+  hearing (mono audio with a Sound link, captions style with
+  contrast-checked preview, visual alerts/flash), interaction
+  (sticky/filter/toggle keys, on-screen keyboard, eye-control
+  and voice-access plans) and narrator settings (voice/rate/
+  pitch/verbosity) with honest backend notes, behind the
+  Settings "accessibility-vision" card, CLI
+  `surfaces accessibility ...`, and agent
+  `shell.accessibility_state` (sensitive) /
+  `accessibility_apply` (tighten-only: an agent cannot
+  disable or weaken accessibility features, enable flash
+  alerts or destructive voice commands).
+- **Multitasking & windows is a shared surface**: the
+  4,273-line `settings_multitasking` model was reached only
+  by the switcher's Alt-Tab prefs read. `MultitaskingSurface`
+  drives snap windows/layouts with snap assist and computed
+  snap-plan rects, Alt-Tab scope/order plus open-windows-vs-
+  tabs counts, virtual desktop count/names/rename with a
+  Personalization background link, tiling, shake and
+  title-bar minimise behaviours, timeline/activity and
+  cross-device resume prefs, and a Focus surface link,
+  behind the Settings "multitasking-windows" card, CLI
+  `surfaces multitasking ...`, and agent
+  `shell.multitasking_state` (sensitive) /
+  `multitasking_apply` (tighten-only: timeline/resume cannot
+  be enabled by an agent; no window-move or desktop-switch
+  verb exists).
+- **Input & devices is a shared surface**: the 2,716-line
+  `settings_input` model had host-executor helpers nothing
+  drove. `InputSurface` drives keyboard (repeat delay/rate,
+  cursor blink, shortcut remap with conflict detection,
+  touch keyboard), mouse (primary button, pointer
+  speed/precision, scroll lines/page, inactive-window
+  scroll), touchpad (taps, 3/4-finger gestures, sensitivity,
+  palm rejection), pen (handedness, button shortcuts,
+  pressure-curve preview) and touch (feedback, gestures),
+  bounds refusing, behind the Settings "input-devices" card,
+  CLI `surfaces input ...`, and agent `shell.input_state`
+  (sensitive) / `input_apply` (tighten-only: an agent cannot
+  enable devices or remap shortcuts; no credential, unlock
+  or remote-secret verb exists). Catalog pin 767 to 775.
+  No live enforcement is claimed: compositor, libinput,
+  magnifier/filter/narrator, capture and controller host
+  legs are owed (see docs/TESTING_BACKLOG.md).
+
+### Shell personalization/network/time-language/privacy surfaces (2026-12-19)
+- **Personalization & theme is a shared surface**: the
+  6,649-line `settings_personalization` model had no shared
+  entry point. `PersonalizationSurface` drives theme
+  (Light/Dark/System/Glass), contrast-checked accent colour
+  (low-contrast accents refuse with the measured ratio),
+  wallpaper picture/slideshow/solid with fit modes and
+  per-monitor choices, lock screen picture/status app/fun
+  facts (off by default), Start layout with pinned/
+  recommended toggles, taskbar alignment/badges/widgets/
+  weather/overflow pins, fonts via the density scales,
+  colours/transparency/title-bar accent, and saved themes
+  with export/import plans, over the guarded backend state
+  file (canonicalized, atomic 0600, corrupt state refuses,
+  bounds refuse). Settings "personalization-theme" card, CLI
+  `surfaces personalization ...`, agent
+  `shell.personalization_state` (sensitive) /
+  `personalization_apply` (host-confirmation-only; an agent
+  cannot grow lock/Start exposure).
+- **Network & internet is a shared surface**:
+  `NetworkSurface` drives the connection inventory model
+  (ethernet/Wi-Fi/VPN/cellular counts and link states,
+  honest no-backend states, no addresses shown), known
+  Wi-Fi network management (forget/auto-connect/metered;
+  no passwords stored or shown), VPN profiles and connect
+  plans (no credentials), validated proxy manual/script
+  settings, data usage with limits, airplane mode, hotspot
+  plan and read-only adapter properties, behind the
+  Settings "network-internet" card, CLI
+  `surfaces network ...`, and agent `shell.network_state`
+  (sensitive) / `network_apply` (tighten-only; an agent
+  cannot enable radios, hotspot or proxy, and no connect or
+  password verb exists). Nothing connects or disconnects
+  without the NetworkManager/wpa_supplicant host leg.
+- **Time & language is a shared surface**:
+  `TimeLanguageSurface` drives date/time (auto set/timezone
+  from the named zone list, manual plan, 12/24h, first day
+  of week), region/format previews (locale, currency/date/
+  number), display/input languages with add/remove/move
+  plans, keyboard layouts and switching, speech/typing
+  (dictation, suggestions, autocorrect) and additional
+  clocks, behind the Settings "time-language" card, CLI
+  `surfaces time-language ...`, and agent
+  `shell.time_language_state` (sensitive) /
+  `time_language_apply` (tighten-only; clock sync cannot be
+  weakened). Precise location is never stored.
+- **Privacy & security is a shared surface**:
+  `PrivacySurface` drives per-capability app permissions
+  (camera/microphone/location/files/contacts/calendar)
+  with decision previews, diagnostics level, activity
+  history, advertising ID, app-launch tracking, a
+  search-permissions link to the Search surface,
+  find-my-device plan, device-encryption state and
+  firewall/antivirus status (read-only honest), behind the
+  Settings "privacy-security" card, CLI
+  `surfaces privacy ...`, and agent `shell.privacy_state`
+  (sensitive) / `privacy_apply` (tighten-only; granting is
+  user-only, telemetry stays locked off). Catalog pin
+  759 to 767.
+
+### Shell update/apps/display/accounts surfaces (2026-12-19)
+- **Update & recovery is a shared surface**: the 3,602-line
+  `settings_system_update` model had no shared entry point.
+  `UpdateSurface` drives channel, auto check/download, check
+  interval, active hours, restart policy, metered updates,
+  bounded pause windows, restart scheduling with pending-
+  restart state, delivery-optimization preferences and the
+  optional/driver list over the guarded backend state file
+  (canonicalized, atomic 0600, corrupt state refuses, bounds
+  refuse), with check history recorded honestly (a check
+  records the attempt and reports unavailable, never "up to
+  date") and recovery as preview plans only (reset keep/
+  remove files, reset settings, advanced startup, restore
+  points list/create, go-back; gates reported, nothing
+  installs, reboots or resets). Settings "update-recovery"
+  card, CLI `surfaces update ...`, agent
+  `shell.update_state` (sensitive) / `update_apply`
+  (host-confirmation-only; an agent cannot shorten pause
+  protection or force a restart).
+- **Apps & default apps is a shared surface**:
+  `AppsSurface` drives the installed-apps inventory model
+  (size, install date, source; caller-registered records
+  labelled as such), capability-checked per-extension/
+  protocol/MIME defaults with conflict detection (orphans,
+  slot-vs-default disagreement, alias shadowing),
+  browser/mail/music/video/photo/maps slots,
+  reset-to-recommended preview plan, startup apps with
+  impact ratings and delays, execution aliases and per-app
+  offline storage, behind the Settings "apps-defaults" card,
+  CLI `surfaces apps ...`, and agent `shell.apps_state`
+  (sensitive) / `apps_apply` (tighten-only; granting a
+  default or alias is user-only). Uninstall/modify are
+  preview plans; nothing is installed or removed.
+- **Display & graphics is a shared surface**:
+  `DisplaySurface` drives the per-monitor arrangement model
+  (position, resolution, refresh, scale, orientation, main
+  display; overlap, gap and missing-main arrangements
+  refused with reasons), duplicate/extend/second-only modes
+  as a stored plan with the compositor host leg named,
+  night-light schedule, strength and location mode
+  (approximate only; precise location is never stored), HDR
+  per display (refused without panel support), colour
+  profile assignment, per-app graphics preference
+  (power-saving/high-performance) and text-size/density
+  presets using the existing density system's presets and
+  bounds, behind the Settings "display-graphics" card, CLI
+  `surfaces display ...`, and agent `shell.display_state`
+  (sensitive) / `display_apply` (tighten-only,
+  host-confirmation-only; nothing is reconfigured).
+- **Accounts & sign-in is a shared surface**:
+  `AccountsSurface` shows the read-only local account list
+  and roles, your-info name/picture plan, sign-in options as
+  presence flags only (password/PIN/picture/security key/
+  fingerprint/face; no credential material ever, credential-
+  shaped state keys refuse), require-sign-in policy, dynamic
+  lock, guest toggle, family list linked to the Family
+  surface, sync preference toggles (master switch honestly
+  unavailable, no sync service) and work/school connection
+  state (pending only until a provider leg exists), behind
+  the Settings "accounts-signin" card, CLI
+  `surfaces accounts ...`, and agent `shell.accounts_state`
+  (sensitive) / `accounts_apply` (tighten-only,
+  host-confirmation-only; no credential/unlock verb).
+- Search/Personalization rows deep-link to the four cards;
+  chrome strings localized en/fr/es/de/ar. Catalog pin
+  751 to 759. Host backend legs (package manager/update
+  backend and snapshot backend, default-apps registry/
+  xdg-mime, compositor display apply, accountsservice/
+  logind) remain owed and are named in every outcome.
+
+### Shell sound/power/focus/devices surfaces (2026-12-19)
+- **Sound & microphone is a shared surface**: the 6,800-line
+  `settings_sound` model had registry rows over defaults but no
+  shared entry point. `SoundSurface` drives output/input device
+  selection, master/input/per-app volume and mute, spatial,
+  system/alert sounds, mono audio and microphone privacy
+  (access mode, per-app grants, capture indicator, capture
+  decision preview) over the guarded backend state file
+  (canonicalized, atomic 0600, corrupt state refuses, bounds
+  refuse), with the Settings "sound-mic" card, CLI
+  `surfaces sound ...`, and agent `shell.sound_state`
+  (sensitive) / `sound_apply` (mic loosening user-only,
+  host-confirmation-only; no test tone, no capture).
+- **Power & battery is a shared surface**: `PowerSurface`
+  shows the live sysfs battery/AC readout (honest no-battery
+  state), effective profile, AC/battery screen/sleep timeouts,
+  lid/power-button actions, battery-saver threshold/override,
+  critical/charge-limit settings, sign-in/dynamic lock and
+  per-app policies, plus an energy-recommendations audit,
+  behind the Settings "power-battery" card, CLI
+  `surfaces power ...`, and agent `shell.power_state`
+  (sensitive) / `power_apply` (tighten-only; nothing sleeps,
+  hibernates or shuts down).
+- **Notifications & focus is a shared surface**:
+  `FocusSurface` drives global banners/sounds/badges/history/
+  grouping, per-app enabled/banner/breakthrough/minimum
+  priority, lock-screen preview, focus profiles, focus
+  sessions and manual do-not-disturb, with a delivery-decision
+  preview (no notification content read), behind the Settings
+  "focus" card, CLI `surfaces focus ...`, and agent
+  `shell.focus_state` (sensitive) / `focus_apply`
+  (exposure loosening user-only, host-confirmation-only).
+- **Devices & autoplay is a shared surface**:
+  `DevicesSurface` shows read-only sysfs inventory (Bluetooth
+  adapters/radio block, USB/printer/scanner/camera/pen counts,
+  honest no-adapter state) and drives Bluetooth/discoverable/
+  scan timeout, autoplay per media class, default
+  printer/scanner/camera/pen/Bluetooth-audio, pen and camera
+  indicator prefs, with pair/test-page/scan plan previews that
+  refuse without inventory, behind the Settings "devices"
+  card, CLI `surfaces devices ...`, and agent
+  `shell.devices_state` (sensitive) / `devices_apply`
+  (discoverable/autoplay loosening user-only,
+  host-confirmation-only; nothing pairs, connects, prints or
+  scans, no pairing-secret verb).
+- Search/Personalization rows deep-link to the four cards;
+  chrome strings localized en/fr/es/de/ar. Catalog pin
+  743 to 751. Host backend legs (PulseAudio/PipeWire + mic
+  portal, power-profiles-daemon/logind, notification daemon,
+  BlueZ/CUPS/SANE) remain owed and are named in every outcome.
+
+### Shell family/policy/search/plans surfaces (2026-12-19)
+- **Family safety is a shared surface**: child profiles were
+  readable only through the family-gate seam. `FamilySurface`
+  drives add/remove child, screen-time/bedtime limits, blocked
+  categories, web filter and purchase approval over the applet
+  backend state file (canonicalized, atomic 0600, corrupt state
+  refuses writes), with a decision preview (enforcement stays
+  the family-gate login/lock seam), the Settings "family"
+  card, CLI `surfaces family ...`, and agent
+  `shell.family_state` (sensitive) / `family_apply`
+  (tighten-only, host-confirmation-only at the bus).
+- **Group policy is editable through one entry point**: the
+  policy catalog was consumed by `policy_gate` but editable
+  nowhere shared. `PolicySurface` shows effective state +
+  winning scope + shadowed entries and sets catalog policies
+  in computer/user scope behind the Settings "policy" card,
+  CLI `surfaces policy ...`, and agent `shell.policy_state` /
+  `policy_apply` (tighten-only: an agent cannot re-enable its
+  own access; host-confirmation-only).
+- **Search privacy prefs are a shared surface**:
+  `SearchSurface` exposes allowlisted index/web/history/agent
+  toggles and bounded numbers (bounds refuse, never clamp),
+  index root/exclusion counts and validation, and an
+  agent-action decision preview - never queries, paths or
+  history content - behind the Settings "search-privacy"
+  card, CLI `surfaces search-privacy ...`, and agent
+  `shell.search_prefs_state` (sensitive) / `search_prefs_apply`
+  (tighten-only). Writes persist as `ext.search.*` overrides
+  via atomic merge-save.
+- **Applet plans have a preview consumer**: the pure
+  optimize/pool/color/remote/modem/speech planners had no
+  consumer at all. `PlansSurface` previews stored-state
+  summary, optimize and pool plans over caller-supplied facts
+  (labelled as such; system/boot pool members and unknown
+  media refuse/skip honestly), remote session decisions
+  (key-only assumption stated; no connection), and dial/speech
+  refusals where no backend inventory exists. Preview only:
+  nothing spawns, trims, pools, assigns, dials, speaks or
+  connects. Settings "plans" card, CLI `surfaces plans ...`,
+  agent `shell.plans_preview`.
+- Search/Personalization rows deep-link to the four cards;
+  chrome strings localized en/fr/es/de/ar. Catalog pin
+  736 to 743.
+
+### Shell quick/switcher/idle/audit surfaces + taskbar close (2026-12-19)
+- **Quick Settings is a shared surface**: the panel was
+  GUI-only and layout edits bypassed any shared entry point.
+  `QuickSurface` drives tile show/hide/move/reset (atomic
+  0600 layout store), toggle/slider as stored preferences
+  with an honest Partial host-backend leg (agent/CLI never
+  spawn radio/volume commands; the GUI panel still runs the
+  real backends), panel state with availability honesty and
+  settings-health findings, the Settings "quick" card, CLI
+  `surfaces quick state|show|hide|move|reset|toggle|slider`,
+  and agent `shell.quick_state`/`quick_apply`.
+- **Alt-Tab switcher prefs are shared**: `SwitcherSurface`
+  persists grouping/scope/order/minimized/wrap/thumbnails/
+  quick-switch/width atomic 0600 (bounds refuse), previews
+  the exact tiles the strip would show (thumbnails stay
+  descriptor-only without a compositor channel), and drives
+  the Settings "switcher" card, CLI `surfaces switcher ...`,
+  and agent `shell.switcher_state` (sensitive: titles) /
+  `switcher_apply`. Strip chips write through the same store.
+- **Idle/session-services state is readable**: `IdleSurface`
+  reports display/lock/sleep/hibernate deadlines from the
+  power plan + lock policy, an allowlisted actuator argv
+  preview (plan only, never executed here; Wayland
+  display-off refused honestly), and the session-services
+  loop status seam counts, behind the Settings "idle" card,
+  CLI `surfaces idle state|lock`, and agent
+  `shell.idle_state`/`idle_apply` (tighten-only; still no
+  credential/unlock verb anywhere).
+- **Policy audit log has a read side**: the session loop
+  recorded decisions nothing could read. `PolicyAuditSurface`
+  summarizes by verdict/policy, filters newest-first, and
+  prunes to the newest N (corrupt logs refuse, evidence
+  preserved) behind the Settings "audit" card, CLI
+  `surfaces audit state|prune`, and agent
+  `shell.policy_audit_state` (sensitive) /
+  `policy_audit_apply` (host-confirmation-only at the bus).
+- **Taskbar close-window menu entries**: right-click menus
+  now include Close window / Close all N windows when the
+  app has WM-model windows (previously dropped); closing is
+  model state, Partial without a compositor channel.
+- Search/Personalization rows deep-link to the four cards;
+  chrome strings localized en/fr/es/de/ar. Catalog pin
+  728 to 736.
+
+### Shell workspace layouts + session restore GUI (2026-12-19)
+- **Workspace layouts are a shared surface**: the Leap-10
+  layout model was agent-only over an in-memory store (saves
+  vanished with the adapter; no GUI/CLI path). `LayoutSurface`
+  persists it atomic 0600, refuses writes over a corrupt
+  store instead of resetting it, and drives the Settings
+  "layouts" card (capture current windows, restore preview
+  with diff vs current, duplicate, rename text entry,
+  delete), CLI `surfaces layouts list|export|diff|preview|
+  capture|restore|duplicate|rename|delete|hotkey`, and the
+  existing agent layout verbs (now reload/persist the same
+  store) plus `shell.layout_restore_apply`. Restore moves
+  open windows in the shared WM model; missing-app launches
+  are an honest Partial host leg, never spawned here.
+- **Session restore is live**: the Leap-13 planner had no
+  snapshot persistence. Saved sessions + restore policy now
+  serialize bounded/escaped (corruption refuses whole with
+  line numbers, control characters stripped on capture) in
+  atomic 0600 stores behind `SessionSurface`: Settings
+  "session" card (health score/notes, restore preview with
+  skips, save/clear snapshot, minimized/focus toggles), CLI
+  `surfaces session state|preview|capture|clear|restore|
+  minimized|focus`, agent `shell.session_state` (counts/
+  health only, no titles) and `shell.session_apply`.
+  Capture reads the live WM model (focus rank from MRU, no
+  invented crash history); restore places running windows,
+  launches stay a Partial paced-wave host leg.
+- **Search/Settings find them**: Personalization rows for
+  layouts/session open the cards and are in the search
+  overlay corpus (deep-link lands on the card); chrome
+  strings localized en/fr/es/de/ar.
+- Catalog pin 725 to 728 (layout restore apply, session
+  state/apply; session state is a sensitive routine read).
+
+### Shell journal buttons, taskbar pins, digest, search federation (2026-12-19)
+- **Settings journal GUI closed**: the Settings "history"
+  panel gains real Undo/Redo buttons (plus Ctrl+Z /
+  Ctrl+Shift+Z / Ctrl+Y while the panel is open) sharing one
+  journal step with the agent verbs and new
+  `crabby-shell settings undo|redo --confirm`. Redacted and
+  bulk reset/import/profile entries are skipped and counted,
+  never guessed; a refusal restores the cursor exactly, and
+  bulk markers can no longer block earlier undo entries.
+  GUI, quick-settings sliders and CLI settings writes now
+  journal like agent writes. No credential/unlock verb.
+- **Taskbar pins are a shared surface**: `TaskbarSurface`
+  wraps the pin store + jump lists (atomic 0600, legacy
+  config pins migrated on first load, model cap 64 instead
+  of the GUI's old 10). GUI pin/unpin/move, the pinned-app
+  menu (jump recents/tasks, clear recents, move left/right;
+  close-window omitted, no compositor channel), unread
+  badges derived from the notification center, CLI
+  `surfaces taskbar ...` and agent
+  `shell.taskbar_pins`/`shell.taskbar_pin_apply` all use it.
+  Pinning validates against known apps; nothing launches.
+- **Notification digest is live**: persisted opt-in policy
+  (off by default; schedules, per-app immediate/digest/
+  exclude rules, critical bypass), held state, toast
+  holding, scheduled + manual release with per-app summary,
+  Notifications digest bar (turn on/off, release now), CLI
+  `surfaces notifications digest ...` and agent
+  `shell.digest_state`/`shell.digest_apply`. Disabling
+  releases everything held; invalid policies refuse.
+- **Search federation reaches the overlay**: the federation
+  planner now breaks overlay score ties within groups
+  (tier, pinned boost from Start/taskbar pins, cross-source
+  app/recent dedup) without shrinking recall, and Settings
+  > Search private mode / record-queries off suppresses
+  recents and history display/recording in the GUI. The
+  agent search path still receives no recents or files.
+- Catalog pin 721 to 725 (taskbar pins x2, digest x2;
+  pin reads are sensitive: recent paths and routine).
+
+### Shell surfaces shared-model: wm/desktop parity, lock enforcement, settings journal (2026-12-19)
+- **One window model, no bypass**: `WindowSurface` loses
+  `DerefMut` and its public manager field; launch/seed/
+  Alt-Tab/workspace writes all go through
+  `WindowAction::AddWindow`/apply with persistence.
+  `wm.*` live registration now attaches the same persisted
+  window-session file as `shell.window_*` and the GUI
+  (reload before each call, bounded commit after each
+  mutation), instead of an empty adapter-local model;
+  `shell.window_state/apply`, desktop and lock verbs likewise
+  reload shared stores before reading/writing. Model-only
+  close stays refused on `wm.close` / Partial on
+  `shell.window_apply` (no compositor channel).
+- **Desktop grid/metas parity**: suite icons, metas
+  construction (suite first, colliding file shadowed,
+  512 bound) and viewport grid geometry are single shared
+  functions in `shell_surfaces`; GUI, agent bus and CLI all
+  use them. The bus/CLI no longer scan files only or assume
+  a fixed 12x8 grid (stored resolution + UI/icon scale).
+- **Lock/login policy enforcement**: new
+  `crabby-auth::lock_policy` reads the shell
+  `lock-policy.txt` fail-closed (exact header or restrictive
+  defaults; bounded read; corrupt fields default safe).
+  crabby-lock applies idle/lock-on-sleep/preview-privacy/
+  media visibility and lockout backoff from it; crabby-login
+  applies the lockout backoff. No credential/unlock/sign-in
+  verb was added and none exists on the agent bus.
+- **Settings change journal wired** (was model-only):
+  agent set/reset/import record into the journal (sensitive
+  values never stored), persisted atomically 0600 in live
+  mode; `settings.history` returns journal entries plus
+  can-undo/can-redo, and new host-confirmed
+  `settings.undo_change`/`redo_change` re-validate through
+  the settings set path (redacted changes skipped, never
+  guessed). Catalog pin 719 to 721. Settings search
+  "history" shows the journal panel (opaque card, Chrome
+  strings in en/fr/es/de/ar).
+- Lock-policy and journal stores now save through the
+  shared atomic-replace 0600 writer.
+
+### Shell surfaces next: Start drag/rename/letter-jump, desktop/lock/window surfaces (2026-12-19)
+- **Start closes its shell-next10 GUI gaps**: folder rename
+  text entry (Enter commits, Esc cancels, through
+  `StartSurface::apply`), drag-to-group/reorder (press arms a
+  drag and defers launch to release; centre drop groups or
+  adds to a folder, edge drop reorders), and an all-apps
+  letter-jump overlay over the alphabetical group order.
+  Notification history gains a search field plus All/Unread/
+  Critical filter chips through the shared notification
+  surface search.
+- **Tray status cluster + calendar agenda are wired**: the
+  taskbar status pill and its tooltip render the
+  `system_tray_model` status-indicator cluster (absent
+  battery stays absent), tray icons can register/unregister
+  through the surface (built-ins refuse unregister), and the
+  Calendar agenda pane reads real Calendar-store occurrences
+  merged through the tray agenda model (all-day first, next
+  timed event), cached outside draw.
+- **Desktop icons deduplicated**: `DesktopSurface` is the one
+  shared entry point; `core::DesktopLayout` stays the
+  persisted position store and `desktop_icon_layout` the
+  arrange/sort engine. GUI drop/sort/mode/show-icons, agent
+  verbs and CLI all write through it (auto-arrange and ghost
+  drops refuse honestly).
+- **Lock policy and window management surfaces**:
+  `LockSurface` persists the shell lock policy with
+  tighten-only agent writes (weakening needs the user in
+  Settings or a confirmed CLI call, warnings surfaced; no
+  credential/unlock verb exists) and drives lock-preview
+  redaction. `WindowSurface` wraps the single WM model for
+  Alt-Tab/workspace/agent/CLI writes; model-only close is
+  Partial, never fake Applied.
+- **Agent bus host wiring + real timezone**: live shell
+  registration attaches persisted surfaces (not in-memory
+  copies), seven new verbs (`shell.desktop_state/apply`,
+  `shell.lock_policy_state/apply`, `shell.window_state/apply`,
+  `shell.tray_status`; catalog pin 712 to 719), sensitive and
+  host-confirmation classification for the new reads/writes,
+  and DND schedule / tomorrow-morning snooze use the real
+  local UTC offset (TZif zoneinfo, DST-aware, no spawn)
+  instead of 0. `crabby-shell surfaces` CLI gains
+  tray register/unregister/status, desktop, lock and windows
+  commands behind the same confirmation gates.
+
+### Shell surfaces wiring: Start, tray/DND, notifications, taskbar progress (2026-12-18)
+- **Model-only shell surfaces are now wired end to end**
+  through single shared entry points
+  (`shell_surfaces::{Start,Tray,Notification,Progress}Surface::apply`)
+  shared by the GUI, eight new agent verbs
+  (`shell.start_state/start_apply/tray_state/tray_apply/
+  snooze_notification/notification_groups/taskbar_progress/
+  report_taskbar_progress`, catalog pin corrected to actual 712 (base pin 691 was stale by 13; +8 new verbs)), and the
+  `crabby-shell surfaces` CLI, with honest
+  Applied/Partial/Refused outcomes per leg. Start gains
+  persisted pins/folders/layout modes, Recommended frecency
+  with dismiss/block, and label-tier search ranking; the tray
+  gains visibility prefs, overflow flyout, attention badges,
+  and a Do Not Disturb schedule that gates toasts (critical
+  always shows); the notification center gains grouped
+  summaries, snooze/remind-later, and toast coalescing;
+  taskbar buttons gain a progress bar fed by a bounded
+  cross-process seam with stale expiry.
+- **Windows winget uninstall discovery**: the Settings Apps
+  picker now discovers winget portable packages from
+  `%LOCALAPPDATA%\Microsoft\WinGet\Packages` (filesystem only,
+  no spawn while rendering, allowlisted ids), with protected
+  system packages (Windows/VCLibs/UI.Xaml/.NET/Edge/Store/
+  WebView2 and friends) refusing in both picker and executor;
+  same danger confirmation as Flatpak, user data kept. macOS
+  uninstall stays honestly unavailable.
+- **Settings steppers are spec-driven**: native step/min/max/
+  unit per row (multitasking + time/language tables), so
+  ms/px/min/days rows write real values instead of refusing,
+  speaking-rate/master-ratio clamp to their native ranges,
+  and host-apply replay uses native step sizes instead of a
+  blanket 5% assumption.
+
 ### Installer recovery identity re-probe (2026-12-18)
 - **Recovery identity is re-probed, not trusted from the
   journal**: `--recovery-notice PATH` and the installer GUI
