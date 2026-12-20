@@ -630,6 +630,8 @@ mod tests {
         std::fs::write(pfx.join("system.reg"), "WINE REGISTRY\n").unwrap();
         std::fs::write(pfx.join("user.reg"), "WINE REGISTRY\n").unwrap();
         std::fs::create_dir_all(pfx.join("dosdevices")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../drive_c", pfx.join("dosdevices/c:")).unwrap();
         let mut registry = PrefixRegistry::new();
         registry
             .add(ManagedPrefix {

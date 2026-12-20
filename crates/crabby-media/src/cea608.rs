@@ -86,6 +86,18 @@ impl Grid {
 /// (first wins) and counted in `dropped_cues`.
 pub(crate) const MAX_CAPTION_CUES: usize = 200_000;
 
+/// Result of [`Cea608Decoder::finish`]: cues plus every
+/// skip/drop counter, including a drop caused by the
+/// finish flush itself (a still-displayed caption past
+/// the cue cap), which a counter read before finishing
+/// would miss.
+pub(crate) struct Cea608Result {
+    pub(crate) cues: Vec<Cea608Cue>,
+    pub(crate) dropped_cues: usize,
+    pub(crate) skipped_channel2: usize,
+    pub(crate) skipped_other: usize,
+}
+
 /// Stateful CEA-608 decoder for one caption channel.
 /// Feed byte pairs with their presentation times via
 /// [`Cea608Decoder::feed_pair`], then
@@ -230,9 +242,14 @@ impl Cea608Decoder {
     /// End of stream: emit a caption still on screen with
     /// an unknown end, and return every decoded cue in
     /// display order.
-    pub(crate) fn finish(mut self) -> Vec<Cea608Cue> {
+    pub(crate) fn finish(mut self) -> Cea608Result {
         self.flush_displayed(None);
-        self.cues
+        Cea608Result {
+            cues: self.cues,
+            dropped_cues: self.dropped_cues,
+            skipped_channel2: self.skipped_channel2,
+            skipped_other: self.skipped_other,
+        }
     }
 
     fn write_target_is_displayed(&self) -> bool {
@@ -255,6 +272,12 @@ impl Cea608Decoder {
         if displayed && ch != ' ' && self.displayed_since.is_none() {
             self.displayed_since = Some(time_secs);
         }
+        if displayed && ch == ' ' && self.displayed.text().is_empty() {
+            // The last visible character was overwritten:
+            // the next caption starts when it appears, not
+            // when the erased one did.
+            self.displayed_since = None;
+        }
         if self.col + 1 < COLS {
             self.col += 1;
         }
@@ -276,8 +299,11 @@ impl Cea608Decoder {
                     &mut self.hidden
                 };
                 grid.cells[row][col] = ch;
-                if displayed && self.displayed_since.is_none() {
+                if displayed && ch != ' ' && self.displayed_since.is_none() {
                     self.displayed_since = Some(time_secs);
+                }
+                if displayed && ch == ' ' && self.displayed.text().is_empty() {
+                    self.displayed_since = None;
                 }
                 return;
             }
@@ -314,6 +340,9 @@ impl Cea608Decoder {
                 let (row, col) = (self.row, self.col);
                 if self.write_target_is_displayed() {
                     self.displayed.cells[row][col] = ' ';
+                    if self.displayed.text().is_empty() {
+                        self.displayed_since = None;
+                    }
                 } else {
                     self.hidden.cells[row][col] = ' ';
                 }
@@ -328,6 +357,9 @@ impl Cea608Decoder {
                 };
                 for cell in &mut grid.cells[row][col..] {
                     *cell = ' ';
+                }
+                if self.write_target_is_displayed() && self.displayed.text().is_empty() {
+                    self.displayed_since = None;
                 }
             }
             0x25..=0x27 => {
@@ -484,7 +516,7 @@ mod tests {
         for (i, (b1, b2)) in pairs.iter().enumerate() {
             decoder.feed_pair(*b1, *b2, i as f64);
         }
-        decoder.finish()
+        decoder.finish().cues
     }
 
     fn text_pairs(text: &str) -> Vec<(u8, u8)> {
@@ -606,7 +638,7 @@ mod tests {
         assert_eq!(decoder.skipped_other, 1);
         // The 'No' basic text went to hidden pop-on memory
         // and was never displayed.
-        assert!(decoder.finish().is_empty());
+        assert!(decoder.finish().cues.is_empty());
     }
 }
 
@@ -632,7 +664,7 @@ mod proof2_tests {
         for (i, (a, b)) in pairs.iter().enumerate() {
             d.feed_pair(*a, *b, i as f64);
         }
-        let cues = d.finish();
+        let cues = d.finish().cues;
         assert_eq!(cues.len(), 1, "{cues:?}");
         assert_eq!(cues[0].2, "Z   Á", "{cues:?}");
     }
@@ -652,7 +684,7 @@ mod proof2_tests {
         for (i, (a, b)) in pairs.iter().enumerate() {
             d.feed_pair(*a, *b, i as f64);
         }
-        let cues = d.finish();
+        let cues = d.finish().cues;
         assert_eq!(cues.len(), 1, "{cues:?}");
         assert_eq!(cues[0].2, "A   ÁB", "{cues:?}");
     }
@@ -663,7 +695,7 @@ mod proof2_tests {
         d.feed_pair(0x14, 0x70, f64::NAN);
         d.feed_pair(b'H', b'i', f64::NAN);
         d.feed_pair(0x14, 0x2C, f64::INFINITY);
-        let cues = d.finish();
+        let cues = d.finish().cues;
         assert_eq!(cues.len(), 1, "{cues:?}");
         assert!(cues[0].0.is_finite() && cues[0].0 >= 0.0);
         assert!(cues[0]
@@ -690,7 +722,41 @@ mod proof3_tests {
             d.feed_pair(0x14, 0x2C, (2 * i + 1) as f64); // EDM
         }
         assert!(d.dropped_cues > 0, "excess cues counted");
-        let cues = d.finish();
+        let cues = d.finish().cues;
         assert_eq!(cues.len(), MAX_CAPTION_CUES);
+    }
+}
+
+#[cfg(test)]
+mod proof14_tests {
+    use super::*;
+    #[test]
+    fn proof14_erased_paint_on_caption_restarts_clock() {
+        // Paint-on "A" at t=1, backspace erases it, "B" at
+        // t=5: B's cue starts at 5, not at A's appearance.
+        let mut d = Cea608Decoder::new();
+        d.feed_pair(0x14, 0x29, 0.0); // RDC paint-on
+        d.feed_pair(0x14, 0x70, 0.0); // PAC row 15 col 0
+        d.feed_pair(b'A', 0, 1.0);
+        d.feed_pair(0x14, 0x21, 2.0); // BS erases A
+        d.feed_pair(b'B', 0, 5.0);
+        d.feed_pair(0x14, 0x2C, 6.0); // EDM
+        let result = d.finish();
+        assert_eq!(result.cues, vec![(5.0, Some(6.0), "B".to_string())]);
+    }
+    #[test]
+    fn proof14_finish_flush_drop_is_counted_in_result() {
+        // A caption still displayed at stream end past the
+        // cue cap is dropped by finish itself; that drop
+        // must be in the returned result, not lost because
+        // the caller read the counter before finishing.
+        let mut d = Cea608Decoder::new();
+        d.cues = vec![(0.0, Some(1.0), "x".to_string()); MAX_CAPTION_CUES];
+        d.feed_pair(0x14, 0x29, 2.0);
+        d.feed_pair(0x14, 0x70, 2.0);
+        d.feed_pair(b'A', 0, 3.0);
+        let result = d.finish();
+        assert_eq!(result.cues.len(), MAX_CAPTION_CUES);
+        assert_eq!(result.dropped_cues, 1);
     }
 }

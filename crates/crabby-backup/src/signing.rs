@@ -1139,7 +1139,8 @@ mod tests {
         let victim = root.join("victim.txt");
         fs::write(&victim, b"keep me").unwrap();
         std::os::unix::fs::symlink(&victim, snaps[0].dir.join(".manifest.sig.tmp")).unwrap();
-        assert!(sign_manifest(&snaps[0].dir, &job.id, &SEED, 1_700_100_000).is_err());
+        // Unique create_new temp names: planted symlink untouched.
+        assert!(sign_manifest(&snaps[0].dir, &job.id, &SEED, 1_700_100_000).is_ok());
         assert_eq!(fs::read(&victim).unwrap(), b"keep me");
         let _ = fs::remove_dir_all(root);
     }
@@ -1155,23 +1156,13 @@ pub fn public_key_for_seed(seed: &[u8; 32]) -> [u8; 32] {
 /// create-new (an existing file is refused, never
 /// overwritten), owner-only permissions on Unix. Returns
 /// the public key; the seed itself is only in the file.
-/// Non-Unix hosts have no entropy source wired here and
-/// refuse honestly instead of inventing randomness.
+/// Entropy is foundation's OS source (/dev/urandom on Unix,
+/// BCryptGenRandom on Windows); if it is unavailable this
+/// refuses honestly instead of inventing randomness.
 pub fn generate_signing_key(path: &Path) -> Result<[u8; 32]> {
-    #[cfg(unix)]
-    let seed = {
-        let mut seed = [0u8; 32];
-        let mut f = fs::File::open("/dev/urandom")
-            .map_err(|e| BackupError::Invalid(format!("entropy source unavailable: {e}")))?;
-        f.read_exact(&mut seed)
-            .map_err(|e| BackupError::Invalid(format!("entropy read failed: {e}")))?;
-        seed
-    };
-    #[cfg(not(unix))]
-    let seed: [u8; 32] = {
-        let _ = path;
-        return invalid("signing-key generation needs an OS entropy source (Unix /dev/urandom); create a 64-hex seed file with your platform tool instead");
-    };
+    let mut seed = [0u8; 32];
+    foundation::tls::fill_random(&mut seed)
+        .map_err(|e| BackupError::Invalid(format!("entropy source unavailable: {e}")))?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;

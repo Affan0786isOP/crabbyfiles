@@ -70,7 +70,9 @@ fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
             format!("{} exceeds {max_bytes} bytes", path.display()),
         ));
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "file is not valid UTF-8")
+    })
 }
 
 /// Portable login-name shape: 1..=32 chars, starts alphanumeric
@@ -184,18 +186,30 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         if f.len() != 7 {
             continue;
         }
-        let username = f[0].trim();
-        let Ok(uid) = f[2].trim().parse::<u32>() else {
+        // Canonical fields only: trimming/sign/leading-zero
+        // forms would let a second spelling of an identity
+        // (or a duplicate uid) into the greeter list.
+        let username = f[0];
+        if f[2].is_empty()
+            || !f[2].bytes().all(|b| b.is_ascii_digit())
+            || (f[2].len() > 1 && f[2].starts_with('0'))
+        {
+            continue;
+        }
+        let Ok(uid) = f[2].parse::<u32>() else {
             continue;
         };
-        let shell = f[6].trim();
+        let shell = f[6];
         if !is_valid_username(username)
             || !(UID_MIN..UID_MAX).contains(&uid)
             || !is_login_shell(shell)
         {
             continue;
         }
-        if users.iter().any(|u: &LoginUser| u.username == username) {
+        if users
+            .iter()
+            .any(|u: &LoginUser| u.username == username || u.uid == uid)
+        {
             continue;
         }
         // GECOS is display text other people can influence:
@@ -248,7 +262,11 @@ pub fn parse_desktop_session(
     kind: SessionKind,
     source: &str,
 ) -> Option<DesktopSession> {
-    if !is_valid_session_id(id) || content.len() as u64 > MAX_DESKTOP_BYTES {
+    if !is_valid_session_id(id)
+        || content.len() as u64 > MAX_DESKTOP_BYTES
+        || source.len() > 1024
+        || source.chars().any(|c| c.is_control())
+    {
         return None;
     }
     let mut in_entry = false;
@@ -282,7 +300,11 @@ pub fn parse_desktop_session(
                 // and refuse an oversize Exec whole instead of
                 // truncating it into a different command.
                 seen_exec = true;
-                if value.chars().count() > 512 || value.chars().any(|c| c.is_control()) {
+                if value.chars().count() > 512
+                    || value
+                        .chars()
+                        .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+                {
                     return None;
                 }
                 exec = value.to_string();
@@ -295,6 +317,11 @@ pub fn parse_desktop_session(
         }
     }
     let name = name.filter(|n| !n.is_empty())?;
+    if !seen_exec || exec.is_empty() {
+        // A session with no Exec is not startable; listing it
+        // would present a false-ready sign-in target.
+        return None;
+    }
     Some(DesktopSession {
         id: id.to_string(),
         name,
@@ -367,6 +394,16 @@ fn discover_sessions_capped(
             };
             if !meta.is_file() || meta.len() > MAX_DESKTOP_BYTES {
                 continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // A world-writable session file lets
+                // unprivileged users choose the command run
+                // after someone else logs in.
+                if meta.mode() & 0o002 != 0 {
+                    continue;
+                }
             }
             let Ok(content) = read_bounded(&path, MAX_DESKTOP_BYTES) else {
                 continue;
@@ -530,7 +567,7 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
                 "Hidden={hidden} must hide"
             );
         }
-        let shown = "[Desktop Entry]\nName=X\nHidden=false\nNoDisplay=false\n";
+        let shown = "[Desktop Entry]\nName=X\nHidden=false\nNoDisplay=false\nExec=x-session\n";
         assert!(parse_desktop_session("x", shown, SessionKind::X11, "/x").is_some());
         // Hostile ids and control-laden exec are refused.
         assert!(parse_desktop_session("../x", shown, SessionKind::X11, "/x").is_none());
@@ -582,8 +619,10 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
         // An empty first Exec still wins: a later duplicate
         // must not supply the command the file first omitted.
         let dup = "[Desktop Entry]\nName=X\nExec=\nExec=evil\n";
-        let s = parse_desktop_session("x", dup, SessionKind::Wayland, "/x").unwrap();
-        assert_eq!(s.exec, "");
+        assert!(
+            parse_desktop_session("x", dup, SessionKind::Wayland, "/x").is_none(),
+            "empty first Exec is not a startable session"
+        );
         // An oversize Exec is refused whole, never truncated
         // into a different command.
         let huge = format!("[Desktop Entry]\nName=X\nExec={}\n", "x".repeat(600));
@@ -639,5 +678,49 @@ traildot.:x:1009:1009:Trail:/home/trail:/bin/bash
             .success());
         assert!(read_bounded(&fifo, MAX_PASSWD_BYTES).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proof5_session_without_exec_and_writable_session_file_refused() {
+        assert!(
+            parse_desktop_session("x", "[Desktop Entry]\nName=X\n", SessionKind::Wayland, "/x")
+                .is_none(),
+            "session with no Exec is not startable"
+        );
+        assert!(parse_desktop_session(
+            "x",
+            "[Desktop Entry]\nName=X\nExec=\n",
+            SessionKind::Wayland,
+            "/x"
+        )
+        .is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base =
+                std::env::temp_dir().join(format!("crabby-login-proof5-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            let path = base.join("evil.desktop");
+            std::fs::write(&path, "[Desktop Entry]\nName=Evil\nExec=/tmp/evil\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            let sessions = discover_sessions_in(&[(base.clone(), SessionKind::Wayland)]);
+            assert!(sessions.is_empty(), "world-writable session file refused");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn proof5_passwd_rejects_duplicate_uid_and_noncanonical_fields() {
+        let content = "\
+alice:x:1000:1000:Alice:/home/alice:/bin/bash
+mallory:x:1000:1000:Mallory:/home/mallory:/bin/bash
+ spaced :x:1001:1001:Spaced:/home/spaced:/bin/bash
+plus:x:+1002:1002:Plus:/home/plus:/bin/bash
+leadzero:x:01003:1003:Lead:/home/lead:/bin/bash
+";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(names, ["alice"]);
     }
 }

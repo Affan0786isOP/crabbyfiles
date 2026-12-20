@@ -1471,8 +1471,28 @@ mod tests {
             HostTick::Armed { .. }
         ));
         // After the quiet period the run lands and indexes b.txt.
-        let due = poll_at + WATCH_DEBOUNCE_SECS + 1;
-        assert!(matches!(host.tick(due, cond(due)), HostTick::Ran { .. }));
+        // Native backends (ReadDirectoryChangesW) deliver the
+        // subdir/file events asynchronously, so a late event can
+        // legitimately extend the quiet period past `due`;
+        // advance the fake clock until the run lands instead of
+        // assuming every event arrived in the first drain.
+        let mut due = poll_at + WATCH_DEBOUNCE_SECS + 1;
+        loop {
+            match host.tick(due, cond(due)) {
+                HostTick::Ran { .. } => break,
+                HostTick::Armed { .. } | HostTick::ChangeDetected { .. } => {
+                    due += WATCH_DEBOUNCE_SECS + 1;
+                    assert!(
+                        due <= poll_at + 10 * (WATCH_DEBOUNCE_SECS + 1),
+                        "debounced run never landed"
+                    );
+                    // Give async delivery a real moment to land
+                    // before the next fake-clock tick.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => panic!("expected Ran/Armed, got {other:?}"),
+            }
+        }
         assert!(!host.dirty());
         assert!(host.roots[0].manifest.entries.contains_key("sub/b.txt"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1623,12 +1643,23 @@ mod tests {
         // Excluded subtree: the kernel watch sees it, the
         // host must not dirty the index for it.
         std::fs::write(dir.join("node_modules/pkg/index.js"), "x").unwrap();
+        // Native delivery is asynchronous on Windows/macOS:
+        // give the excluded event time to arrive, then it must
+        // still not dirty the index.
+        std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!host.drain_watcher(), "excluded write dirtied the index");
         // Included edit, including in a brand-new nested
         // directory the recursive watch covers natively.
         std::fs::create_dir_all(dir.join("fresh/deep")).unwrap();
         std::fs::write(dir.join("fresh/deep/b.txt"), "two").unwrap();
-        assert!(host.drain_watcher(), "recursive watch missed a change");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !host.drain_watcher() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "recursive watch missed a change"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&state);
     }

@@ -365,8 +365,16 @@ const MAIL_DESKTOP: &str = "crabby-mail.desktop";
 fn managed_defaults(state: &FirstBootState) -> [(&'static str, &'static str, bool); 4] {
     [
         ("text/html", BROWSER_DESKTOP, state.browser_default),
-        ("x-scheme-handler/http", BROWSER_DESKTOP, state.browser_default),
-        ("x-scheme-handler/https", BROWSER_DESKTOP, state.browser_default),
+        (
+            "x-scheme-handler/http",
+            BROWSER_DESKTOP,
+            state.browser_default,
+        ),
+        (
+            "x-scheme-handler/https",
+            BROWSER_DESKTOP,
+            state.browser_default,
+        ),
         ("x-scheme-handler/mailto", MAIL_DESKTOP, state.mail_default),
     ]
 }
@@ -393,7 +401,7 @@ pub fn merge_mimeapps(existing: &str, state: &FirstBootState) -> String {
                 current = Some(sec);
             } else if current.as_deref() == Some("Default Applications") {
                 if let Some((key, value)) = lines[i].split_once('=') {
-                    if key.trim() == mime {
+                    if key.trim().eq_ignore_ascii_case(mime) {
                         if done {
                             lines.remove(i);
                             continue;
@@ -483,16 +491,14 @@ pub fn config_home_from_env() -> Result<PathBuf, String> {
 
 fn config_home_from(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(xdg) = xdg {
-        if xdg.is_absolute() && !xdg.as_os_str().is_empty() {
+        if xdg.has_root() && !xdg.as_os_str().is_empty() {
             return Ok(xdg);
         }
         // Empty/relative XDG_CONFIG_HOME is ignored (XDG spec,
         // same as the hook), falling back to HOME below.
     }
     match home {
-        Some(home) if home.is_absolute() && !home.as_os_str().is_empty() => {
-            Ok(home.join(".config"))
-        }
+        Some(home) if home.has_root() && !home.as_os_str().is_empty() => Ok(home.join(".config")),
         _ => Err("neither XDG_CONFIG_HOME nor HOME is set; cannot locate settings".into()),
     }
 }
@@ -527,6 +533,15 @@ fn managed_entries(state: &FirstBootState) -> Vec<(&'static str, &'static str, S
 }
 
 fn section_of(line: &str) -> Option<String> {
+    section_of_kind(line, false)
+}
+
+/// `toml_quoted`: settings.toml table names may be quoted
+/// (`["appearance"]` is the same table as `[appearance]`, and
+/// appending the plain form beside it is invalid TOML);
+/// mimeapps.list group names are never quoted, so a quoted
+/// header there is not the group glib would read.
+fn section_of_kind(line: &str, toml_quoted: bool) -> Option<String> {
     // A BOM (Windows-edited file) or a trailing comment
     // (`[locale] # mine`, valid TOML / desktop-file style)
     // must not hide the header: missing it would append a
@@ -541,7 +556,21 @@ fn section_of(line: &str) -> Option<String> {
         return None;
     }
     let name = t[1..close].trim();
-    if name.is_empty() || name.contains('[') {
+    let name = if toml_quoted
+        && name.len() >= 2
+        && ((name.starts_with('"') && name.ends_with('"'))
+            || (name.starts_with('\'') && name.ends_with('\'')))
+    {
+        &name[1..name.len() - 1]
+    } else {
+        name
+    };
+    if name.is_empty()
+        || name.contains('[')
+        || name
+            .chars()
+            .any(|c| c.is_control() || c == '"' || c == '\'')
+    {
         return None;
     }
     Some(name.to_string())
@@ -590,7 +619,7 @@ pub fn merge_settings_toml(existing: &str, state: &FirstBootState) -> String {
         let mut replaced = false;
         let mut i = 0;
         while i < lines.len() {
-            if let Some(sec) = section_of(&lines[i]) {
+            if let Some(sec) = section_of_kind(&lines[i], true) {
                 current = Some(sec);
             } else if current.as_deref() == Some(section)
                 && key_of(&lines[i]).as_deref() == Some(key)
@@ -611,11 +640,11 @@ pub fn merge_settings_toml(existing: &str, state: &FirstBootState) -> String {
         // blank separator lines), or append the section.
         let header = lines
             .iter()
-            .position(|l| section_of(l).as_deref() == Some(section));
+            .position(|l| section_of_kind(l, true).as_deref() == Some(section));
         match header {
             Some(h) => {
                 let mut end = h + 1;
-                while end < lines.len() && section_of(&lines[end]).is_none() {
+                while end < lines.len() && section_of_kind(&lines[end], true).is_none() {
                     end += 1;
                 }
                 let mut insert_at = end;
@@ -668,7 +697,18 @@ fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Unique temp per attempt: a pre-existing file at a
+    // predictable temp name is not ours to delete on failure
+    // (the old cleanup removed it) nor a reason to fail.
+    let mut attempt = 0u32;
+    let tmp = loop {
+        let cand = dir.join(format!(".{name}.tmp-{}-{attempt}", std::process::id()));
+        match std::fs::symlink_metadata(&cand) {
+            Err(_) => break cand,
+            Ok(_) if attempt < 100 => attempt += 1,
+            Ok(_) => return Err(format!("no free temp name beside {}", path.display())),
+        }
+    };
     let write = |tmp: &Path| -> Result<(), String> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -825,9 +865,7 @@ impl FirstBootState {
             Some(text) => Some(merge_mimeapps(text, self)),
             // No file: create one only to record a wanted
             // default. Both off needs no file at all.
-            None if self.browser_default || self.mail_default => {
-                Some(merge_mimeapps("", self))
-            }
+            None if self.browser_default || self.mail_default => Some(merge_mimeapps("", self)),
             None => None,
         };
         // Preserve an existing file's permissions (masked to
@@ -836,13 +874,12 @@ impl FirstBootState {
         write_atomic(&settings_path, &text, existing_mode(&settings_path))?;
         let mimeapps_written = match &mimeapps_text {
             Some(text) => {
-                write_atomic(&mimeapps_path, text, existing_mode(&mimeapps_path))
-                    .map_err(|e| {
-                        format!(
-                            "settings written to {}, but mimeapps.list failed: {e}",
-                            settings_path.display()
-                        )
-                    })?;
+                write_atomic(&mimeapps_path, text, existing_mode(&mimeapps_path)).map_err(|e| {
+                    format!(
+                        "settings written to {}, but mimeapps.list failed: {e}",
+                        settings_path.display()
+                    )
+                })?;
                 Some(mimeapps_path)
             }
             None => None,
@@ -1135,12 +1172,27 @@ mod tests {
         );
         // Wanted handler first, fallbacks kept once, other keys
         // and sections verbatim.
-        assert!(text.contains("text/html=crabby-browser.desktop;firefox.desktop;"), "{text}");
+        assert!(
+            text.contains("text/html=crabby-browser.desktop;firefox.desktop;"),
+            "{text}"
+        );
         assert_eq!(text.matches("x-scheme-handler/http=").count(), 1, "{text}");
-        assert!(text.contains("x-scheme-handler/https=crabby-browser.desktop;"), "{text}");
-        assert!(text.contains("x-scheme-handler/mailto=crabby-mail.desktop;"), "{text}");
-        assert!(text.contains("inode/directory=crabbyfiles.desktop"), "{text}");
-        assert!(text.contains("[Added Associations]\ntext/html=firefox.desktop;"), "{text}");
+        assert!(
+            text.contains("x-scheme-handler/https=crabby-browser.desktop;"),
+            "{text}"
+        );
+        assert!(
+            text.contains("x-scheme-handler/mailto=crabby-mail.desktop;"),
+            "{text}"
+        );
+        assert!(
+            text.contains("inode/directory=crabbyfiles.desktop"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[Added Associations]\ntext/html=firefox.desktop;"),
+            "{text}"
+        );
         // Idempotent.
         assert_eq!(merge_mimeapps(&text, &both_on), text);
         // Both off: Crabby handlers removed, others keep order,
@@ -1177,8 +1229,14 @@ mod tests {
         // Default (both on): created with the shipped handlers.
         let report = FirstBootState::default().apply(&config).unwrap();
         let mime = std::fs::read_to_string(report.mimeapps_path.unwrap()).unwrap();
-        assert!(mime.contains("x-scheme-handler/https=crabby-browser.desktop;"), "{mime}");
-        assert!(mime.contains("x-scheme-handler/mailto=crabby-mail.desktop;"), "{mime}");
+        assert!(
+            mime.contains("x-scheme-handler/https=crabby-browser.desktop;"),
+            "{mime}"
+        );
+        assert!(
+            mime.contains("x-scheme-handler/mailto=crabby-mail.desktop;"),
+            "{mime}"
+        );
         let _ = std::fs::remove_dir_all(&config);
         #[cfg(unix)]
         {
@@ -1215,6 +1273,41 @@ mod tests {
 
     #[test]
     fn cycle_locale_hostile_index_does_not_overflow() {
+        // Quoted TOML table names are the same table: appending
+        // a plain [appearance] beside ["appearance"] is invalid.
+        let text = merge_settings_toml(
+            "[\"appearance\"]\ntheme = \"dark\"\n",
+            &FirstBootState::default(),
+        );
+        assert_eq!(text.matches("appearance").count(), 1, "{text}");
+        assert!(text.contains("theme = \"light\""), "{text}");
+        // MIME types are case-insensitive: a Text/HTML row is
+        // the managed key, not a second logical default.
+        let off = FirstBootState {
+            browser_default: false,
+            mail_default: false,
+            ..Default::default()
+        };
+        let text = merge_mimeapps(
+            "[Default Applications]\nText/HTML=crabby-browser.desktop;firefox.desktop;\n",
+            &off,
+        );
+        assert!(!text.contains("crabby-browser.desktop"), "{text}");
+        assert!(text.contains("text/html=firefox.desktop;"), "{text}");
+        #[cfg(unix)]
+        {
+            // A pre-existing file at the predictable temp name is
+            // not ours: apply must neither delete it nor fail.
+            let config = temp_config("planted-tmp");
+            std::fs::create_dir_all(config.join("crabby")).unwrap();
+            let planted = config
+                .join("crabby")
+                .join(format!(".settings.toml.tmp-{}-0", std::process::id()));
+            std::fs::write(&planted, "precious").unwrap();
+            FirstBootState::default().apply(&config).unwrap();
+            assert_eq!(std::fs::read_to_string(&planted).unwrap(), "precious");
+            let _ = std::fs::remove_dir_all(&config);
+        }
         let mut s = FirstBootState::default();
         s.language = usize::MAX;
         s.keyboard = usize::MAX;

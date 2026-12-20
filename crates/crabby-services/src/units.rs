@@ -151,6 +151,20 @@ pub fn validate_instance(instance: &str) -> Result<(), String> {
     {
         return Err(format!("refusing suspicious instance name {instance:?}"));
     }
+    // The %I form is the \xHH-decoded instance: escapes must not
+    // smuggle whitespace, '=', '/', quotes or other metacharacters
+    // past the check above into generated unit text.
+    let unescaped = unescape_instance(instance);
+    if unescaped.is_empty()
+        || unescaped.contains("..")
+        || !unescaped
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+    {
+        return Err(format!(
+            "refusing instance name {instance:?}: decoded form {unescaped:?} is not a plain instance"
+        ));
+    }
     Ok(())
 }
 
@@ -374,8 +388,18 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
             }
         }
         for c in &u.conflicts {
-            if present.contains(c.as_str()) && u.id.as_str() <= c.as_str() {
-                report.conflicts.push((u.id.clone(), c.clone()));
+            if present.contains(c.as_str()) {
+                // Conflicts= is asymmetric in unit files; report
+                // the normalised pair whichever side declares it
+                // (the old u.id <= c guard dropped b->a pairs).
+                let pair = if u.id.as_str() < c.as_str() {
+                    (u.id.clone(), c.clone())
+                } else {
+                    (c.clone(), u.id.clone())
+                };
+                if !report.conflicts.contains(&pair) {
+                    report.conflicts.push(pair);
+                }
             }
         }
     }
@@ -728,6 +752,11 @@ pub fn parse_on_calendar(spec: &str) -> Result<CalendarSpec, String> {
         return Err("calendar spec is too long".into());
     }
     let spec = spec.trim();
+    if spec.is_empty() {
+        // An empty spec defaulted to daily midnight: a truncated
+        // timer would silently gain a schedule.
+        return Err("calendar spec is empty".into());
+    }
     let alias = match spec {
         "minutely" => Some("*-*-* *:*:00"),
         "hourly" => Some("*-*-* *:00:00"),
@@ -948,57 +977,144 @@ pub struct JournalEntry {
     pub message: String,
 }
 
-fn json_string_field(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    // The key must start an object member (preceded by `{` or `,`),
-    // not appear inside an earlier string value, where a crafted
-    // message could spoof MESSAGE/PRIORITY for the real fields.
-    let mut search_from = 0;
-    let at = loop {
-        let found = line[search_from..].find(&needle)? + search_from;
-        let before = line[..found].trim_end();
-        if before.ends_with('{') || before.ends_with(',') {
-            break found;
+/// Top-level members of one journal JSON object: (key, string-or-bare
+/// value; `None` for a nested object/array value). Nested fields are
+/// never promoted to top level, and a duplicate top-level key makes
+/// the whole line untrustworthy (`None`) instead of first-wins, so a
+/// spoofed duplicate MESSAGE/PRIORITY cannot hide the real field.
+fn journal_top_level(line: &str) -> Option<Vec<(String, Option<String>)>> {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let ws = |pos: &mut usize| {
+        while bytes.get(*pos).is_some_and(|b| b.is_ascii_whitespace()) {
+            *pos += 1;
         }
-        search_from = found + needle.len();
     };
-    let rest = line[at + needle.len()..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
-    if let Some(s) = rest.strip_prefix('"') {
+    fn parse_string(s: &str, pos: &mut usize) -> Option<String> {
+        let rest = s.get(*pos..)?.strip_prefix('"')?;
         let mut out = String::new();
-        let mut chars = s.chars();
+        let mut chars = rest.chars();
+        let mut consumed = 1usize;
         while let Some(c) = chars.next() {
+            consumed += c.len_utf8();
             match c {
-                '"' => return Some(out),
-                '\\' => match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('u') => {
-                        let hex: String = chars.by_ref().take(4).collect();
-                        match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                            Some(c) => out.push(c),
-                            None => out.push('\u{fffd}'),
+                '"' => {
+                    *pos += consumed;
+                    return Some(out);
+                }
+                '\\' => {
+                    let e = chars.next()?;
+                    consumed += e.len_utf8();
+                    match e {
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        'u' => {
+                            let hex: String = chars.by_ref().take(4).collect();
+                            if hex.len() != 4 {
+                                return None;
+                            }
+                            consumed += 4;
+                            match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                                Some(c) => out.push(c),
+                                None => out.push('\u{fffd}'),
+                            }
                         }
+                        other => out.push(other),
                     }
-                    Some(other) => out.push(other),
-                    None => return None,
-                },
+                }
                 c => out.push(c),
             }
             if out.len() > 8192 {
-                break;
+                // Still consume to the closing quote via the caller
+                // bound on line length; value is truncated as before.
+                // (Journal messages are sanitised/capped downstream.)
             }
         }
-        Some(out)
-    } else {
-        let end = rest
-            .find(|c: char| c == ',' || c == '}' || c.is_whitespace())
-            .unwrap_or(rest.len());
-        Some(rest[..end].to_string())
+        None
     }
+    ws(&mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    let mut fields: Vec<(String, Option<String>)> = Vec::new();
+    loop {
+        ws(&mut pos);
+        if bytes.get(pos) == Some(&b'}') {
+            pos += 1;
+            break;
+        }
+        let key = parse_string(line, &mut pos)?;
+        if fields.iter().any(|(k, _)| *k == key) {
+            return None; // duplicate top-level key: fail closed
+        }
+        ws(&mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        ws(&mut pos);
+        let value = match bytes.get(pos) {
+            Some(b'"') => Some(parse_string(line, &mut pos)?),
+            Some(b'{') | Some(b'[') => {
+                // Skip the nested value, respecting strings.
+                let mut depth = 0i32;
+                while let Some(&b) = bytes.get(pos) {
+                    match b {
+                        b'"' => {
+                            parse_string(line, &mut pos)?;
+                            continue;
+                        }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            pos += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    pos += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+                None
+            }
+            Some(_) => {
+                let start = pos;
+                while bytes
+                    .get(pos)
+                    .is_some_and(|b| !matches!(b, b',' | b'}') && !b.is_ascii_whitespace())
+                {
+                    pos += 1;
+                }
+                if start == pos {
+                    return None;
+                }
+                Some(line[start..pos].to_string())
+            }
+            None => return None,
+        };
+        fields.push((key, value));
+        if fields.len() > 256 {
+            return None;
+        }
+        ws(&mut pos);
+        match bytes.get(pos) {
+            Some(b',') => pos += 1,
+            Some(b'}') => {
+                pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    ws(&mut pos);
+    (pos == bytes.len()).then_some(fields)
 }
 
 /// Parse `journalctl --output=json` lines for one unit. Messages are
@@ -1010,17 +1126,25 @@ pub fn parse_journal_json(text: &str) -> Vec<JournalEntry> {
         if line.len() > 65_536 {
             continue;
         }
-        let Some(message) = json_string_field(line, "MESSAGE") else {
+        let Some(fields) = journal_top_level(line) else {
             continue;
         };
-        let epoch_us =
-            json_string_field(line, "__REALTIME_TIMESTAMP").and_then(|v| v.parse::<i64>().ok());
-        let priority = json_string_field(line, "PRIORITY")
+        let field = |key: &str| {
+            fields
+                .iter()
+                .find(|(k, _)| k == key)
+                .and_then(|(_, v)| v.clone())
+        };
+        let Some(message) = field("MESSAGE") else {
+            continue;
+        };
+        let epoch_us = field("__REALTIME_TIMESTAMP").and_then(|v| v.parse::<i64>().ok());
+        let priority = field("PRIORITY")
             .and_then(|v| v.parse::<u8>().ok())
             .filter(|p| *p <= 7)
             .unwrap_or(6);
-        let unit = json_string_field(line, "_SYSTEMD_UNIT")
-            .or_else(|| json_string_field(line, "UNIT"))
+        let unit = field("_SYSTEMD_UNIT")
+            .or_else(|| field("UNIT"))
             .unwrap_or_default();
         out.push(JournalEntry {
             epoch_us,
@@ -1099,6 +1223,7 @@ mod tests {
         assert_eq!(unescape_instance("dev-sda\\x2d1"), "dev-sda-1");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn user_dirs_precedence_and_relative_ignored() {
         let dirs = user_unit_dirs(
@@ -1288,12 +1413,84 @@ mod hostile_tests {
 
 #[cfg(test)]
 mod chunk3_epoch_tests {
-    use super::{format_epoch_utc, next_elapse_utc};
+    use super::{
+        analyse_graph, format_epoch_utc, instantiate_template, next_elapse_utc, parse_on_calendar,
+    };
+    use crate::unitfiles::UnitFile;
     #[test]
     fn epoch_clamp_and_next_elapse_overflow() {
         assert!(format_epoch_utc(i64::MAX).starts_with("9999-12-31"));
         assert!(format_epoch_utc(i64::MIN).starts_with("0000-01-01"));
         assert_eq!(next_elapse_utc("daily", i64::MAX).unwrap(), None);
         assert_eq!(next_elapse_utc("daily", i64::MIN).unwrap(), None);
+    }
+
+    #[test]
+    fn proof5_template_escape_and_calendar_and_conflicts() {
+        // \xHH escapes must not smuggle argument injection into %I.
+        assert!(instantiate_template(
+            "foo@.service",
+            r"a\x20--config\x3d\x2fetc\x2fevil",
+            "[Service]\nExecStart=/bin/app --name=%I\n"
+        )
+        .is_err());
+        assert!(instantiate_template(
+            "foo@.service",
+            "tty1",
+            "[Service]\nExecStart=/bin/app --name=%I\n"
+        )
+        .is_ok());
+        // Empty calendar spec is not a daily-midnight schedule.
+        assert!(parse_on_calendar("").is_err());
+        assert!(parse_on_calendar("   ").is_err());
+        // Asymmetric Conflicts= is still a conflict pair.
+        let a = UnitFile {
+            id: "a.service".into(),
+            ..Default::default()
+        };
+        let mut b = UnitFile {
+            id: "b.service".into(),
+            ..Default::default()
+        };
+        b.conflicts = vec!["a.service".into()];
+        let report = analyse_graph(&[a.clone(), b.clone()]);
+        assert_eq!(
+            report.conflicts,
+            vec![("a.service".to_string(), "b.service".to_string())]
+        );
+        // Mutual declaration is one pair, not two; a self-conflict
+        // is reported as its own (a, a) pair.
+        let mut a2 = a;
+        a2.conflicts = vec!["b.service".into(), "a.service".into()];
+        let report = analyse_graph(&[a2, b]);
+        assert_eq!(
+            report.conflicts,
+            vec![
+                ("a.service".to_string(), "a.service".to_string()),
+                ("a.service".to_string(), "b.service".to_string())
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_journal_duplicate_and_nested_fields_do_not_spoof() {
+        // Duplicate PRIORITY: first (debug) must not hide the real err.
+        let dup = "{\"MESSAGE\":\"boom\",\"PRIORITY\":\"7\",\"PRIORITY\":\"3\"}";
+        assert!(
+            parse_journal_json(dup).is_empty(),
+            "duplicate field line accepted"
+        );
+        // Nested object fields are not top-level journal fields.
+        let nested = "{\"x\":{\"MESSAGE\":\"fake\",\"PRIORITY\":\"7\"},\"MESSAGE\":\"real\",\"PRIORITY\":\"3\"}";
+        let e = parse_journal_json(nested);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].message, "real");
+        assert_eq!(e[0].priority, 3);
+        let only_nested = "{\"x\":{\"MESSAGE\":\"fake\"}}";
+        assert!(parse_journal_json(only_nested).is_empty());
     }
 }

@@ -91,6 +91,7 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
     // in hostile output must not spoof the real start type/path.
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut in_dependencies = false;
+    let mut dependencies_seen = false;
     for line in text.lines().take(4096) {
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -109,20 +110,56 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
             }
             continue;
         }
-        in_dependencies = key.trim() == "DEPENDENCIES";
-        if key.trim() != "DEPENDENCIES" && !seen.insert(key.trim()) {
+        // Only the first DEPENDENCIES block counts: a second block
+        // later in hostile output must not append spoofed deps.
+        in_dependencies = key.trim() == "DEPENDENCIES" && !dependencies_seen;
+        if key.trim() == "DEPENDENCIES" {
+            if dependencies_seen {
+                continue;
+            }
+            dependencies_seen = true;
+        } else if !seen.insert(key.trim()) {
             continue;
         }
         match key.trim() {
             "START_TYPE" => {
-                let code: Option<u32> =
-                    value.split_whitespace().next().and_then(|w| w.parse().ok());
-                cfg.startup = match code {
-                    Some(c) => startup_from_sc_start_type(c),
-                    None if value.contains("AUTO_START") => Startup::Automatic,
-                    None if value.contains("DEMAND_START") => Startup::Manual,
-                    None if value.contains("DISABLED") => Startup::Disabled,
-                    None => Startup::Unknown,
+                // `2   AUTO_START`: canonical code and label must
+                // agree. A disagreement (`2 DISABLED`), a lookalike
+                // (`evil AUTO_START`, `02 AUTO_START`) or an unknown
+                // code is Unknown, never guessed from either half.
+                let mut tokens = value.split_whitespace();
+                let first = tokens.next().unwrap_or("");
+                let label_for = |c: u32| match c {
+                    0 => "BOOT_START",
+                    1 => "SYSTEM_START",
+                    2 => "AUTO_START",
+                    3 => "DEMAND_START",
+                    4 => "DISABLED",
+                    _ => "",
+                };
+                cfg.startup = if first.len() == 1 && first.bytes().all(|b| b.is_ascii_digit()) {
+                    let code = first.parse::<u32>().unwrap_or(99);
+                    match tokens.next() {
+                        None => startup_from_sc_start_type(code),
+                        Some(label) if label == label_for(code) => {
+                            // Only the delayed-auto marker may follow.
+                            match tokens.next() {
+                                None => startup_from_sc_start_type(code),
+                                Some("(DELAYED)") if code == 2 && tokens.next().is_none() => {
+                                    Startup::Automatic
+                                }
+                                _ => Startup::Unknown,
+                            }
+                        }
+                        _ => Startup::Unknown,
+                    }
+                } else {
+                    match value {
+                        "AUTO_START" => Startup::Automatic,
+                        "DEMAND_START" => Startup::Manual,
+                        "DISABLED" => Startup::Disabled,
+                        _ => Startup::Unknown,
+                    }
                 };
             }
             "BINARY_PATH_NAME" => cfg.binary_path = value.to_string(),
@@ -161,28 +198,59 @@ pub struct LaunchdPrint {
 /// ```
 pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
     let mut out = LaunchdPrint::default();
+    // First occurrence of each key wins even when malformed/empty:
+    // `pid = garbage` followed by `pid = 412` must not let the
+    // second line spoof a running pid.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for raw in text.lines().take(8192) {
-        // Only top-level properties (one tab / up to 4 spaces of
-        // indent): nested sub-dictionaries carry their own
-        // state/pid/exit-code and must not spoof the job's.
-        let indent = raw.len() - raw.trim_start_matches(['\t', ' ']).len();
+        // Only top-level properties (exactly one tab, or up to 4
+        // spaces, never mixed): nested sub-dictionaries carry
+        // their own state/pid/exit-code and must not spoof the
+        // job's. Tab-plus-spaces is a nested indent, not top-level.
         let tabs = raw.chars().take_while(|c| *c == '\t').count();
-        if tabs > 1 || (tabs == 0 && indent > 4) {
+        let after_tabs = &raw[tabs..];
+        let spaces = after_tabs.chars().take_while(|c| *c == ' ').count();
+        if tabs > 1 || (tabs == 1 && spaces > 0) || (tabs == 0 && spaces > 4) {
             continue;
         }
         let line = raw.trim();
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
+        let key = key.trim();
+        if !matches!(key, "state" | "program" | "pid" | "last exit code") || !seen.insert(key) {
+            continue;
+        }
         let value = value.trim().trim_end_matches(';').trim();
-        match key.trim() {
-            "state" if out.state.is_empty() => out.state = crate::bundle::sanitize_text(value, 64),
-            "program" if out.program.is_empty() => {
-                out.program = crate::bundle::sanitize_text(value, 1024)
+        // Canonical pid: digits only, no sign/leading zeros.
+        let canonical_u32 = |v: &str| -> Option<u32> {
+            if v.is_empty()
+                || v.len() > 10
+                || !v.bytes().all(|b| b.is_ascii_digit())
+                || (v.len() > 1 && v.starts_with('0'))
+            {
+                return None;
             }
-            "pid" if out.pid.is_none() => out.pid = value.parse::<u32>().ok().filter(|p| *p != 0),
-            "last exit code" if out.last_exit_code.is_none() => {
-                out.last_exit_code = value.parse().ok()
+            v.parse::<u32>().ok().filter(|p| *p != 0)
+        };
+        match key {
+            "state" => out.state = crate::bundle::sanitize_text(value, 64),
+            "program" => out.program = crate::bundle::sanitize_text(value, 1024),
+            "pid" => out.pid = canonical_u32(value),
+            "last exit code" => {
+                out.last_exit_code = if value == "0"
+                    || (value
+                        .strip_prefix('-')
+                        .unwrap_or(value)
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                        && !value.starts_with('+')
+                        && !value.strip_prefix('-').unwrap_or(value).starts_with('0'))
+                {
+                    value.parse().ok()
+                } else {
+                    None
+                }
             }
             _ => {}
         }
@@ -214,6 +282,11 @@ fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
     .map_err(|e| format!("could not run {program}: {e}"))?;
     if out.timed_out {
         return Err(format!("{program} timed out after 15s"));
+    }
+    if out.truncated {
+        return Err(format!(
+            "{program} output exceeded the capture cap; refusing a partial listing"
+        ));
     }
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -937,5 +1010,51 @@ system/com.apple.sshd = {
         assert_eq!(launchd_state(&p.state), ServiceState::Running);
         assert_eq!(launchd_state("not running"), ServiceState::Stopped);
         assert_eq!(launchd_state("waiting"), ServiceState::Starting);
+    }
+    #[test]
+    fn proof16_sc_conflicts_and_launchctl_malformed_first() {
+        // Code/label disagreement or a bare lookalike label: Unknown.
+        assert_eq!(
+            parse_sc_qc("START_TYPE : 2 DISABLED\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("START_TYPE : 4 AUTO_START\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("START_TYPE : evil AUTO_START\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("START_TYPE : 02 AUTO_START\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("START_TYPE : 2 AUTO_START\n").startup,
+            Startup::Automatic
+        );
+        // A second DEPENDENCIES block must not append spoofed deps.
+        let cfg = parse_sc_qc(
+            "DEPENDENCIES : RPCSS\n : HTTP\nDISPLAY_NAME : X\nDEPENDENCIES : EVIL\n : ALSOEVIL\n",
+        );
+        assert_eq!(
+            cfg.dependencies,
+            vec!["RPCSS".to_string(), "HTTP".to_string()]
+        );
+        // Malformed/empty first launchctl values block later spoofs;
+        // tab+spaces is nested, not top-level.
+        let p = parse_launchctl_print("system/x = {\n\tpid = garbage\n\tpid = 412\n\tstate =\n\tstate = running\n\tprogram =\n\tprogram = /bin/evil\n\tlast exit code = nope\n\tlast exit code = 0\n}\n");
+        assert_eq!(p.pid, None, "{p:?}");
+        assert_eq!(p.state, "");
+        assert_eq!(p.program, "");
+        assert_eq!(p.last_exit_code, None);
+        let p = parse_launchctl_print(
+            "system/x = {\n\t        state = running\n\t        pid = 412\n}\n",
+        );
+        assert_eq!(p.state, "", "nested indent spoof: {p:?}");
+        assert_eq!(p.pid, None);
+        let p = parse_launchctl_print("system/x = {\n\tpid = +412\n}\n");
+        assert_eq!(p.pid, None);
     }
 }
