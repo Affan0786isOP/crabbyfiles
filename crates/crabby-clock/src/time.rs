@@ -106,6 +106,15 @@ pub fn weekday_from_days(days: i64) -> u32 {
     ((days.rem_euclid(7) + 4) % 7) as u32
 }
 
+/// True weekday (0 = Sunday) of a civil date, computed on
+/// the wide day count so it stays exact for years whose day
+/// count saturates `i64` (proof round 3: formatters compared
+/// against the saturated count and a lying weekday at
+/// year `i64::MIN` passed).
+pub(crate) fn weekday_of_civil(year: i64, month: u32, day: u32) -> u32 {
+    ((days_from_civil_wide(year, month, day).rem_euclid(7) + 4) % 7) as u32
+}
+
 /// Civil time at a fixed offset (minutes east of UTC).
 /// Saturates the local-time shift at the `i64` extremes.
 pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
@@ -125,8 +134,14 @@ pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
 }
 
 /// Like [`civil_from_unix`], but `None` when the offset shift
-/// would overflow instead of saturating.
+/// would overflow instead of saturating, or when the offset
+/// is outside the real `MIN_OFFSET_MIN..=MAX_OFFSET_MIN`
+/// range every other checked entry point enforces (proof
+/// round 3: this pair happily adopted UTC+35791394).
 pub fn checked_civil_from_unix(unix_secs: i64, offset_min: i32) -> Option<Civil> {
+    if !(MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min) {
+        return None;
+    }
     unix_secs.checked_add(offset_min as i64 * 60)?;
     Some(civil_from_unix(unix_secs, offset_min))
 }
@@ -150,7 +165,12 @@ pub fn unix_from_civil(c: &Civil, offset_min: i32) -> i64 {
 /// (24:00, leap second `:60`), or a result outside `i64`.
 /// The `weekday` field is ignored, as in [`unix_from_civil`].
 pub fn checked_unix_from_civil(c: &Civil, offset_min: i32) -> Option<i64> {
-    if !is_valid_date(c.year, c.month, c.day) || c.hour >= 24 || c.minute >= 60 || c.second >= 60 {
+    if !is_valid_date(c.year, c.month, c.day)
+        || c.hour >= 24
+        || c.minute >= 60
+        || c.second >= 60
+        || !(MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min)
+    {
         return None;
     }
     i64::try_from(
@@ -276,7 +296,7 @@ pub fn format_time(c: &Civil, hour12: bool, seconds: bool) -> String {
 
 /// Astronomical year as a label: `2026`, `1 BC` for year 0,
 /// `44 BC` for year -43.
-fn format_year(y: i64) -> String {
+pub(crate) fn format_year(y: i64) -> String {
     if y > 0 {
         format!("{y}")
     } else {
@@ -293,7 +313,7 @@ fn format_year(y: i64) -> String {
 /// `weekday: 0` read "Sunday, 15 December 2026").
 pub fn format_date_long(c: &Civil) -> String {
     if !is_valid_date(c.year, c.month, c.day)
-        || c.weekday != weekday_from_days(days_from_civil(c.year, c.month, c.day))
+        || c.weekday != weekday_of_civil(c.year, c.month, c.day)
     {
         return "Invalid date".into();
     }
@@ -314,7 +334,7 @@ pub fn format_date_long(c: &Civil) -> String {
 /// input handling).
 pub fn format_date_short(c: &Civil) -> String {
     if !is_valid_date(c.year, c.month, c.day)
-        || c.weekday != weekday_from_days(days_from_civil(c.year, c.month, c.day))
+        || c.weekday != weekday_of_civil(c.year, c.month, c.day)
     {
         return "Invalid date".into();
     }

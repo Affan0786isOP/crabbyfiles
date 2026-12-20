@@ -201,7 +201,11 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
                 found = Some(body);
             }
             if kind == b"IEND" {
-                return found;
+                // Trailing bytes after IEND are appended
+                // data; the eXIf before them is not the
+                // whole story.
+                let end = pos.checked_add(12)?.checked_add(len)?;
+                return if end == data.len() { found } else { None };
             }
             pos = pos.checked_add(12)?.checked_add(len)?;
         }
@@ -217,6 +221,11 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
             8usize.checked_add(riff_len)?.min(data.len())
         };
         let mut pos = 12usize;
+        // EXIF exists only in extended WebP: VP8X first,
+        // EXIF flag (0x08) agreeing with the chunk, as
+        // the ICC/XMP readers already require.
+        let mut vp8x_exif_flag: Option<bool> = None;
+        let mut first = true;
         while pos + 8 <= end {
             let kind = data.get(pos..pos + 4)?;
             let len = u32::from_le_bytes([
@@ -229,13 +238,23 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
             if pos + 8 + len > end {
                 return None;
             }
+            if kind == b"VP8X" {
+                if !first || vp8x_exif_flag.is_some() || len != 10 {
+                    return None;
+                }
+                vp8x_exif_flag = Some(body[0] & 0x08 != 0);
+            }
             if kind == b"EXIF" {
                 if found.is_some() {
                     return None;
                 }
                 found = Some(body);
             }
+            first = false;
             pos = pos.checked_add(8 + len + (len % 2))?;
+        }
+        if found.is_some() && vp8x_exif_flag != Some(true) {
+            return None;
         }
         return found;
     }
@@ -357,6 +376,13 @@ impl<'a> Tiff<'a> {
         // Slice-cap before allocating: only the first bytes can
         // survive the field cap in push().
         let bytes = self.value_bytes(entry, ty, count)?;
+        // An interior NUL ends the string: filtering it
+        // out concatenated the smuggled tail onto the
+        // field ("CC-1\0GPS" read as "CC-1GPS").
+        let bytes = match bytes.iter().position(|&b| b == 0) {
+            Some(end) => &bytes[..end],
+            None => bytes,
+        };
         let bytes = &bytes[..bytes.len().min(MAX_FIELD_CHARS * 4)];
         Some(
             String::from_utf8_lossy(bytes)
@@ -476,33 +502,56 @@ impl<'a> Tiff<'a> {
         None
     }
     fn entries(&self, ifd: usize) -> Vec<(u16, u16, u64, usize)> {
+        // The whole IFD must be present: declared entries
+        // plus the next-IFD pointer. A truncated IFD that
+        // yielded its first entries reported fields from a
+        // directory the file does not actually contain,
+        // and a count past the cap silently dropped the
+        // tail instead of reading as corrupt.
         let mut out = Vec::new();
         if ifd >= self.data.len() {
             return out;
         }
-        if self.big {
-            if let Some(n) = self.u64(ifd) {
-                for i in 0..(n as usize).min(512) {
-                    let Some(e) = ifd.checked_add(8 + i * 20) else {
-                        break;
-                    };
-                    if let (Some(tag), Some(ty), Some(count)) =
-                        (self.u16(e), self.u16(e + 2), self.u64(e + 4))
-                    {
-                        out.push((tag, ty, count, e));
-                    }
-                }
+        let (count, entry_size, header_size, next_size) = if self.big {
+            let Some(n) = self.u64(ifd) else {
+                return out;
+            };
+            if n > 512 {
+                return out;
             }
-        } else if let Some(n) = self.u16(ifd) {
-            for i in 0..(n as usize).min(512) {
-                let Some(e) = ifd.checked_add(2 + i * 12) else {
-                    break;
-                };
-                if let (Some(tag), Some(ty), Some(count)) =
-                    (self.u16(e), self.u16(e + 2), self.u32(e + 4))
-                {
-                    out.push((tag, ty, count as u64, e));
-                }
+            (n as usize, 20usize, 8usize, 8usize)
+        } else {
+            let Some(n) = self.u16(ifd) else {
+                return out;
+            };
+            if n > 512 {
+                return out;
+            }
+            (n as usize, 12usize, 2usize, 4usize)
+        };
+        let Some(ifd_end) = ifd
+            .checked_add(header_size)
+            .and_then(|v| v.checked_add(count * entry_size))
+            .and_then(|v| v.checked_add(next_size))
+        else {
+            return out;
+        };
+        if ifd_end > self.data.len() {
+            return out;
+        }
+        for i in 0..count {
+            let e = ifd + header_size + i * entry_size;
+            let (tag, ty, count) = if self.big {
+                (self.u16(e), self.u16(e + 2), self.u64(e + 4))
+            } else {
+                (
+                    self.u16(e),
+                    self.u16(e + 2),
+                    self.u32(e + 4).map(|v| v as u64),
+                )
+            };
+            if let (Some(tag), Some(ty), Some(count)) = (tag, ty, count) {
+                out.push((tag, ty, count, e));
             }
         }
         out
@@ -580,6 +629,22 @@ fn push_datetime(fields: &mut Fields, label: &str, value: String) {
     }
 }
 
+/// Tags appearing more than once in one IFD. A duplicate
+/// makes the fact ambiguous; first-wins let entry order
+/// choose the make/orientation/GPS the viewer reported,
+/// while the TIFF decoder and audit already refuse
+/// duplicate tags outright.
+fn duplicate_tags(entries: &[(u16, u16, u64, usize)]) -> std::collections::HashSet<u16> {
+    let mut seen = std::collections::HashSet::new();
+    let mut dup = std::collections::HashSet::new();
+    for (tag, ..) in entries {
+        if !seen.insert(*tag) {
+            dup.insert(*tag);
+        }
+    }
+    dup
+}
+
 /// EXIF orientation (tag 0x0112), 1..=8, if present and valid.
 /// Phone cameras store the sensor frame plus this tag instead of
 /// rotating pixels, so a viewer that ignores it shows most
@@ -587,7 +652,11 @@ fn push_datetime(fields: &mut Fields, label: &str, value: String) {
 pub fn parse_orientation(data: &[u8]) -> Option<u16> {
     let blob = tiff_blob(data)?;
     let (t, ifd0) = Tiff::open(blob)?;
-    for (tag, ty, count, e) in t.entries(ifd0) {
+    let entries = t.entries(ifd0);
+    if duplicate_tags(&entries).contains(&0x0112) {
+        return None;
+    }
+    for (tag, ty, count, e) in entries {
         if tag == 0x0112 {
             // Range-check before narrowing: 65542 must not
             // truncate to orientation 6.
@@ -661,7 +730,12 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
         return fields;
     };
     let (mut exif_ifd, mut gps_ifd) = (None, None);
-    for (tag, ty, count, e) in t.entries(ifd0) {
+    let ifd0_entries = t.entries(ifd0);
+    let ifd0_dup = duplicate_tags(&ifd0_entries);
+    for (tag, ty, count, e) in ifd0_entries {
+        if ifd0_dup.contains(&tag) {
+            continue;
+        }
         match tag {
             0x010F => push(
                 &mut fields,
@@ -754,8 +828,23 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
             _ => {}
         }
     }
+    // A sub-IFD pointer back at IFD0 (or at the other
+    // sub-IFD) re-reads one directory as another: the
+    // audit calls it a cycle, so no fields come from it.
+    if exif_ifd == Some(ifd0) || (exif_ifd.is_some() && exif_ifd == gps_ifd) {
+        exif_ifd = None;
+        gps_ifd = None;
+    }
+    if gps_ifd == Some(ifd0) {
+        gps_ifd = None;
+    }
     if let Some(ifd) = exif_ifd {
-        for (tag, ty, count, e) in t.entries(ifd) {
+        let entries = t.entries(ifd);
+        let dup = duplicate_tags(&entries);
+        for (tag, ty, count, e) in entries {
+            if dup.contains(&tag) {
+                continue;
+            }
             match tag {
                 0x9003 => push_datetime(
                     &mut fields,
@@ -769,7 +858,9 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                 }
                 0x829D => {
                     if let Some(v) = t.rational(e, ty, count) {
-                        if v > 0.0 {
+                        // Same sanity range as IFD0: the
+                        // ExifIFD copy accepted f/1000000.
+                        if (0.5..=256.0).contains(&v) {
                             push(&mut fields, "Aperture", format!("f/{}", trim_num(v)));
                         }
                     }
@@ -783,14 +874,14 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                 }
                 0x920A => {
                     if let Some(v) = t.rational(e, ty, count) {
-                        if v > 0.0 {
+                        if (1.0..=10_000.0).contains(&v) {
                             push(&mut fields, "Focal length", format!("{} mm", trim_num(v)));
                         }
                     }
                 }
                 0xA405 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        if v > 0 {
+                        if (1..=10_000).contains(&v) {
                             push(&mut fields, "Focal (35mm)", format!("{v} mm"));
                         }
                     }
@@ -802,14 +893,14 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                 ),
                 0xA002 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        if v > 0 {
+                        if (1..=1_000_000).contains(&v) {
                             push(&mut fields, "EXIF width", v.to_string());
                         }
                     }
                 }
                 0xA003 => {
                     if let Some(v) = t.long(e, ty, count) {
-                        if v > 0 {
+                        if (1..=1_000_000).contains(&v) {
                             push(&mut fields, "EXIF height", v.to_string());
                         }
                     }
@@ -835,7 +926,10 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                             match v {
                                 1 => "sRGB".into(),
                                 2 => "Adobe RGB".into(),
-                                _ => format!("{v}"),
+                                65535 => "Uncalibrated".into(),
+                                // Undefined colour-space codes
+                                // are not a space to report.
+                                _ => String::new(),
                             },
                         );
                     }
@@ -847,7 +941,12 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
     if let Some(ifd) = gps_ifd {
         let (mut lat_ref, mut lon_ref) = (String::new(), String::new());
         let (mut lat, mut lon, mut alt, mut alt_ref) = (None, None, None, None);
-        for (tag, ty, count, e) in t.entries(ifd) {
+        let entries = t.entries(ifd);
+        let dup = duplicate_tags(&entries);
+        for (tag, ty, count, e) in entries {
+            if dup.contains(&tag) {
+                continue;
+            }
             match tag {
                 1 => lat_ref = t.ascii(e, ty, count).unwrap_or_default(),
                 2 => lat = t.rationals(e, ty, count),
@@ -863,10 +962,15 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
         // reporting it as coordinates is a false-ready claim.
         let dms =
             |parts: &[f64], reference: &str, limit: f64, pos: char, neg: char| -> Option<f64> {
-                if parts.len() < 3 {
+                if parts.len() != 3 {
                     return None;
                 }
                 let (d, m, s) = (parts[0], parts[1], parts[2]);
+                // Fractional degrees/minutes alongside
+                // smaller units double-count the angle.
+                if (d.fract() != 0.0 && (m != 0.0 || s != 0.0)) || (m.fract() != 0.0 && s != 0.0) {
+                    return None;
+                }
                 if !(0.0..=limit).contains(&d)
                     || !(0.0..60.0).contains(&m)
                     || !(0.0..60.0).contains(&s)
@@ -895,7 +999,10 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
         if let Some(a) = alt {
             // GPSAltitudeRef: 0 above, 1 below sea level;
             // anything else makes the sign unknowable.
-            if matches!(alt_ref, None | Some(0) | Some(1)) && a.abs() <= 100_000.0 {
+            // Altitude is an unsigned rational; its sign
+            // comes from the ref alone. A negative value
+            // with ref 0 contradicted itself.
+            if matches!(alt_ref, None | Some(0) | Some(1)) && (0.0..=100_000.0).contains(&a) {
                 let a = if alt_ref == Some(1) { -a.abs() } else { a };
                 push(&mut fields, "Altitude", format!("{} m", trim_num(a)));
             }
@@ -1221,5 +1328,515 @@ mod proof_tests {
         data.extend((u64::MAX - 3).to_le_bytes());
         assert!(parse_orientation(&data).is_none());
         assert!(parse_exif_fields(&data).is_empty());
+    }
+}
+
+/// Hostile-EXIF coverage for `parse_exif_fields` /
+/// `parse_orientation` (issue #757), complementing the
+/// little-endian seed sweeps in `hostile.rs`: big-endian
+/// blobs, subset-of-full-parse truncation, IFD cycles, and
+/// count/offset overflow, each in both byte orders.
+///
+/// Termination note: the parser never walks next-IFD chains
+/// and follows ExifIFD/GPS pointers exactly one level deep, so
+/// cyclic layouts cannot loop; the cycle tests pin that down
+/// (a hang would trip the test timeout).
+#[cfg(test)]
+mod hostile_exif_tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        Le,
+        Be,
+    }
+
+    const ORDERS: [Order; 2] = [Order::Le, Order::Be];
+
+    impl Order {
+        fn mark(self) -> &'static [u8] {
+            match self {
+                Order::Le => b"II",
+                Order::Be => b"MM",
+            }
+        }
+        fn u16(self, v: u16) -> [u8; 2] {
+            match self {
+                Order::Le => v.to_le_bytes(),
+                Order::Be => v.to_be_bytes(),
+            }
+        }
+        fn u32(self, v: u32) -> [u8; 4] {
+            match self {
+                Order::Le => v.to_le_bytes(),
+                Order::Be => v.to_be_bytes(),
+            }
+        }
+        fn u64(self, v: u64) -> [u8; 8] {
+            match self {
+                Order::Le => v.to_le_bytes(),
+                Order::Be => v.to_be_bytes(),
+            }
+        }
+    }
+
+    struct Writer {
+        o: Order,
+        buf: Vec<u8>,
+    }
+
+    impl Writer {
+        fn new(o: Order) -> Self {
+            Writer { o, buf: Vec::new() }
+        }
+        fn u16(&mut self, v: u16) {
+            self.buf.extend_from_slice(&self.o.u16(v));
+        }
+        fn u32(&mut self, v: u32) {
+            self.buf.extend_from_slice(&self.o.u32(v));
+        }
+        fn u64(&mut self, v: u64) {
+            self.buf.extend_from_slice(&self.o.u64(v));
+        }
+        /// Classic 12-byte entry with a 4-byte value/offset field.
+        fn entry(&mut self, tag: u16, ty: u16, count: u32, field: u32) {
+            self.u16(tag);
+            self.u16(ty);
+            self.u32(count);
+            self.u32(field);
+        }
+        /// Classic entry with one inline SHORT (left-justified).
+        fn short(&mut self, tag: u16, v: u16) {
+            self.u16(tag);
+            self.u16(3);
+            self.u32(1);
+            self.u16(v);
+            self.u16(0);
+        }
+        /// BigTIFF 20-byte entry with an 8-byte field.
+        fn big_entry(&mut self, tag: u16, ty: u16, count: u64, field: [u8; 8]) {
+            self.u16(tag);
+            self.u16(ty);
+            self.u64(count);
+            self.buf.extend_from_slice(&field);
+        }
+    }
+
+    fn put16(buf: &mut [u8], at: usize, o: Order, v: u16) {
+        buf[at..at + 2].copy_from_slice(&o.u16(v));
+    }
+
+    fn put32(buf: &mut [u8], at: usize, o: Order, v: u32) {
+        buf[at..at + 4].copy_from_slice(&o.u32(v));
+    }
+
+    // Fixture layout (classic TIFF), offsets asserted as built.
+    const IFD0: usize = 8;
+    const IFD0_NEXT: usize = IFD0 + 2 + 4 * 12;
+    const MAKE_AT: usize = 62;
+    const MODEL_AT: usize = 72;
+    const TAKEN_AT: usize = 84;
+    const EXIF_AT: usize = 104;
+    const EXIF_NEXT: usize = EXIF_AT + 2 + 3 * 12;
+    const RATIONAL_AT: usize = 146;
+    const FIXTURE_LEN: usize = 154;
+    // Entry indexes.
+    const E_MAKE: usize = 0;
+    const E_MODEL: usize = 1;
+    const E_ORIENT: usize = 2;
+    const E_EXIF_PTR: usize = 3;
+    const E_ISO: usize = 0;
+    const E_SHUTTER: usize = 1;
+
+    const MAKE: &[u8] = b"CrabbyCam\0";
+    const MODEL: &[u8] = b"CC-1 Mk II\0";
+    const TAKEN: &[u8] = b"2024:05:01 12:34:56\0";
+
+    /// Byte offset of entry `i` of the IFD at `ifd`.
+    fn entry_at(ifd: usize, i: usize) -> usize {
+        ifd + 2 + i * 12
+    }
+
+    /// Valid EXIF TIFF: IFD0 (Make, Model, Orientation SHORT,
+    /// ExifIFD pointer) + ExifIFD (ISO, Shutter, Taken).
+    fn fixture(o: Order, orientation: u16) -> Vec<u8> {
+        let mut w = Writer::new(o);
+        w.buf.extend_from_slice(o.mark());
+        w.u16(42);
+        w.u32(IFD0 as u32);
+        w.u16(4);
+        w.entry(0x010F, 2, MAKE.len() as u32, MAKE_AT as u32);
+        w.entry(0x0110, 2, MODEL.len() as u32, MODEL_AT as u32);
+        w.short(0x0112, orientation);
+        w.entry(0x8769, 4, 1, EXIF_AT as u32);
+        w.u32(0);
+        assert_eq!(w.buf.len(), MAKE_AT);
+        w.buf.extend_from_slice(MAKE);
+        assert_eq!(w.buf.len(), MODEL_AT);
+        w.buf.extend_from_slice(MODEL);
+        w.buf.push(0); // word-align
+        assert_eq!(w.buf.len(), TAKEN_AT);
+        w.buf.extend_from_slice(TAKEN);
+        assert_eq!(w.buf.len(), EXIF_AT);
+        w.u16(3);
+        w.short(0x8827, 400);
+        w.entry(0x829A, 5, 1, RATIONAL_AT as u32);
+        w.entry(0x9003, 2, TAKEN.len() as u32, TAKEN_AT as u32);
+        w.u32(0);
+        assert_eq!(w.buf.len(), RATIONAL_AT);
+        w.u32(1);
+        w.u32(250);
+        assert_eq!(w.buf.len(), FIXTURE_LEN);
+        w.buf
+    }
+
+    fn jpeg_wrap(tiff: &[u8]) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    const ORIENT_6: &str = "6 (Rotated 90\u{b0} CW)";
+
+    fn full_parse() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("Camera make", "CrabbyCam"),
+            ("Camera model", "CC-1 Mk II"),
+            ("Orientation", ORIENT_6),
+            ("ISO", "400"),
+            ("Shutter", "1/250 s"),
+            ("Taken", "2024:05:01 12:34:56"),
+        ]
+    }
+
+    fn pairs(fields: &Fields) -> Vec<(&str, &str)> {
+        fields
+            .iter()
+            .map(|(l, v)| (l.as_str(), v.as_str()))
+            .collect()
+    }
+
+    fn without(labels: &[&str]) -> Vec<(&'static str, &'static str)> {
+        full_parse()
+            .into_iter()
+            .filter(|(l, _)| !labels.contains(l))
+            .collect()
+    }
+
+    /// Invariants any parse of any input must hold.
+    fn assert_sane(data: &[u8], ctx: &str) -> Fields {
+        let fields = parse_exif_fields(data);
+        for (i, (label, value)) in fields.iter().enumerate() {
+            assert!(!value.is_empty(), "{ctx}: empty {label}");
+            assert!(
+                value.chars().count() <= MAX_FIELD_CHARS,
+                "{ctx}: {label} over cap"
+            );
+            assert!(
+                !fields[..i].iter().any(|(l, _)| l == label),
+                "{ctx}: duplicate {label}"
+            );
+        }
+        if let Some(v) = parse_orientation(data) {
+            assert!((1..=8).contains(&v), "{ctx}: orientation {v}");
+        }
+        fields
+    }
+
+    #[test]
+    fn fixture_parses_identically_in_both_byte_orders() {
+        for o in ORDERS {
+            let tiff = fixture(o, 6);
+            assert_eq!(pairs(&parse_exif_fields(&tiff)), full_parse(), "{o:?}");
+            assert_eq!(parse_orientation(&tiff), Some(6), "{o:?}");
+            let jpeg = jpeg_wrap(&tiff);
+            assert_eq!(pairs(&parse_exif_fields(&jpeg)), full_parse(), "{o:?}");
+            assert_eq!(parse_orientation(&jpeg), Some(6), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn prefix_truncation_sweep_yields_subset_of_full_parse() {
+        let full = full_parse();
+        for o in ORDERS {
+            let tiff = fixture(o, 6);
+            for blob in [tiff.clone(), jpeg_wrap(&tiff)] {
+                for cut in 0..=blob.len() {
+                    let ctx = format!("{o:?} cut {cut}/{}", blob.len());
+                    let fields = assert_sane(&blob[..cut], &ctx);
+                    for pair in pairs(&fields) {
+                        assert!(full.contains(&pair), "{ctx}: {pair:?} not in full parse");
+                    }
+                    let orientation = parse_orientation(&blob[..cut]);
+                    assert!(matches!(orientation, None | Some(6)), "{ctx}");
+                }
+            }
+            // A raw TIFF cut right before the ExifIFD keeps the
+            // IFD0 fields: truncation is partial, not all-or-none.
+            assert_eq!(
+                pairs(&parse_exif_fields(&tiff[..EXIF_AT])),
+                without(&["ISO", "Shutter", "Taken"]),
+                "{o:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_flip_sweep_never_panics() {
+        for o in ORDERS {
+            let tiff = fixture(o, 6);
+            for blob in [tiff.clone(), jpeg_wrap(&tiff)] {
+                for at in 0..blob.len() {
+                    let mut case = blob.clone();
+                    case[at] ^= 0xFF;
+                    assert_sane(&case, &format!("{o:?} flip {at}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ifd0_next_pointer_to_itself_terminates() {
+        for o in ORDERS {
+            let mut tiff = fixture(o, 6);
+            put32(&mut tiff, IFD0_NEXT, o, IFD0 as u32);
+            assert_eq!(pairs(&assert_sane(&tiff, "self")), full_parse(), "{o:?}");
+            assert_eq!(parse_orientation(&tiff), Some(6), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn two_ifds_pointing_at_each_other_terminate() {
+        for o in ORDERS {
+            // IFD1 (Orientation 3) appended; IFD0 -> IFD1 -> IFD0.
+            let mut tiff = fixture(o, 6);
+            let ifd1 = tiff.len();
+            put32(&mut tiff, IFD0_NEXT, o, ifd1 as u32);
+            let mut w = Writer::new(o);
+            w.u16(1);
+            w.short(0x0112, 3);
+            w.u32(IFD0 as u32);
+            tiff.extend_from_slice(&w.buf);
+            // IFD1 is a thumbnail IFD: never read, so its
+            // orientation does not override IFD0's.
+            assert_eq!(pairs(&assert_sane(&tiff, "pair")), full_parse(), "{o:?}");
+            assert_eq!(parse_orientation(&tiff), Some(6), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn exif_sub_ifd_pointer_cycles_terminate() {
+        for o in ORDERS {
+            // ExifIFD pointer back at IFD0: IFD0 re-read as the
+            // ExifIFD holds no shooting tags, so only IFD0 fields.
+            let mut back = fixture(o, 6);
+            put32(&mut back, entry_at(IFD0, E_EXIF_PTR) + 8, o, IFD0 as u32);
+            assert_eq!(
+                pairs(&assert_sane(&back, "exif->ifd0")),
+                without(&["ISO", "Shutter", "Taken"]),
+                "{o:?}"
+            );
+            // ExifIFD whose next pointer is itself or IFD0.
+            for next in [EXIF_AT, IFD0] {
+                let mut tiff = fixture(o, 6);
+                put32(&mut tiff, EXIF_NEXT, o, next as u32);
+                put32(&mut tiff, IFD0_NEXT, o, EXIF_AT as u32);
+                assert_eq!(
+                    pairs(&assert_sane(&tiff, "exif next")),
+                    full_parse(),
+                    "{o:?} next {next}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_exif_pointer_is_ambiguous_not_last_wins() {
+        for o in ORDERS {
+            // Turn the Model entry into a second ExifIFD pointer.
+            let mut tiff = fixture(o, 6);
+            let e = entry_at(IFD0, E_MODEL);
+            put16(&mut tiff, e, o, 0x8769);
+            put16(&mut tiff, e + 2, o, 4);
+            put32(&mut tiff, e + 4, o, 1);
+            put32(&mut tiff, e + 8, o, EXIF_AT as u32);
+            assert_eq!(
+                pairs(&assert_sane(&tiff, "dup ptr")),
+                without(&["Camera model", "ISO", "Shutter", "Taken"]),
+                "{o:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn entry_count_0xffff_with_tiny_buffer() {
+        for o in ORDERS {
+            let mut w = Writer::new(o);
+            w.buf.extend_from_slice(o.mark());
+            w.u16(42);
+            w.u32(IFD0 as u32);
+            w.u16(0xFFFF);
+            // Nothing after the count: nothing to report.
+            assert!(assert_sane(&w.buf, "bare count").is_empty(), "{o:?}");
+            assert_eq!(parse_orientation(&w.buf), None, "{o:?}");
+            // One real entry and a dangling half entry: at most
+            // the entry that is actually present may report.
+            w.short(0x0112, 6);
+            w.u16(0x010F);
+            let fields = assert_sane(&w.buf, "count 0xffff");
+            assert!(
+                pairs(&fields)
+                    .iter()
+                    .all(|p| *p == ("Orientation", ORIENT_6)),
+                "{o:?}: {fields:?}"
+            );
+            assert!(matches!(parse_orientation(&w.buf), None | Some(6)), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn entries_past_the_512_cap_are_not_read() {
+        for o in ORDERS {
+            // Count 0xFFFF, 513 entries present: filler, then
+            // Model at index 511 (last read) and Make at 512.
+            let n = 513;
+            let strings_at = IFD0 + 2 + n * 12 + 4;
+            let mut w = Writer::new(o);
+            w.buf.extend_from_slice(o.mark());
+            w.u16(42);
+            w.u32(IFD0 as u32);
+            w.u16(0xFFFF);
+            for _ in 0..511 {
+                w.short(0xC000, 1);
+            }
+            let model_at = strings_at + MAKE.len();
+            w.entry(0x0110, 2, MODEL.len() as u32, model_at as u32);
+            w.entry(0x010F, 2, MAKE.len() as u32, strings_at as u32);
+            w.u32(0);
+            assert_eq!(w.buf.len(), strings_at);
+            w.buf.extend_from_slice(MAKE);
+            w.buf.extend_from_slice(MODEL);
+            assert_eq!(
+                pairs(&assert_sane(&w.buf, "cap")),
+                vec![("Camera model", "CC-1 Mk II")],
+                "{o:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn component_count_overflow_is_absent_not_wrapped() {
+        for o in ORDERS {
+            let mut tiff = fixture(o, 6);
+            // count * unit overflows u32 (and passes 4 GiB):
+            // ASCII x 0xFFFF_FFFF, SHORT x 2^31, RATIONAL x 2^29.
+            put32(&mut tiff, entry_at(IFD0, E_MAKE) + 4, o, u32::MAX);
+            put32(&mut tiff, entry_at(IFD0, E_ORIENT) + 4, o, u32::MAX);
+            put32(&mut tiff, entry_at(EXIF_AT, E_ISO) + 4, o, 1 << 31);
+            put32(&mut tiff, entry_at(EXIF_AT, E_SHUTTER) + 4, o, 1 << 29);
+            assert_eq!(
+                pairs(&assert_sane(&tiff, "count")),
+                without(&["Camera make", "Orientation", "ISO", "Shutter"]),
+                "{o:?}"
+            );
+            assert_eq!(parse_orientation(&tiff), None, "{o:?}");
+        }
+    }
+
+    #[test]
+    fn value_offset_out_of_bounds_is_absent() {
+        for o in ORDERS {
+            let mut tiff = fixture(o, 6);
+            // Far past EOF, straddling EOF, and at u32::MAX - 3.
+            put32(&mut tiff, entry_at(IFD0, E_MAKE) + 8, o, u32::MAX);
+            put32(
+                &mut tiff,
+                entry_at(IFD0, E_MODEL) + 8,
+                o,
+                (FIXTURE_LEN - 5) as u32,
+            );
+            put32(&mut tiff, entry_at(EXIF_AT, E_SHUTTER) + 8, o, u32::MAX - 3);
+            assert_eq!(
+                pairs(&assert_sane(&tiff, "offset")),
+                without(&["Camera make", "Camera model", "Shutter"]),
+                "{o:?}"
+            );
+            // ExifIFD pointer past EOF / on the last byte.
+            for ptr in [u32::MAX, (FIXTURE_LEN - 1) as u32] {
+                let mut tiff = fixture(o, 6);
+                put32(&mut tiff, entry_at(IFD0, E_EXIF_PTR) + 8, o, ptr);
+                assert_eq!(
+                    pairs(&assert_sane(&tiff, "exif ptr")),
+                    without(&["ISO", "Shutter", "Taken"]),
+                    "{o:?} ptr {ptr}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bigtiff_offset_and_count_overflow_is_absent() {
+        for o in ORDERS {
+            let mut inline6 = [0u8; 8];
+            inline6[..2].copy_from_slice(&o.u16(6));
+            let entries: [(u16, u16, u64, [u8; 8]); 6] = [
+                // offset + len overflows usize.
+                (0x010F, 2, 16, o.u64(u64::MAX - 3)),
+                (0x0112, 3, 1, inline6),
+                // LONG8 ExifIFD pointer that does not fit u32.
+                (0x8769, 16, 1, o.u64(1 << 40)),
+                // Counts whose byte size overflows usize.
+                (0x0110, 2, u64::MAX, o.u64(16)),
+                (0x829A, 5, (1 << 61) + 1, o.u64(16)),
+                (0x8827, 3, 1 << 63, o.u64(16)),
+            ];
+            let mut w = Writer::new(o);
+            w.buf.extend_from_slice(o.mark());
+            w.u16(43);
+            w.u16(8);
+            w.u16(0);
+            w.u64(16);
+            w.u64(entries.len() as u64);
+            for (tag, ty, count, field) in entries {
+                w.big_entry(tag, ty, count, field);
+            }
+            w.u64(16); // next IFD: itself
+            assert_eq!(
+                pairs(&assert_sane(&w.buf, "bigtiff")),
+                vec![("Orientation", ORIENT_6)],
+                "{o:?}"
+            );
+            assert_eq!(parse_orientation(&w.buf), Some(6), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn orientation_0_9_65535_are_rejected() {
+        for o in ORDERS {
+            for v in [0u16, 9, 65535] {
+                let tiff = fixture(o, v);
+                assert_eq!(parse_orientation(&tiff), None, "{o:?} {v}");
+                // Rejected tag only: everything else still reports.
+                assert_eq!(
+                    pairs(&assert_sane(&tiff, "orientation")),
+                    without(&["Orientation"]),
+                    "{o:?} {v}"
+                );
+            }
+            // 65535 as SSHORT is -1; as LONG it is out of range.
+            let mut sshort = fixture(o, 65535);
+            put16(&mut sshort, entry_at(IFD0, E_ORIENT) + 2, o, 8);
+            assert_eq!(parse_orientation(&sshort), None, "{o:?} sshort");
+            let mut long = fixture(o, 0);
+            put16(&mut long, entry_at(IFD0, E_ORIENT) + 2, o, 4);
+            put32(&mut long, entry_at(IFD0, E_ORIENT) + 8, o, 65535);
+            assert_eq!(parse_orientation(&long), None, "{o:?} long");
+            // The valid bounds still parse.
+            assert_eq!(parse_orientation(&fixture(o, 1)), Some(1), "{o:?}");
+            assert_eq!(parse_orientation(&fixture(o, 8)), Some(8), "{o:?}");
+        }
     }
 }

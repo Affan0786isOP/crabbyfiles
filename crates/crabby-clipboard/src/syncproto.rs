@@ -543,7 +543,7 @@ fn classify_pair(
                             (DeltaAction::PushDelete, 0, "local deletion is newer")
                         } else {
                             (
-                                DeltaAction::Pull,
+                                DeltaAction::Push,
                                 l.bytes,
                                 "local edit postdates remote deletion",
                             )
@@ -663,16 +663,16 @@ pub fn plan_delta(
             reason: reason.to_string(),
         });
     }
+    // Manifest byte counts are caller-supplied and
+    // unchecked, so totals saturate rather than overflow.
     let push_bytes: u64 = steps
         .iter()
         .filter(|s| s.action == DeltaAction::Push)
-        .map(|s| s.payload_bytes)
-        .sum();
+        .fold(0u64, |acc, s| acc.saturating_add(s.payload_bytes));
     let pull_bytes: u64 = steps
         .iter()
         .filter(|s| s.action == DeltaAction::Pull)
-        .map(|s| s.payload_bytes)
-        .sum();
+        .fold(0u64, |acc, s| acc.saturating_add(s.payload_bytes));
     let conflicts = steps
         .iter()
         .filter(|s| matches!(s.action, DeltaAction::Conflict | DeltaAction::DeleteVsEdit))
@@ -719,7 +719,9 @@ pub fn plan_delta(
         current.push(step);
     }
     flush(&mut batches, &mut current, current_payload);
-    let wire_bytes: u64 = batches.iter().map(|b| b.wire_bytes).sum();
+    let wire_bytes: u64 = batches
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.wire_bytes));
     Ok(DeltaPlan {
         steps,
         batches,

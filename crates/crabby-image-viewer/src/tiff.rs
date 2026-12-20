@@ -330,14 +330,23 @@ impl<'a> Tiff<'a> {
             });
         }
         let next_at = at + header_size + count * entry_size;
+        // The next-IFD pointer is part of the IFD: an IFD
+        // whose entries fit but whose pointer is missing
+        // is truncated, not a complete final page. The
+        // raw value is returned unclamped so the chain
+        // walk can name a forged pointer instead of
+        // silently ending the chain at it.
         let next = if self.big {
-            self.clamp_offset(self.u64(next_at).unwrap_or(0))
+            let raw = self
+                .u64(next_at)
+                .ok_or("BigTIFF image directory is truncated (no next-IFD pointer)")?;
+            usize::try_from(raw)
+                .map_err(|_| "BigTIFF next-IFD offset is out of range".to_string())?
         } else {
-            self.u32(next_at).unwrap_or(0) as usize
+            self.u32(next_at)
+                .ok_or("TIFF image directory is truncated (no next-IFD pointer)")?
+                as usize
         };
-        // A clamped-to-EOF next pointer is the end of the
-        // chain, not a page at EOF.
-        let next = if next >= self.data.len() { 0 } else { next };
         Ok((entries, next))
     }
 
@@ -506,35 +515,45 @@ impl<'a> Tiff<'a> {
             .ok_or_else(|| format!("TIFF tag {tag} value is outside the file"))
     }
 
-    /// IFD offsets of every page, in chain order. Cycle-safe: a
-    /// next-IFD pointer that revisits an offset (or runs past
-    /// [`MAX_PAGES`]) ends the chain instead of looping.
-    fn page_offsets(&self, ifd0: usize) -> Vec<usize> {
+    /// IFD offsets of every page, in chain order. The
+    /// chain must terminate cleanly: a cycle, a pointer
+    /// into the header or past EOF, a truncated IFD, or
+    /// a chain past [`MAX_PAGES`] is corrupt geometry,
+    /// not a shorter page count. (The audit already
+    /// errors on every one of these; the decoder used to
+    /// truncate the chain and report the prefix as the
+    /// page count, so info/decode disagreed with audit.)
+    fn page_offsets(&self, ifd0: usize) -> Result<Vec<usize>, String> {
+        let header_len = if self.big { 16 } else { 8 };
         let mut seen: Vec<usize> = Vec::new();
         let mut at = ifd0;
-        while at != 0 && seen.len() < MAX_PAGES && !seen.contains(&at) {
-            match self.ifd(at) {
-                Ok((_, next)) => {
-                    seen.push(at);
-                    // A next-IFD pointer into the header is
-                    // the end of the chain, not a page.
-                    let header_len = if self.big { 16 } else { 8 };
-                    at = if next < header_len { 0 } else { next };
-                }
-                // A truncated IFD is not a page: counting it
-                // would report pages that cannot be decoded
-                // or even described.
-                Err(_) => break,
+        loop {
+            if seen.contains(&at) {
+                return Err(format!(
+                    "TIFF image directory chain cycles back to offset {at}"
+                ));
             }
+            if seen.len() >= MAX_PAGES {
+                return Err(format!(
+                    "TIFF image directory chain exceeds {MAX_PAGES} pages"
+                ));
+            }
+            let (_, next) = self.ifd(at)?;
+            seen.push(at);
+            if next == 0 {
+                return Ok(seen);
+            }
+            if next < header_len || next >= self.data.len() {
+                return Err(format!(
+                    "TIFF next image directory offset {next} is outside the file"
+                ));
+            }
+            at = next;
         }
-        if seen.is_empty() {
-            seen.push(ifd0);
-        }
-        seen
     }
 
     fn page_ifd(&self, ifd0: usize, page: usize) -> Result<(Vec<Entry>, usize), String> {
-        let offsets = self.page_offsets(ifd0);
+        let offsets = self.page_offsets(ifd0)?;
         let at = offsets.get(page).copied().ok_or_else(|| {
             format!(
                 "TIFF has {} page(s); page {} does not exist",
@@ -2734,12 +2753,14 @@ mod tests {
             .unwrap_err()
             .contains("does not exist"));
         assert!(tiff_page_info(&data, 3).is_err());
-        // A next-IFD cycle back to page 0 ends the chain at 3.
+        // A next-IFD cycle back to page 0 is corrupt
+        // geometry (the audit errors on it), not a chain
+        // that politely ends at 3 (proof3).
         let mut cyclic = data.clone();
         let last_next = cyclic.len() - 4 - 4; // strip(3+pad) then next field before it
         cyclic[last_next..last_next + 4].copy_from_slice(&8u32.to_le_bytes());
-        assert_eq!(tiff_info(&cyclic).unwrap().pages, 3);
-        assert_eq!(decode_tiff_page(&cyclic, 2).unwrap().pixels, p2.pixels);
+        assert!(tiff_info(&cyclic).unwrap_err().contains("cycles"));
+        assert!(decode_tiff_page(&cyclic, 2).is_err());
     }
 
     #[test]
@@ -3517,9 +3538,11 @@ mod proof_tests {
         let fake_ifd_at = data.len() as u32;
         data[130..134].copy_from_slice(&fake_ifd_at.to_le_bytes());
         data.extend(10u16.to_le_bytes()); // claims 10 entries, none follow
-        let info = tiff_info(&data).unwrap();
-        assert_eq!(info.pages, 1, "truncated page must not be counted");
+                                          // Proof3: a truncated next page corrupts the
+                                          // chain; reporting "1 page" hid it. Named error.
+        assert!(tiff_info(&data).unwrap_err().contains("truncated"));
         assert!(decode_tiff_page(&data, 1).is_err());
+        assert!(decode_tiff(&data).is_err());
     }
 
     #[test]

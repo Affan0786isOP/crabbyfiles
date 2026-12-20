@@ -134,6 +134,7 @@ impl EnforcedLockPolicy {
         // CRLF/blank/unknown-row files are foreign, and honouring
         // a weakened row from one is exactly the forgery shape.
         if text.contains('\r')
+            || !text.ends_with('\n')
             || text.lines().count() > 257
             || text.lines().skip(1).any(|l| l.is_empty())
         {
@@ -170,6 +171,16 @@ impl EnforcedLockPolicy {
                     | "media"
                     | "widgets"
             ) {
+                return EnforcedLockPolicy::default();
+            }
+            // Exact writer arity per key: a row with missing or
+            // extra fields is foreign shape, defaults whole.
+            let arity_ok = match key {
+                "dynamic" => parts.len() == 4,
+                "attempts" => parts.len() == 3,
+                _ => parts.len() == 2,
+            };
+            if !arity_ok {
                 return EnforcedLockPolicy::default();
             }
             if !seen.insert(key) {
@@ -373,7 +384,20 @@ impl EnforcedLockPolicy {
                     String::new(),
                 )
             }
-            PreviewMode::ShowAll => (title.to_string(), body.to_string()),
+            PreviewMode::ShowAll => {
+                // Opt-in content is still readout text: escapes
+                // and invisibles must not reach the lock surface,
+                // and length is capped like the sender path.
+                let clean = |s: &str, cap: usize| {
+                    s.chars()
+                        .filter(|c| !c.is_control() && !crate::is_format_spoof(*c))
+                        .take(cap)
+                        .collect::<String>()
+                        .trim()
+                        .to_string()
+                };
+                (clean(title, 80), clean(body, 280))
+            }
         }
     }
 
@@ -386,7 +410,7 @@ impl EnforcedLockPolicy {
             } else {
                 "defaults (no policy file)"
             },
-            if self.idle_timeout_secs == 0 {
+            if self.idle_timeout_secs <= 0 {
                 "off".to_string()
             } else {
                 format!("{}s", self.idle_timeout_secs)
@@ -594,5 +618,37 @@ mod proof57_tests {
         );
         assert!(!path.to_string_lossy().contains(".."), "{path:?}");
         assert!(!path.to_string_lossy().contains('\u{202e}'), "{path:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_showall_redact_and_writer_shape_and_summary() {
+        let mut p = EnforcedLockPolicy::default();
+        p.preview_mode = PreviewMode::ShowAll;
+        let (title, body) = p.redact(
+            "Mail",
+            "Hi\u{1b}[31m\u{202e}\u{2800}",
+            "Body\u{2061}\u{17b4}\u{ffa0} text",
+        );
+        assert_eq!(title, "Hi[31m");
+        assert_eq!(body, "Body text");
+        let (title, body) = p.redact("M", &"t".repeat(500), &"b".repeat(1000));
+        assert!(title.chars().count() <= 80 && body.chars().count() <= 280);
+        for text in [
+            "crabby-lock-policy\t1\nidle\t0\npreview\tshow",
+            "crabby-lock-policy\t1\nidle\t0\textra\npreview\tshow\n",
+            "crabby-lock-policy\t1\nattempts\t3\npreview\tshow\n",
+        ] {
+            let p = EnforcedLockPolicy::from_text(text);
+            assert!(!p.from_file, "{text:?}");
+            assert_eq!(p.idle_timeout_secs, 900);
+            assert_eq!(p.preview_mode, PreviewMode::HideAll);
+        }
+        let mut p = EnforcedLockPolicy::default();
+        p.idle_timeout_secs = -5;
+        assert!(p.summary().contains("idle off"), "{}", p.summary());
     }
 }

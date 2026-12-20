@@ -44,6 +44,7 @@ impl OpProgress {
         } else {
             self.bytes_done as f64 / self.bytes_total as f64
         }
+        .clamp(0.0, 1.0)
     }
 }
 
@@ -196,7 +197,25 @@ pub fn unique_destination(dest: &Path) -> PathBuf {
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
     for n in 1.. {
-        let candidate = parent.join(format!("{stem} ({n}){ext}"));
+        // Keep the whole name within the 255-byte component limit
+        // every target filesystem enforces: shrink the stem (on a
+        // char boundary) rather than minting a name creation will
+        // always refuse.
+        let suffix = format!(" ({n}){ext}");
+        let budget = 255usize.saturating_sub(suffix.len());
+        let mut stem_fit = stem.as_str();
+        while stem_fit.len() > budget {
+            stem_fit = &stem_fit[..stem_fit.len() - 1];
+            while !stem_fit.is_empty() && !stem.is_char_boundary(stem_fit.len()) {
+                stem_fit = &stem_fit[..stem_fit.len() - 1];
+            }
+        }
+        let stem_fit = if stem_fit.is_empty() {
+            "item"
+        } else {
+            stem_fit
+        };
+        let candidate = parent.join(format!("{stem_fit}{suffix}"));
         // symlink_metadata, not exists(): a broken symlink candidate is
         // occupied, and writing through it would follow it outside.
         if fs::symlink_metadata(&candidate).is_err() {
@@ -225,7 +244,7 @@ fn resolve_conflict(dest: &Path, policy: ConflictPolicy) -> OpResult<Option<Path
 /// parents compare equal) and `.`/`..` in the not-yet-existing
 /// tail lexically. Used only for safety comparisons, never as a
 /// destination to write to.
-fn normalized_absolute(path: &Path) -> PathBuf {
+pub(crate) fn normalized_absolute(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -285,6 +304,12 @@ fn guard_not_self_or_descendant(src: &Path, dest: &Path, verb: &str) -> OpResult
         )));
     }
     Ok(())
+}
+
+/// True when `path` is `ancestor` itself or inside it, comparing
+/// normalized absolute forms (symlinked parents, `.`/`..`).
+pub(crate) fn is_same_or_descendant(path: &Path, ancestor: &Path) -> bool {
+    normalized_absolute(path).starts_with(normalized_absolute(ancestor))
 }
 
 static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -393,7 +418,7 @@ fn measure_dir(path: &Path, ancestors: &mut Vec<PathBuf>) -> Totals {
         .unwrap_or_default();
     for child_path in &children {
         let child = measure_inner(child_path, ancestors);
-        files += child.files;
+        files = files.saturating_add(child.files);
         bytes = bytes.saturating_add(child.bytes);
     }
     ancestors.pop();
@@ -749,12 +774,14 @@ pub fn copy_path_report(
             })
         }
     };
+    // Guard before creating anything: a refused self-copy must
+    // not leave freshly created folders inside the source.
+    guard_not_self_or_descendant(src, &resolved, "copy")?;
     if let Some(parent) = resolved.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    guard_not_self_or_descendant(src, &resolved, "copy")?;
     let mut state = ProgressState {
         totals: measure(src),
         files_done: 0,
@@ -1175,7 +1202,9 @@ pub fn rename_path(path: &Path, new_name: &str) -> OpResult<PathBuf> {
 /// style path under home (`.crabby-trash`), else `./.trash`.
 pub fn trash_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("CRABBY_TRASH_DIR") {
-        return PathBuf::from(dir);
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
     }
     if let Some(home) = crate::entry::home_dir() {
         return home.join(".crabby-trash");
@@ -1192,6 +1221,13 @@ pub fn move_to_trash_in(path: &Path, trash: &Path) -> OpResult<PathBuf> {
     guard_not_root(path, "trash")?;
     if fs::symlink_metadata(path).is_err() {
         return Err(OpError::NotFound(path.to_path_buf()));
+    }
+    if is_same_or_descendant(trash, path) {
+        return Err(OpError::InvalidInput(format!(
+            "trash directory {} is inside the item being trashed {}",
+            trash.display(),
+            path.display()
+        )));
     }
     fs::create_dir_all(trash)?;
     let name = path
@@ -2268,5 +2304,49 @@ mod tests {
         assert!(stack.undo().is_err());
         assert!(dir.path().join("b.txt").exists());
         assert_eq!(stack.undo_depth(), 1);
+    }
+
+    #[test]
+    fn chief_lane1_copy_into_own_subfolder_creates_nothing() {
+        let dir = TempDir::new("lane1-selfcopy");
+        dir.write("src/a.txt", b"a");
+        let src = dir.path().join("src");
+        let dest = src.join("nested/copy");
+        assert!(copy_path(&src, &dest, ConflictPolicy::Fail, &no_cancel(), &mut |_| {}).is_err());
+        assert!(
+            !src.join("nested").exists(),
+            "guard must run before creating dest parent"
+        );
+    }
+    #[test]
+    fn chief_lane1_unique_destination_fits_255_bytes() {
+        let dir = TempDir::new("lane1-unique255");
+        let name = format!("{}.txt", "x".repeat(251));
+        let dest = dir.write(&name, b"a");
+        let cand = unique_destination(&dest);
+        assert!(cand.file_name().unwrap().len() <= 255, "{cand:?}");
+        assert_ne!(cand, dest);
+    }
+    #[test]
+    fn chief_lane1_progress_fraction_clamped() {
+        let p = OpProgress {
+            current_file: PathBuf::new(),
+            files_done: 5,
+            files_total: 2,
+            bytes_done: 9,
+            bytes_total: 3,
+        };
+        assert_eq!(p.fraction(), 1.0);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn chief_lane1_trash_inside_itself_refused_without_creating() {
+        let dir = TempDir::new("lane1-trashself");
+        dir.write("src/a.txt", b"a");
+        let src = dir.path().join("src");
+        let trash = src.join("trashbin");
+        assert!(move_to_trash_in(&src, &trash).is_err());
+        assert!(!trash.exists());
+        assert!(src.join("a.txt").exists());
     }
 }

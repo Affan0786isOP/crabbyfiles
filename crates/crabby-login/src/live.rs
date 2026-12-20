@@ -215,6 +215,26 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
     {
         return Err("session command argument is not clean".into());
     }
+    // Same plain-program shape parse_exec_argv enforces, for
+    // hand-built argv too: `env` would inject variables around
+    // greetd's env validation, `-evil`/`a=b` are not programs.
+    let base = program.rsplit('/').next().unwrap_or("");
+    let shape_ok = base != "env"
+        && !program.contains('=')
+        && base
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && base
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && program
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'));
+    if !shape_ok {
+        return Err("session program is not a plain program/path".into());
+    }
     if program.starts_with('/') {
         // Absolute is not ready: it must be a clean path to a
         // real, non-writable executable, not /etc/passwd or a
@@ -249,16 +269,28 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
     ))
 }
 
+/// Trust check for a session program: executable and never
+/// world-writable; in system dirs also root-owned and not
+/// group-writable (someone else must not be able to replace
+/// the session command). Outside system dirs, own-group
+/// writable (umask 002) is ordinary.
+fn program_trusted(path: &Path, mode: u32, uid: u32) -> bool {
+    if mode & 0o111 == 0 || mode & 0o002 != 0 {
+        return false;
+    }
+    if path.starts_with("/usr") || path.starts_with("/bin") || path.starts_with("/etc") {
+        return uid == 0 && mode & 0o020 == 0;
+    }
+    true
+}
+
 fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path)
-            .map(|m| {
-                m.is_file()
-                    && m.permissions().mode() & 0o111 != 0
-                    && m.permissions().mode() & 0o002 == 0
-            })
+            .map(|m| m.is_file() && program_trusted(path, m.permissions().mode(), m.uid()))
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
@@ -1045,6 +1077,35 @@ mod tests {
 }
 
 #[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn program_trust_scopes_group_writable_and_owner() {
+        assert!(program_trusted(Path::new("/usr/bin/session"), 0o755, 0));
+        assert!(!program_trusted(Path::new("/usr/bin/session"), 0o775, 0));
+        assert!(!program_trusted(Path::new("/usr/bin/session"), 0o755, 1000));
+        assert!(program_trusted(Path::new("/home/u/session"), 0o775, 1000));
+        assert!(!program_trusted(Path::new("/home/u/session"), 0o777, 1000));
+        assert!(!program_trusted(Path::new("/usr/bin/session"), 0o644, 0));
+    }
+    #[test]
+    #[cfg(unix)]
+    fn world_writable_program_is_not_startable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-login-live-p3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("session-bin");
+        std::fs::write(&prog, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(resolve_program(&[prog.to_string_lossy().into_owned()]).is_err());
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(resolve_program(&[prog.to_string_lossy().into_owned()]).is_ok());
+    }
+}
+
+#[cfg(test)]
 mod proof57_tests {
     use super::*;
     #[test]
@@ -1074,5 +1135,36 @@ mod proof57_tests {
             .all(|e| !e.starts_with("LANG=")));
         assert!(build_session_env("en_US.UTF-8", SessionKind::Wayland)
             .contains(&"LANG=en_US.UTF-8".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_resolve_refuses_env_and_shape() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-resolve70-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["env", "-evil", "a=b", "crabby-shell"] {
+            let prog = dir.join(name);
+            std::fs::write(&prog, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(
+                resolve_program_in(&[name.to_string()], &[&dir]).is_err() || name == "crabby-shell",
+                "{name}"
+            );
+            assert!(
+                resolve_program_in(&[prog.to_string_lossy().into_owned()], &[&dir]).is_err()
+                    || name == "crabby-shell",
+                "abs {name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

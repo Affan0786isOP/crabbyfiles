@@ -16,6 +16,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const MAX_TRAY_ICONS: usize = 64;
+/// Visibility preferences kept for apps that may return;
+/// bounded so repeated `set_visibility` calls (or a planted
+/// prefs file) cannot grow state/text without limit.
+pub const MAX_TRAY_PREFS: usize = 256;
 pub const MAX_AGENDA_EVENTS: usize = 512;
 pub const MAX_DND_RULES: usize = 16;
 
@@ -142,8 +146,13 @@ impl TrayStore {
             .unwrap_or(TrayVisibility::Overflow)
     }
     pub fn set_visibility(&mut self, id: &str, v: TrayVisibility) {
-        if clean_id(id).is_some() {
-            self.prefs.insert(id.to_string(), v);
+        // Store the normalised id `register` uses, so a pref
+        // for " a " matches icon "a"; cap total prefs (an
+        // update to an existing pref always lands).
+        if let Some(id) = clean_id(id) {
+            if self.prefs.contains_key(&id) || self.prefs.len() < MAX_TRAY_PREFS {
+                self.prefs.insert(id, v);
+            }
         }
     }
 
@@ -286,7 +295,22 @@ impl TrayStore {
                     }
                 }
                 ["order", v] if !v.is_empty() => {
-                    let wanted: Vec<String> = v.split(',').map(unesc).collect();
+                    // Dedupe preserving first occurrence: a
+                    // planted `order a,a,a` must not render
+                    // icon `a` three times in the layout.
+                    let mut seen: Vec<String> = Vec::new();
+                    let wanted: Vec<String> = v
+                        .split(',')
+                        .map(unesc)
+                        .filter(|id| {
+                            if seen.contains(id) {
+                                false
+                            } else {
+                                seen.push(id.clone());
+                                true
+                            }
+                        })
+                        .collect();
                     let mut next: Vec<String> = wanted
                         .into_iter()
                         .filter(|id| self.order.contains(id))
@@ -766,5 +790,47 @@ mod tests {
         assert!(sched.is_active(3, 12 * 60), "manual overrides");
         let back = DndSchedule::from_text(&sched.to_text());
         assert_eq!(back, sched);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    fn icon(id: &str) -> TrayIcon {
+        TrayIcon {
+            id: id.into(),
+            app_id: "app".into(),
+            label: id.into(),
+            tooltip: String::new(),
+            state: TrayState::Passive,
+            badge: 0,
+        }
+    }
+    #[test]
+    fn duplicate_order_entries_do_not_duplicate_icons() {
+        let mut s = TrayStore::new();
+        s.register(icon("a")).unwrap();
+        s.register(icon("b")).unwrap();
+        s.load_prefs_text("crabby-tray-prefs\t1\norder\ta,a,a,b\n");
+        let (bar, over) = s.layout(10);
+        assert_eq!(bar.len() + over.len(), 2);
+    }
+    #[test]
+    fn visibility_prefs_are_bounded_and_normalised() {
+        let mut s = TrayStore::new();
+        s.register(icon("a")).unwrap();
+        s.set_visibility(" a ", TrayVisibility::Show);
+        assert_eq!(
+            s.visibility("a"),
+            TrayVisibility::Show,
+            "trimmed id must match"
+        );
+        for i in 0..(MAX_TRAY_PREFS + 50) {
+            s.set_visibility(&format!("icon-{i}"), TrayVisibility::Show);
+        }
+        assert!(s.prefs_to_text().lines().count() <= MAX_TRAY_PREFS + 2);
+        // Updating an existing pref still works at the cap.
+        s.set_visibility("a", TrayVisibility::Hide);
+        assert_eq!(s.visibility("a"), TrayVisibility::Hide);
     }
 }

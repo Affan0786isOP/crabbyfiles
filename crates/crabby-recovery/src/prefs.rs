@@ -119,18 +119,29 @@ impl Prefs {
         xdg_state: Option<std::ffi::OsString>,
         home: Option<std::ffi::OsString>,
     ) -> Option<PathBuf> {
+        // Absolute and traversal-free: a '..' component would
+        // let the resolved prefs land outside the named tree
+        // (and alias past the symlink-component check).
+        let usable = |p: &PathBuf| {
+            p.is_absolute()
+                && !p.components().any(|c| c == std::path::Component::ParentDir)
+                && !p
+                    .to_string_lossy()
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
+        };
         if let Some(p) = env_prefs.map(PathBuf::from) {
             // An explicit override that is relative refuses
             // outright instead of silently writing the default
             // location the caller did not name.
-            return if p.is_absolute() { Some(p) } else { None };
+            return if usable(&p) { Some(p) } else { None };
         }
         let base = xdg_state
             .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
+            .filter(|p| usable(p))
             .or_else(|| {
                 home.map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
+                    .filter(|p| usable(p))
                     .map(|h| h.join(".local/state"))
             })?;
         Some(base.join("crabby-recovery").join("prefs.txt"))
@@ -145,9 +156,13 @@ impl Prefs {
 
     fn load_from(path: &std::path::Path) -> Prefs {
         use std::io::Read;
-        // Parity with save: a relative path or a symlinked
-        // parent component is never read through either.
-        if !path.is_absolute() {
+        // Parity with save: a relative/traversing path or a
+        // symlinked parent component is never read through.
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
             return Prefs::default();
         }
         if let Some(parent) = path.parent() {
@@ -204,7 +219,11 @@ impl Prefs {
 
     fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
         use std::io::Write;
-        if !path.is_absolute() {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
             return Err("prefs path is not absolute".to_string());
         }
         let parent = path.parent().ok_or("prefs path has no parent")?;
@@ -460,5 +479,29 @@ mod proof49_tests {
         let p = Prefs::parse("theme=dark\ntheme=DARK\nlocale=fr\nlocale=fr_FR.UTF-8\n");
         assert_eq!(p.theme, ThemeChoice::Dark);
         assert_eq!(p.locale, Locale::Fr);
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_prefs_parent_traversal_refused() {
+        #[cfg(not(windows))]
+        {
+            let os = |s: &str| Some(std::ffi::OsString::from(s));
+            assert_eq!(
+                Prefs::resolve_path(os("/tmp/../etc/prefs.txt"), None, None),
+                None
+            );
+            assert_eq!(Prefs::resolve_path(None, os("/tmp/../etc"), None), None);
+            assert!(Prefs::default()
+                .save_to(std::path::Path::new("/tmp/../etc/prefs.txt"))
+                .is_err());
+            assert_eq!(
+                Prefs::load_from(std::path::Path::new("/tmp/../etc/prefs.txt")),
+                Prefs::default()
+            );
+        }
     }
 }
