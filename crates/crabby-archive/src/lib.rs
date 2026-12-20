@@ -130,6 +130,8 @@ mod password_sweep;
 mod proof;
 #[cfg(test)]
 mod proof2;
+#[cfg(test)]
+mod proof3;
 pub use crabby_core::password_prompt;
 pub mod probe;
 pub mod strict;
@@ -1135,6 +1137,43 @@ pub struct ArchiveDoc {
     rar_set: Option<crabby_core::rar::RarVolumeSet>,
 }
 
+/// Open `path` only if it is a regular file, without ever
+/// blocking on a FIFO/device swapped in after a metadata
+/// check: O_NONBLOCK makes the open itself non-blocking,
+/// then the handle's own metadata is judged. Reading a
+/// regular file through a non-blocking handle is ordinary.
+fn open_regular_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NONBLOCK: Linux 04000, macOS/BSD 0x0004.
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        opts.custom_flags(0x0004);
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        opts.custom_flags(0o4000);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Split-volume set beside `path` for the numeric (`.001`) and
 /// spanned-ZIP (`.z01`..`.zip`) schemes, in volume order.
 /// `Ok(None)` = not a split name, or a lone first volume with no
@@ -1154,8 +1193,16 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
             && digits.bytes().all(|b| b.is_ascii_digit())
             && probe::has_archive_ext(stem)
         {
-            let index: u32 = digits.parse().unwrap_or(0);
-            if index >= 1 {
+            // Index too large for u32 is still a split volume
+            // (probe reports it the same way); parsing it as
+            // 0 used to open the fragment as a plain archive.
+            let trimmed = digits.trim_start_matches('0');
+            let index: Option<u32> = if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse().ok()
+            };
+            if !trimmed.is_empty() {
                 let width = digits.len();
                 let base = &name[..stem.len()];
                 let vol = |i: u32| parent.join(format!("{base}.{i:0width$}"));
@@ -1175,15 +1222,19 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
                         ));
                     }
                 }
-                if paths.len() == 1 && index == 1 {
+                if paths.len() == 1 && index == Some(1) && !vol(3).is_file() {
                     return Ok(None);
                 }
                 // A gap after the opened volume means the set on
                 // disk is incomplete even though a later volume
                 // was opened: consecutive scan already stopped at
                 // the gap, so name it when the opened index lies
-                // beyond the consecutive run.
-                if index as usize > paths.len() {
+                // beyond the consecutive run, when the index is
+                // unrepresentably large, or when a volume past
+                // the gap proves the set was meant to continue.
+                if index.is_none_or(|i| i as usize > paths.len())
+                    || vol(paths.len() as u32 + 2).is_file()
+                {
                     return Err(ArchiveError::MissingVolume(
                         vol(paths.len() as u32 + 1)
                             .file_name()
@@ -1213,6 +1264,14 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
     if let Some(base) = spanned {
         let first = parent.join(format!("{base}.z01"));
         if first.is_file() {
+            // The opened volume's own index, when it is a
+            // .zNN volume: a gap before it must be named,
+            // not silently joined around.
+            let opened_index: Option<u32> = if lower.ends_with(".zip") {
+                None
+            } else {
+                lower.rsplit(".z").next().and_then(|d| d.parse().ok())
+            };
             let mut paths = Vec::new();
             let mut i = 1u32;
             loop {
@@ -1228,6 +1287,16 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
                 } else {
                     break;
                 }
+            }
+            let gap = opened_index.is_some_and(|idx| idx as usize > paths.len())
+                || parent
+                    .join(format!("{base}.z{:02}", paths.len() + 2))
+                    .is_file();
+            if gap {
+                let missing = parent.join(format!("{base}.z{:02}", paths.len() + 1));
+                return Err(ArchiveError::MissingVolume(
+                    missing.file_name().unwrap().to_string_lossy().into_owned(),
+                ));
             }
             let last = parent.join(format!("{base}.zip"));
             if !last.is_file() {
@@ -1252,17 +1321,26 @@ fn split_volume_paths(path: &Path) -> Result<Option<Vec<PathBuf>>> {
 fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
     use std::io::Read as _;
     let mut data = Vec::new();
+    let mut last_len = 0u64;
     for vol in paths {
         let meta = fs::metadata(vol)?;
-        if data.len() as u64 + meta.len() > MAX_ARCHIVE_BYTES {
+        if (data.len() as u64)
+            .checked_add(meta.len())
+            .is_none_or(|total| total > MAX_ARCHIVE_BYTES)
+        {
             return Err(ArchiveError::LimitExceeded(format!(
                 "split archive exceeds the {} in-memory limit",
                 format_size(MAX_ARCHIVE_BYTES)
             )));
         }
-        let file = fs::File::open(vol)?;
-        file.take(MAX_ARCHIVE_BYTES + 1 - data.len() as u64)
+        let before = data.len() as u64;
+        let file = open_regular_file(vol)?;
+        file.take(MAX_ARCHIVE_BYTES + 1 - before)
             .read_to_end(&mut data)?;
+        // The last volume's contribution as actually read:
+        // re-statting it here underflowed the prefix math
+        // when the file grew between read and stat.
+        last_len = data.len() as u64 - before;
     }
     if data.len() as u64 > MAX_ARCHIVE_BYTES {
         return Err(ArchiveError::LimitExceeded(format!(
@@ -1277,10 +1355,7 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
     // header offsets are already absolute in the joined stream,
     // so normalize just the EOCD to single-disk form.
     if data.starts_with(b"PK\x07\x08") && paths.len() > 1 {
-        let last_len = fs::metadata(&paths[paths.len() - 1])
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let prefix = data.len() as u64 - last_len;
+        let prefix = (data.len() as u64).saturating_sub(last_len);
         if data.len() >= 22 {
             let search_start = data.len().saturating_sub(22 + 65536);
             for i in (search_start..=data.len() - 22).rev() {
@@ -1290,6 +1365,14 @@ fn read_split_volumes(paths: &[PathBuf]) -> Result<Vec<u8>> {
                 {
                     data[i + 4..i + 6].copy_from_slice(&0u16.to_le_bytes());
                     data[i + 6..i + 8].copy_from_slice(&0u16.to_le_bytes());
+                    // Entries-on-this-disk must equal the
+                    // total in single-disk form, or every
+                    // later probe/audit still calls the joined
+                    // set multi-disk.
+                    let total = u16::from_le_bytes([data[i + 10], data[i + 11]]);
+                    if total != 0xFFFF {
+                        data[i + 8..i + 10].copy_from_slice(&total.to_le_bytes());
+                    }
                     let cd = u32::from_le_bytes(data[i + 16..i + 20].try_into().unwrap()) as u64;
                     if cd != 0xFFFF_FFFF {
                         let fixed = (cd + prefix).min(0xFFFF_FFFF) as u32;
@@ -1558,7 +1641,7 @@ impl ArchiveDoc {
                 format_size(MAX_ARCHIVE_BYTES)
             )));
         }
-        let file = fs::File::open(path)?;
+        let file = open_regular_file(path)?;
         let mut data = Vec::new();
         file.take(MAX_ARCHIVE_BYTES + 1).read_to_end(&mut data)?;
         if data.len() as u64 > MAX_ARCHIVE_BYTES {
@@ -2542,6 +2625,18 @@ impl ArchiveDoc {
                         "password-protected entry (decryption not supported for this format)",
                     ));
                 }
+            }
+            // Names health/strict call unsafe (bidi controls,
+            // over-long, over-deep) refuse here too, before
+            // dest is created; safe_join alone only judged
+            // traversal, so extraction wrote what every other
+            // surface refused. Root directory entries exempt.
+            let root_dir = entry.is_dir && crate::analysis::destination_key(&entry.name).is_empty();
+            if !root_dir && unsafe_entry_name(&entry.name) {
+                return Err(ArchiveError::UnsafePath(format!(
+                    "{} (unsafe entry name; refusing to extract)",
+                    entry.name
+                )));
             }
             safe_join(dest, &entry.name)?;
             entries.push(entry);
@@ -3632,6 +3727,7 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
             CreateProblem::FileIsParent(_) => "archive entry is both a file and a parent directory",
             CreateProblem::WindowsHostile(_) => "entry name Windows cannot extract as-is",
             CreateProblem::DirWithData(_) => "directory entry carries data that would be dropped",
+            CreateProblem::Truncated(_) => "too many create problems",
         }));
     }
     for item in items {
@@ -3724,6 +3820,45 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
             }
         }
     }
+}
+
+/// Reopen verification for convert/edit: the output must
+/// carry exactly the items it claims — same names (modulo
+/// `./`/`//` spelling noise and directory trailing slash;
+/// a backslash name stored as a separator is a different
+/// name), same kinds, same bytes — not merely the same
+/// entry count and total, which a name/content-mangling
+/// writer passed while the report said "verified".
+pub(crate) fn verify_reopened(
+    reopened: &ArchiveDoc,
+    items: &[CreateItem],
+    total_unpacked: u64,
+) -> bool {
+    if reopened.entries.len() != items.len()
+        || reopened.total_unpacked() != total_unpacked
+        || !reopened.test_integrity().is_clean()
+    {
+        return false;
+    }
+    let key = |name: &str| -> String {
+        name.split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    reopened
+        .entries
+        .iter()
+        .zip(items.iter())
+        .all(|(entry, item)| {
+            key(&entry.name) == key(&item.archive_name)
+                && entry.is_dir == item.is_dir
+                && entry.size == item.data.len() as u64
+                && (item.is_dir
+                    || reopened
+                        .read_entry(entry.index)
+                        .is_ok_and(|bytes| bytes == item.data))
+        })
 }
 
 // ---------- convert / repack ----------
@@ -4138,11 +4273,7 @@ impl ArchiveDoc {
             bytes.clone(),
         )
         .map_err(|_| ArchiveError::Invalid("converted archive does not reopen"))?;
-        let integrity = reopened.test_integrity();
-        if !integrity.is_clean()
-            || reopened.entries.len() != items.len()
-            || reopened.total_unpacked() != plan.total_unpacked
-        {
+        if !verify_reopened(&reopened, &items, plan.total_unpacked) {
             return Err(ArchiveError::Invalid(
                 "converted archive failed reopen verification",
             ));
@@ -4488,7 +4619,7 @@ fn load_prefs_from(path: &Path) -> ArchivePrefs {
         Err(_) => return failed(),
     }
     let mut buf = Vec::new();
-    let read_ok = fs::File::open(path)
+    let read_ok = open_regular_file(path)
         .and_then(|f| f.take(MAX_PREFS_BYTES + 1).read_to_end(&mut buf))
         .is_ok();
     if !read_ok || buf.len() as u64 > MAX_PREFS_BYTES {
@@ -4633,16 +4764,25 @@ impl DropQueue {
             // may live outside what the user meant to share).
             let meta = fs::symlink_metadata(path).ok();
             let is_symlink = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+            // `.`/`..` resolve to their real directory name;
+            // the filesystem root has none and must not queue
+            // as a Ready item named "item" to walk.
             let archive_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "item".into());
+                .or_else(|| {
+                    fs::canonicalize(path)
+                        .ok()
+                        .and_then(|c| c.file_name().map(|n| n.to_string_lossy().into_owned()))
+                });
+            let nameless = archive_name.is_none();
+            let archive_name = archive_name.unwrap_or_else(|| "item".into());
             // Case/normalization-insensitive: `A.txt` +
             // `a.txt` both Ready was false-ready (create
             // preflight then refused the whole queue).
             let duplicate_name =
                 ready_names.contains(&crate::analysis::destination_fold(&archive_name));
-            let state = if meta.is_none() {
+            let state = if meta.is_none() || nameless {
                 QueueState::Missing
             } else if is_symlink {
                 QueueState::Symlink
@@ -4725,6 +4865,7 @@ impl DropQueue {
                 &mut warnings,
             )?;
         }
+        cap_problems(&mut warnings);
         Ok((out, warnings))
     }
 
@@ -4795,6 +4936,14 @@ fn expand_path(
         // silently dropped from the archive.
         let mut children: Vec<PathBuf> = Vec::new();
         for entry in fs::read_dir(path)? {
+            // Bound the child list itself: a directory with
+            // millions of entries must hit the item cap
+            // before it is materialized, not after.
+            if children.len() > MAX_CREATE_ITEMS {
+                return Err(ArchiveError::LimitExceeded(format!(
+                    "more than {MAX_CREATE_ITEMS} items queued for one archive"
+                )));
+            }
             match entry {
                 Ok(e) => children.push(e.path()),
                 Err(e) => warnings.push(format!(
@@ -4888,7 +5037,7 @@ pub fn looks_like_archive(path: &Path) -> bool {
     if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return false;
     }
-    let Ok(mut f) = fs::File::open(path) else {
+    let Ok(mut f) = open_regular_file(path) else {
         return false;
     };
     use std::io::{Read, Seek, SeekFrom};
@@ -5021,13 +5170,45 @@ pub fn sample_split_archive() -> ArchiveDoc {
         }],
     )
     .expect("split sample creates");
-    let dir = std::env::temp_dir().join("crabby-archive-split-qa");
-    let _ = fs::create_dir_all(&dir);
+    // Unique, freshly-created directory with create_new
+    // volume files: a fixed predictable temp path let a
+    // planted symlink redirect the sample writes onto an
+    // arbitrary file. The doc retains the joined bytes, so
+    // the directory is removed before returning.
     let cut = bytes.len() / 3;
-    let _ = fs::write(dir.join("sample.zip.001"), &bytes[..cut]);
-    let _ = fs::write(dir.join("sample.zip.002"), &bytes[cut..cut * 2]);
-    let _ = fs::write(dir.join("sample.zip.003"), &bytes[cut * 2..]);
-    ArchiveDoc::open_path(&dir.join("sample.zip.002")).expect("split sample opens")
+    for attempt in 0..16u32 {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-archive-split-qa-{}-{}-{attempt}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        if fs::create_dir(&dir).is_err() {
+            continue;
+        }
+        use std::io::Write as _;
+        let write_new = |name: &str, part: &[u8]| -> bool {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(name))
+                .and_then(|mut f| f.write_all(part))
+                .is_ok()
+        };
+        let ok = write_new("sample.zip.001", &bytes[..cut])
+            && write_new("sample.zip.002", &bytes[cut..cut * 2])
+            && write_new("sample.zip.003", &bytes[cut * 2..]);
+        let doc = ok
+            .then(|| ArchiveDoc::open_path(&dir.join("sample.zip.002")).ok())
+            .flatten();
+        let _ = fs::remove_dir_all(&dir);
+        if let Some(doc) = doc {
+            return doc;
+        }
+    }
+    panic!("split sample opens")
 }
 
 pub fn sample_archive() -> ArchiveDoc {

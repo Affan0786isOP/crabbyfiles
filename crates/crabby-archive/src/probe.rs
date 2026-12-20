@@ -65,6 +65,9 @@ pub fn detect_split_volume(file_name: &str) -> Option<SplitVolume> {
     // name.partN.rar
     if let Some(stem) = lower.strip_suffix(".rar") {
         if let Some(pos) = stem.rfind(".part") {
+            if pos == 0 {
+                return None; // no base name: not a split set
+            }
             let digits = &stem[pos + 5..];
             if let Some(index) = volume_index(digits) {
                 return Some(SplitVolume {
@@ -212,9 +215,23 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
         // The record normally sits right before the locator, but its
         // declared offset is authoritative; accept either, verified
         // by signature, and never follow an out-of-range offset.
+        // The record must also be shaped like one: declared
+        // size covering the fixed fields and ending at or
+        // before the locator. A signature with a bogus size
+        // is a forged record; its counts are not trusted
+        // (the saturated branch then reports unknown).
         let record = [record_offset, loc.saturating_sub(56)]
             .into_iter()
-            .find(|&o| data.get(o..o + 4) == Some(b"PK\x06\x06".as_slice()));
+            .find(|&o| {
+                data.get(o..o + 4) == Some(b"PK\x06\x06".as_slice())
+                    && u64le(data, o + 4).is_some_and(|size| {
+                        size >= 44
+                            && (o as u64)
+                                .checked_add(12)
+                                .and_then(|start| start.checked_add(size))
+                                .is_some_and(|end| end <= loc as u64)
+                    })
+            });
         if let Some(rec) = record {
             zip64 = true;
             disk_number = disk_number.max(u32le(data, rec + 16)?);
@@ -839,6 +856,15 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
                 t.sparse_entries,
                 if t.sparse_entries == 1 { "y" } else { "ies" }
             ));
+        }
+    }
+    if let Some(g) = &probe.gzip {
+        if let Some(name) = &g.original_name {
+            if crate::unsafe_entry_name(name) {
+                probe.warnings.push(format!(
+                    "gzip stored original name {name:?} is unsafe; it must not be used as an extraction path"
+                ));
+            }
         }
     }
     // Warnings embed archive-controlled names (maintainer

@@ -41,7 +41,7 @@ use std::path::Path;
 
 use crabby_core::archive::{ArchiveError, ExtractionBudget};
 
-use crate::analysis::destination_key;
+use crate::analysis::subtree_suffix;
 use crate::{
     cap_problems, create_archive, format_size, preflight_create, ArchiveDoc, ArchiveFormat,
     CreateFormat, CreateItem, CreateSpec, Encryption, PayloadCache, Result, MAX_CREATE_BYTES,
@@ -284,21 +284,14 @@ impl ArchiveDoc {
                     };
                     deleted.insert(*index);
                     if entry.is_dir {
-                        // Destination-equivalence subtree:
-                        // `./docs/` owns `docs/a.txt` (the
-                        // RPM/DEB payload spelling); a raw
-                        // prefix match left the children
-                        // behind in the output.
-                        let dir_key = destination_key(&entry.name);
+                        // Destination-fold subtree: `./docs/`
+                        // owns `docs/a.txt` (the RPM/DEB
+                        // payload spelling) and `Docs/` owns
+                        // `docs/a.txt` (case/normalization
+                        // equivalence); a raw prefix match
+                        // left the children behind.
                         for other in &self.entries {
-                            let other_key = destination_key(&other.name);
-                            let in_subtree = if dir_key.is_empty() {
-                                !other_key.is_empty()
-                            } else {
-                                other_key
-                                    .strip_prefix(&dir_key)
-                                    .is_some_and(|rest| rest.starts_with('/'))
-                            };
+                            let in_subtree = subtree_suffix(&entry.name, &other.name).is_some();
                             if other.index != *index && in_subtree {
                                 if targeted.contains(&other.index) {
                                     plan.problems.push(format!(
@@ -329,18 +322,10 @@ impl ArchiveDoc {
                         continue;
                     }
                     if entry.is_dir {
-                        let dir_key = destination_key(&entry.name);
                         let new_prefix = dir_prefix(&new_name);
                         renames.push((*index, new_prefix.clone()));
                         for other in &self.entries {
-                            let other_key = destination_key(&other.name);
-                            let suffix = if dir_key.is_empty() {
-                                (!other_key.is_empty()).then_some(other_key.as_str())
-                            } else {
-                                other_key
-                                    .strip_prefix(&dir_key)
-                                    .and_then(|rest| rest.strip_prefix('/'))
-                            };
+                            let suffix = subtree_suffix(&entry.name, &other.name);
                             if other.index != *index {
                                 if let Some(suffix) = suffix {
                                     if targeted.contains(&other.index) {
@@ -635,11 +620,7 @@ impl ArchiveDoc {
         let reopened =
             ArchiveDoc::open_bytes(format!("edited.{}", spec.format.extension()), bytes.clone())
                 .map_err(|_| ArchiveError::Invalid("edited archive does not reopen"))?;
-        let integrity = reopened.test_integrity();
-        if !integrity.is_clean()
-            || reopened.entries.len() != items.len()
-            || reopened.total_unpacked() != plan.total_unpacked
-        {
+        if !crate::verify_reopened(&reopened, &items, plan.total_unpacked) {
             return Err(ArchiveError::Invalid(
                 "edited archive failed reopen verification",
             ));
