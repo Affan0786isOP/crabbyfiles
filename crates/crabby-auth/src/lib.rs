@@ -38,9 +38,9 @@
 //! deterministic in tests.
 
 pub mod family_gate;
-pub mod lock_policy;
 #[cfg(feature = "greetd-ipc")]
 pub mod greetd;
+pub mod lock_policy;
 pub mod passkey;
 pub mod session_lock;
 pub mod time;

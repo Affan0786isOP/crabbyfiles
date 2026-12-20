@@ -4,6 +4,15 @@
 
 use crate::library::Library;
 
+/// Hard cap on entries in one playlist (matches the
+/// persistence total across playlists): `add` past it
+/// refuses instead of building state a save would drop.
+pub const MAX_PLAYLIST_TRACKS: usize = 100_000;
+/// Hard cap on recently-played capacity (matches the
+/// persistence cap): a forged/restored capacity must not
+/// retain unbounded history.
+pub const MAX_RECENT_CAPACITY: usize = 10_000;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Playlist {
     pub name: String,
@@ -21,6 +30,9 @@ impl Playlist {
     /// Append; returns false when already present and `allow_dupes`
     /// is false.
     pub fn add(&mut self, id: u64, allow_dupes: bool) -> bool {
+        if self.track_ids.len() >= MAX_PLAYLIST_TRACKS {
+            return false;
+        }
         if !allow_dupes && self.track_ids.contains(&id) {
             return false;
         }
@@ -104,7 +116,7 @@ pub struct RecentlyPlayed {
 impl RecentlyPlayed {
     pub fn new(capacity: usize) -> Self {
         Self {
-            capacity: capacity.max(1),
+            capacity: capacity.clamp(1, MAX_RECENT_CAPACITY),
             entries: Vec::new(),
         }
     }
@@ -156,8 +168,12 @@ impl RecentlyPlayed {
     /// at capacity; duplicate ids keep their first (newest) entry.
     pub fn restore(&mut self, entries: Vec<(u64, u64, u32)>) {
         self.entries.clear();
+        // Index seen ids once: the any() scan per entry made
+        // restoring a duplicate-heavy history quadratic in
+        // the input length.
+        let mut seen = std::collections::HashSet::new();
         for entry in entries {
-            if !self.entries.iter().any(|(id, _, _)| *id == entry.0) {
+            if seen.insert(entry.0) {
                 self.entries.push(entry);
             }
             if self.entries.len() >= self.capacity {
@@ -244,5 +260,32 @@ mod proof13_tests {
             "forged durations poisoned total: {total}"
         );
         assert_eq!((total, unknown), (60.0, 2));
+    }
+}
+
+#[cfg(test)]
+mod proof19_tests {
+    use super::*;
+
+    #[test]
+    fn proof19_recent_capacity_is_capped() {
+        let mut recent = RecentlyPlayed::new(usize::MAX);
+        recent.restore((0..20_000u64).map(|i| (i, i, 1)).collect());
+        assert!(
+            recent.entries().len() <= 10_000,
+            "forged capacity retained {} entries",
+            recent.entries().len()
+        );
+    }
+
+    #[test]
+    fn proof19_playlist_add_is_capped() {
+        let mut pl = Playlist::new("huge");
+        pl.track_ids = (0..100_000u64).collect();
+        assert!(
+            !pl.add(999_999, true),
+            "add past playlist cap claimed success"
+        );
+        assert_eq!(pl.track_ids.len(), 100_000);
     }
 }

@@ -17,6 +17,11 @@ where:
   generated pair per app byte-diffed, suite-catalog/entry-point
   claims audit), and the drift gate fails on stale/missing/
   extra/symlinked generated fixtures and catalog mutations;
+  the seeded test_app_manifest.py suite runs here and in
+  packaging.yml with a pinned test-count floor (an emptied or
+  all-skipped suite exits 0 under unittest, so rc0 alone would
+  be false-green), and every packaging.yml checker step is
+  pinned as an exact uncommented run: command, not a substring;
 - assets/check-icons.py passes, and fails on a fixture with a
   wrong-size ladder PNG and a missing suite SVG;
 - packaging/distro/validate-distro.sh passes;
@@ -2353,6 +2358,86 @@ def test_release_gate():
           f"release gate --bogus refused rc2 (got {proc.returncode})")
 
 
+def workflow_run_problems(text, required):
+    """Required commands a workflow does not actually run.
+
+    The older wiring pins were substring checks ("check-android.py"
+    in wf), which stay green when a step is commented out, turned
+    into an echo, suffixed with `|| true`, or neutered with
+    continue-on-error / if: false (all reproduced proof19). This
+    extracts real run: commands -- single-line and `run: |` block
+    scalars, comments excluded -- and requires each pinned command
+    verbatim, so any of those neuters is a missing command. A
+    continue-on-error: true or if: false anywhere in the file is
+    likewise a problem: no packaging job may silently skip.
+    """
+    problems = []
+    commands = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if re.match(r"continue-on-error:\s*true\b", stripped) \
+                or re.match(r"if:\s*(\$\{\{\s*)?false\b", stripped):
+            problems.append(f"neutered step/job: {stripped}")
+            continue
+        m = re.match(r"(?:-\s+)?run:\s*(.*)$", stripped)
+        if not m:
+            continue
+        rest = m.group(1).strip()
+        if rest not in ("|", ">", "|-", ">-", "|+", ">+"):
+            if rest:
+                commands.append(rest)
+            continue
+        # Block scalar: following lines indented past the run: key.
+        run_indent = len(line) - len(line.lstrip())
+        while i < len(lines):
+            block = lines[i]
+            if block.strip() and \
+                    len(block) - len(block.lstrip()) <= run_indent:
+                break
+            i += 1
+            cmd = block.strip()
+            if cmd and not cmd.startswith("#"):
+                commands.append(cmd)
+    for cmd in required:
+        if cmd not in commands:
+            problems.append(f"not run: {cmd}")
+    return problems
+
+
+# Every checker/test the packaging Linux job must really run, as
+# exact run: commands (see workflow_run_problems). Adding a step
+# to packaging.yml without pinning it here, or neutering one,
+# must be a deliberate same-commit edit to this list.
+PACKAGING_WORKFLOW_COMMANDS = [
+    "python3 packaging/check-suite-catalog.py",
+    "python3 packaging/windows/validate-iss.py",
+    "python3 packaging/windows/test_validate_iss.py",
+    "python3 packaging/windows/store-listing/"
+    "test_validate_store_listing.py",
+    "python3 tools/signing/test_generate_sha256sums.py",
+    "python3 tools/signing/test_generate_winget.py",
+    "python3 tools/signing/test_verify_release.py",
+    "python3 tools/signing/test_signing_readiness.py",
+    "python3 packaging/aur/check-aur.py",
+    "python3 tools/app-manifest/app_manifest.py check",
+    "python3 tools/app-manifest/test_app_manifest.py",
+    "python3 android/check-android.py",
+    "python3 packaging/check-workspace.py",
+    "python3 examples/check-examples.py",
+    "python3 assets/check-icons.py",
+    "python3 packaging/check-dependencies.py",
+    "python3 brand/check-brand.py",
+    "sh packaging/distro/validate-distro.sh",
+    "python3 packaging/test-packaging.py",
+]
+
+
 def test_workflow_wiring():
     """Path filter + ISCC/QEMU CI wiring cannot silently rot."""
     import re
@@ -2426,6 +2511,44 @@ def test_workflow_wiring():
           "packaging.yml Linux job runs example plugin lockstep check")
     check("check-brand.py" in wf,
           "packaging.yml Linux job runs brand asset check")
+    # Stronger than the substring pins above: every pinned checker
+    # is an exact, uncommented run: command, with no
+    # continue-on-error / if: false neuter anywhere in the file.
+    problems = workflow_run_problems(wf, PACKAGING_WORKFLOW_COMMANDS)
+    check(not problems,
+          "packaging.yml really runs every pinned checker command"
+          + (f" ({'; '.join(problems)})" if problems else ""))
+    # The guard itself: each neuter that kept the old substring
+    # pins green is caught; the clean step passes.
+    clean = ("jobs:\n  packaging:\n    steps:\n"
+             "      - name: App manifests\n"
+             "        run: |\n"
+             "          python3 tools/app-manifest/app_manifest.py check\n"
+             "          python3 tools/app-manifest/test_app_manifest.py\n")
+    want = ["python3 tools/app-manifest/app_manifest.py check",
+            "python3 tools/app-manifest/test_app_manifest.py"]
+    check(workflow_run_problems(clean, want) == [],
+          "workflow run pin passes a clean block-scalar step")
+    for label, mutated in (
+            ("commented out", clean.replace(
+                "          python3 tools/app-manifest/"
+                "test_app_manifest.py",
+                "          # python3 tools/app-manifest/"
+                "test_app_manifest.py")),
+            ("echo instead of run", clean.replace(
+                "python3 tools/app-manifest/test_app_manifest.py",
+                "echo tools/app-manifest/test_app_manifest.py")),
+            ("|| true suffix", clean.replace(
+                "test_app_manifest.py\n",
+                "test_app_manifest.py || true\n")),
+            ("continue-on-error", clean.replace(
+                "        run: |",
+                "        continue-on-error: true\n        run: |")),
+            ("if: false", clean.replace(
+                "        run: |",
+                "        if: false\n        run: |"))):
+        check(bool(workflow_run_problems(mutated, want)),
+              f"workflow run pin catches {label} step")
     check("windows-installer:" in wf and "build-installer.ps1 -StubBinaries -SmokeTest" in wf,
           "packaging.yml runs ISCC stub compile + silent smoke on Windows")
     check("full_installer" in wf and "windows-installer-full:" in wf,
@@ -2991,6 +3114,48 @@ def test_app_manifest_args():
     check(proc.returncode == 0,
           "app_manifest check-generated drift gate passes on tree "
           f"(got {proc.returncode})")
+    # The seeded false-green suite itself (proof19 wiring; it ran
+    # nowhere before): rc0 alone is not proof -- an emptied file
+    # runs 0 tests and unittest still exits 0, and an all-skipped
+    # suite exits 0 too (both reproduced). Pin the test-count
+    # floor (same floor as app_manifest.MIN_SELF_TESTS; raise both
+    # together when adding tests) and a clean OK with no skips or
+    # expected failures.
+    proc = run([sys.executable,
+                "tools/app-manifest/test_app_manifest.py"])
+    ran = re.search(r"Ran (\d+) tests", proc.stderr)
+    check(proc.returncode == 0 and ran is not None
+          and int(ran.group(1)) >= 53
+          and re.search(r"^OK$", proc.stderr, re.M) is not None,
+          "seeded test_app_manifest.py suite runs >=53 tests, "
+          f"clean OK, no skips (rc={proc.returncode}, "
+          f"ran={ran.group(1) if ran else '?'})")
+    # The app_manifest.py test entry guards the same false-greens
+    # itself: fixture copies with an emptied or all-skipped suite
+    # must refuse rc1, not report success on nothing.
+    with tempfile.TemporaryDirectory(prefix="crabby-amtest-") as td:
+        base = pathlib.Path(td)
+        shutil.copy(ROOT / "tools/app-manifest/app_manifest.py",
+                    base / "app_manifest.py")
+        for label, body in (
+                ("emptied", "# emptied\n"),
+                # 53 skipped tests: at the floor, so only the
+                # skip guard (not the count floor) can refuse it.
+                ("all-skipped",
+                 "import unittest\n"
+                 "class T(unittest.TestCase):\n"
+                 + "".join(
+                     "    @unittest.skip('later')\n"
+                     f"    def test_{i}(self):\n"
+                     "        self.assertTrue(False)\n"
+                     for i in range(53)))):
+            (base / "test_app_manifest.py").write_text(body)
+            proc = run([sys.executable,
+                        str(base / "app_manifest.py"), "test"])
+            check(proc.returncode == 1
+                  and "Traceback" not in proc.stderr,
+                  f"app_manifest test refuses {label} seeded suite "
+                  f"(rc={proc.returncode})")
     # Generate destination guard: a symlinked generated/ component
     # or generated file must refuse before any write, so generate
     # never overwrites through a link (victim stays intact).
@@ -3147,7 +3312,10 @@ def test_tool_bounded_reads(tmp):
         am.APPS_DIR = apps
         os.mkfifo(apps / "files" / "app.toml")
         _, errors = am.load_manifests()
-        check(len(errors) == 1 and "not a regular file" in errors[0],
+        # Wording pin follows proof16's message ("symlinked,
+        # non-regular, or hardlinked manifest"); the stale
+        # "not a regular file" pin failed on main itself.
+        check(len(errors) == 1 and "non-regular" in errors[0],
               "app_manifest fifo manifest refused, no hang")
         (apps / "files" / "app.toml").unlink()
         (apps / "files" / "app.toml").write_bytes(

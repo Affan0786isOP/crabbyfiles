@@ -1960,9 +1960,8 @@ impl SemanticApp for ShellApp {
                     | "hostlegs10_state" => (false, schema(&[])),
                     "hostexec_assess" | "hostlegs2_assess" | "hostlegs3_assess"
                     | "hostlegs4_assess" | "hostlegs5_assess" | "hostlegs6_assess"
-                    | "hostlegs7_assess" | "hostlegs8_assess" | "hostlegs9_assess" | "hostlegs10_assess" => {
-                        (true, schema(&[("op", "string", true)]))
-                    }
+                    | "hostlegs7_assess" | "hostlegs8_assess" | "hostlegs9_assess"
+                    | "hostlegs10_assess" => (true, schema(&[("op", "string", true)])),
                     "sound_apply"
                     | "power_apply"
                     | "focus_apply"

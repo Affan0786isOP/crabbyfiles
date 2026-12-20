@@ -3590,66 +3590,185 @@ impl AgentApi {
 
     /// Leap-34 meeting-load analytics over visible
     /// calendars. Sensitive read.
-    pub fn meeting_load(&mut self, days: i64, now: i64) -> Result<crate::leap34::MeetingLoad, String> {
+    pub fn meeting_load(
+        &mut self,
+        days: i64,
+        now: i64,
+    ) -> Result<crate::leap34::MeetingLoad, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "meeting_load", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "meeting_load",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
-        let out = crate::leap34::meeting_load(&self.store, DateTime::from_epoch_seconds_utc(now), days, 9, 17);
-        self.log(now, "meeting_load", out.summary(), true, "read only; visible calendars, wall-clock");
+        let out = crate::leap34::meeting_load(
+            &self.store,
+            DateTime::from_epoch_seconds_utc(now),
+            days,
+            9,
+            17,
+        );
+        self.log(
+            now,
+            "meeting_load",
+            out.summary(),
+            true,
+            "read only; visible calendars, wall-clock",
+        );
         Ok(out)
     }
 
     /// Leap-34 focus-block finder (free work-hour blocks).
-    pub fn focus_blocks(&mut self, days: i64, min_minutes: i64, now: i64) -> Result<Vec<crate::leap34::FreeBlock>, String> {
+    pub fn focus_blocks(
+        &mut self,
+        days: i64,
+        min_minutes: i64,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::FreeBlock>, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "focus_blocks", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "focus_blocks",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
-        let out = crate::leap34::focus_blocks(&self.store, DateTime::from_epoch_seconds_utc(now), days, min_minutes, 9, 17, false);
-        self.log(now, "focus_blocks", format!("{} focus block(s)", out.len()), true, "read only; nothing booked");
+        let out = crate::leap34::focus_blocks(
+            &self.store,
+            DateTime::from_epoch_seconds_utc(now),
+            days,
+            min_minutes,
+            9,
+            17,
+            false,
+        );
+        self.log(
+            now,
+            "focus_blocks",
+            format!("{} focus block(s)", out.len()),
+            true,
+            "read only; nothing booked",
+        );
         Ok(out)
     }
 
     /// Leap-34 book a focus block (slot re-checked free).
     /// Always-confirm.
-    pub fn focus_block_apply(&mut self, calendar_id: &str, start_unix: i64, minutes: i64, confirmed: bool, now: i64) -> Result<String, String> {
+    pub fn focus_block_apply(
+        &mut self,
+        calendar_id: &str,
+        start_unix: i64,
+        minutes: i64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
         self.gate("focus_block_apply", confirmed, now)?;
-        let id = crate::leap34::book_focus_block(&mut self.store, calendar_id, DateTime::from_epoch_seconds_utc(start_unix), minutes, "Focus time")?;
-        self.log(now, "focus_block_apply", format!("focus event {id} booked"), true, "delete the focus event to undo");
+        let id = crate::leap34::book_focus_block(
+            &mut self.store,
+            calendar_id,
+            DateTime::from_epoch_seconds_utc(start_unix),
+            minutes,
+            "Focus time",
+        )?;
+        self.log(
+            now,
+            "focus_block_apply",
+            format!("focus event {id} booked"),
+            true,
+            "delete the focus event to undo",
+        );
         Ok(id)
     }
 
     /// Leap-34 RSVP tracker from stored PARTSTATs.
-    pub fn rsvp_tracker(&mut self, days: i64, now: i64) -> Result<Vec<crate::leap34::RsvpRow>, String> {
+    pub fn rsvp_tracker(
+        &mut self,
+        days: i64,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::RsvpRow>, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "rsvp_tracker", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "rsvp_tracker",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
-        let out = crate::leap34::rsvp_tracker(&self.store, DateTime::from_epoch_seconds_utc(now), days);
-        self.log(now, "rsvp_tracker", format!("{} RSVP row(s)", out.len()), true, "read only; stored PARTSTAT, no reminder sent");
+        let out =
+            crate::leap34::rsvp_tracker(&self.store, DateTime::from_epoch_seconds_utc(now), days);
+        self.log(
+            now,
+            "rsvp_tracker",
+            format!("{} RSVP row(s)", out.len()),
+            true,
+            "read only; stored PARTSTAT, no reminder sent",
+        );
         Ok(out)
     }
 
     /// Leap-34 alternative free slots near a desired time.
-    pub fn conflict_alternatives(&mut self, desired_unix: i64, duration_minutes: i64, now: i64) -> Result<Vec<crate::leap34::AlternativeSlot>, String> {
+    pub fn conflict_alternatives(
+        &mut self,
+        desired_unix: i64,
+        duration_minutes: i64,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::AlternativeSlot>, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "conflict_alternatives", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "conflict_alternatives",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
-        let out = crate::leap34::conflict_alternatives(&self.store, DateTime::from_epoch_seconds_utc(desired_unix), duration_minutes, 9, 17, 5);
-        self.log(now, "conflict_alternatives", format!("{} alternative slot(s)", out.len()), true, "suggestions only; nothing moved or booked");
+        let out = crate::leap34::conflict_alternatives(
+            &self.store,
+            DateTime::from_epoch_seconds_utc(desired_unix),
+            duration_minutes,
+            9,
+            17,
+            5,
+        );
+        self.log(
+            now,
+            "conflict_alternatives",
+            format!("{} alternative slot(s)", out.len()),
+            true,
+            "suggestions only; nothing moved or booked",
+        );
         Ok(out)
     }
 
     /// Leap-34 recurring-series structural health.
     pub fn series_health(&mut self, now: i64) -> Result<crate::leap34::SeriesHealth, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "series_health", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "series_health",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let out = crate::leap34::series_health(&self.store, DateTime::from_epoch_seconds_utc(now));
-        self.log(now, "series_health", out.summary(), true, "read only; structural facts from stored data");
+        self.log(
+            now,
+            "series_health",
+            out.summary(),
+            true,
+            "read only; structural facts from stored data",
+        );
         Ok(out)
     }
 
@@ -6951,8 +7070,18 @@ mod tests {
         let _ = api.conflict_alternatives(now, 60, now).unwrap();
         let health = api.series_health(now).unwrap();
         assert!(health.series >= 1);
-        for name in ["meeting_load", "focus_blocks", "focus_block_apply", "rsvp_tracker", "conflict_alternatives", "series_health"] {
-            assert!(api.actions().iter().any(|a| a.name == name), "{name} advertised");
+        for name in [
+            "meeting_load",
+            "focus_blocks",
+            "focus_block_apply",
+            "rsvp_tracker",
+            "conflict_alternatives",
+            "series_health",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
         }
     }
 

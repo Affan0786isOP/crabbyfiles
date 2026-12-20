@@ -1701,10 +1701,12 @@ impl Shell {
 
     fn persist_start(&self) {
         let _ = self
-            .start.pins
+            .start
+            .pins
             .save_to(&crabby_shell::start_menu_model::start_pins_path(&data_dir()));
         let _ = self
-            .start.recommended
+            .start
+            .recommended
             .save_to(&data_dir().join("start-recommended.txt"));
         let _ = self
             .jump_lists
@@ -6121,11 +6123,12 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         // Badge: max of Unity/notification counts (BadgeStore,
         // exec- or name-keyed) and the taskbar surface derivation
         // from the notification center; one badge, never two.
-        let badge_count = shell
-            .badges
-            .count(exec)
-            .max(shell.badges.count(name))
-            .max(shell.taskbar.badges(shell.notifications.items()).count(exec));
+        let badge_count = shell.badges.count(exec).max(shell.badges.count(name)).max(
+            shell
+                .taskbar
+                .badges(shell.notifications.items())
+                .count(exec),
+        );
         if badge_count > 0 {
             let label = crabby_shell::core::badge_label(badge_count);
             let bw = (text.width(&label, 10.5) + 10.0).max(18.0);
@@ -6424,13 +6427,13 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
             ink(IndicatorKind::Volume),
         );
         if shell.snapshot.battery.is_some() || shell.sys.battery_pct.is_some() {
-        os::draw_tray_glyph(
-            p,
-            TrayGlyph::Battery,
-            Point::new(st.x() + 96.0, st.center().y),
-            10.0,
-            ink(IndicatorKind::Battery),
-        );
+            os::draw_tray_glyph(
+                p,
+                TrayGlyph::Battery,
+                Point::new(st.x() + 96.0, st.center().y),
+                10.0,
+                ink(IndicatorKind::Battery),
+            );
         }
         if cluster.worst() == IndicatorState::Problem {
             p.circle(
@@ -7634,9 +7637,7 @@ fn start_apps(shell: &Shell) -> Vec<LauncherApp> {
 fn toggle_start_pin(shell: &mut Shell) {
     let app = if start_pinned_mode(shell) {
         match shell.start.grid().get(shell.selected).cloned() {
-            Some(GridCell::App(pin)) => {
-                shell.apps.iter().find(|a| a.exec == pin.app_id).cloned()
-            }
+            Some(GridCell::App(pin)) => shell.apps.iter().find(|a| a.exec == pin.app_id).cloned(),
             Some(GridCell::Folder(folder)) => {
                 shell.status = format!("{} is a folder; ungroup it to unpin apps", folder.name);
                 return;
@@ -18896,7 +18897,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 ("print-queue-depth", 8) => {
                                     shell.printqueue_lines = hostexec_card_rows("ipp-finish");
                                     shell.status =
-                                        "IPP finishing negotiation executed; nothing printed".into();
+                                        "IPP finishing negotiation executed; nothing printed"
+                                            .into();
                                 }
                                 ("print-queue-depth", 9) => {
                                     shell.printqueue_lines =
@@ -19118,7 +19120,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.sessionpower_lines =
                                         hostexec_card_rows("logind-schedule");
                                     shell.status =
-                                        "Inhibit/schedule models executed; plans never execute".into();
+                                        "Inhibit/schedule models executed; plans never execute"
+                                            .into();
                                 }
                                 ("session-power-depth", 9) => {
                                     shell.sessionpower_lines =
@@ -19162,8 +19165,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         "Wayland output models executed read-only".into();
                                 }
                                 ("window-rules-depth", 8) => {
-                                    shell.windowrules_lines =
-                                        hostexec_card_rows("wayland-input");
+                                    shell.windowrules_lines = hostexec_card_rows("wayland-input");
                                     shell.status =
                                         "Wayland input/layer models executed read-only".into();
                                 }
@@ -19302,7 +19304,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 ("accessibility-shortcuts-depth", 7) => {
                                     shell.a11yshortcuts_lines =
                                         hostexec_card_rows("a11y-collection");
-                                    shell.status = "A11y collection model executed; counts only".into();
+                                    shell.status =
+                                        "A11y collection model executed; counts only".into();
                                 }
                                 ("accessibility-shortcuts-depth", 8) => {
                                     shell.a11yshortcuts_lines = hostexec_card_rows("ime");
@@ -19406,7 +19409,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 ("host-leg-executor-depth", 8) => {
                                     shell.hostlegs_lines = hostexec_card_rows("dbus-variant");
                                     shell.status =
-                                        "D-Bus variant model executed read-only; counts only".into();
+                                        "D-Bus variant model executed read-only; counts only"
+                                            .into();
                                 }
                                 ("host-leg-executor-depth", 9) => {
                                     shell.hostlegs_lines =

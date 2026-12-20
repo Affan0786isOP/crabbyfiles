@@ -457,49 +457,110 @@ impl AgentApi {
     /// duplicate/stale/untagged/empty/unfiled + score).
     pub fn note_health(&mut self, now: i64) -> Result<crate::leap34::NoteHealth, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "note_health", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "note_health",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let out = crate::leap34::note_health(&self.store, now);
-        self.log(now, "note_health", format!("{} (score {})", out.summary(), out.score()), true, "read only; trashed notes excluded");
+        self.log(
+            now,
+            "note_health",
+            format!("{} (score {})", out.summary(), out.score()),
+            true,
+            "read only; trashed notes excluded",
+        );
         Ok(out)
     }
 
     /// Leap-34 near-duplicate tag merge suggestions.
-    pub fn tag_taxonomy(&mut self, now: i64) -> Result<Vec<crate::leap34::TagMergeSuggestion>, String> {
+    pub fn tag_taxonomy(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::TagMergeSuggestion>, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "tag_taxonomy", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "tag_taxonomy",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let out = crate::leap34::tag_merge_suggestions(&self.store);
-        self.log(now, "tag_taxonomy", format!("{} tag merge suggestion(s)", out.len()), true, "suggestions only; nothing retagged");
+        self.log(
+            now,
+            "tag_taxonomy",
+            format!("{} tag merge suggestion(s)", out.len()),
+            true,
+            "suggestions only; nothing retagged",
+        );
         Ok(out)
     }
 
     /// Leap-34 confirmed tag merge (live notes only).
     /// Always-confirm.
-    pub fn tag_merge_apply(&mut self, from_tag: &str, to_tag: &str, confirmed: bool, now: i64) -> Result<usize, String> {
+    pub fn tag_merge_apply(
+        &mut self,
+        from_tag: &str,
+        to_tag: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
         self.gate("tag_merge_apply", confirmed, now)?;
         let changed = crate::leap34::apply_tag_merge(&mut self.store, from_tag, to_tag)?;
-        self.log(now, "tag_merge_apply", format!("#{from_tag} merged into #{to_tag} on {changed} note(s)"), true, "retag back to undo; trashed notes untouched");
+        self.log(
+            now,
+            "tag_merge_apply",
+            format!("#{from_tag} merged into #{to_tag} on {changed} note(s)"),
+            true,
+            "retag back to undo; trashed notes untouched",
+        );
         Ok(changed)
     }
 
     /// Leap-34 hub notes by inbound+outbound wiki links.
-    pub fn hub_notes(&mut self, limit: usize, now: i64) -> Result<Vec<crate::leap34::HubNote>, String> {
+    pub fn hub_notes(
+        &mut self,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<crate::leap34::HubNote>, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "hub_notes", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "hub_notes",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let out = crate::leap34::hub_notes(&self.store, limit);
-        self.log(now, "hub_notes", format!("{} hub note(s)", out.len()), true, "read only");
+        self.log(
+            now,
+            "hub_notes",
+            format!("{} hub note(s)", out.len()),
+            true,
+            "read only",
+        );
         Ok(out)
     }
 
     /// Leap-34 checklist + reminder rollup.
     pub fn checklist_rollup(&mut self, now: i64) -> Result<crate::leap34::ChecklistRollup, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "checklist_rollup", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "checklist_rollup",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let out = crate::leap34::checklist_rollup(&self.store, now);
@@ -2077,7 +2138,6 @@ mod tests {
         AgentApi::new(demo_store(1_700_000_000), perms)
     }
 
-
     #[test]
     fn leap34_verbs_gate_and_work() {
         let now = 1_700_000_100;
@@ -2098,10 +2158,25 @@ mod tests {
         if let Some(note) = api.store.notes.iter_mut().find(|n| !n.trashed) {
             note.tags = vec!["projects".into()];
         }
-        assert!(api.tag_merge_apply("projects", "project", false, now).is_err());
-        assert_eq!(api.tag_merge_apply("projects", "project", true, now).unwrap(), 1);
-        for name in ["note_health", "tag_taxonomy", "tag_merge_apply", "hub_notes", "checklist_rollup"] {
-            assert!(api.actions().iter().any(|a| a.name == name), "{name} advertised");
+        assert!(api
+            .tag_merge_apply("projects", "project", false, now)
+            .is_err());
+        assert_eq!(
+            api.tag_merge_apply("projects", "project", true, now)
+                .unwrap(),
+            1
+        );
+        for name in [
+            "note_health",
+            "tag_taxonomy",
+            "tag_merge_apply",
+            "hub_notes",
+            "checklist_rollup",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
         }
     }
 

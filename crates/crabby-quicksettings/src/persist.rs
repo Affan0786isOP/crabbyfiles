@@ -961,6 +961,7 @@ future-thing xyz
         assert!(repairs.len() <= 64, "{}", repairs.len());
     }
 
+    #[cfg(unix)]
     #[test]
     fn guarded_load_and_save_symlink_fifo_oversize_and_mode() {
         use std::os::unix::fs::PermissionsExt;

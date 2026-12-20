@@ -444,7 +444,10 @@ pub struct Packet {
 /// `Log` rules are skipped (non-terminal). `None` means no rule
 /// matched and the profile default policy decides.
 pub fn effective_rule<'a>(rules: &'a [Rule], packet: &Packet) -> Option<&'a Rule> {
-    if !matches!(packet.protocol, Protocol::Tcp | Protocol::Udp | Protocol::Icmp) {
+    if !matches!(
+        packet.protocol,
+        Protocol::Tcp | Protocol::Udp | Protocol::Icmp
+    ) {
         return None; // a real packet has one concrete protocol
     }
     rules.iter().find(|r| {
@@ -556,8 +559,8 @@ impl<'a> JsonReader<'a> {
                                     .ok_or("short \\u escape")?;
                                 let hex2 =
                                     std::str::from_utf8(hex2).map_err(|_| "bad \\u escape")?;
-                                let low = u32::from_str_radix(hex2, 16)
-                                    .map_err(|_| "bad \\u escape")?;
+                                let low =
+                                    u32::from_str_radix(hex2, 16).map_err(|_| "bad \\u escape")?;
                                 if !(0xDC00..0xE000).contains(&low) {
                                     return Err("bad low surrogate in \\u escape".into());
                                 }
@@ -972,8 +975,14 @@ mod tests {
         let huge = "9".repeat(100_000);
         let err = parse_port_spec(&huge).unwrap_err();
         assert!(err.len() < 120, "error echoes hostile input: {}", err.len());
-        let many = (1..=2000).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-        assert!(parse_port_list(&many).is_err(), "unbounded port list accepted");
+        let many = (1..=2000)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(
+            parse_port_list(&many).is_err(),
+            "unbounded port list accepted"
+        );
         assert!(parse_port_list("80,80").is_err());
         for bad in ["10.0.0.0/+24", "10.0.0.0/024", "10.0.0.0/24x"] {
             assert_eq!(parse_network(bad), None, "{bad:?}");
@@ -988,8 +997,17 @@ mod tests {
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].kind, FindingKind::Conflict);
         let rules = vec![port_rule("web", Action::Allow, (80, 80))];
-        let pkt = Packet { direction: Direction::Inbound, protocol: Protocol::TcpUdp, port: Some(80), remote: None, profile: Profile::All };
-        assert!(effective_rule(&rules, &pkt).is_none(), "non-concrete packet protocol matched");
+        let pkt = Packet {
+            direction: Direction::Inbound,
+            protocol: Protocol::TcpUdp,
+            port: Some(80),
+            remote: None,
+            profile: Profile::All,
+        };
+        assert!(
+            effective_rule(&rules, &pkt).is_none(),
+            "non-concrete packet protocol matched"
+        );
     }
     #[test]
     fn hostile_json_duplicates_controls_and_surrogates() {

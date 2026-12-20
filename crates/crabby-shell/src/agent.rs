@@ -5804,7 +5804,6 @@ impl AgentApi {
         Ok(rows)
     }
 
-
     pub fn hostlegs10_state(&mut self) -> Result<Vec<String>, String> {
         self.read_gate("Host next7-depth executor state")?;
         let dir = crate::settings_applet_backends::default_roots().state_dir;

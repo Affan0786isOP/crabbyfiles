@@ -130,7 +130,7 @@ pub use leap33::{
 pub mod leap34;
 pub use leap34::{
     book_focus_block, conflict_alternatives, focus_blocks, meeting_load, rsvp_tracker,
-    series_health, AlternativeSlot, LoadDay, FreeBlock, MeetingLoad, RsvpRow, SeriesHealth,
+    series_health, AlternativeSlot, FreeBlock, LoadDay, MeetingLoad, RsvpRow, SeriesHealth,
     SeriesRow,
 };
 pub mod jscalendar;
